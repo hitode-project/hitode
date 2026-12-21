@@ -14,6 +14,7 @@ export interface Reading {
 export interface Line extends Reading {
   signature: string;
   at: number;
+  repeatsNames?: boolean;
 }
 export interface Change {
   source: string;
@@ -24,19 +25,68 @@ export interface Change {
   settleMs: number;
 }
 
+// A short name can itself contain repeated characters. Require a longer
+// doubled name before treating this as a redraw pattern on this source.
+const doubledName = /^([\p{Script=Han}]{1,16})\1(?=[「『])/u;
+
 export function advanceLine(change: Change, previous: Line | undefined, now: number): Line {
   const { source, text, signature, settleMs } = change;
   // A typewriter update extends an existing burst, even when its last
   // glyph arrives long after the speaker's name.
   const at = previous && now <= previous.readyAt && text.startsWith(previous.text) ? previous.at : now;
-  return { source, signature, text, at, readyAt: now + settleMs };
+  const repeatsNames = previous?.repeatsNames || (change.hook && (doubledName.exec(text)?.[1]?.length ?? 0) > 1);
+  return { source, signature, text, at, repeatsNames, readyAt: now + settleMs };
+}
+
+const burstMs = 150;
+const ending = /[。、！？…」』]$/u;
+
+// Keep the Japanese font for kana. An empty HTML lang marks unknown text.
+export function originalLang(text: string) {
+  return /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) ? "ja" : "";
+}
+
+// A GDI caption can be the only Japanese text during startup. Keep it
+// available locally without treating it as a second dialogue hook.
+export function sourceKind({ hook, text }: Change, menu: boolean) {
+  if ((!hook && menu) || /\\|[a-z]:\//i.test(text)) return "ignore";
+  const japanese = originalLang(text) === "ja" ||
+    (/\p{Script=Han}/u.test(text) && !/\p{Script=Latin}/u.test(text));
+  if (!japanese) return "ignore";
+  return hook || ending.test(text.trimEnd()) ? "candidate" : "preview";
+}
+
+// A font cache can omit previously drawn glyphs. Only compare different
+// sources within the same burst, so a later short reply can stand alone.
+export function replacesHook(current: Line | undefined, candidate: string, now: number): boolean {
+  if (!current) return true;
+  const line = current.text.replace(/\s/g, "");
+  const next = candidate.replace(/\s/g, "");
+  if (line === next) return false;
+  if (now - current.at > burstMs) return true;
+  // Inline ruby can make an incomplete reading longer than the dialogue.
+  if (ending.test(line) !== ending.test(next)) return ending.test(next);
+  if (next.length >= line.length) return true;
+  let i = 0;
+  for (const glyph of line) {
+    if (next.startsWith(glyph, i)) i += glyph.length;
+  }
+  return i !== next.length;
+}
+
+// Wine draws the caption and the accelerator-labelled menu together.
+// Keep those GDI runs in the source picker without treating them as dialogue.
+export function menuRedraw(readings: Change[]): boolean {
+  return readings.some(({ hook, text }) =>
+    !hook && text.includes("(") && (text.match(/\((?:[A-Z]|F\d{1,2})\)/g)?.length ?? 0) > 1);
 }
 
 // Collapse a common drawing multiplicity across the whole row. Keep a
 // deliberate doubled kana when the rest of the line was only drawn once.
-function deduplicate(row: string): string {
+function deduplicate(row: string, automatic: boolean): string {
   const runs = row.match(/(.)\1*/gu);
-  if (runs && runs.length > 1) {
+  // Short exclamations and repeated phrases can be intentional.
+  if (runs && runs.length >= (automatic ? 4 : 2)) {
     let copies = 0;
     for (const run of runs) {
       let n = run.length / (run.codePointAt(0)! > 0xffff ? 2 : 1);
@@ -45,6 +95,7 @@ function deduplicate(row: string): string {
     }
     if (copies > 1) row = runs.map(run => run.slice(0, run.length / copies)).join("");
   }
+  if (automatic) return row;
   const period = (row + row).indexOf(row, 1);
   return period > 1 && period < row.length ? row.slice(0, period) : row;
 }
@@ -59,7 +110,7 @@ export function cleanText(text: string, filters: Cleanup[]): string {
       .replace(/｜?(\p{Script=Han}+)《[^《》\n]+》/gu, "$1");
   }
   if (filters.includes("repeats")) {
-    text = text.split("\n").map(deduplicate).filter((line, i, rows) => !line || line !== rows[i - 1]).join("\n");
+    text = text.split("\n").map(row => deduplicate(row, false)).filter((line, i, rows) => !line || line !== rows[i - 1]).join("\n");
   }
   return text.trim() ? text : "";
 }
@@ -75,7 +126,7 @@ export function restoreSources(lines: Map<string, Line>, keys: string[]): string
   return keys.map(key => names.get(key) ?? "");
 }
 
-export function compose(lines: Map<string, Line>, sources: string[], filters: Cleanup[]): Reading | undefined {
+export function compose(lines: Map<string, Line>, sources: string[], filters: Cleanup[], automaticHook = false): Reading | undefined {
   const picked: Line[] = [];
   let newest = -Infinity;
   for (const source of sources) {
@@ -86,15 +137,19 @@ export function compose(lines: Map<string, Line>, sources: string[], filters: Cl
   }
   // Match a burst, never the last known value of every source. A speaker
   // from an earlier line must not be attributed to a later narration.
-  const burst = picked.filter(line => newest - line.at <= 150);
+  const burst = picked.filter(line => newest - line.at <= burstMs);
   if (!burst.length) return;
-  let text = burst.map(line => line.text).join("\n");
+  const cleanNames = automaticHook || filters.includes("repeats");
+  let text = burst.map(line => cleanNames && line.repeatsNames ? line.text.replace(doubledName, "$1") : line.text).join("\n");
+  if (automaticHook && !filters.includes("repeats") && /^(.)\1/mu.test(text)) {
+    text = text.split("\n").map(row => deduplicate(row, true)).join("\n");
+  }
   if (filters.length) text = cleanText(text, filters);
   if (!text) return;
   return {
     source: burst.map(line => line.source).join(" + "),
     text,
-    readyAt: Math.max(...burst.map(line => line.readyAt), sources.length > 1 ? newest + 150 : newest),
+    readyAt: Math.max(...burst.map(line => line.readyAt), sources.length > 1 ? newest + burstMs : newest),
   };
 }
 

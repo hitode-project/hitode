@@ -4,13 +4,14 @@
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { globalVocabulary, mergeTables } from "../lib/glossary";
   import type { Novel } from "../lib/host";
+  import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleAction } from "../lib/key-layouts";
   import { region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
-  import { remember, type Dialogue } from "../lib/subtitles";
+  import { compose, originalLang, remember, type Dialogue } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
     translationStream, translationTarget, type TranslationConfig, type Vocabulary,
@@ -40,12 +41,16 @@
   let { gameId, work, codepage, panel, playing, compact, frame, inset, onopen, onback, onresume }: Props = $props();
 
   type Tab = "text" | "streams" | "vocabulary" | "style";
+  const touch = $derived(device.touch || device.phone);
   const reader = untrack(() => new SubtitleReader(gameId, codepage));
   let enabled = $state(false);
   let hidden = $state(false);
   let automatic = $state(false);
   let error = $state("");
   let tab = $state<Tab>("text");
+  const choosing = $derived(tab === "streams");
+  const needsConfirmation = $derived(automatic && reader.needsConfirmation);
+  let draft = $state.raw<string[]>();
   let reviewing = $state(false);
   let selected = $state<Dialogue>();
   const browsing = $derived(reviewing || !!selected);
@@ -62,6 +67,7 @@
     // A translated selection is transient. Unlike a history entry it has
     // nowhere to receive a result after leaving this view.
     if (selected && !reviewing && pending === selected) request();
+    if (next !== "streams") draft = undefined;
     tab = next;
     reviewing = false;
     selected = undefined;
@@ -69,6 +75,22 @@
   $effect(() => {
     if (!panel || !tabs.some(t => t.value === tab)) untrack(() => pickTab("text"));
   });
+
+  function selectSources(names?: string[]) {
+    if (needsConfirmation && names) draft = names.filter(Boolean);
+    else {
+      draft = undefined;
+      reader.select(names ?? []);
+    }
+  }
+  function resume() {
+    if (draft?.length && current) reader.select(draft);
+    onresume();
+  }
+  function openBar() {
+    onopen();
+    if (needsConfirmation) pickTab("streams");
+  }
 
   let switching = $state(false);
   const target = $derived(service && translationTarget(service.target));
@@ -124,7 +146,9 @@
   let stream = $state.raw<ReturnType<typeof translationStream>>();
   const current = $derived.by((): Dialogue | undefined => {
     if (tab !== "streams") return selected ?? live;
-    const preview = reader.reading;
+    const preview = draft?.length
+      ? compose(reader.lines, draft, reader.options.clean ?? [])
+      : reader.reading;
     if (preview?.source === live?.source && preview?.text === live?.text) return live;
     return preview && { text: preview.text, source: preview.source, translation: "" };
   });
@@ -303,7 +327,8 @@
   // must never be treated as a new request.
   $effect.pre(() => {
     const item = live;
-    const active = automatic && enabled && !reader.skipping && stream && service?.model && instructions;
+    const active = automatic && enabled && !choosing && !needsConfirmation &&
+      !reader.skipping && stream && service?.model && instructions;
     const context = instructions;
     untrack(() => {
       if (item && context !== previousInstructions) item.translation = "";
@@ -343,6 +368,15 @@
       hidden = false;
       request(live, true);
     } else onopen();
+  }
+
+  let readingSection = $state<HTMLElement>();
+  function readEntry(entry: Dialogue) {
+    dismiss();
+    selected = entry;
+    if (matchMedia("(max-width: 520px)").matches) {
+      void tick().then(() => readingSection?.scrollIntoView({ block: "start" }));
+    }
   }
 
   let original = $state<HTMLElement>();
@@ -397,21 +431,23 @@
   <div class="panel" role="dialog" aria-modal="true" aria-label={t("字幕与翻译")}>
     <header>
       {#if onback}
-        <button class="quiet back" onclick={onback}><Icon name="chevron-left" />{t("返回")}</button>
+        <button class="quiet back" aria-label={t("返回")} onclick={onback}><Icon name="chevron-left" /><span>{t("返回")}</span></button>
       {/if}
       <h2>{t("字幕与翻译")}</h2>
       <div data-pad-tabs>
         <SettingsSeg label={t("字幕与翻译")} value={tab} onpick={pickTab} options={tabs} />
       </div>
-      <button class="primary" data-pad-default onclick={onresume}>{t("继续")}</button>
+      <button class="primary" data-pad-default onclick={resume}>
+        {draft?.length && current ? t("确认并继续") : t("继续")}
+      </button>
     </header>
     {#if tab === "style"}
-      <div class="inner scroll"><SubtitleAppearance {target} /></div>
+      <div class="inner scroll"><SubtitleAppearance {target} profile={service} /></div>
     {:else if tab !== "vocabulary"}
       <div class="body">
-        <section class="reading scroll" {@attach selectable}>
+        <section class="reading scroll" bind:this={readingSection} {@attach selectable}>
           <div class="heading">
-            <Icon name="captions" />{t("日语原文")}
+            <Icon name="captions" />{t("原文")}
             <span>{visible?.source ?? ""}</span>
             {#if tab === "text" && (live || selected || history.length)}
               <button class="quiet" onclick={review} aria-pressed={browsing}>
@@ -420,7 +456,7 @@
             {/if}
           </div>
           {#if visible}
-            <p class="original" data-subtitle="original" lang="ja" bind:this={original}>{visible.text}</p>
+            <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}>{visible.text}</p>
             {#if visible.translation}
               <p class="original translated" data-subtitle="translation" lang={visible.language} bind:this={translated}>{visible.translation}</p>
             {:else if visible.waiting}
@@ -443,34 +479,42 @@
             </div>
             {#if notice}<p class="hint" role="status">{notice}</p>{/if}
           {:else}
-            <p class="empty">{enabled ? t("等待游戏文字…") : t("开启字幕后，继续游戏即可查看原文。")}</p>
+            <p class="empty">{enabled ? t("点「继续」并推进一句对白，即可查看原文。") : t("开启字幕后，继续游戏即可查看原文。")}</p>
           {/if}
         </section>
         <section class="controls scroll">
           {#if tab === "streams"}
-            <SubtitleSources {reader} />
+            <SubtitleSources {reader} selected={draft ?? reader.selected} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
             {#if !history.length}<p class="empty">{t("暂无历史对话。")}</p>{/if}
             {#each history as entry (entry)}
-              <button class="quiet entry" aria-pressed={entry === selected} onclick={() => { dismiss(); selected = entry; }}>
-                <span lang="ja">{entry.text}</span>
+              <button class="quiet entry" aria-pressed={entry === selected} onclick={() => readEntry(entry)}>
+                <span lang={originalLang(entry.text)}>{entry.text}</span>
                 {#if entry.translation}<span lang={entry.language}>{entry.translation}</span>{/if}
               </button>
             {/each}
           {:else}
             <div class="row">
-              {t("日语字幕")}
-              <SettingsSwitch label={t("日语字幕")} checked={enabled} onchange={value => { error = ""; enabled = value; }} />
+              {t("字幕")}
+              <SettingsSwitch {touch} label={t("字幕")} checked={enabled} onchange={value => { error = ""; enabled = value; }} />
             </div>
             {#if enabled && service?.model}
               <div class="row">
                 {t("自动翻译")}
-                <SettingsSwitch label={t("自动翻译")} checked={automatic} onchange={value => automatic = value} />
+                <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic} onchange={value => {
+                  automatic = value;
+                  if (value && reader.needsConfirmation && reader.candidates.size) pickTab("streams");
+                }} />
               </div>
+              {#if needsConfirmation}
+                <button class="quiet confirm" onclick={() => pickTab("streams")}>
+                  {t("确认文本来源")}<Icon name="chevron-right" size={16} />
+                </button>
+              {/if}
               <div class="row">
                 {t("仅显示译文")}
-                <SettingsSwitch label={t("仅显示译文")} checked={!!prefs.subtitleStyle.translationOnly}
+                <SettingsSwitch {touch} label={t("仅显示译文")} checked={!!prefs.subtitleStyle.translationOnly}
                   onchange={value => { prefs.subtitleStyle.translationOnly = value; savePrefs(); }} />
               </div>
               {#if service.profiles.length > 1}
@@ -512,7 +556,8 @@
       <Icon name="eye" size={19} />
     </button>
   {:else}
-    <SubtitleBar text={visible?.text ?? ""} {frame} {inset} {compact} {onopen} {selectable} selecting={!!choice}
+    <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
+      text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} onopen={openBar} {selectable} selecting={!!choice}
       translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
     {#if choice && !integrated && (menuItems.length || !inTauri)}
       <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
@@ -535,25 +580,34 @@
     display: flex;
     flex-direction: column;
     border-radius: 18px;
+    box-sizing: border-box;
+    border: 1px solid var(--line);
     background: var(--panel);
     color: var(--fg);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.4);
     overflow: hidden;
     font-size: 14px;
   }
+  @media (prefers-reduced-motion: no-preference) {
+    .panel { animation: appear 120ms ease-out; }
+    @keyframes appear { from { opacity: 0; transform: translateY(4px); } }
+  }
   :global(:root[data-input="pad"]) .panel {
     bottom: calc(var(--safe-bottom) + 52px);
     max-height: calc(100% - max(12px, var(--safe-top)) - var(--safe-bottom) - 52px);
   }
   header, .row, .heading, .actions, .quiet { display: flex; align-items: center; gap: 6px; }
-  header { flex: none; padding: 10px 16px; border-bottom: 1px solid var(--line); }
-  h2 { font-size: 16px; font-weight: 600; padding-right: 8px; white-space: nowrap; }
+  header { container-type: inline-size; flex: none; padding: 10px 16px; border-bottom: 1px solid var(--line); }
+  header .primary { flex: none; white-space: nowrap; }
+  h2 { flex: 1; overflow: hidden; text-overflow: ellipsis; font-size: 16px; font-weight: 600; white-space: nowrap; }
   h2, p { margin: 0; }
   .quiet { color: var(--accent); padding: 0 6px; font-size: 13px; min-height: 40px; box-sizing: border-box; }
+  .confirm { width: 100%; justify-content: space-between; padding: 0; }
   .back { gap: 2px; padding-left: 0; }
   [data-pad-tabs] { margin-left: auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
   [data-pad-tabs] :global(button) { min-height: 40px; }
-  .inner { padding: 12px 18px; overflow: auto; }
+  [data-pad-tabs] :global(.seg) { max-width: none; flex-wrap: nowrap; }
+  .inner { padding: 12px 18px; overflow: auto; container-type: inline-size; }
   .body { display: grid; grid-template-columns: 1.08fr 1fr; min-height: 0; }
   .reading, .controls { min-width: 0; padding: 16px; overflow-y: auto; }
   .reading { background: var(--field); display: flex; flex-direction: column; gap: 12px; }
@@ -599,12 +653,45 @@
   .entry[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
   .restore { position: absolute; top: max(12px, var(--safe-top)); left: 50%; transform: translateX(-50%);
     pointer-events: auto; width: 44px; height: 44px; border-radius: 50%; background: #111824ad; color: #fff; }
+  :global([data-menu="cards"]) .panel {
+    border: 0;
+    border-radius: 30px;
+    background: var(--bg);
+    box-shadow: var(--shadow), 0 20px 52px #0003;
+  }
+  :global([data-menu="cards"]) header { padding: 14px 18px; border: 0; }
+  :global([data-menu="cards"]) .back {
+    background: var(--panel);
+    box-shadow: var(--shadow);
+    border-radius: 50%;
+    width: 42px;
+    justify-content: center;
+    padding: 0;
+    color: var(--fg);
+    flex: none;
+  }
+  :global([data-menu="cards"]) .back span { display: none; }
+  :global([data-menu="cards"]) .primary:not(:disabled) { box-shadow: var(--button-shadow); }
+  :global([data-menu="cards"]) .body { padding: 0 14px 14px; gap: 12px; }
+  :global([data-menu="cards"]) :is(.reading, .controls, .inner) {
+    border-radius: 20px;
+    background: var(--panel);
+    box-shadow: var(--shadow);
+  }
+  :global([data-menu="cards"]) .inner { margin: 0 14px 14px; }
+  :global([data-menu="cards"]) .secondary { color: var(--accent); background: var(--control-fill); }
+  :global([data-menu="cards"]) .heading { color: var(--accent); }
   @media (max-height: 540px) {
-    .panel { font-size: 13px; }
+    :global([data-menu="cards"]) .panel { border-radius: 24px; }
+    :global([data-menu="cards"]) header { padding: 6px 12px; }
+    :global([data-menu="cards"]) .body { padding: 0 8px 8px; gap: 8px; }
+    :global([data-menu="cards"]) .inner { margin: 0 8px 8px; }
+    .panel { height: 340px; font-size: 13px; }
+    .body, .inner { flex: 1; }
     header { padding: 4px 12px; }
     .reading, .controls { padding: 8px 14px; gap: 6px; }
   }
-  @media (max-width: 800px) { h2 { display: none; } }
+  @container (max-width: 610px) { h2 { display: none; } }
   @media (max-width: 520px) {
     .body { grid-template-columns: 1fr; overflow-y: auto; }
     .reading, .controls { overflow: visible; }

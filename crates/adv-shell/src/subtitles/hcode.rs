@@ -28,7 +28,7 @@ struct Character {
 }
 
 fn hex(s: &str) -> Result<u32, String> {
-    u32::from_str_radix(s, 16).map_err(|_| "Expected a hexadecimal H-Code offset".into())
+    u32::from_str_radix(s, 16).map_err(|_| "hookOffset".into())
 }
 
 fn offset(s: &str) -> Result<u32, String> {
@@ -44,7 +44,7 @@ impl Slot {
             // Upstream x86 H-code register offsets start at -4 (EAX).
             let n = hex(n)?;
             if !(4..=32).contains(&n) || n % 4 != 0 {
-                return Err("Invalid x86 H-Code register".into());
+                return Err("hookRegister".into());
             }
             Ok(Self::Register((n / 4 - 1) as u8))
         } else {
@@ -166,24 +166,24 @@ struct Parameters {
 impl Parameters {
     fn parse(input: &str) -> Result<Self, String> {
         let mut args = input.chars();
-        let kind = args.next().ok_or("Missing H-Code type")?;
+        let kind = args.next().ok_or("hookFormat")?.to_ascii_uppercase();
         let args = args.as_str();
         let string = matches!(kind, 'S' | 'Q' | 'V' | 'U');
         let full = string && args.starts_with('F');
         let args = if full { &args[1..] } else { args };
-        let context = !args.starts_with('N');
-        let args = args.strip_prefix('N').unwrap_or(args);
+        let context = !args.starts_with(['N', 'n']);
+        let args = args.strip_prefix(['N', 'n']).unwrap_or(args);
         let (cp, args) = match args.split_once('#') {
-            Some((cp, args)) => (cp.parse::<u32>().map_err(|_| "Invalid code page")?, args),
+            Some((cp, args)) => (cp.parse::<u32>().map_err(|_| "hookCodepage")?, args),
             None => (0, args),
         };
         let encoding = match kind {
             'A' | 'B' | 'S' if nls::is_modeled(cp) => Encoding::Ansi(Codec::new(cp)),
-            'A' | 'B' | 'S' => return Err("Unsupported H-Code code page".into()),
+            'A' | 'B' | 'S' => return Err("hookCodepage".into()),
             'C' | 'V' => Encoding::Utf8,
             'W' | 'Q' => Encoding::Utf16,
             'I' | 'U' => Encoding::Utf32,
-            _ => return Err("Unsupported H-Code type".into()),
+            _ => return Err("hookType".into()),
         };
         let (padding, args) = match args.split_once('+') {
             Some((padding, rest)) => (hex(padding)?, rest),
@@ -346,13 +346,15 @@ impl Hook {
         let code = code.trim();
         let code = code.strip_prefix('/').unwrap_or(code);
         let (input, site) = code
-            .strip_prefix('H')
+            .strip_prefix(['H', 'h'])
             .and_then(|code| code.split_once('@'))
-            .ok_or("Expected /H…@address[:module[:function]]")?;
+            .ok_or("hookFormat")?;
         let recipe = Parameters::parse(input)?.lower(acp);
         let mut site = site.splitn(3, ':');
         let offset = hex(site.next().unwrap())?;
-        let (image, rva, bytes) = session.text_instruction(site.next(), site.next(), offset)?;
+        let (image, rva, bytes) = session
+            .text_instruction(site.next(), site.next(), offset)
+            .map_err(|_| "hookSite")?;
         let probe = TextProbe {
             id: 0,
             image,

@@ -1,14 +1,15 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { defaultSubtitleStyle, prefs, subtitleBackground, type SubtitleStyle } from "../lib/prefs.svelte";
+  import { defaultSubtitleStyle, prefs, subtitleBackground, translationColor, type SubtitleStyle } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
-  import type { TranslationTarget } from "../lib/translation";
+  import type { TranslationConfig, TranslationTarget } from "../lib/translation";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
 
-  let { target }: { target: TranslationTarget | undefined } = $props();
+  let { target, profile }: { target: TranslationTarget | undefined; profile: TranslationConfig | undefined } = $props();
   const style = $derived(prefs.subtitleStyle);
   const by = $derived(style.colorBy);
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
@@ -16,10 +17,12 @@
   // Controller confirmation cycles swatches without opening a native color dialog.
   const fills = [defaultSubtitleStyle.background, "#222842", "#183435", "#4c2436", "#000000"];
   const inks = [defaultSubtitleStyle.original, ...Object.values(defaultSubtitleStyle.language), ...Object.values(defaultSubtitleStyle.source)];
-  const samples = [
-    { language: "zh", source: "1", label: "中文", text: "雨停了。" },
-    { language: "en", source: "2", label: "English", text: "The rain stopped." },
-  ];
+  const language = $derived(target?.color ?? "zh");
+  const source = $derived(profile?.profileId || "1");
+  const color = $derived(translationColor(language, source));
+  const sample = $derived(language === "zh" ? "雨已经停了。我们一起走到车站吧？"
+    : language === "en" ? "The rain has stopped. Shall we walk to the station together?"
+    : language === "ja" ? "雨がやんだ。駅まで一緒に歩こうか？" : t("译文"));
 
   function change(patch: Partial<SubtitleStyle>) {
     setPref("subtitleStyle", { ...style, ...patch });
@@ -64,11 +67,13 @@
         <button class="quiet" onclick={() => setPref("subtitleStyle", defaultSubtitleStyle)}>{t("重置")}</button>
       </div>
       <div class="preview" style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}>
-        <div class="lines" style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
-          {#if !style.translationOnly}<div lang="ja" style:color={style.original}>雨がやんだ。</div>{/if}
-          {#each samples as sample}
-            <div lang={sample.language} style:color={style[by][sample[by]] ?? style.original}>{sample.text}</div>
-          {/each}
+        <div class="lines" style:--lines={style.lines} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
+          {#if !style.translationOnly}
+            <div class="original" lang={language === "ja" ? "en" : "ja"} style:color={style.original}>
+              {language === "ja" ? "The rain has stopped. Shall we walk to the station together?" : "雨がやんだ。駅まで一緒に歩こうか？"}
+            </div>
+          {/if}
+          <div lang={target?.lang ?? "zh"} style:color>{sample}</div>
         </div>
       </div>
       <div class="position" role="group" aria-label={t("拖动字幕框")}>
@@ -90,25 +95,17 @@
       {@render slider("transparency", t("背景透明度"), 0, 100)}
       <div class="mode">
         {t("仅显示译文")}
-        <SettingsSwitch label={t("仅显示译文")} checked={!!style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
+        <SettingsSwitch touch={device.touch || device.phone} label={t("仅显示译文")} checked={!!style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
       </div>
       <div class="mode">
         {t("译文颜色")}
-        <SettingsSeg label={t("译文颜色")} value={by} onpick={(colorBy) => change({ colorBy })}
-          options={[{ value: "language", label: t("按语言") }, { value: "source", label: t("按来源") }]} />
+        <SettingsSeg variant={device.phone ? "phone" : "page"} label={t("译文颜色")} value={by} onpick={(colorBy) => change({ colorBy })}
+          options={[{ value: "language", label: t("按语言") }, { value: "source", label: t("按提供方") }]} />
       </div>
       <div class="colors">
         {@render swatch(t("原文"), style.original, (original) => change({ original }))}
-        {#each samples as sample}
-          {@const id = sample[by]}
-          {@render swatch(by === "language" ? sample.label : t("来源 {0}", id), style[by][id] ?? style.original,
-            (color) => change({ [by]: { ...style[by], [id]: color } }))}
-        {/each}
-        {#if by === "language" && target && target.color !== "zh" && target.color !== "en"}
-          {@const id = target.color}
-          {@render swatch(target.label, style.language[id] ?? defaultSubtitleStyle.language.zh!,
-            (color) => change({ language: { ...style.language, [id]: color } }))}
-        {/if}
+        {@render swatch(by === "language" ? target?.label ?? t("译文") : profile?.profileName || profile?.model || t("译文"), color,
+          (ink) => change({ [by]: { ...style[by], [by === "language" ? language : source]: ink } }))}
       </div>
     </div>
   </div>
@@ -143,7 +140,7 @@
     padding: 7px;
     border-radius: 11px;
     box-shadow: inset 0 1px 0 rgb(255 255 255 / 16%), 0 2px 7px rgb(0 0 0 / 16%);
-    text-shadow: 0 1px 3px rgb(0 0 0 / 50%);
+    text-shadow: 0 0 2px #000, 0 1px 3px rgb(0 0 0 / 80%);
     box-sizing: border-box;
     text-align: center;
     line-height: 1.3;
@@ -152,10 +149,16 @@
   .position span { display: flex; }
   .position [aria-pressed="true"] { color: var(--accent); background: var(--sel); }
   .lines div {
-    white-space: nowrap;
-    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: var(--lines);
+    line-clamp: var(--lines);
+    text-wrap: balance;
+    overflow-wrap: anywhere;
     overflow: hidden;
   }
+  .lines .original { font-size: 0.9em; margin-bottom: 0.16em; }
+  .lines div:last-child { font-weight: 600; }
   .slider {
     display: grid;
     grid-template-columns: 6em minmax(0, 1fr) 3em;
@@ -166,9 +169,12 @@
   .slider input { width: 100%; height: 32px; margin: 0; accent-color: var(--accent); cursor: pointer; }
   .slider span { text-align: right; color: var(--fg2); font-variant-numeric: tabular-nums; }
   .mode { padding: 7px 0; border-top: 1px solid var(--line); }
-  .colors { flex-wrap: wrap; }
+  .mode, .colors, .heading { flex-wrap: wrap; }
+  :global([data-panels="cards"]) .preview { border-radius: 18px; }
+  :global([data-panels="cards"]) .position [aria-pressed="true"] { background: var(--control-fill); }
   .swatch { cursor: pointer; min-height: 34px; overflow-wrap: anywhere; }
   .swatch input {
+    flex: none;
     width: 24px;
     height: 24px;
     padding: 0;
@@ -179,12 +185,15 @@
   }
   .swatch input::-webkit-color-swatch-wrapper { padding: 0; }
   .swatch input::-webkit-color-swatch { border: none; }
+  @media (max-height: 400px) {
+    .sample { align-self: start; }
+  }
   @media (max-height: 350px) {
     .slider { min-height: 28px; }
     .slider input { height: 28px; }
     .mode { padding: 4px 0; }
   }
-  @container (max-width: 480px) {
+  @container (max-width: 540px) {
     .layout { grid-template-columns: 1fr; gap: 8px; }
     .slider { min-height: 42px; }
   }

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceLine, cleanText, compose, remember, restoreSources, type Dialogue, type Line } from "./subtitles.ts";
+import { advanceLine, cleanText, compose, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
 import { mergeTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
@@ -29,6 +29,57 @@ test("a typewriter burst retains the speaker in either order but later narration
   assert.equal(compose(lines, ["B", "A"], [])?.text, "「こんにちは」\n海");
   show("B", "夜が明けた。", 1200);
   assert.equal(compose(lines, ["A", "B"], [])?.text, "夜が明けた。");
+});
+
+// spec: HOST-OVL-10, HOST-OVL-11
+test("automatic translation counts dialogue candidates without startup captions, menu bars or paths", () => {
+  const line = { source: "A", signature: "a", text: "空の色", hook: false, manual: false, settleMs: 500 };
+  assert.equal(sourceKind(line, false), "preview");
+  assert.equal(sourceKind({ ...line, text: "晴れたね。" }, false), "candidate");
+  assert.equal(sourceKind({ ...line, text: "晴れたね。" }, true), "ignore");
+  assert.equal(sourceKind({ ...line, hook: true }, true), "candidate");
+  assert.equal(sourceKind({ ...line, hook: true, text: "Voice\\音声" }, false), "ignore");
+  assert.equal(sourceKind({ ...line, hook: true, text: "Menu01" }, false), "ignore");
+});
+
+// spec: HOST-OVL-10
+test("another hook cannot replace dialogue with missing glyphs in the same burst", () => {
+  const line = { source: "A", text: "今日は空が青い。", signature: "a", at: 0, readyAt: 1500 };
+  assert.equal(replacesHook(line, "日空青。", 20), false);
+  assert.equal(replacesHook(line, "日そら空あお青い", 20), false);
+  assert.equal(replacesHook(line, "青い。", 300), true);
+  assert.equal(replacesHook(line, "行こう。", 20), true);
+  assert.equal(replacesHook({ ...line, text: "日空青。" }, line.text, 20), true);
+});
+
+// spec: HOST-OVL-10
+test("automatic readings exclude menu bars and collapse uniformly redrawn glyphs", () => {
+  const menu = { text: "表示(V)設定(S)終了(F4)", source: "A", signature: "a", hook: false, manual: false, settleMs: 500 };
+  assert.equal(menuRedraw([menu]), true);
+  assert.equal(menuRedraw([{ ...menu, text: "設定(S)を確認しよう。" }]), false);
+  const text = "おおおおききなな空空。。";
+  const lines = new Map([["A", { source: "A", text, signature: "a", at: 0, readyAt: 500 }]]);
+  assert.equal(compose(lines, ["A"], [], true)?.text, "おおきな空。");
+  assert.equal(compose(lines, ["A"], [])?.text, text);
+  for (const natural of ["いいえ、いいえ、", "ああっっ", "おおきな空。"]) {
+    lines.get("A")!.text = natural;
+    assert.equal(compose(lines, ["A"], [], true)?.text, natural);
+  }
+});
+
+// spec: HOST-OVL-10
+test("speaker redraws require evidence on the same hook and keep the manual preview intact", () => {
+  const lines = new Map<string, Line>();
+  function show(text: string) {
+    const change = { source: "A", signature: "a", hook: true, manual: false, settleMs: 500, text };
+    lines.set("A", advanceLine(change, lines.get("A"), 0));
+    return compose(lines, ["A"], [], true)?.text;
+  }
+  assert.equal(show("寧寧「こんにちは」"), "寧寧「こんにちは」");
+  assert.equal(show("桜井桜井「はいはい」"), "桜井「はいはい」");
+  assert.equal(show("海海「やあ」"), "海「やあ」");
+  assert.equal(compose(lines, ["A"], [])?.text, "海海「やあ」");
+  assert.equal(compose(lines, ["A"], ["repeats"])?.text, "海「やあ」");
 });
 
 // spec: HOST-OVL-10

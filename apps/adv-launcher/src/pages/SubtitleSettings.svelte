@@ -110,7 +110,7 @@
       </button>
     {/if}
     <h1>{t("字幕与翻译")}</h1>
-    <p>{t("在游戏暂停菜单中开启日语字幕和自动翻译。")}</p>
+    <p>{t("在游戏暂停菜单中开启字幕和自动翻译。")}</p>
     <h2>{t("翻译服务")} · {format.api}</h2>
     <fieldset class="service" disabled={!saved || !!busy} oninput={resetNotice}>
       {#if saved?.profileId}
@@ -237,7 +237,7 @@
       </div>
     {/if}
     <h2>{t("字幕外观")}</h2>
-    <SubtitleAppearance target={saved && translationTarget(saved.target)} />
+    <SubtitleAppearance target={saved && translationTarget(saved.target)} profile={saved} />
   </div>
 </main>
 

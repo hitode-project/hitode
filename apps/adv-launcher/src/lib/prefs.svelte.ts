@@ -40,7 +40,7 @@ export const defaultSubtitleStyle: SubtitleStyle = {
   colorBy: "language",
   original: "#ffffff",
   language: { zh: "#ffe29a", en: "#99deff" },
-  source: { "1": "#9cf1cc", "2": "#ffc3ed" },
+  source: { "1": "#9cf1cc" },
 };
 
 export interface Prefs {
@@ -172,6 +172,13 @@ function load(): Prefs {
 }
 
 export const prefs = $state<Prefs>(load());
+
+export function translationColor(language: string, profile: string): string {
+  const style = prefs.subtitleStyle;
+  return style.colorBy === "source"
+    ? style.source[profile] ?? style.source["1"] ?? defaultSubtitleStyle.source["1"]!
+    : style.language[language] ?? defaultSubtitleStyle.language.zh!;
+}
 
 export function subtitleBackground(): string {
   const { background, transparency } = prefs.subtitleStyle;

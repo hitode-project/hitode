@@ -111,16 +111,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         assert!(Instant::now() < limit);
         Instant::now() + Duration::from_millis(25)
     };
-    let sites = loop {
-        let result = session.run(step());
-        assert!(matches!(result, Stop::Paused), "{result:?}");
-        let bytes = std::fs::read(&out).unwrap();
-        if bytes.len() == 8 {
-            break bytes;
-        }
-    };
-    let site = u32::from_le_bytes(sites[0..4].try_into().unwrap());
-    let ready = u32::from_le_bytes(sites[4..].try_into().unwrap());
+    // A player can enable subtitles while Wine is still loading the process.
     let mut reader = Subtitles::default();
     let keys = adv_sync::input::KeyState::default();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -129,17 +120,28 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         Some(Box::new(move |batch, _| tx.send(batch).unwrap())),
         932,
     );
+    let sites = loop {
+        let result = session.run(step());
+        assert!(matches!(result, Stop::Paused), "{result:?}");
+        let frame = session.presented_frames();
+        reader.update(&mut session, frame, &keys);
+        let bytes = std::fs::read(&out).unwrap();
+        if bytes.len() == 8 {
+            break bytes;
+        }
+    };
+    let site = u32::from_le_bytes(sites[0..4].try_into().unwrap());
+    let ready = u32::from_le_bytes(sites[4..].try_into().unwrap());
     reader
         .set_hook(
             &mut session,
-            &format!("/HQFN4:8@{site:X}:Subtitles.EXE"),
+            &format!("/hqFn4:8@{site:X}:Subtitles.EXE"),
             932,
         )
         .unwrap();
-    assert!(
-        reader
-            .set_hook(&mut session, "/HQ4@0:missing.dll", 932)
-            .is_err()
+    assert_eq!(
+        reader.set_hook(&mut session, "/HQ4@0:missing.dll", 932),
+        Err("hookSite".into())
     );
     session.machine.cpu.write_u32(ready, 1).unwrap();
     let mut readings = Vec::new();
@@ -343,4 +345,18 @@ fn hook_fragments_follow_their_own_source_across_slices() {
     assert_eq!(reader.stream(a).pending.as_deref(), Some("くけ\nこさ"));
     reader.collect(at(3100), false, &mut changes);
     assert_eq!(changes[4].settle_delay, QUIET);
+}
+
+// spec: HOST-OVL-10
+#[test]
+fn saved_source_hints_keep_their_wire_values() {
+    assert_eq!(gdi_signature("Demo", -24), 0x1bc9fad444f7d3c4);
+    assert_eq!(
+        hook_signature(Some("sample"), Some(("app.exe", 123)), 42, 1),
+        0xc491770b83a23e93
+    );
+    assert_eq!(
+        hook_signature(Some("sample"), None, 42, 1),
+        0x94e4fb8d1cc3a037
+    );
 }

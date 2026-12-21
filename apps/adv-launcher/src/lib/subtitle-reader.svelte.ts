@@ -1,8 +1,8 @@
-import { SvelteMap } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { call, commandQueue, subscribeHost } from "./bridge";
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { t } from "./i18n.svelte";
-import { advanceLine, compose, restoreSources, type Change, type Cleanup, type Line, type SubtitleOptions } from "./subtitles";
+import { advanceLine, compose, menuRedraw, replacesHook, restoreSources, sourceKind, type Change, type Cleanup, type Line, type SubtitleOptions } from "./subtitles";
 
 let nextSubscription = 0;
 
@@ -17,8 +17,16 @@ export class SubtitleReader {
   private codeRequest = 0;
   private readonly sendReaderCommand = commandQueue();
   selected = $state.raw<string[]>([]);
-  reading = $derived(compose(this.lines, this.selected.length ? this.selected :
-    [this.manual || this.hook || this.gdi], this.options.clean ?? []));
+  readonly candidates = new SvelteSet<string>();
+  private multiple = $state(false);
+  preferred = $derived(this.manual || this.hook || this.gdi);
+  needsConfirmation = $derived(this.selected.length
+    ? this.selected.includes("") && this.candidates.size > 0
+    : this.multiple || (!!this.preferred && !this.candidates.has(this.preferred)));
+  reading = $derived(compose(
+    this.lines, this.selected.length ? this.selected : [this.preferred],
+    this.options.clean ?? [], !this.selected.length && !this.manual && !!this.hook,
+  ));
   activeCode = $state("");
   skipping = $state(false);
   busy = $state(false);
@@ -63,13 +71,15 @@ export class SubtitleReader {
 
   private reset() {
     this.lines.clear();
+    this.candidates.clear();
+    this.multiple = false;
     this.codeRequest++;
     this.explicit = false;
     this.restoreSelection();
     this.manual = this.hook = this.gdi = this.activeCode = "";
   }
 
-  private observe(change: Change, now: number) {
+  private observe(change: Change, now: number, menu: boolean) {
     const { source, text, hook, manual } = change;
     const previous = this.lines.get(source);
     if (text) {
@@ -78,19 +88,16 @@ export class SubtitleReader {
       this.lines.delete(source);
       if (this.selected.includes(source)) this.explicit = false;
     }
-    // Recheck each change. A manual selection can still read paths or non-Japanese text.
-    const japanese = /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(text) ||
-      (/\p{Script=Han}/u.test(text) && !/\p{Script=Latin}/u.test(text));
-    if (!japanese || /[a-z]:[\\/]|\\\\/i.test(text)) {
+    const kind = sourceKind(change, menu);
+    if (kind === "candidate") this.candidates.add(source);
+    else this.candidates.delete(source);
+    if (kind === "ignore") {
       if (this.manual === source) this.manual = "";
       if (this.hook === source) this.hook = "";
       if (this.gdi === source) this.gdi = "";
     } else if (manual) this.manual = source;
     else if (!hook) this.gdi = source;
-    else if (source !== this.hook) {
-      const line = this.lines.get(this.hook)?.text.replace(/\s/g, "");
-      if (!line?.includes(text.replace(/\s/g, ""))) this.hook = source;
-    }
+    else if (source !== this.hook && replacesHook(this.lines.get(this.hook), text, now)) this.hook = source;
     return !previous || !text;
   }
 
@@ -110,7 +117,17 @@ export class SubtitleReader {
         this.restoreSelection();
       }
     } catch (reason) {
-      if (request === this.codeRequest) this.error = String(reason);
+      if (request !== this.codeRequest) return;
+      switch (reason) {
+        case "hookFormat": this.error = t("H-Code 格式应为 /H…@地址[:模块[:函数]]。"); break;
+        case "hookOffset": this.error = t("请用十六进制填写 H-Code 地址和偏移量。"); break;
+        case "hookRegister": this.error = t("H-Code 指定的 x86 寄存器无效。"); break;
+        case "hookCodepage": this.error = t("请检查 H-Code 的代码页。"); break;
+        case "hookType": this.error = t("暂不支持这种 H-Code 类型。"); break;
+        case "hookSite": this.error = t("找不到对应指令，请检查模块是否已加载以及地址是否正确。"); break;
+        case "hookBinding": this.error = t("无法启用 H-Code，请检查地址是否与已有探针冲突。"); break;
+        default: this.error = String(reason);
+      }
     } finally {
       if (request === this.codeRequest) this.busy = false;
     }
@@ -131,13 +148,16 @@ export class SubtitleReader {
     const listener = subscribeHost<Batch>(`game-subtitle-${subscription}`, ({ readings, skipping }) => {
       this.skipping = skipping;
       const now = performance.now();
+      const menu = menuRedraw(readings);
       let changed = false;
       for (const change of readings) {
         if (!change.source) {
           this.reset();
           restore();
-        } else if (this.observe(change, now)) changed = true;
+        } else if (this.observe(change, now, menu)) changed = true;
       }
+      // Losing a candidate must not silently resume an unconfirmed translation.
+      if (this.candidates.size > 1) this.multiple = true;
       if (changed && !this.explicit && this.options.sources?.length) this.restoreSelection();
     });
     // WebKit can deliver concurrent commands out of order. Finish the old

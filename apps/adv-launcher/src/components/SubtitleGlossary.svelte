@@ -136,5 +136,6 @@
     border: 0; border-radius: 10px; background: var(--field); resize: vertical; }
   textarea:focus { outline: 2px solid var(--accent); }
   p { font-size: 12px; line-height: 1.5; color: var(--fg3); margin: 6px 0 10px; }
-  @media (max-width: 550px) { .tables { grid-template-columns: 1fr; } }
+  :global([data-panels="cards"]) textarea { border-radius: 14px; }
+  @container (max-width: 480px) { .tables { grid-template-columns: 1fr; } }
 </style>

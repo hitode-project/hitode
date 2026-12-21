@@ -8,9 +8,10 @@ use adv_runtime::wine::{
     text_records::{Code, DrawnLine, TextRecord},
 };
 use hcode::{Content, Hook};
+use siphasher::sip::SipHasher13;
 use std::{
     collections::{BTreeMap, HashMap},
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::Hasher,
     time::{Duration, Instant},
 };
 
@@ -44,9 +45,34 @@ enum Source {
     Hook(u32, u32, u32),
 }
 
-fn signature(value: impl Hash) -> u64 {
-    let mut hash = DefaultHasher::new();
-    value.hash(&mut hash);
+// Freeze the original 64-bit little-endian source hints, including the
+// option tags and string terminators. Rust's Hash encoding is not a file format.
+fn hash_string(hash: &mut SipHasher13, value: &str) {
+    hash.write(value.as_bytes());
+    hash.write(&[0xff]);
+}
+
+fn hook_signature(name: Option<&str>, site: Option<(&str, u32)>, context: u32, split: u32) -> u64 {
+    let mut hash = SipHasher13::new_with_keys(0, 0);
+    hash.write(&u64::from(name.is_some()).to_le_bytes());
+    if let Some(name) = name {
+        hash_string(&mut hash, name);
+    }
+    hash.write(&u64::from(site.is_some()).to_le_bytes());
+    if let Some((image, rva)) = site {
+        hash_string(&mut hash, image);
+        hash.write(&rva.to_le_bytes());
+    }
+    hash.write(&(context as u16).to_le_bytes());
+    hash.write(&(split as u16).to_le_bytes());
+    hash.finish()
+}
+
+fn gdi_signature(face: &str, height: i32) -> u64 {
+    let mut hash = SipHasher13::new_with_keys(0, 0);
+    hash_string(&mut hash, "GDI");
+    hash_string(&mut hash, face);
+    hash.write(&height.to_le_bytes());
     hash.finish()
 }
 
@@ -184,7 +210,7 @@ impl Subtitles {
             acp,
             ..Reader::default()
         };
-        if self.send.is_some() {
+        if self.send.is_some() && self.state.frame != 0 {
             self.state.provider.start(session);
         }
     }
@@ -201,17 +227,13 @@ impl Subtitles {
             self.state.hooks.insert(0, hook);
         }
         let bindings = self.state.install(session);
-        if let Some(reason) = bindings
-            .iter()
-            .find(|b| b.id == 0)
-            .and_then(|b| b.at.as_ref().err())
-        {
+        if bindings.iter().any(|b| b.id == 0 && b.at.is_err()) {
             self.state.hooks.remove(&0);
             if let Some(hook) = previous {
                 self.state.hooks.insert(0, hook);
             }
             self.state.install(session);
-            return Err(format!("Cannot bind H-Code: {reason:?}"));
+            return Err("hookBinding".into());
         }
         let mut removed = Vec::new();
         self.state.clear_hook_streams(0, &mut removed);
@@ -242,6 +264,10 @@ impl Subtitles {
                 acp: self.state.acp,
                 ..Reader::default()
             };
+        }
+        // During startup Wine may not have a loader yet, and engines can
+        // finish setting up drawing code only just before the first frame.
+        if self.state.frame == 0 && frame != 0 {
             self.state.provider.start(session);
         }
         let presented = self.state.frame != frame;
@@ -289,10 +315,10 @@ impl Reader {
                     let name = hook.map(|h| h.name.clone());
                     let site = hook
                         .and_then(|h| h.probe.as_ref())
-                        .map(|p| (&p.image, p.rva));
+                        .map(|p| (p.image.as_str(), p.rva));
                     // Use image-relative sites and LunaTranslator's low-word
                     // context comparison. Registration and thread IDs are local.
-                    let key = signature((&name, site, context as u16, split as u16));
+                    let key = hook_signature(name.as_deref(), site, context, split);
                     (name, Some(key))
                 }
                 Source::Gdi(..) => (None, None),
@@ -340,7 +366,7 @@ impl Reader {
         let stream = self.stream(Source::Gdi(line.thread, line.font));
         stream
             .signature
-            .get_or_insert_with(|| signature(("GDI", &line.face, line.height)));
+            .get_or_insert_with(|| gdi_signature(&line.face, line.height));
         if stream.cells.get(&(y, x)) == Some(&text) {
             return;
         }
@@ -415,7 +441,18 @@ impl Reader {
                             drawn.clear();
                             kana = (!full && text.chars().all(|c| matches!(c, 'ぁ'..='ヿ')))
                                 .then_some((source, hit.thread, text.len()));
-                            stream.hook_text(text, full, now);
+                            // String APIs can emit a loop of resource identifiers
+                            // every frame. Treat these as separate values, never
+                            // as fragments of the previous or next sentence.
+                            if hit.probe != 0
+                                && !full
+                                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                            {
+                                stream.last_push = None;
+                                stream.queue(text);
+                            } else {
+                                stream.hook_text(text, full, now);
+                            }
                         }
                         Content::Character(bytes, len, encoding) => {
                             kana = None;

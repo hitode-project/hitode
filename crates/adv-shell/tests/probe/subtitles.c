@@ -1,5 +1,5 @@
-/* Authored x86 engine, H-Code and GDI subtitle sources. Publish the location of
- * the test function and wait for the host to enable the reader.
+/* Authored x86 engine, H-Code and GDI subtitle sources. Present a frame,
+ * publish the test function location and wait for the host to set its H-Code.
  * Build: i686-w64-mingw32-gcc -O2 -Wall -fno-omit-frame-pointer -fno-optimize-sibling-calls subtitles.c -o subtitles.exe -lgdi32 -loleaut32 */
 #include <windows.h>
 
@@ -45,6 +45,12 @@ int main(void)
         reader = (Reader)GetProcAddress(module, "print_text");
         if (!reader) return 6;
     }
+
+    HWND window = CreateWindowW(L"STATIC", L"", WS_POPUP | WS_VISIBLE,
+                                0, 0, 320, 200, NULL, NULL, NULL, NULL);
+    if (!window) return 8;
+    UpdateWindow(window);
+    GdiFlush();
 
     DWORD sites[] = {(DWORD)show - (DWORD)GetModuleHandleW(NULL), (DWORD)&ready};
     DWORD size;
