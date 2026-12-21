@@ -1226,6 +1226,36 @@ impl RingVoice {
         let frame = u64::from(offset / self.align());
         let count = u64::from(len / self.align());
         let total = self.frames();
+        let current = self.phase >> 32;
+        // When a guest explicitly Lock+Unlock's a range strictly ahead of the
+        // play cursor (neither touching nor wrapping across it), any frames
+        // inside the pre-staged lookahead window that the resampler has not
+        // consumed yet belong to the upcoming turn rather than the prior one.
+        // Clearing their staged bits before mark_coverage lets refresh_staged()
+        // adopt the newly unlocked PCM instead of playing stale prior-turn
+        // samples and latching a permanent +1 turn skew across loops.
+        if self.playing && !self.source.staged.is_empty() && count <= total && frame < total {
+            let cur_turn = current / total;
+            let cur_rem = current % total;
+            let dist = (frame + total - cur_rem) % total;
+            if dist > 0 && dist + count <= total {
+                let floor = current
+                    .max(self.converter_frame)
+                    .max(self.source.staged_start);
+                let start = cur_turn * total + cur_rem + dist;
+                let lo = start.max(floor);
+                let hi = (start + count).min(self.source.staged_end);
+                if lo < hi {
+                    let mask = self.source.staged.len() - 1;
+                    for base_frame in lo..hi {
+                        let idx = (base_frame as usize) & mask;
+                        let bit = 1u64 << (idx % 64);
+                        self.source.staged_valid[idx / 64] &= !bit;
+                        self.source.staged_missing[idx / 64] &= !bit;
+                    }
+                }
+            }
+        }
         Self::mark_coverage(
             &mut self.committed,
             &self.source.staged_valid,
@@ -1234,7 +1264,7 @@ impl RingVoice {
             self.source.staged_end,
             self.playing,
             self.source.generation as u32,
-            self.phase >> 32,
+            current,
             total,
             frame,
             count,
@@ -1748,5 +1778,74 @@ mod tests {
         assert!((out6[0] - expected_l).abs() < 1e-5);
         assert!((out6[1] - expected_r).abs() < 1e-5);
         assert_eq!(out6[2], 0.0);
+    }
+
+    #[test]
+    fn committed_future_unlock_refreshes_prestaged_samples_without_turn_skew() {
+        use std::sync::atomic::{AtomicI16, Ordering};
+        struct MutableRing(Vec<AtomicI16>);
+        impl SharedReadView for MutableRing {
+            fn len(&self) -> usize {
+                self.0.len() * 2
+            }
+            fn load_u8(&self, offset: usize) -> u8 {
+                let sample = self.0[offset / 2].load(Ordering::Relaxed);
+                sample.to_le_bytes()[offset % 2]
+            }
+        }
+        let frames = 8192usize;
+        let data = Arc::new(MutableRing(
+            (0..frames).map(|_| AtomicI16::new(1000)).collect(),
+        ));
+        let mut voice = RingVoice::new(RingConfig {
+            view: data.clone(),
+            bytes: (frames * 2) as u32,
+            channels: 1,
+            bits: 16,
+            float: false,
+            frequency: 48000,
+            output_rate: 48000,
+            notifications: vec![(4096, 1), (12288, 1)],
+        })
+        .unwrap();
+        voice.written(0, (frames * 2) as u32);
+        voice.committed(0, (frames * 2) as u32);
+        voice.play(true);
+
+        // Advance to frame 3072 so stage_ahead() pre-stages [3072..4512) (416 frames past 4096).
+        let mut buf = vec![0.0f32; 3072];
+        let mut miss = [0u64; 64];
+        voice.render(&mut buf, 1, 48000, &mut miss);
+        assert_eq!(voice.phase >> 32, 3072);
+        assert_eq!(voice.source.staged_end, 4512);
+
+        // Guest explicitly unlocks second half [4096..8192) strictly ahead of play_frame 3072.
+        for slot in &data.0[4096..8192] {
+            slot.store(16384, Ordering::Relaxed);
+        }
+        voice.written(4096 * 2, 4096 * 2);
+        voice.committed(4096 * 2, 4096 * 2);
+
+        // Write cursor stays monotonic at 4512 frames.
+        assert_eq!(voice.total_write_position(), 4512 * 2);
+
+        // Render [3072..4608): [3072..4096) keeps old samples, [4096..4608) plays new 16384 (~0.5)
+        // with no stale slice at [4096..4512).
+        let mut next = vec![0.0f32; 1536];
+        voice.render(&mut next, 1, 48000, &mut miss);
+        let expected_old = 1000.0 / 32768.0;
+        let expected_new = 16384.0 / 32768.0;
+        assert!((next[0] - expected_old).abs() < 1e-4);
+        assert!((next[1023] - expected_old).abs() < 1e-4);
+        assert!(
+            (next[1024] - expected_new).abs() < 1e-4,
+            "frame 4096 stayed stale: {}",
+            next[1024]
+        );
+        assert!(
+            (next[1440] - expected_new).abs() < 1e-4,
+            "frame 4512 mismatch: {}",
+            next[1440]
+        );
     }
 }
