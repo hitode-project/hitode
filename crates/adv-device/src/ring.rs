@@ -304,7 +304,8 @@ struct MarkSpan {
 }
 #[derive(Clone, Copy, Default)]
 struct Coverage {
-    epochs: [Written; 2],
+    // A wrapped staging window can defer a frozen next-turn frame by one more turn.
+    epochs: [Written; 3],
     pending: u64,
 }
 impl Coverage {
@@ -317,16 +318,12 @@ impl Coverage {
             epoch.mask |= mask;
             return;
         }
-        let at = if self.epochs[0].generation != generation {
-            0
-        } else if self.epochs[1].generation != generation {
-            1
-        } else if self.epochs[0].turn <= self.epochs[1].turn {
-            0
-        } else {
-            1
-        };
-        self.epochs[at] = Written {
+        let oldest = self
+            .epochs
+            .iter_mut()
+            .min_by_key(|e| (e.generation == generation, e.turn))
+            .unwrap();
+        *oldest = Written {
             generation,
             turn,
             mask,
@@ -1220,25 +1217,7 @@ impl RingVoice {
         {
             self.source.streaming = true;
         }
-        let align = self.align();
-        let span = MarkSpan {
-            playing: self.playing,
-            generation: self.source.generation as u32,
-            current: self.phase >> 32,
-            total: self.frames(),
-            frame: u64::from(offset / align),
-            count: u64::from(len / align),
-        };
-        let future = self.future_lock((offset, len));
-        let window = StagingWindow {
-            valid: &self.source.staged_valid,
-            len: self.source.staged.len(),
-            start: self.source.staged_start,
-            end: self.source.staged_end,
-            converter: self.converter_frame,
-            refresh_future: future,
-        };
-        Self::mark_coverage(&mut self.source.written, &window, span, true);
+        self.mark_range(offset, len, (offset, len), false);
     }
     /// Called at Unlock once guest PCM bytes are written into shared storage,
     /// freezing newly committed frames inside the active staging window.
@@ -1252,6 +1231,9 @@ impl RingVoice {
         if self.playing && len < self.source.bytes {
             self.partial_commits = true;
         }
+        self.mark_range(offset, len, lock, true);
+    }
+    fn mark_range(&mut self, offset: u32, len: u32, lock: (u32, u32), commit: bool) {
         let align = self.align();
         let span = MarkSpan {
             playing: self.playing,
@@ -1271,8 +1253,11 @@ impl RingVoice {
                 converter: self.converter_frame,
                 refresh_future: future,
             };
+            Self::mark_coverage(&mut self.source.written, &window, span, !commit);
+            if !commit {
+                return;
+            }
             Self::mark_coverage(&mut self.committed, &window, span, false);
-            Self::mark_coverage(&mut self.source.written, &window, span, false);
             let dist = (span.frame + span.total - span.current % span.total) % span.total;
             window.refresh_range(span.current + dist, span.count)
         };
@@ -1678,6 +1663,7 @@ mod tests {
                     turn: 3,
                     mask: 0xffff,
                 },
+                Written::default(),
             ];
         }
         for looping in [false, true] {
@@ -1798,25 +1784,45 @@ mod tests {
         }
     }
     fn preloaded(frames_written: u32) -> (Box<RingVoice>, Arc<MutableRing>) {
-        let frames = 8192usize;
+        streaming_ring(8192, frames_written)
+    }
+    fn streaming_ring(frames: u32, frames_written: u32) -> (Box<RingVoice>, Arc<MutableRing>) {
         let data = Arc::new(MutableRing(
             (0..frames).map(|_| AtomicI16::new(1000)).collect(),
         ));
         let mut voice = RingVoice::new(RingConfig {
             view: data.clone(),
-            bytes: (frames * 2) as u32,
+            bytes: frames * 2,
             channels: 1,
             bits: 16,
             float: false,
             frequency: 48000,
             output_rate: 48000,
-            notifications: vec![(4096, 1), (12288, 1)],
+            notifications: vec![(frames / 2, 1), (frames * 3 / 2, 1)],
         })
         .unwrap();
         voice.written(0, frames_written * 2);
         voice.committed(0, frames_written * 2);
         voice.play(true);
         (voice, data)
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn deferred_wrapped_write_keeps_current_turn_in_the_same_coverage_word() {
+        let (mut voice, _) = streaming_ring(64, 63);
+        let mut miss = [0];
+        voice.render(&mut [0.; 32], 1, 48000, &mut miss);
+        voice.written(0, 16 * 2);
+        voice.committed(0, 16 * 2);
+        voice.render(&mut [0.; 16], 1, 48000, &mut miss);
+        // The write covers play, so the frozen head now belongs to turn 2.
+        voice.written(0, 49 * 2);
+        voice.committed(0, 49 * 2);
+        assert_eq!(voice.lead_us(), Some(312.5));
+        let mut out = [0.; 15];
+        voice.render(&mut out, 1, 48000, &mut miss);
+        assert_eq!(out, [1000. / 32768.; 15]);
+        assert_eq!(miss, [0]);
     }
     // spec: DEV-AUDIO-1
     #[test]
