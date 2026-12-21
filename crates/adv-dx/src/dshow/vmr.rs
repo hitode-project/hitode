@@ -450,6 +450,10 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
     }
     let frame_100ns = i64::from_le_bytes(mt.format[40..48].try_into().unwrap());
     let depth = (word(header_offset + 12) >> 16) as u16;
+    let uyvy = mt.sub == crate::dshow::MEDIASUBTYPE_UYVY;
+    if uyvy && (depth != 16 || width % 2 != 0) {
+        return None;
+    }
     let sub = match depth {
         32 => {
             if mt.sub == MEDIASUBTYPE_ARGB32 {
@@ -461,10 +465,10 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
         24 => MEDIASUBTYPE_RGB24,
         16 if mt.sub == MEDIASUBTYPE_RGB565 => MEDIASUBTYPE_RGB565,
         16 if mt.sub == MEDIASUBTYPE_RGB555 => MEDIASUBTYPE_RGB555,
-        16 if mt.sub == crate::dshow::MEDIASUBTYPE_UYVY => crate::dshow::MEDIASUBTYPE_UYVY,
+        16 if uyvy => mt.sub,
         _ => return None,
     };
-    let top_down = raw_height < 0 || sub == crate::dshow::MEDIASUBTYPE_UYVY;
+    let top_down = raw_height < 0 || uyvy;
     Some(PixelFormat {
         sub,
         width: width as u32,
@@ -475,6 +479,9 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
 }
 
 pub(crate) fn accepts_input(mt: &MediaType) -> bool {
+    if mt.sub == crate::dshow::MEDIASUBTYPE_UYVY {
+        return connects_input(mt);
+    }
     mt.major == MEDIATYPE_VIDEO
         && matches!(mt.format_type, FORMAT_VIDEOINFO | FORMAT_VIDEOINFO2)
         && [
@@ -484,7 +491,6 @@ pub(crate) fn accepts_input(mt: &MediaType) -> bool {
             MEDIASUBTYPE_RGB24,
             MEDIASUBTYPE_RGB565,
             MEDIASUBTYPE_RGB555,
-            crate::dshow::MEDIASUBTYPE_UYVY,
         ]
         .contains(&mt.sub)
 }
@@ -2248,6 +2254,38 @@ mod tests {
             method(&mut m, "IBasicVideo2::get_VideoWidth", &[video, DATA]),
             VFW_E_NOT_CONNECTED
         );
+    }
+
+    #[test]
+    fn uyvy_requires_even_width_and_converts_every_pixel() {
+        for format_type in [FORMAT_VIDEOINFO, FORMAT_VIDEOINFO2] {
+            let mut mt = MediaType::video_uyvy(2, 2, 333_333);
+            let header = if format_type == FORMAT_VIDEOINFO2 {
+                mt.format.resize(112, 0);
+                mt.format.copy_within(48..88, 72);
+                mt.format[48..72].fill(0);
+                mt.format_type = format_type;
+                72
+            } else {
+                48
+            };
+            assert!(accepts_input(&mt));
+            assert!(connects_input(&mt));
+
+            let fmt = parse_video_format(&mt).unwrap();
+            let source = [128, 16, 128, 235, 128, 235, 128, 16];
+            let mut bgra = vec![42; 16];
+            to_bgra_into(&source, fmt, &mut bgra).unwrap();
+            let black = [0, 0, 0, 255];
+            let white = [255; 4];
+            assert_eq!(bgra.as_chunks::<4>().0, &[black, white, white, black]);
+            let short = &source[..source.len() - 1];
+            assert_eq!(to_bgra_into(short, fmt, &mut bgra), Err(E_INVALIDARG));
+
+            mt.format[header + 4..header + 8].copy_from_slice(&3u32.to_le_bytes());
+            assert!(!accepts_input(&mt));
+            assert!(!connects_input(&mt));
+        }
     }
 
     // spec: MEDIA-VIDEO-11

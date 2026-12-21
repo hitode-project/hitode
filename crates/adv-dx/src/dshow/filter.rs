@@ -1689,6 +1689,7 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
         let Some(input) = decoder_input(env, pin) else {
             return Vec::new();
         };
+        let width = u32::from_le_bytes(input.format[52..56].try_into().unwrap());
         return [
             (
                 fourcc_type(u32::from_le_bytes(*b"YV12")),
@@ -1705,11 +1706,7 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
                 16,
                 u32::from_le_bytes(*b"YUY2"),
             ),
-            (
-                fourcc_type(u32::from_le_bytes(*b"UYVY")),
-                16,
-                u32::from_le_bytes(*b"UYVY"),
-            ),
+            (MEDIASUBTYPE_UYVY, 16, u32::from_le_bytes(*b"UYVY")),
             (MEDIASUBTYPE_RGB24, 24, 0),
             (MEDIASUBTYPE_RGB32, 32, 0),
             (MEDIASUBTYPE_RGB565, 16, 3),
@@ -1717,9 +1714,9 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             (amovie(0xe436_eb7a), 8, 0),
         ]
         .into_iter()
+        .filter(|(sub, _, _)| *sub != MEDIASUBTYPE_UYVY || width.is_multiple_of(2))
         .map(|(sub, bits, compression)| {
             let mut format = input.format[..88].to_vec();
-            let width = u32::from_le_bytes(format[52..56].try_into().unwrap());
             let height = u32::from_le_bytes(format[56..60].try_into().unwrap());
             let size = width * height * u32::from(bits) / 8;
             let frame = i64::from_le_bytes(format[40..48].try_into().unwrap());

@@ -1350,6 +1350,11 @@ pub(crate) fn convert_bgra_into(
         out.clear();
         return;
     };
+    let uyvy = mt.sub == MEDIASUBTYPE_UYVY;
+    if uyvy && (bits != 16 || !width.is_multiple_of(2)) {
+        out.clear();
+        return;
+    }
     let rows = height.unsigned_abs();
     let bytes_per = usize::from(bits / 8);
     let stride = ((width as usize * bytes_per) + 3) & !3;
@@ -1362,7 +1367,7 @@ pub(crate) fn convert_bgra_into(
     if w < width as usize || h < rows as usize || stride > w * bytes_per {
         out.fill(0);
     }
-    if mt.sub == MEDIASUBTYPE_UYVY {
+    if uyvy {
         let stride = ((width as usize * 2) + 3) & !3;
         let total = stride * rows as usize;
         out.resize(total, 0);
@@ -1672,6 +1677,14 @@ mod tests {
     use crate::dshow::tests::{activate, env, machine, method, query};
 
     const OUTPUT: u32 = 0x500000;
+
+    #[test]
+    fn uyvy_fallback_rejects_an_odd_negotiated_width() {
+        let mt = MediaType::video_uyvy(3, 1, 333_333);
+        let mut out = vec![42; 8];
+        convert_bgra_into(3, 1, &[0; 12], &mt, &mut out);
+        assert!(out.is_empty());
+    }
 
     fn failure_session() -> (Machine<JitCpu>, u32, u32, Handle) {
         let mut m = machine();
