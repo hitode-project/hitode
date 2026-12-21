@@ -73,9 +73,12 @@ fn callback(env: &mut Env<'_>) -> Outcome {
                 *fake.refs.entry(pin).or_default() += 1;
             }
             env.cpu.write_u32(output, pin.unwrap_or(0)).unwrap();
-            env.cpu
-                .write_u32(fetched, u32::from(pin.is_some()))
-                .unwrap();
+            // Next(1, ...) allows the caller to omit the fetched count.
+            if fetched != 0 {
+                env.cpu
+                    .write_u32(fetched, u32::from(pin.is_some()))
+                    .unwrap();
+            }
             r(if pin.is_some() { S_OK } else { S_FALSE })
         }
         5 => {
