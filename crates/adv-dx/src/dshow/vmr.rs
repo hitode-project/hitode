@@ -450,7 +450,7 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
     }
     let frame_100ns = i64::from_le_bytes(mt.format[40..48].try_into().unwrap());
     let depth = (word(header_offset + 12) >> 16) as u16;
-    let uyvy = mt.sub == crate::dshow::MEDIASUBTYPE_UYVY;
+    let uyvy = mt.sub == MEDIASUBTYPE_UYVY;
     if uyvy && (depth != 16 || width % 2 != 0) {
         return None;
     }
@@ -479,7 +479,7 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
 }
 
 pub(crate) fn accepts_input(mt: &MediaType) -> bool {
-    if mt.sub == crate::dshow::MEDIASUBTYPE_UYVY {
+    if mt.sub == MEDIASUBTYPE_UYVY {
         return connects_input(mt);
     }
     mt.major == MEDIATYPE_VIDEO
@@ -1970,7 +1970,7 @@ fn to_bgra_into(src: &[u8], fmt: PixelFormat, dst: &mut Vec<u8>) -> Result<(), u
                 d[2] = s[2];
                 d[3] = 0xff;
             }
-        } else if fmt.sub == crate::dshow::MEDIASUBTYPE_UYVY {
+        } else if fmt.sub == MEDIASUBTYPE_UYVY {
             for (s, d) in srow
                 .as_chunks::<4>()
                 .0

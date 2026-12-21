@@ -1303,17 +1303,11 @@ fn convert_rgb<'a>(
         if bits != 16 || !width.is_multiple_of(2) {
             return None;
         }
-        let row_bytes = width as usize * 2;
-        let stride = (row_bytes + 3) & !3;
+        let stride = width as usize * 2;
         let total = stride * frame.height as usize;
         let out = buffer(total)?;
         if !frame.write_uyvy(stride, out) {
             return None;
-        }
-        if stride > row_bytes {
-            for row in out.chunks_mut(stride) {
-                row[row_bytes..].fill(0);
-            }
         }
         return Some(total);
     }
@@ -1365,17 +1359,14 @@ pub(crate) fn convert_bgra_into(
         rows.min(frame_height) as usize,
     );
     if w < width as usize || h < rows as usize || stride > w * bytes_per {
-        out.fill(0);
+        if uyvy {
+            out.as_chunks_mut::<4>().0.fill([128, 16, 128, 16]);
+        } else {
+            out.fill(0);
+        }
     }
     if uyvy {
-        let stride = ((width as usize * 2) + 3) & !3;
-        let total = stride * rows as usize;
-        out.resize(total, 0);
-        out.fill(0);
-        let (w, h) = (
-            (width.min(frame_width) & !1) as usize,
-            rows.min(frame_height) as usize,
-        );
+        let w = w & !1;
         for y in 0..h {
             let src = &bgra[y * frame_width as usize * 4..];
             let dst = &mut out[y * stride..];
@@ -1678,6 +1669,19 @@ mod tests {
 
     const OUTPUT: u32 = 0x500000;
 
+    // spec: MEDIA-STREAM-1
+    #[test]
+    fn uyvy_padding_is_limited_range_black() {
+        let mut out = vec![255; 16];
+        convert_bgra_into(
+            2,
+            1,
+            &[255; 8],
+            &MediaType::video_uyvy(4, 2, 333333),
+            &mut out,
+        );
+        assert_eq!(&out[4..], &[128, 16, 128, 16].repeat(3));
+    }
     #[test]
     // spec: MEDIA-VIDEO-7
     fn bgra_to_uyvy_uses_limited_bt601() {

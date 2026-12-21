@@ -1057,7 +1057,9 @@ fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Outcome> {
                 .get::<State>()
                 .pins
                 .get(&pin)
-                .and_then(|p| (p.peer != 0).then(|| p.mt.clone()).flatten())
+                .filter(|p| p.dir == OUTPUT && p.peer != 0)
+                .and_then(|p| p.mt.clone())
+                .filter(|mt| mt.major == MEDIATYPE_VIDEO)
             {
                 types.retain(|t| {
                     t.sub != connected.sub
@@ -1755,6 +1757,9 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             };
             (v.width, v.height, frame)
         });
+    video_output_types(width, height, frame)
+}
+pub(super) fn video_output_types(width: u32, height: u32, frame: i64) -> Vec<MediaType> {
     VIDEO_SUBTYPES
         .iter()
         .map(|&sub| MediaType::video_rgb(sub, width, height, frame))

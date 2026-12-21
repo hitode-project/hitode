@@ -1156,6 +1156,33 @@ impl MediaType {
             s if s == MEDIASUBTYPE_RGB24 => 24,
             _ => 16,
         };
+        Self::video_info(
+            sub,
+            width,
+            height,
+            frame_100ns,
+            bits,
+            if sub == MEDIASUBTYPE_RGB565 { 3 } else { 0 },
+        )
+    }
+    pub fn video_uyvy(width: u32, height: u32, frame_100ns: i64) -> Self {
+        Self::video_info(
+            MEDIASUBTYPE_UYVY,
+            width,
+            height,
+            frame_100ns,
+            16,
+            u32::from_le_bytes(*b"UYVY"),
+        )
+    }
+    fn video_info(
+        sub: Iid,
+        width: u32,
+        height: u32,
+        frame_100ns: i64,
+        bits: u16,
+        compression: u32,
+    ) -> Self {
         let stride = (width * u32::from(bits) / 8 + 3) & !3;
         let image = stride * height;
         let masks = sub == MEDIASUBTYPE_RGB565;
@@ -1170,8 +1197,7 @@ impl MediaType {
         header[8..12].copy_from_slice(&height.to_le_bytes());
         header[12..14].copy_from_slice(&1u16.to_le_bytes());
         header[14..16].copy_from_slice(&bits.to_le_bytes());
-        // BI_BITFIELDS for 565; BI_RGB otherwise.
-        header[16..20].copy_from_slice(&(if masks { 3u32 } else { 0 }).to_le_bytes());
+        header[16..20].copy_from_slice(&compression.to_le_bytes());
         header[20..24].copy_from_slice(&image.to_le_bytes());
         if masks {
             for (i, mask) in [0xf800u32, 0x07e0, 0x001f].into_iter().enumerate() {
@@ -1181,33 +1207,6 @@ impl MediaType {
         Self {
             major: MEDIATYPE_VIDEO,
             sub,
-            fixed_size: true,
-            temporal: false,
-            sample_size: image,
-            format_type: FORMAT_VIDEOINFO,
-            format,
-        }
-    }
-
-    pub fn video_uyvy(width: u32, height: u32, frame_100ns: i64) -> Self {
-        let compression = u32::from_le_bytes(*b"UYVY");
-        let stride = (width * 2 + 3) & !3;
-        let image = stride * height;
-        let mut format = vec![0u8; 88];
-        let bit_rate = (u64::from(image) * 8 * 10_000_000 / frame_100ns.max(1) as u64) as u32;
-        format[32..36].copy_from_slice(&bit_rate.to_le_bytes());
-        format[40..48].copy_from_slice(&frame_100ns.to_le_bytes());
-        let header = &mut format[48..88];
-        header[0..4].copy_from_slice(&40u32.to_le_bytes());
-        header[4..8].copy_from_slice(&width.to_le_bytes());
-        header[8..12].copy_from_slice(&height.to_le_bytes());
-        header[12..14].copy_from_slice(&1u16.to_le_bytes());
-        header[14..16].copy_from_slice(&16u16.to_le_bytes());
-        header[16..20].copy_from_slice(&compression.to_le_bytes());
-        header[20..24].copy_from_slice(&image.to_le_bytes());
-        Self {
-            major: MEDIATYPE_VIDEO,
-            sub: MEDIASUBTYPE_UYVY,
             fixed_size: true,
             temporal: false,
             sample_size: image,
