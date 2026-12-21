@@ -114,6 +114,7 @@ fn check_mixed_r5g6b5_clear(primary_r5g6b5: bool) {
     }
 }
 
+// spec: GFX-PASS-1
 #[test]
 fn mrt_clear_quantizes_r5g6b5_per_attachment_only() {
     check_mixed_r5g6b5_clear(false);

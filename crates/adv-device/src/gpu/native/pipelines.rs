@@ -59,6 +59,8 @@ const FIXED: &str = include_str!("../fixed.wgsl");
 struct Raster {
     topology: gpu::Topology,
     cull: gpu::Cull,
+    #[serde(default)]
+    opaque_colors: u8,
     color_blend: Option<gpu::Blend>,
     alpha_blend: Option<gpu::Blend>,
     depth: Option<gpu::Compare>,
@@ -66,11 +68,15 @@ struct Raster {
     stencil: Option<gpu::Stencil>,
     color_write: u8,
 }
-impl From<&DrawState> for Raster {
-    fn from(s: &DrawState) -> Self {
+impl Raster {
+    fn new(s: &DrawState, alpha: impl Iterator<Item = gpu::AlphaMode>) -> Self {
+        let opaque_colors = alpha.enumerate().fold(0, |mask, (slot, mode)| {
+            mask | (u8::from(mode == gpu::AlphaMode::Opaque) << slot)
+        });
         Self {
             topology: s.topology,
             cull: s.cull,
+            opaque_colors,
             color_blend: s.blend,
             alpha_blend: s.alpha_blend,
             depth: s.depth,
@@ -550,15 +556,15 @@ impl Pipelines {
         &mut self,
         device: &Device,
         state: &DrawState,
-        colors: &[Format],
+        colors: &[(Format, gpu::AlphaMode)],
         depth: Option<Format>,
         sampling: u8,
     ) -> Result<RenderPipeline, Error> {
-        let raster = Raster::from(state);
+        let raster = Raster::new(state, colors.iter().map(|c| c.1));
         let key = Key {
             kind: DrawKind::Fixed(sampling),
             raster,
-            colors: colors.iter().copied().collect(),
+            colors: colors.iter().map(|c| c.0).collect(),
             color_outputs: 1,
             depth,
             streams: arrayvec::ArrayVec::new(),
@@ -575,7 +581,7 @@ impl Pipelines {
             Recipe {
                 kind: Kind::Fixed(sampling),
                 raster,
-                colors: colors.iter().copied().map(format_code).collect(),
+                colors: colors.iter().map(|c| format_code(c.0)).collect(),
                 color_outputs: 1,
                 depth: depth.map(format_code),
             },
@@ -586,15 +592,15 @@ impl Pipelines {
         device: &Device,
         draw: &ProgrammableDraw,
         state: &DrawState,
-        colors: &[Format],
+        colors: &[(Format, gpu::AlphaMode)],
         depth: Option<Format>,
         sampling: &[u8],
     ) -> Result<RenderPipeline, Error> {
-        let raster = Raster::from(state);
+        let raster = Raster::new(state, colors.iter().map(|c| c.1));
         let key = Key {
             kind: DrawKind::Program(draw.program.id),
             raster,
-            colors: colors.iter().copied().collect(),
+            colors: colors.iter().map(|c| c.0).collect(),
             color_outputs: draw.program.color_outputs,
             depth,
             streams: draw
@@ -634,7 +640,7 @@ impl Pipelines {
                         .collect(),
                 },
                 raster,
-                colors: colors.iter().copied().map(format_code).collect(),
+                colors: colors.iter().map(|c| format_code(c.0)).collect(),
                 color_outputs: draw.program.color_outputs,
                 depth: depth.map(format_code),
             },
@@ -650,7 +656,7 @@ impl Pipelines {
         let mut state = DrawState::new(1, 1);
         let key = Key {
             kind: DrawKind::Blit(filter, sampling),
-            raster: Raster::from(&state),
+            raster: Raster::new(&state, std::iter::empty()),
             colors: [color].into_iter().collect(),
             color_outputs: 1,
             depth: None,
@@ -669,7 +675,7 @@ impl Pipelines {
             key,
             Recipe {
                 kind: Kind::Blit(filter, sampling),
-                raster: Raster::from(&state),
+                raster: Raster::new(&state, std::iter::empty()),
                 colors: vec![format_code(color)],
                 color_outputs: 1,
                 depth: None,
@@ -931,7 +937,7 @@ impl Gpu {
     ) -> Compiler {
         let recipe = prediction.map(|(target, state, _)| {
             let mut state = *state;
-            super::record::normalize(target, &mut state);
+            super::record::normalize(&mut state);
             Recipe {
                 kind: Kind::Program {
                     source: "".into(),
@@ -942,7 +948,7 @@ impl Gpu {
                         .map(|s| (s.stride, s.attributes.clone(), s.instance))
                         .collect(),
                 },
-                raster: Raster::from(&state),
+                raster: Raster::new(&state, target.colors().map(|image| image.alpha_mode())),
                 colors: target
                     .colors()
                     .map(|image| format_code(super::record::color_format(image)))
@@ -1221,9 +1227,10 @@ fn build(
                     .enumerate()
                     .map(|(slot, &f)| p::ColorTarget {
                         format: FORMATS[f as usize],
-                        blend: r
-                            .color_blend
-                            .map(|b| (blend(b), blend(r.alpha_blend.unwrap_or(b)))),
+                        blend: r.color_blend.map(|b| {
+                            let opaque = r.opaque_colors & (1 << slot) != 0;
+                            (blend(b, opaque), blend(r.alpha_blend.unwrap_or(b), opaque))
+                        }),
                         write_mask: if slot < 8 && recipe.color_outputs & (1 << slot) != 0 {
                             r.color_write
                         } else {
@@ -1283,8 +1290,12 @@ fn stencil(s: gpu::StencilFace) -> p::StencilFace {
         pass: op(s.pass),
     }
 }
-fn blend(b: gpu::Blend) -> p::BlendComponent {
+fn blend(b: gpu::Blend, opaque: bool) -> p::BlendComponent {
     let factor = |f| match f {
+        gpu::Factor::DestinationAlpha if opaque => p::Factor::One,
+        gpu::Factor::OneMinusDestinationAlpha | gpu::Factor::SourceAlphaSaturated if opaque => {
+            p::Factor::Zero
+        }
         gpu::Factor::Zero => p::Factor::Zero,
         gpu::Factor::One => p::Factor::One,
         gpu::Factor::SourceColor => p::Factor::Src,
@@ -1853,6 +1864,8 @@ mod tests {
     use super::*;
     use gpu::{ConstantBlock, ConstantSnapshot, VertexBytes, VertexStream};
 
+    const BGRA: &[(Format, gpu::AlphaMode)] = &[(Format::Bgra8Unorm, gpu::AlphaMode::Stored)];
+
     fn source(format: AttributeFormat) -> Arc<str> {
         format!(
             r#"
@@ -2038,7 +2051,7 @@ struct V {{ @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32> 
                             device,
                             &draw_clone,
                             &DrawState::new(1, 1),
-                            &[Format::Bgra8Unorm],
+                            BGRA,
                             None,
                             &sampling,
                         )
@@ -2156,14 +2169,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
                     .map(program_sampling_flags)
                     .collect();
                 let p = pipelines
-                    .programmable(
-                        device,
-                        &draw_clone,
-                        &state,
-                        &[Format::Bgra8Unorm],
-                        None,
-                        &sampling,
-                    )
+                    .programmable(device, &draw_clone, &state, BGRA, None, &sampling)
                     .unwrap();
                 tx.send(p).unwrap();
             });
@@ -2353,14 +2359,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
                 let sampling: arrayvec::ArrayVec<_, 20> =
                     draw.textures.iter().map(program_sampling_flags).collect();
                 pipelines
-                    .programmable(
-                        device,
-                        &draw,
-                        &DrawState::new(1, 1),
-                        &[Format::Bgra8Unorm],
-                        None,
-                        &sampling,
-                    )
+                    .programmable(device, &draw, &DrawState::new(1, 1), BGRA, None, &sampling)
                     .unwrap();
             });
         gpu.flush_pipeline_cache().unwrap();
@@ -2408,13 +2407,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
             background.resolve().as_ref().unwrap().as_ref().unwrap();
         });
         warmed
-            .fixed(
-                &gpu.device,
-                &DrawState::new(1, 1),
-                &[Format::Bgra8Unorm],
-                None,
-                0,
-            )
+            .fixed(&gpu.device, &DrawState::new(1, 1), BGRA, None, 0)
             .unwrap();
         worker.join().unwrap();
         assert!(task.ready().unwrap().as_ref().unwrap().is_ok());
@@ -2478,13 +2471,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
         assert_eq!(rejected.discarded, 1);
         assert!(rejected.jobs.lock().unwrap().is_empty());
         rejected
-            .fixed(
-                &gpu.device,
-                &DrawState::new(1, 1),
-                &[Format::Bgra8Unorm],
-                None,
-                0,
-            )
+            .fixed(&gpu.device, &DrawState::new(1, 1), BGRA, None, 0)
             .unwrap();
         rejected.flush().unwrap();
         drop(rejected);
@@ -2524,18 +2511,18 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
         };
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(1), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(1), BGRA, None, 0)
                 .unwrap(),
         );
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(2), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(2), BGRA, None, 0)
                 .unwrap(),
         );
         // Touch mask 1 so mask 2 becomes the least recently used entry.
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(1), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(1), BGRA, None, 0)
                 .unwrap(),
         );
         assert_eq!(pipelines.cache_hits, 1);
@@ -2544,7 +2531,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
         // Inserting a third variant evicts mask 2 from both `entries` and `jobs`.
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(4), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(4), BGRA, None, 0)
                 .unwrap(),
         );
         assert_eq!(pipelines.entries.len(), 2);
@@ -2555,13 +2542,13 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
         // finding a lingering job or entry.
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(1), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(1), BGRA, None, 0)
                 .unwrap(),
         );
         assert_eq!(pipelines.cache_hits, 2);
         drop(
             pipelines
-                .fixed(&gpu.device, &state_for(2), &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &state_for(2), BGRA, None, 0)
                 .unwrap(),
         );
         assert_eq!(pipelines.misses, 4);
@@ -2580,7 +2567,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
             draw_state.color_write = color_write;
             Recipe {
                 kind: Kind::Fixed(0),
-                raster: Raster::from(&draw_state),
+                raster: Raster::new(&draw_state, std::iter::once(gpu::AlphaMode::Stored)),
                 colors: vec![format_code(Format::Bgra8Unorm)],
                 color_outputs: 1,
                 depth: None,
@@ -2637,7 +2624,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
             let mut draw_state = DrawState::new(1, 1);
             draw_state.color_write = mask;
             pipelines
-                .fixed(&gpu.device, &draw_state, &[Format::Bgra8Unorm], None, 0)
+                .fixed(&gpu.device, &draw_state, BGRA, None, 0)
                 .unwrap();
         }
         // Periodic saves remain queued behind the debounce window during the burst.

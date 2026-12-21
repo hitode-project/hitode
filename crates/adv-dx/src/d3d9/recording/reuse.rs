@@ -77,7 +77,7 @@ fn signature(
             }
         }
     }
-    if d.secondary_render_targets[0].is_some() {
+    if d.secondary_render_target.is_some() {
         return Err(INVALID);
     }
     let target = targets::draw_target_of(env, d)?;

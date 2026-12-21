@@ -932,3 +932,18 @@ fn watchdog_exhaustion_cannot_turn_a_skipped_output_into_a_write() {
     integers[1][0] = 1;
     assert_eq!(ps.active_color_outputs(3, &[0; 16], &integers), None);
 }
+
+// spec: GFX-SHADER-3
+#[test]
+fn consecutive_loops_share_an_additive_watchdog_budget() {
+    let mut body = Vec::new();
+    for dest in [dst(0, 0), dst(0, 1), dst(8, 0)] {
+        body.extend(instruction(Opcode::Rep, &[src(7, 0)]));
+        body.extend(instruction(Opcode::Mov, &[dest, src(2, 0)]));
+        body.extend(instruction(Opcode::EndRep, &[]));
+    }
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut ints = [[0; 4]; 16];
+    ints[0][0] = 40;
+    assert_eq!(ps.active_color_outputs(1, &[0; 16], &ints), Some(1));
+}

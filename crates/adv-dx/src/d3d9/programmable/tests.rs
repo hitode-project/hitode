@@ -1,3 +1,4 @@
+use super::super::stretch::tests::Fixture;
 use super::*;
 use adv_cpu::backend::Guest;
 use adv_device::gpu::*;
@@ -393,7 +394,6 @@ fn fixed_completion_unlit_pipeline_identity() {
 // spec: GFX-INPUT-7
 #[test]
 fn d3d9_package_d_instanced_offsets_match_two_draws() {
-    use crate::d3d9::stretch::tests::Fixture;
     for native in [false, true] {
         let mut f = Fixture::with_native(adv_machine::ObjectLimits::default(), native);
         let output = f.packet(0u32);
@@ -601,7 +601,7 @@ fn d3d9_package_d_instanced_offsets_match_two_draws() {
 fn d3d9_package_d_instancing_fixed_and_fvf_match_pixels() {
     for programmable in [false, true] {
         for fvf in [false, true] {
-            let mut f = crate::d3d9::stretch::tests::Fixture::new();
+            let mut f = Fixture::new();
             let output = f.packet(0u32);
             if programmable {
                 let tokens = f.packet([
@@ -852,28 +852,68 @@ fn fvf_declaration_maps_blend_and_psize_inputs() {
     );
 }
 
-// spec: GFX-SHADER-3
+fn mrt_fixture() -> Option<Fixture> {
+    let f = Fixture::new();
+    f.m.ext.get::<State>().gpu.as_ref()?;
+    Some(f)
+}
+
+const BOTH_COLORS: [u32; 8] = [
+    0xffff_0200,
+    0x0200_0001,
+    0x800f_0800,
+    0xa0e4_0000, // mov oC0, c0
+    0x0200_0001,
+    0x800f_0801,
+    0xa0e4_0001, // mov oC1, c1
+    0x0000_ffff,
+];
+const FIRST_COLOR: [u32; 5] = [
+    0xffff_0200,
+    0x0200_0001,
+    0x800f_0800,
+    0xa0e4_0000,
+    0x0000_ffff,
+];
+
+fn mrt_shader(f: &mut Fixture, words: impl bytemuck::Pod) -> u32 {
+    let data = f.packet(words);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[f.device, data, out],
+    );
+    f.m.cpu.read_u32(out).unwrap()
+}
+
+fn mrt_quad(f: &mut Fixture, w: u32, h: u32) -> u32 {
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 7, 0]); // ZENABLE
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 22, 1]); // CULL_NONE
+    f.okay("IDirect3DDevice9::SetFVF", &[f.device, 0x04]); // XYZRHW
+    f.packet([
+        [0.0, 0.0, 0.5, 1.0],
+        [w as f32, 0.0, 0.5, 1.0],
+        [0.0, h as f32, 0.5, 1.0],
+        [w as f32, h as f32, 0.5, 1.0],
+    ])
+}
+
+// spec: GFX-CAP-1, GFX-CAP-3
 #[test]
-fn mrt_binds_clears_and_writes_secondary_target_independently() {
-    let mut f = super::super::stretch::tests::Fixture::new();
-    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
-        return;
-    };
-    let (w, h) = (f.image(f.back).width(), f.image(f.back).height());
+fn mrt_caps_and_secondary_binding_lifetime() {
+    let Some(mut f) = mrt_fixture() else { return };
+    let (w, h) = (8, 8);
     let rt0 = f.render_target(w, h, 21);
     let rt1 = f.render_target(w, h, 21);
-
-    // NumSimultaneousRTs is 2.
     let caps_out = f.packet([0u32; 80]);
     f.okay("IDirect3DDevice9::GetDeviceCaps", &[f.device, caps_out]);
     let caps = GuestPtr::<adv_abi::types::D3DCAPS9>::new(caps_out)
         .read(&f.m.cpu)
         .unwrap();
     assert_eq!(caps.NumSimultaneousRTs, 2);
+    assert_eq!(caps.PrimitiveMiscCaps & 0xc0000, 0xc0000);
 
-    let status = |f: &mut super::super::stretch::tests::Fixture, method: &str, args: &[u32]| match f
-        .call(method, args)
-    {
+    let status = |f: &mut Fixture, method: &str, args: &[u32]| match f.call(method, args) {
         Outcome::Return(code) => code,
         _ => panic!("unexpected outcome from {method}"),
     };
@@ -906,69 +946,27 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
     assert_eq!(f.m.cpu.read_u32(out).unwrap(), rt1);
     assert_eq!(status(&mut f, "IDirect3DSurface9::Release", &[rt1]), 1);
 
-    // Build ps_2_0 writing oC0 = c0 (red) and oC1 = c1 (green).
-    let ps_mrt_words: [u32; 8] = [
-        0xffff_0200,
-        0x0200_0001, // mov oC0, c0
-        0x800f_0800,
-        0xa0e4_0000,
-        0x0200_0001, // mov oC1, c1
-        0x800f_0801,
-        0xa0e4_0001,
-        0x0000_ffff,
-    ];
-    let ps_mrt_data = f.packet(ps_mrt_words);
-    f.okay(
-        "IDirect3DDevice9::CreatePixelShader",
-        &[f.device, ps_mrt_data, out],
+    // Unbinding slot 1 restores D3DERR_NOTFOUND.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
+        resources::NOT_FOUND
     );
-    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+}
 
-    // Build ps_2_0 writing only oC0 = c0 (blue).
-    let ps_single_words: [u32; 5] = [
-        0xffff_0200,
-        0x0200_0001, // mov oC0, c0
-        0x800f_0800,
-        0xa0e4_0000,
-        0x0000_ffff,
-    ];
-    let ps_single_data = f.packet(ps_single_words);
-    f.okay(
-        "IDirect3DDevice9::CreatePixelShader",
-        &[f.device, ps_single_data, out],
-    );
-    let ps_single = f.m.cpu.read_u32(out).unwrap();
-
-    // Clear both targets to black in one pass.
+// spec: GFX-SHADER-3, GFX-PASS-1
+#[test]
+fn mrt_draw_preserves_unwritten_targets_and_clear_updates_both() {
+    let Some(mut f) = mrt_fixture() else { return };
+    let (w, h) = (8, 8);
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 1, rt1]);
+    let ps_mrt = mrt_shader(&mut f, BOTH_COLORS);
+    let ps_single = mrt_shader(&mut f, FIRST_COLOR);
     f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
-    f.okay(
-        "IDirect3DDevice9::Clear",
-        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
-    );
-
-    // Draw fullscreen quad using ps_mrt: c0 = red, c1 = green.
-    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 7, 0]); // ZENABLE = FALSE
-    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 22, 1]); // CULLMODE = NONE
-    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 27, 0]); // ALPHABLENDENABLE = FALSE
-    f.okay("IDirect3DDevice9::SetFVF", &[f.device, 0x04]); // D3DFVF_XYZRHW
-    let verts = f.packet([
-        0.0f32.to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        0.0f32.to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-    ]);
+    let verts = mrt_quad(&mut f, w, h);
     let c0_red = f.packet([1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]);
     let c1_green = f.packet([0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
     let c0_blue = f.packet([0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
@@ -1016,32 +1014,61 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
         "rt1 must stay green when shader only writes oC0"
     );
 
-    // ps_3_0: if b0 write only oC1 (red), else write only oC0 (green).
-    // Use the same shader with both values: this also exercises the program cache.
-    let conditional = f.packet([
-        0xffff0300u32,
-        0x01000028,
-        0xe0e40800,
-        0x02000001,
-        0x800f0801,
-        0xa0e40000,
-        0x0000002a,
-        0x02000001,
-        0x800f0800,
-        0xa0e40001,
-        0x0000002b,
-        0x0000ffff,
-    ]);
+    // Clear(D3DCLEAR_TARGET) clears both rt0 and rt1 to black.
     f.okay(
-        "IDirect3DDevice9::CreatePixelShader",
-        &[dev, conditional, out],
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
     );
-    let conditional = f.m.cpu.read_u32(out).unwrap();
-    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, conditional]);
+    assert_eq!(&f.pixels(&img0)[0..4], &[0, 0, 0, 255], "rt0 cleared");
+    assert_eq!(&f.pixels(&img1)[0..4], &[0, 0, 0, 255], "rt1 cleared");
+    f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn mrt_guarded_outputs_preserve_color_and_still_write_depth() {
+    let Some(mut f) = mrt_fixture() else { return };
+    let (w, h) = (8, 8);
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 1, rt1]);
+    let dev = f.device;
+    let img0 = f.image(rt0);
+    let img1 = f.image(rt1);
+    let ps_single = mrt_shader(&mut f, FIRST_COLOR);
+    let verts = mrt_quad(&mut f, w, h);
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff00_00ff, 1f32.to_bits(), 0],
+    );
+    let colors = f.packet([[1.0f32, 0., 0., 1.], [0., 1., 0., 1.]]);
     f.okay(
         "IDirect3DDevice9::SetPixelShaderConstantF",
-        &[dev, 0, c0_red, 1],
+        &[dev, 0, colors, 2],
     );
+    let c0_blue = f.packet([0.0f32, 0., 1., 1.]);
+    // ps_3_0: if b0 write only oC1 (red), else write only oC0 (green).
+    // Use the same shader with both values: this also exercises the program cache.
+    let conditional = mrt_shader(
+        &mut f,
+        [
+            0xffff0300u32,
+            0x01000028,
+            0xe0e40800,
+            0x02000001,
+            0x800f0801,
+            0xa0e40000,
+            0x0000002a,
+            0x02000001,
+            0x800f0800,
+            0xa0e40001,
+            0x0000002b,
+            0x0000ffff,
+        ],
+    );
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, conditional]);
     for (b, expected0, expected1) in [
         (1u32, [255, 0, 0, 255], [0, 0, 255, 255]),
         (0, [0, 255, 0, 255], [0, 0, 255, 255]),
@@ -1055,7 +1082,11 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
         f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
         for (img, expected) in [(&img0, expected0), (&img1, expected1)] {
             assert!(
-                f.pixels(img).chunks_exact(4).all(|p| p == expected),
+                f.pixels(img)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == expected),
                 "if b0={b}: incorrect attachment"
             );
         }
@@ -1063,21 +1094,22 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
 
     // A shader with no active color outputs still runs. With b0 false it
     // leaves both attachments unchanged; a true draw with both bound writes both.
-    let both = f.packet([
-        0xffff0300u32,
-        0x01000028,
-        0xe0e40800,
-        0x02000001,
-        0x800f0800,
-        0xa0e40000,
-        0x02000001,
-        0x800f0801,
-        0xa0e40001,
-        0x0000002b,
-        0x0000ffff,
-    ]);
-    f.okay("IDirect3DDevice9::CreatePixelShader", &[dev, both, out]);
-    let both = f.m.cpu.read_u32(out).unwrap();
+    let both = mrt_shader(
+        &mut f,
+        [
+            0xffff0300u32,
+            0x01000028,
+            0xe0e40800,
+            0x02000001,
+            0x800f0800,
+            0xa0e40000,
+            0x02000001,
+            0x800f0801,
+            0xa0e40001,
+            0x0000002b,
+            0x0000ffff,
+        ],
+    );
     f.okay("IDirect3DDevice9::SetPixelShader", &[dev, both]);
     for (b, expected0, expected1) in [
         (0u32, [0, 255, 0, 255], [0, 0, 255, 255]),
@@ -1091,7 +1123,11 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
         f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
         for (img, expected) in [(&img0, expected0), (&img1, expected1)] {
             assert!(
-                f.pixels(img).chunks_exact(4).all(|p| p == expected),
+                f.pixels(img)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == expected),
                 "both guarded, b0={b}"
             );
         }
@@ -1142,29 +1178,50 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
     );
     assert_eq!(&f.pixels(&img1)[..4], &[0, 255, 0, 255]);
 
-    // Clear(D3DCLEAR_TARGET) clears both rt0 and rt1 to black.
-    f.okay(
-        "IDirect3DDevice9::Clear",
-        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
-    );
-    assert_eq!(&f.pixels(&img0)[0..4], &[0, 0, 0, 255], "rt0 cleared");
-    assert_eq!(&f.pixels(&img1)[0..4], &[0, 0, 0, 255], "rt1 cleared");
-    f.okay("IDirect3DDevice9::EndScene", &[f.device]);
-
-    // Unbinding slot 1 restores D3DERR_NOTFOUND.
-    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
-    assert_eq!(
-        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
-        resources::NOT_FOUND
-    );
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
 }
 
+// spec: GFX-CAP-1, GFX-FIXED-2
+#[test]
+fn mrt_blends_with_each_targets_destination_alpha() {
+    let Some(mut f) = mrt_fixture() else { return };
+    let dev = f.device;
+    let opaque = f.render_target(8, 8, 22);
+    let stored = f.render_target(8, 8, 21);
+    let shader = mrt_shader(&mut f, BOTH_COLORS);
+    let verts = mrt_quad(&mut f, 8, 8);
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, shader]);
+    let white = f.packet([1.0f32; 8]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 0, white, 2],
+    );
+    // Blend white with DESTALPHA and ZERO. Swapping the two BGRA8
+    // attachments must also change which slot treats alpha as one.
+    for (state, value) in [(27, 1), (19, 7), (20, 1)] {
+        f.okay("IDirect3DDevice9::SetRenderState", &[dev, state, value]);
+    }
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    for (first, second) in [(opaque, stored), (stored, opaque)] {
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, first]);
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, second]);
+        f.okay(
+            "IDirect3DDevice9::Clear",
+            &[dev, 0, 0, 1, 0x4000_0000, 1f32.to_bits(), 0],
+        );
+        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+        for (rt, expected) in [(opaque, 255), (stored, 64)] {
+            let image = f.image(rt);
+            assert_eq!(&f.pixels(&image)[..3], &[expected; 3]);
+        }
+    }
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
+}
+
+// spec: GFX-CAP-1
 #[test]
 fn mrt_viewport_follows_primary_during_size_transition() {
-    let mut f = super::super::stretch::tests::Fixture::new();
-    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
-        return;
-    };
+    let Some(mut f) = mrt_fixture() else { return };
     let dev = f.device;
     let rt0_big = f.render_target(16, 16, 21);
     let rt1_big = f.render_target(16, 16, 21);
@@ -1190,12 +1247,10 @@ fn mrt_viewport_follows_primary_during_size_transition() {
     );
 }
 
+// spec: GFX-CAP-1
 #[test]
 fn mrt_rejects_aliased_render_target_storage() {
-    let mut f = super::super::stretch::tests::Fixture::new();
-    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
-        return;
-    };
+    let Some(mut f) = mrt_fixture() else { return };
     let dev = f.device;
     let rt = f.render_target(8, 8, 21);
     f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt]);
@@ -1210,12 +1265,10 @@ fn mrt_rejects_aliased_render_target_storage() {
     assert_eq!(code, INVALID);
 }
 
+// spec: GFX-REC-10
 #[test]
 fn mrt_readback_invalidates_secondary_target_cache() {
-    let mut f = super::super::stretch::tests::Fixture::new();
-    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
-        return;
-    };
+    let Some(mut f) = mrt_fixture() else { return };
     let dev = f.device;
     let (w, h) = (8u32, 8u32);
     let rt0 = f.render_target(w, h, 21);
@@ -1227,7 +1280,7 @@ fn mrt_readback_invalidates_secondary_target_cache() {
     );
     let sysmem = f.m.cpu.read_u32(out).unwrap();
     let locked = f.packet([0u32; 2]);
-    let read_sysmem_first_pixel = |f: &mut super::super::stretch::tests::Fixture| -> [u8; 4] {
+    let read_sysmem_first_pixel = |f: &mut Fixture| -> [u8; 4] {
         f.okay("IDirect3DDevice9::GetRenderTargetData", &[dev, rt1, sysmem]);
         f.okay("IDirect3DSurface9::LockRect", &[sysmem, locked, 0, 0]);
         let bits = f.m.cpu.read_u32(locked + 4).unwrap();
@@ -1247,21 +1300,7 @@ fn mrt_readback_invalidates_secondary_target_cache() {
     assert_eq!(read_sysmem_first_pixel(&mut f), [0, 0, 255, 255]);
 
     // Draw with ps_2_0 writing oC0 = blue, oC1 = green.
-    let ps_mrt_data = f.packet([
-        0xffff_0200u32,
-        0x0200_0001,
-        0x800f_0800,
-        0xa0e4_0000,
-        0x0200_0001,
-        0x800f_0801,
-        0xa0e4_0001,
-        0x0000_ffff,
-    ]);
-    f.okay(
-        "IDirect3DDevice9::CreatePixelShader",
-        &[dev, ps_mrt_data, out],
-    );
-    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+    let ps_mrt = mrt_shader(&mut f, BOTH_COLORS);
     f.okay("IDirect3DDevice9::SetPixelShader", &[dev, ps_mrt]);
     let c0_blue = f.packet([0u32, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
     let c1_green = f.packet([0u32, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
@@ -1273,27 +1312,7 @@ fn mrt_readback_invalidates_secondary_target_cache() {
         "IDirect3DDevice9::SetPixelShaderConstantF",
         &[dev, 1, c1_green, 1],
     );
-    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 7, 0]);
-    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 22, 1]);
-    f.okay("IDirect3DDevice9::SetFVF", &[dev, 0x04]);
-    let verts = f.packet([
-        0.0f32.to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        0.0f32.to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-    ]);
+    let verts = mrt_quad(&mut f, w, h);
     f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
     assert_eq!(read_sysmem_first_pixel(&mut f), [0, 255, 0, 255]);
 
@@ -1306,35 +1325,18 @@ fn mrt_readback_invalidates_secondary_target_cache() {
     f.okay("IDirect3DDevice9::EndScene", &[dev]);
 }
 
+// spec: GFX-FIXED-2
 #[test]
 fn mrt_srgb_write_enable_encodes_both_targets() {
-    let mut f = super::super::stretch::tests::Fixture::new();
-    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
-        return;
-    };
+    let Some(mut f) = mrt_fixture() else { return };
     let dev = f.device;
     let (w, h) = (8u32, 8u32);
     let rt0 = f.render_target(w, h, 21);
     let rt1 = f.render_target(w, h, 21);
-    let out = f.packet(0u32);
     f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0]);
     f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1]);
 
-    let ps_mrt_data = f.packet([
-        0xffff_0200u32,
-        0x0200_0001,
-        0x800f_0800,
-        0xa0e4_0000,
-        0x0200_0001,
-        0x800f_0801,
-        0xa0e4_0001,
-        0x0000_ffff,
-    ]);
-    f.okay(
-        "IDirect3DDevice9::CreatePixelShader",
-        &[dev, ps_mrt_data, out],
-    );
-    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+    let ps_mrt = mrt_shader(&mut f, BOTH_COLORS);
     f.okay("IDirect3DDevice9::SetPixelShader", &[dev, ps_mrt]);
     let linear_quarter = f.packet([
         0.25f32.to_bits(),
@@ -1350,28 +1352,8 @@ fn mrt_srgb_write_enable_encodes_both_targets() {
         "IDirect3DDevice9::SetPixelShaderConstantF",
         &[dev, 1, linear_quarter, 1],
     );
-    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 7, 0]);
-    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 22, 1]);
     f.okay("IDirect3DDevice9::SetRenderState", &[dev, 194, 1]); // D3DRS_SRGBWRITEENABLE = TRUE
-    f.okay("IDirect3DDevice9::SetFVF", &[dev, 0x04]);
-    let verts = f.packet([
-        0.0f32.to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        0.0f32.to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        0.0f32.to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-        (w as f32).to_bits(),
-        (h as f32).to_bits(),
-        0.5f32.to_bits(),
-        1.0f32.to_bits(),
-    ]);
+    let verts = mrt_quad(&mut f, w, h);
     f.okay("IDirect3DDevice9::BeginScene", &[dev]);
     f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
     f.okay("IDirect3DDevice9::EndScene", &[dev]);

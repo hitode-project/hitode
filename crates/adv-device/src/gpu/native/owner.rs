@@ -1065,7 +1065,7 @@ impl State {
                     .map(|(view, image)| {
                         let mut load = plan.color.0;
                         if let Load::Clear(color) = &mut load {
-                            if image.texel_format() == crate::gpu::TexelFormat::B5g6r5 {
+                            if view.format() == adv_gpu::Format::B5g6r5Unorm {
                                 let quantize = |value: f64, shift: u32, max: f64| {
                                     let channel = (value.clamp(0., 1.) * 255.).round() as u8;
                                     f64::from(channel >> shift) / max

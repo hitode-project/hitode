@@ -933,7 +933,13 @@ pub(super) mod tests {
             .worker
             .inspect_pipelines(gpu.facade_id, move |pipelines, device| {
                 let p = pipelines
-                    .fixed(device, &state, &[adv_gpu::Format::Bgra8Unorm], None, flags)
+                    .fixed(
+                        device,
+                        &state,
+                        &[(adv_gpu::Format::Bgra8Unorm, gpu::AlphaMode::Stored)],
+                        None,
+                        flags,
+                    )
                     .unwrap();
                 tx.send(p).unwrap();
             });

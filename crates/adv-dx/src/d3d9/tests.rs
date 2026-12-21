@@ -180,7 +180,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             queries: queries::DeviceState::default(),
             depth_stencil: None,
             render_target: None,
-            secondary_render_targets: [None; 3],
+            secondary_render_target: None,
             implicit_declarations: BTreeMap::new(),
             hot: Rc::clone(&hot),
             recording: None,

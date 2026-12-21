@@ -549,10 +549,10 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 ### GFX-CAP-1 Honest capabilities
 
-**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly rather than succeed without drawing.
+**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly. D3D9 MUST report two simultaneous render targets with independent bit depths and post-pixel-shader blending.
 **Verification**: Test
 
-For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation.
+For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation. D3D9 draws and clears require equally sized, distinct color targets. The viewport follows slot 0, and unbinding slots 2 and 3 is a no-op. Blending MUST use each target’s destination alpha, treating opaque formats as alpha one.
 
 ### GFX-CAP-2 Shader versions
 
@@ -561,7 +561,7 @@ For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on p
 
 ### GFX-CAP-3 Excluded resources
 
-**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. Cube textures, volume textures, additional swap chains, extra MRTs, and software-VP large constants MUST NOT be advertised as implemented by that front.
+**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, additional swap chains, slots beyond the second render target, or software-VP large constants.
 **Verification**: Test
 
 ### GFX-CAP-4 Direct3D 11 capability derivation

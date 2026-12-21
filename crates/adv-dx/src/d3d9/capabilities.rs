@@ -352,6 +352,9 @@ fn check_conversion(
         UNAVAILABLE
     }
 }
+// D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS and D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING.
+pub(super) const MRT_CAPS: u32 = 0x40000 | 0x80000;
+
 pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
     let g = env.ext.get::<State>().gpu.as_ref().ok_or(UNAVAILABLE)?;
     g.check().map_err(|_| DEVICE_LOST)?;
@@ -374,7 +377,7 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
         Caps2: 0x20000000,                 // dynamic textures
         PresentationIntervals: 0x80000001, // IMMEDIATE and ONE (DEFAULT also paces).
         DevCaps: 0x40 | 0x200 | 0x400 | 0x800,
-        PrimitiveMiscCaps: 0x10 | 0x20 | 0x40 | 0x80 | 0x800 | 0x20000,
+        PrimitiveMiscCaps: 0x10 | 0x20 | 0x40 | 0x80 | 0x800 | 0x20000 | MRT_CAPS,
         RasterCaps: 0x01000010,
         ZCmpCaps: 0xff,
         StencilCaps: 0x1ff,

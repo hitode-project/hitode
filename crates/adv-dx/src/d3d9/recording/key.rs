@@ -149,7 +149,8 @@ pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 4
             .map(|id| content(env, id, None, 0)),
         depth.as_ref().map(|r| r.content(None, 1)),
         depth.as_ref().map(|r| r.content(None, 2)),
-        d.secondary_render_targets[0].map(|id| content(env, id, None, 0)),
+        d.secondary_render_target
+            .map(|id| content(env, id, None, 0)),
     ]
 }
 
@@ -157,7 +158,7 @@ fn binding_signature(d: &Device) -> BindingSignature {
     let hot = d.hot.borrow();
     BindingSignature {
         color: d.render_target.or(d.back_buffer),
-        color1: d.secondary_render_targets[0],
+        color1: d.secondary_render_target,
         depth: d.depth_stencil,
         target_version: hot.target_version,
         texture_version: hot.versions[12],

@@ -1474,8 +1474,10 @@ impl WorkerState {
             return Ok(());
         }
         self.select(facade, target);
-        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
-            target.colors().map(color_format).collect();
+        let colors: arrayvec::ArrayVec<_, { adv_gpu::pipeline::MAX_COLOR_TARGETS }> = target
+            .colors()
+            .map(|i| (color_format(i), i.alpha_mode()))
+            .collect();
         let depth = target
             .depth
             .as_ref()
@@ -1641,8 +1643,10 @@ impl WorkerState {
             .depth
             .as_ref()
             .map(|d| backing::depth_format(d.format()));
-        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
-            target.colors().map(color_format).collect();
+        let colors: arrayvec::ArrayVec<_, { adv_gpu::pipeline::MAX_COLOR_TARGETS }> = target
+            .colors()
+            .map(|i| (color_format(i), i.alpha_mode()))
+            .collect();
         let pipelines = &mut self.facades.get_mut(&facade).unwrap().pipelines;
         let pipeline =
             pipelines.programmable(&self.device, draw, state, &colors, depth, &sampling)?;
@@ -2307,7 +2311,7 @@ impl Gpu {
         if image.is_some_and(|image| target.colors().any(|c| image.shares_storage(c))) {
             return Err(invalid("render target cannot sample itself"));
         }
-        normalize(target, &mut state);
+        normalize(&mut state);
         let inclusive = gpu::line::prepare(vertices, image, &state)?;
         let clips = Clips::from_slice(clips, self.clip);
         let clip_count = clips.areas(target, &state, None).as_slice().len() as u64;
@@ -2488,7 +2492,7 @@ impl Gpu {
             }
         }
         let mut state = *state;
-        normalize(target, &mut state);
+        normalize(&mut state);
         let clips = Clips::from_slice(clips, self.clip);
         let clip_count = clips.areas(target, &state, None).as_slice().len() as u64;
         if clip_count == 0 {
@@ -3052,23 +3056,10 @@ fn validate_state(target: &Target, state: &DrawState) -> Result<(), Error> {
     }
     Ok(())
 }
-pub(super) fn normalize(target: &Target, state: &mut DrawState) {
+pub(super) fn normalize(state: &mut DrawState) {
     if let Some(s) = &mut state.stencil {
         s.read_mask &= 255;
         s.write_mask &= 255;
-    }
-    if target.image.alpha_mode() == gpu::AlphaMode::Opaque
-        && let Some(blend) = &mut state.blend
-    {
-        let factor = |f| match f {
-            gpu::Factor::DestinationAlpha => gpu::Factor::One,
-            gpu::Factor::OneMinusDestinationAlpha | gpu::Factor::SourceAlphaSaturated => {
-                gpu::Factor::Zero
-            }
-            f => f,
-        };
-        blend.source = factor(blend.source);
-        blend.destination = factor(blend.destination);
     }
 }
 fn draw_area(target: &Target, state: &DrawState, clip: Option<Rect>) -> adv_gpu::Rect {
@@ -4524,6 +4515,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         );
     }
 
+    // spec: GFX-PASS-1, GFX-SHADER-3
     #[test]
     fn mrt_fixed_opaque_quad_preserves_secondary_target() {
         let Some(mut gpu) = executor() else { return };
@@ -4541,6 +4533,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         assert_eq!(read(&mut gpu, &rt1.image), [0, 255, 0, 255].repeat(16));
     }
 
+    // spec: GFX-CAP-1
     #[test]
     fn target_with_extra_colors_rejects_aliased_storage() {
         let Some(gpu) = executor() else { return };

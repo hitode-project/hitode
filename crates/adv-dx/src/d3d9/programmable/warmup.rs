@@ -53,7 +53,7 @@ fn schedule(
     let Ok(color) = color_features(
         stages[1].as_ref().map(|s| s.0.as_ref()),
         &hot.shaders.pixel_constants,
-        d.secondary_render_targets[0].is_some(),
+        d.secondary_render_target.is_some(),
     ) else {
         return;
     };

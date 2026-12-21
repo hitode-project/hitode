@@ -52,7 +52,7 @@ pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
         return Err(INVALID);
     };
     let target = target_surface(env, r)?;
-    let Some(secondary_id) = d.secondary_render_targets[0] else {
+    let Some(secondary_id) = d.secondary_render_target else {
         return Ok(target);
     };
     let Some(Payload::Resource(sr)) = com(env).get_identity(&env.sys.objects, secondary_id) else {
@@ -92,16 +92,11 @@ pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
 
 pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {
     let (old, secondary) = match com(env).get_identity_mut(&mut env.sys.objects, device) {
-        Some(Payload::Device(d)) => (
-            d.render_target.take(),
-            std::mem::take(&mut d.secondary_render_targets),
-        ),
-        _ => (None, [None; 3]),
+        Some(Payload::Device(d)) => (d.render_target.take(), d.secondary_render_target.take()),
+        _ => (None, None),
     };
     release_binding(env, old);
-    for binding in secondary {
-        release_binding(env, binding);
-    }
+    release_binding(env, secondary);
     refresh_hot_id(env, device);
 }
 
@@ -237,7 +232,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
         return if surface.is_null() { 0 } else { INVALID };
     }
     if index == 1 {
-        let old = d.secondary_render_targets[0];
+        let old = d.secondary_render_target;
         let device_id = com(env)
             .identity::<Payload>(&env.sys.objects, this.addr())
             .unwrap();
@@ -259,7 +254,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
             if let Some(Payload::Device(d)) =
                 com(env).get_identity_mut(&mut env.sys.objects, device_id)
             {
-                d.secondary_render_targets[0] = new;
+                d.secondary_render_target = new;
                 d.hot.borrow_mut().target_version += 1;
             }
             release_binding(env, old);
@@ -321,9 +316,9 @@ pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: Gue
         let Some(d) = device(env, this.addr()) else {
             return INVALID;
         };
-        match d.secondary_render_targets[(index - 1) as usize] {
-            Some(id) => id,
-            None => return resources::NOT_FOUND,
+        match (index, d.secondary_render_target) {
+            (1, Some(id)) => id,
+            _ => return resources::NOT_FOUND,
         }
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {

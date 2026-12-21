@@ -173,8 +173,8 @@ struct Device {
     depth_stencil: Option<Id>,
     /// Borrowed surface identity; its controlling resource has one internal ref.
     render_target: Option<Id>,
-    /// Borrowed secondary render-target bindings for slots 1..=3.
-    secondary_render_targets: [Option<Id>; 3],
+    /// Slot 1 retains its controlling resource just like slot 0.
+    secondary_render_target: Option<Id>,
     /// Declarations GetVertexDeclaration made for FVFs, internally retained.
     implicit_declarations: BTreeMap<u32, Id>,
     hot: Rc<RefCell<HotDevice>>,
@@ -822,9 +822,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         }
         (provider.device_released)(env, device.pointer);
         targets::release_binding(env, device.render_target);
-        for binding in device.secondary_render_targets {
-            targets::release_binding(env, binding);
-        }
+        targets::release_binding(env, device.secondary_render_target);
         targets::release_binding(env, device.depth_stencil);
         let (buffers, shaders, texture) = {
             let mut hot = device.hot.borrow_mut();
@@ -1448,7 +1446,7 @@ fn create_device_from(
         queries: queries::DeviceState::default(),
         depth_stencil: None,
         render_target: None,
-        secondary_render_targets: [None; 3],
+        secondary_render_target: None,
         implicit_declarations: BTreeMap::new(),
         hot: Rc::clone(&hot),
         recording: None,

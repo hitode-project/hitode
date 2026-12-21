@@ -72,25 +72,8 @@ impl Shader {
                 _ => {}
             }
         }
-        // The shader lowerer has a shared iteration watchdog. A later
-        // positive-count loop might not execute after an earlier loop uses
-        // up that budget. A conservative whole-program bound: successive
-        // loops add, nested loops multiply, and each static call site can
-        // at most double the expanded program outside of loop repetition.
-        let budget_safe = self
-            .instructions
-            .iter()
-            .try_fold(1usize, |bound, ins| {
-                let factor = match ins.opcode {
-                    Opcode::Rep | Opcode::Loop => 1 + trip_count(ins, &ints)?.max(0) as usize,
-                    Opcode::Call | Opcode::CallNz => 2,
-                    _ => return Some(bound),
-                };
-                bound
-                    .checked_mul(factor)
-                    .filter(|n| *n < MAX_EXECUTION_STEPS)
-            })
-            .is_some();
+        let budget_safe = iteration_bound(&self.instructions, flow, &ints, 0, &mut HashMap::new())
+            < MAX_EXECUTION_STEPS;
         let mut paths = Paths {
             code: &self.instructions,
             flow,
@@ -123,6 +106,56 @@ fn trip_count(ins: &Instruction, ints: &[[i32; 4]; 16]) -> Option<i32> {
     let s = ins.sources.last()?;
     (s.register.kind == RegisterKind::Int && s.relative.is_none())
         .then(|| ints[s.register.index as usize][s.swizzle[0] as usize])
+}
+// The watchdog counts each loop iteration, including the enclosing loops.
+// Sum successive loops and charge each call site its callee's bound. The
+// parser has already checked nesting and excluded recursive calls.
+fn iteration_bound(
+    code: &[Instruction],
+    flow: &[Flow],
+    ints: &[[i32; 4]; 16],
+    entry: usize,
+    calls: &mut HashMap<usize, usize>,
+) -> usize {
+    let mut total = 0usize;
+    let mut weight = 1usize;
+    let mut parents = smallvec::SmallVec::<[usize; 4]>::new();
+    for (pc, ins) in code.iter().enumerate().skip(entry) {
+        use Opcode::*;
+        match ins.opcode {
+            If | Ifc => parents.push(weight),
+            Rep | Loop => {
+                let Some(count) = trip_count(ins, ints) else {
+                    return MAX_EXECUTION_STEPS;
+                };
+                parents.push(weight);
+                weight = weight.saturating_mul(count.max(0) as usize);
+                total = total.saturating_add(weight);
+            }
+            EndRep | EndLoop | EndIf => {
+                let Some(parent) = parents.pop() else {
+                    return MAX_EXECUTION_STEPS;
+                };
+                weight = parent;
+            }
+            Call | CallNz => {
+                let target = flow[pc].target + 1;
+                let cost = if let Some(&cost) = calls.get(&target) {
+                    cost
+                } else {
+                    let cost = iteration_bound(code, flow, ints, target, calls);
+                    calls.insert(target, cost);
+                    cost
+                };
+                total = total.saturating_add(weight.saturating_mul(cost));
+            }
+            // A conditional return cannot bound the remaining iterations.
+            Ret if !parents.is_empty() => return MAX_EXECUTION_STEPS,
+            Ret | Label => break,
+            _ => {}
+        }
+    }
+    total.min(MAX_EXECUTION_STEPS)
 }
 impl Paths<'_> {
     fn condition(&self, s: &Source) -> Option<bool> {
