@@ -28,6 +28,7 @@ pub(super) fn parse(tokens: &[u32]) -> Result<Shader, Error> {
         inputs: Vec::new(),
         outputs: Vec::new(),
         tokens: Vec::new(),
+        color_writes: color_writes::Plan::Fixed(1),
         program: std::sync::OnceLock::new(),
     };
     let mut cursor = 1;
@@ -278,7 +279,10 @@ pub(super) fn parse(tokens: &[u32]) -> Result<Shader, Error> {
             immediate,
         });
     }
-    validate_flow(&result.instructions)?;
+    let flow = validate_flow(&result.instructions)?;
+    if stage == Stage::Pixel && version.major >= 2 {
+        result.color_writes = color_writes::Plan::new(&result.instructions, flow);
+    }
     if stage == Stage::Vertex {
         for ins in &result.instructions {
             for source in &ins.sources {
@@ -676,7 +680,7 @@ fn validate_opcode(op: Opcode, stage: Stage, v: Version, offset: usize) -> Resul
     }
     Ok(())
 }
-fn validate_flow(instructions: &[Instruction]) -> Result<(), Error> {
+fn validate_flow(instructions: &[Instruction]) -> Result<Vec<Flow>, Error> {
     let mut flow = vec![Flow::default(); instructions.len()];
     let mut stack: Vec<(Opcode, usize, Option<usize>)> = Vec::new();
     let mut labels = BTreeMap::new();
@@ -801,7 +805,7 @@ fn validate_flow(instructions: &[Instruction]) -> Result<(), Error> {
             )?;
         }
     }
-    Ok(())
+    Ok(flow)
 }
 fn reg_name(r: Register, stage: Stage) -> String {
     use RegisterKind::*;

@@ -18,11 +18,13 @@ fn image(i: &Image) -> (u32, u32, u32, u8) {
 }
 pub(super) type TargetKey = (
     (u32, u32, u32, u8),
+    Option<(u32, u32, u32, u8)>,
     Option<(u32, u32, adv_device::gpu::DepthFormat)>,
 );
 pub(super) fn target_key(t: &Target) -> TargetKey {
     (
         image(&t.image),
+        t.extra_colors().first().map(image),
         t.depth().map(|d| (d.width(), d.height(), d.format())),
     )
 }
@@ -122,6 +124,7 @@ fn sample(env: &Env<'_>, id: Id, out: &mut SmallVec<[Content; 4]>) {
 #[derive(PartialEq, Eq)]
 struct BindingSignature {
     color: Option<Id>,
+    color1: Option<Id>,
     depth: Option<Id>,
     target_version: u64,
     texture_version: u64,
@@ -134,11 +137,11 @@ struct BindingSignature {
 pub(super) struct Bindings {
     signature: BindingSignature,
     pub(super) mask: u32,
-    pub(super) output: [Option<Content>; 3],
+    pub(super) output: [Option<Content>; 4],
     pub(super) samples: SmallVec<[Content; 4]>,
 }
 
-pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 3] {
+pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 4] {
     let depth = d.depth_stencil.map(|id| ResourceIdentity::resolve(env, id));
     [
         d.render_target
@@ -146,6 +149,8 @@ pub(in crate::d3d9) fn outputs(env: &Env<'_>, d: &Device) -> [Option<Content>; 3
             .map(|id| content(env, id, None, 0)),
         depth.as_ref().map(|r| r.content(None, 1)),
         depth.as_ref().map(|r| r.content(None, 2)),
+        d.secondary_render_target
+            .map(|id| content(env, id, None, 0)),
     ]
 }
 
@@ -153,6 +158,7 @@ fn binding_signature(d: &Device) -> BindingSignature {
     let hot = d.hot.borrow();
     BindingSignature {
         color: d.render_target.or(d.back_buffer),
+        color1: d.secondary_render_target,
         depth: d.depth_stencil,
         target_version: hot.target_version,
         texture_version: hot.versions[12],
@@ -209,7 +215,7 @@ pub(super) struct Prepared {
     pub key: u128,
     pub reads: SmallVec<[Content; 4]>,
     pub samples: SmallVec<[damage::sampling::Read; 2]>,
-    pub writes: SmallVec<[(Content, bool); 3]>,
+    pub writes: SmallVec<[(Content, bool); 4]>,
     pub bytes: usize,
     pub bounds: adv_device::surface::Rect,
 }
@@ -281,7 +287,26 @@ impl Prepared {
         let mut keys = [None; 3];
         for &(content, _) in &self.writes {
             let component = match content.2 {
-                0 => hash((image(&target.image), color.map(|c| c.map(f64::to_bits)))),
+                0 => {
+                    if target.extra_colors().is_empty() {
+                        hash((image(&target.image), color.map(|c| c.map(f64::to_bits))))
+                    } else {
+                        let extra: SmallVec<[_; 1]> =
+                            target.extra_colors().iter().map(image).collect();
+                        let color_outputs: SmallVec<[Content; 2]> = self
+                            .writes
+                            .iter()
+                            .filter(|(c, _)| c.2 == 0)
+                            .map(|(c, _)| *c)
+                            .collect();
+                        hash((
+                            image(&target.image),
+                            extra,
+                            color_outputs,
+                            color.map(|c| c.map(f64::to_bits)),
+                        ))
+                    }
+                }
                 1 => hash((
                     target.depth().map(|d| (d.width(), d.height(), d.format())),
                     depth.map(f32::to_bits),
@@ -291,7 +316,9 @@ impl Prepared {
                     stencil,
                 )),
             };
-            keys[content.2 as usize] = Some(hash((content, rect(*rectangle), component)));
+            if content.2 != 0 || keys[0].is_none() {
+                keys[content.2 as usize] = Some(hash((content, rect(*rectangle), component)));
+            }
         }
         keys
     }
@@ -341,6 +368,9 @@ fn prepare_checked(
                 && rectangle.h == target.image.height();
             if color.is_some() {
                 write(output[0].ok_or(INVALID)?, full);
+                if !target.extra_colors().is_empty() {
+                    write(output[3].ok_or(INVALID)?, full);
+                }
             }
             if depth.is_some() || stencil.is_some() {
                 let full = rectangle.x == 0
@@ -432,12 +462,24 @@ fn prepare_checked(
                         .iter()
                         .flat_map(|p| p.textures.iter().filter_map(|t| t.image.as_ref())),
                 )
-                .any(|i| i.shares_storage(&t.image))
+                .any(|i| t.colors().any(|c| i.shares_storage(c)))
             {
                 return Err(INVALID);
             }
             if state.color_write != 0 {
-                write(bindings.output[0].ok_or(INVALID)?, false);
+                if programmable
+                    .as_ref()
+                    .is_none_or(|p| p.program.color_outputs & 1 != 0)
+                {
+                    write(bindings.output[0].ok_or(INVALID)?, false);
+                }
+                if !t.extra_colors().is_empty()
+                    && programmable
+                        .as_ref()
+                        .is_some_and(|p| p.program.color_outputs & 2 != 0)
+                {
+                    write(bindings.output[3].ok_or(INVALID)?, false);
+                }
             }
             if d.depth_stencil.is_some() {
                 if state.depth.is_some() {

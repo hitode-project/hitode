@@ -2356,3 +2356,85 @@ fn offscreen_tile_diff_propagates_partial_damage_through_stretch_and_copy_presen
     assert!(!damage_d.is_whole());
     assert!(damage_d.area() < 256 * 128 / 4);
 }
+
+#[test]
+// spec: GFX-REC-9
+fn mrt_clear_survives_primary_overwrite_and_preserves_order_across_secondary_readback() {
+    let mut f = fixture();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let dev = f.device;
+    let (w, h) = (8u32, 8u32);
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateOffscreenPlainSurface",
+        &[dev, w, h, 21, 2, out, 0],
+    );
+    let sysmem = f.m.cpu.read_u32(out).unwrap();
+    let locked = f.packet([0u32; 2]);
+    let read_sysmem = |f: &mut Fixture, surf: u32| -> [u8; 4] {
+        f.okay(
+            "IDirect3DDevice9::GetRenderTargetData",
+            &[dev, surf, sysmem],
+        );
+        f.okay("IDirect3DSurface9::LockRect", &[sysmem, locked, 0, 0]);
+        let bits = f.m.cpu.read_u32(locked + 4).unwrap();
+        let mut px = [0u8; 4];
+        f.m.cpu.read(bits, &mut px).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
+        px
+    };
+
+    // Part 1: Overwriting RT0 in the same frame before Present must not strip the MRT clear of RT1.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1]);
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xffff_0000, 1f32.to_bits(), 0],
+    );
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff00_00ff, 1f32.to_bits(), 0],
+    );
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
+    f.okay("IDirect3DDevice9::Present", &[dev, 0, 0, 0, 0]);
+    assert_eq!(
+        read_sysmem(&mut f, rt0),
+        [255, 0, 0, 255],
+        "rt0 should reflect later blue clear"
+    );
+    assert_eq!(
+        read_sysmem(&mut f, rt1),
+        [0, 0, 255, 255],
+        "rt1 must retain red from MRT clear even when rt0 was overwritten before Present"
+    );
+
+    // Part 2: Selective readback of RT1 after a partial MRT clear must execute earlier RT0 writes
+    // before the MRT clear so RT0 is not overwritten out of order.
+    let partial = f.packet([0i32, 0, 4, 4]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff00_ff00, 1f32.to_bits(), 0],
+    );
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 1, partial, 1, 0xffff_0000, 1f32.to_bits(), 0],
+    );
+    assert_eq!(read_sysmem(&mut f, rt1), [0, 0, 255, 255]);
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
+    f.okay("IDirect3DDevice9::Present", &[dev, 0, 0, 0, 0]);
+    assert_eq!(
+        read_sysmem(&mut f, rt0),
+        [0, 0, 255, 255],
+        "rt0 top-left must remain red from the partial MRT clear after selective rt1 readback"
+    );
+}

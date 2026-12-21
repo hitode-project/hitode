@@ -258,7 +258,7 @@ System memory to a default surface MUST upload, and default to default MUST copy
 ### GFX-PASS-1 Deferred full clears
 
 **Rule**: Full-target color clears MUST become load-action clears in the next compatible draw pass. Partial and padded-target clears MUST preserve bounded drawing semantics.
-Full-target clips MUST preserve full-clear load actions for equal-sized attachments.
+Full-target clips MUST preserve full-clear load actions for equal-sized attachments. Each cleared color attachment MUST use its own alpha mode.
 Pending clears MUST resolve before target changes, copies, readbacks, uploads, dispatches, presentation, frame completion, or external queue submissions.
 Retained resources MUST keep pending clears valid after callers release their target handles.
 **Verification**: Test
@@ -549,10 +549,10 @@ The session delivers EnqueueSetEvent after the earlier graphics work completes.
 
 ### GFX-CAP-1 Honest capabilities
 
-**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly rather than succeed without drawing.
+**Rule**: Caps and creation results MUST describe executable guest capabilities. Unsupported shader or declaration combinations MUST fail explicitly. D3D9 MUST report two simultaneous render targets with independent bit depths and post-pixel-shader blending.
 **Verification**: Test
 
-For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation.
+For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on plain surfaces, sampled textures, dynamic textures and render targets. Restoring a managed texture MUST preserve its sampling format and alpha interpretation. D3D9 draws and clears require equally sized, distinct color targets. The viewport follows slot 0, and unbinding slots 2 and 3 is a no-op. Blending MUST use each target’s destination alpha, treating opaque formats as alpha one.
 
 ### GFX-CAP-2 Shader versions
 
@@ -561,7 +561,7 @@ For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on p
 
 ### GFX-CAP-3 Excluded resources
 
-**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. Cube textures, volume textures, additional swap chains, extra MRTs, and software-VP large constants MUST NOT be advertised as implemented by that front.
+**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, additional swap chains, slots beyond the second render target, or software-VP large constants.
 **Verification**: Test
 
 ### GFX-CAP-4 Direct3D 11 capability derivation
@@ -660,12 +660,12 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-SHADER-2 Creation translation
 
-**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op.
+**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op. A draw MUST decline an unproven color output mask rather than writing a default value.
 **Verification**: Review — parser and binding tests do not cover creating an accepted but untranslatable object and then drawing it.
 
-### GFX-SHADER-3 Objects and constants
+### GFX-SHADER-3 Objects, constants and color outputs
 
-**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words.
+**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words. [ps_3_0](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx9-graphics-reference-asm-ps-registers-output-color) MUST preserve bound attachments unwritten on the active static path without discarding other color, depth or stencil effects.
 **Verification**: Test
 
 ### GFX-SHADER-4 State blocks and Reset

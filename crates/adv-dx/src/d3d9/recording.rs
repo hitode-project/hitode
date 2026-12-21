@@ -1049,19 +1049,52 @@ fn submitted(
         }
         _ => 7,
     };
-    let color = match operation {
-        Operation::Draw(d) => d.state.color_write != 0,
-        Operation::Clear { color, .. } => color.is_some(),
-        _ => true,
-    };
-    if color {
-        let f = frame(env, owner);
-        if let Some(readback) = f.readback_targets.get_mut(&image.id()) {
-            let area = node
+    match operation {
+        Operation::Clear {
+            target,
+            color: Some(_),
+            ..
+        } => {
+            let f = frame(env, owner);
+            let damage_area = node
                 .and_then(|n| f.core.damage.write_bounds(n))
                 .map_or(area, |r| area.clipped(r));
-            readback.damage.add(area.into());
+            for img in target.colors() {
+                if let Some(readback) = f.readback_targets.get_mut(&img.id()) {
+                    readback.damage.add(damage_area.into());
+                }
+            }
         }
+        Operation::Draw(d) if d.state.color_write != 0 => {
+            let f = frame(env, owner);
+            let damage_area = node
+                .and_then(|n| f.core.damage.write_bounds(n))
+                .map_or(area, |r| area.clipped(r));
+            for (slot, img) in d.target.colors().enumerate() {
+                let written = if slot == 0 {
+                    d.programmable
+                        .as_ref()
+                        .is_none_or(|p| p.program.color_outputs & 1 != 0)
+                } else {
+                    d.programmable
+                        .as_ref()
+                        .is_some_and(|p| p.program.color_outputs & (1 << slot) != 0)
+                };
+                if written && let Some(readback) = f.readback_targets.get_mut(&img.id()) {
+                    readback.damage.add(damage_area.into());
+                }
+            }
+        }
+        Operation::Upload { .. } | Operation::Copy { .. } => {
+            let f = frame(env, owner);
+            let damage_area = node
+                .and_then(|n| f.core.damage.write_bounds(n))
+                .map_or(area, |r| area.clipped(r));
+            if let Some(readback) = f.readback_targets.get_mut(&image.id()) {
+                readback.damage.add(damage_area.into());
+            }
+        }
+        _ => {}
     }
     let (f, counters) = frame_and_counters(env, owner);
     f.core.submitted(

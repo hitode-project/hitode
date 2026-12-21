@@ -975,7 +975,7 @@ impl Analysis {
     /// The writes, and which of their contents, that must execute before
     /// `content` is observed: the writes its current version depends on, and
     /// the writes that must keep their order with those. Only clears split
-    /// by content; other writes need all they write.
+    /// by aspect; other writes need all they write.
     pub fn closure(&self, content: Content) -> HashMap<usize, Vec<Content>> {
         let mut readers: HashMap<Content, Vec<usize>> = HashMap::default();
         for (i, node) in self.nodes.iter().enumerate() {
@@ -999,6 +999,14 @@ impl Analysis {
             needed.entry(c).or_default().push(k);
             if !node.record.clear {
                 stack.extend(node.record.writes.iter().map(|w| (c, w.0)));
+            } else {
+                stack.extend(
+                    node.record
+                        .writes
+                        .iter()
+                        .filter(|w| w.0.2 == k.2)
+                        .map(|w| (c, w.0)),
+                );
             }
             if first {
                 for (j, (source, _)) in node.record.demands.iter().enumerate() {

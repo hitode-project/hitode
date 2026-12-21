@@ -374,6 +374,7 @@ pub(super) fn caps(nine: D3DCAPS9) -> Caps {
     eight.VertexShaderVersion = eight.VertexShaderVersion.min(0xfffe_0101);
     eight.MaxVertexShaderConst = eight.MaxVertexShaderConst.min(96);
     eight.PixelShaderVersion = eight.PixelShaderVersion.min(0xffff_0104);
+    eight.PrimitiveMiscCaps &= !capabilities::MRT_CAPS;
     eight.RasterCaps |= 0x4000; // D3DPRASTERCAPS_ZBIAS
     eight.Caps2 |= 0x8_0000; // D3DCAPS2_CANRENDERWINDOWED
     eight

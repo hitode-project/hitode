@@ -173,6 +173,8 @@ struct Device {
     depth_stencil: Option<Id>,
     /// Borrowed surface identity; its controlling resource has one internal ref.
     render_target: Option<Id>,
+    /// Slot 1 retains its controlling resource just like slot 0.
+    secondary_render_target: Option<Id>,
     /// Declarations GetVertexDeclaration made for FVFs, internally retained.
     implicit_declarations: BTreeMap<u32, Id>,
     hot: Rc<RefCell<HotDevice>>,
@@ -439,7 +441,7 @@ impl State {
 enum Operation {
     Clear {
         target: Target,
-        outputs: [Option<crate::record::ResourceKey>; 3],
+        outputs: [Option<crate::record::ResourceKey>; 4],
         rectangle: adv_device::surface::Rect,
         color: Option<[f64; 4]>,
         depth: Option<f32>,
@@ -820,6 +822,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         }
         (provider.device_released)(env, device.pointer);
         targets::release_binding(env, device.render_target);
+        targets::release_binding(env, device.secondary_render_target);
         targets::release_binding(env, device.depth_stencil);
         let (buffers, shaders, texture) = {
             let mut hot = device.hot.borrow_mut();
@@ -1443,6 +1446,7 @@ fn create_device_from(
         queries: queries::DeviceState::default(),
         depth_stencil: None,
         render_target: None,
+        secondary_render_target: None,
         implicit_declarations: BTreeMap::new(),
         hot: Rc::clone(&hot),
         recording: None,
@@ -2217,7 +2221,7 @@ fn clear(
     } else {
         target
     };
-    let color = format::clear_color(&target.image, color);
+    let color = format::clear_color(&target, color);
     let (id, d) = device_with_id(env, this.addr()).unwrap();
     let rectangle = d.hot.borrow().fixed.clear_rect();
     if count == 0 && rectangle.empty() {

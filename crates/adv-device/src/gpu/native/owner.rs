@@ -6,7 +6,8 @@ use super::resources::Storage;
 use super::stream::{Binding, Bytes, Chunk, Command, Consumer, Draw, UploadSource, Waker};
 use super::{Depth, Image, backing, modern, pass};
 use crate::frame::{Base, Frame, Presenter, SwapImage};
-use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy};
+use crate::gpu::AlphaMode;
+use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy, Load};
 use adv_gpu::resource::BufferSlice;
 use adv_gpu::{Encoder, Extent, Queue, Rect, RenderPassDesc, Span, Token};
 use std::collections::VecDeque;
@@ -1060,11 +1061,29 @@ impl State {
             let desc = RenderPassDesc {
                 colors: colors
                     .iter()
-                    .map(|view| ColorAttachment {
-                        view,
-                        load: plan.color.0,
-                        store: plan.color.1,
-                        resolve: None,
+                    .zip(&targets)
+                    .map(|(view, image)| {
+                        let mut load = plan.color.0;
+                        if let Load::Clear(color) = &mut load {
+                            if view.format() == adv_gpu::Format::B5g6r5Unorm {
+                                let quantize = |value: f64, shift: u32, max: f64| {
+                                    let channel = (value.clamp(0., 1.) * 255.).round() as u8;
+                                    f64::from(channel >> shift) / max
+                                };
+                                color[0] = quantize(color[0], 3, 31.);
+                                color[1] = quantize(color[1], 2, 63.);
+                                color[2] = quantize(color[2], 3, 31.);
+                                color[3] = 1.;
+                            } else if image.alpha_mode() == AlphaMode::Opaque {
+                                color[3] = 1.;
+                            }
+                        }
+                        ColorAttachment {
+                            view,
+                            load,
+                            store: plan.color.1,
+                            resolve: None,
+                        }
                     })
                     .collect(),
                 depth_stencil: depth_image.as_ref().map(|image| DepthAttachment {

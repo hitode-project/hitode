@@ -138,9 +138,21 @@ impl Plan {
                 }
                 dead_group = false;
                 let mut mask = 7;
+                if e.clear {
+                    let mut live_aspects = 0u8;
+                    for &(k, _) in &e.writes {
+                        if !covered.contains(&k) {
+                            live_aspects |= 1 << k.2;
+                        }
+                    }
+                    for &(k, _) in &e.writes {
+                        if live_aspects & (1 << k.2) == 0 {
+                            mask &= !(1 << k.2);
+                        }
+                    }
+                }
                 for &(k, overwrite) in &e.writes {
                     if e.clear && covered.contains(&k) {
-                        mask &= !(1 << k.2);
                         continue;
                     }
                     if overwrite && !e.barrier {
@@ -279,5 +291,34 @@ mod tests {
         assert_eq!([0, 1, 2].map(|n| plan.clear_mask(n)), [7 & !(1 << 1), 7, 7]);
         plan.truncate(0);
         assert_eq!(plan.clear_mask(0), 7);
+
+        // An MRT clear keeps color active whenever any cleared color target stays live.
+        let mut mrt = Plan {
+            effects: vec![
+                clear(vec![(a, true), (b, true), (depth, true)]),
+                clear(vec![(a, true)]),
+                clear(vec![(depth, true)]),
+            ],
+            ..Default::default()
+        };
+        mrt.plan();
+        assert_eq!(mrt.skipped, [false, false, false]);
+        assert_eq!([0, 1, 2].map(|n| mrt.clear_mask(n)), [7 & !(1 << 1), 7, 7]);
+
+        // Clearing both MRT color targets later strips color while keeping depth.
+        let mut both_covered = Plan {
+            effects: vec![
+                clear(vec![(a, true), (b, true), (depth, true)]),
+                clear(vec![(a, true)]),
+                clear(vec![(b, true)]),
+            ],
+            ..Default::default()
+        };
+        both_covered.plan();
+        assert_eq!(both_covered.skipped, [false, false, false]);
+        assert_eq!(
+            [0, 1, 2].map(|n| both_covered.clear_mask(n)),
+            [7 & !1, 7, 7]
+        );
     }
 }
