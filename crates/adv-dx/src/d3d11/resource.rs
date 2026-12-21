@@ -915,6 +915,10 @@ fn transfer_buffer_with_pitch(
     let CopyPitch { row, pitch } = packing;
     let total_rows = rows.checked_mul(layers).ok_or(Error::InvalidArgument)?;
     Ok(gpu.stage_image_bytes(row, pitch, total_rows, |output| {
+        if row == pitch {
+            output.copy_from_slice(&bytes[..output.len()]);
+            return;
+        }
         for (destination, source) in output
             .chunks_exact_mut(pitch as usize)
             .zip(bytes.chunks_exact(row as usize))

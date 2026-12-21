@@ -246,6 +246,7 @@ fn dynamic_texture_sampling_sees_gpu_copies_before_mapping() {
     let views = gpu::capture_counters(&r.machine.ext)
         .unwrap()
         .image_views_created;
+    write_texel(&mut r, 0xff00_ff00u32);
     r.draw(1..2, [0.; 4]);
     #[cfg(feature = "d3d9-counters")]
     assert_eq!(
@@ -267,6 +268,12 @@ fn dynamic_texture_sampling_sees_gpu_copies_before_mapping() {
             .image_views_created,
         views
     );
+    // The GPU copy replaces the last upload, even if the next map restores
+    // the same shadow bytes as that upload.
+    r.call(47, &[dynamic, source]);
+    write_texel(&mut r, 0xffff_0000u32);
+    let pixels = output.draw(&mut r, [0.; 4], 1);
+    assert_eq!(pixels, [[0.0f32, 0., 1., 1.].map(f32::to_bits)]);
 }
 
 #[test]

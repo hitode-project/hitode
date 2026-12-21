@@ -311,6 +311,30 @@ struct CapturedIndex {
     vertices: Option<Range<u32>>,
 }
 
+fn indexed_vertices(bytes: &[u8], stride: usize, base_vertex: i32, strip: bool) -> Range<u32> {
+    let restart = if stride == 2 { 0xffff } else { u32::MAX };
+    let mut first = u32::MAX;
+    let mut last = 0;
+    for bytes in bytes.chunks_exact(stride) {
+        let mut word = [0; 4];
+        word[..bytes.len()].copy_from_slice(bytes);
+        let index = u32::from_le_bytes(word);
+        if strip && index == restart {
+            continue;
+        }
+        let vertex = i64::from(index) + i64::from(base_vertex);
+        if let Ok(vertex) = u32::try_from(vertex) {
+            first = first.min(vertex);
+            last = last.max(vertex);
+        }
+    }
+    if first <= last {
+        first..last.saturating_add(1)
+    } else {
+        0..0
+    }
+}
+
 fn ensure_index(
     env: &mut Env<'_>,
     state: &Snapshot,
@@ -351,29 +375,9 @@ fn ensure_index(
         };
         // The upload window is an index source and read-only expansion input.
         let bytes = &unsafe { captured.bytes() }[..vertices.len() * stride as usize];
-        let restart = if stride == 2 { 0xffff } else { u32::MAX };
-        let mut first = u32::MAX;
-        let mut last = 0;
-        for bytes in bytes.chunks_exact(stride as usize) {
-            let mut word = [0; 4];
-            word[..bytes.len()].copy_from_slice(bytes);
-            let index = u32::from_le_bytes(word);
-            if strip && index == restart {
-                continue;
-            }
-            let vertex = i64::from(index) + i64::from(*base_vertex);
-            if let Ok(vertex) = u32::try_from(vertex) {
-                first = first.min(vertex);
-                last = last.max(vertex);
-            }
-        }
+        let fetched = indexed_vertices(bytes, stride as usize, *base_vertex, strip);
         *vertices = 0..vertices.len() as u32;
         let len = bytes.len() as u32;
-        let fetched = if first <= last {
-            first..last.saturating_add(1)
-        } else {
-            0..0
-        };
         return Ok(CapturedIndex {
             binding: (window.clone(), format),
             storage: window,
@@ -383,6 +387,30 @@ fn ensure_index(
         });
     }
     let window = capture_buffer(env, binding.buffer, binding.offset..buffer.size(), capture)?;
+    // The native index binding stays on the GPU. Bound only dynamic
+    // vertex snapshots, using the bytes that originally populated it.
+    let vertices = if let DrawRange::Direct {
+        vertices,
+        base_vertex,
+        ..
+    } = args
+        && let Some(bytes) = context::owned(env, binding.buffer).unwrap().initial_data(0)
+        && state.ia.vertices.iter().any(|slot| {
+            slot.buffer != 0
+                && description(env, slot.buffer)
+                    .is_ok_and(|desc| captures_shadow(env, slot.buffer, desc))
+        }) {
+        let start = (binding.offset + vertices.start * stride) as usize;
+        let end = (binding.offset + vertices.end * stride) as usize;
+        Some(indexed_vertices(
+            &bytes[start..end],
+            stride as usize,
+            *base_vertex,
+            strip,
+        ))
+    } else {
+        None
+    };
     let (storage, offset) = match &window {
         BufferWindow::Native(native) => (
             BufferRange {
@@ -399,7 +427,7 @@ fn ensure_index(
         storage,
         offset,
         len: buffer.size() - binding.offset,
-        vertices: None,
+        vertices,
     })
 }
 
@@ -511,32 +539,42 @@ fn capture_texture(
     texture: Texture,
 ) -> Result<Backing, Error> {
     let table = table(env);
-    let storage = table
-        .get_mut(&mut env.sys.objects, pointer)
-        .unwrap()
-        .mapping()
-        .unwrap();
+    let write = key(env, pointer, 0);
+    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
+    let current = object.backing().unwrap().clone();
+    let storage = object.mapping().unwrap();
     let base = storage.pointer();
     let layout = storage.layout(0);
     let [width, height, depth] = texture.extent(0);
     let format = texture.format();
     let rows = height.div_ceil(u32::from(format.alignment[1]));
     let row = width.div_ceil(u32::from(format.alignment[0])) * u32::from(format.aligned_unit_bytes);
-    let mut bytes = vec![0; (row * rows * depth) as usize];
-    for (index, output) in bytes.chunks_mut(row as usize).enumerate() {
-        let index = index as u32;
-        let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
-        env.cpu
-            .read(address, output)
-            .map_err(|_| Error::InvalidArgument)?;
+    // A discard map may rewrite identical texels. Include row padding in
+    // the identity so a pitched shadow needs no packing on a hit.
+    let shadow = env.cpu.shared_bytes(
+        layout.slice(base, 0),
+        (layout.depth_pitch() * depth) as usize,
+    );
+    let (identity, reuse) = storage.texture_capture(shadow);
+    if reuse {
+        storage.dynamic_uploaded(0, identity);
+        return Ok(current.unwrap());
     }
-    let current = table
-        .get_mut(&mut env.sys.objects, pointer)
-        .unwrap()
-        .backing()
-        .unwrap()
-        .clone();
-    let write = key(env, pointer, 0);
+
+    let mut packed;
+    let bytes = if let Some(bytes) = shadow.filter(|_| layout.row_pitch() == row) {
+        bytes
+    } else {
+        packed = vec![0; (row * rows * depth) as usize];
+        for (index, output) in packed.chunks_mut(row as usize).enumerate() {
+            let index = index as u32;
+            let address = layout.slice(base, index / rows) + (index % rows) * layout.row_pitch();
+            env.cpu
+                .read(address, output)
+                .map_err(|_| Error::InvalidArgument)?;
+        }
+        &packed
+    };
     let execution = execution(env.ext)?;
     let backing = match current {
         Some(backing) => backing,
@@ -548,7 +586,7 @@ fn capture_texture(
         0,
         [0; 3],
         [width, height, depth],
-        &bytes,
+        bytes,
     )? {
         execution.append(
             Command::Transfer(upload),
@@ -557,10 +595,9 @@ fn capture_texture(
             write,
         )?;
     }
-    let object = table.get_mut(&mut env.sys.objects, pointer).unwrap();
     object.take_initial_data();
     *object.backing().unwrap() = Some(backing.clone());
-    object.mapping().unwrap().dynamic_uploaded(0);
+    object.mapping().unwrap().dynamic_uploaded(0, identity);
     Ok(backing)
 }
 

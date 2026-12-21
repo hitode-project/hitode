@@ -376,3 +376,5 @@ d500403f	xaflag
 4c000e00	st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x16]
 0f20a420	sxtl v0.2d, v1.2s
 4e61d820	scvtf v0.2d, v1.2d
+4cdf2010	ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64
+4c9f2034	st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64

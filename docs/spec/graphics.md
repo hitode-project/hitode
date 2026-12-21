@@ -376,15 +376,20 @@ native uploads intact. A device reuses a window for the same shadow revision
 and byte range until Present.
 Recorded commands and submissions hold their own leases through GPU completion.
 GPU-resident index buffers and indirect arguments with resource bounds stay on
-the GPU. Expanded indirect draws read arguments at an ordered boundary when one
+the GPU. For direct draws, index-only default and immutable buffers up to
+64 KiB retain their initial data to bound dynamic vertex captures until the
+first write. Expanded indirect draws read arguments at an ordered boundary when one
 or both dimensions lack a resource bound and report the readback in diagnostic
 builds.
 
 Direct3D 11 dynamic maps preserve untouched bytes in a fixed guest shadow.
 A GPU write makes that shadow stale, and the next map refreshes it at an
 ordered, counted readback. Maps with a current shadow take constant time.
-Sampling a GPU-backed dynamic texture records an upload from pooled staging
-memory when the shadow is newer. Uploads update the same GPU image in draw
+Sampling uploads a newer dynamic shadow from pooled staging unless its
+128-bit key matches the last upload or every byte matches a known fill.
+GPU writes invalidate both. Large shadows use a sparse probe to reject
+changes before hashing. Motion outside the probe temporarily suspends
+full comparisons. Uploads update the same GPU image in draw
 order, so earlier draws still read their original contents. Metal and Vulkan
 keep native views by description for the lifetime of their texture.
 ResolveSubresource requires a default-usage destination.

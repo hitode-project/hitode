@@ -278,6 +278,44 @@ fn windows_fill_and_sampling_rows_through_guest_vtables() {
         18,
         &[0, 1, ARRAY, ARRAY + 4, ARRAY + 8],
     );
+    // spec: GFX-REC-7
+    #[cfg(feature = "d3d9-counters")]
+    {
+        write_value(
+            &mut machine,
+            DESCRIPTOR,
+            D3D11_BUFFER_DESC {
+                ByteWidth: 8,
+                BindFlags: Bind::INDEX,
+                ..Default::default()
+            },
+        );
+        write_value(&mut machine, ARRAY + 32, [5u16, 0, 1, 2]);
+        write_value(
+            &mut machine,
+            INIT,
+            D3D11_SUBRESOURCE_DATA {
+                pSysMem: ARRAY + 32,
+                ..Default::default()
+            },
+        );
+        let index = create_object(&mut machine, device, 3, &[DESCRIPTOR, INIT]);
+        assert_eq!(method(&mut machine, context, 19, &[index, 57, 0]), 0);
+        let uploaded = |m: &Machine<JitCpu>| gpu::capture_counters(&m.ext).unwrap().ring_bytes;
+        let before = uploaded(&machine);
+        assert_eq!(method(&mut machine, context, 12, &[3, 1, 1]), 0);
+        assert_eq!(uploaded(&machine) - before, 3 * 24);
+        write_value(&mut machine, ARRAY + 32, [0u16, 2, 3, 4]);
+        assert_eq!(
+            method(&mut machine, context, 48, &[index, 0, 0, ARRAY + 32, 0, 0]),
+            0
+        );
+        let before = uploaded(&machine);
+        assert_eq!(method(&mut machine, context, 12, &[3, 1, 1]), 0);
+        // A write leaves the full binding after the one-vertex offset.
+        assert_eq!(uploaded(&machine) - before, 6 * 24);
+        write_value(&mut machine, DESCRIPTOR, [0.0f32; 4]);
+    }
     for (format, offset) in [(57, 2), (42, 4)] {
         let indices = [0u32, 0, 1, 2, 3, 4, 5, 6];
         let index = buffer(&mut machine, device, Bind::INDEX, 32);
