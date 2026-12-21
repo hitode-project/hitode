@@ -267,23 +267,61 @@ impl Depth {
 #[derive(Clone)]
 pub struct Target {
     pub image: Image,
+    pub(super) extra_colors: Option<Box<[Image]>>,
     pub(super) depth: Option<Depth>,
 }
 
 impl Target {
     pub(crate) fn from_parts(image: Image, depth: Option<Depth>) -> Self {
-        Self { image, depth }
+        Self {
+            image,
+            extra_colors: None,
+            depth,
+        }
+    }
+
+    pub fn colors(&self) -> impl Iterator<Item = &Image> {
+        std::iter::once(&self.image).chain(self.extra_colors.iter().flat_map(|s| s.iter()))
+    }
+
+    pub fn extra_colors(&self) -> &[Image] {
+        self.extra_colors.as_deref().unwrap_or(&[])
+    }
+
+    pub fn with_extra_colors(
+        mut self,
+        extra: impl IntoIterator<Item = Image>,
+    ) -> Result<Self, Error> {
+        let size = self.image.size();
+        let extra: Vec<Image> = extra.into_iter().collect();
+        if 1 + extra.len() > adv_gpu::pipeline::MAX_COLOR_TARGETS {
+            return Err(Error::Invalid("too many color attachments".into()));
+        }
+        if extra.iter().any(|image| image.size() != size) {
+            return Err(Error::Invalid(
+                "secondary color attachment dimensions must match slot 0".into(),
+            ));
+        }
+        self.extra_colors = (!extra.is_empty()).then(|| extra.into_boxed_slice());
+        Ok(self)
     }
 
     pub fn same_attachments(&self, other: &Self) -> bool {
         self.image.id() == other.image.id()
             && self.image.alpha_mode() == other.image.alpha_mode()
+            && self.extra_colors().len() == other.extra_colors().len()
+            && self
+                .extra_colors()
+                .iter()
+                .zip(other.extra_colors())
+                .all(|(a, b)| a.id() == b.id() && a.alpha_mode() == b.alpha_mode())
             && same_depth(self.depth.as_ref(), other.depth.as_ref())
     }
 
     pub fn mip_level(&self, level: u32) -> Result<Self, Error> {
         Self {
             image: self.image.mip_level(level)?,
+            extra_colors: None,
             depth: None,
         }
         .with_depth(self.depth.clone())
@@ -435,6 +473,7 @@ impl Gpu {
                     DepthFormat::Float32,
                 )))
             }),
+            extra_colors: None,
         })
     }
     pub fn target_levels(&self, width: u32, height: u32, levels: u32) -> Result<Target, Error> {
@@ -465,6 +504,7 @@ impl Gpu {
                 texel,
                 Usage::SAMPLED | Usage::COPY_DST | Usage::COLOR | Usage::COPY_SRC,
             )?,
+            extra_colors: None,
             depth: None,
         })
     }
@@ -509,6 +549,7 @@ impl Gpu {
     ) -> Result<Target, Error> {
         Ok(Target {
             image: self.texture(width, height, levels, texel)?,
+            extra_colors: None,
             depth: None,
         })
     }

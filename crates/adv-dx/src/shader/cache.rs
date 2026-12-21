@@ -343,12 +343,15 @@ fn decode(bytes: &[u8], key: &str, stage: Stage) -> Option<Translation> {
         samplers,
         writes_depth: flags & 1 != 0,
         writes_point_size: flags & 2 != 0,
+        writes_color_mask: (flags >> 2) & 0x3,
     };
     translation.validate(stage).ok()?;
     Some(translation)
 }
 fn enqueue_save(directory: &Path, path: &Path, key: &str, tr: &Translation) {
-    let flags = u8::from(tr.writes_depth) | u8::from(tr.writes_point_size) << 1;
+    let flags = u8::from(tr.writes_depth)
+        | u8::from(tr.writes_point_size) << 1
+        | (tr.writes_color_mask & 0x3) << 2;
     let samplers = tr
         .samplers
         .iter()

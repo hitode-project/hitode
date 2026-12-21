@@ -106,6 +106,8 @@ pub(crate) struct Legacy {
     pub line_pattern: bool,
 }
 
+pub(crate) const SECOND_COLOR_TARGET: u32 = 1 << 9;
+
 fn build_program(
     [vs, ps]: [Option<&Shader>; 2],
     [vt, pt]: [Option<&Translation>; 2],
@@ -388,15 +390,22 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
     }
     s.push_str(");}\n");
     let depth = pt.is_some_and(|p| p.writes_depth) || fixed & 128 != 0;
-    if depth {
-        s.push_str(
-            "struct FragmentOutput {@location(0) color:vec4<f32>,@builtin(frag_depth) depth:f32}\n",
-        );
+    let second_color =
+        fixed & SECOND_COLOR_TARGET != 0 && pt.is_some_and(|p| p.writes_color_mask & 2 != 0);
+    if depth || second_color {
+        s.push_str("struct FragmentOutput {@location(0) color:vec4<f32>,");
+        if second_color {
+            s.push_str("@location(1) color1:vec4<f32>,");
+        }
+        if depth {
+            s.push_str("@builtin(frag_depth) depth:f32");
+        }
+        s.push_str("}\n");
     }
     writeln!(
         s,
         "@fragment fn fragment_main(input:Interpolated,@builtin(front_facing) front:bool)->{} {{",
-        if depth {
+        if depth || second_color {
             "FragmentOutput"
         } else {
             "@location(0) vec4<f32>"
@@ -493,14 +502,26 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
         s.push_str("let linear=clamp(color.rgb,vec3<f32>(0.0),vec3<f32>(1.0));color=vec4<f32>(select(1.055*pow(linear,vec3<f32>(1.0/2.4))-0.055,12.92*linear,linear<=vec3<f32>(0.0031308)),color.a);\n");
     }
     if depth && fixed & 128 == 0 {
-        s.push_str("return FragmentOutput(color,clamp(result.depth,0.0,1.0));}\n");
+        if second_color {
+            s.push_str(
+                "return FragmentOutput(color,result.colors[1],clamp(result.depth,0.0,1.0));}\n",
+            );
+        } else {
+            s.push_str("return FragmentOutput(color,clamp(result.depth,0.0,1.0));}\n");
+        }
     } else if depth {
         let original = if pt.is_some_and(|p| p.writes_depth) {
             "result.depth"
         } else {
             "input.position.z"
         };
-        writeln!(s,"let depth_bias=bitcast<vec4<f32>>(draw_parameters.values[38]);let z={original}+depth_bias.x+depth_bias.y*max(abs(dpdx(input.position.z)),abs(dpdy(input.position.z)));return FragmentOutput(color,clamp(z,0.0,1.0));}}").unwrap();
+        if second_color {
+            writeln!(s,"let depth_bias=bitcast<vec4<f32>>(draw_parameters.values[38]);let z={original}+depth_bias.x+depth_bias.y*max(abs(dpdx(input.position.z)),abs(dpdy(input.position.z)));return FragmentOutput(color,result.colors[1],clamp(z,0.0,1.0));}}").unwrap();
+        } else {
+            writeln!(s,"let depth_bias=bitcast<vec4<f32>>(draw_parameters.values[38]);let z={original}+depth_bias.x+depth_bias.y*max(abs(dpdx(input.position.z)),abs(dpdy(input.position.z)));return FragmentOutput(color,clamp(z,0.0,1.0));}}").unwrap();
+        }
+    } else if second_color {
+        s.push_str("return FragmentOutput(color,result.colors[1]);}\n");
     } else {
         s.push_str("return color;}\n");
     }

@@ -77,6 +77,9 @@ fn signature(
             }
         }
     }
+    if d.secondary_render_targets[0].is_some() {
+        return Err(INVALID);
+    }
     let target = targets::draw_target_of(env, d)?;
     let target = if hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0 {
         depth::attach(env, pointer, target)?

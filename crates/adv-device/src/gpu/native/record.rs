@@ -843,7 +843,7 @@ struct CachedPsUniform {
 struct WorkerState {
     device: adv_gpu::Device,
     stream: Producer,
-    target: Option<(ImageId, Option<Depth>)>,
+    target: Option<(smallvec::SmallVec<[ImageId; 1]>, Option<Depth>)>,
     /// Looked up several times per command, so it uses a fast hasher.
     facades: rustc_hash::FxHashMap<u64, FacadeState>,
     shared: Arc<WorkerShared>,
@@ -1376,16 +1376,22 @@ impl WorkerState {
     }
 
     fn select(&mut self, _facade: u64, target: &Target) {
-        let same = self.target.as_ref().is_some_and(|(image, depth)| {
-            *image == target.image.id()
+        let same = self.target.as_ref().is_some_and(|(images, depth)| {
+            images.len() == 1 + target.extra_colors().len()
+                && images
+                    .iter()
+                    .zip(target.colors())
+                    .all(|(a, b)| *a == b.id())
                 && super::resources::same_depth(depth.as_ref(), target.depth.as_ref())
         });
         if !same {
+            let colors: super::stream::Colors = target.colors().cloned().collect();
+            let ids: smallvec::SmallVec<[ImageId; 1]> = colors.iter().map(Image::id).collect();
             self.stream.push(Command::Target {
-                colors: smallvec::smallvec![target.image.clone()],
+                colors,
                 depth: target.depth.clone(),
             });
-            self.target = Some((target.image.id(), target.depth.clone()));
+            self.target = Some((ids, target.depth.clone()));
         }
     }
 
@@ -1461,7 +1467,8 @@ impl WorkerState {
             return Ok(());
         }
         self.select(facade, target);
-        let colors = [color_format(&target.image)];
+        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
+            target.colors().map(color_format).collect();
         let depth = target
             .depth
             .as_ref()
@@ -1627,7 +1634,8 @@ impl WorkerState {
             .depth
             .as_ref()
             .map(|d| backing::depth_format(d.format()));
-        let colors = [color_format(&target.image)];
+        let colors: smallvec::SmallVec<[adv_gpu::Format; 1]> =
+            target.colors().map(color_format).collect();
         let pipelines = &mut self.facades.get_mut(&facade).unwrap().pipelines;
         let pipeline =
             pipelines.programmable(&self.device, draw, state, &colors, depth, &sampling)?;
@@ -1886,6 +1894,7 @@ impl WorkerState {
         ];
         let target = Target {
             image: destination.clone(),
+            extra_colors: None,
             depth: None,
         };
         let mut state = DrawState::new(destination.width(), destination.height());
@@ -2293,7 +2302,7 @@ impl Gpu {
         {
             return Err(invalid("invalid vertex data or upload size"));
         }
-        if image.is_some_and(|image| image.shares_storage(&target.image)) {
+        if image.is_some_and(|image| target.colors().any(|c| image.shares_storage(c))) {
             return Err(invalid("render target cannot sample itself"));
         }
         normalize(target, &mut state);
@@ -2471,7 +2480,7 @@ impl Gpu {
             if binding
                 .image
                 .as_ref()
-                .is_some_and(|image| image.shares_storage(&target.image))
+                .is_some_and(|image| target.colors().any(|c| image.shares_storage(c)))
             {
                 return Err(invalid("render target cannot sample itself"));
             }
@@ -3559,6 +3568,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let destination = make_image(&gpu);
         let target = Target {
             image: source.clone(),
+            extra_colors: None,
             depth: None,
         };
         let mut instanced = ProgrammableDraw {
@@ -3595,6 +3605,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         gpu.clear(
             &Target {
                 image: source.clone(),
+                extra_colors: None,
                 depth: Some(depth.clone()),
             },
             None,
@@ -3622,6 +3633,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let image = make_image(&gpu);
         let target = Target {
             image: image.clone(),
+            extra_colors: None,
             depth: None,
         };
         gpu.clear(&target, Some([0., 1., 0., 1.]), None).unwrap();
@@ -3654,6 +3666,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         gpu.clear(
             &Target {
                 image: first.clone(),
+                extra_colors: None,
                 depth: None,
             },
             Some([1., 0., 0., 1.]),

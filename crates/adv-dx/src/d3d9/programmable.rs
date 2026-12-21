@@ -498,7 +498,10 @@ fn prepare_checked(
     )?;
     let (target, image, lowered) =
         fixed::prepare_state(env, pointer, topology, variant).map_err(|e| e.code)?;
-    let features = lowered.program.features;
+    let mut features = lowered.program.features;
+    if !target.extra_colors().is_empty() && pt.is_some_and(|p| p.writes_color_mask & 2 != 0) {
+        features |= source::SECOND_COLOR_TARGET;
+    }
     let variant = lowered.program.vertex;
     let (recording_key, hashed) = recording::draw_state_identity(env, pointer);
     env.ext.get_mut::<State>().frames.draw_key_hashes += u64::from(hashed);

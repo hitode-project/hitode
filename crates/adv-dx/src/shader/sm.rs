@@ -2128,6 +2128,7 @@ fn samples(opcode: Opcode) -> bool {
 pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, Error> {
     let mut samplers = BTreeMap::new();
     let mut writes_depth = false;
+    let mut writes_color_mask = 0u8;
     let mut writes_point_size = shader.outputs.iter().any(|d| d.usage == 4);
     for ins in &shader.instructions {
         if let Some(d) = &ins.destination {
@@ -2135,6 +2136,15 @@ pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, 
                 || matches!(ins.opcode, Opcode::Texdepth | Opcode::Texm3x2depth);
             writes_point_size |=
                 d.register.kind == RegisterKind::RasterOutput && d.register.index == 2;
+            if shader.stage == Stage::Pixel
+                && matches!(
+                    d.register.kind,
+                    RegisterKind::ColorOutput | RegisterKind::ColorOutputLegacy
+                )
+                && d.register.index < 2
+            {
+                writes_color_mask |= 1 << d.register.index;
+            }
         }
         if samples(ins.opcode) {
             let index = if shader.version.major == 1 {
@@ -2206,6 +2216,7 @@ pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, 
             .collect(),
         writes_depth,
         writes_point_size,
+        writes_color_mask,
     };
     translation.validate(shader.stage)?;
     Ok(translation)

@@ -220,6 +220,7 @@ pub(super) fn input(
     }
     if d.needs_reset
         || d.gpu_lost
+        || d.secondary_render_targets[0].is_some()
         || d.frame.active.is_some()
         || trace::capturing()
         || !matches!(kind, 1 | 4..=6)

@@ -851,3 +851,183 @@ fn fvf_declaration_maps_blend_and_psize_inputs() {
         (5, 44, AttributeFormat::Float2)
     );
 }
+
+#[test]
+fn mrt_binds_clears_and_writes_secondary_target_independently() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let (w, h) = (f.image(f.back).width(), f.image(f.back).height());
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+
+    // NumSimultaneousRTs is 2.
+    let caps_out = f.packet([0u32; 80]);
+    f.okay("IDirect3DDevice9::GetDeviceCaps", &[f.device, caps_out]);
+    let caps = GuestPtr::<adv_abi::types::D3DCAPS9>::new(caps_out)
+        .read(&f.m.cpu)
+        .unwrap();
+    assert_eq!(caps.NumSimultaneousRTs, 2);
+
+    let status = |f: &mut super::super::stretch::tests::Fixture, method: &str, args: &[u32]| match f
+        .call(method, args)
+    {
+        Outcome::Return(code) => code,
+        _ => panic!("unexpected outcome from {method}"),
+    };
+
+    // Initially slot 1 is unbound -> D3DERR_NOTFOUND.
+    let dev = f.device;
+    let out = f.packet([0u32; 1]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
+        resources::NOT_FOUND
+    );
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), 0);
+
+    // Slots 2..=3 accept NULL but reject non-null surfaces; slot >= 4 rejects all.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 2, 0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 3, 0]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::SetRenderTarget", &[dev, 2, rt1]),
+        INVALID
+    );
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::SetRenderTarget", &[dev, 4, 0]),
+        INVALID
+    );
+
+    // Bind rt0 on slot 0 and rt1 on slot 1, and verify GetRenderTarget(1) retains it.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 1, rt1]);
+    f.okay("IDirect3DDevice9::GetRenderTarget", &[f.device, 1, out]);
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), rt1);
+    assert_eq!(status(&mut f, "IDirect3DSurface9::Release", &[rt1]), 1);
+
+    // Build ps_2_0 writing oC0 = c0 (red) and oC1 = c1 (green).
+    let ps_mrt_words: [u32; 8] = [
+        0xffff_0200,
+        0x0200_0001, // mov oC0, c0
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0200_0001, // mov oC1, c1
+        0x800f_0801,
+        0xa0e4_0001,
+        0x0000_ffff,
+    ];
+    let ps_mrt_data = f.packet(ps_mrt_words);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[f.device, ps_mrt_data, out],
+    );
+    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+
+    // Build ps_2_0 writing only oC0 = c0 (blue).
+    let ps_single_words: [u32; 5] = [
+        0xffff_0200,
+        0x0200_0001, // mov oC0, c0
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0000_ffff,
+    ];
+    let ps_single_data = f.packet(ps_single_words);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[f.device, ps_single_data, out],
+    );
+    let ps_single = f.m.cpu.read_u32(out).unwrap();
+
+    // Clear both targets to black in one pass.
+    f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
+    );
+
+    // Draw fullscreen quad using ps_mrt: c0 = red, c1 = green.
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 7, 0]); // ZENABLE = FALSE
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 22, 1]); // CULLMODE = NONE
+    f.okay("IDirect3DDevice9::SetRenderState", &[f.device, 27, 0]); // ALPHABLENDENABLE = FALSE
+    f.okay("IDirect3DDevice9::SetFVF", &[f.device, 0x04]); // D3DFVF_XYZRHW
+    let verts = f.packet([
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        0.0f32.to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    let c0_red = f.packet([1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()]);
+    let c1_green = f.packet([0, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
+    let c0_blue = f.packet([0, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
+
+    f.okay("IDirect3DDevice9::SetPixelShader", &[f.device, ps_mrt]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 0, c0_red, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 1, c1_green, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::DrawPrimitiveUP",
+        &[f.device, 5, 2, verts, 16],
+    );
+    let img0 = f.image(rt0);
+    let img1 = f.image(rt1);
+    let p0 = f.pixels(&img0);
+    let p1 = f.pixels(&img1);
+    // BGRA8: red = [0, 0, 255, 255], green = [0, 255, 0, 255].
+    assert_eq!(&p0[0..4], &[0, 0, 255, 255], "rt0 should be red");
+    assert_eq!(&p1[0..4], &[0, 255, 0, 255], "rt1 should be green");
+
+    // Draw with ps_single (writes only oC0 = blue) while rt1 is still bound:
+    // rt0 turns blue while rt1 must remain green (untouched).
+    f.okay("IDirect3DDevice9::SetPixelShader", &[f.device, ps_single]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[f.device, 0, c0_blue, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::DrawPrimitiveUP",
+        &[f.device, 5, 2, verts, 16],
+    );
+    assert_eq!(
+        &f.pixels(&img0)[0..4],
+        &[255, 0, 0, 255],
+        "rt0 should be blue"
+    );
+    assert_eq!(
+        &f.pixels(&img1)[0..4],
+        &[0, 255, 0, 255],
+        "rt1 must stay green when shader only writes oC0"
+    );
+
+    // Clear(D3DCLEAR_TARGET) clears both rt0 and rt1 to black.
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[f.device, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
+    );
+    assert_eq!(&f.pixels(&img0)[0..4], &[0, 0, 0, 255], "rt0 cleared");
+    assert_eq!(&f.pixels(&img1)[0..4], &[0, 0, 0, 255], "rt1 cleared");
+    f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+
+    // Unbinding slot 1 restores D3DERR_NOTFOUND.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, 0]);
+    assert_eq!(
+        status(&mut f, "IDirect3DDevice9::GetRenderTarget", &[dev, 1, out]),
+        resources::NOT_FOUND
+    );
+}

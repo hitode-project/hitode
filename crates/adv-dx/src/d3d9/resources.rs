@@ -1328,7 +1328,7 @@ fn get_texture(env: &mut Env<'_>, this: GuestPtr<()>, stage: u32, output: GuestP
     0
 }
 
-const NOT_FOUND: u32 = 0x88760866;
+pub(super) const NOT_FOUND: u32 = 0x88760866;
 const MORE_DATA: u32 = 0x88760867;
 
 #[derive(Default)]

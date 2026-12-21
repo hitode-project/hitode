@@ -441,7 +441,7 @@ impl State {
 enum Operation {
     Clear {
         target: Target,
-        outputs: [Option<crate::record::ResourceKey>; 3],
+        outputs: [Option<crate::record::ResourceKey>; 4],
         rectangle: adv_device::surface::Rect,
         color: Option<[f64; 4]>,
         depth: Option<f32>,
@@ -2223,8 +2223,7 @@ fn clear(
     } else {
         target
     };
-    let raw_color = color;
-    let color = format::clear_color(&target.image, raw_color);
+    let color = format::clear_color(&target.image, color);
     let (id, d) = device_with_id(env, this.addr()).unwrap();
     let rectangle = d.hot.borrow().fixed.clear_rect();
     if count == 0 && rectangle.empty() {
@@ -2233,25 +2232,6 @@ fn clear(
     // The physical attachments and their logical identities must survive
     // the same suspension, even if another thread changes the bindings.
     let outputs = recording::outputs(env, d);
-    let mut extra_clears = Vec::new();
-    if flags & 1 != 0 {
-        let provider = env.ext.get::<State>().provider;
-        for sec in d.secondary_render_targets.into_iter().flatten() {
-            let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, sec) else {
-                continue;
-            };
-            if dc::leased(env, r)
-                || (resources::locked(env, r) && !readback::lockable_back_buffer(env, r.pointer, r))
-            {
-                continue;
-            }
-            if let Some(sec_target) = r.surface.and_then(|s| (provider.target)(env.ext, s)) {
-                let sec_color = format::clear_color(&sec_target.image, raw_color);
-                let sec_content = recording::color_output(env, sec);
-                extra_clears.push((sec_target, sec_color, sec_content));
-            }
-        }
-    }
     let clear = move |target, rectangle| Operation::Clear {
         target,
         outputs,
@@ -2261,30 +2241,7 @@ fn clear(
         stencil: (flags & 4 != 0).then_some(stencil),
     };
     if count == 0 {
-        if extra_clears.is_empty() {
-            return dispatch(env, id, clear(target, rectangle));
-        }
-        let mut ops = Vec::with_capacity(1 + extra_clears.len());
-        ops.push(clear(target, rectangle));
-        for (sec_target, sec_color, sec_content) in extra_clears {
-            let sec_rect = rectangle.clipped(Rect {
-                x: 0,
-                y: 0,
-                w: sec_target.image.width(),
-                h: sec_target.image.height(),
-            });
-            if !sec_rect.empty() {
-                ops.push(Operation::Clear {
-                    target: sec_target,
-                    outputs: [Some(sec_content), None, None],
-                    rectangle: sec_rect,
-                    color: Some(sec_color),
-                    depth: None,
-                    stencil: None,
-                });
-            }
-        }
-        return clear_regions(env, id, ops.into_iter());
+        return dispatch(env, id, clear(target, rectangle));
     }
     // Capture the entire list before dispatch. A recording limit can suspend
     // the caller between rectangles, while other guest threads keep running.
@@ -2307,38 +2264,13 @@ fn clear(
             regions.push(area);
         }
     }
-    if extra_clears.is_empty() {
-        return clear_regions(
-            env,
-            id,
-            regions
-                .into_iter()
-                .map(move |area| clear(target.clone(), area)),
-        );
-    }
-    let mut ops = Vec::with_capacity(regions.len() * (1 + extra_clears.len()));
-    for area in regions {
-        ops.push(clear(target.clone(), area));
-        for (sec_target, sec_color, sec_content) in &extra_clears {
-            let sec_rect = area.clipped(Rect {
-                x: 0,
-                y: 0,
-                w: sec_target.image.width(),
-                h: sec_target.image.height(),
-            });
-            if !sec_rect.empty() {
-                ops.push(Operation::Clear {
-                    target: sec_target.clone(),
-                    outputs: [Some(*sec_content), None, None],
-                    rectangle: sec_rect,
-                    color: Some(*sec_color),
-                    depth: None,
-                    stencil: None,
-                });
-            }
-        }
-    }
-    clear_regions(env, id, ops.into_iter())
+    clear_regions(
+        env,
+        id,
+        regions
+            .into_iter()
+            .map(move |area| clear(target.clone(), area)),
+    )
 }
 
 fn clear_regions(

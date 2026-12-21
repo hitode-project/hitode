@@ -95,11 +95,16 @@ enum Kind {
     },
     Blit(gpu::Filter, u8),
 }
+fn default_color_outputs() -> u8 {
+    1
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Recipe {
     kind: Kind,
     raster: Raster,
     colors: Vec<u32>,
+    #[serde(default = "default_color_outputs")]
+    color_outputs: u8,
     depth: Option<u32>,
 }
 // Stable archive codes; these are not backend enum discriminants.
@@ -141,6 +146,7 @@ struct Key {
     kind: DrawKind,
     raster: Raster,
     colors: arrayvec::ArrayVec<Format, 8>,
+    color_outputs: u8,
     depth: Option<Format>,
     streams: arrayvec::ArrayVec<StreamKey, 16>,
     textures: arrayvec::ArrayVec<(bool, u8), 20>,
@@ -552,6 +558,7 @@ impl Pipelines {
             kind: DrawKind::Fixed(sampling),
             raster,
             colors: colors.iter().copied().collect(),
+            color_outputs: 1,
             depth,
             streams: arrayvec::ArrayVec::new(),
             textures: arrayvec::ArrayVec::new(),
@@ -568,6 +575,7 @@ impl Pipelines {
                 kind: Kind::Fixed(sampling),
                 raster,
                 colors: colors.iter().copied().map(format_code).collect(),
+                color_outputs: 1,
                 depth: depth.map(format_code),
             },
         )
@@ -586,6 +594,7 @@ impl Pipelines {
             kind: DrawKind::Program(draw.program.id),
             raster,
             colors: colors.iter().copied().collect(),
+            color_outputs: draw.program.color_outputs,
             depth,
             streams: draw
                 .streams
@@ -625,6 +634,7 @@ impl Pipelines {
                 },
                 raster,
                 colors: colors.iter().copied().map(format_code).collect(),
+                color_outputs: draw.program.color_outputs,
                 depth: depth.map(format_code),
             },
         )
@@ -641,6 +651,7 @@ impl Pipelines {
             kind: DrawKind::Blit(filter, sampling),
             raster: Raster::from(&state),
             colors: [color].into_iter().collect(),
+            color_outputs: 1,
             depth: None,
             streams: arrayvec::ArrayVec::new(),
             textures: arrayvec::ArrayVec::new(),
@@ -659,6 +670,7 @@ impl Pipelines {
                 kind: Kind::Blit(filter, sampling),
                 raster: Raster::from(&state),
                 colors: vec![format_code(color)],
+                color_outputs: 1,
                 depth: None,
             },
         )
@@ -930,7 +942,11 @@ impl Gpu {
                         .collect(),
                 },
                 raster: Raster::from(&state),
-                colors: vec![format_code(super::record::color_format(&target.image))],
+                colors: target
+                    .colors()
+                    .map(|image| format_code(super::record::color_format(image)))
+                    .collect(),
+                color_outputs: 1,
                 depth: target
                     .depth
                     .as_ref()
@@ -1201,12 +1217,17 @@ fn build(
                 colors: recipe
                     .colors
                     .iter()
-                    .map(|&f| p::ColorTarget {
+                    .enumerate()
+                    .map(|(slot, &f)| p::ColorTarget {
                         format: FORMATS[f as usize],
                         blend: r
                             .color_blend
                             .map(|b| (blend(b), blend(r.alpha_blend.unwrap_or(b)))),
-                        write_mask: r.color_write,
+                        write_mask: if slot < 8 && recipe.color_outputs & (1 << slot) != 0 {
+                            r.color_write
+                        } else {
+                            0
+                        },
                     })
                     .collect(),
                 depth_stencil: recipe.depth.map(|f| p::DepthStencil {
@@ -2530,6 +2551,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
                 kind: Kind::Fixed(0),
                 raster: Raster::from(&draw_state),
                 colors: vec![format_code(Format::Bgra8Unorm)],
+                color_outputs: 1,
                 depth: None,
             }
         };

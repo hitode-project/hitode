@@ -19,11 +19,7 @@ pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
     draw_target_of(env, d)
 }
 
-pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
-    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
-    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-        return Err(INVALID);
-    };
+fn target_surface(env: &Env<'_>, r: &Resource) -> Result<Target, u32> {
     // Authored native D3D9 permits Clear/draw while a lockable back buffer is
     // locked. Other default-pool resource locks still prohibit GPU drawing.
     if dc::leased(env, r)
@@ -35,6 +31,37 @@ pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
     r.surface
         .and_then(|s| (provider.target)(env.ext, s))
         .ok_or(INVALID)
+}
+
+fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u32> {
+    let Some(r) = resources::resource(env, address) else {
+        return Err(INVALID);
+    };
+    if r.kind != Kind::Surface || r.device != device_id || r.desc.Usage & 1 == 0 || r.desc.Pool != 0
+    {
+        return Err(INVALID);
+    }
+    Ok(com(env)
+        .identity::<Payload>(&env.sys.objects, address)
+        .unwrap())
+}
+
+pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
+    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        return Err(INVALID);
+    };
+    let target = target_surface(env, r)?;
+    let Some(secondary_id) = d.secondary_render_targets[0] else {
+        return Ok(target);
+    };
+    let Some(Payload::Resource(sr)) = com(env).get_identity(&env.sys.objects, secondary_id) else {
+        return Err(INVALID);
+    };
+    let secondary = target_surface(env, sr)?;
+    target
+        .with_extra_colors([secondary.image])
+        .map_err(|_| INVALID)
 }
 
 pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
@@ -90,7 +117,7 @@ pub(super) fn clear_initial(env: &mut Env<'_>, owner: Id, mut views: Vec<Target>
         owner,
         Operation::Clear {
             target,
-            outputs: [None; 3],
+            outputs: [None; 4],
             rectangle,
             color: Some([0.0; 4]),
             depth: None,
@@ -197,30 +224,23 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     if index >= 4 || (index == 0 && surface.is_null()) {
         return INVALID;
     }
-    if (1..=3).contains(&index) {
-        let slot = (index - 1) as usize;
-        let old = d.secondary_render_targets[slot];
+    if index >= 2 {
+        // NumSimultaneousRTs is 2: still accept NULL on slots 2..=3 so engines
+        // clearing all four D3D9 slots succeed, and reject non-null bindings.
+        return if surface.is_null() { 0 } else { INVALID };
+    }
+    if index == 1 {
+        let old = d.secondary_render_targets[0];
         let device_id = com(env)
             .identity::<Payload>(&env.sys.objects, this.addr())
             .unwrap();
         let new = if surface.is_null() {
             None
         } else {
-            let Some(r) = resources::resource(env, surface.addr()) else {
-                return INVALID;
-            };
-            if r.kind != Kind::Surface
-                || r.device != device_id
-                || r.desc.Usage & 1 == 0
-                || r.desc.Pool != 0
-            {
-                return INVALID;
+            match validate_surface(env, device_id, surface.addr()) {
+                Ok(id) => Some(id),
+                Err(error) => return error,
             }
-            Some(
-                com(env)
-                    .identity::<Payload>(&env.sys.objects, surface.addr())
-                    .unwrap(),
-            )
         };
         if old != new {
             if let Some(new_id) = new {
@@ -232,7 +252,8 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
             if let Some(Payload::Device(d)) =
                 com(env).get_identity_mut(&mut env.sys.objects, device_id)
             {
-                d.secondary_render_targets[slot] = new;
+                d.secondary_render_targets[0] = new;
+                d.hot.borrow_mut().target_version += 1;
             }
             release_binding(env, old);
         }
@@ -242,17 +263,14 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
     let device_id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
+    let new = match validate_surface(env, device_id, surface.addr()) {
+        Ok(id) => id,
+        Err(error) => return error,
+    };
     let Some(r) = resources::resource(env, surface.addr()) else {
         return INVALID;
     };
-    if r.kind != Kind::Surface || r.device != device_id || r.desc.Usage & 1 == 0 || r.desc.Pool != 0
-    {
-        return INVALID;
-    }
     let (width, height) = (r.desc.Width, r.desc.Height);
-    let new = com(env)
-        .identity::<Payload>(&env.sys.objects, surface.addr())
-        .unwrap();
     if old != Some(new) {
         let owner = resources::binding_owner(env, new);
         if !com(env).retain_internal(&mut env.sys.objects, owner) {
@@ -298,7 +316,7 @@ pub(super) fn get(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, output: Gue
         };
         match d.secondary_render_targets[(index - 1) as usize] {
             Some(id) => id,
-            None => return 0x88760866, // D3DERR_NOTFOUND
+            None => return resources::NOT_FOUND,
         }
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {

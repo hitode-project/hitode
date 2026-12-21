@@ -108,6 +108,8 @@ impl Default for ConstantBlock {
 pub struct Program {
     pub(super) id: u64,
     pub(super) writes_depth: bool,
+    /// Bitmask of fragment `@location(n)` color outputs declared by `fragment_main`.
+    pub color_outputs: u8,
     /// Complete WGSL with vertex_main and fragment_main entry points.
     pub(super) source: Arc<str>,
     pub(super) validation_error: Option<Arc<str>>,
@@ -135,6 +137,38 @@ pub struct ProgrammableDraw {
     pub parameters: [[u32; 4]; 40],
 }
 
+fn fragment_color_outputs(module: &naga::Module) -> u8 {
+    let Some(entry) = module
+        .entry_points
+        .iter()
+        .find(|entry| entry.stage == naga::ShaderStage::Fragment && entry.name == "fragment_main")
+    else {
+        return 1;
+    };
+    let Some(result) = &entry.function.result else {
+        return 0;
+    };
+    let mut mask = 0u8;
+    match &result.binding {
+        Some(naga::Binding::Location { location, .. }) if *location < 8 => {
+            mask |= 1 << *location;
+        }
+        None => {
+            if let naga::TypeInner::Struct { members, .. } = &module.types[result.ty].inner {
+                for member in members {
+                    if let Some(naga::Binding::Location { location, .. }) = &member.binding
+                        && *location < 8
+                    {
+                        mask |= 1 << *location;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    mask
+}
+
 impl Program {
     pub(super) const MAX_SOURCE_LEN: usize = 4 * 1024 * 1024;
     pub fn source(&self) -> &str {
@@ -144,11 +178,13 @@ impl Program {
         static NEXT_PROGRAM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         // Conservative: a false match only keeps a bound depth attachment.
         let writes_depth = source.contains("frag_depth");
-        let validation_error = super::program_module(&source)
-            .err()
-            .map(|error| Arc::from(error.to_string()));
+        let (color_outputs, validation_error) = match super::program_module(&source) {
+            Ok(module) => (fragment_color_outputs(&module), None),
+            Err(error) => (1, Some(Arc::from(error.to_string()))),
+        };
         Self {
             writes_depth,
+            color_outputs,
             id: NEXT_PROGRAM.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             source,
             validation_error,

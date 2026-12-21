@@ -405,7 +405,7 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
         MaxVertexIndex: 0x000f_ffff,
         MaxStreamStride: 2048,
         DevCaps2: 1 | 0x10, // STREAMOFFSET and CAN_STRETCHRECT_FROM_TEXTURES.
-        NumSimultaneousRTs: 1,
+        NumSimultaneousRTs: 2,
         VertexShaderVersion: if shader { 0xfffe_0000 | model << 8 } else { 0 },
         PixelShaderVersion: if shader { 0xffff_0000 | model << 8 } else { 0 },
         MaxVertexShaderConst: if shader { 256 } else { 0 },
