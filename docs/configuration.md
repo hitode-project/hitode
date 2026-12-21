@@ -47,7 +47,7 @@ In **Settings** → **Subtitles & translation**, choose the API format and enter
 | Gemini GenerateContent | `https://generativelanguage.googleapis.com/v1beta` | `/models/{model}:streamGenerateContent?alt=sse` | `x-goog-api-key` |
 | Claude Messages | `https://api.anthropic.com/v1` | `/messages` | `x-api-key` |
 
-A complete streaming endpoint also works. For Gemini, the model in a full URL must match the model field. Use HTTPS or loopback HTTP for a local service. URLs cannot include credentials, fragments or query strings except Gemini's `alt=sse`. Changing the format or base URL clears the previous key. The native launcher stores the active and alternate profiles with their separate keys in `<app_data_dir>/translation/settings.json` with private file permissions. The file is unencrypted and excluded from Android backups.
+A complete streaming endpoint also works. For Gemini, the model in a full URL must match the model field. Use HTTPS or loopback HTTP for a local service. URLs cannot include credentials, fragments or query strings except Gemini's `alt=sse`. Changing the format or base URL clears the previous key. The native launcher stores the active and alternate profiles with their separate keys in `<app_data_dir>/translation/settings.json` with private file permissions. Android backups exclude this file.
 
 Use **Save & use** to activate a provider. **New** starts a separate profile with no key. The selector shows the model if you leave the name blank. The selector remembers the active provider across launches. **Manage** edits or deletes the selected provider. **Test connection** sends one sample sentence using the selected provider and model. This can incur a charge. The test excludes game text, custom instructions, glossary and context. Switch providers from Settings or the subtitle panel. Switching cancels the pending request, clears translation context and turns off automatic translation. Deleting a provider removes its key.
 
@@ -68,6 +68,14 @@ Change the **Context limit** (0–16 turns, default 4). A turn is a completed or
 **System prompt** replaces the built-in instructions. Use `{target}` where the target language should appear. Without that placeholder, the launcher adds a target-language instruction first. Place `{terms}` and `{names}` where you want the glossary and character names. The launcher appends any table without a placeholder and sends the current reading separately. Leave the prompt blank to restore the built-in instructions. **Reset default** resets the effort, token limit, context limit and prompt.
 
 The optional manual input accepts a subset of LunaHook x86 H-Codes. String types are `HS`, `HQ`, `HV` and `HU`. Character types are `HA`, `HB`, `HW`, `HC` and `HI`. Sites use an absolute address in a loaded image or an offset from the image base or a named direct export. Inputs support stack and register offsets, data indirection, padding, code page, full strings, suppressed context and a direct split. The reader accepts either case for the H prefix and type. The full-string flag is uppercase `F`. The launcher saves accepted codes per game. Readings stay in the session.
+
+## Local credentials
+
+Translation profiles and cloud save credentials share device protection. macOS and iOS keep a random key in Keychain and protect each file with XChaCha20-Poly1305. Android uses AES-GCM with a separate Android Keystore key per service. No biometric enrollment, StrongBox or Google services are required. A loaded translation session uses memory for each request.
+
+On first access, Hitode verifies that it can decrypt the new copy before atomically replacing an older plaintext file. If device protection is unavailable, existing plaintext remains readable and new saves can use private plaintext files (mode `0600` on Unix). Settings shows a notice when credentials are stored this way. The next load or save tries device protection again.
+
+An encrypted file that cannot be unlocked is preserved. Unlock the device or keychain and reopen the settings. Copying a protected file alone to a different device cannot restore the credentials. Keep a separate copy of your cloud save passphrase.
 
 ## Launcher runtime and library settings
 
@@ -112,7 +120,7 @@ Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry
 A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
-Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`) and listens only while paired peers exist or pairing is active. Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
+Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`) and listens only while paired peers exist or pairing is active. Cloud credentials use [local credential protection](#local-credentials). Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
 
 Automatic update checks default to on (`autoCheckUpdates`). The launcher checks the latest GitHub release in the foreground library at most once every 24 hours. Settings shows the installed version and offers manual checks even when automatic checks are off. A newer release is offered as a download link, and on macOS from a writable `.app` bundle it can also download, verify its hybrid Ed25519 + ML-DSA-87 signature, replace the bundle and relaunch in place.
 

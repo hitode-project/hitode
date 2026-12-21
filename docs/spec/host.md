@@ -82,6 +82,8 @@ The overlay registers the translation listener before submitting text. It orders
 
 An explicit retry bypasses local reuse and omits the current text from its own context. Translating a history entry or a text selection neither reads nor updates the live conversation. The session retains at most 64 previous display lines separately from the local result cache. Clearing context cancels pending work and clears the conversation and results.
 
+Translation and cloud save credentials share device-backed storage. On first read the launcher validates legacy JSON and verifies an encryption round trip before replacing it atomically. Private plaintext storage remains available when system protection fails, with a notice in settings. A failed unlock returns an error and leaves the protected file intact.
+
 The native launcher keeps API keys out of settings responses and scopes each key to a profile, protocol and endpoint. Profile switches require renewed activation of automatic translation. A connection test sends only a fixed sample with built-in instructions. Model discovery uses authenticated GET requests to the configured models endpoint without prompts or readings. Only model identifiers cross into the overlay. Each profile stores reasoning effort and an optional output token limit. Provider default omits the effort parameter. Prompt expansion substitutes target, terms and names once without evaluating placeholders in vocabulary entries. OpenAI Chat Completions, Gemini GenerateContent and Claude Messages send only visible assistant text to the requesting window. Reasoning blocks, refusals and truncated responses never enter the translation history. Errors carry a code without service messages, URLs or subtitle text.
 
 ## Game view

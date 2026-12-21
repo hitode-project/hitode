@@ -85,6 +85,7 @@ export type CloudStatusView = {
   hasPassword: boolean;
   hasSecretKey: boolean;
   hasPassphrase: boolean;
+  plaintextCredentials?: boolean;
   knownRepoId: string | null;
   lastSyncedAt: number | null;
 };

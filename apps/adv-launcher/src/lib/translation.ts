@@ -36,6 +36,7 @@ export interface TranslationConfig {
   maxTokens: number | null;
   systemPrompt: string;
   hasKey: boolean;
+  plaintextCredentials?: boolean;
   revision: number;
 }
 

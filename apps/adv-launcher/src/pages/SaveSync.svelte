@@ -756,6 +756,9 @@
         />
       </div>
 
+      {#if cloudView?.plaintextCredentials && (cloudView.hasPassword || cloudView.hasSecretKey || cloudView.hasPassphrase)}
+        <p class="alert">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
+      {/if}
       <div class="toolbar">
         {#if cloudView?.enabled}
           <button

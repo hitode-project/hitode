@@ -616,6 +616,9 @@ class MainActivity : TauriActivity() {
      */
     fun hasSpen(): Boolean = packageManager.hasSystemFeature("com.sec.feature.spen_usp")
 
+    fun cryptCredentials(scope: String, data: ByteArray, encrypt: Boolean): ByteArray? =
+        DeviceCredentials.crypt(scope, data, encrypt)
+
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val tracked = trackedGamepads[event.deviceId]
         if (tracked != null && event.action == MotionEvent.ACTION_MOVE) {

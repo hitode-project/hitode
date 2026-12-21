@@ -10,13 +10,11 @@ use profiles::{Config, Profiles};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
-    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tauri::{Emitter, State, WebviewWindow, async_runtime};
-use zeroize::Zeroizing;
 
 // Only these error codes cross IPC. Service bodies and HTTP errors can
 // contain the input, credentials or private endpoint details.
@@ -239,18 +237,9 @@ pub(crate) struct Translations {
 
 impl Translations {
     pub fn new(data_dir: &Path) -> Self {
-        let path = data_dir.join("translation").join("settings.json");
-        let profiles = fs::read(&path)
-            .ok()
-            .and_then(|bytes| Profiles::load(&Zeroizing::new(bytes)))
-            .map(Arc::new)
-            .unwrap_or_default();
         Self {
-            path,
-            session: Mutex::new(Session {
-                profiles,
-                ..Default::default()
-            }),
+            path: data_dir.join("translation").join("settings.json"),
+            session: Mutex::new(Session::default()),
         }
     }
 

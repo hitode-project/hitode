@@ -1,10 +1,11 @@
 //! Named translation services. Only the selected profile's editable fields
 //! and credential-free labels for the other profiles cross the webview boundary.
 use super::{Error, Instructions, Protocol, Translations, api};
-use crate::credentials::write_secrets_atomic;
+use crate::credentials::{CredentialStore, Protection};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager, State, async_runtime};
 
+const STORE: CredentialStore = CredentialStore("translation");
 const MAX_TURNS: usize = 16;
 
 fn default_context_turns() -> usize {
@@ -78,6 +79,7 @@ pub(crate) struct Settings {
     effort: Option<Effort>,
     max_tokens: Option<u32>,
     has_key: bool,
+    plaintext_credentials: bool,
     revision: u64,
 }
 
@@ -143,15 +145,18 @@ pub(super) struct Profiles {
     pub(super) active: Config,
     #[serde(default)]
     pub(super) others: Vec<Config>,
+    #[serde(skip)]
+    pub(super) protection: Option<Protection>,
 }
 
 impl Profiles {
-    pub(super) fn load(bytes: &[u8]) -> Option<Self> {
-        let mut profiles: Self = serde_json::from_slice(bytes).ok()?;
+    fn load(path: &std::path::Path) -> Result<Self, Error> {
+        let (mut profiles, protection) = STORE.read::<Self>(path).map_err(|_| "storage")?;
+        profiles.protection = Some(protection);
         if profiles.active.profile_id.is_empty() && !profiles.active.model.is_empty() {
             profiles.active.profile_id = "default".into();
         }
-        Some(profiles)
+        Ok(profiles)
     }
 
     fn settings(&self, revision: u64) -> Settings {
@@ -185,6 +190,8 @@ impl Profiles {
             effort: active.effort,
             max_tokens: active.max_tokens,
             has_key: active.api_key.is_some(),
+            plaintext_credentials: self.protection == Some(Protection::Plaintext)
+                && (active.api_key.is_some() || self.others.iter().any(|c| c.api_key.is_some())),
             revision,
         }
     }
@@ -223,20 +230,35 @@ impl Profiles {
 }
 
 #[tauri::command]
-pub(crate) fn translation_config(state: State<'_, Translations>) -> Settings {
-    let session = state.session.lock().unwrap();
-    session.profiles.settings(session.revision)
+pub(crate) async fn translation_config(app: tauri::AppHandle) -> Result<Settings, Error> {
+    async_runtime::spawn_blocking(move || {
+        let state = app.state::<Translations>();
+        let session = state.loaded_session()?;
+        Ok(session.profiles.settings(session.revision))
+    })
+    .await
+    .map_err(|_| "storage")?
 }
 
 impl Translations {
+    // Only the first settings/overlay request pays for the device store. A
+    // failed unlock leaves the file intact and the next open can try again.
+    fn loaded_session(&self) -> Result<std::sync::MutexGuard<'_, super::Session>, Error> {
+        let mut session = self.session.lock().unwrap();
+        if session.profiles.protection.is_none() {
+            session.profiles = Profiles::load(&self.path)?.into();
+        }
+        Ok(session)
+    }
+
     fn update(
         &self,
         edit: impl FnOnce(&mut Profiles) -> Result<(), Error>,
     ) -> Result<Settings, Error> {
-        let mut session = self.session.lock().unwrap();
+        let mut session = self.loaded_session()?;
         let mut profiles = (*session.profiles).clone();
         edit(&mut profiles)?;
-        write_secrets_atomic(&self.path, &profiles).map_err(|_| "storage")?;
+        profiles.protection = Some(STORE.write(&self.path, &profiles).map_err(|_| "storage")?);
         session.reset();
         session.profiles = profiles.into();
         Ok(session.profiles.settings(session.revision))
@@ -361,7 +383,17 @@ mod tests {
     // spec: HOST-OVL-11
     #[test]
     fn profiles_keep_their_own_keys_even_at_the_same_endpoint() {
-        let mut profiles = Profiles::load(br#"{"baseUrl":"https://api.openai.com/v1","model":"sample","target":"zh-CN","apiKey":"legacy-key"}"#).unwrap();
+        let dir = std::env::temp_dir().join(format!("hitode-profile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, br#"{"baseUrl":"https://api.openai.com/v1","model":"sample","target":"zh-CN","apiKey":"legacy-key"}"#).unwrap();
+        let mut profiles = Profiles::load(&path).unwrap();
+        assert!(
+            !std::fs::read(&path)
+                .unwrap()
+                .windows(10)
+                .any(|s| s == b"legacy-key")
+        );
         let legacy = profiles.settings(0);
         assert!(legacy.protocol == Protocol::OpenAI);
         assert_eq!(legacy.target, "zh-CN");
@@ -388,7 +420,10 @@ mod tests {
         profiles.select(&legacy.profile_id).unwrap();
         assert_eq!(profiles.save(second.clone()), Err("profile"));
 
-        let mut restored = Profiles::load(&serde_json::to_vec(&profiles).unwrap()).unwrap();
+        STORE.write(&path, &profiles).unwrap();
+        let mut restored = Profiles::load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
         assert_eq!(restored.active.api_key.as_deref(), Some("legacy-key"));
         let settings = restored.settings(1);
         assert_eq!(settings.profiles.len(), 2);

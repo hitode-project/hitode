@@ -20,13 +20,13 @@ use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 /// MainActivity, for the trackpad cursor and UI-thread LAN NSD replay; set by `nativeScreen`/`nativeResume`.
-static ACTIVITY: Mutex<Option<(JavaVM, GlobalRef)>> = Mutex::new(None);
+static ACTIVITY: Mutex<Option<(Arc<JavaVM>, GlobalRef)>> = Mutex::new(None);
 /// Desired LAN NSD registration persisted across startup races and Activity recreation.
 static DESIRED_LAN_SERVICE: Mutex<DesiredLanService> = Mutex::new(DesiredLanService {
     spec: None,
@@ -220,7 +220,7 @@ fn remember_activity_and_replay(env: &mut JNIEnv<'_>, activity: &JObject<'_>) {
                 Some((_, prev)) => !env.is_same_object(prev.as_obj(), activity).unwrap_or(false),
                 None => true,
             };
-            *slot = Some((vm, global_activity));
+            *slot = Some((Arc::new(vm), global_activity));
         }
         _ => {
             clear_jni_exception(env, "remember_activity");
@@ -459,6 +459,36 @@ pub(crate) fn has_spen() -> bool {
             false
         }
     }
+}
+
+/// Keystore IPC can block. Snapshot the activity before attaching the worker
+/// so the UI thread never waits on it during activity recreation.
+pub(crate) fn crypt_credentials(scope: &str, data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+    let (vm, activity) = ACTIVITY.lock().ok()?.clone()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let result = env.with_local_frame(8, |env| -> jni::errors::Result<Vec<u8>> {
+        let name = env.new_string(scope)?;
+        let input = env.byte_array_from_slice(data)?;
+        let output = env
+            .call_method(
+                &activity,
+                "cryptCredentials",
+                "(Ljava/lang/String;[BZ)[B",
+                &[
+                    JValue::Object(&name),
+                    JValue::Object(&input),
+                    JValue::Bool(encrypt.into()),
+                ],
+            )?
+            .l()?;
+        env.convert_byte_array(jni::objects::JByteArray::from(output))
+    });
+    // Device providers can throw. Don't log exceptions containing key details
+    // or leave one pending on a reused worker.
+    if result.is_err() {
+        let _ = env.exception_clear();
+    }
+    result.ok()
 }
 
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or

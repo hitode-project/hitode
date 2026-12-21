@@ -121,6 +121,9 @@
         {t("翻译提供方")}
         {#if !saved?.profileId || editing}<span>{format.api}</span>{/if}
       </h2>
+      {#if saved?.plaintextCredentials}
+        <p class="error">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
+      {/if}
       {#if saved?.profileId && !editing}
         <div class="profiles">
           <TranslationProfileSelect config={saved} disabled={!!busy} onpick={(id) => run("switch", id)} />

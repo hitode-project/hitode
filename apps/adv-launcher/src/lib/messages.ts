@@ -330,6 +330,10 @@ export const messages: Record<string, [string, string]> = {
   "帧率显示": ["Frame rate", "フレームレート"],
   "字幕与翻译": ["Subtitles & translation", "字幕と翻訳"],
   "字幕": ["Subtitles", "字幕"],
+  "本机凭据当前以明文保存在应用私有目录中。": [
+    "Credentials are currently stored as plain text in the app’s private folder on this device.",
+    "現在、認証情報はこの端末のアプリ専用フォルダに平文で保存されています。",
+  ],
   "翻译提供方": ["Translation provider", "翻訳サービス"],
   "提供方名称（可选）": ["Provider name (optional)", "サービス名（任意）"],
   "新建提供方": ["New provider", "翻訳サービスを追加"],
