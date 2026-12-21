@@ -262,6 +262,46 @@ struct Written {
     turn: u32,
     mask: u64,
 }
+struct StagingWindow<'a> {
+    valid: &'a [u64],
+    len: usize,
+    start: u64,
+    end: u64,
+    converter: u64,
+    refresh_future: bool,
+}
+impl StagingWindow<'_> {
+    fn horizon(&self) -> u64 {
+        self.end.max(self.converter)
+    }
+    fn is_valid(&self, frame: u64) -> bool {
+        self.len != 0
+            && frame >= self.start
+            && frame < self.end
+            && ((self.valid[((frame as usize) & (self.len - 1)) / 64]
+                >> (((frame as usize) & (self.len - 1)) % 64))
+                & 1
+                != 0)
+    }
+    fn can_refresh(&self, frame: u64) -> bool {
+        self.refresh_future && frame >= self.converter
+    }
+    fn refresh_range(&self, start: u64, count: u64) -> std::ops::Range<u64> {
+        if !self.refresh_future {
+            return 0..0;
+        }
+        start.max(self.converter).max(self.start)..(start + count).min(self.end)
+    }
+}
+#[derive(Clone, Copy)]
+struct MarkSpan {
+    playing: bool,
+    generation: u32,
+    current: u64,
+    total: u64,
+    frame: u64,
+    count: u64,
+}
 #[derive(Clone, Copy, Default)]
 struct Coverage {
     epochs: [Written; 2],
@@ -578,9 +618,10 @@ impl RingVoice {
     pub(crate) fn phase_q32(&self) -> u64 {
         self.phase
     }
-    /// Monotonic source byte frontier committed into host staging (for staged
-    /// rings) or consumed by the resampler (for unbuffered rings), and never
-    /// reread from guest memory.
+    /// Monotonic source byte frontier of host staging (for staged rings) or
+    /// resampler consumption (for unbuffered rings). Explicit future unlocks
+    /// may refresh unconsumed frames within the staging window without moving
+    /// this frontier backward.
     pub(crate) fn total_write_position(&self) -> u64 {
         let mut frame = self.phase >> 32;
         if self.playing {
@@ -969,43 +1010,21 @@ impl RingVoice {
         let dist = (start + total - (self.phase >> 32) % total) % total;
         self.playing && start < total && dist > 0 && dist + u64::from(len / self.align()) <= total
     }
-    fn refresh_unlock(&mut self, frame: u64, count: u64, future: bool) {
-        if future {
-            let current = self.phase >> 32;
-            let total = self.frames();
-            let start = current + (frame + total - current % total) % total;
-            self.clear_staged_range(
-                start
-                    .max(self.converter_frame)
-                    .max(self.source.staged_start)
-                    ..(start + count).min(self.source.staged_end),
-            );
-        }
-        self.refresh_staged();
-    }
-    #[allow(clippy::too_many_arguments)]
     fn mark_coverage(
         cells: &mut [Coverage],
-        staged_valid: &[u64],
-        staged_len: usize,
-        staged_start: u64,
-        staged_end: u64,
-        playing: bool,
-        generation: u32,
-        current: u64,
-        total: u64,
-        mut frame: u64,
-        mut count: u64,
+        window: &StagingWindow<'_>,
+        span: MarkSpan,
         check_cells: bool,
-        future: bool,
     ) {
-        let cur_turn = current / total;
-        let cur_rem = current % total;
+        let cur_turn = span.current / span.total;
+        let cur_rem = span.current % span.total;
+        let horizon = window.horizon();
+        let (mut frame, mut count) = (span.frame, span.count);
         while count != 0 {
-            frame %= total;
+            frame %= span.total;
             let bit = (frame % 64) as u32;
-            if !playing {
-                let run = (64 - u64::from(bit)).min(count).min(total - frame);
+            if !span.playing {
+                let run = (64 - u64::from(bit)).min(count).min(span.total - frame);
                 let mask = if run == 64 {
                     u64::MAX
                 } else {
@@ -1016,41 +1035,39 @@ impl RingVoice {
                 count -= run;
                 continue;
             }
-            let base_frame = cur_turn * total + frame;
+            let base_frame = cur_turn * span.total + frame;
             if frame < cur_rem {
                 let run = (64 - u64::from(bit))
                     .min(count)
-                    .min(total - frame)
+                    .min(span.total - frame)
                     .min(cur_rem - frame);
                 let mask = if run == 64 {
                     u64::MAX
                 } else {
                     ((1 << run) - 1) << bit
                 };
-                cells[frame as usize / 64].mark(generation, (cur_turn + 1) as u32, mask);
+                cells[frame as usize / 64].mark(span.generation, (cur_turn + 1) as u32, mask);
                 frame += run;
                 count -= run;
-            } else if base_frame < staged_end {
-                let is_valid = staged_len != 0
-                    && base_frame >= staged_start
-                    && ((staged_valid[((base_frame as usize) & (staged_len - 1)) / 64]
-                        >> (((base_frame as usize) & (staged_len - 1)) % 64))
-                        & 1
-                        != 0);
+            } else if base_frame < horizon {
                 let is_covered = check_cells
-                    && cells[frame as usize / 64].covers(generation, cur_turn as u32, bit);
-                let turn = cur_turn + u64::from(!future && (is_valid || is_covered));
-                cells[frame as usize / 64].mark(generation, turn as u32, 1u64 << bit);
+                    && cells[frame as usize / 64].covers(span.generation, cur_turn as u32, bit);
+                let next_turn = !window.can_refresh(base_frame)
+                    && (base_frame < window.converter
+                        || window.is_valid(base_frame)
+                        || is_covered);
+                let turn = cur_turn + u64::from(next_turn);
+                cells[frame as usize / 64].mark(span.generation, turn as u32, 1u64 << bit);
                 frame += 1;
                 count -= 1;
             } else {
-                let run = (64 - u64::from(bit)).min(count).min(total - frame);
+                let run = (64 - u64::from(bit)).min(count).min(span.total - frame);
                 let mask = if run == 64 {
                     u64::MAX
                 } else {
                     ((1 << run) - 1) << bit
                 };
-                cells[frame as usize / 64].mark(generation, cur_turn as u32, mask);
+                cells[frame as usize / 64].mark(span.generation, cur_turn as u32, mask);
                 frame += run;
                 count -= run;
             }
@@ -1216,29 +1233,28 @@ impl RingVoice {
         {
             self.source.streaming = true;
         }
-        let frame = u64::from(offset / self.align());
-        let count = u64::from(len / self.align());
-        let total = self.frames();
+        let align = self.align();
+        let span = MarkSpan {
+            playing: self.playing,
+            generation: self.source.generation as u32,
+            current: self.phase >> 32,
+            total: self.frames(),
+            frame: u64::from(offset / align),
+            count: u64::from(len / align),
+        };
         let future = self.future_lock((offset, len));
-        Self::mark_coverage(
-            &mut self.source.written,
-            &self.source.staged_valid,
-            self.source.staged.len(),
-            self.source.staged_start,
-            self.source.staged_end,
-            self.playing,
-            self.source.generation as u32,
-            self.phase >> 32,
-            total,
-            frame,
-            count,
-            true,
-            future,
-        );
+        let window = StagingWindow {
+            valid: &self.source.staged_valid,
+            len: self.source.staged.len(),
+            start: self.source.staged_start,
+            end: self.source.staged_end,
+            converter: self.converter_frame,
+            refresh_future: future,
+        };
+        Self::mark_coverage(&mut self.source.written, &window, span, true);
     }
     /// Called at Unlock once guest PCM bytes are written into shared storage,
     /// freezing newly committed frames inside the active staging window.
-    #[cfg(test)]
     pub fn committed(&mut self, offset: u32, len: u32) {
         self.commit_piece(offset, len, (offset, len));
     }
@@ -1249,27 +1265,32 @@ impl RingVoice {
         if self.playing && len < self.source.bytes {
             self.partial_commits = true;
         }
-        let frame = u64::from(offset / self.align());
-        let count = u64::from(len / self.align());
-        let total = self.frames();
-        let current = self.phase >> 32;
+        let align = self.align();
+        let span = MarkSpan {
+            playing: self.playing,
+            generation: self.source.generation as u32,
+            current: self.phase >> 32,
+            total: self.frames(),
+            frame: u64::from(offset / align),
+            count: u64::from(len / align),
+        };
         let future = self.future_lock(lock);
-        Self::mark_coverage(
-            &mut self.committed,
-            &self.source.staged_valid,
-            self.source.staged.len(),
-            self.source.staged_start,
-            self.source.staged_end,
-            self.playing,
-            self.source.generation as u32,
-            current,
-            total,
-            frame,
-            count,
-            false,
-            future,
-        );
-        self.refresh_unlock(frame, count, future);
+        let refresh = {
+            let window = StagingWindow {
+                valid: &self.source.staged_valid,
+                len: self.source.staged.len(),
+                start: self.source.staged_start,
+                end: self.source.staged_end,
+                converter: self.converter_frame,
+                refresh_future: future,
+            };
+            Self::mark_coverage(&mut self.committed, &window, span, false);
+            Self::mark_coverage(&mut self.source.written, &window, span, false);
+            let dist = (span.frame + span.total - span.current % span.total) % span.total;
+            window.refresh_range(span.current + dist, span.count)
+        };
+        self.clear_staged_range(refresh);
+        self.refresh_staged();
     }
     fn render_native(&mut self, out: &mut [f32], channels: u16, missing: &mut [u64]) -> usize {
         self.audible = false;
@@ -1888,5 +1909,88 @@ mod tests {
                 .iter()
                 .all(|&x| (x - 1000. / 32768.).abs() < 1e-4)
         );
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn lock_render_unlock_keeps_written_and_committed_on_same_turn() {
+        let (mut voice, data) = preloaded(4512);
+        let mut miss = [0u64; 64];
+        voice.render(&mut vec![0.0f32; 3072], 1, 48000, &mut miss);
+        assert_eq!(voice.phase >> 32, 3072);
+
+        // Lock [4096..4512) while strictly ahead of play, write new PCM, then
+        // advance play to 4096 before Unlock so future_lock turns false.
+        voice.written(4096 * 2, 416 * 2);
+        for slot in &data.0[4096..4512] {
+            slot.store(16384, Ordering::Relaxed);
+        }
+        voice.render(&mut vec![0.0f32; 1024], 1, 48000, &mut miss);
+        assert_eq!(voice.phase >> 32, 4096);
+        voice.committed(4096 * 2, 416 * 2);
+
+        let expected_old = 1000.0 / 32768.0;
+        let expected_new = 16384.0 / 32768.0;
+
+        // Current turn still plays the pre-staged old samples.
+        let mut cur = vec![0.0f32; 416];
+        miss.fill(0);
+        voice.render(&mut cur, 1, 48000, &mut miss);
+        assert!(cur.iter().all(|&x| (x - expected_old).abs() < 1e-4));
+
+        // Advance to turn 1 frame 4096 and verify the new samples play with 0 missing frames.
+        for n in [3680, 4096] {
+            voice.render(&mut vec![0.0f32; n], 1, 48000, &mut miss);
+        }
+        assert_eq!(voice.phase >> 32, 8192 + 4096);
+        let mut next = vec![0.0f32; 416];
+        miss.fill(0);
+        voice.render(&mut next, 1, 48000, &mut miss);
+        assert!(next.iter().all(|&x| (x - expected_new).abs() < 1e-4));
+        assert!(miss.iter().all(|&word| word == 0));
+    }
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn resampled_unlock_preserves_next_turn_for_converter_consumed_frames() {
+        let data = Arc::new(SharedPcm(
+            (0..8192).map(|_| AtomicI16::new(1000)).collect(),
+        ));
+        let mut voice = RingVoice::new(RingConfig {
+            view: data.clone(),
+            bytes: 8192 * 2,
+            channels: 1,
+            bits: 16,
+            float: false,
+            frequency: 48000,
+            output_rate: 44100,
+            notifications: vec![(4096, 1), (12288, 1)],
+        })
+        .unwrap();
+        voice.written(0, 4512 * 2);
+        voice.committed(0, 4512 * 2);
+        voice.play(true);
+
+        let mut miss = [0u64; 64];
+        voice.render(&mut vec![0.0f32; 3072], 1, 44100, &mut miss);
+        let play = voice.phase >> 32;
+        let consumed = voice.converter_frame;
+        assert!(consumed > play + 16);
+
+        // Lock and immediately Unlock frames already consumed by the resampler.
+        let start = (play + 1) as u32;
+        let count = (consumed - (play + 1)) as u32;
+        voice.written(start * 2, count * 2);
+        for slot in &data.0[start as usize..(start + count) as usize] {
+            slot.store(16384, Ordering::Relaxed);
+        }
+        voice.committed(start * 2, count * 2);
+
+        // Both written and committed coverage must record turn 1 for consumed frames.
+        let generation = voice.source.generation as u32;
+        for frame in start..start + count {
+            let cell = frame as usize / 64;
+            let bit = frame % 64;
+            assert!(voice.source.written[cell].covers(generation, 1, bit));
+            assert!(voice.committed[cell].covers(generation, 1, bit));
+        }
     }
 }
