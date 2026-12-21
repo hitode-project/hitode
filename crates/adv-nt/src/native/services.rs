@@ -166,18 +166,38 @@ fn get_file_size_ex<M: Mem>(mem: &mut M, [handle, at, ..]: [u32; 7]) -> Result<R
     complete(mem, 1u32)
 }
 
-fn position(file: &crate::file::state::Entry, distance: i64, method: u32) -> Result<i64, u32> {
-    if file.kind == 3 {
-        return Err(1);
-    }
-    let base = match method {
-        0 => 0,
-        1 => file.position.get(),
-        2 => file.size().map_err(dos_error)? as i64,
-        _ => return Err(87),
+struct Seek {
+    cursor: std::rc::Rc<std::cell::Cell<i64>>,
+    at: Result<i64, u32>,
+}
+
+fn position<M: Mem>(mem: &M, handle: u32, distance: i64, method: u32) -> Result<Seek, Stop> {
+    let (cursor, base) = match file(mem, handle) {
+        Ok(file) => {
+            let base = match method {
+                _ if file.kind == 3 => Err(1),
+                0 => Ok(0),
+                1 => Ok(file.position.get()),
+                2 => file.size().map(|size| size as i64).map_err(dos_error),
+                _ => Err(87),
+            };
+            (file.position, base)
+        }
+        // A seek before the first read only needs the server's shared cursor.
+        #[cfg(any(target_vendor = "apple", target_os = "android"))]
+        Err(Stop::Guest) if method < 2 && mem.services().thread != 0 => {
+            let cursor = adv_wineserver::regular_file_position(mem.services().thread, handle)
+                .ok_or(Stop::Guest)?;
+            let base = if method == 0 { 0 } else { cursor.get() };
+            (cursor, Ok(base))
+        }
+        Err(stop) => return Err(stop),
     };
-    let position = base.wrapping_add(distance);
-    if position < 0 { Err(131) } else { Ok(position) }
+    let at = base.and_then(|base| {
+        let position = base.wrapping_add(distance);
+        if position < 0 { Err(131) } else { Ok(position) }
+    });
+    Ok(Seek { cursor, at })
 }
 
 fn set_file_pointer_ex<M: Mem>(
@@ -191,8 +211,8 @@ fn set_file_pointer_ex<M: Mem>(
     if method == 0 && distance < 0 {
         return error(mem, 131, 0);
     }
-    let file = file(mem, handle)?;
-    let at = match position(&file, distance, method) {
+    let seek = position(mem, handle, distance, method)?;
+    let at = match seek.at {
         Ok(at) => at,
         Err(code) => return error(mem, code, 0),
     };
@@ -204,7 +224,7 @@ fn set_file_pointer_ex<M: Mem>(
     if output == Err(Stop::Slow) {
         return Err(Stop::Slow);
     }
-    file.position.set(at);
+    seek.cursor.set(at);
     if let Some(output) = output? {
         // SAFETY: the output was checked before changing host state.
         unsafe { output.cast::<i64>().write_unaligned(at.to_le()) };
@@ -228,8 +248,8 @@ fn set_file_pointer<M: Mem>(
     if method == 0 && distance < 0 {
         return error(mem, 131, u32::MAX);
     }
-    let file = file(mem, handle)?;
-    let at = match position(&file, distance, method) {
+    let seek = position(mem, handle, distance, method)?;
+    let at = match seek.at {
         Ok(at) => at,
         Err(code) => return error(mem, code, u32::MAX),
     };
@@ -246,7 +266,7 @@ fn set_file_pointer<M: Mem>(
     } else {
         None
     };
-    file.position.set(at);
+    seek.cursor.set(at);
     if let Some(output) = output? {
         // SAFETY: checked high-word output.
         unsafe {

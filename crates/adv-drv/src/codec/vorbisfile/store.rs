@@ -91,6 +91,7 @@ mod tests {
             datasource: 1,
             callbacks: [0; 4],
             arena: 0,
+            read_mode: super::super::ReadMode::Observe,
             seekable: false,
             partial: false,
             busy: false,

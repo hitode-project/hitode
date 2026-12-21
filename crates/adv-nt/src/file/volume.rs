@@ -223,7 +223,14 @@ struct Namespace {
     identities: RefCell<HashMap<(u64, u64), Rc<Identity>>>,
     replaced: Vec<Replaced>,
 }
+#[derive(Default)]
+struct OpenPaths {
+    revision: u64,
+    paths: HashMap<Vec<u16>, PathBuf>,
+}
+
 struct GameDrive {
+    opens: RefCell<OpenPaths>,
     letter: char,
     root: PathBuf,
     folder: PathBuf,
@@ -286,6 +293,7 @@ impl Mounts {
         let ns = Rc::get_mut(&mut self.0).expect("mounts precede process startup");
         std::fs::create_dir_all(root.join("Games"))?;
         ns.game = Some(GameDrive {
+            opens: RefCell::default(),
             letter,
             root: root.to_owned(),
             folder: game.canonicalize()?,
@@ -378,6 +386,50 @@ impl Mounts {
             .iter()
             .map(|(letter, mount)| (*letter, mount.root.clone()))
             .collect()
+    }
+    /// Only reuse paths on the fixed drive, resolved exactly as requested.
+    /// The server still opens the file and checks sharing on every request.
+    pub(super) fn read_path(
+        &self,
+        name: &[u16],
+        resolve: impl FnOnce() -> Result<Lookup, super::Error>,
+    ) -> Result<Lookup, super::Error> {
+        let Some(game) = &self.0.game else {
+            return resolve();
+        };
+        let since = adv_wineserver::names_revision();
+        {
+            let mut opens = game.opens.borrow_mut();
+            if opens.revision != since {
+                opens.paths.clear();
+                opens.revision = since;
+            } else if let Some(host) = opens.paths.get(name) {
+                // A host-side relink can change the identity behind this spelling.
+                return Ok(Lookup::Found(
+                    self.replacement(host).unwrap_or_else(|| host.clone()),
+                ));
+            }
+        }
+        let result = resolve()?;
+        if let Lookup::Found(host) = &result
+            && let Ok(relative) = host.strip_prefix(&game.folder)
+            && let Some(relative) = relative.to_str()
+            && format!(
+                r"\??\{}:\Games\{}",
+                game.letter,
+                relative.replace('/', "\\")
+            )
+            .encode_utf16()
+            .eq(name.iter().copied())
+            && adv_wineserver::names_revision() == since
+        {
+            let mut opens = game.opens.borrow_mut();
+            if opens.paths.len() == 256 {
+                opens.paths.clear();
+            }
+            opens.paths.insert(name.to_vec(), host.clone());
+        }
+        Ok(result)
     }
     pub fn lookup(&self, devices: &Path, name: &[u16]) -> Option<Result<Lookup, u32>> {
         let text = String::from_utf16(name).ok()?;
@@ -781,6 +833,20 @@ mod tests {
         assert_eq!(mounts.replacement(&drive.join("other.ini")), None);
         assert_eq!(mounts.original(&file), original);
         assert_eq!(mounts.original(&drive), drive);
+
+        let isolated = root.join("drive");
+        mounts.attach_game('D', &isolated, &game).unwrap();
+        let other = game.canonicalize().unwrap().join("other.ini");
+        let name: Vec<u16> = mounts.nt_name(&isolated, &other).encode_utf16().collect();
+        let open = || {
+            mounts
+                .read_path(&name, || Ok(Lookup::Found(other.clone())))
+                .unwrap()
+        };
+        assert_eq!(open(), Lookup::Found(other.clone()));
+        std::fs::remove_file(&other).unwrap();
+        std::fs::hard_link(&original, &other).unwrap();
+        assert_eq!(open(), Lookup::Found(file));
         std::fs::remove_dir_all(root).unwrap();
     }
 

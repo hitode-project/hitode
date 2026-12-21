@@ -340,18 +340,24 @@ impl Open {
     /// Opens the file and returns the Information value.
     fn open(&self, env: &mut Env<'_>) -> Result<u32, Error> {
         let attributes = Attributes::read(env, self.attributes)?;
-        if attributes.name.is_none() {
-            return Err(status::INVALID_PARAMETER.into());
-        }
+        let name = attributes
+            .name
+            .as_deref()
+            .ok_or(status::INVALID_PARAMETER)?;
         if self.options & FILE_OPEN_BY_FILE_ID != 0 {
             return Err(Error::Unsupported("opening a file by its id".into()));
         }
-        let lookup = lookup_attributes(env, &attributes)?;
+        let read_only = self.disposition == FILE_OPEN
+            && self.access & 0x5001_0156 == 0
+            && self.options & 0x1000 == 0;
+        let lookup = if read_only && attributes.root == 0 {
+            volume::mounts(env).read_path(name, || lookup_name(env, name))?
+        } else {
+            lookup_attributes(env, &attributes)?
+        };
         if let Lookup::Found(host) | Lookup::Missing(host) = &lookup
+            && !read_only
             && volume::mounts(env).read_only(host)
-            && (self.access & 0x5001_0156 != 0
-                || self.disposition != FILE_OPEN
-                || self.options & 0x1000 != 0)
         {
             return Err(volume::WRITE_PROTECTED.into());
         }

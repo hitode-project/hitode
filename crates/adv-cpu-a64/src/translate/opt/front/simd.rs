@@ -58,6 +58,8 @@ impl Front<'_> {
             _ => src,
         };
         let value = match s.kind {
+            // A dword load or a bitcast from I32 already clears the upper lanes.
+            Kind::Move if s.width == 4 && matches!(s.src, Loc::Mem | Loc::Gpr(_)) => src,
             Kind::Move => {
                 if s.width == 8 && matches!(s.dst, Loc::Mmx(_) | Loc::Xmm(_)) {
                     let src = self.bits(Type::V128, src);
@@ -320,29 +322,30 @@ impl Front<'_> {
         Ok(())
     }
     fn update_mmx_meta(&mut self, emms: bool, dst_mmx: Option<u8>) {
-        if emms {
-            self.state.mmx_meta_bits.0 = (self.state.mmx_meta_bits.0 & !0x300) | 0x200;
-            self.state.mmx_meta_bits.1 |= 0x300;
-            if self.state.mmx_meta_bits.1 == u32::MAX {
-                self.state.mmx_meta = self.imm(self.state.mmx_meta_bits.0);
-            } else {
-                let clear = self.imm(!0x300);
-                let set = self.imm(0x200);
-                let masked = self.int(IntOp::And, self.state.mmx_meta, clear);
-                self.state.mmx_meta = self.int(IntOp::Or, masked, set);
-            }
+        let set = if emms {
+            0x200
         } else {
-            let write_bit = dst_mmx.map_or(0, |n| 1u32 << n);
-            self.state.mmx_meta_bits.0 = (self.state.mmx_meta_bits.0 & !0x300) | 0x500 | write_bit;
-            self.state.mmx_meta_bits.1 |= 0x700 | write_bit;
-            if self.state.mmx_meta_bits.1 == u32::MAX {
-                self.state.mmx_meta = self.imm(self.state.mmx_meta_bits.0);
-            } else {
-                let clear = self.imm(!0x300);
-                let set = self.imm(0x500 | write_bit);
-                let masked = self.int(IntOp::And, self.state.mmx_meta, clear);
-                self.state.mmx_meta = self.int(IntOp::Or, masked, set);
-            }
+            0x500 | dst_mmx.map_or(0, |n| 1u32 << n)
+        };
+        let (bits, known) = self.state.mmx_meta_bits;
+        let next = (bits & !0x300) | set;
+        let mask = known | 0x300 | set;
+        self.state.mmx_meta_bits = (next, mask);
+        if mask == u32::MAX {
+            self.state.mmx_meta = self.imm(next);
+            return;
+        }
+        // At merges a register's write bit may still be unknown even when
+        // every path already set the mode. Emit only the changes still needed.
+        let clear = 0x300 & !set & (bits | !known);
+        if clear != 0 {
+            let keep = self.imm(!clear);
+            self.state.mmx_meta = self.int(IntOp::And, self.state.mmx_meta, keep);
+        }
+        let missing = set & !(bits & known);
+        if missing != 0 {
+            let add = self.imm(missing);
+            self.state.mmx_meta = self.int(IntOp::Or, self.state.mmx_meta, add);
         }
     }
     fn sse_input(&mut self, a: Value, b: Option<Value>, packed: bool, single: bool) {
