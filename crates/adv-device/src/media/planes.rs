@@ -661,7 +661,7 @@ mod conversion_tests {
                 source.data_mut(plane).fill(value);
             }
             assert!(write_uyvy(&source, YuvColor::Bt601Limited, 64, &mut out));
-            for pair in out.chunks_exact(4) {
+            for &pair in out.as_chunks::<4>().0 {
                 assert_eq!(pair, [u, y, v, y]);
             }
         }
