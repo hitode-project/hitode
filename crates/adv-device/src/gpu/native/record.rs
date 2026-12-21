@@ -840,10 +840,12 @@ struct CachedPsUniform {
     bytes: Bytes,
 }
 
+type ColorTargetKey = (ImageId, gpu::AlphaMode);
+
 struct WorkerState {
     device: adv_gpu::Device,
     stream: Producer,
-    target: Option<(smallvec::SmallVec<[ImageId; 1]>, Option<Depth>)>,
+    target: Option<(smallvec::SmallVec<[ColorTargetKey; 1]>, Option<Depth>)>,
     /// Looked up several times per command, so it uses a fast hasher.
     facades: rustc_hash::FxHashMap<u64, FacadeState>,
     shared: Arc<WorkerShared>,
@@ -1381,17 +1383,17 @@ impl WorkerState {
                 && images
                     .iter()
                     .zip(target.colors())
-                    .all(|(a, b)| *a == b.id())
+                    .all(|(a, b)| *a == (b.id(), b.alpha_mode()))
                 && super::resources::same_depth(depth.as_ref(), target.depth.as_ref())
         });
         if !same {
             let colors: super::stream::Colors = target.colors().cloned().collect();
-            let ids: smallvec::SmallVec<[ImageId; 1]> = colors.iter().map(Image::id).collect();
+            let keys = colors.iter().map(|i| (i.id(), i.alpha_mode())).collect();
             self.stream.push(Command::Target {
                 colors,
                 depth: target.depth.clone(),
             });
-            self.target = Some((ids, target.depth.clone()));
+            self.target = Some((keys, target.depth.clone()));
         }
     }
 
@@ -2203,7 +2205,7 @@ impl Gpu {
         &mut self,
         target: &Target,
         rectangle: Rect,
-        mut color: Option<[f64; 4]>,
+        color: Option<[f64; 4]>,
         depth: Option<f32>,
         stencil: Option<u32>,
     ) -> Result<(), Error> {
@@ -2225,11 +2227,6 @@ impl Gpu {
         let area = self.clip.map_or(rectangle, |clip| rectangle.clipped(clip));
         if area.empty() {
             return Ok(());
-        }
-        if target.image.alpha_mode() == gpu::AlphaMode::Opaque
-            && let Some(color) = &mut color
-        {
-            color[3] = 1.;
         }
         self.check()?;
         self.execution.worker.admit_cmd(0, self.wake.get())?;

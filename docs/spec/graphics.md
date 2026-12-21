@@ -258,7 +258,7 @@ System memory to a default surface MUST upload, and default to default MUST copy
 ### GFX-PASS-1 Deferred full clears
 
 **Rule**: Full-target color clears MUST become load-action clears in the next compatible draw pass. Partial and padded-target clears MUST preserve bounded drawing semantics.
-Full-target clips MUST preserve full-clear load actions for equal-sized attachments.
+Full-target clips MUST preserve full-clear load actions for equal-sized attachments. Each cleared color attachment MUST use its own alpha mode.
 Pending clears MUST resolve before target changes, copies, readbacks, uploads, dispatches, presentation, frame completion, or external queue submissions.
 Retained resources MUST keep pending clears valid after callers release their target handles.
 **Verification**: Test
@@ -660,12 +660,12 @@ apply the border color per tap, and cube gathers address across face boundaries.
 
 ### GFX-SHADER-2 Creation translation
 
-**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op.
+**Rule**: Shader creation MUST resolve translation before drawing, including reuse of successful cached results. An untranslatable object MUST retain an explicit draw failure instead of producing a successful no-op. A draw MUST decline an unproven color output mask rather than writing a default value.
 **Verification**: Review — parser and binding tests do not cover creating an accepted but untranslatable object and then drawing it.
 
-### GFX-SHADER-3 Objects and constants
+### GFX-SHADER-3 Objects, constants and color outputs
 
-**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words.
+**Rule**: Shader binding MUST validate stage and device ownership while retaining bound objects independently of public references. GetFunction and constant access MUST validate complete ranges and preserve stored bits, including BOOL words. [ps_3_0](https://learn.microsoft.com/en-us/windows/win32/direct3dhlsl/dx9-graphics-reference-asm-ps-registers-output-color) MUST preserve bound attachments unwritten on the active static path without discarding other color, depth or stencil effects.
 **Verification**: Test
 
 ### GFX-SHADER-4 State blocks and Reset

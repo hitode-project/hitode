@@ -884,3 +884,51 @@ fn placement_keeps_only_what_the_position_reads() {
     validate(&s);
     assert_eq!(placed(&s, &mut constants, &inputs), 2);
 }
+
+// spec: GFX-SHADER-3
+#[test]
+fn conditional_output_mask_uses_shader_definitions_calls_and_loop_counts() {
+    let mut body = instruction(Opcode::Defb, &[dst(14, 2), 1]);
+    body.extend(instruction(Opcode::CallNz, &[src(18, 0), src(14, 2)]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    body.extend(instruction(Opcode::Label, &[src(18, 0)]));
+    body.extend(instruction(Opcode::Rep, &[src(7, 0)]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndRep, &[]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut ints = [[0; 4]; 16];
+    let bools = [0; 16];
+    assert_eq!(ps.active_color_outputs(3, &bools, &ints), Some(0));
+    ints[0][0] = 3;
+    assert_eq!(ps.active_color_outputs(3, &bools, &ints), Some(2));
+    assert_eq!(ps.active_color_outputs(1, &bools, &ints), Some(0));
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn uncertain_pixel_output_presence_fails_closed_only_for_bound_slots() {
+    let mut body = instruction(Opcode::Ifc, &[src(1, 0), src(2, 1)]);
+    body[0] |= 1 << 16; // if_gt
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndIf, &[]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 0), src(2, 0)]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    assert_eq!(ps.active_color_outputs(3, &[0; 16], &[[0; 4]; 16]), None);
+    assert_eq!(ps.active_color_outputs(1, &[0; 16], &[[0; 4]; 16]), Some(1));
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn watchdog_exhaustion_cannot_turn_a_skipped_output_into_a_write() {
+    let mut body = instruction(Opcode::Rep, &[src(7, 0)]);
+    body.extend(instruction(Opcode::EndRep, &[]));
+    body.extend(instruction(Opcode::Rep, &[src(7, 1)]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndRep, &[]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut integers = [[0; 4]; 16];
+    integers[0][0] = MAX_EXECUTION_STEPS as i32;
+    integers[1][0] = 1;
+    assert_eq!(ps.active_color_outputs(3, &[0; 16], &integers), None);
+}

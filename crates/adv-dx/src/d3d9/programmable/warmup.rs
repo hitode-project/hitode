@@ -50,13 +50,21 @@ fn schedule(
     } else {
         hot.stages()
     };
+    let Ok(color) = color_features(
+        stages[1].as_ref().map(|s| s.0.as_ref()),
+        &hot.shaders.pixel_constants,
+        d.secondary_render_targets[0].is_some(),
+    ) else {
+        return;
+    };
     let key = ProgramKey {
         vertex: ids[0],
         pixel: ids[1],
         inputs: inputs.iter().map(|i| (i.register, i.format)).collect(),
         second: cascade.second().is_some(),
         features: (hot.fixed.render[&152], hot.fixed.render[&28] != 0),
-        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot), cascade),
+        fixed: fixed_core::features(&hot.fixed, None, fixed::state_map::rules(&hot), cascade)
+            | color,
         fixed_vertex: None,
     };
     let streams_meta = hot.buffers.streams;

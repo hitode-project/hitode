@@ -14,6 +14,7 @@
 //! Translation deliberately fails for semantics requiring unavailable host state.
 pub mod analysis;
 mod cache;
+mod color_writes;
 pub mod dxbc;
 #[cfg(feature = "gpu")]
 pub mod expand;
@@ -257,6 +258,7 @@ pub struct Shader {
     pub inputs: Vec<Declaration>,
     pub outputs: Vec<Declaration>,
     pub(crate) tokens: Vec<u32>,
+    color_writes: color_writes::Plan,
     pub(crate) program: std::sync::OnceLock<Option<sm::Program>>,
 }
 #[derive(Clone, Copy, Debug, Default)]

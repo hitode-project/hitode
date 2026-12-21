@@ -391,6 +391,7 @@ impl Compiler {
         else {
             unreachable!()
         };
+        recipe.color_outputs = program.color_outputs;
         *source = program.source.clone();
         *textures = program.textures.clone();
         let Some(sampling) = slots
@@ -2218,6 +2219,36 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
         assert!(!plain.contains(guard));
         let border = program_source(&source, &[false], &[BORDER_SAMPLING], &streams).unwrap();
         assert!(border.contains(guard));
+    }
+
+    // spec: GFX-CACHE-7, GFX-CACHE-10
+    #[test]
+    fn dual_output_draw_reuses_its_predicted_pipeline() {
+        let Some((mut gpu, _queue, _consumer)) = open() else {
+            return;
+        };
+        let target = gpu
+            .target(1, 1, false)
+            .unwrap()
+            .with_extra_colors([gpu.target(1, 1, false).unwrap().image])
+            .unwrap();
+        let mut draw = draw(AttributeFormat::Float4, vec![0; 48]);
+        let source = r#"
+@vertex fn vertex_main(@location(0) pos:vec4<f32>) -> @builtin(position) vec4<f32> { return pos; }
+struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
+@fragment fn fragment_main() -> Colors { return Colors(vec4<f32>(1.), vec4<f32>(0.)); }
+"#;
+        let state = DrawState::new(1, 1);
+        let textures = std::array::from_fn(|_| None);
+        let compiler = gpu.compile_handle(Some((&target, &state, &textures)), &draw.streams);
+        draw.program = compiler
+            .prepare_program(Program::new(source.into(), vec![]), &[])
+            .unwrap();
+        gpu.draw_programmable(&target, &draw, &state).unwrap();
+        let stats = gpu.stats();
+        assert_eq!(stats.anticipated_pipeline_draws, 1);
+        assert_eq!(stats.prebuild_misses, 0);
+        assert_eq!(gpu.pipeline_jobs.lock().unwrap().len(), 1);
     }
 
     // spec: GFX-CACHE-7, GFX-CACHE-8, GFX-CACHE-10

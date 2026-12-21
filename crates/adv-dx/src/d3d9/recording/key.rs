@@ -457,7 +457,12 @@ fn prepare_checked(
                 return Err(INVALID);
             }
             if state.color_write != 0 {
-                write(bindings.output[0].ok_or(INVALID)?, false);
+                if programmable
+                    .as_ref()
+                    .is_none_or(|p| p.program.color_outputs & 1 != 0)
+                {
+                    write(bindings.output[0].ok_or(INVALID)?, false);
+                }
                 if !t.extra_colors().is_empty()
                     && programmable
                         .as_ref()

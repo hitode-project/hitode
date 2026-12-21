@@ -390,6 +390,28 @@ pub(super) fn prepare(
     }
     result
 }
+fn color_features(
+    ps: Option<&Shader>,
+    constants: &shaders::Registers,
+    secondary: bool,
+) -> Result<u32, u32> {
+    let bound = if secondary { 3 } else { 1 };
+    let colors = match ps {
+        Some(shader) => shader
+            .active_color_outputs(bound, &constants.booleans, &constants.integers)
+            .ok_or(UNAVAILABLE)?,
+        None => 1,
+    };
+    Ok((if colors & 1 == 0 {
+        source::OMIT_PRIMARY_COLOR
+    } else {
+        0
+    }) | (if colors & 2 != 0 {
+        source::SECOND_COLOR_TARGET
+    } else {
+        0
+    }))
+}
 fn prepare_checked(
     env: &mut Env<'_>,
     pointer: u32,
@@ -498,10 +520,12 @@ fn prepare_checked(
     )?;
     let (target, image, lowered) =
         fixed::prepare_state(env, pointer, topology, variant).map_err(|e| e.code)?;
-    let mut features = lowered.program.features;
-    if !target.extra_colors().is_empty() && pt.is_some_and(|p| p.writes_color_mask & 2 != 0) {
-        features |= source::SECOND_COLOR_TARGET;
-    }
+    let features = lowered.program.features
+        | color_features(
+            ps.as_ref().map(|s| s.parsed.as_ref()),
+            &hot.shaders.pixel_constants,
+            !target.extra_colors().is_empty(),
+        )?;
     let variant = lowered.program.vertex;
     let (recording_key, hashed) = recording::draw_state_identity(env, pointer);
     env.ext.get_mut::<State>().frames.draw_key_hashes += u64::from(hashed);

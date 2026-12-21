@@ -852,6 +852,7 @@ fn fvf_declaration_maps_blend_and_psize_inputs() {
     );
 }
 
+// spec: GFX-SHADER-3
 #[test]
 fn mrt_binds_clears_and_writes_secondary_target_independently() {
     let mut f = super::super::stretch::tests::Fixture::new();
@@ -1015,6 +1016,132 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
         "rt1 must stay green when shader only writes oC0"
     );
 
+    // ps_3_0: if b0 write only oC1 (red), else write only oC0 (green).
+    // Use the same shader with both values: this also exercises the program cache.
+    let conditional = f.packet([
+        0xffff0300u32,
+        0x01000028,
+        0xe0e40800,
+        0x02000001,
+        0x800f0801,
+        0xa0e40000,
+        0x0000002a,
+        0x02000001,
+        0x800f0800,
+        0xa0e40001,
+        0x0000002b,
+        0x0000ffff,
+    ]);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[dev, conditional, out],
+    );
+    let conditional = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, conditional]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 0, c0_red, 1],
+    );
+    for (b, expected0, expected1) in [
+        (1u32, [255, 0, 0, 255], [0, 0, 255, 255]),
+        (0, [0, 255, 0, 255], [0, 0, 255, 255]),
+        (1, [0, 255, 0, 255], [0, 0, 255, 255]),
+    ] {
+        let value = f.packet(b);
+        f.okay(
+            "IDirect3DDevice9::SetPixelShaderConstantB",
+            &[dev, 0, value, 1],
+        );
+        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+        for (img, expected) in [(&img0, expected0), (&img1, expected1)] {
+            assert!(
+                f.pixels(img).chunks_exact(4).all(|p| p == expected),
+                "if b0={b}: incorrect attachment"
+            );
+        }
+    }
+
+    // A shader with no active color outputs still runs. With b0 false it
+    // leaves both attachments unchanged; a true draw with both bound writes both.
+    let both = f.packet([
+        0xffff0300u32,
+        0x01000028,
+        0xe0e40800,
+        0x02000001,
+        0x800f0800,
+        0xa0e40000,
+        0x02000001,
+        0x800f0801,
+        0xa0e40001,
+        0x0000002b,
+        0x0000ffff,
+    ]);
+    f.okay("IDirect3DDevice9::CreatePixelShader", &[dev, both, out]);
+    let both = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, both]);
+    for (b, expected0, expected1) in [
+        (0u32, [0, 255, 0, 255], [0, 0, 255, 255]),
+        (1, [0, 0, 255, 255], [0, 255, 0, 255]),
+    ] {
+        let value = f.packet(b);
+        f.okay(
+            "IDirect3DDevice9::SetPixelShaderConstantB",
+            &[dev, 0, value, 1],
+        );
+        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+        for (img, expected) in [(&img0, expected0), (&img1, expected1)] {
+            assert!(
+                f.pixels(img).chunks_exact(4).all(|p| p == expected),
+                "both guarded, b0={b}"
+            );
+        }
+    }
+
+    // No-color is not discard: draw at z=.5, then draw the same quad in blue
+    // with LESS. It must fail until we clear depth alone, preserving both colors.
+    let depth_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateDepthStencilSurface",
+        &[dev, w, h, 75, 0, 0, 0, depth_out, 0],
+    );
+    let depth = f.m.cpu.read_u32(depth_out).unwrap();
+    f.okay("IDirect3DDevice9::SetDepthStencilSurface", &[dev, depth]);
+    for (state, value) in [(7, 1), (14, 1), (23, 2)] {
+        f.okay("IDirect3DDevice9::SetRenderState", &[dev, state, value]);
+    }
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 2, 0, 1f32.to_bits(), 0],
+    );
+    let off = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantB",
+        &[dev, 0, off, 1],
+    );
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, ps_single]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 0, c0_blue, 1],
+    );
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+    assert_eq!(
+        &f.pixels(&img0)[..4],
+        &[0, 0, 255, 255],
+        "depth written by no-color draw must reject equal depth"
+    );
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 2, 0, 1f32.to_bits(), 0],
+    );
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+    assert_eq!(
+        &f.pixels(&img0)[..4],
+        &[255, 0, 0, 255],
+        "control: cleared depth must admit blue draw"
+    );
+    assert_eq!(&f.pixels(&img1)[..4], &[0, 255, 0, 255]);
+
     // Clear(D3DCLEAR_TARGET) clears both rt0 and rt1 to black.
     f.okay(
         "IDirect3DDevice9::Clear",
@@ -1031,3 +1158,6 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
         resources::NOT_FOUND
     );
 }
+
+#[path = "tests/mixed_clear.rs"]
+mod mixed_clear;
