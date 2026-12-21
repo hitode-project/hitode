@@ -68,10 +68,7 @@ pub(crate) fn info(env: &Env<'_>, graph: u32) -> Option<media::VideoInfo> {
         .get(&renderer)?
         .pins
         .iter()
-        .find_map(|id| state.pins.get(id).filter(|p| p.dir == INPUT))?;
-    if input.peer == 0 {
-        return None;
-    }
+        .find_map(|id| state.pins.get(id).filter(|p| p.dir == INPUT && p.peer != 0))?;
     if state.pins.contains_key(&input.peer)
         && let Some(source) = filter::upstream_source(env, input.peer)
         && let Some(video) = state

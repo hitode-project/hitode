@@ -172,6 +172,26 @@ impl VideoFrame {
         }
     }
 
+    /// Write top-down, limited-range BT.601 UYVY422 when the retained planes match.
+    /// Otherwise return `false`; the caller can convert via [`Self::bgra`].
+    pub fn write_uyvy(&self, stride: usize, out: &mut [u8]) -> bool {
+        #[cfg(all(feature = "gpu", feature = "media"))]
+        {
+            if let Some(picture) = &self.picture {
+                return picture.write_uyvy(stride, out);
+            }
+            if let Some(cpu) = &self.cpu {
+                return planes::write_uyvy(&cpu.frame, cpu.color, stride, out);
+            }
+            false
+        }
+        #[cfg(not(all(feature = "gpu", feature = "media")))]
+        {
+            let _ = (stride, out);
+            false
+        }
+    }
+
     pub fn into_surface(self) -> crate::surface::VideoFrame {
         #[cfg(not(feature = "gpu"))]
         {

@@ -450,6 +450,10 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
     }
     let frame_100ns = i64::from_le_bytes(mt.format[40..48].try_into().unwrap());
     let depth = (word(header_offset + 12) >> 16) as u16;
+    let uyvy = mt.sub == MEDIASUBTYPE_UYVY;
+    if uyvy && (depth != 16 || width % 2 != 0) {
+        return None;
+    }
     let sub = match depth {
         32 => {
             if mt.sub == MEDIASUBTYPE_ARGB32 {
@@ -461,18 +465,23 @@ fn parse_video_format(mt: &MediaType) -> Option<PixelFormat> {
         24 => MEDIASUBTYPE_RGB24,
         16 if mt.sub == MEDIASUBTYPE_RGB565 => MEDIASUBTYPE_RGB565,
         16 if mt.sub == MEDIASUBTYPE_RGB555 => MEDIASUBTYPE_RGB555,
+        16 if uyvy => mt.sub,
         _ => return None,
     };
+    let top_down = raw_height < 0 || uyvy;
     Some(PixelFormat {
         sub,
         width: width as u32,
         height,
-        top_down: raw_height < 0,
+        top_down,
         frame_100ns,
     })
 }
 
 pub(crate) fn accepts_input(mt: &MediaType) -> bool {
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        return connects_input(mt);
+    }
     mt.major == MEDIATYPE_VIDEO
         && matches!(mt.format_type, FORMAT_VIDEOINFO | FORMAT_VIDEOINFO2)
         && [
@@ -669,30 +678,21 @@ pub(crate) fn allocated(env: &mut Env<'_>, allocator: u32) -> Option<Outcome> {
         let v = filter_vmr(env, filter)?;
         (v.surface_allocator, v.cookie)
     };
-    let mt = {
-        let s = state(env);
-        s.filters[&filter]
-            .pins
-            .iter()
-            .find_map(|p| s.pins[p].mt.clone())?
-    };
-    let Some(scratch) = alloc(env, 112) else {
-        return Some(Outcome::Return(E_OUTOFMEMORY));
-    };
-    let bitmap = if mt.format_type == FORMAT_VIDEOINFO2 {
-        72
-    } else {
-        48
-    };
+    let mt = connected_type(env, filter)?;
+    let fmt = parse_video_format(mt)?;
+    let (width, height) = (fmt.width, fmt.height);
+    // present_renderless writes the converted BGRA rows, including for UYVY input.
+    let rgb = MediaType::video_rgb(MEDIASUBTYPE_RGB32, width, height, fmt.frame_100ns);
     let word = |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
-    let width = word(bitmap + 4);
-    let height = word(bitmap + 8);
     let aspect = (
         word(24).wrapping_sub(word(16)),
         word(28).wrapping_sub(word(20)),
     );
     let Ok(count) = env.cpu.read_u32(env.arg(1)) else {
         return Some(Outcome::Return(E_POINTER));
+    };
+    let Some(scratch) = alloc(env, 112) else {
+        return Some(Outcome::Return(E_OUTOFMEMORY));
     };
     let raw: Vec<u8> = [
         0x14,
@@ -710,7 +710,7 @@ pub(crate) fn allocated(env: &mut Env<'_>, allocator: u32) -> Option<Outcome> {
     .flat_map(u32::to_le_bytes)
     .collect();
     let _ = env.cpu.write(scratch, &raw);
-    let _ = env.cpu.write(scratch + 40, &mt.format[bitmap..bitmap + 40]);
+    let _ = env.cpu.write(scratch + 40, &rgb.format[48..88]);
     let _ = env.cpu.write_u32(scratch + 80, count);
     Some(guest_call(
         env,
@@ -760,8 +760,23 @@ fn collect_surfaces(env: &mut Env<'_>, filter: u32, scratch: u32, count: u32) ->
     )
 }
 
+fn connected_type<'a>(env: &'a Env<'_>, filter: u32) -> Option<&'a MediaType> {
+    let s = env.ext.get::<State>();
+    s.filters[&filter]
+        .pins
+        .iter()
+        .map(|p| &s.pins[p])
+        .find(|p| p.peer != 0)?
+        .mt
+        .as_ref()
+}
+
 pub(crate) fn disconnect_calls(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
     let filter = state(env).pins[&pin].filter;
+    // Renderless surfaces belong to the filter and remain live for its other inputs.
+    if connected_type(env, filter).is_some() {
+        return VecDeque::new();
+    }
     let Some(v) = filter_vmr(env, filter) else {
         return VecDeque::new();
     };
@@ -997,11 +1012,7 @@ fn connected_info(env: &Env<'_>, filter: u32) -> (u32, Option<VideoInfo>) {
     let info = if graph != 0 {
         video::info(env, graph)
     } else {
-        state.filters[&filter]
-            .pins
-            .iter()
-            .find_map(|id| state.pins.get(id)?.mt.as_ref())
-            .and_then(video_info_from_media_type)
+        connected_type(env, filter).and_then(video_info_from_media_type)
     };
     (graph, info)
 }
@@ -1837,16 +1848,20 @@ fn present_renderless(
         }
         let pitch = env.cpu.read_u32(scratch + 16).unwrap();
         let pixels = env.cpu.read_u32(scratch + 36).unwrap();
-        for y in 0..fmt.height {
-            let row = y as usize * fmt.width as usize * 4;
-            let _ = env
-                .cpu
-                .write(pixels + y * pitch, &bgra[row..row + fmt.width as usize * 4]);
-        }
+        let row_bytes = fmt.width * 4;
+        let copied = pitch >= row_bytes
+            && bgra
+                .chunks_exact(row_bytes as usize)
+                .enumerate()
+                .all(|(y, row)| env.cpu.write(pixels + y as u32 * pitch, row).is_ok());
         if let Some(v) = filter_vmr(env, filter) {
             v.return_bgra_buf(bgra);
         }
         guest_call(env, surface, 32, vec![0], move |env, _| {
+            if !copied {
+                free(env, scratch);
+                return done(env, E_FAIL);
+            }
             if !delivery.current(env) {
                 free(env, scratch);
                 return done(env, S_FALSE);
@@ -1860,13 +1875,9 @@ fn present_renderless(
                     free(env, scratch);
                     return done(env, S_FALSE);
                 }
-                let mt = {
-                    let s = state(env);
-                    s.filters[&filter]
-                        .pins
-                        .iter()
-                        .find_map(|p| s.pins[p].mt.as_ref())
-                        .unwrap()
+                let Some(mt) = connected_type(env, filter) else {
+                    free(env, scratch);
+                    return done(env, VFW_E_NOT_CONNECTED);
                 };
                 let word =
                     |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
@@ -1960,6 +1971,28 @@ fn to_bgra_into(src: &[u8], fmt: PixelFormat, dst: &mut Vec<u8>) -> Result<(), u
                 d[1] = s[1];
                 d[2] = s[2];
                 d[3] = 0xff;
+            }
+        } else if fmt.sub == MEDIASUBTYPE_UYVY {
+            for (s, d) in srow
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(drow.as_chunks_mut::<8>().0.iter_mut())
+            {
+                let u = i32::from(s[0]) - 128;
+                let y0 = (i32::from(s[1]) - 16).max(0);
+                let v = i32::from(s[2]) - 128;
+                let y1 = (i32::from(s[3]) - 16).max(0);
+                let r_off = 409 * v + 128;
+                let g_off = -100 * u - 208 * v + 128;
+                let b_off = 516 * u + 128;
+                for (i, yv) in [y0, y1].into_iter().enumerate() {
+                    let c = 298 * yv;
+                    d[i * 4] = ((c + b_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 1] = ((c + g_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 2] = ((c + r_off) >> 8).clamp(0, 255) as u8;
+                    d[i * 4 + 3] = 0xff;
+                }
             }
         } else if fmt.sub == MEDIASUBTYPE_RGB565 {
             for (s, d) in srow
@@ -2223,6 +2256,38 @@ mod tests {
             method(&mut m, "IBasicVideo2::get_VideoWidth", &[video, DATA]),
             VFW_E_NOT_CONNECTED
         );
+    }
+
+    #[test]
+    fn uyvy_requires_even_width_and_converts_every_pixel() {
+        for format_type in [FORMAT_VIDEOINFO, FORMAT_VIDEOINFO2] {
+            let mut mt = MediaType::video_uyvy(2, 2, 333_333);
+            let header = if format_type == FORMAT_VIDEOINFO2 {
+                mt.format.resize(112, 0);
+                mt.format.copy_within(48..88, 72);
+                mt.format[48..72].fill(0);
+                mt.format_type = format_type;
+                72
+            } else {
+                48
+            };
+            assert!(accepts_input(&mt));
+            assert!(connects_input(&mt));
+
+            let fmt = parse_video_format(&mt).unwrap();
+            let source = [128, 16, 128, 235, 128, 235, 128, 16];
+            let mut bgra = vec![42; 16];
+            to_bgra_into(&source, fmt, &mut bgra).unwrap();
+            let black = [0, 0, 0, 255];
+            let white = [255; 4];
+            assert_eq!(bgra.as_chunks::<4>().0, &[black, white, white, black]);
+            let short = &source[..source.len() - 1];
+            assert_eq!(to_bgra_into(short, fmt, &mut bgra), Err(E_INVALIDARG));
+
+            mt.format[header + 4..header + 8].copy_from_slice(&3u32.to_le_bytes());
+            assert!(!accepts_input(&mt));
+            assert!(!connects_input(&mt));
+        }
     }
 
     // spec: MEDIA-VIDEO-11
@@ -2515,6 +2580,9 @@ mod tests {
     fn renderless_surfaces_are_allocated_on_properties_and_presented_by_the_guest() {
         let (mut m, _graph, _, _, pin, _) = setup_windowless();
         let filter = m.ext.get::<State>().pins[&pin].filter;
+        let input = MediaType::video_uyvy(2, 2, 333_333);
+        let fmt = parse_video_format(&input).unwrap();
+        m.ext.get_mut::<State>().pins.get_mut(&pin).unwrap().mt = Some(input);
         let owner = DATA + 1800;
         let presenter = DATA + 1816;
         let owner_vt = DATA + 1900;
@@ -2552,6 +2620,10 @@ mod tests {
                 } => {
                     if target == 0x71000003 {
                         assert_eq!(args[1], 0xabacab);
+                        let bitmap = m.cpu.read_u32(args[2] + 4).unwrap();
+                        assert_eq!(m.cpu.read_u16(bitmap + 14).unwrap(), 32);
+                        assert_eq!(m.cpu.read_u32(bitmap + 16).unwrap(), 0);
+                        assert_eq!(m.cpu.read_u32(bitmap + 20).unwrap(), 16);
                         assert_eq!(m.cpu.read_u32(args[2]).unwrap(), 0x14);
                         assert_eq!(m.cpu.read_u32(args[2] + 20).unwrap(), 5);
                         assert_eq!(m.cpu.read_u32(args[3]).unwrap(), 5);
@@ -2572,8 +2644,6 @@ mod tests {
                 _ => panic!("unexpected allocation outcome"),
             }
         }
-        let fmt =
-            parse_video_format(&MediaType::video_rgb(MEDIASUBTYPE_RGB32, 2, 2, 333_333)).unwrap();
         filter::set_state(&mut crate::dshow::tests::env(&mut m), filter, graph::PAUSED);
         let updates = m.ext.get_or_default::<Vec<Option<VideoLayer>>>().len();
         let delivery = Delivery {

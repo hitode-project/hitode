@@ -655,10 +655,7 @@ pub(crate) fn output_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             } else {
                 333_333
             };
-            filter::VIDEO_SUBTYPES
-                .iter()
-                .map(|&sub| MediaType::video_rgb(sub, width, height, frame))
-                .collect()
+            filter::video_output_types(width, height, frame)
         }
         CodecFormat::Audio { rate, channels, .. } => {
             vec![MediaType::audio_pcm(rate, channels.min(2))]

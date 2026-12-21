@@ -385,7 +385,8 @@ fn with_scaler<R>(
                 software::scaling::Flags::BILINEAR,
             )
             .ok()?;
-            configure(&mut context, color, true);
+            // DirectShow UYVY is studio range; all guest RGB outputs are full range.
+            configure(&mut context, color, destination != Pixel::UYVY422);
             *slot = Some(CachedScaler { key, context });
         }
         Some(run(&mut slot.as_mut().unwrap().context))
@@ -477,6 +478,55 @@ pub(crate) fn write_rgb(
         }
     }
     ok
+}
+
+/// Pack BT.601 limited-range decoder planes without an intermediate RGB frame.
+/// Other colorimetry must go through the caller's color-aware BGRA fallback:
+/// a YUV-to-YUV repack need not transform the matrix or range.
+pub(crate) fn write_uyvy(
+    source: &frame::Video,
+    color: YuvColor,
+    stride: usize,
+    out: &mut [u8],
+) -> bool {
+    let (width, height) = (source.width(), source.height());
+    let min_stride = (width as usize).saturating_mul(2);
+    if color != YuvColor::Bt601Limited
+        || width == 0
+        || height == 0
+        || !width.is_multiple_of(2)
+        || stride < min_stride
+        || out.len() < stride * height as usize
+    {
+        return false;
+    }
+    with_scaler(
+        source.format(),
+        Pixel::UYVY422,
+        width,
+        height,
+        color,
+        |scaler| unsafe {
+            let src = &*source.as_ptr();
+            let mut dst = [
+                out.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ];
+            let strides = [stride as i32, 0, 0, 0];
+            ff::ffi::sws_scale(
+                scaler.as_mut_ptr(),
+                src.data.as_ptr().cast(),
+                src.linesize.as_ptr(),
+                0,
+                height as i32,
+                dst.as_mut_ptr(),
+                strides.as_ptr(),
+            ) == height as i32
+        },
+    )
+    .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -601,6 +651,31 @@ mod tests {
 #[cfg(test)]
 mod conversion_tests {
     use super::*;
+    #[test]
+    // spec: MEDIA-VIDEO-7
+    fn guest_uyvy_repackages_limited_601_only() {
+        let mut source = frame::Video::new(Pixel::YUV420P, 32, 8);
+        let mut out = [0xcd; 32 * 8 * 2];
+        for (y, u, v) in [(16, 128, 128), (235, 128, 128), (82, 90, 240)] {
+            for (plane, value) in [y, u, v].into_iter().enumerate() {
+                source.data_mut(plane).fill(value);
+            }
+            assert!(write_uyvy(&source, YuvColor::Bt601Limited, 64, &mut out));
+            for &pair in out.as_chunks::<4>().0 {
+                assert_eq!(pair, [u, y, v, y]);
+            }
+        }
+        for color in [
+            YuvColor::Bt601Full,
+            YuvColor::Bt709Limited,
+            YuvColor::Bt709Full,
+        ] {
+            out.fill(0xcd);
+            assert!(!write_uyvy(&source, color, 64, &mut out));
+            assert!(out.iter().all(|&b| b == 0xcd));
+        }
+    }
+
     #[test]
     // spec: MEDIA-VIDEO-7
     fn guest_bgra_matches_swscale_for_both_matrices_and_ranges() {

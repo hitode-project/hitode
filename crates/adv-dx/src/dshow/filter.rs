@@ -1051,7 +1051,23 @@ fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Outcome> {
             if a1 == 0 {
                 return r(E_POINTER);
             }
-            let types = offered_types(env, pin);
+            let mut types = offered_types(env, pin);
+            if let Some(connected) = env
+                .ext
+                .get::<State>()
+                .pins
+                .get(&pin)
+                .filter(|p| p.dir == OUTPUT && p.peer != 0)
+                .and_then(|p| p.mt.clone())
+                .filter(|mt| mt.major == MEDIATYPE_VIDEO)
+            {
+                types.retain(|t| {
+                    t.sub != connected.sub
+                        || t.format_type != connected.format_type
+                        || t.format != connected.format
+                });
+                types.insert(0, connected);
+            }
             match super::create(
                 env,
                 &[Face::EnumMediaTypes],
@@ -1675,6 +1691,7 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
         let Some(input) = decoder_input(env, pin) else {
             return Vec::new();
         };
+        let width = u32::from_le_bytes(input.format[52..56].try_into().unwrap());
         return [
             (
                 fourcc_type(u32::from_le_bytes(*b"YV12")),
@@ -1691,11 +1708,7 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
                 16,
                 u32::from_le_bytes(*b"YUY2"),
             ),
-            (
-                fourcc_type(u32::from_le_bytes(*b"UYVY")),
-                16,
-                u32::from_le_bytes(*b"UYVY"),
-            ),
+            (MEDIASUBTYPE_UYVY, 16, u32::from_le_bytes(*b"UYVY")),
             (MEDIASUBTYPE_RGB24, 24, 0),
             (MEDIASUBTYPE_RGB32, 32, 0),
             (MEDIASUBTYPE_RGB565, 16, 3),
@@ -1703,9 +1716,9 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             (amovie(0xe436_eb7a), 8, 0),
         ]
         .into_iter()
+        .filter(|(sub, _, _)| *sub != MEDIASUBTYPE_UYVY || width.is_multiple_of(2))
         .map(|(sub, bits, compression)| {
             let mut format = input.format[..88].to_vec();
-            let width = u32::from_le_bytes(format[52..56].try_into().unwrap());
             let height = u32::from_le_bytes(format[56..60].try_into().unwrap());
             let size = width * height * u32::from(bits) / 8;
             let frame = i64::from_le_bytes(format[40..48].try_into().unwrap());
@@ -1744,9 +1757,17 @@ fn decoded_video_types(env: &Env<'_>, pin: u32) -> Vec<MediaType> {
             };
             (v.width, v.height, frame)
         });
+    video_output_types(width, height, frame)
+}
+pub(super) fn video_output_types(width: u32, height: u32, frame: i64) -> Vec<MediaType> {
     VIDEO_SUBTYPES
         .iter()
         .map(|&sub| MediaType::video_rgb(sub, width, height, frame))
+        .chain(
+            width
+                .is_multiple_of(2)
+                .then(|| MediaType::video_uyvy(width, height, frame)),
+        )
         .collect()
 }
 
@@ -2182,6 +2203,7 @@ fn describe(mt: &MediaType) -> String {
         s if s == MEDIASUBTYPE_RGB24 => "RGB24",
         s if s == MEDIASUBTYPE_RGB565 => "RGB565",
         s if s == MEDIASUBTYPE_RGB555 => "RGB555",
+        s if s == MEDIASUBTYPE_UYVY => "UYVY",
         s if s == MEDIASUBTYPE_PCM => "PCM",
         _ => "other",
     };
@@ -2259,6 +2281,21 @@ pub(super) fn disconnect_owned(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
     calls
 }
 
+/// Disconnect one host pin and its connected peer, returning guest releases.
+pub(super) fn disconnect_pair(env: &mut Env<'_>, pin: u32) -> VecDeque<Call> {
+    let mut calls = VecDeque::new();
+    let peer = state(env).pins[&pin].peer;
+    if peer != 0 {
+        if let Some(peer) = host_pin(env, peer) {
+            calls.extend(disconnect_owned(env, peer));
+        } else {
+            calls.push_back(Call(peer, 5, vec![]));
+        }
+    }
+    calls.extend(disconnect_owned(env, pin));
+    calls
+}
+
 /// Graph removal disconnects both ends; individual IPin::Disconnect only owns
 /// its own end. Keep the host filter alive until these guest callbacks finish.
 pub(super) fn disconnect_filter(env: &mut Env<'_>, filter: u32) -> VecDeque<Call> {
@@ -2269,15 +2306,7 @@ pub(super) fn disconnect_filter(env: &mut Env<'_>, filter: u32) -> VecDeque<Call
         .unwrap_or_default();
     let mut calls = VecDeque::new();
     for pin in pins {
-        let peer = state(env).pins[&pin].peer;
-        if peer != 0 {
-            if let Some(peer) = host_pin(env, peer) {
-                calls.extend(disconnect_owned(env, peer));
-            } else {
-                calls.push_back(Call(peer, 5, vec![]));
-            }
-        }
-        calls.extend(disconnect_owned(env, pin));
+        calls.extend(disconnect_pair(env, pin));
     }
     calls
 }

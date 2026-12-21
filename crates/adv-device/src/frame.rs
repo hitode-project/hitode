@@ -244,6 +244,10 @@ impl DecodedPicture {
     ) -> bool {
         crate::media::planes::write_rgb(&self.source, self.color, format, bottom_up, stride, out)
     }
+    #[cfg(feature = "media")]
+    pub(crate) fn write_uyvy(&self, stride: usize, out: &mut [u8]) -> bool {
+        crate::media::planes::write_uyvy(&self.source, self.color, stride, out)
+    }
     pub fn color(&self) -> adv_gpu::present::YuvColor {
         self.color
     }

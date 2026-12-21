@@ -22,9 +22,10 @@ const IID_IPROPERTYBAG: Iid = guid(
     [0x81, 0x35, 0x00, 0xaa, 0x00, 0x4b, 0xb8, 0x51],
 );
 
-type Hr = Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>;
+pub(super) type Hr = Box<dyn FnOnce(&mut Env<'_>, u32) -> Outcome>;
 type Pins = Box<dyn FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome>;
 type Flag = Box<dyn FnOnce(&mut Env<'_>, bool) -> Outcome>;
+type FlagResult = Box<dyn FnOnce(&mut Env<'_>, Result<bool, u32>) -> Outcome>;
 type Types = Box<dyn FnOnce(&mut Env<'_>, u32, Vec<(Iid, Iid)>) -> Outcome>;
 type Finish = Box<dyn FnOnce(&mut Env<'_>) -> Outcome>;
 /// A COM pointer, or 0.
@@ -488,8 +489,10 @@ fn through_sink(
                 env,
                 middle,
                 Box::new(move |env, busy| {
-                    if busy {
-                        return then(env, E_FAIL);
+                    match busy {
+                        Ok(false) => {}
+                        Ok(true) => return then(env, E_FAIL),
+                        Err(hr) => return then(env, hr),
                     }
                     let outcome = filter::connect(env, source, middle, 0);
                     hr_of(
@@ -497,6 +500,11 @@ fn through_sink(
                         outcome,
                         Box::new(move |env, hr| {
                             if failed(hr) {
+                                if let Some(input) = filter::host_pin(env, middle)
+                                    && state(env).pins[&input].peer == source
+                                {
+                                    return undo(env, source, middle, then);
+                                }
                                 return then(env, E_FAIL);
                             }
                             onward(env, plug, source, filter, middle, depth, then)
@@ -508,6 +516,26 @@ fn through_sink(
     )
 }
 
+/// After connecting `source` directly to `middle` on `filter`, render any free
+/// output pins of `filter` (such as a `SampleGrabber` inserted by the app).
+pub(super) fn onward_render(
+    env: &mut Env<'_>,
+    graph: u32,
+    source: u32,
+    filter: u32,
+    middle: u32,
+    existing: bool,
+    then: Hr,
+) -> Outcome {
+    let plug = Plug {
+        graph,
+        sink: 0,
+        existing,
+        members_only: false,
+    };
+    onward(env, plug, source, filter, middle, 0, then)
+}
+
 fn onward(
     env: &mut Env<'_>,
     plug: Plug,
@@ -517,20 +545,35 @@ fn onward(
     depth: u32,
     then: Hr,
 ) -> Outcome {
-    pins(
+    checked_pins(
         env,
         filter,
-        Box::new(move |env, pins| {
+        Box::new(move |env, result| {
+            let pins = match result {
+                Ok(pins) => pins,
+                Err(hr) => return undo(env, source, middle, Box::new(move |env, _| then(env, hr))),
+            };
             let held = pins.clone();
             outputs(
                 env,
                 pins.into(),
                 Vec::new(),
-                Box::new(move |env, outputs| {
-                    let count = outputs.len();
+                Box::new(move |env, result| {
                     let finish: Hr = Box::new(move |env, hr| {
                         release_all(env, held, Box::new(move |env| then(env, hr)))
                     });
+                    let outputs = match result {
+                        Ok(outputs) => outputs,
+                        Err(hr) => {
+                            return undo(
+                                env,
+                                source,
+                                middle,
+                                Box::new(move |env, _| finish(env, hr)),
+                            );
+                        }
+                    };
+                    let count = outputs.len();
                     let state = Onward {
                         plug,
                         source,
@@ -606,12 +649,17 @@ fn undo(env: &mut Env<'_>, source: u32, middle: u32, then: Hr) -> Outcome {
 
 /// The free output pins quartz plugs onward from: unconnected, and not
 /// named with a leading '~'.
-fn outputs(env: &mut Env<'_>, mut pins: VecDeque<u32>, mut found: Vec<u32>, then: Pins) -> Outcome {
+fn outputs(
+    env: &mut Env<'_>,
+    mut pins: VecDeque<u32>,
+    mut found: Vec<u32>,
+    then: PinResult,
+) -> Outcome {
     let Some(pin) = pins.pop_front() else {
-        return then(env, found);
+        return then(env, Ok(found));
     };
     let Some(scratch) = alloc(env, 264) else {
-        return outputs(env, pins, found, then);
+        return then(env, Err(E_OUTOFMEMORY));
     };
     let _ = env.cpu.write(scratch, &[0; 264]);
     guest_call(env, pin, 8, vec![scratch], move |env, hr| {
@@ -619,19 +667,23 @@ fn outputs(env: &mut Env<'_>, mut pins: VecDeque<u32>, mut found: Vec<u32>, then
         let dir = env.cpu.read_u32(scratch + 4).unwrap_or(INPUT);
         let first = env.cpu.read_u16(scratch + 8).unwrap_or(0);
         free(env, scratch);
-        let candidate = hr == S_OK && dir == OUTPUT && first != u16::from(b'~');
         let check: Finish = Box::new(move |env| {
-            if !candidate {
+            if hr != S_OK {
+                return then(env, Err(if failed(hr) { hr } else { E_FAIL }));
+            }
+            if dir != OUTPUT || first == u16::from(b'~') {
                 return outputs(env, pins, found, then);
             }
             connected(
                 env,
                 pin,
-                Box::new(move |env, busy| {
-                    if !busy {
+                Box::new(move |env, busy| match busy {
+                    Ok(false) => {
                         found.push(pin);
+                        outputs(env, pins, found, then)
                     }
-                    outputs(env, pins, found, then)
+                    Ok(true) => outputs(env, pins, found, then),
+                    Err(hr) => then(env, Err(hr)),
                 }),
             )
         });
@@ -644,24 +696,65 @@ fn outputs(env: &mut Env<'_>, mut pins: VecDeque<u32>, mut found: Vec<u32>, then
 
 /// The mapper's registered filters for the source's media types, by merit.
 fn mapped(env: &mut Env<'_>, plug: Plug, source: u32, depth: u32, then: Hr) -> Outcome {
-    mapper(
+    media_types(
         env,
-        plug.graph,
-        Box::new(move |env, mapper| {
-            if mapper == 0 {
-                return then(env, VFW_E_CANNOT_CONNECT);
+        source,
+        Box::new(move |env, hr, types| {
+            if failed(hr) {
+                return then(env, hr);
             }
+            let video = plug.sink == 0
+                && filter::host_pin(env, source).is_none()
+                && types.iter().any(|(major, _)| *major == MEDIATYPE_VIDEO);
             let finish: Hr = Box::new(move |env, hr| {
-                guest_call(env, mapper, 2, vec![], move |env, _| then(env, hr))
+                if hr != VFW_E_CANNOT_CONNECT {
+                    return then(env, hr);
+                }
+                if !video {
+                    return then(
+                        env,
+                        if plug.existing && plug.sink == 0 {
+                            super::render::VFW_E_RENDERER_NOT_FOUND
+                        } else {
+                            hr
+                        },
+                    );
+                }
+                super::render::guest_video(
+                    env,
+                    plug.graph,
+                    source,
+                    plug.existing,
+                    Box::new(move |env, result| {
+                        then(
+                            env,
+                            if failed(result) && result != super::render::VFW_E_RENDERER_NOT_FOUND {
+                                hr
+                            } else {
+                                result
+                            },
+                        )
+                    }),
+                )
             });
-            media_types(
+            mapper(
                 env,
-                source,
-                Box::new(move |env, hr, types| {
-                    if failed(hr) {
-                        return finish(env, hr);
+                plug.graph,
+                Box::new(move |env, mapper| {
+                    if mapper == 0 {
+                        return finish(env, VFW_E_CANNOT_CONNECT);
                     }
-                    enumerate(env, plug, source, depth, mapper, types, finish)
+                    enumerate(
+                        env,
+                        plug,
+                        source,
+                        depth,
+                        mapper,
+                        types,
+                        Box::new(move |env, hr| {
+                            guest_call(env, mapper, 2, vec![], move |env, _| finish(env, hr))
+                        }),
+                    )
                 }),
             )
         }),
@@ -788,7 +881,7 @@ fn next_candidate(
         move |env, hr| {
             let moniker = env.cpu.read_u32(scratch + MONIKER).unwrap_or(0);
             if hr != S_OK || moniker == 0 {
-                return then(env, VFW_E_CANNOT_CONNECT);
+                return then(env, if failed(hr) { hr } else { VFW_E_CANNOT_CONNECT });
             }
             let step: Step = Box::new(move |env, result| match result {
                 Some(hr) => then(env, hr),
@@ -945,7 +1038,7 @@ fn next_type(
             return then(env, hr, found);
         }
         if hr != S_OK || mt == 0 {
-            return then(env, S_OK, found);
+            return then(env, if hr == S_FALSE { S_OK } else { E_POINTER }, found);
         }
         let (Ok(major), Ok(sub)) = (read_guid(env, mt), read_guid(env, mt + 16)) else {
             return then(env, E_POINTER, found);
@@ -982,15 +1075,23 @@ fn free_media_type(env: &mut Env<'_>, mt: u32, then: Finish) -> Outcome {
 
 /// Every pin of `filter`, each holding a reference.
 pub(super) fn pins(env: &mut Env<'_>, filter: u32, then: Pins) -> Outcome {
+    checked_pins(
+        env,
+        filter,
+        Box::new(move |env, result| then(env, result.unwrap_or_default())),
+    )
+}
+type PinResult = Box<dyn FnOnce(&mut Env<'_>, Result<Vec<u32>, u32>) -> Outcome>;
+fn checked_pins(env: &mut Env<'_>, filter: u32, then: PinResult) -> Outcome {
     let Some(scratch) = alloc(env, 8) else {
-        return then(env, Vec::new());
+        return then(env, Err(E_OUTOFMEMORY));
     };
     let _ = env.cpu.write_u32(scratch, 0);
     guest_call(env, filter, 10, vec![scratch], move |env, hr| {
         let pins = env.cpu.read_u32(scratch).unwrap_or(0);
         if hr != S_OK || pins == 0 {
             free(env, scratch);
-            return then(env, Vec::new());
+            return then(env, Err(if failed(hr) { hr } else { E_POINTER }));
         }
         next_pin(
             env,
@@ -1010,13 +1111,17 @@ fn next_pin(
     pins: u32,
     scratch: u32,
     mut found: Vec<u32>,
-    then: Pins,
+    then: PinResult,
 ) -> Outcome {
     let _ = env.cpu.write_u32(scratch + 4, 0);
     guest_call(env, pins, 3, vec![1, scratch + 4, 0], move |env, hr| {
         let pin = env.cpu.read_u32(scratch + 4).unwrap_or(0);
+        if hr == S_FALSE {
+            return then(env, Ok(found));
+        }
         if hr != S_OK || pin == 0 {
-            return then(env, found);
+            let error = if failed(hr) { hr } else { E_POINTER };
+            return release_all(env, found, Box::new(move |env| then(env, Err(error))));
         }
         found.push(pin);
         next_pin(env, pins, scratch, found, then)
@@ -1040,17 +1145,20 @@ fn direction(env: &mut Env<'_>, pin: u32, then: Direction) -> Outcome {
     })
 }
 
-fn connected(env: &mut Env<'_>, pin: u32, then: Flag) -> Outcome {
+fn connected(env: &mut Env<'_>, pin: u32, then: FlagResult) -> Outcome {
     let Some(scratch) = alloc(env, 4) else {
-        return then(env, false);
+        return then(env, Err(E_OUTOFMEMORY));
     };
     let _ = env.cpu.write_u32(scratch, 0);
     guest_call(env, pin, 6, vec![scratch], move |env, hr| {
         let peer = env.cpu.read_u32(scratch).unwrap_or(0);
         free(env, scratch);
-        if hr != S_OK || peer == 0 {
-            return then(env, false);
+        if hr == VFW_E_NOT_CONNECTED {
+            return then(env, Ok(false));
         }
-        guest_call(env, peer, 2, vec![], move |env, _| then(env, true))
+        if hr != S_OK || peer == 0 {
+            return then(env, Err(if failed(hr) { hr } else { E_POINTER }));
+        }
+        guest_call(env, peer, 2, vec![], move |env, _| then(env, Ok(true)))
     })
 }
