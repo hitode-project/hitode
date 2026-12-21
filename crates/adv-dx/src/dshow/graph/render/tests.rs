@@ -558,7 +558,10 @@ fn render_continues_from_sample_grabber_to_host_video() {
         .find(|p| p.peer == PINS[0] && state.filters[&p.filter].role == Role::VideoRenderer)
         .expect("downstream video renderer connected");
     assert_eq!(
-        renderer_pin.mt.as_ref().map(|mt| (mt.sub, mt.video_geometry())),
+        renderer_pin
+            .mt
+            .as_ref()
+            .map(|mt| (mt.sub, mt.video_geometry())),
         Some((MEDIASUBTYPE_UYVY, Some((4, 2, 16))))
     );
 }
