@@ -713,20 +713,7 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
             state: link.files.get(handle),
         });
     }
-    let mut request = GetHandleFdRequest {
-        handle,
-        ..Default::default()
-    };
-    let (reply, _) = link
-        .call(context, env.cpu, &mut request, &[], &mut [])
-        .map_err(broken)?;
-    crate::status::check(reply.header.error)?;
-    let (tag, fd) = receive_fd(&link.socket, &mut *link.progress, link.time).map_err(broken)?;
-    if tag != handle {
-        return Err(crate::status::Error::Unsupported(format!(
-            "the server sent the descriptor of handle {tag:#x} for {handle:#x}"
-        )));
-    }
+    let (reply, fd) = acquire_fd(link, context, env.cpu, handle)?;
     let raw = fd.as_raw_fd();
     let owned = if reply.cacheable != 0 {
         link.fds.insert(
@@ -766,6 +753,44 @@ pub fn handle_fd(env: &mut Env<'_>, handle: u32) -> Result<HandleFd, crate::stat
         file,
         state,
     })
+}
+
+fn acquire_fd(
+    link: &mut Link,
+    context: CtxId,
+    cpu: &mut dyn Guest,
+    handle: u32,
+) -> Result<(crate::protocol::GetHandleFdReply, OwnedFd), crate::status::Error> {
+    #[cfg(any(target_vendor = "apple", target_os = "android"))]
+    if let Some(tid) = link.known_tid(context)
+        && let Some((fd, access, options)) = adv_wineserver::duplicate_file(tid, handle)
+    {
+        return Ok((
+            crate::protocol::GetHandleFdReply {
+                r#type: 1,
+                cacheable: 1,
+                access,
+                options,
+                ..Default::default()
+            },
+            fd,
+        ));
+    }
+    let mut request = GetHandleFdRequest {
+        handle,
+        ..Default::default()
+    };
+    let (reply, _) = link
+        .call(context, cpu, &mut request, &[], &mut [])
+        .map_err(broken)?;
+    crate::status::check(reply.header.error)?;
+    let (tag, fd) = receive_fd(&link.socket, &mut *link.progress, link.time).map_err(broken)?;
+    if tag != handle {
+        return Err(crate::status::Error::Unsupported(format!(
+            "the server sent the descriptor of handle {tag:#x} for {handle:#x}"
+        )));
+    }
+    Ok((reply, fd))
 }
 
 /// Server-only pipes have a Windows position without a Unix descriptor.

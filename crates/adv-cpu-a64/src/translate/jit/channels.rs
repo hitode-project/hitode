@@ -1,11 +1,12 @@
-//! Guarded planar-byte interleaving (A64-TR-6). Recognition is over decoded
+//! Guarded byte copies and planar interleaving (A64-TR-6). Recognition is over decoded
 //! dataflow and loop edges; no addresses, symbols or byte signatures are used.
-//! A batch replaces 64 iterations. One following scalar iteration is also
+//! A batch replaces up to 64 iterations. One following scalar iteration is also
 //! proven non-faulting: it restores every temporary and flag before any exit.
 use super::{
     Cond, ConditionCode, Label, Lsl, Narrow, RUNTIME, Reg, Translator, VMem, VReg, W, WINDOW, X,
-    X0, X1, X2, X3, X4, X5, X6, X9, X15, X16, X17, add, add_imm, and, cmp, host, ldr, ldr_narrow,
-    ldr_reg, lsr_imm, mov, mrs_nzcv, msr_nzcv, orr, sub, vldr_reg, vst_interleaved,
+    X0, X1, X2, X3, X4, X5, X6, X9, X15, X16, X17, add, add_imm, and, and_imm, cmp, host, ldr,
+    ldr_narrow, ldr_reg, lsr_imm, mov, mrs_nzcv, msr_nzcv, msub, orr, str_narrow, sub, sub_imm,
+    vldr_reg, vst_interleaved,
 };
 use crate::translate::front::decode::{Alu, Cc, EBP, ESP, Mem, Narrow8or16, Op, Part, Src};
 use crate::translate::front::trace::{Edge, Mode, Next, Trace};
@@ -42,19 +43,30 @@ impl Plan {
                 ops.push(inst.op);
             }
         }
-        let Op::Jcc(Cc::Flags(ConditionCode::b | ConditionCode::ne), _) = ops.pop()? else {
-            return None;
+        let (destination, bound, channels) = match ops.pop()? {
+            Op::Jcc(Cc::Loop(None), _) => {
+                let destination = match ops.pop()? {
+                    Op::Step(true, dst) | Op::Alu(Alu::Add, Src::Reg(dst), Src::Imm(1)) => dst,
+                    _ => return None,
+                };
+                (destination, Src::Reg(1), 1)
+            }
+            Op::Jcc(Cc::Flags(ConditionCode::b | ConditionCode::ne), _) => {
+                let Op::Alu(Alu::Cmp, Src::Reg(destination), bound) = ops.pop()? else {
+                    return None;
+                };
+                let Op::Alu(Alu::Add, Src::Reg(step), Src::Imm(channels @ 2..=4)) = ops.pop()?
+                else {
+                    return None;
+                };
+                if step != destination {
+                    return None;
+                }
+                (destination, bound, channels)
+            }
+            _ => return None,
         };
-        let Op::Alu(Alu::Cmp, Src::Reg(destination), bound) = ops.pop()? else {
-            return None;
-        };
-        let Op::Alu(Alu::Add, Src::Reg(step), Src::Imm(channels @ 2..=4)) = ops.pop()? else {
-            return None;
-        };
-        if step != destination
-            || matches!(destination, ESP | EBP)
-            || ops.len() != channels as usize * 3
-        {
+        if matches!(destination, ESP | EBP) || ops.len() != channels as usize * 3 {
             return None;
         }
         let mut pointers = 1u8 << destination;
@@ -70,6 +82,7 @@ impl Plan {
             };
             let source_reg = source.base?;
             if source.fs
+                || source.address_bits != 32
                 || source.index.is_some()
                 || matches!(source_reg, ESP | EBP)
                 || pointers & (1 << source_reg) != 0
@@ -92,6 +105,7 @@ impl Plan {
             };
             if value != byte
                 || target.fs
+                || target.address_bits != 32
                 || target.base != Some(destination)
                 || target.index.is_some()
             {
@@ -144,6 +158,11 @@ impl Translator<'_> {
         *self.uses_permissions = true;
         let scalar = self.asm.label();
         let channels = plan.sources.len() as u32;
+        if channels == 1 {
+            self.counted_copy(&plan, scalar);
+            self.asm.bind(scalar);
+            return;
+        }
         let cost = BATCH * plan.instructions;
         // The loop head is canonical. Guards borrow no live guest/flag values.
         self.emit(mrs_nzcv(X15));
@@ -209,14 +228,86 @@ impl Translator<'_> {
         ));
         self.mov_imm(X16, cost);
         self.emit(sub(X, X9, X9, X16, Lsl, 0));
+        self.count_channel_batch();
+        self.asm.bind(scalar);
+        self.emit(msr_nzcv(X15));
+    }
+
+    fn count_channel_batch(&mut self) {
         #[cfg(test)]
         self.emit_all(&[
             ldr(X, X3, RUNTIME, crate::runtime::CHANNEL_BATCHES),
             add_imm(X, X3, X3, 1, false),
             crate::encode::str(X, X3, RUNTIME, crate::runtime::CHANNEL_BATCHES),
         ]);
-        self.asm.bind(scalar);
-        self.emit(msr_nzcv(X15));
+    }
+
+    /// Copy in forward order, preserving each read from an earlier store.
+    /// Leave exactly one scalar iteration at the end of the transfer.
+    fn counted_copy(&mut self, plan: &Plan, scalar: Label) {
+        use crate::encode::{Index, ldr_indexed, str_indexed};
+        let count = host(1);
+        let source = plan.sources[0];
+        let src = host(source.base.unwrap());
+        let dst = host(plan.destination.base.unwrap());
+        // No guard or copy changes NZCV, including CF.
+        self.emit(sub_imm(W, X2, count, 4, false));
+        self.asm.tbz(true, X2, 31, scalar);
+        self.channel_address(source, X0);
+        self.channel_address(plan.destination, X1);
+        self.emit(ldr(X, X5, RUNTIME, crate::runtime::CLASSES));
+        self.channel_range(X0, BATCH + 1, false, scalar);
+        self.channel_range(X1, BATCH + 1, true, scalar);
+
+        let ready = self.asm.label();
+        self.emit_all(&[
+            sub_imm(W, X2, count, 1, false),
+            lsr_imm(W, X3, X2, BATCH.trailing_zeros()),
+        ]);
+        self.asm.cbz(W, false, X3, ready);
+        self.mov_imm(X2, BATCH);
+        self.asm.bind(ready);
+        self.mov_imm(X3, plan.instructions);
+        self.emit(msub(X, X3, X2, X3, X9));
+        self.asm.tbz(true, X3, 63, scalar);
+        self.emit_all(&[
+            mov(X, X9, X3),
+            sub(W, count, count, X2, Lsl, 0),
+            add(W, src, src, X2, Lsl, 0),
+            add(W, dst, dst, X2, Lsl, 0),
+        ]);
+        let words = self.asm.label();
+        let bytes = self.asm.label();
+        let done = self.asm.label();
+        // At distances below four, even a single dword can read stale bytes.
+        self.emit_all(&[
+            sub(W, X4, X1, X0, Lsl, 0),
+            lsr_imm(W, X4, X4, 2),
+            add(X, X0, WINDOW, X0, Lsl, 0),
+            add(X, X1, WINDOW, X1, Lsl, 0),
+        ]);
+        self.asm.cbz(W, false, X4, bytes);
+        self.emit(lsr_imm(W, X4, X2, 2));
+        self.asm.cbz(W, false, X4, bytes);
+        self.asm.bind(words);
+        self.emit_all(&[
+            ldr_indexed(W, Index::Post, X3, X0, 4),
+            str_indexed(W, Index::Post, X3, X1, 4),
+            sub_imm(W, X4, X4, 1, false),
+        ]);
+        self.asm.cbz(W, true, X4, words);
+        self.emit(and_imm(W, X2, X2, 3));
+        self.asm.cbz(W, false, X2, done);
+        self.asm.bind(bytes);
+        self.emit_all(&[
+            super::ldrb_indexed(Index::Post, X3, X0, 1),
+            str_narrow(Narrow::Byte, X3, X1, Reg::ZR),
+            add_imm(X, X1, X1, 1, false),
+            sub_imm(W, X2, X2, 1, false),
+        ]);
+        self.asm.cbz(W, true, X2, bytes);
+        self.asm.bind(done);
+        self.count_channel_batch();
     }
 
     fn channel_address(&mut self, mem: Mem, out: Reg) {

@@ -734,7 +734,9 @@ impl<'a> Values<'a> {
                 }
             }
         }
-        0
+        self.defs
+            .constant(r)
+            .map_or(0, |set| self.retained(p, l) & !(set as u32))
     }
 
     fn may_set(&self, v: Value) -> u32 {
@@ -778,8 +780,13 @@ impl<'a> Values<'a> {
                 self.independent(a, bits & self.may_set(b))
                     && self.independent(b, bits & self.may_set(a))
             }
-            Some(Op::Int(IntOp::Or | IntOp::Xor, a, b)) => {
+            Some(Op::Int(IntOp::Xor, a, b)) => {
                 self.independent(a, bits) && self.independent(b, bits)
+            }
+            Some(Op::Int(IntOp::Or, a, b)) => {
+                // The scalar tail sets constant bits regardless of skipped iterations.
+                let set = self.defs.constant(b).unwrap_or(0) as u32;
+                self.independent(a, bits & !set) && self.independent(b, bits)
             }
             Some(Op::Int(IntOp::Shl, a, b)) if self.defs.constant(b).is_some() => {
                 self.independent(a, bits >> (self.defs.constant(b).unwrap() as u32 & 31))
@@ -1153,6 +1160,16 @@ impl Builder<'_> {
         let bits = arr.bits();
         if let Some(n) = defs.constant(v) {
             return Some(self.constant(n));
+        }
+        // Each dword holds independent byte, word or dword lanes. Combine
+        // four such results without mixing bits between guest iterations.
+        if self.shape == Shape::Scalar(4)
+            && let Some(Op::Vec(VecOp::Same(op, log @ 0..=2, _), a, b)) = defs.op(v)
+            && !matches!(op, Same::Addp | Same::Sshl | Same::Ushl)
+        {
+            let a = self.scalar(a, u32::MAX)?;
+            let b = self.scalar(b, u32::MAX)?;
+            return Some(self.binary(Binary::Same(op, Arr::new(u32::from(log), true)), a, b));
         }
         if self.values.func.ty(v) != Type::I32 {
             return None;

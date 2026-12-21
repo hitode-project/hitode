@@ -47,6 +47,12 @@ static SIZE_T __cdecl read_cb(void *out,SIZE_T size,SIZE_T count,void *datasourc
     Sleep(0); /* A guest callback can park without losing its caller's state. */
     return size ? read/size : 0;
 }
+/* Return at most one complete item, leaving an incomplete one unread. */
+static SIZE_T __cdecl read_item(void *out,SIZE_T size,SIZE_T count,void *datasource) {
+    SOURCE *s=(SOURCE *)datasource;
+    if (!count || size>s->length-s->position) return 0;
+    return read_cb(out,size,1,datasource);
+}
 static int __cdecl seek_cb(void *datasource,I64 offset,int whence) {
     SOURCE *s=(SOURCE *)datasource; I64 target=offset;
     if (s->fail_seek) return -1;
@@ -183,7 +189,9 @@ void mainCRTStartup(void) {
     check(seek(&vf,0)==0); check(tell(&vf)==0);
     other.file=CreateFileA("fixture_codec.ogg",0x80000000u,1,NULL,3,0,0);
     check(other.file!=0xffffffffu); other.length=GetFileSize(other.file,NULL);
+    callbacks.read=read_item;
     check(open(&other,&second,NULL,0,callbacks)==0);
+    callbacks.read=read_cb;
     check(read(&second,bytes,4096,0,2,1,&section)>0); check(tell(&second)>0);
     check(tell(&vf)==0); check(clear(&second)==0 && other.closed==1 && source.closed==2);
     CloseHandle(other.file);

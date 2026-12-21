@@ -2780,6 +2780,26 @@ fn vector_clamps_via_cmov_or_a_pure_branch() {
 
 // spec: A64-OPT-10
 #[test]
+fn vector_packs_four_dword_results_without_crossing_byte_lanes() {
+    let image = Image::loop_body(|a, head, _| {
+        a.movd(mm3, dword_ptr(esi)).unwrap();
+        a.movd(mm2, dword_ptr(esi + 512)).unwrap();
+        a.paddusb(mm3, mm2).unwrap();
+        a.movd(dword_ptr(edi), mm3).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    let cpu = initial(79);
+    let mut trial = Trial::new(&image, &cpu, "packed dwords", &[], |m| {
+        m.write(DATA, &vector_data(1357)).unwrap();
+    });
+    vector_install(&mut trial, cpu, 4);
+    assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+}
+
+// spec: A64-OPT-10
+#[test]
 fn vector_unrolls_independent_packed_integer_iterations() {
     for xmm in [false, true] {
         let width = if xmm { 16 } else { 8 };

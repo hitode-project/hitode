@@ -276,3 +276,55 @@ fn a_faulting_loop_bound_is_read_only_after_the_original_pixel_stores() {
     same(&native, &oracle);
     assert_eq!(native.native.as_ref().unwrap().channel_batches(), 0);
 }
+
+// spec: A64-TR-6, A64-CTL-7, A64-MEM-5, A64-VER-1
+#[test]
+fn counted_byte_copies_preserve_forward_overlap_flags_and_fault_prefixes() {
+    let mut p = fixture(|a| {
+        let mut head = a.create_label();
+        a.set_label(&mut head).unwrap();
+        a.mov(dh, byte_ptr(ebx + 3)).unwrap();
+        a.inc(ebx).unwrap();
+        a.mov(byte_ptr(edi + 5), dh).unwrap();
+        a.inc(edi).unwrap();
+        a.loop_(head).unwrap();
+    });
+    for (i, x) in p.data.iter_mut().enumerate() {
+        *x = (i * 37 + i / 19) as u8;
+    }
+    let end = DATA + DATA_LEN as u32;
+    for (count, src, dst) in [
+        (3, DATA + 16, DATA + 17),
+        (4, DATA + 16, DATA + 17),
+        (6, DATA + 16, DATA + 18),
+        (7, DATA + 16, DATA + 20),
+        (9, DATA + 16, DATA + 19),
+        (130, DATA + 16, DATA + 20),
+        (64, DATA + 0xff8, DATA + 0xff5),
+        (65, DATA + 0xff8, DATA + 0xff4),
+        (130, end - 69, DATA + 32),
+        (130, DATA + 32, end - 69),
+    ] {
+        p.state.regs[1] = count;
+        p.state.regs[3] = src - 3;
+        p.state.regs[7] = dst - 5;
+        for config in super::pixel_loops::configs() {
+            for budget in [24, 324, 325, 1000] {
+                let mut native = executor(&p, config, false);
+                let mut oracle = executor(&p, config, true);
+                let outcome = native.run(p.stop, budget).unwrap();
+                assert_eq!(
+                    outcome,
+                    oracle.run(p.stop, budget + native.fuel_debt).unwrap()
+                );
+                same(&native, &oracle);
+                if config.2 == Checks::Adaptive && !config.1 && budget >= 325 {
+                    assert_eq!(
+                        native.native.as_ref().unwrap().channel_batches() > 0,
+                        count >= 4
+                    );
+                }
+            }
+        }
+    }
+}
