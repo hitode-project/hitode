@@ -5444,7 +5444,11 @@ mod tests {
     #[test]
     // spec: DEV-AUDIO-1
     fn live_streaming_play_cursor_quantizes_to_10ms_blocks_while_keeping_write_lead() {
-        let audio = AudioControl::new(true);
+        // Keep elapsed host time from overtaking the rendered frontier on slow hosts.
+        let audio = AudioControl::with_host_time(
+            true,
+            adv_device::clock::HostTime::Manual(Default::default()),
+        );
         let mut m = machine_for_process(
             adv_machine::ObjectLimits::default(),
             0x1000,
@@ -5466,7 +5470,7 @@ mod tests {
             invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
             0
         );
-        // Mix 500 ms so the live voice is well ahead of wall-time elapsed during test setup.
+        // Mix 500 ms before publishing the device positions below.
         let mut out = vec![0.0; 48_000 / 2 * 2];
         reader.read(&mut out, 0);
 
