@@ -118,7 +118,7 @@ const defaults: Prefs = {
   fastForward: "hold",
   pauseInBackground: true,
   showFps: false,
-  subtitleStyle: defaultSubtitleStyle,
+  subtitleStyle: structuredClone(defaultSubtitleStyle),
   metadataSource: "vndb",
   fetchVndb: false,
   coverQuality: "high",

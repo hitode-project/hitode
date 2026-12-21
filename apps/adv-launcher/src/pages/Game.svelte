@@ -444,7 +444,9 @@
     else if (editingKeys) editingKeys = false;
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
-    else if (view === "subtitles") view = subtitleParent;
+    else if (view === "subtitles") {
+      if (subtitles.finishEditing()) view = subtitleParent;
+    }
     else if (view === "confirm") view = "menu";
     else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
@@ -653,6 +655,7 @@
   });
 
   function openTextBar() {
+    if (view === "subtitles" && !subtitles.finishEditing()) return;
     view = "closed";
     editingKeys = false;
     editingFrame = false;

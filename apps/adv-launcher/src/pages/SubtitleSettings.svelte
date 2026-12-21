@@ -253,7 +253,7 @@
     <label>
       {t("服务地址")}
       <span class="field input-wrap">
-        <input type="url" bind:value={baseUrl} placeholder={format.baseUrl} oninput={() => { apiKey = ""; models = []; }}
+        <input type="url" bind:value={baseUrl} placeholder={format.baseUrl} oninput={() => models = []}
           autocapitalize="none" autocomplete="off" spellcheck="false" />
       </span>
     </label>
@@ -356,7 +356,7 @@
   </fieldset>
   <div class="save">
     <div>
-      {t("密钥保存在本机，更换接口格式或地址后需重填。")}
+      {t("已保存的密钥仅用于原接口格式和地址。")}
       {t("测试时仅翻译一句示例，可能产生费用。")}
       {#if error}<div class="error" role="alert">{error}</div>{/if}
     </div>

@@ -9,11 +9,11 @@ export type Cleanup = "controls" | "ruby" | "repeats";
 export interface Reading {
   source: string;
   text: string;
+  at: number;
   readyAt: number;
 }
 export interface Line extends Reading {
   signature: string;
-  at: number;
   repeatsNames?: boolean;
 }
 export interface Change {
@@ -149,8 +149,17 @@ export function compose(lines: Map<string, Line>, sources: string[], filters: Cl
   return {
     source: burst.map(line => line.source).join(" + "),
     text,
+    at: newest,
     readyAt: Math.max(...burst.map(line => line.readyAt), sources.length > 1 ? newest + burstMs : newest),
   };
+}
+
+// A short reply can leave the screen before the translation delay expires.
+export function endsDialogue(line: Reading, next: Reading | undefined, now: number): boolean {
+  if (now >= line.readyAt) return true;
+  if (next?.text.startsWith(line.text)) return false;
+  if (now - line.at > burstMs) return true;
+  return !!next && next.source !== line.source && !next.text.endsWith("\n" + line.text);
 }
 
 export interface Dialogue {

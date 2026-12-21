@@ -83,15 +83,41 @@
     }
   }
 
-  function save() {
+  export function hasChanges() {
+    return dirty;
+  }
+
+  function discard() {
+    terms = saved.terms;
+    names = saved.names;
+    inherit = saved.inherit !== false;
+    note = "";
+  }
+
+  export function save() {
+    if (busy) return false;
+    if (!dirty) return true;
+    for (const field of [editor, nameEditor]) {
+      const incomplete = /^[^=＝\n]+[=＝][ \t]*$/m.exec(field.value);
+      if (!incomplete) continue;
+      note = t("请补全译文或删除未完成的词条。");
+      const pos = incomplete.index + incomplete[0].length;
+      void tick().then(() => {
+        field.focus();
+        field.setSelectionRange(pos, pos);
+      });
+      return false;
+    }
     const next = { terms: terms.trim(), names: names.trim(), ...(inherit ? {} : { inherit }) };
     try {
       if (onsave) onsave(next);
       else saveGlobal(target.id, next);
       saved = next;
       note = t("已保存");
+      return true;
     } catch {
       note = t("无法保存词表。");
+      return false;
     }
   }
 </script>
@@ -118,6 +144,9 @@
   {/if}
   <button class="quiet" disabled={busy} onclick={() => transfer("import")}>{t("导入 JSON")}</button>
   <button class="quiet" disabled={busy} onclick={() => transfer("export")}>{t("导出 JSON")}</button>
+  {#if local && dirty}
+    <button class="quiet" disabled={busy} onclick={discard}>{t("放弃修改")}</button>
+  {/if}
   <button class="primary" disabled={busy || !dirty} onclick={save}>{t("保存")}</button>
 </div>
 <p role="status">{note || (local ? t("{0} · 游戏词条优先，保存后随翻译请求发送。", target.label)

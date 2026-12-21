@@ -11,7 +11,7 @@
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
-  import { compose, originalLang, remember, type Dialogue } from "../lib/subtitles";
+  import { compose, endsDialogue, originalLang, remember, type Dialogue, type Reading } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
     translationStream, translationTarget, type TranslationConfig, type Vocabulary,
@@ -83,7 +83,13 @@
       reader.select(names ?? []);
     }
   }
+  export function finishEditing() {
+    if (!glossary || glossary.save()) return true;
+    pickTab("vocabulary");
+    return false;
+  }
   function resume() {
+    if (!finishEditing()) return;
     if (draft?.length && current) reader.select(draft);
     onresume();
   }
@@ -122,6 +128,7 @@
     service = next;
   }
   async function switchProfile(id: string) {
+    if (!finishEditing()) return;
     switching = true;
     try {
       const next = await switchTranslationProfile(id);
@@ -136,8 +143,7 @@
   // Display fragments immediately. Even a cached translation can be a
   // typewriter prefix, so coalesce extensions until the line has settled.
   const history = $state<Dialogue[]>([]);
-  let live = $state<Dialogue>();
-  let readyAt = 0;
+  let live = $state<Dialogue & Reading>();
   let pending = $state<Dialogue>();
   let queuedSelection = $state<Dialogue>();
   let failed = $state<Dialogue>();
@@ -258,11 +264,8 @@
     const next = reader.reading;
     untrack(() => {
       if (live && next && live.text === next.text && live.source === next.source) return;
-      if (live && (performance.now() >= readyAt || (live.translation && !next?.text.startsWith(live.text)))) {
-        remember(history, live);
-      }
-      readyAt = next?.readyAt ?? 0;
-      live = next && { text: next.text, source: next.source, translation: "" };
+      if (live && endsDialogue(live, next, performance.now())) remember(history, live);
+      live = next && { ...next, translation: "" };
     });
   });
 
@@ -318,7 +321,7 @@
     }
     const mode = item !== live ? "history" : manual && item.translation ? "retry" : "normal";
     stream?.submit({
-      text: item.text, readyAt: manual ? 0 : readyAt, revision: service.revision, instructions,
+      text: item.text, readyAt: manual ? 0 : live?.readyAt ?? 0, revision: service.revision, instructions,
     }, mode);
   }
 
@@ -328,12 +331,13 @@
   $effect.pre(() => {
     const item = live;
     const active = automatic && enabled && !choosing && !needsConfirmation &&
-      !reader.skipping && stream && service?.model && instructions;
+      !reader.skipping && stream && service?.model && instructions && !hidden;
     const context = instructions;
     untrack(() => {
+      if (active && item && pending === item && context === previousInstructions) return;
       if (item && context !== previousInstructions) item.translation = "";
       previousInstructions = context;
-      request(active ? item : undefined);
+      request(active && !item?.translation ? item : undefined);
     });
   });
   async function clearContext() {
@@ -438,7 +442,7 @@
         <SettingsSeg label={t("字幕与翻译")} value={tab} onpick={pickTab} options={tabs} />
       </div>
       <button class="primary" data-pad-default onclick={resume}>
-        {draft?.length && current ? t("确认并继续") : t("继续")}
+        {draft?.length && current ? t("确认并继续") : glossary?.hasChanges() ? t("保存并继续") : t("继续")}
       </button>
     </header>
     {#if tab === "style"}
@@ -465,7 +469,7 @@
             {#if visible.problem}<p class="error" role="alert">{visible.problem}</p>{/if}
             <div class="actions" role="group" onpointerdown={e => choice && e.preventDefault()}>
               {#if choice}
-                {#if !integrated}{@render selectionActions()}{/if}
+                {#if !integrated || device.platform === "macos"}{@render selectionActions()}{/if}
               {:else if service?.model && tab !== "streams"}
                 <button class="secondary" disabled={!!pending || switching} onclick={() => request(current, true)}>
                   {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}
@@ -497,7 +501,11 @@
           {:else}
             <div class="row">
               {t("字幕")}
-              <SettingsSwitch {touch} label={t("字幕")} checked={enabled} onchange={value => { error = ""; enabled = value; }} />
+              <SettingsSwitch {touch} label={t("字幕")} checked={enabled} onchange={value => {
+                if (!value && !finishEditing()) return;
+                error = "";
+                enabled = value;
+              }} />
             </div>
             {#if enabled && service?.model}
               <div class="row">
@@ -536,6 +544,7 @@
                 {/if}
               </div>
             {/if}
+            {#if automatic}<p class="hint">{t("隐藏字幕时暂停自动翻译，仍可回看原文。")}</p>{/if}
             {#if error || reader.error}<p class="error" role="alert">{error || reader.error}</p>{/if}
           {/if}
         </section>
@@ -550,21 +559,16 @@
       </div>
     {/if}
   </div>
-{:else if enabled && playing}
-  {#if hidden}
-    <button class="restore icon-btn" aria-label={t("显示字幕")} onclick={() => hidden = false} {@attach region}>
-      <Icon name="eye" size={19} />
-    </button>
-  {:else}
-    <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
-      text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} onopen={openBar} {selectable} selecting={!!choice}
-      translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
-    {#if choice && !integrated && (menuItems.length || !inTauri)}
-      <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
-        {@render selectionActions()}
-        <button class="quiet" aria-label={t("取消选择")} onclick={dismiss}><Icon name="close" size={17} /></button>
-      </div>
-    {/if}
+{:else if enabled && playing && !hidden}
+  <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
+    text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
+    onopen={openBar} onretry={() => { if (failed === live) request(live, true); }}
+    translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
+  {#if choice && !integrated && (menuItems.length || !inTauri)}
+    <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
+      {@render selectionActions()}
+      <button class="quiet" aria-label={t("取消选择")} onclick={dismiss}><Icon name="close" size={17} /></button>
+    </div>
   {/if}
 {/if}
 
@@ -651,8 +655,6 @@
   .entry { display: grid; width: 100%; text-align: left; padding: 10px; border-radius: 10px; color: var(--fg); overflow-wrap: anywhere; }
   .entry span + span { color: var(--fg2); }
   .entry[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
-  .restore { position: absolute; top: max(12px, var(--safe-top)); left: 50%; transform: translateX(-50%);
-    pointer-events: auto; width: 44px; height: 44px; border-radius: 50%; background: #111824ad; color: #fff; }
   :global([data-menu="cards"]) .panel {
     border: 0;
     border-radius: 30px;

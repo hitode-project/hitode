@@ -64,7 +64,7 @@
       <div class="heading">
         {t("样式预览")}
         {@render swatch(t("底色"), style.background, (background) => change({ background }), fills)}
-        <button class="quiet" onclick={() => setPref("subtitleStyle", defaultSubtitleStyle)}>{t("重置")}</button>
+        <button class="quiet" onclick={() => setPref("subtitleStyle", structuredClone(defaultSubtitleStyle))}>{t("重置")}</button>
       </div>
       <div class="preview" style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}>
         <div class="lines" style:--lines={style.lines} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>

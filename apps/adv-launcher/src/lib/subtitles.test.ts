@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceLine, cleanText, compose, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
+import { advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
 import { mergeTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
@@ -25,7 +25,7 @@ test("a typewriter burst retains the speaker in either order but later narration
   show("A", "海", 0);
   show("B", "「こ", 40);
   show("B", "「こんにちは」", 340);
-  assert.deepEqual(compose(lines, ["A", "B"], []), { text: "海\n「こんにちは」", source: "A + B", readyAt: 840 });
+  assert.deepEqual(compose(lines, ["A", "B"], []), { text: "海\n「こんにちは」", source: "A + B", at: 40, readyAt: 840 });
   assert.equal(compose(lines, ["B", "A"], [])?.text, "「こんにちは」\n海");
   show("B", "夜が明けた。", 1200);
   assert.equal(compose(lines, ["A", "B"], [])?.text, "夜が明けた。");
@@ -96,6 +96,18 @@ test("personal entries win across term and name tables, including variants with 
     { terms: "星 = star", names: "青 空 ＝ Sora" },
     { terms: "青空 = sky\n夏 = summer", names: "星 = Hoshi\n雪 = Yuki" },
   ), { terms: "星 = star\n夏 = summer", names: "青 空 ＝ Sora\n雪 = Yuki" });
+});
+
+// spec: HOST-OVL-10, HOST-OVL-11
+test("history keeps quick replies but coalesces redraws, speaker joins and typewriter previews", () => {
+  const line = { source: "A", text: "えっ", at: 100, readyAt: 1600 };
+  const next = { ...line, text: "はい。" };
+  assert.equal(endsDialogue(line, next, 300), true);
+  assert.equal(endsDialogue(line, next, 240), false);
+  assert.equal(endsDialogue(line, { ...next, source: "B" }, 240), true);
+  assert.equal(endsDialogue(line, { ...line, source: "B + A", text: "海\nえっ" }, 240), false);
+  assert.equal(endsDialogue(line, { ...line, text: "えっ？" }, 900), false);
+  assert.equal(endsDialogue(line, undefined, 400), true);
 });
 
 // spec: HOST-OVL-11

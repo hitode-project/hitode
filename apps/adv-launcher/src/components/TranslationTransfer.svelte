@@ -3,6 +3,7 @@
   import { invokeHost } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { accessTranslationCredentials, translationError, type TranslationConfig } from "../lib/translation";
+  import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
 
   let { config, onclose, onimport }: {
@@ -14,6 +15,7 @@
   type Mode = "export" | "import";
   let mode = $state<Mode>("import");
   let password = $state("");
+  let showPassword = $state(false);
   let bundle = $state("");
   let busy = $state(false);
   let copied = $state(false);
@@ -23,12 +25,14 @@
   function choose(next: Mode) {
     if (next === mode) return;
     mode = next;
+    showPassword = false;
     password = bundle = error = "";
     copied = false;
   }
 
   async function transfer() {
     busy = true;
+    showPassword = false;
     error = "";
     try {
       if (exporting) {
@@ -74,10 +78,16 @@
   {#if exporting && bundle}
     <button class="primary" onclick={copyBundle}>{copied ? t("已复制") : t("复制")}</button>
   {:else}
-    <label>
-      {t("迁移密码")}
-      <span class="field input-wrap"><input type="password" autocomplete="off" bind:value={password} /></span>
-    </label>
+    <div>
+      <label for="transfer-password">{t("迁移密码")}</label>
+      <div class="field input-wrap">
+        <input id="transfer-password" type={showPassword ? "text" : "password"} autocomplete="off"
+          autocapitalize="none" autocorrect="off" spellcheck="false" bind:value={password} />
+        <button class="quiet reveal" aria-label={showPassword ? t("隐藏密码") : t("显示密码")} onclick={() => showPassword = !showPassword}>
+          <Icon name={showPassword ? "eye-off" : "eye"} size={18} />
+        </button>
+      </div>
+    </div>
     <button class="primary" disabled={!password.trim() || (!exporting && !bundle.trim())} onclick={transfer}>
       {exporting ? t("加密导出") : t("导入")}
     </button>
@@ -91,6 +101,7 @@
   h2 { margin: 0; color: var(--fg3); font-size: 12px; font-weight: 500; }
   .quiet { color: var(--accent); min-height: 44px; }
   p { margin: 0; color: var(--fg2); line-height: 1.5; }
+  .reveal { display: grid; place-items: center; width: 44px; margin-right: -12px; }
   .field, textarea { margin-top: 6px; }
   textarea {
     box-sizing: border-box; width: 100%; padding: 10px 12px; border: 0; border-radius: 12px;
