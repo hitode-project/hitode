@@ -18,11 +18,13 @@ fn image(i: &Image) -> (u32, u32, u32, u8) {
 }
 pub(super) type TargetKey = (
     (u32, u32, u32, u8),
+    Option<(u32, u32, u32, u8)>,
     Option<(u32, u32, adv_device::gpu::DepthFormat)>,
 );
 pub(super) fn target_key(t: &Target) -> TargetKey {
     (
         image(&t.image),
+        t.extra_colors().first().map(image),
         t.depth().map(|d| (d.width(), d.height(), d.format())),
     )
 }
@@ -290,9 +292,16 @@ impl Prepared {
                     } else {
                         let extra: SmallVec<[_; 1]> =
                             target.extra_colors().iter().map(image).collect();
+                        let color_outputs: SmallVec<[Content; 2]> = self
+                            .writes
+                            .iter()
+                            .filter(|(c, _)| c.2 == 0)
+                            .map(|(c, _)| *c)
+                            .collect();
                         hash((
                             image(&target.image),
                             extra,
+                            color_outputs,
                             color.map(|c| c.map(f64::to_bits)),
                         ))
                     }

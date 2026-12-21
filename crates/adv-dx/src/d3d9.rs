@@ -2223,7 +2223,7 @@ fn clear(
     } else {
         target
     };
-    let color = format::clear_color(&target.image, color);
+    let color = format::clear_color(&target, color);
     let (id, d) = device_with_id(env, this.addr()).unwrap();
     let rectangle = d.hot.borrow().fixed.clear_rect();
     if count == 0 && rectangle.empty() {

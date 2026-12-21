@@ -302,6 +302,15 @@ impl Target {
                 "secondary color attachment dimensions must match slot 0".into(),
             ));
         }
+        for (i, image) in extra.iter().enumerate() {
+            if image.shares_storage(&self.image)
+                || extra[..i].iter().any(|other| image.shares_storage(other))
+            {
+                return Err(Error::Invalid(
+                    "color attachments cannot alias the same storage".into(),
+                ));
+            }
+        }
         self.extra_colors = (!extra.is_empty()).then(|| extra.into_boxed_slice());
         Ok(self)
     }

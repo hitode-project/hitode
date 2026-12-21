@@ -1159,5 +1159,238 @@ fn mrt_binds_clears_and_writes_secondary_target_independently() {
     );
 }
 
+#[test]
+fn mrt_viewport_follows_primary_during_size_transition() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let dev = f.device;
+    let rt0_big = f.render_target(16, 16, 21);
+    let rt1_big = f.render_target(16, 16, 21);
+    let rt0_small = f.render_target(8, 8, 21);
+    let rt1_small = f.render_target(8, 8, 21);
+
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0_big]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1_big]);
+    // Transition RT0 to 8x8 while RT1 is still 16x16.
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0_small]);
+
+    let vp = f.packet([0u32, 0, 8, 8, 0.0f32.to_bits(), 1.0f32.to_bits()]);
+    f.okay("IDirect3DDevice9::SetViewport", &[dev, vp]);
+    let got_vp = f.packet([0u32; 6]);
+    f.okay("IDirect3DDevice9::GetViewport", &[dev, got_vp]);
+    let read_vp = [0, 4, 8, 12].map(|off| f.m.cpu.read_u32(got_vp + off).unwrap());
+    assert_eq!(read_vp, [0, 0, 8, 8]);
+
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1_small]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff11_2233, 1f32.to_bits(), 0],
+    );
+}
+
+#[test]
+fn mrt_rejects_aliased_render_target_storage() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let dev = f.device;
+    let rt = f.render_target(8, 8, 21);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt]);
+    let code = match f.call(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff00_0000, 1f32.to_bits(), 0],
+    ) {
+        Outcome::Return(code) => code,
+        _ => panic!("unexpected outcome from Clear"),
+    };
+    assert_eq!(code, INVALID);
+}
+
+#[test]
+fn mrt_readback_invalidates_secondary_target_cache() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let dev = f.device;
+    let (w, h) = (8u32, 8u32);
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateOffscreenPlainSurface",
+        &[dev, w, h, 21, 2, out, 0],
+    );
+    let sysmem = f.m.cpu.read_u32(out).unwrap();
+    let locked = f.packet([0u32; 2]);
+    let read_sysmem_first_pixel = |f: &mut super::super::stretch::tests::Fixture| -> [u8; 4] {
+        f.okay("IDirect3DDevice9::GetRenderTargetData", &[dev, rt1, sysmem]);
+        f.okay("IDirect3DSurface9::LockRect", &[sysmem, locked, 0, 0]);
+        let bits = f.m.cpu.read_u32(locked + 4).unwrap();
+        let mut px = [0u8; 4];
+        f.m.cpu.read(bits, &mut px).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);
+        px
+    };
+
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1]);
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xffff_0000, 1f32.to_bits(), 0],
+    );
+    assert_eq!(read_sysmem_first_pixel(&mut f), [0, 0, 255, 255]);
+
+    // Draw with ps_2_0 writing oC0 = blue, oC1 = green.
+    let ps_mrt_data = f.packet([
+        0xffff_0200u32,
+        0x0200_0001,
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0200_0001,
+        0x800f_0801,
+        0xa0e4_0001,
+        0x0000_ffff,
+    ]);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[dev, ps_mrt_data, out],
+    );
+    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, ps_mrt]);
+    let c0_blue = f.packet([0u32, 0, 1.0f32.to_bits(), 1.0f32.to_bits()]);
+    let c1_green = f.packet([0u32, 1.0f32.to_bits(), 0, 1.0f32.to_bits()]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 0, c0_blue, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 1, c1_green, 1],
+    );
+    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 7, 0]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 22, 1]);
+    f.okay("IDirect3DDevice9::SetFVF", &[dev, 0x04]);
+    let verts = f.packet([
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        0.0f32.to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+    assert_eq!(read_sysmem_first_pixel(&mut f), [0, 255, 0, 255]);
+
+    // Clear both targets to blue and verify RT1 readback invalidates again.
+    f.okay(
+        "IDirect3DDevice9::Clear",
+        &[dev, 0, 0, 1, 0xff00_00ff, 1f32.to_bits(), 0],
+    );
+    assert_eq!(read_sysmem_first_pixel(&mut f), [255, 0, 0, 255]);
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
+}
+
+#[test]
+fn mrt_srgb_write_enable_encodes_both_targets() {
+    let mut f = super::super::stretch::tests::Fixture::new();
+    let Some(_) = f.m.ext.get::<State>().gpu.as_ref() else {
+        return;
+    };
+    let dev = f.device;
+    let (w, h) = (8u32, 8u32);
+    let rt0 = f.render_target(w, h, 21);
+    let rt1 = f.render_target(w, h, 21);
+    let out = f.packet(0u32);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 0, rt0]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[dev, 1, rt1]);
+
+    let ps_mrt_data = f.packet([
+        0xffff_0200u32,
+        0x0200_0001,
+        0x800f_0800,
+        0xa0e4_0000,
+        0x0200_0001,
+        0x800f_0801,
+        0xa0e4_0001,
+        0x0000_ffff,
+    ]);
+    f.okay(
+        "IDirect3DDevice9::CreatePixelShader",
+        &[dev, ps_mrt_data, out],
+    );
+    let ps_mrt = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::SetPixelShader", &[dev, ps_mrt]);
+    let linear_quarter = f.packet([
+        0.25f32.to_bits(),
+        0.25f32.to_bits(),
+        0.25f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 0, linear_quarter, 1],
+    );
+    f.okay(
+        "IDirect3DDevice9::SetPixelShaderConstantF",
+        &[dev, 1, linear_quarter, 1],
+    );
+    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 7, 0]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 22, 1]);
+    f.okay("IDirect3DDevice9::SetRenderState", &[dev, 194, 1]); // D3DRS_SRGBWRITEENABLE = TRUE
+    f.okay("IDirect3DDevice9::SetFVF", &[dev, 0x04]);
+    let verts = f.packet([
+        0.0f32.to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        0.0f32.to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        0.0f32.to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+        (w as f32).to_bits(),
+        (h as f32).to_bits(),
+        0.5f32.to_bits(),
+        1.0f32.to_bits(),
+    ]);
+    f.okay("IDirect3DDevice9::BeginScene", &[dev]);
+    f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[dev, 5, 2, verts, 16]);
+    f.okay("IDirect3DDevice9::EndScene", &[dev]);
+
+    let img0 = f.image(rt0);
+    let img1 = f.image(rt1);
+    let p0 = f.pixels(&img0);
+    let p1 = f.pixels(&img1);
+    // linear 0.25 -> sRGB ~0.5371 -> ~137 (unencoded linear would be ~64).
+    for (name, p) in [("rt0", &p0[..4]), ("rt1", &p1[..4])] {
+        assert!(
+            (132..=142).contains(&p[0])
+                && (132..=142).contains(&p[1])
+                && (132..=142).contains(&p[2])
+                && p[3] == 255,
+            "{name} should be sRGB-encoded (~137), got {p:?}"
+        );
+    }
+}
+
 #[path = "tests/mixed_clear.rs"]
 mod mixed_clear;

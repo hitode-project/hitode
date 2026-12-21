@@ -502,8 +502,14 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
     if legacy.is_some() {
         s.push_str("let masks=draw_parameters.values[39];if masks.x!=0u {color=packed_decode(packed_encode(color,masks),packed_storage_masks(masks));}\n");
     }
+    if second_color {
+        s.push_str("var color1=result.colors[1];\n");
+    }
     if fixed & 16 != 0 {
         s.push_str("let linear=clamp(color.rgb,vec3<f32>(0.0),vec3<f32>(1.0));color=vec4<f32>(select(1.055*pow(linear,vec3<f32>(1.0/2.4))-0.055,12.92*linear,linear<=vec3<f32>(0.0031308)),color.a);\n");
+        if second_color {
+            s.push_str("let linear1=clamp(color1.rgb,vec3<f32>(0.0),vec3<f32>(1.0));color1=vec4<f32>(select(1.055*pow(linear1,vec3<f32>(1.0/2.4))-0.055,12.92*linear1,linear1<=vec3<f32>(0.0031308)),color1.a);\n");
+        }
     }
     if structured {
         let mut values = Vec::new();
@@ -511,7 +517,7 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
             values.push("color");
         }
         if second_color {
-            values.push("result.colors[1]");
+            values.push("color1");
         }
         if depth {
             if fixed & 128 == 0 {

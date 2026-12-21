@@ -201,10 +201,15 @@ impl Clips {
         }
     }
     fn areas(&self, target: &Target, state: &DrawState, vertices: Option<&[Vertex]>) -> Areas {
+        let single_color = target.extra_colors().is_empty();
         let make = |clip: Option<Rect>| {
             let area = draw_area(target, state, clip);
-            (area.w > 0 && area.h > 0)
-                .then(|| (area, vertices.and_then(|v| opaque_quad(v, state, area))))
+            (area.w > 0 && area.h > 0).then(|| {
+                let opaque = single_color
+                    .then(|| vertices.and_then(|v| opaque_quad(v, state, area)))
+                    .flatten();
+                (area, opaque)
+            })
         };
         match self {
             Self::None => {
@@ -4517,5 +4522,38 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             "magnified draw with min=Nearest, mag=Linear, mip=None must linearly filter mip 0, got BGRA {:?}",
             &rev_mag_px[4..8]
         );
+    }
+
+    #[test]
+    fn mrt_fixed_opaque_quad_preserves_secondary_target() {
+        let Some(mut gpu) = executor() else { return };
+        let rt0 = gpu.target(4, 4, false).unwrap();
+        let rt1 = gpu.target(4, 4, false).unwrap();
+        let mrt = rt0
+            .clone()
+            .with_extra_colors(vec![rt1.image.clone()])
+            .unwrap();
+        gpu.clear(&mrt, Some([0., 1., 0., 1.]), None).unwrap();
+        let state = DrawState::new(4, 4);
+        gpu.draw(&mrt, &quad([1., 0., 0., 1.]), None, state)
+            .unwrap();
+        assert_eq!(read(&mut gpu, &rt0.image), [0, 0, 255, 255].repeat(16));
+        assert_eq!(read(&mut gpu, &rt1.image), [0, 255, 0, 255].repeat(16));
+    }
+
+    #[test]
+    fn target_with_extra_colors_rejects_aliased_storage() {
+        let Some(gpu) = executor() else { return };
+        let rt0 = gpu.target(4, 4, false).unwrap();
+        let rt1 = gpu.target(4, 4, false).unwrap();
+        assert!(matches!(
+            rt0.clone().with_extra_colors(vec![rt0.image.clone()]),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            rt0.clone()
+                .with_extra_colors(vec![rt1.image.clone(), rt1.image.clone()]),
+            Err(Error::Invalid(_))
+        ));
     }
 }

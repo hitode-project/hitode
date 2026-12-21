@@ -380,10 +380,9 @@ fn set_viewport(env: &mut Env<'_>, this: GuestPtr<()>, viewport: GuestPtr<D3DVIE
     let Ok(v) = viewport.read(env.cpu) else {
         return INVALID;
     };
-    let Ok(target) = super::targets::draw_target(env, this.addr()) else {
+    let Ok(size) = super::targets::primary_size(env, this.addr()) else {
         return INVALID;
     };
-    let size = (target.image.width(), target.image.height());
     update_fixed(env, this.addr(), state_map::viewport(v, size))
 }
 #[win32(d3d9,name="IDirect3DDevice9::GetViewport",level=implement)]

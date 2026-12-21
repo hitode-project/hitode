@@ -1064,10 +1064,19 @@ impl State {
                     .zip(&targets)
                     .map(|(view, image)| {
                         let mut load = plan.color.0;
-                        if image.alpha_mode() == AlphaMode::Opaque
-                            && let Load::Clear(color) = &mut load
-                        {
-                            color[3] = 1.;
+                        if let Load::Clear(color) = &mut load {
+                            if image.texel_format() == crate::gpu::TexelFormat::B5g6r5 {
+                                let quantize = |value: f64, shift: u32, max: f64| {
+                                    let channel = (value.clamp(0., 1.) * 255.).round() as u8;
+                                    f64::from(channel >> shift) / max
+                                };
+                                color[0] = quantize(color[0], 3, 31.);
+                                color[1] = quantize(color[1], 2, 63.);
+                                color[2] = quantize(color[2], 3, 31.);
+                                color[3] = 1.;
+                            } else if image.alpha_mode() == AlphaMode::Opaque {
+                                color[3] = 1.;
+                            }
                         }
                         ColorAttachment {
                             view,

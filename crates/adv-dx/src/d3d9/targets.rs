@@ -73,14 +73,21 @@ pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
     }
 }
 
+pub(super) fn primary_size(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
+    let d = device(env, this).ok_or(INVALID)?;
+    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
+        return Err(INVALID);
+    };
+    let target = target_surface(env, r)?;
+    Ok((target.image.width(), target.image.height()))
+}
+
 pub(super) fn refresh_hot_id(env: &Env<'_>, device_id: Id) {
     let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device_id) else {
         return;
     };
-    let size = draw_target(env, d.pointer)
-        .ok()
-        .map(|t| (t.image.width(), t.image.height()));
-    d.hot.borrow_mut().target_size = size;
+    d.hot.borrow_mut().target_size = primary_size(env, d.pointer).ok();
 }
 
 pub(super) fn reset_binding(env: &mut Env<'_>, device: Id) {

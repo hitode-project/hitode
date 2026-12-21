@@ -497,8 +497,8 @@ fn pack565(pixel: [u8; 4]) -> [u8; 2] {
 }
 
 /// Clear and ColorFill discard the same low bits before the GPU encodes UNORM.
-pub(super) fn clear_color(image: &Image, color: u32) -> [f64; 4] {
-    if image.texel_format() == TexelFormat::B5g6r5 {
+pub(super) fn clear_color(target: &Target, color: u32) -> [f64; 4] {
+    if target.extra_colors().is_empty() && target.image.texel_format() == TexelFormat::B5g6r5 {
         let [r, g, b] = rgb565(color.to_le_bytes()).map(f64::from);
         [r / 31., g / 63., b / 31., 1.]
     } else {
