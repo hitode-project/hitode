@@ -29,6 +29,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tarfile
 
 ROOT = Path(__file__).resolve().parent.parent
 GRADLE = ROOT / 'apps/adv-launcher/src-tauri/gen/android/app/build.gradle.kts'
@@ -109,14 +110,21 @@ def android_api() -> str:
     return json.loads((ROOT / 'tools/macos/ffmpeg.json').read_text())['minimum_android']
 
 
-def wine_dist(env: dict) -> Path:
+def wine_dist(env: dict, *, download: bool = True) -> Path:
     """ADV_WINE_DIST, or the pinned Wine build fetched once into target/wine."""
     root = env.get('ADV_WINE_DIST')
     if not root:
         fetch = module(ROOT / 'tools/release/fetch_wine.py')
         out = ROOT / 'target/wine'
-        out.mkdir(parents=True, exist_ok=True)
-        root = fetch.fetch(json.loads(fetch.PINS.read_text())['dist'], out)
+        entry = json.loads(fetch.PINS.read_text())['dist']
+        root = out / entry['directory']
+        if not root.exists() and not hasattr(tarfile, 'tar_filter'):
+            raise Missing(['Use Python 3.12+ with tarfile extraction filters or set ADV_WINE_DIST'])
+        if not download and not root.exists():
+            return root
+        if download:
+            out.mkdir(parents=True, exist_ok=True)
+            root = fetch.fetch(entry, out)
     missing = [f'incomplete ADV_WINE_DIST: missing {required}' for required in WINE_REQUIRED
                if not (Path(root) / required).is_file()]
     if missing:

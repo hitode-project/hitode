@@ -6,7 +6,9 @@ To build installable apps on an Apple silicon Mac, run `python3 tools/macos/pack
 
 ## Requirements
 
-- Rust stable with rustfmt, and Python 3.
+- Rust stable with rustfmt, and Python 3. For automatic Wine downloads use
+  Python 3.12+ or an earlier build with `tarfile` extraction filters. With
+  older system Python, set `ADV_WINE_DIST` to an unpacked distribution.
 - CMake, for the test-only Unicorn reference in `adv-unicorn`.
 - For video: FFmpeg 8 headers and libraries, and libclang for bindgen. Set `FFMPEG_DIR` to the FFmpeg root with `include` and `lib`, and `LIBCLANG_PATH` to the folder holding libclang. The libraries must match the target architecture.
   - Development on a Mac may use Homebrew: `brew install ffmpeg@8`, then `export FFMPEG_DIR=$(brew --prefix ffmpeg@8) LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib`. `tools/check.py` fills in these two values by itself when they are unset, as do `tools/env.py`, `tools/lint.py` and `tools/smoke.py`, which share that discovery with the iOS and Android toolchains.
@@ -190,7 +192,9 @@ leave the legacy `ANDROID_SDK_HOME` unset when using `ANDROID_USER_HOME`.
 runs `tools/check.py --all`, Clippy and tests for `adv-pe`, `adv-report`,
 `adv-codepage` and the native launcher. On Apple silicon it runs
 `tools/check.py --ci`. Use `gate android` to include Android Clippy for the
-launcher and runner. Use the same current stable Rust version as CI.
+launcher and runner. On macOS, CI skips the frontend when it is unchanged
+and dependencies are absent. Check both `passed` and `skipped` in `gate --json`.
+Use the same current stable Rust version as CI.
 See [development sessions](investigation.md#development-sessions) for
 `devices`, `use`, `up`, live controls, recording, triage and JSON output.
 

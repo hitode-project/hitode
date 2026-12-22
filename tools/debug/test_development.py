@@ -46,6 +46,14 @@ class Development(unittest.TestCase):
         self.assertNotIn('serial', self.cli('use', 'mac', '--exe', 'probe.exe'))
         self.assertIn('--timeout', self.cli('wait', '--help')['help'])
 
+    def test_gate_reports_skipped_frontend(self):
+        log = self.run_dir / 'check.log'
+        log.write_text('skip  launcher: unchanged on this branch and not installed here\n')
+        with patch.object(dev, 'run', return_value=str(log)), patch.object(sys, 'platform', 'darwin'):
+            gate = self.cli('gate')
+        self.assertNotIn('frontend', gate['passed'])
+        self.assertEqual(gate['skipped'], ['frontend'])
+
     def test_never_guess_between_devices(self):
         rows = 'List of devices attached\none device model:A\ntwo device\nthree unauthorized'
         with patch.object(sessions, 'adb', return_value=rows), patch('shutil.which', return_value='adb'), \

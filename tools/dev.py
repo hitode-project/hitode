@@ -41,12 +41,11 @@ def doctor(target):
             env.cargo('mac')
         except env.Missing as error:
             mac.extend(error.problems)
-    if os.environ.get('ADV_WINE_DIST'):
-        try:
-            env.wine_dist(os.environ)
-        except env.Missing as error:
-            mobile.extend(error.problems)
-            mac.extend(error.problems)
+    try:
+        env.wine_dist(os.environ, download=False)
+    except env.Missing as error:
+        mobile.extend(error.problems)
+        mac.extend(error.problems)
     desktop = missing + (mac if sys.platform != 'win32' else
                          ([] if programs['cargo'] else ['Install the Rust MSVC toolchain']))
     capabilities = {'browser': not missing, 'mac': not mac, 'desktop': not desktop,
@@ -81,6 +80,7 @@ def run(command, *, cwd=ROOT, tools=None, stage='build', interactive=False):
 
 
 def gate(android):
+    skipped = []
     logs = [run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tools/debug'], stage='dev_tests')]
     if sys.platform == 'win32':
         scope = ['repository', 'frontend', 'adv-pe', 'adv-report', 'adv-codepage', 'adv-launcher']
@@ -94,10 +94,13 @@ def gate(android):
     else:
         scope = ['repository', 'frontend', 'workspace']
         logs.append(run([sys.executable, 'tools/check.py', '--ci'], stage='check'))
+        if 'skip  launcher:' in Path(logs[-1]).read_text(encoding='utf-8', errors='replace'):
+            scope.remove('frontend')
+            skipped.append('frontend')
     if android:
         logs.append(run([sys.executable, 'tools/lint.py', 'android'], stage='android_clippy'))
         scope.append('android_clippy')
-    return {'passed': ['dev_tests', *scope], 'logs': logs}
+    return {'passed': ['dev_tests', *scope], 'skipped': skipped, 'logs': logs}
 
 
 def build_runner(target):
