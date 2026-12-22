@@ -1,6 +1,7 @@
 //! Scalar execution before variant lowering. An error means the caller has no bounds proof.
 
 mod alu;
+pub mod batch;
 
 use super::*;
 use smallvec::SmallVec;

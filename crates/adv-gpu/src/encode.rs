@@ -260,7 +260,17 @@ impl Encoder {
         self.inner.retain(span)
     }
     /// Resolve matching color subresources. The source contents are preserved.
+    /// The images need COPY_SRC and COPY_DST usage.
     pub fn resolve(&mut self, source: &ImageView, destination: &ImageView) {
+        // Adreno skips a pass that loads and resolves without drawing.
+        #[cfg(not(target_vendor = "apple"))]
+        return self.inner.resolve(source, destination);
+        #[cfg(target_vendor = "apple")]
+        self.resolve_pass(source, destination);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    fn resolve_pass(&mut self, source: &ImageView, destination: &ImageView) {
         let size = source.size();
         let desc = RenderPassDesc {
             colors: [ColorAttachment {

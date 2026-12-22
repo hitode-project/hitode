@@ -74,12 +74,13 @@ fn load_soundfont() -> Result<SoundFont, String> {
     {
         return Ok(font);
     }
-    #[cfg(target_os = "android")]
+    // A test process has no APK, so test builds carry the bank on every host.
+    #[cfg(all(target_os = "android", not(any(test, feature = "test-support"))))]
     let font = crate::android_asset::with_bytes(c"FluidR3Mono_GM.sf3", |bytes| {
         SoundFont::load(&mut Cursor::new(bytes))
     })
     .map_err(|error| format!("MIDI SoundFont: {error}"))?;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(not(target_os = "android"), test, feature = "test-support"))]
     let font = SoundFont::load(&mut Cursor::new(include_bytes!(
         "../../../vendor/fluidr3mono/FluidR3Mono_GM.sf3"
     )));

@@ -3369,6 +3369,15 @@ mod tests {
             let serial = job.estimated_cost(rows) as f64;
             assert_eq!(helpers(serial, (wake.ns as f64, serial), 10_000.0, 1), 1);
         }
+        // Slow wakes in a row price a split out, but the loop is still offered
+        // for the estimate to decay.
+        JobPlan::learn(&job, &done, 1080, Duration::from_millis(7), 1_600_000.0);
+        assert!(job.split_minimum.get() <= 1080);
+        assert_eq!(
+            helpers(7e6, (1_600_000.0, 7e6), 10_000.0, 1),
+            0,
+            "a wake this slow does not pay"
+        );
     }
 
     const SRC: u32 = 0x100_0000;

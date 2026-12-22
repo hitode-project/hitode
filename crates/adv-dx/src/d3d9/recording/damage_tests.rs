@@ -2150,6 +2150,7 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         },
                         filter: Filter::Linear,
                         resources,
+                        levels: [0; 2],
                     };
                     assert!(matches!(
                         record(&mut env(&mut f), owner, operation),
@@ -2774,6 +2775,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 region: full_rt,
                 filter: Filter::Nearest,
                 resources: snap_res,
+                levels: [0; 2],
             };
             assert!(matches!(
                 record(&mut env(&mut f), owner, copy_snap),
@@ -2842,6 +2844,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
                 region: view,
                 filter: Filter::Nearest,
                 resources: back_res,
+                levels: [0; 2],
             };
             assert!(matches!(
                 record(&mut env(&mut f), owner, copy_back),

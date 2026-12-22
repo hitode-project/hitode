@@ -366,6 +366,8 @@ fn lower(
     options.flags |= naga::back::spv::WriterFlags::FORCE_POINT_SIZE;
     let mut words = naga::back::spv::write_vec(module, &info, &options, entry)
         .map_err(|e| Error::Compile(format!("SPIR-V lowering: {e}")))?;
+    crate::shader::compile::fold_constant_lanes(&mut words);
+    crate::shader::compile::clip_distance_block(&mut words);
     crate::shader::compile::legalize(&mut words, ieee_f32);
     Ok(words)
 }
@@ -447,6 +449,164 @@ fn requires_storage_sets(module: &naga::Module, info: &naga::valid::ModuleInfo) 
             .iter()
             .enumerate()
             .any(|(i, e)| accesses(&e.function, info.get_entry_point(i)))
+}
+
+/// Load storage aggregates member by member and vector lanes through their whole
+/// vector. Adreno's compiler rejects some heap-indexed loads of a structure
+/// passed to a function and of single lanes; these shapes keep both on the heap.
+/// Only members in use are loaded.
+fn split_storage_loads(module: &mut naga::Module, info: &naga::valid::ModuleInfo) {
+    let types = &module.types;
+    for (handle, function) in module.functions.iter_mut() {
+        split_function_loads(function, &info[handle], types);
+    }
+    for (index, entry) in module.entry_points.iter_mut().enumerate() {
+        split_function_loads(&mut entry.function, info.get_entry_point(index), types);
+    }
+}
+
+fn split_function_loads(
+    function: &mut naga::Function,
+    info: &naga::valid::FunctionInfo,
+    types: &naga::UniqueArena<Type>,
+) {
+    enum Split {
+        /// The members read, or all of them when the value is used whole.
+        Aggregate(Handle<Type>, Vec<Option<H>>),
+        Lane,
+    }
+    let mut splits = HashMap::new();
+    for (handle, expr) in function.expressions.iter() {
+        let E::Load { pointer } = *expr else {
+            continue;
+        };
+        match *info[pointer].ty.inner_with(types) {
+            TypeInner::Pointer {
+                base,
+                space: naga::AddressSpace::Storage { .. },
+            } => {
+                if let Some(members) = members(types, base) {
+                    splits.insert(handle, Split::Aggregate(base, vec![None; members.len()]));
+                }
+            }
+            TypeInner::ValuePointer {
+                size: None,
+                space: naga::AddressSpace::Storage { .. },
+                ..
+            } => {
+                splits.insert(handle, Split::Lane);
+            }
+            _ => {}
+        }
+    }
+    if splits.is_empty() {
+        return;
+    }
+    let old = std::mem::take(&mut function.expressions);
+    let arena = &mut function.expressions;
+    let mut reads: HashMap<H, (usize, Vec<bool>)> = HashMap::new();
+    for (_, expr) in old.iter() {
+        if let E::AccessIndex { base, index } = *expr
+            && let Some(Split::Aggregate(_, unread)) = splits.get(&base)
+        {
+            let (count, read) = reads
+                .entry(base)
+                .or_insert_with(|| (0, vec![false; unread.len()]));
+            *count += 1;
+            read[index as usize] = true;
+        }
+    }
+    // Placeholders for unread members must stay outside the remapped Emit ranges.
+    for (handle, split) in &mut splits {
+        if let Split::Aggregate(ty, unread) = split
+            && let Some((count, read)) = reads.get(handle)
+            && *count == info[*handle].ref_count
+        {
+            for ((unread, read), ty) in unread
+                .iter_mut()
+                .zip(read)
+                .zip(members(types, *ty).unwrap())
+            {
+                *unread = (!read).then(|| arena.append(E::ZeroValue(ty), Span::UNDEFINED));
+            }
+        }
+    }
+    let mut map = Vec::with_capacity(old.len());
+    let mut starts = Vec::with_capacity(old.len());
+    for (handle, original) in old.iter() {
+        starts.push(arena.len() as u32);
+        let mut expr = original.clone();
+        map_expression(&mut expr, &map);
+        let value = match (splits.get(&handle), original) {
+            (Some(Split::Aggregate(ty, unread)), &E::Load { pointer }) => {
+                load_members(arena, types, map[pointer.index()], *ty, unread)
+            }
+            (Some(Split::Lane), &E::Load { pointer }) => {
+                let mut lane = old[pointer].clone();
+                map_expression(&mut lane, &map);
+                match &mut lane {
+                    E::Access { base, .. } | E::AccessIndex { base, .. } => {
+                        *base = arena.append(E::Load { pointer: *base }, Span::UNDEFINED);
+                        expr = lane;
+                    }
+                    // A lane pointer from elsewhere has no known vector.
+                    _ => {}
+                }
+                arena.append(expr, Span::UNDEFINED)
+            }
+            _ => arena.append(expr, Span::UNDEFINED),
+        };
+        map.push(value);
+    }
+    for (_, local) in function.local_variables.iter_mut() {
+        if let Some(init) = &mut local.init {
+            *init = map[init.index()];
+        }
+    }
+    function.named_expressions.clear();
+    map_block(&mut function.body, &map, &starts, arena);
+}
+
+fn members(types: &naga::UniqueArena<Type>, ty: Handle<Type>) -> Option<Vec<Handle<Type>>> {
+    match &types[ty].inner {
+        TypeInner::Struct { members, .. } => Some(members.iter().map(|m| m.ty).collect()),
+        TypeInner::Array {
+            base,
+            size: naga::ArraySize::Constant(count),
+            ..
+        } => Some(vec![*base; count.get() as usize]),
+        _ => None,
+    }
+}
+
+fn load_members(
+    arena: &mut naga::Arena<E>,
+    types: &naga::UniqueArena<Type>,
+    pointer: H,
+    ty: Handle<Type>,
+    unread: &[Option<H>],
+) -> H {
+    let members = members(types, ty).unwrap();
+    let mut components = Vec::with_capacity(members.len());
+    for (index, member) in members.into_iter().enumerate() {
+        if let Some(&Some(placeholder)) = unread.get(index) {
+            components.push(placeholder);
+            continue;
+        }
+        let pointer = arena.append(
+            E::AccessIndex {
+                base: pointer,
+                index: index as u32,
+            },
+            Span::UNDEFINED,
+        );
+        components.push(if self::members(types, member).is_some() {
+            load_members(arena, types, pointer, member, &[])
+        } else {
+            arena.append(E::Load { pointer }, Span::UNDEFINED)
+        });
+    }
+    arena.append(E::Compose { ty, components }, Span::UNDEFINED)
 }
 
 fn rewrite_bindings(module: &mut naga::Module, dense: &[(u32, u32)]) {
@@ -566,6 +726,9 @@ impl Device {
         // Heap and video shaders lower per pipeline, from the module kept here.
         let per_pipeline =
             !already_lowered && (compact || self.0.heap.is_some() || !video.is_empty());
+        if per_pipeline && self.0.heap.is_some() {
+            split_storage_loads(&mut module, &info);
+        }
         if !already_lowered && !per_pipeline {
             rewrite_bindings(&mut module, &[]);
         }

@@ -63,14 +63,19 @@ impl Vm {
     }
 
     fn advance_free(&mut self) {
-        while let Some((base, size)) = self.containing(self.first_free) {
-            let end = u64::from(base) + u64::from(size);
-            self.first_free = end
-                .next_multiple_of(u64::from(GRANULE))
-                .min(u64::from(DYN_END)) as u32;
-            if self.first_free == DYN_END {
+        // One pass: a guest that keeps refilling a low hole walks everything
+        // packed above it each time.
+        let Some((base, _)) = self.containing(self.first_free) else {
+            return;
+        };
+        for (&start, &len) in self.used.range(base..) {
+            if start > self.first_free {
                 break;
             }
+            let end = (u64::from(start) + u64::from(len))
+                .next_multiple_of(u64::from(GRANULE))
+                .min(u64::from(DYN_END)) as u32;
+            self.first_free = self.first_free.max(end);
         }
     }
 

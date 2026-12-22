@@ -64,10 +64,12 @@ impl Form {
 type Value = Option<Form>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Limit {
-    var: VarId,
-    // Narrow an unsigned normalized remainder from n-1 to n-2.
-    trim: u32,
+enum Limit {
+    /// The unsigned normalized remainder is at most n-2, not n-1.
+    Trim(VarId),
+    /// The path is taken only when the invariant is zero, or only when it
+    /// is not: every iteration agrees, and admission knows which.
+    Zero(ExprId, bool),
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +261,9 @@ struct Graph {
     order: Vec<usize>,
     loops: Vec<Loop>,
     heads: Vec<Option<usize>>,
+    /// Instructions of a loop with none nested in it. The optimizer may
+    /// batch such a loop, and a batch makes accesses its branches skip.
+    leaf: Vec<bool>,
 }
 
 impl Graph {
@@ -445,11 +450,26 @@ impl Graph {
         if order.len() != n {
             return refuse("graph: order", 0);
         }
+        let mut leaf = vec![false; n];
+        for (i, lp) in loops.iter().enumerate() {
+            let nests = |(j, other): (usize, &Loop)| i != j && lp.inside[other.head];
+            if lp.nested.is_none()
+                && !loops
+                    .iter()
+                    .enumerate()
+                    .any(|l| nests(l) && l.1.head != lp.head)
+            {
+                for (leaf, &inside) in leaf.iter_mut().zip(&lp.inside) {
+                    *leaf |= inside;
+                }
+            }
+        }
         Ok(Self {
             edges,
             order,
             loops,
             heads,
+            leaf,
         })
     }
 }
@@ -1253,6 +1273,23 @@ impl Builder<'_> {
         let Op::Jcc(Cc::Flags(cond), _) = self.trace.insts[at].op else {
             return;
         };
+        if matches!(cond, Cond::e | Cond::ne) {
+            if self.graph.leaf[at] {
+                return;
+            }
+            let value = match &state.test {
+                Some(Test::Zero(a)) => a.invariant(),
+                Some(Test::Compare(a, b)) if b.invariant() == Some(self.zero) => a.invariant(),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let limit = Limit::Zero(value, taken == (cond == Cond::e));
+                if !state.limits.contains(&limit) {
+                    state.limits.push(limit);
+                }
+            }
+            return;
+        }
         if !matches!((cond, taken), (Cond::b, true) | (Cond::ae, false)) {
             return;
         }
@@ -1266,7 +1303,7 @@ impl Builder<'_> {
             && *coefficient == self.one
             && matches!(self.vars[*v], Var::Remainder { divisor, normalized: true } if b.invariant() == Some(divisor))
         {
-            state.limits.push(Limit { var: *v, trim: 1 });
+            state.limits.push(Limit::Trim(*v));
         }
     }
 
@@ -2167,14 +2204,19 @@ impl Proof {
         let mut vars = Vec::new();
         let outer = b.outer;
         for effect in &mut effects {
-            effect
-                .limits
-                .retain(|l| effect.addr.terms.iter().any(|&(var, _)| var == l.var));
+            // The optimizer may hoist a read of one address past the branch
+            // that guards it, so only a varying address stays conditional.
+            effect.limits.retain(|l| match *l {
+                Limit::Trim(v) => effect.addr.terms.iter().any(|&(var, _)| var == v),
+                Limit::Zero(..) => !effect.addr.terms.is_empty(),
+            });
             for (v, _) in &mut effect.addr.terms {
                 *v = renumber(&b.vars, *v, &mut ids, &mut vars);
             }
             for l in &mut effect.limits {
-                l.var = ids[&l.var];
+                if let Limit::Trim(v) = l {
+                    *v = ids[v];
+                }
             }
         }
         let mut checks = Vec::new();
@@ -2811,6 +2853,13 @@ impl Proof {
         scratch: &mut Evaluation,
         read: &mut impl FnMut(u32) -> Option<u32>,
     ) -> Option<Option<(i64, i64)>> {
+        for limit in limits {
+            if let Limit::Zero(value, zero) = *limit
+                && (self.value(value, cpu, scratch, read)? == 0) != zero
+            {
+                return Some(None);
+            }
+        }
         let base = i64::from(self.value(form.base, cpu, scratch, read)?);
         let (mut lo, mut hi) = (base, base);
         for &(var, coefficient) in &form.terms {
@@ -2824,13 +2873,8 @@ impl Proof {
                     normalized,
                 } => {
                     let n = i64::from(self.value(divisor, cpu, scratch, read)?);
-                    let trim = limits
-                        .iter()
-                        .filter(|l| l.var == var)
-                        .map(|l| l.trim)
-                        .max()
-                        .unwrap_or(0);
-                    (if normalized { 0 } else { 1 - n }, n - 1 - i64::from(trim))
+                    let trim = i64::from(limits.contains(&Limit::Trim(var)));
+                    (if normalized { 0 } else { 1 - n }, n - 1 - trim)
                 }
                 Var::Bounded(max) => (0, i64::from(max)),
                 Var::Gathered(_) => self.gathered(var, cpu, scratch, read)?,
@@ -3166,6 +3210,52 @@ pub(crate) mod tests {
         // A guard on each row's data lets the last rows skip the slot.
         let proof = proved(rows(|a| a.cmp(dword_ptr(esi), 0).unwrap())).expect("data guard proof");
         assert!(!proof.splits());
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn rows_that_fill_their_pitch_split_when_they_skip_the_odd_pixel() {
+        // Each row copies EDX dwords and, when a frame flag is set, one more
+        // past them, which is the next row's first.
+        let proof = proved(|a: &mut CodeAssembler| {
+            let (mut row, mut pixel, mut even) =
+                (a.create_label(), a.create_label(), a.create_label());
+            a.set_label(&mut row).unwrap();
+            a.mov(ebx, edx).unwrap();
+            a.set_label(&mut pixel).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ebx).unwrap();
+            a.jne(pixel).unwrap();
+            a.cmp(dword_ptr(esp + 8), 0).unwrap();
+            a.je(even).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut even).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(row).unwrap();
+            a.int3().unwrap();
+        })
+        .expect("rows with an optional tail");
+        assert!(proof.splits());
+        let cpu = CpuState {
+            regs: [0, 3, 8, 0, FRAME, 0, INPUT, OUTPUT],
+            ..CpuState::default()
+        };
+        let mut scratch = Evaluation::default();
+        let mut rows = |odd: u32| {
+            let read = |addr| (addr == FRAME + 8).then_some(odd);
+            let ranges = proof.evaluate(&cpu, &mut scratch, read).unwrap().to_vec();
+            (ranges, proof.plan(&cpu, &mut scratch, read))
+        };
+        let (ranges, plan) = rows(0);
+        assert_eq!(plan.expect("even rows").iterations, 3);
+        assert!(ranges.contains(&range(OUTPUT, 3 * 32, true)));
+        let (ranges, plan) = rows(1);
+        assert!(plan.is_none(), "a row writes the next one's first dword");
+        assert!(ranges.contains(&range(OUTPUT, 3 * 32 + 4, true)));
     }
 
     // spec: A64-TR-9

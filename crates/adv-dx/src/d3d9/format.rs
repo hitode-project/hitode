@@ -139,6 +139,12 @@ pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
     })
 }
 impl Storage {
+    /// Sublevels are scaled in a BGRA8 color image and copied into place, so
+    /// the texture has to store the same texels.
+    pub(super) fn generates_mips(&self) -> bool {
+        matches!(self.usage, Usage::Sampled)
+            && matches!(self.texel, TexelFormat::Bgra8 | TexelFormat::Bgrx8)
+    }
     pub(super) fn allocate(
         self,
         gpu: &Gpu,

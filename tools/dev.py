@@ -15,6 +15,8 @@ JSON = False
 ROOT = env.ROOT
 LAUNCHER = ROOT / 'apps/adv-launcher'
 APK = LAUNCHER / 'src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk'
+# RustPlugin.kt passes the same directory.
+ANDROID_ASSETS = LAUNCHER / 'src-tauri/gen/android/app/build/generated/rustAssets/debug'
 PORTABLE = ['-p', 'adv-pe', '-p', 'adv-report', '-p', 'adv-codepage']
 
 
@@ -103,7 +105,7 @@ def gate(android):
     return {'passed': ['dev_tests', *scope], 'skipped': skipped, 'logs': logs}
 
 
-def build_runner(target):
+def build_runner(target, screen=False):
     tools = dict(os.environ)
     command = ['cargo']
     if target == 'android':
@@ -120,11 +122,22 @@ def build_runner(target):
     command += ['build', '--locked', '-p', 'adv-run']
     if target == 'mac':
         command += ['--features', 'adv-shell/media']
+    if screen:
+        command += ['--example', 'adv_run_screen']
     log = run(command, tools=tools)
     root = Path(tools.get('CARGO_TARGET_DIR', ROOT / 'target'))
     if target == 'android':
         root /= 'aarch64-linux-android'
+    if screen:
+        library = (ROOT / root / 'debug/examples/libadv_run_screen.so').resolve()
+        return {'binary': str(library), **screen_window(), 'log': log}
     return {'binary': str((ROOT / root / 'debug/adv-run').resolve()), 'log': log}
+
+
+def screen_window():
+    """The APK that gives the runner library a window; built again only when its sources change."""
+    tools = env.cargo('android')
+    return {'window': str(dev.screen_runner.build(tools['ANDROID_HOME'], tools['JAVA_HOME'], dev.WINDOW))}
 
 
 def launcher(command, target, serial=None):
@@ -147,7 +160,14 @@ def launcher(command, target, serial=None):
         run([pnpm, 'tauri', 'dev'], cwd=LAUNCHER, tools=tools, interactive=True)
         return {}
     tools.setdefault('CARGO_PROFILE_DEV_OPT_LEVEL', '2')
+    if sys.platform == 'win32':
+        # Kotlin's incremental caches fail when Cargo's registry, which holds the
+        # plugin sources, and the checkout are on different drives.
+        tools.setdefault('ORG_GRADLE_PROJECT_kotlin.incremental', 'false')
     if command == 'build':
+        # Tauri compiles the launcher before Gradle does. With the directory
+        # Gradle passes, Cargo finds the second compilation up to date.
+        tools['HITODE_ANDROID_ASSET_DIR'] = str(ANDROID_ASSETS)
         log = run([pnpm, 'tauri', 'android', 'build', '--ci', '--apk', '--target', 'aarch64', '--debug'],
                   cwd=LAUNCHER, tools=tools)
         check = run([sys.executable, 'tools/android/check-apk.py', APK], stage='check_apk')
@@ -193,22 +213,24 @@ def parser():
     ui = add('ui', 'start Vite or a Tauri development session')
     ui.add_argument('target', nargs='?', default='browser', choices=['browser', 'desktop', 'mac', 'android'])
     ui.add_argument('--serial')
-    add('build', 'build the APK (android), Android ELF (runner) or macOS runner (mac)').add_argument(
-        'target', choices=['android', 'runner', 'mac'])
+    add('build', 'build the APK (android), Android ELF (runner), Android runner with a window (screen) '
+        'or macOS runner (mac)').add_argument('target', choices=['android', 'runner', 'screen', 'mac'])
     add('devices', 'list local and adb targets with authorization state')
     use = add('use', 'show or set this worktree’s target and game')
     use.add_argument('target', nargs='?', choices=['mac', 'android'])
-    up = add('up', 'build and start the selected game, or install and open the Android development APK')
+    up = add('up', 'build and start the selected game, on screen unless --headless')
     for cmd in (use, up):
         cmd.add_argument('--serial', help='adb device serial')
         game = cmd.add_mutually_exclusive_group()
         game.add_argument('--game', help='name in smoke.json (Mac)')
-        game.add_argument('--exe', help='executable path on the target')
-        game.add_argument('--app', action='store_true', help='Android launcher, select a game on the phone')
-        cmd.add_argument('--wine', help='Wine distribution path on the target')
-    up.add_argument('--binary', type=Path, help='use this local runner or APK instead of building')
-    up.add_argument('--headless', action='store_true', help='run without a Mac window (always for Android ELF)')
-    up.add_argument('--seconds', type=dev.positive, help='limit runner lifetime')
+        game.add_argument('--exe', help='executable path on the target; on Android it opens in the launcher')
+        game.add_argument('--app', action='store_true', help='only open the Android launcher, to select a game on the phone')
+        cmd.add_argument('--wine', help='Wine distribution path on the target (Mac, or Android with --headless or --runner)')
+    up.add_argument('--binary', type=Path, help='use this local runner, runner library or APK instead of building')
+    window = up.add_mutually_exclusive_group()
+    window.add_argument('--headless', action='store_true', help='run without a window; on Android the adb runner instead of the launcher')
+    window.add_argument('--runner', action='store_true', help='on Android, run adv-run on screen with a frame rate display instead of the launcher')
+    up.add_argument('--seconds', type=dev.positive, help='limit runner lifetime (Mac, or Android with --headless)')
     up.add_argument('--seed-data', type=Path, help='copy a Mac data root into the isolated run')
     up.add_argument('--timeout', type=dev.positive, default=60, help='startup timeout in seconds')
     add('down', 'close the current session, keeping the run directory').add_argument(
@@ -243,7 +265,7 @@ def dispatch(a):
     if cmd == 'gate':
         return gate(a.target == 'android')
     if cmd == 'build' and a.target != 'android':
-        return build_runner('mac' if a.target == 'mac' else 'android')
+        return build_runner('mac' if a.target == 'mac' else 'android', screen=a.target == 'screen')
     if cmd in ('build', 'ui'):
         return launcher(cmd, a.target, getattr(a, 'serial', None) or dev.context().get('serial'))
     if cmd == 'devices':

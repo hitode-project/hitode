@@ -24,10 +24,11 @@ fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
         };
         r.surface = views.first().copied().flatten();
         let mut aliases = Vec::new();
-        for (level, &surface) in r.levels.iter_mut().zip(views) {
+        let public = r.public_levels().len();
+        for (index, (level, &surface)) in r.levels.iter_mut().zip(views).enumerate() {
             level.surface = surface;
             level.upload_probe = None;
-            if dirty {
+            if dirty && index < public {
                 level.mark_all();
             }
             if let Some(alias) = level.interface {

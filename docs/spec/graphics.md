@@ -323,7 +323,7 @@ On-demand counters MUST report logical commands, physical draws with and without
 **Rule**: Each target subresource MUST accumulate recording-time differences, including sampled content and retained destination dependencies. Changed, added, or removed entries MUST damage both old and new bounds. Damage MUST be a cell region (DEV-FRAME-5) without promoting bounded damage to the whole target based on coverage alone.
 **Verification**: Test
 
-At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the scalar vertex shader interpreter with float inputs. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
+At most 64 vertices supply bounds. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the vertex shader interpreter with float inputs. Programs without branches or relative registers run 16 vertices at a time, with the scalar interpreter's results. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
 Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
 Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
 
@@ -450,11 +450,13 @@ A Present is guest-timed when its thread armed a one-shot WinMM event since
 the previous Present and its latest message wait in that interval waited for
 either that event or mouse button messages. The compositor still presents on its
 own refresh cycle. A surface supplying the compositor's base image uses visible
-refresh pacing even when its device window is hidden. With a host frame clock
-attached and no input held, `D3DPRESENT_INTERVAL_IMMEDIATE` lets the first
-Present in a 60 Hz display slot return immediately and caps subsequent Presents
-in the same slot at that slot's vsync boundary, throttling uncapped render loops
-without double-pacing self-timed 60 Hz games or headless runs.
+refresh pacing even when its device window is hidden. As a driver queues
+frames, a D3D9 Present waits only for the boundary its previous frame took:
+the first one in a display slot returns at once, and so does a late one, whose
+wait for the next vsync would only delay the frame after it.
+`D3DPRESENT_INTERVAL_IMMEDIATE` follows the same slots while a host frame clock
+is attached and no input is held, which throttles uncapped render loops without
+double-pacing self-timed 60 Hz games or headless runs.
 
 `WaitForVBlank` waits for the next refresh. Ex `DONOTWAIT` returns
 `D3DERR_WASSTILLDRAWING` when a previous boundary or the frame budget
@@ -580,13 +582,7 @@ Vulkan uses cached sets when the heap indices exceed the push budget or a push
 layout exceeds `maxPushDescriptors`. Descriptor indexing provides the larger
 descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
-For compact shaders outside the bindless heap, Vulkan numbers descriptors
-consecutively after packing. Both stages, descriptor writes and dynamic offsets
-use the same pipeline-wide order. For compact shaders on the Vulkan heap,
-a runtime array length query uses the bound slice's element count, including
-when several slices share a descriptor. Storage atomics and component pointers
-into writable storage vectors select classic descriptor sets for the pipeline.
-Whole-vector stores remain eligible for heap binding.
+For compact shaders outside the bindless heap, Vulkan numbers descriptors consecutively after packing. Both stages, descriptor writes and dynamic offsets use the same pipeline-wide order. For compact shaders on the Vulkan heap, a runtime array length query uses the bound slice's element count, including when several slices share a descriptor. Storage atomics and component pointers into writable storage vectors select classic descriptor sets for the pipeline. Whole-vector stores remain eligible for heap binding. Vulkan loads storage structures and arrays member by member, and a vector lane through its whole vector, so every load remains eligible. Constant vector lanes become scalar constants, and clip distances are written in a built-in block. Adreno's compiler requires these forms.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 
@@ -597,7 +593,7 @@ Device creation derives format support from the same backing selection used for 
 
 Typed UAVs use the native storage view when the format supports the shader's operations. The executor copies between the selected image subresources and a linear buffer around dispatches and draws that require it. An A8 storage view writes alpha through the physical red channel.
 
-Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Expanded packed resolves quantize their result to the guest channel widths.
+Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Vulkan resolves copy between images, and a view in another format averages samples in that format. Expanded packed resolves quantize their result to the guest channel widths.
 
 Vulkan float32 color attachments without native blending use ordered input attachment reads on supporting drivers. This path runs at one sample per pixel and preserves the attachment's float32 storage.
 
@@ -645,8 +641,8 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Private data | GUID keys own copied bytes or a `D3DSPD_IUNKNOWN` interface; insufficient buffers return `D3DERR_MOREDATA` and the required size; null outputs query size successfully. |
 | Priority | SetPriority returns the previous value; default-pool resources always return zero. PreLoad is a no-op. |
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
-| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
-| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
+| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP, whose sublevels have no interface, lock or description. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
+| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP for sampled textures in the default and managed pools with zero or one level, and builds a full chain. Formats that do not store BGRA8 texels keep one level, and CheckDeviceFormat reports them as `D3DOK_NOAUTOGEN`. Updating level zero derives the sublevels. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
 | Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |

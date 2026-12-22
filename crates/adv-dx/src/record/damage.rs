@@ -389,6 +389,13 @@ impl History {
         let redraw = match self.stale.get_mut(&next.slot) {
             Some(existing) => std::mem::replace(existing, empty),
             None => {
+                // A producer that allocates for every write would leave an
+                // entry each. Dropping one only makes its slot redraw whole.
+                if self.stale.len() >= ALLOCATIONS {
+                    for (_, region) in self.stale.drain() {
+                        recycle_region(pool, region);
+                    }
+                }
                 self.stale.insert(next.slot, empty);
                 take_region(pool, size, true)
             }
@@ -409,6 +416,9 @@ impl History {
             && self.stale.get(&next.slot).is_some_and(Region::is_empty)
     }
 }
+/// Allocations of one content whose stale cells are tracked, above the few
+/// that swap images rotate through.
+const ALLOCATIONS: usize = 8;
 type Write = (Content, u128, Rect, Rect, u128, bool);
 #[derive(Clone)]
 pub(crate) struct Record {

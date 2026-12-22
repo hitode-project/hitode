@@ -1199,6 +1199,7 @@ impl WorkerState {
                             out[d..d + row as usize].copy_from_slice(&src[s..s + row as usize]);
                         }
                     }
+                    guest_order_to_storage(&image, out);
                 });
                 if let UploadPayload::Owned(buf) = bytes {
                     self.shared.recycle_bytes(buf);
@@ -1221,12 +1222,22 @@ impl WorkerState {
                     return Ok(());
                 }
                 let pitch = staged.pitch();
-                self.record_upload(
-                    &image,
-                    rectangle,
-                    pitch,
-                    super::stream::UploadSource::Staged(staged),
-                );
+                // A staged buffer is shared, so another channel order needs its
+                // own copy.
+                let source = if color_format(&image) == adv_gpu::Format::Rgba8Unorm {
+                    let bytes = self.stream.bytes(staged.len() as u32, 256, |out| {
+                        // The producer filled the mapping before it was staged.
+                        let mapping = staged.buffer().mapped().expect("staged mapping");
+                        out.copy_from_slice(&unsafe { mapping.as_ref() }[..staged.len()]);
+                        guest_order_to_storage(&image, out);
+                    });
+                    super::stream::UploadSource::Ring(
+                        bytes.map_err(|error| (facade, gpu_error(error)))?,
+                    )
+                } else {
+                    super::stream::UploadSource::Staged(staged)
+                };
+                self.record_upload(&image, rectangle, pitch, source);
             }
             WorkerItem::DiscardDepth(depth) => {
                 self.stream.push(Command::DiscardDepth(depth));
@@ -2086,6 +2097,16 @@ impl WorkerState {
         }
         #[cfg(feature = "graphics-counters")]
         self.stream.count_readback(size);
+    }
+}
+
+/// Uploads carry guest BGRA texels. Android presents from RGBA storage, so its
+/// images take the channels in that order, as readbacks return them.
+fn guest_order_to_storage(image: &Image, bytes: &mut [u8]) {
+    if color_format(image) == adv_gpu::Format::Rgba8Unorm {
+        for pixel in bytes.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
     }
 }
 

@@ -157,6 +157,9 @@ impl JobPlan {
         let ns = execution.as_nanos() as f64;
         prepared.set_cost(ns as u64);
         if prepared.scoped && ns > 0.0 {
+            // Only an offer can lower an elevated wake estimate, so one must
+            // not raise the row count that makes the offer.
+            let wake = wake.min(WAKE_NS as f64);
             prepared.split_minimum.set(
                 ((1.0 + 2.0 * BLOCKS_PER_THREAD) * wake * n as f64 / ns)
                     .ceil()

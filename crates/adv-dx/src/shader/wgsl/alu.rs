@@ -282,7 +282,8 @@ mod tests {
     // spec: GFX-NUM-1
     #[test]
     fn saturation_helper_matches_the_reference_on_the_gpu() {
-        let mut gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+        let mut gpu =
+            Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))).unwrap();
         let words = inputs();
         let size = words.len() as u64 * 4;
         let buffer = |usage, memory| {

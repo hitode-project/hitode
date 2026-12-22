@@ -426,13 +426,14 @@ fn prepare_checked(
             region,
             filter,
             resources,
+            levels,
         } => {
             // Retention uses the container. Dependencies follow each view.
             write(
-                content(env, resources[1], Some(destination.image.base_mip()), 0),
+                content(env, resources[1], Some(levels[1]), 0),
                 format::covers(*region, &destination.image),
             );
-            reads.push(content(env, resources[0], Some(source.base_mip()), 0));
+            reads.push(content(env, resources[0], Some(levels[0]), 0));
             (
                 2u8,
                 image(source),

@@ -472,6 +472,8 @@ enum Operation {
         region: adv_device::surface::Rect,
         filter: adv_device::gpu::Filter,
         resources: [Id; 2],
+        /// The content level each image holds within its resource.
+        levels: [u32; 2],
     },
     Draw(fixed::Draw),
     Flush {
@@ -2381,38 +2383,29 @@ fn present_with_flags(
     let (deadline, next_boundary) = if (provider.guest_frame_wait)(env) {
         (None, None)
     } else {
-        if parameters.PresentationInterval == 0x80000000 {
-            let cap_immediate = !hidden
+        let paced = if parameters.PresentationInterval == 0x80000000 {
+            !hidden
                 && env.sys.has_frame_pacer()
                 && !env.sys.frame_pacer_input_held()
-                && !(provider.fast_forward)(env.ext);
-            let (_, _, refresh) = capabilities::effective_display(env, parameters);
-            if cap_immediate {
-                match pacing::immediate_slot(
-                    env.sys.clock.now_us(),
-                    refresh,
-                    (provider.vsync)(env.ext),
-                    previous,
-                ) {
-                    Ok(pair) => pair,
-                    Err(()) => return Outcome::Return(UNAVAILABLE),
-                }
-            } else {
-                (None, None)
-            }
+                && !(provider.fast_forward)(env.ext)
+        } else if !matches!(parameters.PresentationInterval, 0 | 1) {
+            return Outcome::Return(UNAVAILABLE);
         } else {
+            !hidden
+        };
+        if paced {
             let (_, _, refresh) = capabilities::effective_display(env, parameters);
-            match pacing::deadline(
+            match pacing::take_slot(
                 env.sys.clock.now_us(),
-                parameters.PresentationInterval,
                 refresh,
-                hidden,
                 (provider.vsync)(env.ext),
                 previous,
             ) {
-                Ok(deadline) => (deadline, deadline),
+                Ok(pair) => pair,
                 Err(()) => return Outcome::Return(UNAVAILABLE),
             }
+        } else {
+            (None, None)
         }
     };
     let id = com(env)

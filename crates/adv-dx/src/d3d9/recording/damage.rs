@@ -32,7 +32,7 @@ pub(in crate::d3d9) fn bounds(env: &Env<'_>, device: &Device, operation: &Operat
     }
 }
 fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> {
-    use crate::shader::sm::NoTextures;
+    use crate::shader::sm::{Inputs, PLACED};
     if d.programmable
         .as_ref()
         .is_some_and(|p| p.instance_count != 1 || p.streams.iter().any(|s| s.instance))
@@ -97,18 +97,23 @@ fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> 
             let translation = shader.translation.as_ref().ok()?;
             let program = shader.parsed.program()?;
             let mut scratch = crate::shader::sm::Scratch::default();
-            for n in 0..p.vertex_count {
-                let input = vertex_input(p, n)?;
-                let output = program
-                    .place_in(&input, &p.vertex_constants, &mut NoTextures, &mut scratch)
-                    .ok()?;
-                if point.is_some() && translation.writes_point_size {
-                    margin = margin.max(1. + point_size(output.point_size)? * 0.5);
+            let mut inputs: [Inputs; PLACED] = Default::default();
+            for (first, positions) in positions[..count].chunks_mut(PLACED).enumerate() {
+                let inputs = &mut inputs[..positions.len()];
+                for (n, input) in inputs.iter_mut().enumerate() {
+                    *input = vertex_input(p, (first * PLACED + n) as u32)?;
                 }
-                let mut position = output.position;
-                position[0] += position[3] / d.state.viewport.width;
-                position[1] -= position[3] / d.state.viewport.height;
-                positions[n as usize] = position;
+                let placed = program
+                    .place_all(inputs, &p.vertex_constants, &mut scratch)
+                    .ok()?;
+                for (position, placed) in positions.iter_mut().zip(placed) {
+                    if point.is_some() && translation.writes_point_size {
+                        margin = margin.max(1. + point_size(placed.point_size)? * 0.5);
+                    }
+                    *position = placed.position;
+                    position[0] += position[3] / d.state.viewport.width;
+                    position[1] -= position[3] / d.state.viewport.height;
+                }
             }
         }
     }

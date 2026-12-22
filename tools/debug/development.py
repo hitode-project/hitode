@@ -19,10 +19,13 @@ import env
 from . import hitode_control as control
 from . import hitode_debug as debug
 from . import interval
+from . import webview
 
 STATE = env.ROOT / 'target/dev'
 RUNS = env.ROOT / 'target/investigations/dev'
+WINDOW = STATE / 'screen-runner'
 APP = 'org.hitode.launcher.dev'
+screen_runner = env.module(env.ROOT / 'tools/android/screen-runner/build.py')
 
 
 class Failure(RuntimeError):
@@ -106,7 +109,10 @@ def select(args):
         if args.app or args.serial:
             raise Failure('usage', '--app and --serial require the android target')
     elif 'game' in settings:
-        raise Failure('usage', 'Use --exe and --wine with paths on the phone, or --app for its library')
+        raise Failure('usage', 'Use --exe with a path on the phone, or --app for its library')
+    elif not all(settings.get(key, '/').startswith('/') for key in ('exe', 'wine')):
+        raise Failure('usage', 'Android needs absolute device paths for --exe and --wine',
+                      action='In Git Bash set MSYS_NO_PATHCONV=1, which stops it from rewriting them')
     if args.command == 'use':
         save(STATE / 'context.json', settings)
     return settings
@@ -156,8 +162,12 @@ def remaining(deadline, limit=None):
     return min(left, limit) if limit is not None else left
 
 
-def app_pid(serial, deadline=None):
-    return adb(serial, 'shell', f'pidof {APP} || true', timeout=remaining(deadline, 15))
+def package(session):
+    return session.get('package', APP)
+
+
+def app_pid(serial, deadline=None, name=APP):
+    return adb(serial, 'shell', f'pidof {name} || true', timeout=remaining(deadline, 15))
 
 
 def running(session, deadline=None):
@@ -168,7 +178,7 @@ def running(session, deadline=None):
         if ended.exists():
             return False
         try:
-            pid = app_pid(session['serial'], deadline)
+            pid = app_pid(session['serial'], deadline, package(session))
         except Failure as error:
             if error.details['code'] == 'adb_failed':
                 error.details['action'] = 'Reconnect the device or run down --forget to detach without stopping the app'
@@ -224,11 +234,80 @@ def start_mac(args, inputs, binary, run):
     return control.launch(options)
 
 
+def require_unlocked(serial):
+    """A game has no surface behind the lock screen."""
+    adb(serial, 'shell', 'input', 'keyevent', 'KEYCODE_WAKEUP')
+    windows = adb(serial, 'shell', 'dumpsys', 'window')
+    if any(flag in windows for flag in ('isKeyguardShowing=true', 'mDreamingLockscreen=true')):
+        raise Failure('device_locked', 'The Android screen is locked', action='Unlock the device, or use up --headless')
+
+
+def install(serial, apk, name=APP):
+    try:
+        adb(serial, 'install', '-r', str(apk), timeout=180)
+    except Failure as error:
+        if 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' in str(error):
+            error.details['action'] = (f'The installed {name} has another signing key. '
+                                       f'Uninstalling it with adb uninstall {name} deletes its library and saves')
+        raise
+
+
+def open_game(session, deadline):
+    """Start the selected executable in the launcher, as its library would."""
+    serial = session['serial']
+    name = f"localabstract:webview_devtools_remote_{session['pid']}"
+    port = adb(serial, 'forward', 'tcp:0', name, timeout=remaining(deadline, 15))
+    try:
+        while True:
+            try:
+                if webview.open_game(int(port), session['exe'], remaining(deadline, 8)):
+                    return
+            except OSError:
+                if not running(session, deadline):
+                    raise Failure('launch_failed', 'The development APK exited', action='Check logs') from None
+            except ValueError as error:
+                raise Failure('launch_failed', str(error), action='Check that the app can read the --exe path') from error
+            time.sleep(min(.25, remaining(deadline)))
+    finally:
+        adb(serial, 'forward', '--remove', f'tcp:{port}', check=False)
+
+
+def start_screen_runner(config, library, run):
+    """Run adv-run as a library inside the small app that gives it a window."""
+    serial, name = config['serial'], screen_runner.PACKAGE
+    paths = env.cargo('android')
+    installed = adb(serial, 'shell', f'dumpsys package {name} | grep versionName= || true')
+    if f'versionName={screen_runner.version()}' not in installed.split():
+        install(serial, screen_runner.build(paths['ANDROID_HOME'], paths['JAVA_HOME'], WINDOW), name)
+    # Symbols stay in the build output; the device needs only the code.
+    stripped = run / 'libadv_run_screen.so'
+    strip = env.ndk_toolchain(Path(paths['NDK_HOME'])) / 'bin/llvm-strip'
+    subprocess.run([shutil.which(str(strip)) or str(strip), '-o', str(stripped), str(library)], check=True)
+    remote = '/data/local/tmp/hitode-' + uuid.uuid4().hex + '.so'
+    try:
+        adb(serial, 'push', str(stripped), remote, timeout=180)
+        adb(serial, 'shell', 'chmod', '644', remote)
+        adb(serial, 'shell', shlex.join(['run-as', name, 'mkdir', '-p', 'files']))
+        adb(serial, 'shell', shlex.join(['run-as', name, 'cp', remote, 'files/' + stripped.name]), timeout=60)
+    finally:
+        adb(serial, 'shell', 'rm', '-f', remote, check=False)
+    words = [config['exe'], '--wine', config['wine'], '--debug']
+    adb(serial, 'shell', shlex.join(['am', 'start', '-W', '-n', f'{name}/.RunnerActivity', '--esa', 'arguments',
+                                     ','.join(word.replace(',', '\\,') for word in words)]), timeout=60)
+    pid = app_pid(serial, name=name)
+    if not pid:
+        raise Failure('launch_failed', 'Android did not start the runner', action='Check logcat -s adv-run')
+    return dict(kind='app', package=name, pid=pid, run=str(run))
+
+
 def start_android(args, config, binary, run):
     serial = config['serial']
-    if 'exe' not in config:
+    if args.runner:
         run.mkdir()
-        adb(serial, 'install', '-r', str(binary), timeout=180)
+        return start_screen_runner(config, binary, run)
+    if on_screen(args, config):
+        run.mkdir()
+        install(serial, binary)
         adb(serial, 'shell', 'am', 'start', '-W', '-n', f'{APP}/org.hitode.launcher.MainActivity', timeout=60)
         pid = app_pid(serial)
         if not pid:
@@ -259,37 +338,57 @@ def start_android(args, config, binary, run):
     return dict(broker, device_dir=remote)
 
 
+def on_screen(args, config):
+    """Android runs in an app unless --headless asks for the bare runner."""
+    return config['target'] == 'android' and not args.headless
+
+
 def up(args, build_runner, build_apk):
     with session_lock():
         session = launch(args, build_runner, build_apk)
-    if session['kind'] == 'app':
-        return status(session)
-    return wait_ready(session, time.monotonic() + args.timeout)
+        deadline = time.monotonic() + args.timeout
+        if session['kind'] == 'app':
+            if 'exe' not in session:
+                return status(session)
+            if package(session) == APP:
+                open_game(session, deadline)
+    return wait_ready(session, deadline)
 
 
 def launch(args, build_runner, build_apk):
     config = select(args)
     target = config['target']
-    app = target == 'android' and 'exe' not in config
+    app = on_screen(args, config)
     if active():
         raise Failure('already_running', 'This worktree has a session', action='Check status, then down before up')
+    if args.runner and target != 'android':
+        raise Failure('usage', '--runner requires the android target')
     if target == 'mac' and not ('game' in config or 'exe' in config):
         raise Failure('missing_game', 'Select a game first', action='use mac --game NAME or use mac --exe PATH')
     if target == 'android':
-        if args.seed_data or (app and (args.headless or args.seconds)):
-            raise Failure('usage', 'Use --seed-data on Mac. --headless and --seconds require a runner.')
-        if not app and not all(config.get(k, '').startswith('/') for k in ('exe', 'wine')):
-            raise Failure('usage', 'Android runner needs absolute device paths for --exe and --wine')
+        if args.seed_data or (app and args.seconds):
+            raise Failure('usage', 'Use --seed-data on Mac. --seconds requires --headless.')
+        if args.runner and (args.app or not all(k in config for k in ('exe', 'wine'))):
+            raise Failure('usage', 'up --runner needs --exe and --wine')
+        if not app and not all(k in config for k in ('exe', 'wine')):
+            raise Failure('usage', 'up --headless needs --exe and --wine')
         config['serial'] = select_device(config.get('serial'))
-        if app and app_pid(config['serial']):
-            raise Failure('app_running', f'{APP} is already running. Close it before deploying a new build.')
+        if app:
+            # The debugger has one device-wide socket, so either app blocks the other.
+            for name in (APP, screen_runner.PACKAGE):
+                if app_pid(config['serial'], name=name):
+                    raise Failure('app_running', f'{name} is already running. Close it before deploying a new build.')
+            require_unlocked(config['serial'])
     inputs = mac_inputs(config) if target == 'mac' else config
     built = {}
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        built = build_apk() if app else build_runner(target)
-        binary = Path(built['apk' if app else 'binary'])
+        if app and not args.runner:
+            built = build_apk()
+        else:
+            built = build_runner(target, screen=app)
+        binary = Path(built.get('apk') or built['binary'])
     run = unique(RUNS, target)
     start = start_mac if target == 'mac' else start_android
     session = {'kind': 'runner', **config, **start(args, inputs, binary, run), 'build': built}
@@ -369,7 +468,7 @@ def exited(session):
 
 def waiting(session, error):
     return dict(state='waiting', target=session['target'], run=session['run'], reason=str(error),
-                action='Start a game in the launcher' if session['kind'] == 'app'
+                action='Start a game in the launcher, or check shot' if session['kind'] == 'app' and package(session) == APP
                 else 'Check logs if the debugger does not appear')
 
 
@@ -519,8 +618,8 @@ def shot(session):
 
 def ensure_foreground(session):
     windows = adb(session['serial'], 'shell', 'dumpsys', 'window')
-    if not any('mCurrentFocus=' in line and APP + '/' in line for line in windows.splitlines()):
-        raise Failure('not_foreground', 'Bring the development APK to the foreground first')
+    if not any('mCurrentFocus=' in line and package(session) + '/' in line for line in windows.splitlines()):
+        raise Failure('not_foreground', 'Bring the app to the foreground first')
 
 
 def ctl(session, words):
@@ -555,8 +654,9 @@ def execute(args):
     run = Path(session['run'])
     if args.command == 'down':
         if session['kind'] == 'app':
-            adb(session['serial'], 'shell', 'run-as', APP, 'rm', '-f', 'cache/hitode-debug')
-            adb(session['serial'], 'shell', 'am', 'force-stop', APP)
+            if package(session) == APP:
+                adb(session['serial'], 'shell', 'run-as', APP, 'rm', '-f', 'cache/hitode-debug')
+            adb(session['serial'], 'shell', 'am', 'force-stop', package(session))
         else:
             send(session, 'close', timeout=62)
         return wait_exit(session, time.monotonic() + 50)

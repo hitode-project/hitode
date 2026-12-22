@@ -2,7 +2,7 @@
 use super::*;
 use crate::shader::{
     Opcode, Register, RegisterKind, Shader, SourceModifier,
-    sm::{NoTextures, Outputs},
+    sm::{Inputs, Outputs, PLACED},
 };
 use adv_device::gpu::{Address, Filter, Sampler, Topology};
 
@@ -357,13 +357,7 @@ fn draw_reads(
     if vertex.is_some_and(|v| v.translation.as_ref().is_err()) {
         return Err("vertex shader is untranslated");
     }
-    let vertices = vertices(
-        draw,
-        vertex.map(|v| v.parsed.as_ref()),
-        pixel.map(|p| p.parsed.as_ref()),
-    )
-    .ok_or("vertices are not 3 to 64 with one positive w")?;
-    let mut result = smallvec::SmallVec::new();
+    let mut bindings = smallvec::SmallVec::<[_; 2]>::new();
     for (slot, coordinates) in samples {
         let binding = if let Some(p) = &draw.programmable {
             let ordinal = if let Some(pixel) = pixel {
@@ -398,23 +392,30 @@ fn draw_reads(
                 .ok_or("texture is not bound")?
         }
         .ok_or("texture is not bound")?;
-        let mapping = mapping(&vertices, coordinates, binding.0, binding.1).ok_or_else(|| {
+        bindings.push((resource, coordinates, binding.0, binding.1));
+    }
+    let refuted = |vertices: &[Vertex]| {
+        bindings.iter().any(|&(_, coordinates, image, _)| {
+            refuted(vertices, coordinates, [image.width(), image.height()])
+        })
+    };
+    let vertices = vertices(
+        draw,
+        vertex.map(|v| v.parsed.as_ref()),
+        pixel.map(|p| p.parsed.as_ref()),
+        refuted,
+    )?;
+    let mut result = smallvec::SmallVec::new();
+    for (resource, coordinates, image, sampler) in bindings {
+        let mapping = mapping(&vertices, coordinates, image, sampler).ok_or_else(|| {
             if super::super::trace::capturing() {
                 let coordinates: Vec<_> = vertices
                     .iter()
-                    .map(|v| {
-                        let uv = coordinates.map(|c| {
-                            f64::from(v.varyings[c.varying][c.component]) * c.scale + c.offset
-                        });
-                        (v.position, uv)
-                    })
+                    .map(|v| (v.position, v.coordinates(coordinates)))
                     .collect();
-                super::super::trace::detail(format!(
-                    "    sampler {:?}: {coordinates:?}",
-                    binding.1
-                ));
+                super::super::trace::detail(format!("    sampler {sampler:?}: {coordinates:?}"));
             }
-            "texels are not an axis-aligned affine map of pixels"
+            NOT_AFFINE
         })?;
         result.push(Read {
             source: key::content(env, resource, Some(0), 0),
@@ -423,6 +424,8 @@ fn draw_reads(
     }
     Ok(result)
 }
+
+const NOT_AFFINE: &str = "texels are not an axis-aligned affine map of pixels";
 
 /// What the live debugger shows for a draw whose coordinates are not
 /// proven: both programs, the vertices as positioned, and the textures.
@@ -444,8 +447,9 @@ fn unmapped_detail(
                 .is_some_and(|p| p.parameters[15][0] != 0)
         ),
     });
-    match vertices(draw, vertex.map(|v| v.parsed.as_ref()), Some(&pixel.parsed)) {
-        Some(vertices) => {
+    let vertex = vertex.map(|v| v.parsed.as_ref());
+    match vertices(draw, vertex, Some(&pixel.parsed), |_| false) {
+        Ok(vertices) => {
             for v in &vertices {
                 text.push(format!(
                     "    vertex at {:?}: t0 {:?} t1 {:?}",
@@ -453,7 +457,7 @@ fn unmapped_detail(
                 ));
             }
         }
-        None => text.push("    vertices: not positioned".into()),
+        Err(_) => text.push("    vertices: not positioned".into()),
     }
     for t in draw.programmable.iter().flat_map(|p| &p.textures) {
         text.push(format!(
@@ -468,17 +472,27 @@ struct Vertex {
     position: [f64; 2],
     varyings: [[f32; 4]; 10],
 }
+impl Vertex {
+    fn coordinates(&self, coordinates: [Coordinate; 2]) -> [f64; 2] {
+        coordinates.map(|c| f64::from(self.varyings[c.varying][c.component]) * c.scale + c.offset)
+    }
+}
+
+/// The vertices as positioned. A draw's first ones may already disprove its
+/// mapping: `refuted` sees them before the rest are computed.
 fn vertices(
     draw: &fixed::Draw,
     vertex: Option<&Shader>,
     pixel: Option<&Shader>,
-) -> Option<Vec<Vertex>> {
+    refuted: impl Fn(&[Vertex]) -> bool,
+) -> Result<Vec<Vertex>, &'static str> {
+    const UNPLACED: &str = "vertices are not 3 to 64 with one positive w";
     let transformed = draw
         .programmable
         .as_ref()
         .is_some_and(|p| p.parameters[15][0] != 0);
     let count = if let Some(fixed) = &draw.fixed_vertex {
-        let p = draw.programmable.as_ref()?;
+        let p = draw.programmable.as_ref().ok_or(UNPLACED)?;
         p.indices.as_ref().map_or(fixed.count as usize, |i| i.len())
     } else if vertex.is_none() && !transformed {
         draw.vertices.len()
@@ -488,111 +502,181 @@ fn vertices(
             .map_or(0, |p| p.vertex_count as usize)
     };
     if !(3..=64).contains(&count) {
-        return None;
+        return Err(UNPLACED);
     }
-    let mut result = Vec::new();
+    let mut result = Vec::with_capacity(count);
     let mut common_w = None;
     let mut scratch = crate::shader::sm::Scratch::default();
-    for n in 0..count {
-        let mut output = if let Some(vertex) = vertex {
-            let program = draw.programmable.as_ref()?;
-            vertex
-                .program()?
-                .run_in(
-                    &vertex_input(program, n as u32)?,
-                    &program.vertex_constants,
-                    &mut NoTextures,
-                    &mut scratch,
-                )
-                .ok()?
-        } else if transformed {
-            let p = draw.programmable.as_ref()?;
-            let index = if draw.fixed_vertex.is_some() {
-                super::fixed_index(p, n)
-            } else {
-                n
-            };
-            let input = vertex_input(p, index as u32)?;
-            let position = if draw.fixed_vertex.is_some() {
-                super::fixed_position(draw, n)?.0
-            } else {
-                crate::fixed::tnl::pretransformed(input.v[0], draw.state.viewport)?
-            };
-            let mut output = Outputs {
-                position,
-                colors: [[1.; 4], [0.; 4]],
-                ..Default::default()
-            };
-            for stream in &p.streams {
-                for a in &stream.attributes {
-                    match a.location {
-                        1 => output.colors[0] = input.v[1],
-                        n @ 2..=9 => output.texcoords[(n - 2) as usize] = input.v[n as usize],
-                        _ => {}
-                    }
+    let mut inputs: [Inputs; PLACED] = Default::default();
+    while result.len() < count {
+        let first = result.len();
+        let mut shaded = match vertex {
+            Some(vertex) => {
+                let inputs = &mut inputs[..PLACED.min(count - first)];
+                shade(draw, vertex, first, inputs, &mut scratch).ok_or(UNPLACED)?
+            }
+            None => smallvec::SmallVec::new(),
+        }
+        .into_iter();
+        for n in first..count.min(first + PLACED) {
+            let output = match vertex {
+                Some(_) => shaded.next(),
+                None => unshaded(draw, transformed, n),
+            }
+            .ok_or(UNPLACED)?;
+            let vertex = placed(draw, (vertex, pixel), output, &mut common_w).ok_or(UNPLACED)?;
+            result.push(vertex);
+        }
+        if result.len() < count && refuted(&result) {
+            return Err(NOT_AFFINE);
+        }
+    }
+    Ok(result)
+}
+
+/// The vertex shader's outputs for the vertices from `first`.
+fn shade(
+    draw: &fixed::Draw,
+    vertex: &Shader,
+    first: usize,
+    inputs: &mut [Inputs],
+    scratch: &mut crate::shader::sm::Scratch,
+) -> Option<smallvec::SmallVec<[Outputs; PLACED]>> {
+    let program = draw.programmable.as_ref()?;
+    for (n, input) in inputs.iter_mut().enumerate() {
+        *input = vertex_input(program, (first + n) as u32)?;
+    }
+    vertex
+        .program()?
+        .run_all(inputs, &program.vertex_constants, scratch)
+        .ok()
+}
+
+/// Vertex `n` of a draw without a vertex shader.
+fn unshaded(draw: &fixed::Draw, transformed: bool, n: usize) -> Option<Outputs> {
+    Some(if transformed {
+        let p = draw.programmable.as_ref()?;
+        let index = if draw.fixed_vertex.is_some() {
+            super::fixed_index(p, n)
+        } else {
+            n
+        };
+        let input = vertex_input(p, index as u32)?;
+        let position = if draw.fixed_vertex.is_some() {
+            super::fixed_position(draw, n)?.0
+        } else {
+            crate::fixed::tnl::pretransformed(input.v[0], draw.state.viewport)?
+        };
+        let mut output = Outputs {
+            position,
+            colors: [[1.; 4], [0.; 4]],
+            ..Default::default()
+        };
+        for stream in &p.streams {
+            for a in &stream.attributes {
+                match a.location {
+                    1 => output.colors[0] = input.v[1],
+                    n @ 2..=9 => output.texcoords[(n - 2) as usize] = input.v[n as usize],
+                    _ => {}
                 }
             }
-            output
-        } else {
-            let v = draw.vertices.get(n)?;
-            let mut output = Outputs {
-                position: v.position,
-                colors: [v.color, [0.; 4]],
-                ..Default::default()
-            };
-            output.texcoords[0] = [v.uv[0], v.uv[1], 0., 1.];
-            if let Some((count, values)) = &draw.texcoords {
-                let start = n * count;
-                output.texcoords[..*count].copy_from_slice(values.get(start..start + count)?);
-            }
-            output
+        }
+        output
+    } else {
+        let v = draw.vertices.get(n)?;
+        let mut output = Outputs {
+            position: v.position,
+            colors: [v.color, [0.; 4]],
+            ..Default::default()
         };
-        let w = output.position[3];
-        if !w.is_finite() || w <= 0. || common_w.is_some_and(|old| old != w) {
-            return None;
+        output.texcoords[0] = [v.uv[0], v.uv[1], 0., 1.];
+        if let Some((count, values)) = &draw.texcoords {
+            let start = n * count;
+            output.texcoords[..*count].copy_from_slice(values.get(start..start + count)?);
         }
-        common_w = Some(w);
-        let viewport = draw.state.viewport;
-        if vertex.is_some() {
-            output.position[0] += w / viewport.width;
-            output.position[1] -= w / viewport.height;
-        }
-        let position = [
-            f64::from(viewport.x + (output.position[0] / w + 1.) * viewport.width * 0.5),
-            f64::from(viewport.y + (1. - output.position[1] / w) * viewport.height * 0.5),
-        ];
-        if position.iter().any(|v| !v.is_finite()) {
-            return None;
-        }
-        let mut varyings = std::array::from_fn(|i| {
-            if i < 2 {
-                output.colors[i]
-            } else {
-                output.texcoords[i - 2]
-            }
-        });
-        if let (Some(vertex), Some(pixel)) = (vertex, pixel)
-            && vertex.version.major == 3
-            && pixel.version.major == 3
-        {
-            for input in pixel
-                .inputs
-                .iter()
-                .filter(|d| d.register.kind == RegisterKind::Input)
-            {
-                let output_register = vertex
-                    .outputs
-                    .iter()
-                    .find(|o| o.usage == input.usage && o.index == input.index)?;
-                *varyings.get_mut(usize::from(input.register.index))? = *output
-                    .generic
-                    .get(usize::from(output_register.register.index))?;
-            }
-        }
-        result.push(Vertex { position, varyings });
-    }
-    Some(result)
+        output
+    })
 }
+
+/// An output on screen, if its w is finite, positive and `common_w`.
+fn placed(
+    draw: &fixed::Draw,
+    (vertex, pixel): (Option<&Shader>, Option<&Shader>),
+    mut output: Outputs,
+    common_w: &mut Option<f32>,
+) -> Option<Vertex> {
+    let w = output.position[3];
+    if !w.is_finite() || w <= 0. || common_w.is_some_and(|old| old != w) {
+        return None;
+    }
+    *common_w = Some(w);
+    let viewport = draw.state.viewport;
+    if vertex.is_some() {
+        output.position[0] += w / viewport.width;
+        output.position[1] -= w / viewport.height;
+    }
+    let position = [
+        f64::from(viewport.x + (output.position[0] / w + 1.) * viewport.width * 0.5),
+        f64::from(viewport.y + (1. - output.position[1] / w) * viewport.height * 0.5),
+    ];
+    if position.iter().any(|v| !v.is_finite()) {
+        return None;
+    }
+    let mut varyings = std::array::from_fn(|i| {
+        if i < 2 {
+            output.colors[i]
+        } else {
+            output.texcoords[i - 2]
+        }
+    });
+    if let (Some(vertex), Some(pixel)) = (vertex, pixel)
+        && vertex.version.major == 3
+        && pixel.version.major == 3
+    {
+        for input in pixel
+            .inputs
+            .iter()
+            .filter(|d| d.register.kind == RegisterKind::Input)
+        {
+            let output_register = vertex
+                .outputs
+                .iter()
+                .find(|o| o.usage == input.usage && o.index == input.index)?;
+            *varyings.get_mut(usize::from(input.register.index))? = *output
+                .generic
+                .get(usize::from(output_register.register.index))?;
+        }
+    }
+    Some(Vertex { position, varyings })
+}
+
+/// Whether these vertices of a draw rule out [`fit`] for all of them. A map
+/// within `FIT` texels of every vertex is within `FIT` of a line between two
+/// of them, so none is further than twice that from the line.
+fn refuted(vertices: &[Vertex], coordinates: [Coordinate; 2], size: [u32; 2]) -> bool {
+    (0..2).any(|axis| {
+        let size = f64::from(size[axis]);
+        let points = || {
+            vertices
+                .iter()
+                .map(|v| (v.position[axis], v.coordinates(coordinates)[axis] * size))
+        };
+        let (Some(low), Some(high)) = (
+            points().min_by(|a, b| a.0.total_cmp(&b.0)),
+            points().max_by(|a, b| a.0.total_cmp(&b.0)),
+        ) else {
+            return false;
+        };
+        low.0 != high.0 && {
+            let scale = (high.1 - low.1) / (high.0 - low.0);
+            points()
+                .any(|(at, texel)| (texel - (low.1 + (at - low.0) * scale)).abs() > 2. * FIT + 1e-6)
+        }
+    })
+}
+
+/// Largest distance in texels between a vertex and the proven map.
+const FIT: f64 = 1. / 256.;
 
 fn mapping(
     vertices: &[Vertex],
@@ -600,12 +684,9 @@ fn mapping(
     image: &Image,
     sampler: Sampler,
 ) -> Option<Mapping> {
-    let vertices = vertices.iter().map(|v| {
-        (
-            v.position,
-            coordinates.map(|c| f64::from(v.varyings[c.varying][c.component]) * c.scale + c.offset),
-        )
-    });
+    let vertices = vertices
+        .iter()
+        .map(|v| (v.position, v.coordinates(coordinates)));
     fit(vertices, image, sampler)
 }
 
@@ -651,7 +732,7 @@ pub(in crate::d3d9::recording) fn fit(
         for (position, value) in vertices.clone() {
             let texel = value[axis] * size;
             let error = (texel - (position[axis] * scale[axis] + offset[axis])).abs();
-            if !(0. ..=1. / 256.).contains(&error) || !(-1. ..=size + 1.).contains(&texel) {
+            if !(0. ..=FIT).contains(&error) || !(-1. ..=size + 1.).contains(&texel) {
                 return None;
             }
             // In the base period, a linear mirror tap one texel across the
@@ -853,6 +934,45 @@ mod tests {
                 h: 1
             }
         );
+    }
+
+    // spec: GFX-REC-4
+    #[test]
+    fn first_vertices_refute_only_what_no_vertex_can_repair() {
+        let coordinates = [Coordinate::varying(2, 0), Coordinate::varying(2, 1)];
+        // A strip along x whose texels follow its pixels, bent by `error`
+        // texels at every other vertex.
+        let strip = |count: usize, error: f64| -> Vec<Vertex> {
+            (0..count)
+                .map(|n| {
+                    let at = [n as f64 * 7., (n % 2) as f64 * 9.];
+                    let bent = if n % 2 == 0 { error } else { -error };
+                    let mut varyings = [[0.; 4]; 10];
+                    varyings[2][0] = ((at[0] * 0.5 + 3. + bent) / 256.) as f32;
+                    varyings[2][1] = ((at[1] * 2. + 1.) / 128.) as f32;
+                    Vertex {
+                        position: at,
+                        varyings,
+                    }
+                })
+                .collect()
+        };
+        let refuted = |v: &[Vertex]| refuted(v, coordinates, [256, 128]);
+        // Every error the proof accepts passes, however few vertices show it.
+        for count in 1..=16 {
+            assert!(!refuted(&strip(count, 0.)));
+            assert!(!refuted(&strip(count, FIT)));
+        }
+        assert!(refuted(&strip(16, 3. * FIT)));
+        // One column of a grid says nothing about its other axis yet.
+        let column: Vec<_> = strip(16, 0.)
+            .into_iter()
+            .map(|v| Vertex {
+                position: [5., v.position[1]],
+                ..v
+            })
+            .collect();
+        assert!(!refuted(&column));
     }
 
     // spec: GFX-REC-4 GFX-REC-5

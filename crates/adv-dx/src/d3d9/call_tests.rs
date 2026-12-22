@@ -237,10 +237,16 @@ fn last_recording_slot_flushes_alike_through_direct_and_traced_calls() {
             [16f32.to_bits(), 0, 0, 1f32.to_bits(), 0xff00ff00],
             [0, 12f32.to_bits(), 0, 1f32.to_bits(), 0xff0000ff],
         ]);
-        for _ in 0..4095 {
+        f.okay(
+            "IDirect3DDevice9::Clear",
+            &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+        );
+        // Draws share one render pass. A clear in each slot would make the
+        // flush encode thousands of passes while the guest waits for it.
+        for _ in 0..4094 {
             f.okay(
-                "IDirect3DDevice9::Clear",
-                &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+                "IDirect3DDevice9::DrawPrimitiveUP",
+                &[this, 4, 1, vertices, 20],
             );
         }
         let mut code = Asm::new(CODE);

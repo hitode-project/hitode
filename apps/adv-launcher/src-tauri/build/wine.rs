@@ -26,6 +26,27 @@ fn stage_asset(source: &Path, asset: &Path) {
     }
 }
 
+/// Writes the solid archive of `contents`. Compression takes minutes and this
+/// script reruns with every commit, so an archive of the same files stays.
+fn compress(contents: &[Vec<u8>], id: &str, archive: &Path) {
+    let record = archive.with_extension("id");
+    if archive.is_file() && std::fs::read_to_string(&record).is_ok_and(|saved| saved == id) {
+        return;
+    }
+    // An interrupted run leaves no record beside its partial archive.
+    let _ = std::fs::remove_file(&record);
+    let mut options = XzOptions::with_preset(9);
+    options.lzma_options.nice_len = 273;
+    options.lzma_options.depth_limit = 512;
+    let file = std::fs::File::create(archive).unwrap();
+    let mut compressed = XzWriter::new(file, options).unwrap();
+    for bytes in contents {
+        compressed.write_all(bytes).unwrap();
+    }
+    compressed.finish().unwrap();
+    std::fs::write(record, id).unwrap();
+}
+
 pub fn bundle() {
     println!("cargo:rerun-if-env-changed=ADV_WINE_DIST");
     println!("cargo:rerun-if-changed=build/wine.rs");
@@ -54,17 +75,9 @@ pub fn bundle() {
         let mut paths = Vec::new();
         files(root, &mut paths);
         paths.sort();
-        // Tauri also compiles before invoking Gradle. Only the Gradle build
-        // needs to generate an Android archive.
-        let mut compressed = (!android || assets.is_some()).then(|| {
-            let mut options = XzOptions::with_preset(9);
-            options.lzma_options.nice_len = 273;
-            options.lzma_options.depth_limit = 512;
-            let archive = std::fs::File::create(&archive_path).unwrap();
-            XzWriter::new(archive, options).unwrap()
-        });
         let mut hash = Sha256::new();
         generated.push_str("pub const FILES: &[(&str, Option<u64>)] = &[\n");
+        let mut contents = Vec::new();
         for path in &paths {
             let name = path
                 .strip_prefix(root)
@@ -82,18 +95,18 @@ pub fn bundle() {
             let bytes = std::fs::read(path).expect("read Wine file");
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(&bytes);
-            if let Some(compressed) = &mut compressed {
-                compressed.write_all(&bytes).unwrap();
-            }
             writeln!(generated, "({name:?}, Some({})),", bytes.len()).unwrap();
+            contents.push(bytes);
         }
-        if let Some(compressed) = compressed {
-            compressed.finish().unwrap();
+        let id = format!("{:x}", hash.finalize());
+        // Without an asset directory, as when Tauri compiles before it invokes
+        // Gradle, nothing reads an Android archive.
+        if !android || assets.is_some() {
+            compress(&contents, &id, &archive_path);
         }
         writeln!(
             generated,
-            "];\n#[cfg(not(target_os = \"android\"))]\npub const ARCHIVE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/wine.xz\"));\npub const ID: &str = \"{:x}\";",
-            hash.finalize()
+            "];\n#[cfg(not(target_os = \"android\"))]\npub const ARCHIVE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/wine.xz\"));\npub const ID: &str = \"{id}\";"
         )
         .unwrap();
     } else {

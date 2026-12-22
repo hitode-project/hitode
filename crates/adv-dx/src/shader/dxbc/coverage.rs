@@ -1,10 +1,19 @@
 use super::{checksum::checksum, operand::*, *};
-use std::{fs, path::Path};
+use std::{fs, path::PathBuf};
 
-const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/shader-core");
+/// The checked-in shader fixtures. A device has no source tree, so
+/// `tools/gpu_test.py` copies them there and names the copy.
+fn fixtures() -> PathBuf {
+    std::env::var_os("ADV_TEST_FIXTURES")
+        .map_or_else(
+            || PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures")),
+            PathBuf::from,
+        )
+        .join("shader-core")
+}
 
 fn fixture(name: &str) -> Vec<u8> {
-    fs::read(Path::new(FIXTURES).join(format!("{name}.dxbc"))).unwrap()
+    fs::read(fixtures().join(format!("{name}.dxbc"))).unwrap()
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -1126,7 +1135,7 @@ fn accepts(instruction: Instruction<'_>) -> bool {
 }
 
 fn coverage_ledger() -> String {
-    let mut paths: Vec<_> = fs::read_dir(FIXTURES)
+    let mut paths: Vec<_> = fs::read_dir(fixtures())
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| {
@@ -1333,7 +1342,7 @@ fn coverage_ledger() -> String {
 // spec: GFX-SHADER-5
 fn every_accepted_opcode_has_a_windows_fixture() {
     let actual = coverage_ledger();
-    let expected = fs::read_to_string(Path::new(FIXTURES).join("coverage.tsv")).unwrap();
+    let expected = fs::read_to_string(fixtures().join("coverage.tsv")).unwrap();
     assert_eq!(
         actual.lines().count(),
         expected.lines().count(),
@@ -1342,7 +1351,7 @@ fn every_accepted_opcode_has_a_windows_fixture() {
     for (actual, expected) in actual.lines().zip(expected.lines()) {
         assert_eq!(actual, expected, "coverage ledger row");
     }
-    let creation = fs::read_to_string(Path::new(FIXTURES).join("creation.tsv")).unwrap();
+    let creation = fs::read_to_string(fixtures().join("creation.tsv")).unwrap();
     for (name, bytes) in encoded_cases() {
         assert_eq!(fixture(name), bytes, "{name}");
         let (_, results) = creation
@@ -1354,7 +1363,7 @@ fn every_accepted_opcode_has_a_windows_fixture() {
         assert_eq!(results.len(), 3, "{name}");
         assert_eq!(
             results[2] == "00000000",
-            Path::new(FIXTURES).join(format!("{name}.asm")).exists(),
+            fixtures().join(format!("{name}.asm")).exists(),
             "{name}"
         );
     }

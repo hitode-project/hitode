@@ -2036,14 +2036,12 @@ impl Translator<'_> {
                     self.asm.b(target);
                     self.asm.bind(hot);
                     stubs::emit_save_light(self.asm);
-                    self.emit(stp_v(
-                        VSize::Q,
-                        Index::Pre,
-                        VReg::new(24),
-                        VReg::new(25),
-                        SP,
-                        -128,
-                    ));
+                    // A cyclic x87 run also keeps its status, control, IP and
+                    // opcode in v7 across the edge.
+                    self.emit_all(&[
+                        stp_v(VSize::Q, Index::Pre, VReg::new(24), VReg::new(25), SP, -160),
+                        stp_v(VSize::Q, Index::Offset, VReg::new(6), VReg::new(7), SP, 128),
+                    ]);
                     for i in 1..4 {
                         self.emit(stp_v(
                             VSize::Q,
@@ -2087,14 +2085,10 @@ impl Translator<'_> {
                             i32::from(i) * 32,
                         ));
                     }
-                    self.emit(ldp_v(
-                        VSize::Q,
-                        Index::Post,
-                        VReg::new(24),
-                        VReg::new(25),
-                        SP,
-                        128,
-                    ));
+                    self.emit_all(&[
+                        ldp_v(VSize::Q, Index::Offset, VReg::new(6), VReg::new(7), SP, 128),
+                        ldp_v(VSize::Q, Index::Post, VReg::new(24), VReg::new(25), SP, 160),
+                    ]);
                     stubs::emit_restore_light(self.asm);
                     self.asm.b(target);
                     counter

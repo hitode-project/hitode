@@ -2145,7 +2145,7 @@ struct Color {rgba:vec4<f32>}
 
     // spec: GFX-PASS-2
     #[test]
-    fn depth_is_transient_until_stored_and_becomes_transient_again() {
+    fn depth_is_transient_until_stored_and_a_discard_keeps_its_image() {
         let Some((device, queue)) = open() else {
             return;
         };
@@ -2190,7 +2190,11 @@ struct Color {rgba:vec4<f32>}
         h.producer.push(Command::DiscardDepth(depth));
         h.producer.push(present(&image, whole(&image), 3));
         h.drain();
-        assert!(h.state.passes[2].transient);
+        assert!(!h.state.passes[2].transient);
+        assert_eq!(
+            h.state.passes[2].depth,
+            Some((Load::Clear(1.), Store::DontCare))
+        );
     }
 
     // spec: GFX-INPUT-7, GFX-INPUT-1
