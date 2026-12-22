@@ -37,11 +37,13 @@ The check uses Security's `SecTaskCopyValueForEntitlement` for the current proce
 
 ### IOS-MEM-1 Compact window
 
-**Rule**: iOS, and other hosts with `ADV_A64_COMPACT_WINDOW=1`, MUST give the guest only `[0, 2 GiB)` of a 4 GiB-aligned window and map its `Memory::ptr` alias at `x27 + 2 GiB`. The lower guard MAY be a range the kernel will not allocate where no mapping's maximum protection allows access. A window search MUST try aligned bases upward from where the kernel places one, never reserving more than one window at a time.
+**Rule**: iOS, and other hosts with `ADV_A64_COMPACT_WINDOW=1`, MUST give the guest only `[0, 2 GiB)` of a 4 GiB-aligned window. The upper half MUST stay inaccessible, or without room elsewhere hold the `Memory::ptr` alias, open only on committed pages. The lower guard MAY be a range the kernel will not allocate where no mapping's maximum protection allows access.
 **Applies to**: AArch64
 **Verification**: Test
 
-2 GiB is the user space of 32-bit Windows. The dyld shared region ends at `0x3_0000_0000` in padding whose maximum protection is none, and that padding serves as the lower guard. Without the kernel's jumbo map (IOS-MEM-4), an app on a device with more than 3 GiB maps only up to `0x4_5800_0000`. Those 5.4 GiB hold one window but not a window and a separate alias.
+2 GiB is the user space of 32-bit Windows. The dyld shared region ends at `0x3_0000_0000` in padding whose maximum protection is none, and that padding serves as the lower guard. Without the kernel's jumbo map (IOS-MEM-4), an app on a device with more than 3 GiB maps only up to `0x4_5800_0000`. Those 5.4 GiB hold one window but not a window and a separate alias. A window search tries aligned bases upward from where the kernel places one, never reserving more than one window at a time.
+
+Translated code reaches the whole 4 GiB from `x27`, so the upper half decides what an address past the guest's space does. While it is inaccessible, such an access faults as on Windows. A tight window holds the alias and still faults for the common stray pointers. Small negative ones and those just past 2 GiB fall on pages no program commits. An address exactly 2 GiB above a committed page reaches that page's bytes there. `ADV_A64_COMPACT_WINDOW=tight` runs this layout on other hosts.
 
 ### IOS-MEM-2 Shared compact window
 

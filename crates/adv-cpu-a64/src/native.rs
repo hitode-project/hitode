@@ -1534,6 +1534,7 @@ impl Native {
 #[cfg(test)]
 mod tests {
     use adv_cpu_core::memory::Memory;
+    use adv_cpu_core::virtual_memory::GuestWindow;
 
     use super::store::{Linked, recover};
     use super::*;
@@ -1548,7 +1549,7 @@ mod tests {
 
     /// Guest memory over the whole window and its translator.
     fn native() -> (Memory, Native) {
-        let memory = Memory::window(0, 1 << 32).unwrap();
+        let memory = Memory::window(0, GuestWindow::guest_span()).unwrap();
         let mut native = Native::new(memory.window_base().unwrap()).unwrap();
         native.observe_stop(STOP);
         (memory, native)
@@ -4814,7 +4815,7 @@ mod tests {
     fn mixed_16k_watched_sibling_store_upgrades_to_checked_on_first_fault() {
         use adv_cpu_core::memory::EXEC;
 
-        let mut memory = Memory::window_at_host_size(0, 1 << 32, 16384).unwrap();
+        let mut memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), 16384).unwrap();
         let mut native = Native::new(memory.window_base().unwrap()).unwrap();
         native.first_visits = false;
         // Same 16 KiB host page: 0x1_0000 (code, watched) and 0x1_1000..0x1_4000 (writable data, unwatched).
