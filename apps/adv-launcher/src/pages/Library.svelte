@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
   import { flushSync, onDestroy, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
@@ -364,7 +365,7 @@
         return;
       }
 
-      if (event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
+      if (!libraryOnly && event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
         const active = document.activeElement;
         const onSelectedCard =
           (active === document.body && !!detail) ||

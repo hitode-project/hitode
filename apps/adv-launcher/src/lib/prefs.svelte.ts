@@ -1,5 +1,6 @@
 /** Persisted launcher-wide preferences. */
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
+import type { Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
 
 export type Theme = "system" | "light" | "dark";
@@ -33,6 +34,7 @@ export interface Prefs {
   fastForward: FastForward;
   pauseInBackground: boolean;
   showFps: boolean;
+  tuning: Tuning;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   coverQuality: "high" | "medium" | "low";
@@ -86,6 +88,7 @@ const defaults: Prefs = {
   fastForward: "hold",
   pauseInBackground: true,
   showFps: false,
+  tuning: {},
   fetchVndb: false,
   coverQuality: "high",
   vndbAsked: false,
@@ -137,6 +140,8 @@ function load(): Prefs {
   return { ...defaults };
 }
 
+// A local debugger grants control of the game. Do not persist the opt-in.
+export const debugging = $state({ enabled: false, damage: false });
 export const prefs = $state<Prefs>(load());
 
 export const appearance = {

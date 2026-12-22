@@ -43,7 +43,10 @@
   import GalleryLibrary from "./pages/GalleryLibrary.svelte";
   import CoverManager from "./components/CoverManager.svelte";
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
+  import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
+  import Advanced from "./pages/Advanced.svelte";
+  import Diagnostics from "./pages/Diagnostics.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -79,7 +82,7 @@
 
   const route = $derived(nav.route);
   /** Screens drawn without the library sidebar. */
-  const fullscreen = $derived(route.name === "launch" || route.name === "report");
+  const fullscreen = $derived(route.name === "failure" || route.name === "launch" || route.name === "report");
   /**
    * Flows that keep the phone screens on touch at any width, so resizing the
    * window mid-flow restyles them instead of starting them over.
@@ -104,7 +107,7 @@
   });
 
   $effect(() => {
-    void call("set_menu_language", { language: locale() }, null).catch(console.error);
+    if (device.platform === "macos") void call("set_menu_language", { language: locale() }, null).catch(console.error);
   });
 
   $effect(() => {
@@ -192,6 +195,10 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "advanced"}
+        <Advanced />
+      {:else if route.name === "diagnostics"}
+        <Diagnostics />
       {:else if route.name === "covers"}
         <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
       {:else if route.name === "appearance"}
@@ -218,6 +225,8 @@
         {#if phonePage}<PhoneGameSettings gameId={route.gameId} />{:else}<GameSettings gameId={route.gameId} />{/if}
       {:else if route.name === "launch"}
         {#if phonePage}<PhoneLaunch gameId={route.gameId} />{:else}<Launch gameId={route.gameId} />{/if}
+      {:else if route.name === "failure"}
+        <Failure gameId={route.gameId} />
       {:else if route.name === "report"}
         {#if phonePage}<PhoneReport gameId={route.gameId} />{:else}<Report gameId={route.gameId} />{/if}
       {/if}

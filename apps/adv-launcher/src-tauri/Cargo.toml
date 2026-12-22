@@ -22,10 +22,28 @@ lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", 
 sha2 = "0.10.9"
 
 [dependencies]
-adv-shell = { path = "../../../crates/adv-shell" }
+adv-codepage.workspace = true
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
+base64 = "0.23"
+image-webp = "0.2.5"
+jpeg-decoder = { version = "0.3.2", default-features = false }
+jpeg-encoder = "0.6.1"
+png = "0.18.1"
+imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
+sha2 = "0.10.9"
+fontdb = { version = "0.24", default-features = false, features = ["fs"] }
+chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
+tauri = { version = "=2.12.3", features = ["macos-private-api"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Opens the VNDB and release links on every platform.
+tauri-plugin-opener = "=2.7.1"
+
+[target.'cfg(not(windows))'.dependencies]
+adv-shell = { path = "../../../crates/adv-shell" }
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "zeroize"] }
@@ -35,23 +53,8 @@ chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["
 hkdf = "0.12.4"
 hmac = "0.12.1"
 zeroize = "1.9"
-reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
-base64 = "0.23"
-image-webp = "0.2.5"
-jpeg-decoder = { version = "0.3.2", default-features = false }
-jpeg-encoder = "0.6.1"
-png = "0.18.1"
-imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 miniz_oxide = "0.9"
-sha2 = "0.10.9"
-fontdb = { version = "0.24", default-features = false, features = ["fs"] }
-chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
-tauri = { version = "=2.12.3", features = ["macos-private-api"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
 lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "optimization"] }
-# Opens the VNDB and release links on every platform.
-tauri-plugin-opener = "=2.7.1"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-dialog = "=2.8.2"

@@ -10,6 +10,7 @@
 </script>
 
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { MediaQuery, SvelteMap } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
@@ -319,7 +320,7 @@
       card.focus();
       pick(items[index]!);
     } else if (
-      e.key === "Enter" &&
+      !libraryOnly && e.key === "Enter" &&
       selected &&
       !e.repeat &&
       (document.activeElement === document.body || document.activeElement?.closest(".sticker.chosen"))
@@ -700,7 +701,7 @@
               more(game);
             }}
             ondblclick={() => {
-              if (!blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
+              if (!libraryOnly && !blocked && !game.offline) nav.go({ name: "launch", gameId: game.id });
             }}
           >
             <!-- Keep the layout animation independent of the paper's rotation. -->

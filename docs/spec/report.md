@@ -91,7 +91,7 @@ Performance data may also include long-frame counts (`>= 50 ms`, `>= 250 ms`), C
 **Rule**: Reports MAY include bounded path-free `hang` and `diagnostics` blocks without message bodies or guest text. Reports opened during play MUST capture a live snapshot from the running session. If the execution thread misses its timeout, the snapshot MUST record `exec_thread_responsive: false`.
 **Verification**: Test
 
-The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, force-closes, and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
+The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, terminal failures, force-closes and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
 
 ### REPORT-SITE-1 Crash sites
 
@@ -114,7 +114,7 @@ Window means a top-level window shown; audio means rendered non-silent audio; vi
 
 Apple model identifiers use `hw.model` on macOS and `hw.machine` on iOS; Android uses `ro.product.model`. iOS reports also record whether the signature carries the memory extension (IOS-MEM-4) and the address space the launch reservation saw (IOS-MEM-5), as `0x` hex addresses. OS versions use `kern.osproductversion` on Apple and `ro.build.version.release` on Android. Metal uses its adapter model as device identity, never its registry ID; Vulkan uses vendor and device IDs. Tiers are `metal`, `bindless`, `push_descriptors` or `descriptor_sets`.
 
-The summary builds its typed settings once from the end-of-run display mailbox, game view and options. It holds upscaler, scaling, fast-forward mode, custom-font file and override counts, font smoothing and disc count. Headless runs omit display and game-view settings. The report uses this snapshot and adds the frontend’s current touch mode. Reports without a run use current launcher settings.
+The summary builds its typed settings once from the end-of-run display mailbox, game view and options. It holds upscaler, scaling, fast-forward mode, custom-font file and override counts, font smoothing and disc count. Headless runs omit display and game-view settings. When the player changes advanced settings, `tuning` records the launch overrides as flags, a codec mode and an optional row worker count. The report uses this snapshot and adds the frontend’s current touch mode. Reports without a run use current launcher settings.
 
 Choices are `off|anime4k|cunny|artcnn|k7` for upscaling, `fit|integer|stretch|custom` for scaling, `hold|toggle` for fast-forward, and `direct|trackpad` for touch mode.
 
@@ -127,9 +127,16 @@ Symptoms are `no_start`, `freeze`, `crash`, `stutter`, `graphics`, `sound_video`
 
 ## Saving
 
+### REPORT-SAVE-4 Game failures
+
+**Rule**: The launcher MUST archive only a main executable crash or an automatic Wine debugger request, including before the first frame. User stops and host termination MUST NOT trigger recovery.
+**Verification**: Test
+
+The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
+
 ### REPORT-SAVE-1 Saved file
 
-**Rule**: The launcher MUST save a report to the user's download folder as `adv-report-YYYY-MM-DD.json`, adding `-N` when that name exists. Saving MUST NOT overwrite an existing file.
+**Rule**: The launcher MUST save reports in the user's download folder or, on iOS, in `Documents/Reports` visible in Files. It MUST use `adv-report-YYYY-MM-DD.json`, adding `-N` when that name exists. Saving MUST NOT overwrite an existing file.
 **Applies to**: Launcher
 **Verification**: Review — `save_report` opens files with `create_new`, and no test covers the download folder.
 
@@ -144,7 +151,7 @@ On Android and iOS, the launcher MUST open the issue URL in a browser rather tha
 
 ### REPORT-SAVE-3 Mobile sharing
 
-**Rule**: The launcher MUST let the user open the system share sheet for a saved report. Only a validated report file in the download directory MUST be passed to the sheet.
+**Rule**: The launcher MUST let the user open the system share sheet for a saved report. Only a validated report file in the directory specified by REPORT-SAVE-1 MUST be passed to the sheet.
 **Applies to**: Android, iOS
 **Verification**: Review — the platform share sheet requires the mobile app.
 

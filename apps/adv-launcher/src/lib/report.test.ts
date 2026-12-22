@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import { gameCrashed, buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -109,4 +109,21 @@ test("issue URL keeps reports through 8000 encoded characters, compacts when nee
   const preview = new URL(shortened.url).searchParams.get("body")!;
   assert.ok(preview.includes("𠮷…"));
   assert.ok(!preview.includes("�"));
+});
+
+// spec: REPORT-FAIL-3, REPORT-SAVE-4
+test("archive only guest crashes, including before the first frame", () => {
+  const run = { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xc0000005", crash: "main" as const };
+  const failure = { kind: "cpu" as const, after: "1m_10m" as const };
+  assert.equal(gameCrashed({ run, failure }, false), true);
+  assert.equal(gameCrashed({ run, failure }, true), false);
+  assert.equal(gameCrashed({ run: { ...run, failed_is_child: true }, failure }, false), false);
+  assert.equal(gameCrashed({ run: { ...run, failed_is_child: true, crash: "winedbg" }, failure }, false), true);
+  for (const stop of ["user_close", "user_force_close", "host_error", "panic", "live_snapshot"] as const) {
+    assert.equal(gameCrashed({ run: { ...run, stop }, failure }, false), false);
+  }
+  const exit = { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xffffffff" };
+  assert.equal(gameCrashed({ run: exit, failure }, false), false);
+  assert.equal(gameCrashed({ run: exit, failure: { ...failure, kind: "missing_dll" } }, false), false);
+  assert.equal(gameCrashed({ run: null, failure: null }, false), false);
 });

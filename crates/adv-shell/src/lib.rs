@@ -262,6 +262,7 @@ pub struct Options {
     no_code_cache: bool,
     pub cdroms: Vec<(char, PathBuf)>,
     pub install_dir: Option<PathBuf>,
+    tuning: Option<adv_report::Tuning>,
     jit: bool,
     /// The Wine installation to run on.
     wine: Option<PathBuf>,
@@ -311,6 +312,38 @@ pub struct Options {
 }
 
 impl Options {
+    /// Apply the launcher's playback defaults and retain the overrides with this run.
+    pub fn apply_playback(&mut self, tuning: adv_report::Tuning) -> Result<(), String> {
+        use adv_runtime::wine::codec::Mode;
+
+        if tuning.row_workers.is_some_and(|n| n > 64) {
+            return Err("row workers must be between 0 and 64".into());
+        }
+        self.jit = !tuning.interpreter;
+        self.compile_strategy = if tuning.speed {
+            CompileStrategy::Speed
+        } else {
+            CompileStrategy::Fast
+        };
+        self.no_code_cache = tuning.no_code_cache;
+        self.tiered_compilation = !tuning.no_tiering;
+        self.region_linking = !tuning.no_region_linking;
+        self.async_compilation = !tuning.sync_compilation;
+        self.row_batching = !tuning.no_row_batching;
+        self.row_workers = tuning.row_workers.map(usize::from);
+        self.time_skip = !tuning.no_time_skip;
+        self.d3d9_sm3 = tuning.d3d9_sm3;
+        self.audio = !tuning.no_audio;
+        self.codec_kernels = match tuning.codec {
+            adv_report::Codec::Native => Mode::Native,
+            adv_report::Codec::Guest => Mode::Guest,
+            adv_report::Codec::Verify => Mode::Verify,
+        };
+        self.debug = tuning.debug;
+        self.tuning = (tuning != adv_report::Tuning::default()).then_some(tuning);
+        Ok(())
+    }
+
     #[cfg(any(host_view, feature = "gpu"))]
     pub(crate) fn gpu_cache_dir(&self) -> PathBuf {
         self.d3d9_shader_cache
@@ -549,6 +582,7 @@ impl Options {
             no_code_cache: false,
             cdroms: Vec::new(),
             install_dir: None,
+            tuning: None,
             jit: true,
             wine: None,
             wine_prefix: None,
@@ -1324,6 +1358,7 @@ fn report_settings(
     fast_forward: Option<adv_report::FastForward>,
 ) -> adv_report::Settings {
     adv_report::Settings {
+        tuning: options.tuning,
         upscaler: display.map(|(upscaler, _)| upscaler),
         scaling: display.map(|(_, scaling)| scaling),
         fast_forward,
@@ -1357,6 +1392,7 @@ pub fn error_summary(error: &str, elapsed: Duration) -> adv_report::RunSummary {
             exit_code: None,
             processes: 0,
             failed_is_child: false,
+            crash: None,
             dialogs_shown: 0,
             present_size: None,
         }),
@@ -1447,17 +1483,18 @@ fn run(options: Options) -> Result<u8, String> {
     let Some(dist) = options.wine.clone() else {
         return Err(format!("--wine DIST is required\n{HELP}"));
     };
+    #[cfg(any(target_os = "macos", target_os = "android"))]
+    if options.headless {
+        return wine::run(&options, &dist);
+    }
     #[cfg(target_os = "macos")]
     {
-        if options.headless {
-            return wine::run(&options, &dist);
-        }
         session::run_cli(options)
     }
     #[cfg(not(target_os = "macos"))]
     {
         let _ = dist;
-        Err("this platform runs games in a host GameView and Session".into())
+        Err("this platform runs windowed games in a host GameView and Session".into())
     }
 }
 

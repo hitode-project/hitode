@@ -11,7 +11,7 @@ Usage:
 runner, session.json), starts the runner with --control-stdin under a
 background broker and returns once the broker serves. The broker owns the
 runner's stdin and answers commands from any number of later invocations over
-a local socket under the temp folder's hitode-control/, so each command is one
+a Unix socket or a Windows named pipe, so each command is one
 shell call and the game keeps running between them. Without --seconds the
 runner has no wall-clock limit; `close` ends the session. --debug also serves
 the debugger (tools/debug/hitode_debug.py), and `status` names its socket.
@@ -41,12 +41,13 @@ headless. Queries (windows, hit, menus, dialogs, memory, capture, report,
 shot, status) are not recorded. stdout.log, stderr.log, actions.json and
 broker.log stay in RUN; like every run folder they are local.
 
-The broker needs a Unix host. Tests:
+Tests:
   python3 -m unittest discover -s tools/debug -p test_hitode_control.py
 """
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -115,7 +116,10 @@ def parse_wait(words: list[str]) -> dict:
 
 
 def describe_windows(response: str) -> str:
-    payload = json.loads(response.split(" ", 3)[3])
+    return window_summary(json.loads(response.split(" ", 3)[3]))
+
+
+def window_summary(payload: dict) -> str:
     lines = [f"frames {payload['frames']}  top {payload['top']:#x}  focus {payload['focus']:#x}  "
              f"active {payload['active']:#x}  capture {payload['capture']:#x}"]
     for window in payload["windows"]:
@@ -163,6 +167,8 @@ class Broker:
         at = self.runner.elapsed()
         if verb == "help":
             return __doc__.split("These are the broker's own:\n", 1)[1].split("\n\n", 1)[0]
+        if verb == "windows-json":
+            return self.command("windows").removeprefix("windows ")
         if verb == "status":
             return self.status()
         if verb == "shot" and len(words) <= 2:
@@ -227,42 +233,90 @@ def serve(output: Path) -> None:
     entry = directory / f"{os.getpid()}.json"
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
-    signal.signal(signal.SIGHUP, lambda *_: stopping.set())
+    if os.name != "nt":
+        signal.signal(signal.SIGHUP, lambda *_: stopping.set())
     with (output / "stdout.log").open("w", encoding="utf-8") as stdout, \
             (output / "stderr.log").open("w", encoding="utf-8") as stderr:
         runner = play_session.Runner(metadata["command"], dict(os.environ), output, stdout, stderr)
         broker = Broker(runner, output)
-        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
+        if os.name == "nt":
+            from multiprocessing.connection import Listener
+            listener = Listener(family="AF_PIPE")
+            endpoint = {"pipe": listener.address}
+        else:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             path.unlink(missing_ok=True)
             listener.bind(str(path))
             listener.listen()
-            listener.settimeout(0.25)
-            entry.write_text(json.dumps({"pid": os.getpid(), "runner_pid": runner.process.pid,
-                                         "run": str(output), "socket": str(path),
-                                         "started": time.time()}), encoding="utf-8")
-            while not stopping.is_set() and runner.process.poll() is None:
-                try:
-                    connection, _ = listener.accept()
-                except TimeoutError:
-                    continue
-                threading.Thread(target=answer, args=(broker, connection), daemon=True).start()
+            endpoint = {"socket": str(path)}
+        try:
+            pending = entry.with_suffix(".tmp")
+            pending.write_text(json.dumps({"pid": os.getpid(), "runner_pid": runner.process.pid,
+                                           "run": str(output), **endpoint,
+                                           "started": time.time()}), encoding="utf-8")
+            pending.replace(entry)
+            # PipeListener.accept is blocking. Keep runner lifetime independent
+            # of new clients on both transports.
+            threading.Thread(target=accept_clients, args=(broker, listener), daemon=True).start()
+            while runner.process.poll() is None and not stopping.wait(0.1):
+                pass
             with broker.idle:
                 broker.idle.wait_for(lambda: broker.busy == 0, timeout=60)
         finally:
             listener.close()
+            runner.stop()
+            remote = metadata.get("device_dir", "")
+            if re.fullmatch(r"/data/local/tmp/hitode-[0-9a-f]{32}", remote):
+                adb = ["adb", "-s", metadata["serial"]]
+                try:
+                    for name in ("final.json", "final.png"):
+                        subprocess.run([*adb, "pull", f"{remote}/{name}", output / name], timeout=15)
+                    subprocess.run([*adb, "shell", "rm", "-rf", remote], timeout=15)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    print(error, file=sys.stderr)
+            metadata.update(exit_code=runner.process.returncode, wall_seconds=runner.elapsed())
+            pending = output / "session.tmp"
+            pending.write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
+            pending.replace(output / "session.json")
             path.unlink(missing_ok=True)
             entry.unlink(missing_ok=True)
-            runner.stop()
-            metadata.update(exit_code=runner.process.returncode, wall_seconds=runner.elapsed())
-            (output / "session.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False),
-                                                 encoding="utf-8")
 
 
-def answer(broker: Broker, connection: socket.socket) -> None:
-    """One client: a request line in, one JSON line {"ok", "text"} out, until it hangs up."""
-    with connection, connection.makefile("r", encoding="utf-8") as lines:
-        for line in lines:
+def accept_clients(broker, listener):
+    while True:
+        try:
+            client = listener.accept()
+        except OSError:
+            return
+        if os.name != "nt":
+            client = client[0]
+        threading.Thread(target=answer, args=(broker, client), daemon=True).start()
+
+
+@contextmanager
+def channel(connection, timeout=None):
+    """UTF-8 messages on either transport. Never deserialize pipe input with pickle."""
+    with connection:
+        if os.name == "nt":
+            def read():
+                if timeout is not None and not connection.poll(timeout):
+                    raise TimeoutError("control reply timed out")
+                try:
+                    return connection.recv_bytes().decode("utf-8")
+                except EOFError:
+                    return ""
+
+            yield lambda text: connection.send_bytes(text.encode("utf-8")), read
+        else:
+            connection.settimeout(timeout)
+            with connection.makefile("r", encoding="utf-8") as lines:
+                yield lambda text: connection.sendall((text + "\n").encode("utf-8")), lines.readline
+
+
+def answer(broker: Broker, connection) -> None:
+    """One client: a request line in, one JSON reply out, until it hangs up."""
+    with channel(connection) as (send, read):
+        while line := read():
             if not line.strip():
                 continue
             with broker.idle:
@@ -274,7 +328,7 @@ def answer(broker: Broker, connection: socket.socket) -> None:
                     reply = {"ok": False, "text": str(error)}
                 except queue.Empty:
                     reply = {"ok": False, "text": STUCK}
-                connection.sendall((json.dumps(reply, ensure_ascii=False) + "\n").encode("utf-8"))
+                send(json.dumps(reply, ensure_ascii=False))
             except OSError:
                 return
             finally:
@@ -283,62 +337,111 @@ def answer(broker: Broker, connection: socket.socket) -> None:
                     broker.idle.notify_all()
 
 
-def start(args: argparse.Namespace) -> None:
+def launch(args: argparse.Namespace) -> dict:
     output = args.output.resolve()
     executable, game, environment, removed = play_session.prepare(args, output)
     command = play_session.runner_command(args, output, executable, game, args.seconds)
     if args.debug:
         command.append("--debug")
     metadata = play_session.session_metadata(args, command, executable, game, removed)
+    return start_broker(output, environment, metadata)
+
+
+def start_broker(output: Path, environment: dict, metadata: dict) -> dict:
     metadata["interactive"] = True
     (output / "session.json").write_text(json.dumps(metadata, indent=2, ensure_ascii=False), encoding="utf-8")
     with (output / "broker.log").open("w", encoding="utf-8") as log:
         broker = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "_serve", str(output)],
                                   env=environment, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                  start_new_session=True)
+                                  start_new_session=os.name != "nt",
+                                  creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     entry = registry_dir() / f"{broker.pid}.json"
     deadline = time.monotonic() + STARTUP_SECONDS
     while not entry.exists():
         if broker.poll() is not None or time.monotonic() > deadline:
             broker.kill()
-            sys.exit(f"broker did not start; see {output / 'broker.log'}:\n"
+            raise RuntimeError(f"broker did not start; see {output / 'broker.log'}:\n"
                      + (output / "broker.log").read_text(encoding="utf-8", errors="replace")[-2000:])
         time.sleep(0.05)
-    session = json.loads(entry.read_text(encoding="utf-8"))
+    return json.loads(entry.read_text(encoding="utf-8"))
+
+
+def start(args: argparse.Namespace) -> None:
+    try:
+        session = launch(args)
+    except RuntimeError as error:
+        sys.exit(str(error))
+    output = session["run"]
     print(f"session {session['pid']}  runner {session['runner_pid']}\nrun {output}\n"
           f"send commands: python3 {Path(__file__).relative_to(ROOT)} --pid {session['pid']} COMMAND")
+
+
+def alive(session: dict) -> bool:
+    if os.name == "nt":
+        # os.kill(pid, 0) terminates processes on Windows.
+        import _winapi
+        try:
+            handle = _winapi.OpenProcess(_winapi.SYNCHRONIZE, False, session["pid"])
+        except OSError:
+            return False
+        try:
+            return _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_TIMEOUT
+        finally:
+            _winapi.CloseHandle(handle)
+    try:
+        os.kill(session["pid"], 0)
+    except ProcessLookupError:
+        return False
+    return Path(session["socket"]).exists()
+
+
+def read_entry(entry: Path) -> dict:
+    try:
+        return json.loads(entry.read_text(encoding="utf-8"))
+    except (FileNotFoundError, PermissionError):
+        # Windows reports delete-pending entries as access denied.
+        return {}
 
 
 def sessions() -> list[dict]:
     """Live sessions, newest first; entries of brokers that are gone are removed."""
     found = []
     for entry in registry_dir().glob("*.json"):
-        session = json.loads(entry.read_text(encoding="utf-8"))
-        try:
-            os.kill(session["pid"], 0)
-        except ProcessLookupError:
+        session = read_entry(entry)
+        if not session:
+            continue
+        if not alive(session):
             entry.unlink(missing_ok=True)
-            Path(session["socket"]).unlink(missing_ok=True)
+            if "socket" in session:
+                Path(session["socket"]).unlink(missing_ok=True)
             continue
         found.append(session)
     return sorted(found, key=lambda session: session["started"], reverse=True)
 
 
-def connect(pid: int | None) -> socket.socket:
+def connect_session(session: dict, timeout=None):
+    if os.name == "nt":
+        from multiprocessing.connection import Client
+        return channel(Client(session["pipe"], family="AF_PIPE"), timeout)
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    client.connect(session["socket"])
+    return channel(client, timeout)
+
+
+def connect(pid: int | None):
     live = sessions()
     chosen = next((s for s in live if pid is None or s["pid"] == pid), None)
     if chosen is None:
         sys.exit(f"no session {pid}" if pid else "no live session; start one with `start`")
-    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    client.connect(chosen["socket"])
-    return client
+    return connect_session(chosen)
 
 
-def request(client: socket.socket, replies, line: str) -> bool | None:
+def request(send, read, line: str) -> bool | None:
     """Print the reply to one line; True if it succeeded, None if the session has ended."""
     try:
-        client.sendall((line + "\n").encode("utf-8"))
-        reply = replies.readline()
+        send(line)
+        reply = read()
     except OSError:
         reply = ""
     if not reply:
@@ -368,11 +471,11 @@ def main(argv: list[str]) -> None:
     pid = None
     if argv[:1] == ["--pid"] and len(argv) >= 2:
         pid, argv = int(argv[1]), argv[2:]
-    client = connect(pid)
-    with client, client.makefile("r", encoding="utf-8") as replies:
+    with connect(pid) as (send, read):
         if argv:
-            sys.exit(0 if request(client, replies, " ".join(argv)) else 1)
-        import readline  # noqa: F401  (line editing and history for the prompt)
+            sys.exit(0 if request(send, read, " ".join(argv)) else 1)
+        if os.name != "nt":
+            import readline  # noqa: F401  (line editing and history for the prompt)
         while True:
             try:
                 line = input("hitode> ").strip()
@@ -381,7 +484,7 @@ def main(argv: list[str]) -> None:
                 return
             if line in ("quit", "exit"):
                 return
-            if line and (request(client, replies, line) is None or line == "close"):
+            if line and (request(send, read, line) is None or line == "close"):
                 return
 
 

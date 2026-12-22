@@ -13,7 +13,7 @@
   import WineEnvironmentSetting from "../components/WineEnvironmentSetting.svelte";
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
-  import { preview } from "../lib/bridge";
+  import { libraryOnly, preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
   import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
@@ -154,11 +154,13 @@
   </div>
   <div class="stack">
     {#if !phone}{@render playback()}{/if}
-    <section class="sec" aria-labelledby="g-saves">
-      <h2 id="g-saves">{t("存档")}</h2>
-      <SaveStorageSetting />
-      <SaveSyncSetting />
-    </section>
+    {#if !libraryOnly}
+      <section class="sec" aria-labelledby="g-saves">
+        <h2 id="g-saves">{t("存档")}</h2>
+        <SaveStorageSetting />
+        <SaveSyncSetting />
+      </section>
+    {/if}
 
     <section class="sec" aria-labelledby="g-store">
       <h2 id="g-store">{t("存储")}</h2>
@@ -169,6 +171,18 @@
       <WineEnvironmentSetting />
       <ClearCacheSetting />
     </section>
+
+    {#if !libraryOnly}
+      <section class="sec" aria-labelledby="g-runtime">
+        <h2 id="g-runtime">{t("游戏运行")}</h2>
+        <button class="look" onclick={() => nav.go({ name: "advanced" })}>
+          <Icon name="sliders" /><span class="t">{t("高级设置")}</span><Icon name="chevron-right" />
+        </button>
+        <button class="look" onclick={() => nav.go({ name: "diagnostics" })}>
+          <Icon name="file" /><span class="t">{t("调试与诊断")}</span><Icon name="chevron-right" />
+        </button>
+      </section>
+    {/if}
 
     <section class="sec" aria-labelledby="g-fb">
       <h2 id="g-fb">{t("反馈与隐私")}</h2>

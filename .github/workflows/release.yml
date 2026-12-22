@@ -186,6 +186,22 @@ jobs:
             "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-unsigned.apk"
           python3 "$GITHUB_WORKSPACE/tools/android/check-apk.py" "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-unsigned.apk"
 
+      - name: Collect Android FFmpeg for development hosts
+        if: matrix.platform == 'android'
+        run: |
+          prefix=(target/android-ffmpeg/*/install)
+          out="$RUNNER_TEMP/android-ffmpeg"
+          mkdir -p "$out/lib"
+          cp -R "$prefix/include" "$prefix/build.json" "$out/"
+          cp "$prefix"/lib/*.a "$out/lib/"
+          python3 tools/privacy/scan.py --artifacts "$out"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.platform == 'android'
+        with:
+          name: android-ffmpeg
+          path: ${{ runner.temp }}/android-ffmpeg/
+          if-no-files-found: error
+
       - name: Scan the packages for private data
         if: matrix.platform != 'macos'
         run: python3 tools/privacy/scan.py --artifacts "$RUNNER_TEMP"/dist/*

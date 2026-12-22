@@ -6,6 +6,7 @@
 //! reaches them through `DriveProvider`'s screenshots root.
 
 use crate::game_storage::{copy_id, error, real_directory, worker};
+#[cfg(any(not(windows), test))]
 use chrono::{DateTime, Local};
 use serde::Serialize;
 use std::fs;
@@ -46,6 +47,7 @@ pub(crate) fn new_path(app: &AppHandle, game_id: &str, title: &str) -> Result<Pa
 }
 
 /// Picks a non-colliding file path in `dir` for a screenshot taken at `at`.
+#[cfg(any(not(windows), test))]
 fn unique_path(dir: &Path, title: &str, at: DateTime<Local>) -> PathBuf {
     let base = file_name(title, at);
     let candidate = dir.join(&base);
@@ -64,6 +66,7 @@ fn unique_path(dir: &Path, title: &str, at: DateTime<Local>) -> PathBuf {
 
 /// The file name of a screenshot of `title` taken at `at`, safe on every
 /// file system: `Title 2026-12-14 11.36.05.png`.
+#[cfg(any(not(windows), test))]
 pub(crate) fn file_name(title: &str, at: DateTime<Local>) -> String {
     let title: String = title
         .chars()

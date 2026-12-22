@@ -34,7 +34,7 @@ export function clampZoom(value: number): number {
  * Largest centered area no camera cutout reaches, matching
  * `adv_shell::mobile::Occlusion::content` (AND-APP-16).
  */
-export function contentArea(layout: GameLayout): Area {
+export function contentArea(layout: Pick<GameLayout, "width" | "height" | "cutouts">): Area {
   const { width, height, cutouts } = layout;
   let x = 0;
   let y = 0;

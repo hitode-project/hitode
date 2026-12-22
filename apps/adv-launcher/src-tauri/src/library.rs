@@ -9,7 +9,9 @@ use std::{
     sync::Mutex,
     time::UNIX_EPOCH,
 };
-use tauri::{AppHandle, Manager, State};
+#[cfg(not(windows))]
+use tauri::Manager;
+use tauri::{AppHandle, State};
 #[cfg(desktop)]
 use tauri_plugin_dialog::DialogExt;
 
@@ -784,7 +786,7 @@ fn inspect(known: &Known, folder: &Path) -> io::Result<FolderInspection> {
             continue;
         }
         // An unreadable executable is not a candidate; it must not hide the others.
-        let (Ok(metadata), Ok(codepage)) = (entry.metadata(), adv_shell::detect_codepage(&path))
+        let (Ok(metadata), Ok(codepage)) = (entry.metadata(), adv_codepage::detect_file(&path))
         else {
             continue;
         };
@@ -1200,6 +1202,7 @@ pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<L
     library.save().map_err(|e| e.to_string())?;
     Ok(game)
 }
+#[cfg(not(windows))]
 /// A disc image before anything runs from it: its label and size, the
 /// programs its player would start, and the code page of the first.
 #[derive(Serialize)]
@@ -1210,6 +1213,7 @@ pub struct DiscInspection {
     programs: Vec<String>,
     codepage: u32,
 }
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn library_inspect_disc(path: PathBuf) -> Reply<DiscInspection> {
     let inspect = move || -> io::Result<DiscInspection> {
@@ -1247,11 +1251,17 @@ pub fn library_add_install(
 }
 #[tauri::command]
 pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
+    #[cfg(windows)]
+    let removed = reply(state.lock().unwrap().remove(&id))?;
+    #[cfg(not(windows))]
     let (removed, remaining) = {
         let mut lib = state.lock().unwrap();
         let removed = reply(lib.remove(&id))?;
         (removed, lib.games.clone())
     };
+    #[cfg(windows)]
+    let _ = app;
+    #[cfg(not(windows))]
     if let Ok(data_dir) = app.path().app_data_dir() {
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = crate::saves::lock_profiles();

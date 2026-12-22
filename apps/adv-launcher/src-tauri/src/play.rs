@@ -248,6 +248,8 @@ pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playback {
+    #[serde(default)]
+    tuning: adv_report::Tuning,
     scale: String,
     #[serde(default)]
     custom_aspect: Option<u16>,
@@ -390,6 +392,12 @@ impl Playback {
         options.install_dir = program_files;
         crate::drive::apply(app, &mut options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
+            // tools/dev.py opts in just this launcher process via adb run-as.
+            #[cfg(all(target_os = "android", debug_assertions))]
+            {
+                options.debug |= std::fs::read_to_string(cache_root.join("hitode-debug"))
+                    .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
+            }
             let gpu_root = cache_root.join("gpu");
             options.gpu_health_dir = Some(gpu_root.clone());
             if let Some(game_id) = data_dir.file_name() {
@@ -429,7 +437,7 @@ impl Playback {
     ) -> Result<adv_shell::Options, String> {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
-        options.audio = true;
+        options.apply_playback(self.tuning)?;
         // Mount up to four discs simultaneously on D:–G:; any additional discs
         // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self
@@ -475,6 +483,7 @@ pub async fn live_summary_wait(
                     exit_code: None,
                     processes: 1,
                     failed_is_child: false,
+                    crash: None,
                     dialogs_shown: 0,
                     present_size: None,
                 }),

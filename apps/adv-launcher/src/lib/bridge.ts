@@ -10,6 +10,9 @@ export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in
  */
 export const preview = !inTauri;
 
+/** The Windows development shell has real library IPC but no game runtime. */
+export const libraryOnly = inTauri && navigator.userAgent.includes("Windows");
+
 export interface HostInfo {
   version: string;
   /** "macos", "windows", "linux", "android", "ios". */

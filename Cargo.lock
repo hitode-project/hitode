@@ -32,6 +32,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "adv-codepage"
+version = "0.3.4"
+dependencies = [
+ "adv-pe",
+ "encoding_rs",
+]
+
+[[package]]
 name = "adv-cpu"
 version = "0.3.4"
 dependencies = [
@@ -209,6 +217,7 @@ dependencies = [
 name = "adv-launcher"
 version = "0.3.4"
 dependencies = [
+ "adv-codepage",
  "adv-gpu",
  "adv-report",
  "adv-shell",
@@ -289,6 +298,7 @@ name = "adv-os"
 version = "0.3.4"
 dependencies = [
  "adv-abi",
+ "adv-codepage",
  "adv-cpu",
  "adv-machine",
  "encoding_rs",
@@ -332,6 +342,7 @@ name = "adv-runtime"
 version = "0.1.0"
 dependencies = [
  "adv-abi",
+ "adv-codepage",
  "adv-cpu",
  "adv-device",
  "adv-drv",

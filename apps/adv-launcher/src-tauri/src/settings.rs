@@ -197,6 +197,19 @@ pub async fn font_families(path: Option<PathBuf>) -> Result<Vec<String>, String>
     tauri::async_runtime::spawn_blocking(move || {
         // The game's renderer discovers installed fonts, including Android's.
         let Some(path) = path else {
+            #[cfg(windows)]
+            {
+                let mut fonts = fontdb::Database::new();
+                fonts.load_system_fonts();
+                let mut names: Vec<_> = fonts
+                    .faces()
+                    .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                    .collect();
+                names.sort();
+                names.dedup();
+                return Ok(names);
+            }
+            #[cfg(not(windows))]
             return Ok(adv_shell::system_font_families());
         };
         Ok(font_file(path).families)
@@ -247,6 +260,7 @@ pub async fn read_font_file(path: PathBuf) -> Result<FontFile, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(not(windows))]
 #[derive(serde::Serialize)]
 pub struct GameFonts {
     /// The player's imported files, in the order given.
@@ -258,6 +272,7 @@ pub struct GameFonts {
 
 /// The game's imported and shipped font files, as the next start installs
 /// them.
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn game_fonts(
     app: tauri::AppHandle,
@@ -290,6 +305,7 @@ pub async fn game_fonts(
 
 /// The font files in drive C:'s Fonts folder, by name, which every game
 /// installs at its start.
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn drive_fonts(app: tauri::AppHandle) -> Result<Vec<FontFile>, String> {
     let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;

@@ -9,6 +9,9 @@ pub fn haptic_tick(app: AppHandle) {
     tick(&app);
 }
 
+#[cfg(all(desktop, not(target_os = "macos")))]
+pub(crate) fn tick(_: &AppHandle) {}
+
 #[cfg(target_os = "android")]
 pub(crate) fn tick(app: &AppHandle) {
     use jni::objects::JValue;

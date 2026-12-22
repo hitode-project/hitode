@@ -4,7 +4,7 @@
   import { cubicInOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
-  import { call, inTauri } from "../lib/bridge";
+  import { call, inTauri, libraryOnly } from "../lib/bridge";
   import { imagePalette, paletteFieldSurface } from "../lib/cover-hue";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
@@ -207,7 +207,7 @@
     if (event.key === "ArrowUp" && active <= 0) browse();
     else if (event.key === "ArrowDown" || event.key === "ArrowUp")
       choices[Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))]?.focus();
-    else if (event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
+    else if (!libraryOnly && event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
     else return;
     event.preventDefault();
   }
@@ -281,7 +281,7 @@
           class="art"
           style:width={coverWidth + "px"}
           onclick={(e) => clickCover(e, currentGame)}
-          ondblclick={(e) => launchCover(e, currentGame)}
+          ondblclick={libraryOnly ? undefined : (e) => launchCover(e, currentGame)}
           in:fly={{ x: direction * 90, duration: reduced.current ? 0 : 380 }}
           out:fly={{ x: -direction * 46, duration: reduced.current ? 0 : 360 }}
         >

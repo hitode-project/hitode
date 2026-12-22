@@ -498,7 +498,7 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
     crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
@@ -592,6 +592,9 @@ pub(super) fn run_execution(
         .display
         .take()
         .map(|mut startup| {
+            if options.tuning.is_some_and(|t| t.damage_overlay) {
+                startup.debug_settings().damage(true);
+            }
             if display_timings_requested(options) {
                 startup.set_timings(true);
             }
@@ -1527,6 +1530,7 @@ fn drive(
                 break;
             }
             if let Some(debugger) = debugger.as_mut() {
+                debugger.suspension(&suspension, metrics.gate.frozen());
                 debugger.serve(&DebugSession {
                     session: &session,
                     options,
@@ -1759,9 +1763,7 @@ fn build_run_summary(
 ) -> adv_report::RunSummary {
     session.sync_api_diagnostics();
     let process = session.failed_process.unwrap_or(session.machine.sys.pid);
-    let failed_is_child = session
-        .failed_process
-        .is_some_and(|failed| failed != session.machine.sys.pid);
+    let mut crash = None;
     let mut failure = None;
     if let Some(outcome) = outcome {
         session.debug_processes(|machine| {
@@ -1774,6 +1776,27 @@ fn build_run_summary(
                     &session.stub_gaps.borrow(),
                     Duration::from_millis(ended),
                 );
+                // Never infer a crash from a nonzero exit, loss of the host, or
+                // a previous first-chance fault that the guest may have handled.
+                if options.program.is_none()
+                    && !user_closed
+                    && !user_force_closed
+                    && !is_live_snapshot
+                {
+                    use adv_report::CrashOrigin;
+                    use adv_runtime::wine::session::{Postmortem, Record};
+                    if machine.ext.try_get::<Postmortem>().is_some() {
+                        crash = Some(CrashOrigin::Winedbg);
+                    } else if process == session.main_process
+                        && (machine.ext.try_get::<Record>().is_some()
+                            || outcome
+                                .failure
+                                .as_deref()
+                                .is_some_and(|s| s.contains("unhandled CPU")))
+                    {
+                        crash = Some(CrashOrigin::Main);
+                    }
+                }
             }
         });
     }
@@ -1810,6 +1833,7 @@ fn build_run_summary(
         .map(|at| at.duration_since(session.milestones.started).as_millis() as u64);
     let frames = metrics.performance.run_frames;
     let should_capture_hang = is_live_snapshot
+        || crash.is_some()
         || user_force_closed
         || (frames == 0 && ended >= 5_000)
         || last_frame.is_some_and(|lf| ended.saturating_sub(lf) >= 5_000);
@@ -2050,7 +2074,8 @@ fn build_run_summary(
             stop,
             exit_code: outcome.and_then(|o| o.exit_code).map(|c| format!("{c:#x}")),
             processes: session.processes_spawned,
-            failed_is_child,
+            failed_is_child: failure.is_some() && process != session.main_process,
+            crash,
             dialogs_shown,
             present_size,
         }),

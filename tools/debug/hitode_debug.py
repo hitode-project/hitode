@@ -57,21 +57,30 @@ def socket_dir():
 
 
 class Session:
-    def __init__(self, path=None, port=None):
+    def __init__(self, path=None, port=None, timeout=None):
         """A local socket path, or a TCP port that adb forwards to an
         Android session."""
         self.path = path
         if port is None:
             self.pid = int(path.name.split("-")[0])
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.settimeout(timeout)
             self.sock.connect(str(path))
         else:
-            self.sock = socket.create_connection(("127.0.0.1", port))
+            self.sock = socket.create_connection(("127.0.0.1", port), timeout)
         self.reader = self.sock.makefile("r", encoding="utf-8")
         self.next_id = 0
         if port is not None:
-            self.info = dict(line.split("=", 1) for line in self.text("info").splitlines() if "=" in line)
-            self.pid = int(self.info.get("pid", 0))
+            try:
+                self.info = self.read_info()
+                self.pid = int(self.info.get("pid", 0))
+            except Exception:
+                self.reader.close()
+                self.sock.close()
+                raise
+
+    def read_info(self):
+        return dict(line.split("=", 1) for line in self.text("info").splitlines() if "=" in line)
 
     def ask(self, line):
         """(ok, text) for one request line."""
@@ -120,6 +129,8 @@ class Snapshot:
 
 def sessions():
     """(path, alive) for every socket, newest first."""
+    if os.name == "nt":
+        return []  # Windows connects to Android through adb, never a local runner.
     found = []
     for path in socket_dir().glob("*.sock"):
         try:
@@ -207,10 +218,12 @@ def readable(name):
 def android_symbolize(addresses, image):
     """Host addresses in an Android session's library through the NDK's
     llvm-symbolizer and the unstripped local build (HITODE_ANDROID_LIB)."""
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     library = Path(os.environ.get("HITODE_ANDROID_LIB") or
-                   ROOT / "target" / "aarch64-linux-android" / "release" / Path(image[0]).name)
-    ndk = Path(os.environ.get("ANDROID_NDK_HOME", ""))
-    tools = sorted(ndk.glob("toolchains/llvm/prebuilt/*/bin/llvm-symbolizer"))
+                   target / "aarch64-linux-android" / "release" / Path(image[0]).name)
+    ndk = Path(os.environ.get("NDK_HOME") or os.environ.get("ANDROID_NDK_HOME", ""))
+    tool = "llvm-symbolizer.exe" if sys.platform == "win32" else "llvm-symbolizer"
+    tools = sorted(ndk.glob(f"toolchains/llvm/prebuilt/*/bin/{tool}"))
     if not library.exists() or not tools:
         return {}
     base = int(image[1], 16)
@@ -813,12 +826,15 @@ def main():
     if options.adb:
         port = subprocess.run(["adb", "forward", "tcp:0", "localabstract:hitode-debug"],
                               capture_output=True, text=True, check=True).stdout.strip()
-        session = Session(port=int(port))
-        print(f"attached to the Android session {session.pid} on port {port}")
-        if options.command:
-            run(session, shlex.join(options.command))
-        else:
-            interact(session)
+        try:
+            session = Session(port=int(port))
+            print(f"attached to the Android session {session.pid} on port {port}")
+            if options.command:
+                run(session, shlex.join(options.command))
+            else:
+                interact(session)
+        finally:
+            subprocess.run(["adb", "forward", "--remove", f"tcp:{port}"])
         return
     path = options.socket
     if path is None:

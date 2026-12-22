@@ -589,13 +589,55 @@ static int socket_call_at( struct socket_call *call )
     return call->ret;
 }
 
+#ifdef __ANDROID__
+/* The adb shell can create directories but not socket files on some devices.
+ * Linux autobind picks a free abstract name. Unlike the private server directory
+ * it has no access mode, so only accept clients from this process. */
+static int abstract_master = -1;
+static struct sockaddr_un master_address;
+
+const char *hitode_abstract_master(void)
+{
+    return abstract_master == -1 ? NULL : master_address.sun_path + 1;
+}
+
+int hitode_accept( int fd, struct sockaddr *addr, socklen_t *len )
+{
+    int client = accept( fd, addr, len );
+    if (client != -1 && fd == abstract_master)
+    {
+        struct ucred peer;
+        socklen_t size = sizeof(peer);
+        if (getsockopt( client, SOL_SOCKET, SO_PEERCRED, &peer, &size ) || peer.pid != getpid())
+        {
+            close( client );
+            errno = EACCES;
+            return -1;
+        }
+    }
+    return client;
+}
+#endif
+
 int hitode_bind( int fd, const struct sockaddr *addr, socklen_t len )
 {
     if (addr->sa_family != AF_UNIX || ((const struct sockaddr_un *)addr)->sun_path[0] == '/'
         || current_dir == AT_FDCWD)
         return bind( fd, addr, len );
     struct socket_call call = { bind, current_dir, fd, addr, len, 0, 0 };
-    return socket_call_at( &call );
+    int ret = socket_call_at( &call );
+#ifdef __ANDROID__
+    if (ret == -1 && errno == EACCES && len == sizeof(sa_family_t) + sizeof("socket")
+        && !memcmp( ((const struct sockaddr_un *)addr)->sun_path, "socket", sizeof("socket") ))
+    {
+        socklen_t size = sizeof(master_address);
+        if (bind( fd, addr, sizeof(sa_family_t) ) == -1) return -1;
+        if (getsockname( fd, (struct sockaddr *)&master_address, &size ) == -1) return -1;
+        abstract_master = fd;
+        return 0;
+    }
+#endif
+    return ret;
 }
 
 int hitode_connect( int fd, const struct sockaddr *addr, socklen_t len )

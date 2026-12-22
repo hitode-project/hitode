@@ -13,7 +13,7 @@ and third-party sources keep their own layout. The hook is shared by every
 worktree of this repository and skips checkouts that predate this script.
 
 When staged changes touch apps/adv-launcher (and always with --all), its
-frontend is type-checked with svelte-check and built with Vite through pnpm.
+frontend is type-checked, tested and built through pnpm.
 These run on the working copy and need `pnpm install --frozen-lockfile` in
 apps/adv-launcher once.
 
@@ -133,7 +133,7 @@ def branch_names() -> list[str]:
 
 
 def launcher(everything: bool, ci: bool = False) -> bool:
-    """svelte-check and the Vite build of the launcher frontend, when it changed."""
+    """Type-check, test and build the launcher frontend when it changed."""
     if not everything and not touches_launcher(staged_names()):
         return True
     installed = (ROOT / LAUNCHER / "node_modules").is_dir()
@@ -148,6 +148,7 @@ def launcher(everything: bool, ci: bool = False) -> bool:
         print(f"FAIL  launcher: run `pnpm --dir {LAUNCHER} install --frozen-lockfile` first")
         return False
     ok = run("svelte-check (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "check"])
+    ok &= run("node tests (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "test"])
     return run("vite build (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "build"]) and ok
 
 

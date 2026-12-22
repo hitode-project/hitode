@@ -16,6 +16,7 @@ import sys
 RULES: dict[str, set[str]] = {
     "adv-sync": set(),
     "adv-pe": set(),
+    "adv-codepage": {"adv-pe"},
     # Reports read executable headers through adv-pe; no runtime knowledge.
     "adv-report": {"adv-pe"},
     # Engine-neutral core; each engine builds on it; the facade picks one.
@@ -25,7 +26,7 @@ RULES: dict[str, set[str]] = {
     "adv-machine": {"adv-cpu", "adv-sync"},
     "adv-abi": {"adv-machine", "adv-pe", "adv-abi-macros"},
     "adv-abi-macros": set(),
-    "adv-os": {"adv-abi", "adv-pe"},
+    "adv-os": {"adv-abi", "adv-codepage"},
     # The only Vulkan and Metal user (issue #103).
     "adv-gpu": set(),
     # Planner, display stages, pools and compositors over adv-gpu (issue #103).
@@ -43,7 +44,7 @@ RULES: dict[str, set[str]] = {
     "adv-drv": {"adv-unix", "adv-device"},
     # The assembly wires the Wine userland over the NT platform, and its
     # sessions connect the server to the NT platform.
-    "adv-runtime": {"adv-dx", "adv-drv", "adv-wineserver"},
+    "adv-runtime": {"adv-codepage", "adv-dx", "adv-drv", "adv-wineserver"},
     "adv-shell": {"adv-runtime", "adv-device", "adv-display", "adv-sync", "adv-report"},
     "adv-run": {"adv-shell"},
     "adv-jit-helper": set(),
