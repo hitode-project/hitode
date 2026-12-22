@@ -86,9 +86,9 @@ struct State {
     /// Dynamic x87 status condition codes (`C3|C2|C0` bits `0x4500`) after `fcom`/`ftst`/`fxam`.
     x87_cc: Option<Value>,
     /// Most recent `fcom`/`fucom`/`ftst` operands `(a, b, ordered, top)` for `fnstsw ax` + `sahf` folding.
-    x87_last_cmp: Option<(Value, Value, bool, u8)>,
+    x87_last_cmp: Option<Comparison>,
     /// Set by `fnstsw ax` when AX mirrors `x87_last_cmp`, cleared on any subsequent write to EAX.
-    ax_x87_cmp: Option<(Value, Value, bool, u8)>,
+    ax_x87_cmp: Option<Comparison>,
     ip: Location<Value>,
     opcode: Location<Value>,
     floats: BTreeMap<i32, Value>,
@@ -264,27 +264,8 @@ fn build_form(
     }
 }
 
-fn build_trace(
-    unit: &Unit,
-    facts: &dyn Facts,
-    at: &CpuState,
-    resident: Option<&Resident<'_>>,
-    scope: Option<&Proof>,
-    split: bool,
-    pending_wait: bool,
-) -> Result<(Func, Assumed, Vec<u32>), Reject> {
-    let _translating = crate::translate::context::Translating::new(
-        unit,
-        unit.trace.insts.first().map_or(0, |inst| inst.pc),
-        "optimization",
-    );
-    let scope_access = scope
-        .and_then(Proof::scope_frame)
-        .map(|frame| frame.access.as_slice());
-    let scope_writes = scope.map_or(&[][..], Proof::scoped_gpr_writes);
-    if unit.trace.insts.is_empty() {
-        return Err(Reject::Empty);
-    }
+/// The state the form specializes on, and what its entry checks of it.
+fn assume(unit: &Unit, at: &CpuState, pending_wait: bool) -> Result<(CpuState, Assumed), Reject> {
     let insts = &unit.trace.insts;
     let primary_mmx = insts[..unit.trace.primary]
         .iter()
@@ -337,19 +318,18 @@ fn build_trace(
     let mut forced = at.clone();
     forced.x87.status |= if x87 { 0x20 } else { 0 };
     forced.mxcsr |= if floating { 0x20 } else { 0 };
-    let at = &forced;
-    let mut assumed = Assumed {
-        control: at.x87.control,
-        status: at.x87.status & !0x3800,
-        mxcsr: at.mxcsr,
-        top: at.x87.top() as u8,
-        tags: at.x87.tag,
+    let assumed = Assumed {
+        control: forced.x87.control,
+        status: forced.x87.status & !0x3800,
+        mxcsr: forced.mxcsr,
+        top: forced.x87.top() as u8,
+        tags: forced.x87.tag,
         esp_low: insts
             .iter()
             .any(|i| matches!(i.op, decode::Op::Alu(decode::Alu::And, Src::Reg(ESP), _)))
-            .then_some((at.regs[ESP as usize] & 15) as u8),
+            .then_some((forced.regs[ESP as usize] & 15) as u8),
         ebp: None,
-        denormal: at.x87.status & 2 != 0,
+        denormal: forced.x87.status & 2 != 0,
         x87,
         mmx,
         // Never specialize on IE/DE/ZE/OE/UE (0x1f); floating SSE forms require
@@ -357,47 +337,240 @@ fn build_trace(
         // sticky bits dynamically via Source::Mxcsr.
         mxcsr_mask: if floating { 0xffe0 } else { 0xffc0 },
     };
-    let accesses = resident.map(|_| facts::accesses(unit, facts));
+    Ok((forced, assumed))
+}
+
+/// No frame byte is a value.
+fn frameless(unit: &Unit) -> Layout {
+    (
+        vec![[None; 8]; unit.trace.insts.len()],
+        Vec::new(),
+        BTreeMap::new(),
+        false,
+    )
+}
+
+/// The frame bytes that can be values, with EBP as another name for ESP where
+/// the entry can check that.
+fn frame_layout(
+    unit: &Unit,
+    at: &CpuState,
+    assumed: &mut Assumed,
+    accesses: Option<&[Option<Vec<facts::Access>>]>,
+) -> Result<Layout, Reject> {
+    let resident = accesses.is_some();
     let ebp = at.regs[EBP as usize].wrapping_sub(at.regs[ESP as usize]);
     let ebp = (ebp <= 64 * 1024
-        && accesses.as_ref().is_some_and(|uses| {
+        && accesses.is_some_and(|uses| {
             uses.iter()
                 .flatten()
                 .flatten()
                 .any(|a| a.mem.base == Some(EBP))
         }))
     .then_some(ebp as i32);
-    let disabled = || {
-        (
-            vec![[None; 8]; insts.len()],
-            Vec::new(),
-            BTreeMap::new(),
-            false,
-        )
-    };
-    let (offsets, frame, cells, escaped) = if scope_access.is_some()
-        || resident.is_some_and(|r| (r.refused)(u32::MAX))
-        || accesses
-            .as_ref()
-            .is_some_and(|uses| uses.iter().any(Option::is_none))
-    {
-        disabled()
-    } else {
-        let analyze = |ebp| layout(unit, assumed.esp_low.unwrap_or(0), ebp, resident.is_some());
-        match analyze(ebp) {
-            Ok(layout) => {
-                assumed.ebp = (!layout.2.is_empty()).then_some(ebp).flatten();
-                layout
-            }
-            Err(Reject::Stack(_)) if resident.is_some() => {
-                if ebp.is_some() {
-                    analyze(None).unwrap_or_else(|_| disabled())
-                } else {
-                    disabled()
-                }
-            }
-            Err(reason) => return Err(reason),
+    if accesses.is_some_and(|uses| uses.iter().any(Option::is_none)) {
+        return Ok(frameless(unit));
+    }
+    let analyze = |ebp| layout(unit, assumed.esp_low.unwrap_or(0), ebp, resident);
+    Ok(match analyze(ebp) {
+        Ok(layout) => {
+            assumed.ebp = (!layout.2.is_empty()).then_some(ebp).flatten();
+            layout
         }
+        Err(Reject::Stack(_)) if resident => {
+            if ebp.is_some() {
+                analyze(None).unwrap_or_else(|_| frameless(unit))
+            } else {
+                frameless(unit)
+            }
+        }
+        Err(reason) => return Err(reason),
+    })
+}
+
+/// The instructions that lead to each instruction.
+fn arrivals(unit: &Unit) -> Vec<Vec<usize>> {
+    let mut arrivals = vec![Vec::new(); unit.trace.len()];
+    for (from, ins) in unit.trace.insts.iter().enumerate() {
+        let fall = match ins.next {
+            Next::Edge(e) => Some(e),
+            Next::Fall => Some(Edge::Internal(from + 1)),
+            Next::Dynamic => None,
+        };
+        for e in [fall, ins.taken].into_iter().flatten() {
+            if let Edge::Internal(to) = e {
+                arrivals[to].push(from);
+            }
+        }
+    }
+    arrivals
+}
+
+/// Registers and EFLAGS as sources, in the order of a block's parameters.
+fn registers() -> impl Iterator<Item = Source> {
+    (0..8)
+        .map(Source::Reg)
+        .chain([Source::Eflags])
+        .chain((0..8).map(Source::Xmm))
+        .chain((0..8).map(Source::Mmx))
+}
+
+/// What the blocks of a form take as parameters.
+struct Shapes<'a> {
+    /// Placeholders for dead registers, which no operation or record reads.
+    unused: [Value; 2],
+    assumed: &'a Assumed,
+    cells: &'a BTreeMap<i32, u8>,
+    held: &'a [std::collections::BTreeSet<i32>],
+}
+
+impl Shapes<'_> {
+    /// Registers and EFLAGS, live ones as parameters of `block`.
+    fn registers(&self, func: &mut Func, block: Block, live: &live::Set) -> Vec<Value> {
+        registers()
+            .map(|s| match s {
+                Source::Reg(r) if !live.reg(usize::from(r)) => self.unused[0],
+                Source::Xmm(r) if !live.reg(8 + usize::from(r)) => self.unused[1],
+                Source::Mmx(r) if !live.reg(16 + usize::from(r)) => self.unused[1],
+                _ => func.param(block, s.ty()),
+            })
+            .collect()
+    }
+
+    /// The state on entry to an instruction's block.
+    fn state(
+        &self,
+        func: &mut Func,
+        block: Block,
+        (i, model): (usize, &model::Model),
+        live: &live::Set,
+    ) -> Result<State, Reject> {
+        let params = self.registers(func, block, live);
+        let x87 = std::array::from_fn(|s| {
+            (self.assumed.x87 && model.valid >> s & 1 != 0).then(|| func.param(block, Type::F64))
+        });
+        // A cell holding a binary64 the x87 stored on some arrival is
+        // held as F64; where the x87 stored it on every arrival, the
+        // value also serves float reads without a check.
+        let float = |offset: i32| self.cells[&offset] == 8 && model.stored.contains(&offset);
+        let frame: BTreeMap<i32, Value> = self
+            .cells
+            .iter()
+            .filter(|&(offset, _)| self.held[i].contains(offset))
+            .map(|(&offset, &width)| {
+                let ty = if float(offset) {
+                    Type::F64
+                } else {
+                    Source::Frame { offset, width }.ty()
+                };
+                (offset, func.param(block, ty))
+            })
+            .collect();
+        let floats = model
+            .floats
+            .iter()
+            .map(|&p| match frame.get(&p) {
+                Some(&cell) if float(p) => (p, cell),
+                _ => (p, func.param(block, Type::F64)),
+            })
+            .collect();
+        let ip = Location::At(func.param(block, Type::I32));
+        let opcode = Location::At(func.param(block, Type::I32));
+        let c1 = match model.c1 {
+            model::C1::Constant(c) => Some(Location::Constant(u64::from(c))),
+            model::C1::Round(op, single) => Some(Location::Recipe(Recipe::C1 {
+                op,
+                single,
+                a: func.param(block, Type::F64),
+                b: func.param(block, Type::F64),
+            })),
+            model::C1::Value => Some(Location::At(func.param(block, Type::I32))),
+        };
+        let x87_cc = if model.has_cc {
+            match c1 {
+                Some(Location::At(v)) => Some(v),
+                _ => unreachable!("has_cc forces C1::Value"),
+            }
+        } else {
+            None
+        };
+        let mmx_meta = if !self.assumed.mmx {
+            self.unused[0]
+        } else if model.mmx_meta.1 == u32::MAX {
+            func.push(block, Op::Constant(Type::I32, u128::from(model.mmx_meta.0)))
+                .unwrap()
+        } else {
+            func.param(block, Type::I32)
+        };
+        Ok(State {
+            regs: params[..8].try_into().unwrap(),
+            flags: params[8],
+            xmm: params[9..17].try_into().unwrap(),
+            mmx: params[17..25].try_into().unwrap(),
+            mmx_meta,
+            mmx_meta_bits: model.mmx_meta,
+            x87,
+            frame,
+            floats,
+            dirty: (*model.dirty).clone(),
+            top: model.top,
+            control: model.control.ok_or(Reject::Mode(i))?,
+            c1,
+            x87_cc,
+            x87_last_cmp: None,
+            ax_x87_cmp: None,
+            ip,
+            opcode,
+        })
+    }
+}
+
+/// An x87 comparison: its operands, whether it is ordered, and the top.
+type Comparison = (Value, Value, bool, u8);
+
+/// Region starts, as translation reaches each instruction.
+struct Regions {
+    entry: RecordId,
+    /// The region that each store ends.
+    store_regions: BTreeMap<RecordId, RecordId>,
+    /// Stores that may overlap frame cells.
+    frame_guards: std::collections::BTreeSet<RecordId>,
+    /// The region start in effect when each instruction ends.
+    ends: Vec<Option<RecordId>>,
+    /// The last x87 comparison then, and the one that AX mirrors.
+    cmps: Vec<(Option<Comparison>, Option<Comparison>)>,
+}
+
+fn build_trace(
+    unit: &Unit,
+    facts: &dyn Facts,
+    at: &CpuState,
+    resident: Option<&Resident<'_>>,
+    scope: Option<&Proof>,
+    split: bool,
+    pending_wait: bool,
+) -> Result<(Func, Assumed, Vec<u32>), Reject> {
+    let _translating = crate::translate::context::Translating::new(
+        unit,
+        unit.trace.insts.first().map_or(0, |inst| inst.pc),
+        "optimization",
+    );
+    let scope_access = scope
+        .and_then(Proof::scope_frame)
+        .map(|frame| frame.access.as_slice());
+    let scope_writes = scope.map_or(&[][..], Proof::scoped_gpr_writes);
+    if unit.trace.insts.is_empty() {
+        return Err(Reject::Empty);
+    }
+    let insts = &unit.trace.insts;
+    let (at, mut assumed) = assume(unit, at, pending_wait)?;
+    let at = &at;
+    let accesses = resident.map(|_| facts::accesses(unit, facts));
+    let no_frame = scope_access.is_some() || resident.is_some_and(|r| (r.refused)(u32::MAX));
+    let (offsets, frame, cells, escaped) = if no_frame {
+        frameless(unit)
+    } else {
+        frame_layout(unit, at, &mut assumed, accesses.as_deref())?
     };
     let non_frame_store = |i: usize| {
         accesses.as_ref().is_some_and(|uses| {
@@ -420,19 +593,7 @@ fn build_trace(
         facts
     };
     let write_through = !cells.is_empty() && (escaped || !layout_facts.frame_private());
-    let mut arrivals = vec![Vec::new(); unit.trace.len()];
-    for (from, ins) in unit.trace.insts.iter().enumerate() {
-        let fall = match ins.next {
-            Next::Edge(e) => Some(e),
-            Next::Fall => Some(Edge::Internal(from + 1)),
-            Next::Dynamic => None,
-        };
-        for e in [fall, ins.taken].into_iter().flatten() {
-            if let Edge::Internal(to) = e {
-                arrivals[to].push(from);
-            }
-        }
-    }
+    let arrivals = arrivals(unit);
     let mut complete = Vec::new();
     if let Some(accesses) = &accesses {
         for (i, from) in arrivals.iter().enumerate() {
@@ -490,28 +651,14 @@ fn build_trace(
         func.push(entry_block, Op::Constant(Type::I32, 0)).unwrap(),
         func.push(entry_block, Op::Constant(Type::V128, 0)).unwrap(),
     ];
-    let fixed: Vec<Source> = (0..8)
-        .map(Source::Reg)
-        .chain([Source::Eflags])
-        .chain((0..8).map(Source::Xmm))
-        .chain((0..8).map(Source::Mmx))
-        .collect();
-    // Registers and EFLAGS, live ones as parameters of `block`.
-    let registers = |func: &mut Func, block: Block, live: &live::Set| -> Vec<Value> {
-        fixed
-            .iter()
-            .map(|s| match *s {
-                Source::Reg(r) if !live.reg(usize::from(r)) => unused[0],
-                Source::Xmm(r) if !live.reg(8 + usize::from(r)) => unused[1],
-                Source::Mmx(r) if !live.reg(16 + usize::from(r)) => unused[1],
-                _ => func.param(block, s.ty()),
-            })
-            .collect()
+    let shapes = Shapes {
+        unused,
+        assumed: &assumed,
+        cells: &cells,
+        held: &held,
     };
-    let params = registers(&mut func, entry_block, &live.entry[0]);
-    let mut entry_sources: Vec<Source> = fixed
-        .iter()
-        .copied()
+    let params = shapes.registers(&mut func, entry_block, &live.entry[0]);
+    let mut entry_sources: Vec<Source> = registers()
         .filter(|s| match *s {
             Source::Reg(r) => live.entry[0].reg(usize::from(r)),
             Source::Xmm(r) => live.entry[0].reg(8 + usize::from(r)),
@@ -605,92 +752,15 @@ fn build_trace(
         dirty: Default::default(),
         frame: entry_frame,
     };
-    let states: Vec<State> = models
+    let states = models
         .iter()
         .enumerate()
         .map(|(i, model)| {
             let block = func.block(None);
-            func.blocks[block.0 as usize]
-                .pcs
-                .push(unit.trace.insts[i].pc);
-            let params = registers(&mut func, block, &live.entry[i]);
-            let x87 = std::array::from_fn(|s| {
-                (assumed.x87 && model.valid >> s & 1 != 0).then(|| func.param(block, Type::F64))
-            });
-            // A cell holding a binary64 the x87 stored on some arrival is
-            // held as F64; where the x87 stored it on every arrival, the
-            // value also serves float reads without a check.
-            let float = |offset: i32| cells[&offset] == 8 && model.stored.contains(&offset);
-            let frame: BTreeMap<i32, Value> = cells
-                .iter()
-                .filter(|&(offset, _)| held[i].contains(offset))
-                .map(|(&offset, &width)| {
-                    let ty = if float(offset) {
-                        Type::F64
-                    } else {
-                        Source::Frame { offset, width }.ty()
-                    };
-                    (offset, func.param(block, ty))
-                })
-                .collect();
-            let floats = model
-                .floats
-                .iter()
-                .map(|&p| match frame.get(&p) {
-                    Some(&cell) if float(p) => (p, cell),
-                    _ => (p, func.param(block, Type::F64)),
-                })
-                .collect();
-            let ip = Location::At(func.param(block, Type::I32));
-            let opcode = Location::At(func.param(block, Type::I32));
-            let c1 = match model.c1 {
-                model::C1::Constant(c) => Some(Location::Constant(u64::from(c))),
-                model::C1::Round(op, single) => Some(Location::Recipe(Recipe::C1 {
-                    op,
-                    single,
-                    a: func.param(block, Type::F64),
-                    b: func.param(block, Type::F64),
-                })),
-                model::C1::Value => Some(Location::At(func.param(block, Type::I32))),
-            };
-            let x87_cc = if model.has_cc {
-                match c1 {
-                    Some(Location::At(v)) => Some(v),
-                    _ => unreachable!("has_cc forces C1::Value"),
-                }
-            } else {
-                None
-            };
-            let mmx_meta = if !assumed.mmx {
-                unused[0]
-            } else if model.mmx_meta.1 == u32::MAX {
-                func.push(block, Op::Constant(Type::I32, u128::from(model.mmx_meta.0)))
-                    .unwrap()
-            } else {
-                func.param(block, Type::I32)
-            };
-            Ok(State {
-                regs: params[..8].try_into().unwrap(),
-                flags: params[8],
-                xmm: params[9..17].try_into().unwrap(),
-                mmx: params[17..25].try_into().unwrap(),
-                mmx_meta,
-                mmx_meta_bits: model.mmx_meta,
-                x87,
-                frame,
-                floats,
-                dirty: (*model.dirty).clone(),
-                top: model.top,
-                control: model.control.ok_or(Reject::Mode(i))?,
-                c1,
-                x87_cc,
-                x87_last_cmp: None,
-                ax_x87_cmp: None,
-                ip,
-                opcode,
-            })
+            func.blocks[block.0 as usize].pcs.push(insts[i].pc);
+            shapes.state(&mut func, block, (i, model), &live.entry[i])
         })
-        .collect::<Result<_, Reject>>()?;
+        .collect::<Result<Vec<_>, _>>()?;
     func.head_exit = unit.trace.returns_at_head().then_some(Block(1));
     func.calls = insts
         .iter()
@@ -738,12 +808,13 @@ fn build_trace(
             charge: 0,
         }),
     );
-    // The region start in effect when each translated instruction ends.
-    let mut store_regions = BTreeMap::new();
-    let mut frame_guards = std::collections::BTreeSet::new();
-    let mut regions: Vec<Option<RecordId>> = vec![None; unit.trace.len()];
-    let mut last_cmps: Vec<Option<(Value, Value, bool, u8)>> = vec![None; unit.trace.len()];
-    let mut ax_cmps: Vec<Option<(Value, Value, bool, u8)>> = vec![None; unit.trace.len()];
+    let mut regions = Regions {
+        entry,
+        store_regions: BTreeMap::new(),
+        frame_guards: std::collections::BTreeSet::new(),
+        ends: vec![None; unit.trace.len()],
+        cmps: vec![(None, None); unit.trace.len()],
+    };
     for (i, state) in states.into_iter().enumerate() {
         if !model_reachable[i] {
             continue;
@@ -751,107 +822,14 @@ fn build_trace(
         f.index = i;
         f.block = Block(i as u32 + 1);
         f.state = state;
-        let inst = unit.trace.insts[i];
-        // A head by the IR's definition: arrivals from later instructions
-        // (loops), edges that adjust the countdown, or arrivals from
-        // different regions. Other merges continue the region their arrivals
-        // share.
-        let from = &arrivals[i];
-        let mut region = from.first().and_then(|&p| regions[p]);
-        if unit.trace.head(i)
-            || from.iter().any(|&p| unit.trace.net(p, i) != 0)
-            || from
-                .iter()
-                .any(|&p| regions[p].is_none() || regions[p] != region)
-        {
-            if f.state.c1.is_none() {
-                return Err(Reject::StaticX87(i));
-            }
-            let record = f.record(inst.pc, unit.trace.owed(i), Start::Entry(i));
-            f.func.blocks[i + 1].head = Some(Head { record });
-            region = Some(record);
-        } else if let &[p] = from.as_slice()
-            && p < i
-        {
-            // Single dominating straight-line predecessor in the same region:
-            // preserve compare / `fnstsw ax` provenance for `fcom+fnstsw+sahf` folding.
-            f.state.x87_last_cmp = last_cmps[p];
-            f.state.ax_x87_cmp = ax_cmps[p];
-        }
-        f.instruction()?;
-        if let Some((width, addr, value)) = f.pending_store.take() {
-            // An inlined call's push resumes at its callee, not its return.
-            let resume = match inst.op {
-                decode::Op::Call(target) => target,
-                _ => inst.next_pc,
-            };
-            let after = f.record(resume, unit.trace.unused(i), Start::After(i));
-            let r = &mut f.func.records[after.0 as usize];
-            if unit.trace.observe_out[i] == crate::translate::front::flags::FlagSet::NONE {
-                r.eflags = None;
-            }
-            if !metadata_live(unit, i + 1) {
-                if let Some(x87) = &mut r.x87 {
-                    x87.c1 = None;
-                    x87.ip = None;
-                    x87.opcode = None;
-                }
-            } else if f.state.c1.is_none() {
-                return Err(Reject::StaticX87(i));
-            }
-            f.stores.insert(after, i);
-            if resident.is_some() {
-                store_regions.insert(after, region.unwrap_or(entry));
-                if write_through && non_frame_store(i) {
-                    frame_guards.insert(after);
-                }
-            }
-            region = Some(after);
-            f.func.push(
-                f.block,
-                Op::Store {
-                    width,
-                    addr,
-                    value,
-                    after,
-                    checked: f.checked.is_some_and(|checked| checked(inst.pc)),
-                    pc: inst.pc,
-                    scope: scope_access.and_then(|access| access[i]),
-                },
-            );
-        }
+        let guarded = resident.is_some() && write_through && non_frame_store(i);
+        f.translate(&arrivals[i], &mut regions, guarded)?;
         if let Some(&mask) = scope_writes.get(i)
             && mask != 0
         {
             f.func.push(f.block, Op::ScopeWritten(mask));
         }
-        let fall = match inst.next {
-            Next::Fall => Edge::Internal(i + 1),
-            Next::Edge(edge) => edge,
-            Next::Dynamic => return Err(Reject::Dynamic(i)),
-        };
-        let end = if let decode::Op::Jcc(Cc::Flags(cond), _) = inst.op {
-            let taken_edge = inst.taken.expect("trace resolves branches");
-            match model_branch[i] {
-                Some(true) => End::Jump(f.target(taken_edge)?),
-                Some(false) => End::Jump(f.target(fall)?),
-                None => {
-                    let cond = f.value(Op::Test {
-                        flags: f.state.flags,
-                        cond,
-                    });
-                    let taken = f.target(taken_edge)?;
-                    let fall = f.target(fall)?;
-                    End::Branch { cond, taken, fall }
-                }
-            }
-        } else {
-            End::Jump(f.target(fall)?)
-        };
-        f.func.end(f.block, end);
-        regions[i] = region;
-        last_cmps[i] = f.state.x87_last_cmp;
-        ax_cmps[i] = f.state.ax_x87_cmp;
+        f.end(model_branch[i])?;
     }
     let mut frame_reads = BTreeMap::<u32, Vec<(i32, u8)>>::new();
     if write_through && let Some(accesses) = &accesses {
@@ -869,9 +847,9 @@ fn build_trace(
     let mut resident = resident.map(|r| passes::Resident {
         refused: r.refused,
         refused_domain: r.refused_domain,
-        regions: &store_regions,
+        regions: &regions.store_regions,
         frame_reads: &frame_reads,
-        frame_guards: &frame_guards,
+        frame_guards: &regions.frame_guards,
         frame_range: frame.last().map(|&last| (bias, last + 1)),
         plain_sites: &mut plain_sites,
     });
@@ -898,6 +876,118 @@ fn build_trace(
 }
 
 impl Front<'_> {
+    /// Translates the instruction at `index`, which `from` lead to. A
+    /// `guarded` store may overlap frame cells.
+    fn translate(
+        &mut self,
+        from: &[usize],
+        regions: &mut Regions,
+        guarded: bool,
+    ) -> Result<(), Reject> {
+        let i = self.index;
+        let inst = self.unit.trace.insts[i];
+        // A head by the IR's definition: arrivals from later instructions
+        // (loops), edges that adjust the countdown, or arrivals from
+        // different regions. Other merges continue the region their arrivals
+        // share.
+        let mut region = from.first().and_then(|&p| regions.ends[p]);
+        if self.unit.trace.head(i)
+            || from.iter().any(|&p| self.unit.trace.net(p, i) != 0)
+            || from
+                .iter()
+                .any(|&p| regions.ends[p].is_none() || regions.ends[p] != region)
+        {
+            if self.state.c1.is_none() {
+                return Err(Reject::StaticX87(i));
+            }
+            let record = self.record(inst.pc, self.unit.trace.owed(i), Start::Entry(i));
+            self.func.blocks[i + 1].head = Some(Head { record });
+            region = Some(record);
+        } else if let &[p] = from
+            && p < i
+        {
+            // Single dominating straight-line predecessor in the same region:
+            // preserve compare / `fnstsw ax` provenance for `fcom+fnstsw+sahf` folding.
+            self.state.x87_last_cmp = regions.cmps[p].0;
+            self.state.ax_x87_cmp = regions.cmps[p].1;
+        }
+        self.instruction()?;
+        if let Some((width, addr, value)) = self.pending_store.take() {
+            // An inlined call's push resumes at its callee, not its return.
+            let resume = match inst.op {
+                decode::Op::Call(target) => target,
+                _ => inst.next_pc,
+            };
+            let after = self.record(resume, self.unit.trace.unused(i), Start::After(i));
+            let r = &mut self.func.records[after.0 as usize];
+            if self.unit.trace.observe_out[i] == crate::translate::front::flags::FlagSet::NONE {
+                r.eflags = None;
+            }
+            if !metadata_live(self.unit, i + 1) {
+                if let Some(x87) = &mut r.x87 {
+                    x87.c1 = None;
+                    x87.ip = None;
+                    x87.opcode = None;
+                }
+            } else if self.state.c1.is_none() {
+                return Err(Reject::StaticX87(i));
+            }
+            self.stores.insert(after, i);
+            regions
+                .store_regions
+                .insert(after, region.unwrap_or(regions.entry));
+            if guarded {
+                regions.frame_guards.insert(after);
+            }
+            region = Some(after);
+            self.func.push(
+                self.block,
+                Op::Store {
+                    width,
+                    addr,
+                    value,
+                    after,
+                    checked: self.checked.is_some_and(|checked| checked(inst.pc)),
+                    pc: inst.pc,
+                    scope: self.scope_access.and_then(|access| access[i]),
+                },
+            );
+        }
+        regions.ends[i] = region;
+        regions.cmps[i] = (self.state.x87_last_cmp, self.state.ax_x87_cmp);
+        Ok(())
+    }
+    /// Ends the block of the instruction at `index`, whose branch may be
+    /// known to go one way.
+    fn end(&mut self, taken: Option<bool>) -> Result<(), Reject> {
+        let i = self.index;
+        let inst = self.unit.trace.insts[i];
+        let fall = match inst.next {
+            Next::Fall => Edge::Internal(i + 1),
+            Next::Edge(edge) => edge,
+            Next::Dynamic => return Err(Reject::Dynamic(i)),
+        };
+        let end = if let decode::Op::Jcc(Cc::Flags(cond), _) = inst.op {
+            let taken_edge = inst.taken.expect("trace resolves branches");
+            match taken {
+                Some(true) => End::Jump(self.target(taken_edge)?),
+                Some(false) => End::Jump(self.target(fall)?),
+                None => {
+                    let cond = self.value(Op::Test {
+                        flags: self.state.flags,
+                        cond,
+                    });
+                    let taken = self.target(taken_edge)?;
+                    let fall = self.target(fall)?;
+                    End::Branch { cond, taken, fall }
+                }
+            }
+        } else {
+            End::Jump(self.target(fall)?)
+        };
+        self.func.end(self.block, end);
+        Ok(())
+    }
     fn value(&mut self, op: Op) -> Value {
         self.func.push(self.block, op).unwrap()
     }
