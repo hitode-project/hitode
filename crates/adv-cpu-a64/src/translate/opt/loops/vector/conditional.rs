@@ -310,6 +310,31 @@ pub(super) fn recognize(
     if walk.tests.is_empty() {
         return None;
     }
+    // Every arm publishes the registers. The next iteration computes the
+    // flag recipes again, unless an arm hands on what it received.
+    if lp.flag_carried.iter().any(|&(param, returned)| {
+        walk.arms.iter().any(|arm| {
+            let value = arm.value(returned);
+            value != param && lp.flag_carried.iter().any(|&(p, _)| p == value)
+                || value == param && returned != param
+        })
+    }) {
+        return None;
+    }
+    // Two iterations of a stream fill one vector, or each qword of up to
+    // four has a vector of its own.
+    if groups.iter().any(|group| {
+        let s = group[0].1;
+        let covered = |&(_, s): &(usize, Stream)| lp.covering_read(s).is_some();
+        !s.write()
+            && s.stride != 0
+            && !group.iter().all(covered)
+            && (s.width != 8
+                || group.len() > 4
+                || s.stride.unsigned_abs() != 8 * group.len() as u32)
+    }) {
+        return None;
+    }
     let first = walk.arms.iter().find_map(|arm| arm.store)?;
     if first.stride.unsigned_abs() != 8
         || walk
@@ -466,7 +491,6 @@ pub(super) fn recognize(
         name: "conditional",
         lanes: 2,
         inputs,
-        published: Vec::new(),
         conditional: true,
         body: Box::new(Cases {
             tests,

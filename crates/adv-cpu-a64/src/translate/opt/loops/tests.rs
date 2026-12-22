@@ -122,7 +122,6 @@ impl LoopKernel for TestKernel {
             name: "test",
             lanes: 16,
             inputs: vec![],
-            published: vec![],
             conditional: false,
             body: Box::new(Self),
         })

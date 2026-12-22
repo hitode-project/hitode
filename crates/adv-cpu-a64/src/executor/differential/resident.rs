@@ -2921,6 +2921,57 @@ fn vector_indexed_streams_stop_at_a_protected_page() {
     }
 }
 
+// spec: A64-OPT-10
+#[test]
+fn vector_conditional_loads_need_contiguous_qwords() {
+    let mut data = vector_data(0x3a5c);
+    for (i, mask) in data[0x800..].chunks_exact_mut(4).enumerate() {
+        mask.copy_from_slice(&(i as u32 & 1).to_le_bytes());
+    }
+    // A separate dword mask, one qword of two, a dword of a wider row, and
+    // a load that never moves.
+    for form in 0..4 {
+        let image = Image::loop_body(|a, head, _| {
+            let mut skip = a.create_label();
+            match form {
+                0 => {
+                    a.mov(eax, dword_ptr(ebx + ecx * 4)).unwrap();
+                    a.movq(mm0, qword_ptr(esi + ecx * 8)).unwrap();
+                }
+                1 => {
+                    a.mov(eax, dword_ptr(esi + ecx * 8)).unwrap();
+                    a.movq(mm0, qword_ptr(esi + ecx * 8)).unwrap();
+                    a.lea(esi, dword_ptr(esi + 8)).unwrap();
+                }
+                2 => {
+                    a.mov(eax, dword_ptr(ebx + ecx * 8)).unwrap();
+                    a.movq(mm0, qword_ptr(esi + ecx * 8)).unwrap();
+                }
+                _ => {
+                    a.mov(eax, dword_ptr(ebx)).unwrap();
+                    a.movq(mm0, qword_ptr(esi + ecx * 8)).unwrap();
+                }
+            }
+            a.and(eax, 1).unwrap();
+            a.test(eax, eax).unwrap();
+            a.je(skip).unwrap();
+            a.movq(qword_ptr(edi + ecx * 8), mm0).unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.inc(ecx).unwrap();
+            a.cmp(ecx, edx).unwrap();
+            a.jb(head).unwrap();
+        });
+        let mut cpu = initial(0);
+        cpu.regs[2] = 120;
+        cpu.regs[3] = DATA + 0x804;
+        let mut trial = Trial::new(&image, &cpu, format!("conditional load {form}"), &[], |m| {
+            m.write(DATA, &data).unwrap();
+        });
+        assert!(trial.try_install_at(cpu));
+        assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+    }
+}
+
 // spec: A64-OPT-5, A64-MEM-13
 #[cfg(native)]
 #[test]
@@ -2987,6 +3038,104 @@ fn a_load_never_passes_a_store_through_another_view_of_its_file() {
             },
         );
         assert!(trial.try_install_at(cpu));
+        assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+    }
+}
+
+// spec: A64-OPT-10, A64-OPT-6
+#[test]
+fn a_float_strip_leaves_exact_state_where_validation_fails() {
+    for form in 0..4 {
+        let image = Image::loop_body(|a, head, _| {
+            a.fld(dword_ptr(esi)).unwrap();
+            a.fmul_2(st0, st2).unwrap();
+            a.fadd_2(st0, st1).unwrap();
+            a.fstp(dword_ptr(edi)).unwrap();
+            if form != 0 {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+            }
+            if form == 2 {
+                a.add(eax, edx).unwrap();
+            }
+            if form == 3 {
+                a.xor(eax, edx).unwrap();
+            }
+            a.lea(esi, dword_ptr(esi + 4)).unwrap();
+            a.lea(edi, dword_ptr(edi + 4)).unwrap();
+            latch(a, head);
+            a.fldz().unwrap();
+            a.fstp(st0).unwrap();
+        });
+        let per_iteration = if form < 2 { 8 + form } else { 10 };
+        for bad in [8, 9, 12, 21] {
+            // Stop at each instruction of the refused iteration and the next.
+            let start = u64::from(bad * per_iteration);
+            for fuel in start..start + 2 * u64::from(per_iteration) {
+                let mut cpu = initial(40);
+                cpu.regs[2] = 0x9000_0000;
+                cpu.x87.control = 0x003f;
+                cpu.x87.status = 0x20;
+                for x in [1.25, 0.5] {
+                    cpu.x87.push(adv_cpu_core::floating::fast::extended(x));
+                }
+                let context = format!("float strip {form}, denormal at {bad}, fuel {fuel}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    for i in 0..40u32 {
+                        let x = if i == bad {
+                            1
+                        } else {
+                            (1.25 + i as f32).to_bits()
+                        };
+                        m.write(DATA + i * 4, &x.to_le_bytes()).unwrap();
+                    }
+                });
+                assert!(trial.try_install_at(cpu));
+                assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
+                for cpu in [&mut trial.live.state, &mut trial.reference.state] {
+                    cpu.settle_flags();
+                }
+                let (live, reference) = (&trial.live.state, &trial.reference.state);
+                let context = &trial.context;
+                assert_eq!(live.regs, reference.regs, "{context}");
+                assert_eq!(live.eflags, reference.eflags, "{context}");
+                assert_eq!(live.x87.status, reference.x87.status, "{context}");
+                assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+                if form < 2 {
+                    assert!(trial.live.native.as_ref().unwrap().vector_strips() > 0);
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_mmx_copies_compute_a_clamped_carry() {
+    for (form, signed) in [(0, false), (1, false), (0, true), (1, true)] {
+        let image = Image::loop_body(|a, head, _| {
+            a.movq(mm0, qword_ptr(esi)).unwrap();
+            a.movd(eax, mm0).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            match (form, signed) {
+                (0, false) => a.cmovb(eax, ebx),
+                (_, false) => a.cmova(eax, ebx),
+                (0, true) => a.cmovl(eax, ebx),
+                _ => a.cmovg(eax, ebx),
+            }
+            .unwrap();
+            a.add(eax, edx).unwrap();
+            a.movq(qword_ptr(edi), mm0).unwrap();
+            a.lea(esi, dword_ptr(esi + 8)).unwrap();
+            a.lea(edi, dword_ptr(edi + 8)).unwrap();
+            latch(a, head);
+        });
+        let mut cpu = initial(53);
+        cpu.regs[2] = 0x9000_0000;
+        cpu.regs[3] = 0x4000_0000;
+        let mut trial = Trial::new(&image, &cpu, format!("clamp {form} {signed}"), &[], |m| {
+            m.write(DATA, &vector_data(99)).unwrap();
+        });
+        vector_install(&mut trial, cpu, 2);
         assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
     }
 }

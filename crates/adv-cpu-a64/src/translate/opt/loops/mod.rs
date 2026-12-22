@@ -170,18 +170,6 @@ impl Loop {
         addr.stride(|v| advance(defs, &self.blocks, &self.ivs, &self.carried, v))
     }
 
-    /// What the last completed iteration passed to its head, from the head's
-    /// own values, unless it was computed anew in that iteration.
-    fn passed(&self, defs: &Defs, arg: Value) -> Option<Affine> {
-        let mut value = defs.affine(arg);
-        if let Some(iv) = self.ivs.iter().find(|iv| iv.base == value.base) {
-            value.offset = value.offset.wrapping_sub(iv.stride as u32);
-        } else if !defs.invariant(&self.blocks, value.base) {
-            return None;
-        }
-        Some(value)
-    }
-
     fn covering_read(&self, narrow: Stream) -> Option<(Value, u32)> {
         if narrow.width != 4 || narrow.write() || narrow.stride == 0 {
             return None;
@@ -654,8 +642,6 @@ pub(super) struct Plan {
     pub name: &'static str,
     pub lanes: u8,
     pub inputs: Vec<Value>,
-    /// Flag recipe operands of the head that the epilogue writes.
-    pub published: Vec<Value>,
     pub conditional: bool,
     pub body: Box<dyn BatchBody>,
 }
@@ -684,7 +670,6 @@ pub(super) struct Batch {
     pub alignments: Vec<Address>,
     pub crossings: Vec<Stream>,
     pub prefix_charge: u64,
-    pub recovery: Vec<(Value, Affine)>,
 }
 
 impl Batch {
@@ -699,7 +684,6 @@ impl Batch {
             .ivs
             .iter()
             .map(|iv| iv.base)
-            .chain(self.recovery.iter().map(|(_, a)| a.base))
             .chain(self.loop_.trip.bound)
             .chain(self.spans.iter().flat_map(|s| s.start.values()))
             .chain(self.frame.iter().map(|f| f.start.base))
@@ -777,16 +761,6 @@ impl Batch {
         }
 
         let defs = Defs::new(func);
-        let mut recovery = Vec::new();
-        for &(param, arg) in &loop_.flag_carried {
-            if param == arg || plan.published.contains(&param) {
-                continue;
-            }
-            if func.ty(param) != Type::I32 {
-                return None;
-            }
-            recovery.push((param, loop_.passed(&defs, arg)?));
-        }
         let mut frame = Vec::new();
         let mut alignments = Vec::new();
         let mut crossings = Vec::new();
@@ -856,7 +830,6 @@ impl Batch {
             alignments,
             crossings,
             prefix_charge,
-            recovery,
         })
     }
 }

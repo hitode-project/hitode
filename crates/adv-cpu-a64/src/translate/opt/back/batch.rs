@@ -40,8 +40,7 @@ impl BatchEmitter<'_, '_> {
     }
 
     /// Lazily allocates a mid-strip bail target (`A64-TR-9` / `A64-OPT-10`):
-    /// charges only completed strips `X3 - X4`, publishes recovery operands
-    /// when at least one strip ran, and falls into `scalar` so the failing
+    /// charges only completed strips `X3 - X4` and falls into `scalar` so the failing
     /// strip executes in exact guest order.
     pub fn bail(&mut self) -> Label {
         if let Some(label) = self.bail {
@@ -84,26 +83,17 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn publish(&mut self, value: Value, lane: u32, ty: Type, from: VReg) {
+        let loc = self.emitter.locations[value.0 as usize];
         if ty == Type::I32 {
-            self.publish_element(value, 2, lane * 2, from);
+            let out = self.emitter.rd(value);
+            self.asm().emit(vumov(2, out, from, lane * 2));
+            self.emitter.copy(loc, Host::Register(out), ty);
         } else {
-            let loc = self.emitter.locations[value.0 as usize];
             let out = self.emitter.vd(value);
             self.asm().emit(vumov(3, T, from, lane));
             self.asm().emit(super::fmov_to_v(X, out, T));
             self.emitter.copy(loc, Host::Vector(out), ty);
         }
-    }
-
-    /// Writes one zero-extended element of `1 << log` bytes.
-    pub fn publish_element(&mut self, value: Value, log: u32, index: u32, from: VReg) {
-        let out = self.emitter.rd(value);
-        self.asm().emit(vumov(log, out, from, index));
-        self.emitter.copy(
-            self.emitter.locations[value.0 as usize],
-            Host::Register(out),
-            Type::I32,
-        );
     }
 
     pub fn update(&mut self, value: Value, keep: u32, set: u32) {
@@ -354,18 +344,6 @@ impl Emitter<'_> {
                 T,
             );
         }
-        let recovery_start = self.asm.offset();
-        // Publish the last logical latch's recovery operands once per strip.
-        for &(param, value) in &batch.recovery {
-            let dst = self.rd(param);
-            self.batch_address(value, dst, U);
-            self.copy(
-                self.locations[param.0 as usize],
-                Host::Register(dst),
-                Type::I32,
-            );
-        }
-        let words = words + self.words_since(recovery_start);
         self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
         self.asm.b(entry);
 
@@ -412,15 +390,6 @@ impl Emitter<'_> {
             }
             self.imm(T, charge);
             self.asm.emit(mul(X, X5, X3, T));
-            for &(param, value) in &batch.recovery {
-                let dst = self.rd(param);
-                self.batch_address(value, dst, U);
-                self.copy(
-                    self.locations[param.0 as usize],
-                    Host::Register(dst),
-                    Type::I32,
-                );
-            }
             self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
             self.asm.b(scalar);
         }
