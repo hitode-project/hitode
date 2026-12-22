@@ -2109,6 +2109,48 @@ fn j1_x87_run_admits_sahf_and_guards_once_until_control_changes() {
     }
 }
 
+/// A count known to be small leaves no trace of the block loop, and one
+/// that may be larger, or that something else may have written, keeps it.
+// spec: A64-TR-10, A64-TR-11
+#[test]
+fn repeats_known_to_be_short_emit_only_the_element_loop() {
+    type Build = fn(&mut CodeAssembler);
+    let words = |count: Build, repeat: Build| {
+        let work = j1_unit(&bytes(|a| {
+            count(a);
+            a.mov(eax, edx).unwrap();
+            repeat(a);
+        }));
+        work.words().len()
+    };
+    let repeats: [Build; 5] = [
+        |a| a.rep().movsb().unwrap(),
+        |a| a.rep().movsd().unwrap(),
+        |a| a.rep().stosb().unwrap(),
+        |a| a.repne().scasb().unwrap(),
+        |a| a.repe().cmpsd().unwrap(),
+    ];
+    for repeat in repeats {
+        let tail = words(|a| a.and(ecx, 3).unwrap(), repeat);
+        let constant = words(|a| a.mov(ecx, 7).unwrap(), repeat);
+        let pushed = |a: &mut CodeAssembler| {
+            a.push(5).unwrap();
+            a.pop(ecx).unwrap();
+        };
+        let unknown = words(|a| a.mov(ecx, ebx).unwrap(), repeat);
+        let large = words(|a| a.mov(ecx, 32).unwrap(), repeat);
+        let rewritten = |a: &mut CodeAssembler| {
+            a.and(ecx, 3).unwrap();
+            a.add(ecx, ebx).unwrap();
+        };
+        assert!(tail + 40 < unknown, "{tail} {unknown}");
+        assert!(constant + 40 < unknown);
+        assert!(words(pushed, repeat) + 40 < unknown);
+        assert!(large + 4 > unknown);
+        assert!(words(rewritten, repeat) + 4 > unknown);
+    }
+}
+
 // spec: A64F-FP-3, A64F-FP-7
 #[test]
 fn phase4_pc64_specializes_wide_round_and_admits_delphi_0x1332() {

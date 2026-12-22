@@ -26,6 +26,7 @@
 //! SCAS and CMPS run one element, then skip those that do not end them the
 //! same way (A64-TR-11).
 
+use crate::translate::front::decode::{Alu, Op, Src};
 use crate::translate::front::forms::{Rep, StringKind as Kind, Strings};
 #[cfg(test)]
 use crate::translate::front::plans::strings as plan;
@@ -107,8 +108,20 @@ impl Translator<'_> {
             // No guest page has this index: the first element checks both pointers.
             self.emit_all(&[movz(W, X13, 0xffff, 16), movz(W, X14, 0xffff, 16)]);
         }
-        let bulk = (rep && op.kind != Kind::Lods && !op.word && !op.fs && !self.checking)
-            .then(|| self.asm.label());
+        let scan = matches!(op.kind, Kind::Scas | Kind::Cmps);
+        // The elements from which blocks pay, as a power of two.
+        let least = if scan {
+            SCAN_LOG.min(BULK_LOG - log)
+        } else {
+            BULK_LOG - log
+        };
+        let bulk = (rep
+            && op.kind != Kind::Lods
+            && !op.word
+            && !op.fs
+            && !self.checking
+            && self.count_bound().is_none_or(|most| most >> least != 0))
+        .then(|| self.asm.label());
         // One element. A repeat counts it, and leaves if it ends a compare.
         let element = |t: &mut Self| {
             let mut from = esi;
@@ -202,18 +215,14 @@ impl Translator<'_> {
             }
             left
         };
-        let scan = matches!(op.kind, Kind::Scas | Kind::Cmps);
         if let Some(bulk) = bulk {
-            let least = if scan {
+            if scan {
                 // Many compares end at their first element, which runs
                 // before anything a longer one needs.
                 element(self);
                 self.string_count_branch(op.word, ecx, finish);
                 self.asm.cbz(X, false, X9, exhausted);
-                SCAN_LOG.min(BULK_LOG - log)
-            } else {
-                BULK_LOG - log
-            };
+            }
             self.emit(lsr_imm(W, X16, ecx, least));
             self.asm.cbz(W, true, X16, bulk);
         }
@@ -281,6 +290,32 @@ impl Translator<'_> {
         self.asm.bind(done);
         self.vector.cpu = false;
         self.state = State::CANONICAL;
+    }
+
+    /// The most elements the repeat at hand can have, where the instructions
+    /// just before it tell. Compilers follow a dword copy with `and ecx, 3`
+    /// and a byte copy, which then needs no block loop. It only selects code,
+    /// so an entry between those instructions stays correct.
+    fn count_bound(&self) -> Option<u32> {
+        let before = &self.trace.insts[..self.index];
+        for (at, inst) in before.iter().enumerate().rev() {
+            match inst.op {
+                Op::Mov(Src::Reg(ECX), Src::Imm(count))
+                | Op::Alu(Alu::And, Src::Reg(ECX), Src::Imm(count)) => return Some(count),
+                Op::Pop(ECX) => {
+                    return match before[..at].last()?.op {
+                        Op::Push(Src::Imm(count)) => Some(count),
+                        _ => None,
+                    };
+                }
+                Op::Nop | Op::Direction(_) | Op::Push(_) => {}
+                Op::Mov(Src::Reg(reg), _) | Op::Alu(_, Src::Reg(reg), _) | Op::Lea(reg, _)
+                    if reg != ECX => {}
+                Op::Mov(Src::Mem(_), _) => {}
+                _ => return None,
+            }
+        }
+        None
     }
 
     /// Moves whole blocks forward, then leaves for `latch`, or for `top` when
