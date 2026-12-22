@@ -985,6 +985,10 @@ pub enum Logic {
     Orr = 2,
     Eor = 4,
     Bsl = 5,
+    /// Inserts vn where vm is set.
+    Bit = 6,
+    /// Inserts vn where vm is clear.
+    Bif = 7,
 }
 
 /// `<op> vd, vn, vm` over 8 or 16 bytes.
@@ -2157,6 +2161,14 @@ mod tests {
             (
                 vlogic(Logic::Bsl, true, v(0), v(1), v(2)),
                 "bsl v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bit, true, v(0), v(1), v(2)),
+                "bit v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bif, true, v(0), v(1), v(2)),
+                "bif v0.16b, v1.16b, v2.16b",
             ),
             (vmov(false, v(9), v(8)), "mov v9.8b, v8.8b"),
             (

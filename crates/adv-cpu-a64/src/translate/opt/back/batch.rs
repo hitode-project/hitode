@@ -10,7 +10,7 @@ use crate::translate::front::tags::ConditionCode as Cc;
 use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, and, orr, vumov};
+use crate::encode::{Shift, VMem, and, orr, vldr_reg, vstr_reg, vumov};
 use loops::vector::ClassPath;
 
 pub(super) struct ClassPrice {
@@ -127,9 +127,26 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn address(&mut self, addr: Address) -> Reg {
-        self.emitter.batch_address(addr, T, U);
+        let at = self.guest_address(addr);
         let view = self.emitter.data_view();
-        self.asm().emit(add_ext(X, T, view, T, Extend::Uxtw, 0));
+        self.asm().emit(add_ext(X, T, view, at, Extend::Uxtw, 0));
+        T
+    }
+
+    /// Moves one register to or from `addr`.
+    pub fn transfer(&mut self, addr: Address, size: VMem, reg: VReg, write: bool) {
+        let at = self.guest_address(addr);
+        let view = self.emitter.data_view();
+        let op = if write { vstr_reg } else { vldr_reg };
+        self.asm().emit(op(size, reg, view, at));
+    }
+
+    /// The low 32 bits of the returned register hold `addr`.
+    fn guest_address(&mut self, addr: Address) -> Reg {
+        if let (Some(base), None, 0) = (addr.base, addr.index, addr.offset) {
+            return self.emitter.batch_gp(base, T);
+        }
+        self.emitter.batch_address(addr, T, U);
         T
     }
 
@@ -316,7 +333,9 @@ impl Emitter<'_> {
         }
         self.asm.emit(sub_imm(X, X4, X4, 1, false));
         self.asm.cbz(X, true, X4, inner);
+        let words = self.words_since(inner_start);
         self.asm.bind(strips_done);
+        let epilogue_start = self.asm.offset();
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
@@ -326,7 +345,7 @@ impl Emitter<'_> {
             batch.plan.body.lower_epilogue(&mut emitter);
             bail = emitter.bail;
         }
-        let words = self.words_since(inner_start);
+        let epilogue = self.words_since(epilogue_start);
         let is_float = batch.plan.body.is_float();
         if is_float {
             // Count completed FP strips once per batch outside the inner loop
@@ -407,7 +426,7 @@ impl Emitter<'_> {
         self.reciprocal_division = false;
         // Include the bounded long-range search and the scalar tail transfer,
         // without charging the 2x unrolled body as preheader admission overhead.
-        let prefix = ((preheader_end - admission) / 4) as u32 + 3;
+        let prefix = ((preheader_end - admission) / 4) as u32 + 3 + epilogue;
         let words = unroll2_words.unwrap_or(words);
         let pages = pages.map_or(0, |_| {
             crate::policy::proved::SPAN_SEARCH_WORDS * batch.spans.len() as u32

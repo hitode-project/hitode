@@ -2925,8 +2925,8 @@ fn vector_indexed_streams_stop_at_a_protected_page() {
 #[test]
 fn vector_conditional_loads_need_contiguous_qwords() {
     let mut data = vector_data(0x3a5c);
-    for (i, mask) in data[0x800..].chunks_exact_mut(4).enumerate() {
-        mask.copy_from_slice(&(i as u32 & 1).to_le_bytes());
+    for at in (0x800..data.len()).step_by(4) {
+        data[at..at + 4].copy_from_slice(&(at as u32 >> 2 & 1).to_le_bytes());
     }
     // A separate dword mask, one qword of two, a dword of a wider row, and
     // a load that never moves.
