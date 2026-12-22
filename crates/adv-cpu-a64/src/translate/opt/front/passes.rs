@@ -10,6 +10,7 @@ use super::{
     disjoint_ranges, facts,
 };
 use crate::translate::front::flags::FlagSet;
+use crate::translate::opt::verify::{dominates, dominators};
 use adv_cpu_core::integer::{self, CF, OF};
 use adv_cpu_core::memory::PAGE_SIZE;
 pub(crate) use fp_range::{exact_integer_facts, exhaustive_budget_exceeded};
@@ -1865,39 +1866,6 @@ fn apply_aliases(func: &mut Func, alias: &[Value]) {
     }
 }
 
-fn dominators(func: &Func) -> Vec<Vec<u64>> {
-    let count = func.blocks.len();
-    let words = count.div_ceil(64);
-    let mut predecessors = vec![Vec::new(); count];
-    for (b, data) in func.blocks.iter().enumerate() {
-        for t in data.end.targets() {
-            predecessors[t.block.0 as usize].push(b);
-        }
-    }
-    let mut dom = vec![vec![u64::MAX; words]; count];
-    dom[0] = vec![0; words];
-    dom[0][0] = 1;
-    loop {
-        let mut changed = false;
-        for b in 1..count {
-            let mut set = vec![u64::MAX; words];
-            for &p in &predecessors[b] {
-                for (s, d) in set.iter_mut().zip(&dom[p]) {
-                    *s &= d;
-                }
-            }
-            set[b / 64] |= 1 << (b % 64);
-            if set != dom[b] {
-                dom[b] = set;
-                changed = true;
-            }
-        }
-        if !changed {
-            return dom;
-        }
-    }
-}
-
 /// Hoist unit-invariant `X87Load`s (from `Block(0)` values or invariant
 /// `FrameLoad`s) and direct `F64` frame loads out of loops into `Block(0)`,
 /// budgeting hoisted `F64` values against allocatable vector registers rather
@@ -1911,18 +1879,17 @@ fn hoist_frame_loads(
         return false;
     }
     let dom = dominators(func);
-    let has = |set: &[u64], b: usize| set[b / 64] >> (b % 64) & 1 != 0;
     let count = func.blocks.len();
     let mut every_iter = vec![false; count];
     let mut has_backedge = false;
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !has(&dom[latch], head) {
+            if !dominates(&dom, head, latch) {
                 continue;
             }
             has_backedge = true;
             for b in 0..count {
-                every_iter[b] |= has(&dom[b], head) && has(&dom[latch], b);
+                every_iter[b] |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
@@ -1935,7 +1902,7 @@ fn hoist_frame_loads(
         .enumerate()
         .filter_map(|(b, data)| matches!(data.end, End::Exit(_)).then_some(b))
         .collect();
-    let runs_on_entry = |b: usize| exits.iter().all(|&e| has(&dom[e], b));
+    let runs_on_entry = |b: usize| exits.iter().all(|&e| dominates(&dom, b, e));
 
     let insert_pos = func.blocks[0]
         .insts
@@ -2199,8 +2166,7 @@ fn hoist_frame_loads(
 /// loop head dominates them and they dominate one of its backedges.
 fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
     let count = func.blocks.len();
-    let has = |set: &[u64], b: usize| set[b / 64] >> (b % 64) & 1 != 0;
-    let dominators = dominators(func);
+    let dom = dominators(func);
     if resident {
         let mut required = Vec::new();
         let mut has_backedge = false;
@@ -2208,24 +2174,24 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
             let backedge = block
                 .end
                 .targets()
-                .any(|t| has(&dominators[b], t.block.0 as usize));
+                .any(|t| dominates(&dom, t.block.0 as usize, b));
             has_backedge |= backedge;
             if backedge || block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }
         return (0..count)
-            .map(|b| has_backedge && required.iter().all(|&end| has(&dominators[end], b)))
+            .map(|b| has_backedge && required.iter().all(|&end| dominates(&dom, b, end)))
             .collect();
     }
     let mut every = vec![false; count];
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !has(&dominators[latch], head) {
+            if !dominates(&dom, head, latch) {
                 continue;
             }
             for b in 0..count {
-                every[b] |= has(&dominators[b], head) && has(&dominators[latch], b);
+                every[b] |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
