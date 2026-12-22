@@ -562,22 +562,19 @@ fn propagate(func: &mut Func) -> bool {
         }
     }
     let mut changed = false;
-    for b in 1..func.blocks.len() {
-        for (p, &param) in func.blocks[b].params.iter().enumerate() {
-            let arrivals: Vec<Value> = func
-                .blocks
-                .iter()
-                .flat_map(|b| b.end.targets())
-                .filter(|t| t.block.0 as usize == b)
-                .map(|t| resolve(t.args[p], &alias))
-                .filter(|&v| v != param)
-                .collect();
-            if let Some(&first) = arrivals.first() {
-                let same = arrivals.iter().all(|&v| v == first);
-                if same {
-                    alias[param.0 as usize] = first;
-                    changed = true;
-                }
+    let mut arrivals = vec![Vec::new(); func.blocks.len()];
+    for target in func.blocks.iter().flat_map(|b| b.end.targets()) {
+        arrivals[target.block.0 as usize].push(target.args.as_slice());
+    }
+    for (block, arrivals) in func.blocks.iter().zip(&arrivals).skip(1) {
+        for (p, &param) in block.params.iter().enumerate() {
+            let arrivals = arrivals.iter().map(|args| resolve(args[p], &alias));
+            let mut others = arrivals.filter(|&v| v != param);
+            if let Some(first) = others.next()
+                && others.all(|v| v == first)
+            {
+                alias[param.0 as usize] = first;
+                changed = true;
             }
         }
     }
