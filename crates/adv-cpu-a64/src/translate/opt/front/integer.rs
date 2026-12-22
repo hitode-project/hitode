@@ -3,7 +3,7 @@ use super::{
     Src, Type, Value, decode,
 };
 use crate::translate::front::decode::{Alu, Narrow8or16, ShiftKind};
-use crate::translate::front::forms::Integer;
+use crate::translate::front::forms::{Count, Integer, Parts};
 use crate::translate::front::tags::Mnemonic;
 
 impl Front<'_> {
@@ -99,16 +99,46 @@ impl Front<'_> {
                 self.cmov(cc, Part::Reg(dst), part(src), 4)?;
             }
             D::Setcc(cc, dst) => self.setcc(cc, Part::Reg(dst))?,
-            D::Parts(p) if matches!(p.kind, Mnemonic::Adc | Mnemonic::Sbb) => self.binary(
-                if p.kind == Mnemonic::Adc {
-                    M::Adc
+            D::Parts(p) => self.parts(p)?,
+            D::Integer(Integer::Xchg(dst, src)) => {
+                self.exchange(part(dst), Part::Reg(src), 4)?;
+            }
+            D::Integer(Integer::Exchange(M::Xchg, dst, src, width)) => {
+                self.exchange(dst, Part::Reg(src), width)?;
+            }
+            D::Integer(Integer::Cbw) => {
+                let value = self.extend(Part::Reg(0), 1, true)?;
+                self.put_part(Part::Reg(0), 2, value)?;
+            }
+            D::Integer(Integer::Cwd) => {
+                let value = self.extend(Part::Reg(0), 2, true)?;
+                let count = self.imm(31);
+                let value = self.int(IntOp::Sar, value, count);
+                self.put_part(Part::Reg(2), 2, value)?;
+            }
+            D::Integer(Integer::NarrowNeg(dst, width)) => {
+                self.unary(M::Neg, Part::Reg(dst), width)?;
+            }
+            D::Integer(Integer::MemoryNeg(dst, width)) => self.unary(M::Neg, dst, width)?,
+            D::Integer(Integer::Complement(dst, width)) => self.unary(M::Not, dst, width)?,
+            D::Integer(Integer::ClearWord(dst)) => {
+                let zero = self.imm(0);
+                self.put_part(Part::Reg(dst), 2, zero)?;
+            }
+            // `mul` or `imul` of AL into AX.
+            D::Integer(Integer::Product(src, None, signed, 1)) => {
+                let a = self.extend(Part::Reg(0), 1, signed)?;
+                let b = self.extend(src, 1, signed)?;
+                let product = self.int(IntOp::Mul, a, b);
+                if signed {
+                    self.flags(FlagKind::MulSigned, 1, a, b);
                 } else {
-                    M::Sbb
-                },
-                p.dst,
-                p.source.unwrap().0,
-                p.width,
-            )?,
+                    let count = self.imm(8);
+                    let high = self.int(IntOp::Shr, product, count);
+                    self.flags(FlagKind::MulUnsigned, 4, high, high);
+                }
+                self.put_part(Part::Reg(0), 2, product)?;
+            }
             D::Integer(Integer::Cmov(cc, dst, src, width)) => self.cmov(cc, dst, src, width)?,
             D::Integer(Integer::Set(cc, dst)) => self.setcc(cc, dst)?,
             D::Integer(Integer::Extend(dst, src, width, dst_width, signed)) => {
@@ -424,6 +454,59 @@ impl Front<'_> {
             cond: cc,
         });
         self.put_part(dst, 1, value)
+    }
+
+    fn exchange(&mut self, a: Part, b: Part, width: u8) -> Result<(), Reject> {
+        let (x, y) = (self.part(a, width)?, self.part(b, width)?);
+        self.put_part(a, width, y)?;
+        self.put_part(b, width, x)
+    }
+
+    fn parts(&mut self, p: Parts) -> Result<(), Reject> {
+        let kind = match p.kind {
+            Mnemonic::Shl | Mnemonic::Sal => ShiftKind::Shl,
+            Mnemonic::Shr => ShiftKind::Shr,
+            Mnemonic::Sar => ShiftKind::Sar,
+            Mnemonic::Rol if p.width == 4 => ShiftKind::Rol,
+            Mnemonic::Ror if p.width == 4 => ShiftKind::Ror,
+            Mnemonic::Shld | Mnemonic::Shrd => return self.double_shift(p),
+            kind => {
+                let (source, _) = p.source.ok_or(Reject::Unsupported(self.index))?;
+                return self.binary(kind, p.dst, source, p.width);
+            }
+        };
+        let count = match p.count {
+            Some(Count::Imm(n)) if n != 0 => self.imm(n.into()),
+            Some(Count::Cl) => self.state.regs[1],
+            _ => return Err(Reject::Unsupported(self.index)),
+        };
+        self.shift(kind, p.dst, count, p.width)
+    }
+
+    /// `shld` or `shrd` of dwords by a constant, as fixed-point products use it.
+    fn double_shift(&mut self, p: Parts) -> Result<(), Reject> {
+        let (Some((source, 4)), Some(Count::Imm(n @ 2..))) = (p.source, p.count) else {
+            return Err(Reject::Unsupported(self.index));
+        };
+        let right = if p.kind == Mnemonic::Shrd { n } else { 32 - n };
+        let (a, b) = (self.part(p.dst, 4)?, self.part(source, 4)?);
+        let (low, high) = if p.kind == Mnemonic::Shrd {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (right, left) = (self.imm(right.into()), self.imm((32 - right).into()));
+        let low = self.int(IntOp::Shr, low, right);
+        let high = self.int(IntOp::Shl, high, left);
+        let result = self.int(IntOp::Or, high, low);
+        // The last bit shifted out: from the bottom for `shrd`, else the top.
+        let carry = if p.kind == Mnemonic::Shrd {
+            n - 1
+        } else {
+            32 - n
+        };
+        self.flags(FlagKind::DoubleShift, carry, result, a);
+        self.put_part(p.dst, 4, result)
     }
 
     fn shift(&mut self, kind: ShiftKind, dst: Part, count: Value, width: u8) -> Result<(), Reject> {

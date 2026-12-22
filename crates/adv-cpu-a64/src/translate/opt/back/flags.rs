@@ -9,7 +9,7 @@ use crate::translate::front::tags::ConditionCode as CC;
 
 // Positive conditions: O, B, E, BE, S, P, L, LE; their partners invert.
 // A cleared mask bit selects a recipe over just the needed guest status bits.
-const CONDITIONS: [(u8, [Cond; 8]); 20] = {
+const CONDITIONS: [(u8, [Cond; 8]); 21] = {
     use Cond::*;
     [
         (0xd7, [Vs, Hs, Eq, Eq, Mi, Eq, Lt, Le]), // Add
@@ -32,6 +32,7 @@ const CONDITIONS: [(u8, [Cond; 8]); 20] = {
         (0, [Eq; 8]),
         (0, [Eq; 8]),                             // Sahf
         (0x2a, [Eq, Lt, Eq, Le, Eq, Vs, Eq, Eq]), // X87CompareFold
+        (0, [Eq; 8]),                             // Double shift
     ]
 };
 
@@ -245,6 +246,21 @@ impl Emitter<'_> {
         if kind == Sahf {
             let ar = self.gp_at(a, T);
             self.asm.emit(ubfx(W, T, ar, bit, 1));
+            return;
+        }
+        if kind == DoubleShift {
+            match bit {
+                0 => {
+                    let br = self.gp_at(b, T);
+                    self.asm.emit(ubfx(W, T, br, width.into(), 1));
+                }
+                4 | 11 => self.prior_bit(prior, bit),
+                _ => {
+                    let ar = self.gp_at(a, T);
+                    self.asm.emit(ubfx(W, T, ar, 0, 32));
+                    self.result_bit(32, bit);
+                }
+            }
             return;
         }
         if matches!(kind, CarryBit | MulUnsigned) {

@@ -1339,6 +1339,10 @@ pub(super) fn flags(kind: FlagKind, width: u8, a: u128, b: u128, prior: u32) -> 
             }
         }
         FlagKind::CarryBit => out = out & !CF | (x & 1),
+        FlagKind::DoubleShift => {
+            integer::szp(&mut out, x, 4);
+            out = out & !CF | (y >> width) & 1;
+        }
         FlagKind::MulUnsigned => {
             out = out & !(CF | OF) | if x != 0 { CF | OF } else { 0 };
         }

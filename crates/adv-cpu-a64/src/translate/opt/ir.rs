@@ -202,6 +202,9 @@ pub(crate) enum FlagKind {
     /// `a` and `b`, preserves OF from `prior`, sets AF from `width & 1` (TOP[1]),
     /// clears SF (`ES == 0`), and raises invalid on QNaN when `width & 2 != 0`.
     X87CompareFold,
+    /// `shld`/`shrd` by more than one: `a` is the result, and CF is bit
+    /// `width` of `b`, the value shifted.
+    DoubleShift,
 }
 
 impl FlagKind {

@@ -8239,3 +8239,71 @@ fn a_guarded_form_checks_again_before_its_next_slice() {
         trial.same_state();
     }
 }
+
+/// One instruction each that a loop runs on what it loads.
+type Single = (&'static str, fn(&mut CodeAssembler));
+const SINGLES: [Single; 25] = [
+    ("ror m32, imm", |a| a.ror(dword_ptr(ebx + 4), 3).unwrap()),
+    ("rol m32, cl", |a| a.rol(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shl m32, imm", |a| a.shl(dword_ptr(ebx + 4), 1).unwrap()),
+    ("sar m32, cl", |a| a.sar(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shr m16, imm", |a| a.shr(word_ptr(ebx + 4), 3).unwrap()),
+    ("sar m8, cl", |a| a.sar(byte_ptr(ebx + 5), cl).unwrap()),
+    ("shl m8, imm", |a| a.shl(byte_ptr(ebx + 5), 7).unwrap()),
+    ("shr r8, cl", |a| a.shr(ah, cl).unwrap()),
+    ("shl r16, cl", |a| a.shl(ax, cl).unwrap()),
+    ("sar r16, cl", |a| a.sar(dx, cl).unwrap()),
+    ("xchg r32", |a| a.xchg(eax, edx).unwrap()),
+    ("xchg r16", |a| a.xchg(ax, dx).unwrap()),
+    ("xchg r8", |a| a.xchg(al, ah).unwrap()),
+    ("cbw", |a| a.cbw().unwrap()),
+    ("cwd", |a| a.cwd().unwrap()),
+    ("neg r8", |a| a.neg(ah).unwrap()),
+    ("neg r16", |a| a.neg(dx).unwrap()),
+    ("neg m32", |a| a.neg(dword_ptr(ebx + 4)).unwrap()),
+    ("neg m8", |a| a.neg(byte_ptr(ebx + 6)).unwrap()),
+    ("not r8", |a| a.not(al).unwrap()),
+    ("not m16", |a| a.not(word_ptr(ebx + 4)).unwrap()),
+    ("shrd", |a| a.shrd(eax, edx, 16).unwrap()),
+    ("shld m32", |a| a.shld(dword_ptr(ebx + 4), eax, 5).unwrap()),
+    ("mul r8", |a| a.mul(dl).unwrap()),
+    ("imul m8", |a| a.imul(byte_ptr(ebx + 6)).unwrap()),
+];
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_rarer_integer_instructions() {
+    for (name, single) in SINGLES {
+        // Whether something reads the flags before others replace them.
+        for read in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.lea(edx, dword_ptr(eax + eax * 2 + 0x1357)).unwrap();
+                a.add(eax, dword_ptr(ebx + 4)).unwrap();
+                single(a);
+                if read {
+                    a.setc(byte_ptr(edi + 9)).unwrap();
+                    a.sets(byte_ptr(edi + 10)).unwrap();
+                    a.setp(byte_ptr(edi + 11)).unwrap();
+                    a.seto(byte_ptr(edi + 12)).unwrap();
+                }
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.mov(dword_ptr(edi + 4), edx).unwrap();
+                a.add(esi, 4).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(head).unwrap();
+            });
+            let mut cpu = initial(90);
+            cpu.regs[3] = DATA + 0x800;
+            let context = format!("{name}, flags read: {read}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(0x91)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
