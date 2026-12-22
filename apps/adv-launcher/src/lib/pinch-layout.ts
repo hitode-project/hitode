@@ -35,7 +35,7 @@ export class PinchLayout {
   #cards: HTMLElement[];
   #lo: number;
   #hi: number;
-  #onrest: (columns: number, at: Point, clear: () => void) => void;
+  #onrest: (columns: number, anchorIndex: number, clear: () => void) => void;
 
   /** Layout measured at the start: count, column width, gaps, cover ratio, caption height. */
   #n0: number;
@@ -48,6 +48,7 @@ export class PinchLayout {
   #rowGap: number;
   #ratio: number;
   #caption: number;
+  #radius: number;
   /** Screen corner of the first card, the origin of every slot. */
   #left: number;
   #top: number;
@@ -78,7 +79,7 @@ export class PinchLayout {
 
   constructor(
     grid: HTMLElement, scroller: HTMLElement, columns: number, choices: number[],
-    onrest: (columns: number, at: Point, clear: () => void) => void,
+    onrest: (columns: number, anchorIndex: number, clear: () => void) => void,
   ) {
     this.#grid = grid;
     this.#scroller = scroller;
@@ -89,8 +90,9 @@ export class PinchLayout {
     for (const animation of grid.getAnimations({ subtree: true })) if (animation.id === REFLOW) animation.cancel();
     const style = getComputedStyle(grid);
     const first = this.#cards[0]!;
+    const firstCover = first.firstElementChild as HTMLElement;
     const card = first.getBoundingClientRect();
-    const cover = (first.firstElementChild as HTMLElement).getBoundingClientRect();
+    const cover = firstCover.getBoundingClientRect();
     this.#n0 = columns;
     this.#wide = this.#cards.map((el, i) => {
       const wide = el.hasAttribute("data-wide");
@@ -102,6 +104,7 @@ export class PinchLayout {
     this.#width = grid.getBoundingClientRect().width;
     this.#ratio = cover.height / this.#column(columns);
     this.#caption = card.height - cover.height;
+    this.#radius = parseFloat(getComputedStyle(firstCover).borderTopLeftRadius) || 0;
     this.#reduced = reducedMotion();
     this.#left = card.left;
     this.#top = this.#top0 = card.top;
@@ -175,11 +178,14 @@ export class PinchLayout {
       this.#v += (OMEGA * OMEGA * (this.#target - this.#c) - 2 * ZETA * OMEGA * this.#v) * dt;
       this.#c += this.#v * dt;
     }
-    const resting = !this.#held && Math.abs(this.#c - this.#target) < 0.002 && Math.abs(this.#v) < 0.02;
-    if (resting) this.#c = this.#target;
+    const converged = Math.abs(this.#c - this.#target) < 0.002 && Math.abs(this.#v) < 0.02;
+    if (converged) {
+      this.#c = this.#target;
+      this.#v = 0;
+    }
     this.#render();
-    if (resting) {
-      this.#onrest(this.#gear, this.#at, () => this.#clear());
+    if (converged) {
+      if (!this.#held) this.#onrest(this.#gear, this.#anchor.index, () => this.#clear());
     } else {
       this.#run();
     }
@@ -211,8 +217,13 @@ export class PinchLayout {
           card.style.transformOrigin = "0 0";
           card.style.willChange = "transform";
         }
-        const scale = `scale(${to.width / from.width}, ${to.w / from.w})`;
-        card.style.transform = `translate(${to.x - from.x}px, ${to.y - from.y + this.#shift}px) ${scale}`;
+        const sx = to.width / from.width;
+        const sy = to.w / from.w;
+        card.style.transform = `translate3d(${to.x - from.x}px, ${to.y - from.y + this.#shift}px, 0) scale(${sx}, ${sy})`;
+        if (this.#radius > 0) {
+          const cover = card.firstElementChild as HTMLElement | null;
+          if (cover) cover.style.borderRadius = `${this.#radius / sx}px / ${this.#radius / sy}px`;
+        }
       }
     }
   }
@@ -222,6 +233,8 @@ export class PinchLayout {
       card.style.transform = "";
       card.style.transformOrigin = "";
       card.style.willChange = "";
+      const cover = card.firstElementChild as HTMLElement | null;
+      if (cover) cover.style.borderRadius = "";
     }
     this.#touched.clear();
     this.#grid.classList.remove("pinching");

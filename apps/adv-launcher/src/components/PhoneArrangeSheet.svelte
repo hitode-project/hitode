@@ -3,8 +3,8 @@
   import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
-  import StickerSize from "./StickerSize.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
+  import { COLLAGE_GEARS, COLLAGE_GEAR_LABELS, snapCollageScale } from "../lib/collage";
   import type { LibrarySort } from "../lib/arrange";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
@@ -14,7 +14,7 @@
   interface Props {
     /** Column counts that fit, fewest first. */
     choices: number[];
-    onsize?: ((value: number, commit: boolean) => void) | undefined;
+    onsize?: ((value: number) => void) | undefined;
     columns: number;
     oncolumns: (columns: number) => void;
     onclose: () => void;
@@ -119,7 +119,16 @@
     </div>
     <div class="hint">{t("按住封面拖动即可自定义顺序")}</div>
     {#if onsize}
-      <StickerSize {onsize} />
+      <div class="row">
+        <span>{t("封面大小")}</span>
+        <SettingsSeg
+          label={t("封面大小")}
+          variant="phone-sheet"
+          options={COLLAGE_GEARS.map((g, i) => ({ value: String(g), label: COLLAGE_GEAR_LABELS[i]! }))}
+          value={String(snapCollageScale(prefs.stickerScale))}
+          onpick={(v) => onsize(Number(v))}
+        />
+      </div>
     {:else if choices.length > 1}
       <div class="row">
         <span>{t("列数")}</span>

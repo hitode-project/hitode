@@ -11,22 +11,31 @@
 
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
-  import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { flushSync, onDestroy, onMount, tick, untrack } from "svelte";
   import { MediaQuery, SvelteMap } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import "../collage.css";
   import { ACCENTS } from "../lib/settings-form.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { adjacentCard, cardDrag } from "../lib/card-drag";
-  import { spread, settleZoom } from "../lib/collage-motion";
-  import { paperOffset, stickers, stickerTraits, variation } from "../lib/collage";
+  import { CollagePinch, spread, settleZoom, type CurtainSnapshot } from "../lib/collage-motion";
+  import {
+    COLLAGE_GEARS,
+    collageGearIndex,
+    paperOffset,
+    snapCollageScale,
+    stickers,
+    stickerTraits,
+    variation,
+  } from "../lib/collage";
   import { gridZoom } from "../lib/grid-zoom";
+  import { hapticTick } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs, type Accent } from "../lib/prefs.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
-  import { fadeOnFilter, resize } from "../lib/reflow";
+  import { fadeOnFilter } from "../lib/reflow";
   import type { Game, LibraryFilter } from "../lib/types";
   import Cover from "./Cover.svelte";
   import GameActions from "./GameActions.svelte";
@@ -69,18 +78,17 @@
   let scroller = $state<HTMLElement>();
   let available = $state(0),
     width = $state(0),
-    sceneHeight = $state(0);
-  let pinchAt = $state.raw<{ x: number; y: number }>();
-  let density = 1;
-  let factor = 1;
-  let lastMultiplier = 1;
-  let frame = 0;
+    shelfWidth = $state(0),
+    shelfHeight = $state(0);
+  let activePinch: CollagePinch | null = null;
+  let pinching = $state(false);
   let ratioFrame = 0;
   let overlapFrame = 0;
   let lastOverlap = -1;
   const pendingRatios = new Map<string, number>();
   onDestroy(() => {
-    cancelAnimationFrame(frame);
+    activePinch?.cancel();
+    activePinch = null;
     cancelAnimationFrame(ratioFrame);
     cancelAnimationFrame(overlapFrame);
     pendingRatios.clear();
@@ -88,17 +96,21 @@
   });
   // Pinches anchor at the fingers. Toolbar and keyboard changes keep the
   // first visible sticker in view while the shelf rearranges around it.
-  let scale = $state(prefs.stickerScale);
+  let scale = $state(snapCollageScale(prefs.stickerScale));
   let tidy = $state(prefs.tidyCollage);
   $effect(() => {
-    const nextScale = prefs.stickerScale,
+    const nextScale = snapCollageScale(prefs.stickerScale),
       nextTidy = prefs.tidyCollage;
-    if (nextScale === scale && nextTidy === tidy) return;
-    const apply = () => {
-      scale = nextScale;
-      tidy = nextTidy;
-    };
-    void arrange(apply);
+    if (nextScale === untrack(() => scale) && nextTidy === untrack(() => tidy)) return;
+    untrack(() => {
+      activePinch?.cancel();
+      activePinch = null;
+      pinching = false;
+      void arrange(() => {
+        scale = nextScale;
+        tidy = nextTidy;
+      });
+    });
   });
   let art = $state.raw<typeof import("../lib/collage-art.js")>();
   onMount(() => {
@@ -128,7 +140,7 @@
   $effect(() => {
     const target = available, compact = small.current, instant = reduced.current;
     const grid = board, shelf = scroller;
-    const busy = !!pinchAt || !!preview;
+    const busy = pinching || !!preview;
     // Keep resetting the timer during a height-only drag past the short
     // window breakpoint, even when the grid width stays constant.
     if (!grid || !shelf || !target || !windowHeight || busy) return;
@@ -167,7 +179,7 @@
         const point = { x: rect.left + 1, y: rect.top + pivot * shown };
         apply();
         await tick();
-        if (grid === board && !pinchAt && !preview && before.positions.length === layout.positions.length) {
+        if (grid === board && !pinching && !preview && before.positions.length === layout.positions.length) {
           settleZoom(grid, shelf, before, layout, point, rect, shown, reduced.current, true);
           holdPaper(shelf.scrollTop - scroll);
         }
@@ -177,6 +189,19 @@
         cancelAnimationFrame(pending);
       };
     });
+  });
+
+  let lastCount = untrack(() => items.length);
+  $effect(() => {
+    const count = items.length;
+    if (count !== lastCount || preview) {
+      lastCount = count;
+      if (activePinch) {
+        activePinch.cancel();
+        activePinch = null;
+        pinching = false;
+      }
+    }
   });
 
   const captions = $derived(!compactLayout && prefs.cardText !== "hidden");
@@ -195,18 +220,17 @@
       scale,
     ),
   );
-  // Limit the size of a single SVG texture on very long shelves.
-  const repeats = $derived(Math.max(1, Math.ceil(sceneHeight / 3600)));
-  // Mobile paper repeats independently of the sticker count. Pinching must
-  // not regenerate and decode a full-page SVG as the rows change.
-  const tileHeight = $derived(compactLayout ? width * 3 : Math.round(sceneHeight / repeats));
-  const textureHeight = $derived(
-    compactLayout ? 1170 : Math.min(3600, Math.ceil((tileHeight * 1280) / Math.max(300, width) / 64) * 64),
+  // Seamless periodic motif tiles keep a fixed 1:1 aspect ratio at any shelf
+  // length, so zooming or adding games never regenerates or re-decodes SVGs.
+  const textureHeight = $derived(compactLayout ? 1170 : 1440);
+  const paperSpan = $derived(fitting && paperWidth ? paperWidth : Math.max(shelfWidth, width, 240));
+  const tileHeight = $derived(
+    Math.max(1, Math.round(paperSpan * (compactLayout ? 1170 / 390 : 1440 / 1280))),
   );
   let lastCats: { s: string }[] = [];
   const cats = $derived.by(() => {
     if (prefs.accent !== "graphite" || !draw || !width) return (lastCats = []);
-    if (preview || pinchAt) return lastCats;
+    if (preview || pinching) return lastCats;
     const group = items.slice(0, 100);
     const positions = Object.fromEntries(group.map((g, i) => [g.id, layout.positions[i]!]));
     return (lastCats = draw.cats(group, positions, layout.border, dark));
@@ -241,7 +265,7 @@
   let touching = $state(false);
   let revealing = false;
   let idle: ReturnType<typeof setTimeout> | undefined;
-  const parked = $derived(moving || !!preview || pinchAt !== undefined);
+  const parked = $derived(moving || !!preview || pinching);
   function settle() {
     clearTimeout(idle);
     if (touching && moving) return;
@@ -341,124 +365,115 @@
     if (game) pick(game);
   }
   async function arrange(apply: () => void, at?: { x: number; y: number }) {
-    if (!board || !scroller) return apply();
-    const before = scroller.scrollTop;
-    await resize(board, scroller, apply, at);
-    if (scroller) holdPaper(scroller.scrollTop - before);
-  }
-  // Input may arrive in bursts or at half the screen refresh rate. Keep only
-  // the latest target and interpolate smoothly on any refresh rate (60–240Hz).
-  let lastZoomTick = 0;
-  function drawZoom(now: number) {
-    frame = 0;
-    if (!board || !pinchAt) {
-      lastZoomTick = 0;
+    if (!board || !scroller || !items.length) {
+      apply();
       return;
     }
-    const target = density / scale;
-    const dt = lastZoomTick ? Math.min((now - lastZoomTick) / 1000, 0.05) : 1 / 120;
-    lastZoomTick = now;
-    const alpha = 1 - Math.exp(-dt * 48);
-    factor = reduced.current || Math.abs(target - factor) < .001 ? target : factor + (target - factor) * alpha;
-    board.style.transform = `scale(${factor})`;
-    if (factor !== target) frame = requestAnimationFrame(drawZoom);
-    else lastZoomTick = 0;
-  }
-
-  function pinch(multiplier: number, at: { x: number; y: number }) {
-    if (fitting || !board || !scroller || !items.length || !(multiplier > 0) || !Number.isFinite(multiplier)) return;
-    // Reverse immediately after hitting a limit, even on a long wheel gesture.
-    const value = pinchAt ? density * (multiplier / lastMultiplier) : scale * multiplier;
-    previewSize(value, at);
-    lastMultiplier = multiplier;
-  }
-
-  export function slider(value: number, commit: boolean) {
-    if (!scroller || !board || !items.length || fitting) {
-      if (commit) {
-        scale = prefs.stickerScale = value;
-        savePrefs();
-      }
-      return;
-    }
-    if (!pinchAt) {
-      const r = scroller.getBoundingClientRect();
-      previewSize(value, { x: r.left + r.width / 2, y: r.top + Math.min(r.height / 2, 190) });
-    } else {
-      previewSize(value, pinchAt);
-    }
-    if (commit) void finishPinch();
-  }
-
-  function previewSize(value: number, at: { x: number; y: number }) {
-    if (!board) return;
-    if (!pinchAt) {
-      const rect = board.getBoundingClientRect();
-      pinchAt = at;
-      lastMultiplier = 1;
-      board.style.transformOrigin = `${at.x - rect.left}px ${at.y - rect.top}px`;
-    }
-    density = Math.min(1.55, Math.max(0.65, value));
-    if (!frame && density / scale !== factor) frame = requestAnimationFrame(drawZoom);
-  }
-
-  async function finishPinch() {
-    cancelAnimationFrame(frame);
-    frame = 0;
-    lastZoomTick = 0;
-    lastMultiplier = 1;
-    if (!pinchAt || !board || !scroller) return;
-    const grid = board, shelf = scroller;
-    const before = layout, point = pinchAt, shown = factor;
-    const scroll = shelf.scrollTop;
-    const rect = grid.getBoundingClientRect();
-    grid.style.transform = "";
-    grid.style.transformOrigin = "";
-    pinchAt = undefined;
-    factor = 1;
-    const next = Math.round(density * 20) / 20;
-    if (scale === next && shown === 1) return;
-    if (scale !== next) {
-      scale = prefs.stickerScale = next;
-      savePrefs();
-    }
+    const grid = board,
+      shelf = scroller,
+      before = layout,
+      rect = grid.getBoundingClientRect(),
+      scroll = shelf.scrollTop,
+      insetTop = parseFloat(getComputedStyle(shelf).scrollPaddingTop) || 0,
+      shelfRect = shelf.getBoundingClientRect(),
+      point = at ?? { x: rect.left + 1, y: Math.max(rect.top + 1, shelfRect.top + insetTop + 1) };
+    apply();
     await tick();
-    if (grid === board && !pinchAt && before.positions.length === layout.positions.length) {
-      settleZoom(grid, shelf, before, layout, point, rect, shown, reduced.current);
+    if (grid === board && !pinching && !preview && before.positions.length === layout.positions.length) {
+      settleZoom(grid, shelf, before, layout, point, rect, 1, reduced.current);
       holdPaper(shelf.scrollTop - scroll);
     }
   }
 
+  function buildGearLayout(gear: number) {
+    return stickers(
+      tiles,
+      Math.max(width, 220),
+      compactLayout,
+      tidy,
+      prefs.librarySort === "recent" && !query,
+      captions,
+      COLLAGE_GEARS[gear]!,
+    );
+  }
+
+  function pinch(multiplier: number, at: { x: number; y: number }) {
+    if (fitting || !board || !scroller || !items.length || !(multiplier > 0) || !Number.isFinite(multiplier)) return;
+    if (!activePinch) {
+      const currentGear = collageGearIndex(scale);
+      pinching = true;
+      activePinch = new CollagePinch(
+        board,
+        scroller,
+        currentGear,
+        layout,
+        Math.max(width, 220),
+        reduced.current,
+        buildGearLayout,
+        (gear, finalScroll, clearTransforms) => {
+          activePinch = null;
+          pinching = false;
+          const next = COLLAGE_GEARS[gear]!;
+          const beforeScroll = scroller?.scrollTop ?? 0;
+          clearTransforms();
+          if (scale !== next) {
+            scale = prefs.stickerScale = next;
+            savePrefs();
+          }
+          flushSync();
+          if (scroller) {
+            scroller.scrollTop = finalScroll;
+            holdPaper(scroller.scrollTop - beforeScroll);
+            flushSync();
+          }
+        },
+        hapticTick,
+      );
+    }
+    activePinch.pull(multiplier, at);
+  }
+
+  function finishPinch() {
+    activePinch?.release();
+  }
+
   // Only compensate automatic scroll corrections, never a user scroll.
-  // A new frame starts at the corrected position. The layers underneath
-  // stay exactly where they were on screen until the new paper covers them.
   let correction = $state(0);
   function holdPaper(delta: number) {
     if (delta && !reduced.current) correction += delta;
   }
-  type Frame = {
-    key: string; url: string; height: number; texture: number; compact: boolean;
-    correction: number; wave: boolean; finished?: Promise<void>;
+
+  type PaperEntry = { url: string; img: HTMLImageElement; ready: Promise<void> };
+  type GroundEntry = { url: string; img: HTMLImageElement; ratio: number; ready: Promise<void> };
+  type ActiveScene = {
+    key: string;
+    compact: boolean;
+    paperUrl: string;
+    paperImg: HTMLImageElement;
+    sky: readonly [string, string];
+    ground: GroundEntry | null;
   };
-  let frames = $state.raw<Frame[]>([]);
-  const current = $derived(frames.at(-1));
-  const previous = $derived(frames.at(-2));
-  let scene = $state<HTMLElement>();
+  let activeScene = $state.raw<ActiveScene>();
+  let curtain = $state<HTMLCanvasElement>();
   let burst = $state<HTMLElement>();
   let origin: { x: number; y: number } | undefined;
   let serial = 0;
-  let stopMotion: (() => void) | undefined;
+  let waveMotion: { isWaveActive: () => boolean; clear: (releaseBuffer?: boolean) => void } | undefined;
   function remember(e: MouseEvent) {
     const button = e.target instanceof Element && e.target.closest(".palette button");
     if (!button) return;
     const r = button.getBoundingClientRect();
-    origin = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    origin =
+      e.detail > 0 && e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom
+        ? { x: e.clientX, y: e.clientY }
+        : { x: r.left + r.width / 2, y: r.top + r.height / 2 };
   }
-  onDestroy(() => stopMotion?.());
+  onDestroy(() => waveMotion?.clear());
 
-  // Reuse the exact SVG across recolors and visits to the same texture
-  // size while keeping peak decoded bitmap memory tightly bounded.
-  const papers = new Map<string, { url: string; ready: Promise<void> }>();
+  // Reuse the exact periodic SVG across recolors and zooms while keeping
+  // peak decoded bitmap memory tightly bounded.
+  const papers = new Map<string, PaperEntry>();
+  const grounds = new Map<string, GroundEntry>();
   function paperKey(accent: Accent, night: boolean, compact: boolean, texture: number) {
     return `${accent}-${night}-${compact}-${texture}`;
   }
@@ -466,8 +481,9 @@
     if (papers.size <= limit) return;
     for (const [id, candidate] of papers) {
       if (papers.size <= limit) break;
-      if (frames.some((layer) => layer.url === candidate.url)) continue;
+      if (activeScene?.paperUrl === candidate.url) continue;
       URL.revokeObjectURL(candidate.url);
+      candidate.img.src = "";
       papers.delete(id);
     }
   }
@@ -481,14 +497,26 @@
     }
     const svg = art.background(accent, night, texture, true);
     const url = URL.createObjectURL(new Blob([svg], { type: "image/svg+xml" }));
-    let img: HTMLImageElement | null = new Image();
+    const img = new Image();
     img.src = url;
-    // Release the detached HTMLImageElement reference once decoded so the
-    // browser does not pin an extra full-page bitmap beside the CSS cache.
-    const ready = img.decode().catch(() => {}).finally(() => { img = null; });
-    const entry = { url, ready };
+    const ready = img.decode().catch(() => {});
+    const entry = { url, img, ready };
     papers.set(key, entry);
-    trimPapers(compact ? 3 : 4);
+    trimPapers(compact ? 2 : 3);
+    return entry;
+  }
+  function groundLayer(art: NonNullable<typeof draw>, accent: Accent, night: boolean, compact: boolean): GroundEntry | null {
+    const spec = art.ground(accent, night, true);
+    if (!spec) return null;
+    const key = `${accent}-${night}-${compact}`;
+    const cached = grounds.get(key);
+    if (cached) return cached;
+    const url = URL.createObjectURL(new Blob([spec.svg], { type: "image/svg+xml" }));
+    const img = new Image();
+    img.src = url;
+    const ready = img.decode().catch(() => {});
+    const entry = { url, img, ratio: spec.ratio, ready };
+    grounds.set(key, entry);
     return entry;
   }
   $effect(() => {
@@ -499,15 +527,22 @@
     return () => document.removeEventListener("visibilitychange", onHide);
   });
   onDestroy(() => {
-    for (const { url } of papers.values()) URL.revokeObjectURL(url);
+    for (const { url, img } of papers.values()) {
+      URL.revokeObjectURL(url);
+      img.src = "";
+    }
     papers.clear();
+    for (const { url, img } of grounds.values()) {
+      URL.revokeObjectURL(url);
+      img.src = "";
+    }
+    grounds.clear();
   });
 
-  // Warm at most 2 nearby illustrations between gestures to stay within the
-  // bounded paper cache without spiking Retina/mobile bitmap RAM.
+  // Warm at most 1–2 nearby illustrations while the palette is open.
   $effect(() => {
     const art = draw;
-    if (!art || !palette || previous || fitting || pinchAt || preview || !width || !sceneHeight) return;
+    if (!art || !palette || fitting || pinching || preview || !width) return;
     const compact = compactLayout, night = dark, texture = textureHeight, active = prefs.accent;
     const activeIdx = ACCENTS.findIndex((a) => a.value === active);
     const ordered = activeIdx >= 0
@@ -537,80 +572,106 @@
     };
   });
 
-  // Keep the existing illustration through every intermediate row count.
-  // Decode the replacement before starting either animation.
+  // Periodic motif tiles stay valid across every zoom gear and row count.
+  // Only recolors or breakpoint changes swap the active illustration.
   $effect(() => {
     const art = draw,
       accent = prefs.accent,
       night = dark,
-      key = accent + night;
-    if (!art || !width || !sceneHeight || fitting || !tileHeight) return;
-    const old = untrack(() => current);
-    const recolor = !!old && old.key !== key;
-    const motion = !reduced.current;
-    const compact = compactLayout;
-    const height = tileHeight, texture = textureHeight, shift = correction;
-    if (!recolor && old && (pinchAt !== undefined || preview ||
-      (height === old.height && texture === old.texture && compact === old.compact &&
-        paperOffset(shift - old.correction, height) === 0))) return;
+      compact = compactLayout,
+      texture = textureHeight,
+      key = `${accent}-${night}`;
+    if (!art || !width || fitting) return;
+    const prev = untrack(() => activeScene);
+    if (prev && prev.key === key && prev.compact === compact) return;
     let stale = false;
     async function render() {
-      // Keep overlapping reveals intact. During a burst of taps only the
-      // latest request waits for room behind the three active transitions.
-      if (motion && frames.length >= 4) await frames[1]?.finished;
+      const nextPaper = paper(art!, accent, night, compact, texture);
+      const nextGround = groundLayer(art!, accent, night, compact);
+      await Promise.all([nextPaper.ready, nextGround?.ready]);
       if (stale) return;
-      const { url, ready } = paper(art!, accent, night, compact, texture);
-      await ready;
-      if (stale) return;
-      const layer: Frame = { key, url, height, texture, compact, correction: shift, wave: recolor };
-      if (!motion || !old) {
-        stopMotion?.();
-        frames = [layer];
+      const nextScene: ActiveScene = {
+        key,
+        compact,
+        paperUrl: nextPaper.url,
+        paperImg: nextPaper.img,
+        sky: art!.sky(accent, night),
+        ground: nextGround,
+      };
+      const currentScene = untrack(() => activeScene);
+      const recolor = !!currentScene && currentScene.key !== key;
+      if (!recolor || reduced.current || !currentScene || !curtain || !scroller || !board || !burst) {
+        if (!recolor && waveMotion?.isWaveActive()) waveMotion.clear();
+        activeScene = nextScene;
+        origin = undefined;
         return;
       }
-      frames = [...frames, layer];
-      await tick();
-      if (!scene || !board || !burst || !frames.includes(layer)) return;
-      const drawing = scene.querySelector<HTMLElement>(".drawing")!;
-      let reveal: Animation;
-      if (recolor) {
-        // Only the foreground effects belong to the last tap. An unfinished
-        // paper wave must keep its mask when a new one starts above it.
-        stopMotion?.();
-        const source = origin ?? { x: innerWidth * 0.8, y: 60 };
-        const effects = spread(scene, board, burst, source, art!.motif(accent, night), compact, ++serial, layout);
-        reveal = effects.reveal;
-        const timer = setTimeout(effects.clear, 1680);
-        stopMotion = () => {
-          clearTimeout(timer);
-          effects.clear();
-        };
-      } else {
-        reveal = drawing.animate({ opacity: [0, 1] }, { duration: 420, easing: "ease-in-out" });
+      const curHeight = untrack(() => tileHeight);
+      const outgoing: CurtainSnapshot = {
+        sky: currentScene.sky,
+        paper: currentScene.paperImg,
+        tileHeight: curHeight,
+        offsetY: paperOffset(untrack(() => correction) - scroller.scrollTop, curHeight),
+        ground: currentScene.ground ? { img: currentScene.ground.img, ratio: currentScene.ground.ratio } : null,
+      };
+      const interrupted = waveMotion?.isWaveActive() ?? false;
+      waveMotion?.clear(false);
+      let source = origin;
+      origin = undefined;
+      if (!source) {
+        const btn = document.querySelector(".collage .tool[aria-expanded]");
+        if (btn) {
+          const r = btn.getBoundingClientRect();
+          source = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        } else {
+          source = { x: innerWidth * 0.8, y: 60 };
+        }
       }
-      layer.finished = reveal.finished.then(() => {
-        const index = frames.indexOf(layer);
-        if (index > 0) frames = frames.slice(index);
-      }, () => {});
+      const effects = spread(
+        curtain,
+        scroller,
+        board,
+        burst,
+        outgoing,
+        interrupted,
+        art!.frameColor(accent, night),
+        source,
+        art!.motif(accent, night),
+        compact,
+        ++serial,
+        untrack(() => layout),
+      );
+      activeScene = nextScene;
+      const timer = setTimeout(() => effects.clear(), 1680);
+      waveMotion = {
+        isWaveActive: effects.isWaveActive,
+        clear(releaseBuffer = true) {
+          clearTimeout(timer);
+          effects.clear(releaseBuffer);
+        },
+      };
     }
-    // A scroll correction precedes the new sheet height from ResizeObserver.
-    // Coalesce both into one blend, including when the old texture is cached.
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    if (old && !recolor && motion) timer = setTimeout(() => void render(), 90);
-    else if (papers.has(paperKey(accent, night, compact, texture))) untrack(() => void render());
-    else timer = setTimeout(() => void render(), 0);
+    if (papers.has(paperKey(accent, night, compact, texture))) untrack(() => void render());
+    else void render();
     return () => {
       stale = true;
-      clearTimeout(timer);
     };
   });
+  const motifOffset = $derived(paperOffset(correction, tileHeight));
 </script>
 
 <svelte:window bind:innerHeight={windowHeight} onkeydown={keys} onclick={blank} onclickcapture={remember} />
+<div
+  class="sky"
+  aria-hidden="true"
+  style:background={activeScene ? `linear-gradient(180deg, ${activeScene.sky[0]}, ${activeScene.sky[1]})` : undefined}
+></div>
 <main
   class="shelf"
   inert={paused}
   bind:this={scroller}
+  bind:clientWidth={shelfWidth}
+  bind:clientHeight={shelfHeight}
   onscroll={scroll}
   onwheel={userScroll}
   ontouchstart={touch}
@@ -619,36 +680,34 @@
   ontouchcancel={touch}
   use:gridZoom={{ enabled: prefs.pinchZoom, continuous: true, onpinch: pinch, onend: finishPinch }}
 >
-  <div class="sheet" style:--top={fitting ? inset + "px" : undefined} bind:clientHeight={sceneHeight}>
-    <div class="scene" class:fitting class:compact={compactLayout} aria-hidden="true" bind:this={scene}>
-      {#each frames as layer (layer)}
-        {@const offset = paperOffset(correction - layer.correction, layer.height)}
-        {#if layer !== frames[0] && layer.wave}<div class="rim"></div>{/if}
-        <div
-          class:compact={layer.compact}
-          class:under={layer !== current}
-          class:drawing={layer === current}
-          style:width={fitting ? paperWidth + "px" : undefined}
-          style:transform={fitting ? `scaleX(${paperScale})` : undefined}
-          style:--paper={`url("${layer.url}")`}
-          style:--tile-height={layer.height + "px"}
-          style:background-position-y={layer.compact && offset ? offset + "px" : undefined}
-        >
-          <!-- A single repeating phone texture is cheaper than many short
-               layers. Cull the much larger desktop vectors one tile at a time. -->
-          {#if !layer.compact}
-            {#each Array(Math.ceil((sceneHeight - offset) / layer.height)) as _}
-              <div class="texture" style:top={offset ? offset + "px" : undefined}></div>
-            {/each}
-          {/if}
-        </div>
-      {/each}
-      {#if cats.length}
-        <div class="cats" in:fade={{ duration: reduced.current ? 0 : 220 }} out:fade={{ duration: reduced.current ? 0 : 260 }}>
-          {#each cats as cat}<i style={cat.s}></i>{/each}
-        </div>
-      {/if}
-    </div>
+  <div class="viewport-overlay" aria-hidden="true" style:--shelf-height={shelfHeight + "px"}>
+    {#if activeScene?.ground}
+      <div
+        class="ground"
+        style:background-image={`url("${activeScene.ground.url}")`}
+        style:aspect-ratio={String(activeScene.ground.ratio)}
+      ></div>
+    {/if}
+    <canvas class="curtain" bind:this={curtain}></canvas>
+  </div>
+  <div class="sheet" style:--top={fitting ? inset + "px" : undefined}>
+    {#if activeScene}
+      <div
+        class="motifs"
+        class:fitting
+        aria-hidden="true"
+        style:width={fitting ? paperWidth + "px" : undefined}
+        style:transform={fitting ? `scaleX(${paperScale})` : undefined}
+        style:--paper={`url("${activeScene.paperUrl}")`}
+        style:--tile-height={tileHeight + "px"}
+        style:background-position-y={motifOffset ? motifOffset + "px" : undefined}
+      ></div>
+    {/if}
+    {#if cats.length}
+      <div class="cats" aria-hidden="true" in:fade={{ duration: reduced.current ? 0 : 220 }} out:fade={{ duration: reduced.current ? 0 : 260 }}>
+        {#each cats as cat}<i style={cat.s}></i>{/each}
+      </div>
+    {/if}
     <div class="stickers-flow" use:fadeOnFilter={{ filter, axis: "x" }}>
       {#if !items.length}<p>{t("没有匹配的游戏")}</p>{/if}
       <!-- Keep the painted board at its packed size. Only the scroll extent
@@ -657,7 +716,7 @@
         <div
           class="grid stickers"
           data-stickers
-          class:zoomable={!!pinchAt || fitting}
+          class:zoomable={pinching || fitting}
           class:compact={compactLayout}
           style:width={fitting ? width + "px" : undefined}
           style:scale={fitting ? fit : undefined}
@@ -808,44 +867,54 @@
     padding: var(--top) max(var(--safe-right), var(--edge)) var(--bottom) max(var(--safe-left), var(--edge));
     overflow: clip;
   }
-  .scene,
-  .under,
-  .rim,
-  .drawing,
+  .sky,
   .burst {
     position: absolute;
     inset: 0;
     pointer-events: none;
   }
-  .scene:not(.compact) {
-    /* Zooming the foreground should reuse the already painted paper. */
-    contain: strict;
-    transform: translateZ(0);
+  .sky {
+    z-index: -1;
+    background: linear-gradient(180deg, var(--sky-top), var(--sky-bottom, var(--sky-top)));
   }
-  .scene {
-    z-index: -2;
-    overflow: hidden;
+  .viewport-overlay {
+    position: sticky;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 0;
+    overflow: visible;
+    z-index: -1;
+    pointer-events: none;
   }
-  .fitting .drawing,
-  .fitting .under {
-    transform-origin: left;
-    will-change: transform;
+  .ground {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: var(--shelf-height);
+    translate: 0 -100%;
+    background-size: 100% 100%;
+    background-repeat: no-repeat;
   }
-  .drawing.compact,
-  .under.compact {
+  .curtain {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    height: var(--shelf-height);
+  }
+  .motifs {
+    position: absolute;
+    inset: 0;
+    z-index: -3;
+    pointer-events: none;
     background-image: var(--paper);
     background-size: 100% var(--tile-height);
     background-repeat: repeat-y;
   }
-  .texture {
-    position: relative;
-    height: var(--tile-height);
-    background-image: var(--paper);
-    background-size: 100% 100%;
-    background-repeat: no-repeat;
-  }
-  .rim {
-    background: var(--frame);
+  .motifs.fitting {
+    transform-origin: left;
+    will-change: transform;
   }
   .burst {
     z-index: 14;
@@ -868,6 +937,7 @@
     position: absolute;
     top: var(--top);
     left: max(var(--safe-left), var(--edge));
+    z-index: 0;
     pointer-events: none;
   }
   /* Let the compositor reuse the rotated covers at different scales. */
@@ -895,6 +965,7 @@
   /* Leave space for captions, rotated corners and lifted shadows. */
   @supports (overflow-clip-margin: 140px) {
     .sticker {
+      overflow: clip;
       content-visibility: auto;
       overflow-clip-margin: 140px;
     }
