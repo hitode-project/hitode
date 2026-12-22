@@ -1889,8 +1889,8 @@ fn hoist_frame_loads(
                 continue;
             }
             has_backedge = true;
-            for b in 0..count {
-                every_iter[b] |= dominates(&dom, head, b) && dominates(&dom, b, latch);
+            for (b, every) in every_iter.iter_mut().enumerate() {
+                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
@@ -2191,8 +2191,8 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
             if !dominates(&dom, head, latch) {
                 continue;
             }
-            for b in 0..count {
-                every[b] |= dominates(&dom, head, b) && dominates(&dom, b, latch);
+            for (b, every) in every.iter_mut().enumerate() {
+                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
@@ -2225,8 +2225,9 @@ fn forward_stores(func: &mut Func) -> bool {
     let mut forwarded = false;
 
     for block in &mut func.blocks {
-        // (base, offset, width, scope, value)
-        let mut recent: Vec<(Option<Value>, u32, u8, Option<u8>, Value)> = Vec::new();
+        // Address, width, scope and value.
+        type Stored = ((Option<Value>, u32), u8, Option<u8>, Value);
+        let mut recent: Vec<Stored> = Vec::new();
         let mut out = Vec::with_capacity(block.insts.len());
         for &(result, op) in &block.insts {
             match (result, op) {
@@ -2242,14 +2243,14 @@ fn forward_stores(func: &mut Func) -> bool {
                     },
                 ) => {
                     let (base, off) = address(&defs, addr);
-                    recent.retain(|&(pb, poff, pw, _, _)| {
+                    recent.retain(|&((pb, poff), pw, ..)| {
                         pb == base && disjoint_mod_page(poff, pw, off, width)
                     });
                     if !checked {
                         if recent.len() == 16 {
                             recent.remove(0);
                         }
-                        recent.push((base, off, width, scope, value));
+                        recent.push(((base, off), width, scope, value));
                     }
                     out.push((result, op));
                 }
@@ -2270,12 +2271,13 @@ fn forward_stores(func: &mut Func) -> bool {
                     },
                 ) => {
                     let (base, off) = address(&defs, addr);
-                    let hit = recent.iter().rev().find_map(
-                        |&(s_base, s_off, s_width, s_scope, s_val)| {
-                            ((s_base, s_off) == (base, off) && s_width == width && s_scope == scope)
+                    let hit = recent
+                        .iter()
+                        .rev()
+                        .find_map(|&(s_addr, s_width, s_scope, s_val)| {
+                            (s_addr == (base, off) && s_width == width && s_scope == scope)
                                 .then_some(s_val)
-                        },
-                    );
+                        });
                     if let Some(s_val) = hit {
                         match (width, types[s_val.0 as usize], ty) {
                             (1, Type::I32, Type::I32) => {
