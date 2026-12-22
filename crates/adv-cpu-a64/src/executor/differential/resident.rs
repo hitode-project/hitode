@@ -4893,6 +4893,133 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
     }
 }
 
+/// Registers that add up something of each pixel.
+const SUMS: [Keyed; 18] = [
+    ("sum of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of dwords", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("byte checksum", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("word checksum", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+    }),
+    ("difference of dwords", 4, 4, |a, _| {
+        a.sub(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("difference of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.sub(edx, eax).unwrap();
+    }),
+    ("exclusive or of dwords", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("exclusive or of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("exclusive or of byte registers", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("sum past a byte", 1, 8, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.lea(edx, dword_ptr(edx + eax * 2 + 1)).unwrap();
+    }),
+    ("sum and difference", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.sub(edx, ebx).unwrap();
+    }),
+    ("count of keys", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.inc(edx).unwrap();
+    }),
+    ("count down of others", 2, 8, |a, skip| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.dec(edx).unwrap();
+    }),
+    ("three less for each key", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.add(edx, -3).unwrap();
+    }),
+    ("count of stored pixels", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two sums of a choice", 4, 4, |a, skip| {
+        let mut other = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(other).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, 3).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("sum and last of the stored pixels", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.add(dl, al).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_leave_every_bit_exact() {
+    for keyed in SUMS {
+        let (name, width, lanes, _) = keyed;
+        let data = vector_data(0x5d).into_iter().zip(keyed_data(keyed));
+        // Runs of keys between bytes that reach every bit.
+        let data = data
+            .enumerate()
+            .map(|(n, (any, pixel))| if n / 48 % 3 == 0 { pixel } else { any })
+            .collect::<Vec<_>>();
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for (count, fuel) in [(1000 / width, 0), (1000 / width + 1, 333), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = 0xffff_fff0;
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
 /// Loops that may stay scalar, but must not batch into something else.
 const HAZARDS: [Keyed; 8] = [
     ("a read between stores of every pixel", 4, 0, |a, skip| {
@@ -5157,14 +5284,7 @@ fn vector_recognition_visits_shared_values_once() {
 // spec: A64-OPT-10
 #[test]
 fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
-    let declined: [Keyed; 5] = [
-        ("a count of the stored pixels", 4, 0, |a, skip| {
-            a.mov(eax, dword_ptr(esi)).unwrap();
-            a.cmp(eax, ebx).unwrap();
-            a.je(skip).unwrap();
-            a.inc(edx).unwrap();
-            a.mov(dword_ptr(edi), eax).unwrap();
-        }),
+    let declined: [Keyed; 8] = [
         ("a read of what one of two stores wrote", 4, 0, |a, skip| {
             let mut other = a.create_label();
             let mut read = a.create_label();
@@ -5200,6 +5320,26 @@ fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
             a.mov(dword_ptr(edi), ebx).unwrap();
             a.set_label(&mut over).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("a sum that turns", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.rol(edx, 1).unwrap();
+        }),
+        ("a sum under exclusive or", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.xor(edx, dword_ptr(esi + 4)).unwrap();
+        }),
+        ("a sum of its own value", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.and(eax, edx).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a sum that starts over", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.xor(edx, edx).unwrap();
         }),
         ("one cell for every pixel", 4, 0, |a, skip| {
             a.mov(eax, dword_ptr(esi)).unwrap();

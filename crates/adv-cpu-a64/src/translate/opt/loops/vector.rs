@@ -1,7 +1,8 @@
 //! Replace an independent integer data path with a vector of guest iterations.
 //! Compute only the low bits observed by stores. The original scalar iteration
 //! following the batch region establishes the architectural state. A strip
-//! leaves exact only the registers that some iterations do not set.
+//! leaves exact only the registers that some iterations do not set, and those
+//! that add up a value from each.
 
 use super::{
     Access, Address, BatchBody, BatchEmitter, Block, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary,
@@ -16,6 +17,7 @@ use crate::encode::*;
 mod conditional;
 mod flow;
 mod guarded;
+mod sums;
 use conditional::Path as ClassPath;
 use flow::{Cost, Paths, Tree};
 
@@ -171,6 +173,13 @@ enum OpCode {
     /// The low bits of a register from the last lane of ones in a mask, or
     /// of zeros.
     RetainLast(Value, u32, bool),
+    /// Combines all lanes with the low bits of a register.
+    Reduce {
+        param: Value,
+        bits: u32,
+        xor: bool,
+        negated: bool,
+    },
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -227,6 +236,13 @@ enum Step {
     BailNonZeroX(Reg),
     Imm(u64),
     LaneStore(Stream, u32, VReg),
+    Reduce {
+        param: Value,
+        bits: u32,
+        xor: bool,
+        negated: bool,
+        from: VReg,
+    },
     RetainLast {
         value: Value,
         bits: u32,
@@ -421,6 +437,20 @@ impl Program {
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
+                Step::Reduce {
+                    param,
+                    bits,
+                    xor,
+                    negated,
+                    from,
+                } => {
+                    let arr = self.shape.arr();
+                    if xor {
+                        emitter.reduce_xor(param, bits, from, arr);
+                    } else {
+                        emitter.reduce_sum(param, bits, from, arr, negated);
+                    }
+                }
                 Step::RetainLast {
                     value,
                     bits,
@@ -438,8 +468,8 @@ impl Program {
 
 impl BatchBody for Program {
     fn priced(&self) -> bool {
-        let retains = |step: &Step| matches!(step, Step::RetainLast { .. });
-        self.code.iter().any(retains)
+        let writes = |step: &Step| matches!(step, Step::RetainLast { .. } | Step::Reduce { .. });
+        self.code.iter().any(writes)
     }
 
     fn is_float(&self) -> bool {
@@ -504,7 +534,11 @@ impl LoopKernel for Vector {
             return None;
         }
         let values = Values::new(func, loop_, &defs, &paths)?;
-        if !has_write && values.reduction.is_none() {
+        if !has_write
+            && values.reduction.is_none()
+            && values.sums.is_empty()
+            && values.retained.is_empty()
+        {
             return None;
         }
         let has_fp = values.reduction.is_some()
@@ -618,6 +652,8 @@ struct Values<'a> {
     /// Registers that some iterations leave alone, with what each iteration
     /// leaves in them. A strip leaves them exact.
     retained: BTreeMap<Value, Tree<Value>>,
+    /// Registers that add up a value from each iteration, left exact too.
+    sums: BTreeMap<Value, sums::Sum>,
     reduction: Option<FpReduction>,
     known: Known,
 }
@@ -653,6 +689,7 @@ impl<'a> Values<'a> {
             paths,
             stable: BTreeMap::new(),
             retained: BTreeMap::new(),
+            sums: BTreeMap::new(),
             reduction: None,
             known: Known::default(),
         };
@@ -716,7 +753,9 @@ impl<'a> Values<'a> {
                 continue;
             } else {
                 let mask = values.unchanged(p, a);
-                if mask != u32::MAX && func.ty(p) == Type::I32 && values.passes(p, a) {
+                if let Some(sum) = values.sum(p, a).filter(|_| func.resident) {
+                    values.sums.insert(p, sum);
+                } else if mask != u32::MAX && func.ty(p) == Type::I32 && values.passes(p, a) {
                     if !func.resident {
                         return None;
                     }
@@ -950,7 +989,10 @@ impl<'a> Values<'a> {
     }
 
     fn find_independent(&self, v: Value, bits: u32) -> bool {
-        if bits == 0 || self.defs.invariant(&self.loop_.blocks, v) || self.retained.contains_key(&v)
+        if bits == 0
+            || self.defs.invariant(&self.loop_.blocks, v)
+            || self.retained.contains_key(&v)
+            || self.sums.contains_key(&v)
         {
             return true;
         }
@@ -1229,6 +1271,9 @@ impl<'a> Builder<'a> {
             .is_none_or(|guard| guard.charges.is_none())
         {
             self.charge(&values.paths.cost)?;
+        }
+        for (&param, sum) in &values.sums {
+            self.sum(param, sum)?;
         }
         let mut with_store = Vec::new();
         for (&param, left) in &values.retained {
@@ -1737,19 +1782,8 @@ impl<'a> Builder<'a> {
                     }));
                 }
             }
-            let mut masked = |lanes, side| {
-                let (mask, op) = match side {
-                    Mask::Ones(mask) => (mask, Logic::And),
-                    Mask::Zeros(mask) => (mask, Logic::Bic),
-                    Mask::All | Mask::None => unreachable!("a comparison has a register"),
-                };
-                self.binary(Binary::Logic(op), lanes, mask)
-            };
-            let lanes = match beyond {
-                [None, None] => continue,
-                [Some(yes), None] => masked(yes, cond),
-                [None, Some(no)] => masked(no, !cond),
-                [Some(yes), Some(no)] => self.blend(cond, yes, no),
+            let Some(lanes) = self.either(cond, beyond) else {
+                continue;
             };
             total = Some(total.map_or(lanes, |total| {
                 self.binary(Binary::Same(Same::Add, arr), total, lanes)
@@ -2638,6 +2672,18 @@ impl<'a> Builder<'a> {
             OpCode::AnyStores { .. } | OpCode::Guarded | OpCode::Retain(..) => {
                 unreachable!("`guarded::Stored` holds these")
             }
+            OpCode::Reduce {
+                param,
+                bits,
+                xor,
+                negated,
+            } => code.push(Step::Reduce {
+                param,
+                bits,
+                xor,
+                negated,
+                from: read(0),
+            }),
             OpCode::RetainLast(value, bits, ones) => code.push(Step::RetainLast {
                 value,
                 bits,
@@ -2927,6 +2973,7 @@ impl<'a> Builder<'a> {
                         | OpCode::Guarded
                         | OpCode::Retain(..)
                         | OpCode::RetainLast(..)
+                        | OpCode::Reduce { .. }
                         | OpCode::ChargeLanes
                 )
             })

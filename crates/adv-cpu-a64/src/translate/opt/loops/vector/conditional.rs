@@ -361,6 +361,7 @@ pub(super) fn recognize(
         paths: &paths,
         stable,
         retained: BTreeMap::new(),
+        sums: BTreeMap::new(),
         reduction: None,
     };
     let shape = Shape::Packed(8);
