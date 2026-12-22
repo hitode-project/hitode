@@ -281,6 +281,8 @@ pub(super) fn batch_savings(
     words: u32,
     price: Option<&super::batch::Price>,
 ) -> u32 {
+    let through = batch.plan.body.through();
+    let cheapest = cheapest(func, costs, &batch.loop_, through);
     if let Some(price) = price.filter(|price| !price.classes.is_empty()) {
         price
             .classes
@@ -295,8 +297,8 @@ pub(super) fn batch_savings(
                             cost.body + cost.edges[*edge]
                         })
                         .sum::<u32>(),
-                    Work::Stores { blocks, lanes } => cheapest(func, costs, &batch.loop_, blocks)
-                        .into_iter()
+                    Work::Stores(lanes) => cheapest
+                        .iter()
                         .zip(lanes)
                         .map(|(work, lanes)| work.unwrap() * lanes)
                         .sum(),
@@ -306,8 +308,7 @@ pub(super) fn batch_savings(
             .min()
             .unwrap()
     } else {
-        let scalar =
-            cheapest(func, costs, &batch.loop_, &[])[0].unwrap() * u32::from(batch.plan.lanes);
+        let scalar = cheapest[0].unwrap() * u32::from(batch.plan.lanes);
         scalar.saturating_sub(words)
     }
 }

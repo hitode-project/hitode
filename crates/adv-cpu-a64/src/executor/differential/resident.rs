@@ -4572,7 +4572,7 @@ const KEYED: [Keyed; 17] = [
 ];
 
 /// More than one test for each pixel.
-const TESTED: [Keyed; 10] = [
+const TESTED: [Keyed; 14] = [
     ("key, then alpha", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.cmp(eax, ebx).unwrap();
@@ -4625,6 +4625,30 @@ const TESTED: [Keyed; 10] = [
         a.cmp(dword_ptr(edi), 0).unwrap();
         a.jne(skip).unwrap();
         a.set_label(&mut store).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("negative", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.js(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("not negative", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0).unwrap();
+        a.jns(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("negative difference", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0080_0000).unwrap();
+        a.js(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("signed after a zero test", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jle(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
     ("a clamp after the key", 1, 8, |a, skip| {
@@ -4782,12 +4806,258 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
                     &counts[4..7]
                 };
                 assert!(
-                    cases.iter().all(|&n| n > 0),
+                    counts[3] > 0 && cases.iter().all(|&n| n > 0),
                     "{}: {counts:?}",
                     trial.context
                 );
             }
         }
+    }
+}
+
+/// Loops that may stay scalar, but must not batch into something else.
+const HAZARDS: [Keyed; 7] = [
+    ("a read between stores of every pixel", 4, 0, |a, skip| {
+        a.mov(dword_ptr(edi), ebx).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dword_ptr(edi + 2048), eax).unwrap();
+    }),
+    ("a target read before its store", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi + 2048), ebp).unwrap();
+    }),
+    ("a wide register that only a store sets", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.movd(xmm0, dword_ptr(edi)).unwrap();
+        a.pcmpeqb(xmm0, xmm0).unwrap();
+        a.movd(dword_ptr(edi), xmm0).unwrap();
+    }),
+    ("negative word", 2, 0, |a, skip| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.cmp(ax, 0x7123).unwrap();
+        a.js(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("not negative byte", 1, 0, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.sub(al, 0x71).unwrap();
+        a.jns(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a high byte", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dh, al).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a byte or the whole register", 4, 0, |a, skip| {
+        let mut whole = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.cmp(eax, 0x8000_0000u32).unwrap();
+        a.jb(whole).unwrap();
+        a.mov(dl, al).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut whole).unwrap();
+        a.lea(edx, dword_ptr(eax + 9)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_hazards_match_the_interpreter() {
+    for keyed in HAZARDS {
+        let (name, width, ..) = keyed;
+        let mut data = keyed_data(keyed);
+        let key = data[..32].to_vec();
+        data[968..1000].copy_from_slice(&key);
+        for (down, shift) in [(false, 0), (true, 0), (false, 1), (true, 1), (false, -1)] {
+            for apart in [true, false] {
+                let image = keyed_image(keyed, down);
+                let count = 1000 / width;
+                let mut cpu = keyed_state(count);
+                if !apart {
+                    cpu.regs[7] = (DATA + 64).wrapping_add_signed(shift * width as i32);
+                    cpu.regs[6] = DATA + 64;
+                }
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} apart {apart} shift {shift}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(OUTPUT, &vector_data(77)).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_conditional_arms_compare_their_own_values() {
+    let image = Image::loop_body(|a, head, _| {
+        let mut joined = a.create_label();
+        a.movq(mm0, qword_ptr(esi)).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jz(joined).unwrap();
+        a.mov(eax, 7).unwrap();
+        a.set_label(&mut joined).unwrap();
+        a.mov(edx, 0).unwrap();
+        a.cmp(eax, 7).unwrap();
+        a.cmove(edx, ebx).unwrap();
+        a.movd(mm1, edx).unwrap();
+        a.movq(qword_ptr(edi), mm1).unwrap();
+        a.add(esi, 8).unwrap();
+        a.add(edi, 8).unwrap();
+        latch(a, head);
+    });
+    let mut rng = Rng(5);
+    let data = (0..200)
+        .flat_map(|_| [rng.next() as u32 & 1, rng.next() as u32])
+        .flat_map(u32::to_le_bytes)
+        .collect::<Vec<_>>();
+    let cpu = keyed_state(190);
+    let mut trial = Trial::new(&image, &cpu, "joined arms", &[], |m| {
+        m.write(DATA, &data).unwrap();
+    });
+    vector_install(&mut trial, cpu, 2);
+    assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+    trial.same_state();
+}
+
+/// The one lane that sets a register, at each place of two strips.
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_registers_come_from_the_last_lane_that_sets_them() {
+    const SETS: [Keyed; 6] = [
+        ("dword", 4, 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(skip).unwrap();
+            a.lea(edx, dword_ptr(eax + 7)).unwrap();
+        }),
+        ("dword of ones", 4, 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.cmp(eax, 0x0100_0000).unwrap();
+            a.jb(skip).unwrap();
+            a.lea(edx, dword_ptr(eax + 7)).unwrap();
+        }),
+        ("word", 2, 8, |a, skip| {
+            a.movzx(eax, word_ptr(esi)).unwrap();
+            a.mov(word_ptr(edi), ax).unwrap();
+            a.cmp(ax, bx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dx, ax).unwrap();
+        }),
+        ("byte", 1, 16, |a, skip| {
+            a.movzx(eax, byte_ptr(esi)).unwrap();
+            a.mov(byte_ptr(edi), al).unwrap();
+            a.cmp(al, bl).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dl, al).unwrap();
+        }),
+        ("stored word", 2, 8, |a, skip| {
+            a.movzx(eax, word_ptr(esi)).unwrap();
+            a.cmp(ax, bx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(word_ptr(edi), ax).unwrap();
+        }),
+        ("stored byte", 1, 16, |a, skip| {
+            a.movzx(eax, byte_ptr(esi)).unwrap();
+            a.cmp(al, bl).unwrap();
+            a.je(skip).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(byte_ptr(edi), al).unwrap();
+        }),
+    ];
+    for keyed in SETS {
+        let (name, width, lanes, _) = keyed;
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            let count = 640 / width;
+            for at in 0..2 * u32::from(lanes) {
+                let mut data = 0x00ff_00ffu32.to_le_bytes().repeat(1024);
+                let at = 320 + (at * width) as usize;
+                data[at..at + width as usize]
+                    .copy_from_slice(&0x7654_3210u32.to_le_bytes()[..width as usize]);
+                let mut cpu = keyed_state(count);
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} at {at}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Each step uses the last value twice. A walk of every path would not end.
+// spec: A64-OPT-10
+#[test]
+fn vector_recognition_visits_shared_values_once() {
+    let loops: [Keyed; 2] = [
+        ("sums of one value", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            for _ in 0..48 {
+                a.lea(eax, dword_ptr(eax + eax * 2)).unwrap();
+                a.and(eax, ebx).unwrap();
+            }
+            a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("conditional exchanges", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            for bit in 0..24 {
+                let mut next = a.create_label();
+                a.test(eax, 1 << bit).unwrap();
+                a.jz(next).unwrap();
+                a.mov(ebp, ebx).unwrap();
+                a.mov(ebx, edx).unwrap();
+                a.mov(edx, ebp).unwrap();
+                a.set_label(&mut next).unwrap();
+            }
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+    ];
+    for keyed in loops {
+        let image = keyed_image(keyed, false);
+        let cpu = keyed_state(100);
+        let mut trial = Trial::new(&image, &cpu, keyed.0, &[], |m| {
+            m.write(DATA, &vector_data(9)).unwrap();
+        });
+        trial.try_install_at(cpu);
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
     }
 }
 

@@ -32,11 +32,22 @@ impl<T: Clone + PartialEq> Tree<T> {
         }
     }
 
+    pub fn leaves(&self) -> Vec<T> {
+        match self {
+            Self::Leaf(value) => vec![value.clone()],
+            Self::Test(_, sides) => sides.iter().flat_map(Self::leaves).collect(),
+        }
+    }
+
     pub fn fold<U>(&self, leaf: &impl Fn(&T) -> U, join: &impl Fn(U, U) -> U) -> U {
         match self {
             Self::Leaf(value) => leaf(value),
             Self::Test(_, sides) => join(sides[0].fold(leaf, join), sides[1].fold(leaf, join)),
         }
+    }
+
+    pub fn any(&self, leaf: &impl Fn(&T) -> bool) -> bool {
+        self.fold(leaf, &|a, b| a || b)
     }
 
     /// Whether every leaf and every condition passes.
@@ -284,12 +295,11 @@ impl<'a> Flow<'a> {
         };
         let streams = &self.lp.streams;
         let stream = streams[last];
-        let place = |s: Stream| (s.addr, s.stride, s.width);
-        let writes = |s: &&Stream| s.write() && place(**s) == place(stream);
+        let writes = streams.iter().filter(|s| s.shares_place(stream)).count();
         if stores
             .iter()
-            .any(|&(i, _)| place(streams[i]) != place(stream))
-            || streams.iter().filter(writes).count() != stores.len()
+            .any(|&(i, _)| !streams[i].shares_place(stream))
+            || writes != stores.len()
         {
             return None;
         }

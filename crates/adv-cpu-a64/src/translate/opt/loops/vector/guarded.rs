@@ -3,59 +3,53 @@
 //! iteration stores.
 
 use super::flow::Guard;
-use super::{BatchBody, BatchEmitter, Program, Reg, Step, VReg, Value, Work};
+use super::{BatchBody, BatchEmitter, Block, Program, Reg, Step, VReg, Value, Work};
 use crate::encode::Size::X;
 use crate::encode::{Arr, fmov_from_v, mvn, str, strb, strh, vshrn, vumov};
 
-/// A strip that ends in `Step::Guarded`.
-pub(super) struct Body {
-    program: Program,
-    guard: Guard,
-    value: VReg,
+/// What a strip does if any of its lanes store.
+pub(super) struct Stored {
     mask: VReg,
     /// Whether a lane of ones in the mask stores.
     ones: bool,
+    /// The computation of what follows.
+    pub steps: Vec<Step>,
+    pub value: VReg,
     /// The store of the whole vector.
-    whole: Vec<Step>,
-    retained: Vec<(Value, u32, VReg)>,
+    pub whole: Vec<Step>,
+    pub retained: Vec<(Value, u32, VReg)>,
+}
+
+impl Stored {
+    pub fn new(mask: VReg, ones: bool) -> Self {
+        Self {
+            mask,
+            ones,
+            steps: Vec::new(),
+            value: mask,
+            whole: Vec::new(),
+            retained: Vec::new(),
+        }
+    }
+}
+
+pub(super) struct Body {
+    pub program: Program,
+    pub guard: Guard,
+    pub stored: Stored,
 }
 
 impl Body {
-    pub fn new(mut program: Program, guard: Guard) -> Self {
-        let guarded = |step: &Step| matches!(step, Step::Guarded { .. });
-        let at = program.code.iter().position(guarded).unwrap();
-        let mut whole = program.code.split_off(at);
-        let retained = whole
-            .extract_if(.., |step| matches!(step, Step::Retain(..)))
-            .map(|step| match step {
-                Step::Retain(value, bits, from) => (value, bits, from),
-                _ => unreachable!(),
-            })
-            .collect();
-        let Step::Guarded { value, mask, ones } = whole.remove(0) else {
-            unreachable!()
-        };
-        Self {
-            program,
-            guard,
-            value,
-            mask,
-            ones,
-            whole,
-            retained,
-        }
-    }
-
     fn retain(&self, emitter: &mut BatchEmitter<'_, '_>, lane: u32) {
         let log2 = self.program.shape.arr().log2();
-        for &(value, bits, from) in &self.retained {
+        for &(value, bits, from) in &self.stored.retained {
             emitter.retain(value, bits, (from, log2, lane));
         }
     }
 }
 
 impl BatchBody for Body {
-    fn classed(&self) -> bool {
+    fn priced(&self) -> bool {
         true
     }
 
@@ -64,31 +58,40 @@ impl BatchBody for Body {
     }
 
     fn lower(&self, emitter: &mut BatchEmitter<'_, '_>) {
-        const MASK: Reg = Reg::new(0);
-        const OTHER: Reg = Reg::new(1);
+        // The lanes that store, four bits for each byte, and the others.
+        const STORE: Reg = Reg::new(0);
+        const SKIP: Reg = Reg::new(1);
         // A spilled register passes through `ADDRESS`.
         const AT: Reg = Reg::new(2);
         const DATA: Reg = Reg::new(17);
-        let stream = self.guard.stream;
+        let (stream, stored) = (self.guard.stream, &self.stored);
         // The strip has charged each lane if there is more to it.
         let [skips, stores] = self.guard.charges.unwrap_or_default();
         let width = u32::from(stream.width);
         let lanes = u32::from(self.program.shape.lanes());
         let log2 = self.program.shape.arr().log2();
-        let bits = VReg::new(28);
         let here = |emitter: &mut BatchEmitter<'_, '_>| emitter.asm().offset() as u32 / 4;
+        let [none, all, exit] = [(); 3].map(|()| emitter.asm().label());
+
         let start = here(emitter);
         self.program.lower(emitter);
-        let [zeros, ones, exit] = [(); 3].map(|()| emitter.asm().label());
-        emitter.asm().emit_all(&[
-            // Four bits for each byte.
-            vshrn(Arr::B8, bits, self.mask, 4),
-            fmov_from_v(X, MASK, bits),
-        ]);
-        emitter.asm().cbz(X, false, MASK, zeros);
-        emitter.asm().emit(mvn(X, OTHER, MASK));
-        emitter.asm().cbz(X, false, OTHER, ones);
+        let bits = VReg::new(28);
+        emitter.asm().emit(vshrn(Arr::B8, bits, stored.mask, 4));
+        if stored.ones {
+            emitter.asm().emit(fmov_from_v(X, STORE, bits));
+        } else {
+            emitter
+                .asm()
+                .emit_all(&[fmov_from_v(X, SKIP, bits), mvn(X, STORE, SKIP)]);
+        }
+        emitter.asm().cbz(X, false, STORE, none);
         let common = here(emitter) - start;
+        self.program.lower_steps(&stored.steps, emitter, 0);
+        if stored.ones {
+            emitter.asm().emit(mvn(X, SKIP, STORE));
+        }
+        emitter.asm().cbz(X, false, SKIP, all);
+        let some = here(emitter) - start;
 
         // Lanes lie in memory order. The first iteration has the last one in
         // a loop that runs down.
@@ -96,24 +99,23 @@ impl BatchBody for Body {
         let low = stream
             .addr
             .shifted(first.wrapping_mul(stream.stride as u32));
-        let mixed = here(emitter);
         emitter.count_class(2);
+        let mixed = here(emitter);
         emitter.debit(skips * lanes as i32);
         emitter.address_in(AT, low);
-        let test = if self.ones { MASK } else { OTHER };
         let mut lane_words = 0;
         for iteration in 0..lanes {
             let lane = first.abs_diff(iteration);
             let next = emitter.asm().label();
             let from = here(emitter);
-            emitter.asm().tbz(false, test, (4 * lane) << log2, next);
+            emitter.asm().tbz(false, STORE, (4 * lane) << log2, next);
             let store = match width {
                 1 => strb,
                 2 => strh,
                 _ => |rt, rn, offset| str(crate::encode::Size::W, rt, rn, offset),
             };
             emitter.asm().emit_all(&[
-                vumov(log2, DATA, self.value, lane),
+                vumov(log2, DATA, stored.value, lane),
                 store(DATA, AT, width * lane),
             ]);
             self.retain(emitter, lane);
@@ -122,37 +124,36 @@ impl BatchBody for Body {
             lane_words = here(emitter) - from;
         }
         emitter.asm().b(exit);
-        let mixed = here(emitter) - mixed - lanes * lane_words;
+        let mixed = some + here(emitter) - mixed - lanes * (lane_words - 1);
 
-        let mut arm = |label, stored: bool| {
-            emitter.asm().bind(label);
-            let from = here(emitter);
-            emitter.count_class(u8::from(stored));
-            if stored {
-                self.program.lower_steps(&self.whole, emitter, 0);
-                self.retain(emitter, first.abs_diff(lanes - 1));
-            }
-            emitter.debit(if stored { stores } else { skips } * lanes as i32);
-            if label == zeros {
-                emitter.asm().b(exit);
-            }
-            here(emitter) - from
-        };
-        let (zero, one) = (arm(zeros, !self.ones), arm(ones, self.ones));
+        emitter.asm().bind(none);
+        emitter.count_class(0);
+        let from = here(emitter);
+        emitter.debit(skips * lanes as i32);
+        emitter.asm().b(exit);
+        let nothing = common + here(emitter) - from;
+
+        emitter.asm().bind(all);
+        emitter.count_class(1);
+        let from = here(emitter);
+        self.program.lower_steps(&stored.whole, emitter, 0);
+        self.retain(emitter, first.abs_diff(lanes - 1));
+        emitter.debit(stores * lanes as i32);
+        let whole = some + here(emitter) - from;
         emitter.asm().bind(exit);
-        let (all, none) = if self.ones { (one, zero) } else { (zero, one) };
 
+        // The words of a mixed strip are linear in the lanes that store.
         for (stored, words) in [
-            (0, none),
-            (lanes, all),
-            (1, mixed + lanes + lane_words - 1),
-            (lanes - 1, mixed + lanes + (lanes - 1) * (lane_words - 1)),
+            (0, nothing),
+            (lanes, whole),
+            (1, mixed + lane_words - 1),
+            (lanes - 1, mixed + (lanes - 1) * (lane_words - 1)),
         ] {
-            let work = Work::Stores {
-                blocks: self.guard.blocks.clone(),
-                lanes: [lanes - stored, stored],
-            };
-            emitter.price_class(work, common + words);
+            emitter.price_class(Work::Stores([lanes - stored, stored]), words);
         }
+    }
+
+    fn through(&self) -> &[Block] {
+        &self.guard.blocks
     }
 }

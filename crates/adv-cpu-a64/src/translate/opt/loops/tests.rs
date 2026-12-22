@@ -122,8 +122,8 @@ impl LoopKernel for TestKernel {
             name: "test",
             lanes: 16,
             inputs: vec![],
-            conditional: false,
-            exclusive_stores: false,
+            arm_pairs: false,
+            exclusive: None,
             body: Box::new(Self),
         })
     }

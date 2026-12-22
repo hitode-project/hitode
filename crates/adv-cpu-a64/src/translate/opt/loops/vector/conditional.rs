@@ -2,9 +2,9 @@
 //! computes only the arms that occurred and publishes each last writer.
 
 use super::{
-    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, IntUnary, Loop,
-    Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value, Values,
-    VecUnary, Work, packed_binary,
+    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, IntUnary, Known,
+    Loop, Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value,
+    Values, VecUnary, Work, packed_binary,
 };
 use crate::asm::Label;
 use crate::encode::Reg;
@@ -354,6 +354,7 @@ pub(super) fn recognize(
         })
         .collect();
     let values = Values {
+        known: Known::default(),
         func,
         defs,
         loop_: lp,
@@ -366,17 +367,7 @@ pub(super) fn recognize(
     let backwards = first.stride < 0;
     let mut inputs = Vec::new();
     let mut program = |build: &mut dyn FnMut(&mut Builder<'_>) -> Option<()>| {
-        let mut b = Builder {
-            values: &values,
-            shape,
-            mapped: BTreeMap::new(),
-            checked: std::collections::BTreeSet::new(),
-            insts: Vec::new(),
-            next: 0,
-            bindings: BTreeMap::new(),
-            conditions: BTreeMap::new(),
-            masks: BTreeMap::new(),
-        };
+        let mut b = Builder::new(&values, shape);
         b.read_inputs(groups)?;
         build(&mut b)?;
         let allocated = b.live_code()?;
@@ -396,14 +387,13 @@ pub(super) fn recognize(
     let tests = program(&mut |b| {
         let loads = b.mapped.clone();
         for (test, (value, bindings)) in walk.tests.iter().enumerate() {
-            b.bindings.clone_from(bindings);
+            b.bind(bindings, &loads);
             let condition = b.compare(*value)?;
             let mut bits = b.binary(condition.op, condition.left, condition.right);
             if condition.inverted {
                 bits = b.emit(OpCode::Unary(Unary::Not), vec![bits]);
             }
             b.effect(OpCode::ClassTest(test as u8), vec![bits]);
-            b.mapped.clone_from(&loads);
         }
         Some(())
     })?;
@@ -442,7 +432,7 @@ pub(super) fn recognize(
                 let loads = builder.mapped.clone();
                 let first = usize::from(a == b);
                 for (lane, arm) in [(0usize, left), (1, right)].into_iter().skip(first) {
-                    builder.bindings.clone_from(&arm.bindings);
+                    builder.bind(&arm.bindings, &loads);
                     if let Some(s) = arm.store {
                         let Access::Store(value) = s.access else {
                             unreachable!()
@@ -469,7 +459,6 @@ pub(super) fn recognize(
                         let physical = lane as u32 ^ u32::from(backwards);
                         outputs.push((OpCode::Publish(param, physical, ty), vec![value]));
                     }
-                    builder.mapped.clone_from(&loads);
                 }
                 for (op, value) in stores {
                     builder.effect(op, vec![value]);
@@ -492,8 +481,8 @@ pub(super) fn recognize(
         name: "conditional",
         lanes: 2,
         inputs,
-        conditional: true,
-        exclusive_stores: true,
+        arm_pairs: true,
+        exclusive: Some(first),
         body: Box::new(Cases {
             tests,
             dispatch,
