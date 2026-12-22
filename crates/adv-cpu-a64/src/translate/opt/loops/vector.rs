@@ -20,9 +20,11 @@ mod conditional;
 mod dot;
 mod flow;
 mod guarded;
+mod ops;
 mod sums;
 use conditional::Path as ClassPath;
 use flow::{Cost, Paths, Tree};
+use ops::{Integer, PackedUnary, packed_binary};
 
 /// The iterations that a case of a strip replaces.
 pub(in crate::translate::opt) enum Work {
@@ -839,68 +841,7 @@ impl<'a> Values<'a> {
                 return None;
             }
             for &(_, op) in &data.insts {
-                let allowed = match op {
-                    Op::Int(IntOp::Shl | IntOp::Shr | IntOp::Sar | IntOp::Ror, _, b) => {
-                        defs.constant(b).is_some()
-                    }
-                    Op::Int(
-                        IntOp::Add | IntOp::Sub | IntOp::And | IntOp::Or | IntOp::Xor | IntOp::Mul,
-                        ..,
-                    )
-                    | Op::IntUnary(
-                        IntUnary::Not
-                        | IntUnary::ZeroExtend8
-                        | IntUnary::ZeroExtend16
-                        | IntUnary::SignExtend8
-                        | IntUnary::SignExtend16,
-                        _,
-                    )
-                    | Op::Flags {
-                        kind:
-                            FlagKind::Add
-                            | FlagKind::AddCarry
-                            | FlagKind::Sub
-                            | FlagKind::SubBorrow
-                            | FlagKind::Increment
-                            | FlagKind::Decrement
-                            | FlagKind::Logic
-                            | FlagKind::Shl
-                            | FlagKind::Shr
-                            | FlagKind::Sar
-                            | FlagKind::Rol
-                            | FlagKind::Ror
-                            | FlagKind::MulSigned,
-                        ..
-                    }
-                    | Op::Load { .. }
-                    | Op::Store { .. }
-                    | Op::PageCross { .. }
-                    | Op::Aligned { .. }
-                    | Op::FrameDisjoint { .. }
-                    | Op::Validate
-                    | Op::FpValidate { .. }
-                    | Op::Constant(..)
-                    | Op::Test { .. }
-                    | Op::Select { .. }
-                    | Op::X87Load { .. }
-                    | Op::X87Single(..)
-                    | Op::Fp(..)
-                    | Op::Fma {
-                        op: FmaOp::Add | FmaOp::RevSub,
-                        ..
-                    }
-                    | Op::FpUnary(FpUnary::Neg | FpUnary::Abs, _)
-                    | Op::FromInt(_)
-                    | Op::X87Store { .. }
-                    | Op::X87StoreC1 { .. } => true,
-                    Op::Bits { to, value } => to != Type::F64 && func.ty(value) != Type::F64,
-                    Op::Vec(op, ..) => {
-                        packed_binary(op, false).is_some() || packed_binary(op, true).is_some()
-                    }
-                    Op::VecUnary(VecUnary::Low64 | VecUnary::ShiftImm(_, 0..=2, _, _), _) => true,
-                    _ => false,
-                };
-                if !allowed {
+                if !ops::replaces(func, defs, op) {
                     return None;
                 }
             }
@@ -1534,12 +1475,12 @@ impl<'a> Builder<'a> {
         // Each dword holds independent byte, word or dword lanes. Combine
         // four such results without mixing bits between guest iterations.
         if self.shape == Shape::Scalar(4)
-            && let Some(Op::Vec(VecOp::Same(op, log @ 0..=2, _), a, b)) = defs.op(v)
-            && !matches!(op, Same::Addp | Same::Sshl | Same::Ushl)
+            && let Some(Op::Vec(VecOp::Same(op, log, _), a, b)) = defs.op(v)
+            && let Some(op) = ops::same_lanes(op, log)
         {
             let a = self.scalar(a, u32::MAX)?;
             let b = self.scalar(b, u32::MAX)?;
-            return Some(self.binary(Binary::Same(op, Arr::new(u32::from(log), true)), a, b));
+            return Some(self.binary(Binary::Same(op, ops::vectors(log)), a, b));
         }
         if self.values.func.ty(v) != Type::I32 {
             return None;
@@ -1587,36 +1528,27 @@ impl<'a> Builder<'a> {
                 let op = if ones { Logic::And } else { Logic::Bic };
                 self.binary(Binary::Logic(op), one, lanes)
             }
-            Op::Int(op, a, b) => match op {
-                IntOp::And | IntOp::Or | IntOp::Xor => {
-                    let (a, b, kind) = match op {
-                        IntOp::And => {
-                            // Lanes hold anything where they are not asked, so
-                            // one side must be right where the other is not.
-                            let (sa, sb) = (self.values.may_set(a), self.values.may_set(b));
-                            (
-                                self.scalar(a, mask & sb)?,
-                                self.scalar(b, mask & (sa | !sb))?,
-                                Logic::And,
-                            )
-                        }
-                        IntOp::Or => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Orr),
-                        _ => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Eor),
+            Op::Int(op, a, b) => match ops::integer(op)? {
+                Integer::Logic(kind) => {
+                    let (of_a, of_b) = if kind == Logic::And {
+                        // Lanes hold anything where they are not asked, so
+                        // one side must be right where the other is not.
+                        let (sa, sb) = (self.values.may_set(a), self.values.may_set(b));
+                        (mask & sb, mask & (sa | !sb))
+                    } else {
+                        (mask, mask)
                     };
+                    let a = self.scalar(a, of_a)?;
+                    let b = self.scalar(b, of_b)?;
                     self.binary(Binary::Logic(kind), a, b)
                 }
-                IntOp::Add | IntOp::Sub | IntOp::Mul => {
-                    let kind = match op {
-                        IntOp::Add => Same::Add,
-                        IntOp::Sub => Same::Sub,
-                        _ => Same::Mul,
-                    };
+                Integer::Same(kind) => {
                     let demand = u32::MAX >> mask.leading_zeros();
                     let a = self.scalar(a, demand)?;
                     let b = self.scalar(b, demand)?;
                     self.binary(Binary::Same(kind, arr), a, b)
                 }
-                IntOp::Shl => {
+                Integer::Left => {
                     let shift = defs.constant(b)? as u32 & 31;
                     if shift >= bits {
                         self.constant(0)
@@ -1625,10 +1557,10 @@ impl<'a> Builder<'a> {
                         self.shift(ShiftImm::Shl, shift, a)
                     }
                 }
-                IntOp::Shr | IntOp::Sar => {
+                Integer::Right { signed } => {
                     let shift = defs.constant(b)? as u32 & 31;
                     let input = self.values.may_set(a);
-                    let signed = op == IntOp::Sar && input >> 31 != 0;
+                    let signed = signed && input >> 31 != 0;
                     if bits < 32 && ((input >> bits) != 0 || signed) {
                         return None;
                     }
@@ -1644,46 +1576,31 @@ impl<'a> Builder<'a> {
                         self.shift(op, shift, a)
                     }
                 }
-                _ => return None,
             },
-            Op::IntUnary(op, a) => match op {
-                IntUnary::Not => {
-                    let a = self.scalar(a, mask)?;
-                    self.emit(OpCode::Unary(Unary::Not), vec![a])
+            Op::IntUnary(IntUnary::Not, a) => {
+                let a = self.scalar(a, mask)?;
+                self.emit(OpCode::Unary(Unary::Not), vec![a])
+            }
+            Op::IntUnary(op, a) => {
+                let (width, signed) = ops::extension(op)?;
+                let low = low_mask(width);
+                let sign = if signed && mask & !low != 0 {
+                    1 << (width * 8 - 1)
+                } else {
+                    0
+                };
+                let a = self.scalar(a, mask & low | sign)?;
+                if mask & !low == 0 {
+                    a
+                } else if signed {
+                    let shift = bits - u32::from(width) * 8;
+                    let a = self.shift(ShiftImm::Shl, shift, a);
+                    self.shift(ShiftImm::Sshr, shift, a)
+                } else {
+                    let b = self.constant(u128::from(low));
+                    self.binary(Binary::Logic(Logic::And), a, b)
                 }
-                IntUnary::ZeroExtend8
-                | IntUnary::ZeroExtend16
-                | IntUnary::SignExtend8
-                | IntUnary::SignExtend16 => {
-                    let width = if matches!(op, IntUnary::ZeroExtend8 | IntUnary::SignExtend8) {
-                        1
-                    } else {
-                        2
-                    };
-                    let low = low_mask(width);
-                    let signed = matches!(op, IntUnary::SignExtend8 | IntUnary::SignExtend16);
-                    let a = self.scalar(
-                        a,
-                        mask & low
-                            | if signed && mask & !low != 0 {
-                                1 << (width * 8 - 1)
-                            } else {
-                                0
-                            },
-                    )?;
-                    if mask & !low == 0 {
-                        a
-                    } else if signed {
-                        let shift = bits - u32::from(width) * 8;
-                        let a = self.shift(ShiftImm::Shl, shift, a);
-                        self.shift(ShiftImm::Sshr, shift, a)
-                    } else {
-                        let b = self.constant(u128::from(low));
-                        self.binary(Binary::Logic(Logic::And), a, b)
-                    }
-                }
-                _ => return None,
-            },
+            }
             Op::Select { cond, a, b } => self.select(cond, a, b, mask)?,
             _ => return None,
         })
@@ -1993,32 +1910,32 @@ impl<'a> Builder<'a> {
             self.emit(OpCode::Broadcast(v), vec![])
         } else {
             match defs.op(v)? {
-                Op::VecUnary(VecUnary::Low64, a) if !full => self.packed(a)?,
                 Op::Bits { value, .. } if !full => {
                     let input = self.scalar(value, u32::MAX)?;
                     let low = self.constant(0xffff_ffff);
                     self.binary(Binary::Logic(Logic::And), input, low)
                 }
-                Op::VecUnary(VecUnary::Shuffle(1, imm, false), a) if !full => {
-                    let a = self.packed(a)?;
-                    self.emit(OpCode::Unary(Unary::ShuffleWords(imm)), vec![a])
-                }
                 Op::Load { .. } if !full => self.scalar(v, u32::MAX)?,
-                Op::VecUnary(VecUnary::ShiftImm(op, log, n, q), a) if q == full && log <= 2 => {
-                    let arr = Arr::new(u32::from(log), true);
-                    let n = u32::from(n);
-                    if n == 0 {
-                        self.packed(a)?
-                    } else if n >= arr.bits() && !matches!(op, ShiftImm::Sshr) {
+                Op::VecUnary(op, a) => match ops::packed_unary(op, full)? {
+                    PackedUnary::Low => self.packed(a)?,
+                    PackedUnary::ShuffleWords(imm) => {
+                        let a = self.packed(a)?;
+                        self.emit(OpCode::Unary(Unary::ShuffleWords(imm)), vec![a])
+                    }
+                    PackedUnary::Shift(_, _, 0) => self.packed(a)?,
+                    PackedUnary::Shift(op, arr, n)
+                        if n >= arr.bits() && !matches!(op, ShiftImm::Sshr) =>
+                    {
                         self.constant(0)
-                    } else {
+                    }
+                    PackedUnary::Shift(op, arr, n) => {
                         let a = self.packed(a)?;
                         self.emit(
                             OpCode::Unary(Unary::Shift(op, arr, n.min(arr.bits()))),
                             vec![a],
                         )
                     }
-                }
+                },
                 Op::Vec(op, a, b) => {
                     let kind = packed_binary(op, full)?;
                     let mut a = self.packed(a)?;
@@ -2046,7 +1963,7 @@ impl<'a> Builder<'a> {
             Some(
                 Op::X87Load { single: true, .. } | Op::X87Single(..) | Op::Fma { single: true, .. },
             ) => true,
-            Some(Op::FpUnary(FpUnary::Neg | FpUnary::Abs, a)) => self.known_exact_f32(a),
+            Some(Op::FpUnary(_, a)) => self.known_exact_f32(a),
             _ => false,
         }
     }
@@ -2363,7 +2280,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Op::Fma {
-                op: fma_op @ (FmaOp::Add | FmaOp::RevSub),
+                op,
                 a,
                 b,
                 c,
@@ -2376,27 +2293,15 @@ impl<'a> Builder<'a> {
                     proved & SINGLE_RESULT != 0
                 } =>
             {
+                let sub = ops::fused(op)?;
                 let av = self.float_val(a, false, single)?;
                 let bv = self.float_val(b, false, single)?;
                 let cv = self.float_val(c, false, single)?;
-                self.emit(
-                    OpCode::FpFma {
-                        sub: fma_op == FmaOp::RevSub,
-                        double,
-                    },
-                    vec![av, bv, cv],
-                )
+                self.emit(OpCode::FpFma { sub, double }, vec![av, bv, cv])
             }
-            Op::FpUnary(op @ (FpUnary::Neg | FpUnary::Abs), a) => {
+            Op::FpUnary(op, a) => {
                 let av = self.float_val(a, need_check, exact_f32)?;
-                self.emit(
-                    OpCode::Unary(if op == FpUnary::Neg {
-                        Unary::FpNeg(double)
-                    } else {
-                        Unary::FpAbs(double)
-                    }),
-                    vec![av],
-                )
+                self.emit(OpCode::Unary(ops::float_unary(op, double)), vec![av])
             }
             _ => return None,
         };
@@ -3432,25 +3337,6 @@ impl<'a> Builder<'a> {
             emit_addr(code, instruction);
         }
     }
-}
-
-fn packed_binary(op: VecOp, full: bool) -> Option<Binary> {
-    Some(match op {
-        VecOp::Unpack(op @ (Permute::Zip1 | Permute::Zip2), log, false) if !full && log < 2 => {
-            Binary::Unpack(op, log)
-        }
-        VecOp::Pack(op, log, false) if !full => Binary::Pack(op, log),
-        VecOp::And(q) if q == full => Binary::Logic(Logic::And),
-        VecOp::AndNot(q) if q == full => Binary::Logic(Logic::Bic),
-        VecOp::Or(q) if q == full => Binary::Logic(Logic::Orr),
-        VecOp::Xor(q) if q == full => Binary::Logic(Logic::Eor),
-        VecOp::Same(op, log, q)
-            if q == full && log <= 2 && !matches!(op, Same::Addp | Same::Sshl | Same::Ushl) =>
-        {
-            Binary::Same(op, Arr::new(u32::from(log), true))
-        }
-        _ => return None,
-    })
 }
 
 fn low_mask(width: u8) -> u32 {

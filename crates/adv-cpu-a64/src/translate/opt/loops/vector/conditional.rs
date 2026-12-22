@@ -2,9 +2,9 @@
 //! computes only the arms that occurred and publishes each last writer.
 
 use super::{
-    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, IntUnary, Known,
-    Loop, Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value,
-    Values, VecUnary, Work, packed_binary,
+    Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, Known, Loop,
+    Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value, Values,
+    Work, ops,
 };
 use crate::asm::Label;
 use crate::encode::Reg;
@@ -142,35 +142,12 @@ impl Walk<'_> {
                             | FlagKind::Shr,
                         ..
                     } => {}
-                    Op::Int(
-                        IntOp::Add
-                        | IntOp::Sub
-                        | IntOp::And
-                        | IntOp::Or
-                        | IntOp::Xor
-                        | IntOp::Shl
-                        | IntOp::Shr
-                        | IntOp::Sar
-                        | IntOp::Mul,
-                        ..,
-                    ) => {}
-                    Op::IntUnary(
-                        IntUnary::Not
-                        | IntUnary::ZeroExtend8
-                        | IntUnary::ZeroExtend16
-                        | IntUnary::SignExtend8
-                        | IntUnary::SignExtend16,
-                        _,
-                    ) => {}
+                    Op::Int(op, ..) if ops::integer(op).is_some() => {}
+                    Op::IntUnary(op, _) if ops::integer_unary(op) => {}
                     Op::Bits { to, value }
                         if to != Type::F64 && self.func.ty(value) != Type::F64 => {}
-                    Op::Vec(op, ..) if packed_binary(op, false).is_some() => {}
-                    Op::VecUnary(
-                        VecUnary::Shuffle(1, _, false)
-                        | VecUnary::Low64
-                        | VecUnary::ShiftImm(_, 0..=2, _, false),
-                        _,
-                    ) => {}
+                    Op::Vec(op, ..) if ops::packed_binary(op, false).is_some() => {}
+                    Op::VecUnary(op, _) if ops::packed_unary(op, false).is_some() => {}
                     _ => return None,
                 }
             }
