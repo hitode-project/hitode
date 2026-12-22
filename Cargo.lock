@@ -217,6 +217,7 @@ dependencies = [
 name = "adv-launcher"
 version = "0.3.4"
 dependencies = [
+ "adv-codepage",
  "adv-gpu",
  "adv-report",
  "adv-shell",

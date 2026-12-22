@@ -13,7 +13,7 @@
   import WineEnvironmentSetting from "../components/WineEnvironmentSetting.svelte";
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
-  import { preview } from "../lib/bridge";
+  import { libraryOnly, preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
   import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
@@ -154,11 +154,13 @@
   </div>
   <div class="stack">
     {#if !phone}{@render playback()}{/if}
-    <section class="sec" aria-labelledby="g-saves">
-      <h2 id="g-saves">{t("存档")}</h2>
-      <SaveStorageSetting />
-      <SaveSyncSetting />
-    </section>
+    {#if !libraryOnly}
+      <section class="sec" aria-labelledby="g-saves">
+        <h2 id="g-saves">{t("存档")}</h2>
+        <SaveStorageSetting />
+        <SaveSyncSetting />
+      </section>
+    {/if}
 
     <section class="sec" aria-labelledby="g-store">
       <h2 id="g-store">{t("存储")}</h2>

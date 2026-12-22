@@ -1,0 +1,17 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "identifier": "org.hitode.launcher.dev",
+  "app": {
+    "appDirectoriesOverride": "./hitode-dev",
+    "windows": [
+      {
+        "label": "main",
+        "title": "Hitode",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 720,
+        "minHeight": 560
+      }
+    ]
+  }
+}

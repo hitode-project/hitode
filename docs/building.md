@@ -147,6 +147,15 @@ mock game or `?phone&game&cutout=hole` for touch controls. The browser
 cannot exercise native pointer routing or composition. Run `pnpm check`,
 `pnpm test` and `pnpm build` in the launcher directory.
 
+On Windows x64 install the Rust MSVC toolchain, Visual Studio C++ build tools,
+CMake, LLVM and WebView2. The Windows development window uses the native title
+bar and keeps its library, WebView2 profile and caches under `hitode-dev` beside
+the executable. Cleaning that target directory also removes this development
+profile. Test folder import, PE code page detection, library edits, VNDB,
+font selection and reports without Wine or FFmpeg. The Windows shell has no
+game execution, disc installation, save sets or sync. Use the browser preview
+for the simulated overlay and Android for a live game.
+
 Native game builds use `media` and need FFmpeg. On Apple silicon:
 
 ```sh

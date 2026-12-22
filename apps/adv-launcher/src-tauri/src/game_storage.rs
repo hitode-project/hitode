@@ -27,6 +27,7 @@ impl Activity {
         Ok(Lease(self.0.clone()))
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn is_busy(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -231,6 +232,7 @@ fn run_startup_maintenance(
     let _ = prune_wine_mount_temps(&data_dir.join("wine"));
     let _ = clear_legacy_gpu_caches(&data_dir.join("games"));
     let _ = prune_orphan_gpu_caches(&cache_dir.join("gpu"), known_games);
+    #[cfg(not(windows))]
     let _ =
         crate::save_sets::prune_and_gc_locked(data_dir, None, std::time::Duration::from_secs(600));
     #[cfg(target_os = "ios")]
@@ -553,6 +555,9 @@ fn measure_storage(
             screenshots_bytes.saturating_add(real_dir_bytes(&documents.join("Screenshots"))?);
     }
 
+    #[cfg(windows)]
+    let save_backups_bytes = 0;
+    #[cfg(not(windows))]
     let save_backups_bytes = crate::save_sets::total_save_store_bytes(data_dir);
     Ok(StorageSummary {
         data_dir: data_dir.to_path_buf(),

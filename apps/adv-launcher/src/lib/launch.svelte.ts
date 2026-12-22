@@ -1,7 +1,7 @@
 import { t } from "./i18n.svelte";
 import { tick, untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
-import { inTauri, onHostEvent } from "./bridge";
+import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { device } from "./device.svelte";
 import {
   importRuntimeComponent,
@@ -436,7 +436,10 @@ export class LaunchFlow {
       if (game.offline === "missing") this.recovery = "missing";
       return;
     }
-    // Only builds with a native game view register start_game (macOS for now).
+    if (libraryOnly) {
+      this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
+      return;
+    }
     if (!inTauri) {
       // Exercise the overlay on the mock scene only in the browser dev server.
       if (import.meta.env.DEV && game) {
