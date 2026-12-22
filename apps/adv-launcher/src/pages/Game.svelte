@@ -1234,6 +1234,7 @@
         profile={activeProfile}
         layout={effectiveLayout}
         editing={false}
+        onsubtitle={action => subtitles.shortcut(action)}
         latchCtrl={ff === "toggle"}
         onmenu={() => openMenu()}
         onkeyboard={openTextBar}

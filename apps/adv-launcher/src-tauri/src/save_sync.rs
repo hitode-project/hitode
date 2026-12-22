@@ -123,6 +123,8 @@ pub struct CachedDeviceHeads {
 #[serde(rename_all = "camelCase")]
 pub struct SyncLocalState {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
+    subtitles: SubtitlePreferences,
     /// Explicit manual cross-device work-key overrides (`local_game_id -> work_key`).
     #[serde(default)]
     pub work_key_overrides: BTreeMap<String, String>,
@@ -625,12 +627,74 @@ pub struct RemoteSetHead {
     pub deleted_at: Option<u64>,
 }
 
+// Only player-authored settings travel with a work. Never include keys,
+// captured dialogue, activation state or device-specific layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubtitlePreferences {
+    // Local storage uses library IDs. Device heads only use portable work keys.
+    games: BTreeMap<String, SharedGame>,
+    global: BTreeMap<String, SharedVocabulary>,
+}
+
+impl SubtitlePreferences {
+    fn is_empty(&self) -> bool {
+        self.games.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct SharedGame {
+    code: String,
+    sources: Vec<String>,
+    clean: Vec<String>,
+    vocabulary: BTreeMap<String, SharedVocabulary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedSubtitles {
+    #[serde(flatten)]
+    game: SharedGame,
+    global: BTreeMap<String, SharedVocabulary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct SharedVocabulary {
+    terms: String,
+    names: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inherit: Option<bool>,
+}
+
+#[tauri::command]
+pub(crate) async fn set_subtitle_sync(
+    app: tauri::AppHandle,
+    settings: SubtitlePreferences,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // Leave room for the save heads in the 4 MiB metadata budget.
+        if serde_json::to_vec(&settings)
+            .map_err(|e| e.to_string())?
+            .len()
+            > 1024 * 1024
+        {
+            return Err("subtitle sync limit exceeded".to_owned());
+        }
+        with_sync_state_mut(&data_dir, |state| state.subtitles = settings)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 /// Per-device head shard (`devices/<device_id>/heads.json`). Each device writes
 /// ONLY its own document, avoiding overwrite races on lock-free remotes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceHeadsDoc {
     pub version: u32,
+    #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
+    subtitles: SubtitlePreferences,
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
@@ -655,6 +719,9 @@ pub enum HeadFetchResult {
 /// Transport interface implemented by WebDAV, S3, LAN mTLS peers, encrypted
 /// wrappers and in-memory test backends.
 pub trait SyncTransport {
+    fn protected(&self) -> bool {
+        false
+    }
     fn transport_id(&self) -> &str;
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String>;
     fn list_devices(&self) -> Result<Vec<String>, String>;
@@ -1338,6 +1405,8 @@ pub enum SetSyncOutcome {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameSyncReport {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<SharedSubtitles>,
     pub game_id: String,
     pub work_key: Option<String>,
     pub outcomes: Vec<SetSyncOutcome>,
@@ -1632,6 +1701,7 @@ fn empty_device_heads(identity: &DeviceIdentity) -> DeviceHeadsDoc {
         platform: identity.platform.clone(),
         seq: 0,
         updated_at: library::now(),
+        subtitles: SubtitlePreferences::default(),
         works: BTreeMap::new(),
     }
 }
@@ -3139,6 +3209,7 @@ pub(crate) fn sync_game_core_with_activity(
     // Phase 1 (locked): capture active snapshot and planning inputs.
     let Some(snap) = phase1_collect_local(game, roots, reg_io, is_game_running)? else {
         return Ok(GameSyncReport {
+            subtitles: Vec::new(),
             game_id: game.id.clone(),
             work_key: None,
             outcomes: Vec::new(),
@@ -3210,6 +3281,32 @@ pub(crate) fn sync_game_core_with_activity(
 
     let mut outcomes = Vec::new();
     let mut dirty_self_doc = false;
+    let mut subtitles = Vec::new();
+    let local = &working_state.subtitles;
+    let shared = &mut self_doc.subtitles;
+    if transport.protected() {
+        if let Some(game_settings) = local.games.get(&game.id) {
+            if shared.games.get(&snap.work_key) != Some(game_settings)
+                || shared.global != local.global
+            {
+                shared
+                    .games
+                    .insert(snap.work_key.clone(), game_settings.clone());
+                shared.global.clone_from(&local.global);
+                dirty_self_doc = true;
+            }
+            for doc in &remote_docs {
+                if let Some(game) = doc.subtitles.games.get(&snap.work_key) {
+                    subtitles.push(SharedSubtitles {
+                        game: game.clone(),
+                        global: doc.subtitles.global.clone(),
+                    });
+                }
+            }
+        } else if shared.games.remove(&snap.work_key).is_some() {
+            dirty_self_doc = true;
+        }
+    }
 
     for ssid in all_sync_ids {
         let local_set = snap.local_sets.get(&ssid);
@@ -3310,6 +3407,7 @@ pub(crate) fn sync_game_core_with_activity(
     })?;
 
     Ok(GameSyncReport {
+        subtitles,
         game_id: game.id.clone(),
         work_key: Some(snap.work_key),
         outcomes,
@@ -4172,11 +4270,18 @@ pub(crate) fn build_local_device_heads_doc(
     let state = load_sync_state(data_dir);
     let mut works: BTreeMap<String, BTreeMap<String, RemoteSetHead>> = BTreeMap::new();
     let mut latest_updated = identity.created_at;
+    let mut subtitles = SubtitlePreferences {
+        global: state.subtitles.global.clone(),
+        ..Default::default()
+    };
 
     for game in games {
         let Some(work_key) = resolve_work_key(game, &state, None) else {
             continue;
         };
+        if let Some(data) = state.subtitles.games.get(&game.id) {
+            subtitles.games.insert(work_key.clone(), data.clone());
+        }
         let Ok(index) = ensure_game_sets(data_dir, &game.id, Some(work_key.clone())) else {
             continue;
         };
@@ -4250,6 +4355,7 @@ pub(crate) fn build_local_device_heads_doc(
         platform: identity.platform,
         seq: latest_updated,
         updated_at: latest_updated,
+        subtitles,
         works,
     })
 }
@@ -4443,6 +4549,9 @@ mod tests {
     }
 
     impl SyncTransport for MemorySyncTransport {
+        fn protected(&self) -> bool {
+            self.id == "mem:protected"
+        }
         fn transport_id(&self) -> &str {
             &self.id
         }
@@ -4789,6 +4898,49 @@ mod tests {
         // Game-running guard blocks sync immediately.
         let remote = MemorySyncTransport::new();
         assert!(sync_game_core(&dev.game, &dev.roots(), &dev.reg, &remote, &|| true).is_err());
+    }
+
+    // spec: HOST-SAVE-8, HOST-OVL-11
+    #[test]
+    fn subtitle_sharing_requires_protection_and_opt_in_at_both_ends() {
+        let mut remote = MemorySyncTransport::new();
+        let a = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
+        let b = TestDevice::new("B", "b", Some("v100"), b"EXE", 932);
+        let data = SharedGame {
+            sources: vec!["hint".into()],
+            ..Default::default()
+        };
+        with_sync_state_mut(&a.data_dir, |state| {
+            state.subtitles.games.insert("a".into(), data.clone())
+        })
+        .unwrap();
+        a.sync(&remote).unwrap();
+        assert!(
+            remote
+                .inner
+                .lock()
+                .unwrap()
+                .heads
+                .values()
+                .all(|(_, doc)| doc.subtitles.is_empty())
+        );
+        remote.id = "mem:protected".into();
+        a.sync(&remote).unwrap();
+        assert!(b.sync(&remote).unwrap().subtitles.is_empty());
+        with_sync_state_mut(&b.data_dir, |state| {
+            state
+                .subtitles
+                .games
+                .insert("b".into(), SharedGame::default())
+        })
+        .unwrap();
+        assert_eq!(
+            b.sync(&remote).unwrap().subtitles,
+            [SharedSubtitles {
+                game: data,
+                global: BTreeMap::new()
+            }]
+        );
     }
 
     // spec: HOST-SAVE-8
@@ -5161,6 +5313,7 @@ mod tests {
             platform: "linux".into(),
             seq: 1,
             updated_at: 10,
+            subtitles: SubtitlePreferences::default(),
             works: BTreeMap::new(),
         };
         rogue_doc

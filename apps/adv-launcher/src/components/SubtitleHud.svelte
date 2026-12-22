@@ -2,7 +2,7 @@
   import { tick, untrack } from "svelte";
   import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
-  import { globalVocabulary, mergeTables } from "../lib/glossary";
+  import { globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
   import type { Novel } from "../lib/host";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -10,6 +10,7 @@
   import { region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
+  import { spatialNav } from "../lib/spatial-nav.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import { compose, endsDialogue, originalLang, remember, type Dialogue, type Reading } from "../lib/subtitles";
   import {
@@ -43,7 +44,9 @@
   type Tab = "text" | "streams" | "vocabulary" | "style";
   const touch = $derived(device.touch || device.phone);
   const reader = untrack(() => new SubtitleReader(gameId, codepage));
-  let enabled = $state(false);
+  let enabled = $state(untrack(() => !!reader.options.enabled));
+  let trial = $state.raw<Map<string, string>>();
+  let offered = $state(untrack(() => !!reader.options.suggestAuto));
   let hidden = $state(false);
   let automatic = $state(false);
   let error = $state("");
@@ -58,7 +61,7 @@
   const tabs = $derived<{ value: Tab; label: string }[]>([
     { value: "text", label: t("字幕") },
     ...(enabled ? [{ value: "streams" as const, label: t("文本来源") }] : []),
-    ...(service?.model ? [{ value: "vocabulary" as const, label: t("词表") }] : []),
+    ...(service ? [{ value: "vocabulary" as const, label: t("词表") }] : []),
     { value: "style", label: t("外观") },
   ]);
   function pickTab(next: Tab) {
@@ -73,7 +76,26 @@
     selected = undefined;
   }
   $effect(() => {
-    if (!panel || !tabs.some(t => t.value === tab)) untrack(() => pickTab("text"));
+    if (trial && panel) trial = undefined;
+    if ((!panel && !trial) || !tabs.some(t => t.value === tab)) untrack(() => pickTab("text"));
+  });
+
+  function tryReading() {
+    if (!finishEditing()) return;
+    trial = new Map(Array.from(reader.lines, ([source, line]) => [source, line.text]));
+    onresume();
+  }
+
+  $effect(() => {
+    if (!trial || !playing) return;
+    const samples = reader.selected.length && !reader.selected.includes("") ? reader.selected
+      : reader.candidates.size ? reader.candidates : reader.lines.keys();
+    for (const source of samples) {
+      const line = reader.lines.get(source);
+      if (!line || trial.get(source) === line.text) continue;
+      const timer = setTimeout(onopen, 200);
+      return () => clearTimeout(timer);
+    }
   });
 
   function selectSources(names?: string[]) {
@@ -84,6 +106,11 @@
     }
   }
   export function finishEditing() {
+    if (quick && !quick.value.trim()) {
+      quick = undefined;
+      return true;
+    }
+    if (quick) return saveQuick();
     if (!glossary || glossary.save()) return true;
     pickTab("vocabulary");
     return false;
@@ -96,6 +123,16 @@
   function openBar() {
     onopen();
     if (needsConfirmation) pickTab("streams");
+  }
+
+  function setAutomatic(value: boolean) {
+    automatic = value;
+    offered = false;
+    reader.save({ suggestAuto: value });
+    if (value && reader.needsConfirmation && reader.candidates.size) {
+      if (!panel) onopen();
+      pickTab("streams");
+    }
   }
 
   let switching = $state(false);
@@ -124,6 +161,8 @@
     if (service && next.revision <= service.revision) return;
     if (service) pickTab(tab);
     automatic = false;
+    if (service) offered = false;
+    if (live && service) live.translation = "";
     error = "";
     service = next;
   }
@@ -270,16 +309,28 @@
   });
 
   $effect(() => {
-    if (!enabled) return;
+    if (!enabled && !panel) return;
     let connected = true;
-    const stopReader = untrack(() => reader.connect(reason => { error = reason; enabled = false; }));
-    const stopMenu = onHostEvent<string>("subtitle-menu", menuAction);
     const changed = subscribeHost<TranslationConfig>("translation-config-changed", applyConfig);
     void changed.ready.then(async () => {
       if (!connected) return;
       const config = await translationConfig();
       if (connected) applyConfig(config);
     }).catch(reason => { if (connected) error = translationError(reason); });
+    return () => {
+      connected = false;
+      changed.close();
+    };
+  });
+
+  $effect(() => onHostEvent<SubtitleAction>("subtitle-shortcut", action => {
+    if (playing) shortcut(action);
+  }));
+
+  $effect(() => {
+    if (!enabled) return;
+    const stopReader = untrack(() => reader.connect(reason => { error = reason; enabled = false; }));
+    const stopMenu = onHostEvent<string>("subtitle-menu", menuAction);
     const client = translationStream((value, message, done) => {
       if (!pending) return;
       if (!done) {
@@ -299,13 +350,12 @@
     });
     stream = client;
     return () => {
-      connected = false;
       stopMenu();
-      changed.close();
       pickTab("text");
       stopReader();
       client.close();
-      stream = service = undefined;
+      stream = undefined;
+      trial = undefined;
       hidden = automatic = false;
     };
   });
@@ -335,7 +385,7 @@
     const context = instructions;
     untrack(() => {
       if (active && item && pending === item && context === previousInstructions) return;
-      if (item && context !== previousInstructions) item.translation = "";
+      if (active && item && context !== previousInstructions) item.translation = "";
       previousInstructions = context;
       request(active && !item?.translation ? item : undefined);
     });
@@ -362,6 +412,7 @@
   }
 
   export function shortcut(action: SubtitleAction) {
+    if (trial) return onopen();
     if (action === "subtitle-history") {
       onopen();
       reviewing = true;
@@ -383,6 +434,29 @@
     }
   }
 
+  const historyIndex = $derived(reviewing && selected ? history.indexOf(selected) : -1);
+  function browse(delta: number) {
+    const entry = history[historyIndex - delta];
+    if (entry) readEntry(entry);
+    else if (delta > 0 && historyIndex === 0) pickTab("text");
+  }
+
+  $effect(() => {
+    if (!panel || !reviewing || quick) return;
+    const stop = spatialNav.onTab(delta => { browse(delta); return true; });
+    function arrow(event: KeyboardEvent) {
+      if (choice || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      browse(event.key === "ArrowLeft" ? -1 : 1);
+    }
+    window.addEventListener("keydown", arrow);
+    return () => {
+      stop();
+      window.removeEventListener("keydown", arrow);
+    };
+  });
+
   let original = $state<HTMLElement>();
   let translated = $state<HTMLElement>();
   let notice = $state("");
@@ -393,13 +467,15 @@
       window.getSelection()?.selectAllChildren(original);
     }
   }
-  async function copyText(element: HTMLElement | undefined) {
+  async function copyText(element: HTMLElement | undefined, both = false) {
     if (!element) return;
     try {
-      await navigator.clipboard.writeText(choice?.text ?? element.innerText);
+      await navigator.clipboard.writeText(both && translated ? element.innerText + "\n" + translated.innerText : choice?.text ?? element.innerText);
       notice = t("已复制");
     } catch {
-      if (!choice) window.getSelection()?.selectAllChildren(element);
+      if (!choice && both && translated) {
+        window.getSelection()?.setBaseAndExtent(element, 0, translated, translated.childNodes.length);
+      } else if (!choice) window.getSelection()?.selectAllChildren(element);
       notice = t("无法写入剪贴板，请手动复制");
     }
   }
@@ -412,8 +488,52 @@
     if (pending) queuedSelection = selected;
     else request(selected, true);
   }
+  let quick = $state<{ word: string; kind: "names" | "terms"; value: string; entry: Dialogue | undefined }>();
+  let quickInput = $state<HTMLInputElement>();
+  let quickError = $state("");
+
+  function saveQuick() {
+    if (!quick || !vocabulary) return false;
+    const { word, kind, value } = quick;
+    if (!value.trim()) {
+      quickInput?.focus();
+      return false;
+    }
+    try {
+      const rows = vocabulary[kind].trimEnd();
+      saveVocabulary({ ...vocabulary, [kind]: (rows ? rows + "\n" : "") + word + " = " + value.trim() });
+      quick = undefined;
+      return true;
+    } catch {
+      quickError = t("无法保存词表。");
+      return false;
+    }
+  }
+
+  async function completeQuick(translate: boolean) {
+    const entry = quick?.entry;
+    if (!saveQuick()) return;
+    if (!translate || !entry) return;
+    pickTab("text");
+    if (entry !== live) {
+      reviewing = history.includes(entry);
+      selected = entry;
+    } else onresume();
+    await tick();
+    if (pending !== entry && current === entry) request(entry, true);
+  }
+
   async function addEntry(word: string, kind: "names" | "terms") {
     if (!panel) onopen();
+    if (touch && vocabulary && !glossary?.hasChanges() && !choosing &&
+      !vocabulary[kind].split("\n").some(row => entryKey(row) === entryKey(word))) {
+      quickError = "";
+      quick = { word, kind, value: "", entry: current?.text === visible?.text ? current : undefined };
+      dismiss();
+      await tick();
+      quickInput?.focus();
+      return;
+    }
     pickTab("vocabulary");
     await tick();
     await glossary?.addEntry(word, kind);
@@ -431,7 +551,23 @@
   {/each}
 {/snippet}
 
-{#if panel}
+{#if panel && quick}
+  <form class="panel quick" aria-label={quick.kind === "names" ? t("加入人名表") : t("加入术语表")}
+    onsubmit={event => { event.preventDefault(); void completeQuick(!!quick?.entry); }}>
+    <div class="row">
+      <span class="word">{quick.word}</span> =
+      <label class="field input-wrap"><input bind:this={quickInput} aria-label={t("译文")} placeholder={t("译文")} bind:value={quick.value} /></label>
+    </div>
+    <div class="actions">
+      <button type="button" class="quiet" onclick={() => quick = undefined}>{t("取消")}</button>
+      {#if quick.entry}
+        <button type="button" class="quiet" disabled={!quick.value.trim()} onclick={() => completeQuick(false)}>{t("保存")}</button>
+      {/if}
+      <button class="primary" disabled={!quick.value.trim()}>{quick.entry ? t("保存并重译本句") : t("保存")}</button>
+    </div>
+    {#if quickError}<p class="error" role="alert">{quickError}</p>{/if}
+  </form>
+{:else if panel}
   <div class="panel" role="dialog" aria-modal="true" aria-label={t("字幕与翻译")}>
     <header>
       {#if onback}
@@ -446,7 +582,7 @@
       </button>
     </header>
     {#if tab === "style"}
-      <div class="inner scroll"><SubtitleAppearance {target} profile={service} /></div>
+      <div class="inner scroll"><SubtitleAppearance {reader} {target} profile={service} /></div>
     {:else if tab !== "vocabulary"}
       <div class="body">
         <section class="reading scroll" bind:this={readingSection} {@attach selectable}>
@@ -460,6 +596,12 @@
             {/if}
           </div>
           {#if visible}
+            {#if reviewing}
+              <div class="actions">
+                <button class="quiet" disabled={historyIndex >= history.length - 1} onclick={() => browse(-1)}><Icon name="chevron-left"/>{t("上一句")}</button>
+                <button class="quiet" onclick={() => browse(1)}>{t("下一句")}<Icon name="chevron-right"/></button>
+              </div>
+            {/if}
             <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}>{visible.text}</p>
             {#if visible.translation}
               <p class="original translated" data-subtitle="translation" lang={visible.language} bind:this={translated}>{visible.translation}</p>
@@ -479,6 +621,7 @@
               <button class="quiet" onclick={() => copyText(original)}>{t("复制")}</button>
               {#if !choice && visible.translation && !visible.waiting}
                 <button class="quiet" onclick={() => copyText(translated)}>{t("复制译文")}</button>
+                <button class="quiet" onclick={() => copyText(original, true)}>{t("复制双语")}</button>
               {/if}
             </div>
             {#if notice}<p class="hint" role="status">{notice}</p>{/if}
@@ -488,7 +631,7 @@
         </section>
         <section class="controls scroll">
           {#if tab === "streams"}
-            <SubtitleSources {reader} selected={draft ?? reader.selected} onselect={selectSources} {needsConfirmation} />
+            <SubtitleSources {reader} ontrial={tryReading} selected={draft ?? reader.selected} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
             {#if !history.length}<p class="empty">{t("暂无历史对话。")}</p>{/if}
@@ -505,15 +648,13 @@
                 if (!value && !finishEditing()) return;
                 error = "";
                 enabled = value;
+                reader.save({ enabled: value });
               }} />
             </div>
             {#if enabled && service?.model}
               <div class="row">
                 {t("自动翻译")}
-                <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic} onchange={value => {
-                  automatic = value;
-                  if (value && reader.needsConfirmation && reader.candidates.size) pickTab("streams");
-                }} />
+                <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic} onchange={setAutomatic} />
               </div>
               {#if needsConfirmation}
                 <button class="quiet confirm" onclick={() => pickTab("streams")}>
@@ -551,7 +692,7 @@
       </div>
     {/if}
     <!-- Keep drafts while browsing sources or selecting a word. -->
-    {#if service?.model && target && vocabulary}
+    {#if target && vocabulary}
       <div class="inner scroll" hidden={tab !== "vocabulary"}>
         {#key target.id}
           <SubtitleGlossary bind:this={glossary} {target} {work} local={vocabulary} onsave={saveVocabulary} />
@@ -559,10 +700,15 @@
       </div>
     {/if}
   </div>
+{:else if enabled && playing && trial}
+  <button class="trial primary" onclick={onopen} {@attach region}>{t("返回文本来源")}</button>
 {:else if enabled && playing && !hidden}
   <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
-    onopen={openBar} onretry={() => { if (failed === live) request(live, true); }}
+    {reader} onopen={openBar}
+    ontranslate={service?.model && live && !choice && (!automatic || failed === live)
+      ? () => { offered = false; request(live, true); } : undefined}
+    onauto={offered && service?.model && !automatic ? () => setAutomatic(true) : undefined}
     translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
   {#if choice && !integrated && (menuItems.length || !inTauri)}
     <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
@@ -573,6 +719,12 @@
 {/if}
 
 <style>
+  .panel.quick { height: max-content; width: min(510px, 90%); padding: 12px 16px; gap: 8px; overflow: auto; }
+  .quick .word { max-width: 40%; overflow-wrap: anywhere; max-height: 3em; overflow: auto; }
+  .quick .field { flex: 1; min-width: 0; }
+  .quick .actions { justify-content: flex-end; }
+  .quick .actions button:first-child { margin-right: auto; }
+  .trial { position: absolute; top: max(12px, var(--safe-top)); pointer-events: auto; }
   .panel {
     position: absolute;
     top: max(12px, var(--safe-top));

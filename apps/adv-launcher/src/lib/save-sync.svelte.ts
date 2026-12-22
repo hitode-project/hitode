@@ -1,4 +1,5 @@
 import { call, inTauri } from "./bridge";
+import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 
@@ -206,6 +207,7 @@ export type SetSyncOutcome =
   | { action: "skipped"; syncSetId: string; reason: string };
 
 export type GameSyncReport = {
+  subtitles?: SharedSubtitles[];
   gameId: string;
   workKey: string | null;
   outcomes: SetSyncOutcome[];
@@ -598,12 +600,15 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
       appliedFromInbox: false,
     };
   }
-  return call<LanSyncSummary>("save_sync_game_lan", { gameId, quick }, {
+  await prepareSubtitleSync();
+  const summary = await call<LanSyncSummary>("save_sync_game_lan", { gameId, quick }, {
     report: { gameId, workKey: null, outcomes: [], headPublished: false },
     syncedPeers: [],
     unreachablePeers: [],
     appliedFromInbox: false,
   });
+  mergeSubtitleSync(gameId, summary.report.subtitles);
+  return summary;
 }
 
 export async function resolveSyncConflict(
@@ -861,12 +866,15 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
       outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_cloud_1" }],
     };
   }
-  return call<GameSyncReport>("save_sync_game_cloud", { gameId, quick }, {
+  await prepareSubtitleSync();
+  const report = await call<GameSyncReport>("save_sync_game_cloud", { gameId, quick }, {
     gameId,
     workKey: null,
     outcomes: [],
     headPublished: false,
   });
+  mergeSubtitleSync(gameId, report.subtitles);
+  return report;
 }
 
 export async function resolveSyncConflictCloud(

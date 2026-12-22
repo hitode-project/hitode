@@ -3,14 +3,16 @@
   import { t } from "../lib/i18n.svelte";
   import { defaultSubtitleStyle, prefs, subtitleBackground, translationColor, type SubtitleStyle } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
+  import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { TranslationConfig, TranslationTarget } from "../lib/translation";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
 
-  let { target, profile }: { target: TranslationTarget | undefined; profile: TranslationConfig | undefined } = $props();
+  let { target, profile, reader }: { reader?: SubtitleReader; target: TranslationTarget | undefined; profile: TranslationConfig | undefined } = $props();
   const style = $derived(prefs.subtitleStyle);
+  const position = $derived(reader?.options.position ?? style.position);
   const by = $derived(style.colorBy);
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   const directions = [[-1, 0, "字幕左移"], [0, -1, "字幕上移"], [0, 1, "字幕下移"], [1, 0, "字幕右移"]] as const;
@@ -29,11 +31,10 @@
   }
 
   function move(dx: number, dy: number) {
-    const { x, y } = style.position ?? { x: 0.5, y: 0 };
-    change({ position: {
-      x: Math.min(1, Math.max(0, x + dx / 10)),
-      y: Math.min(1, Math.max(0, y + dy / 10)),
-    } });
+    const { x, y } = position ?? { x: 0.5, y: 0 };
+    const next = { x: Math.min(1, Math.max(0, x + dx / 10)), y: Math.min(1, Math.max(0, y + dy / 10)) };
+    if (reader) reader.save({ position: next });
+    else change({ position: next });
   }
 </script>
 
@@ -64,10 +65,13 @@
       <div class="heading">
         {t("样式预览")}
         {@render swatch(t("底色"), style.background, (background) => change({ background }), fills)}
-        <button class="quiet" onclick={() => setPref("subtitleStyle", structuredClone(defaultSubtitleStyle))}>{t("重置")}</button>
+        <button class="quiet" onclick={() => {
+          reader?.save({ position: undefined });
+          setPref("subtitleStyle", { ...structuredClone(defaultSubtitleStyle), ...(reader ? { position: style.position } : {}) });
+        }}>{t("重置")}</button>
       </div>
-      <div class="preview" style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}>
-        <div class="lines" style:--lines={style.lines} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
+      <div class="preview" style:--x={position?.x ?? 0.5} style:--y={position?.y ?? 0}>
+        <div class="lines" class:left={style.align === "left"} style:text-align={style.align} style:--lines={style.lines} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
           {#if !style.translationOnly}
             <div class="original" lang={language === "ja" ? "en" : "ja"} style:color={style.original}>
               {language === "ja" ? "The rain has stopped. Shall we walk to the station together?" : "雨がやんだ。駅まで一緒に歩こうか？"}
@@ -93,6 +97,22 @@
       {@render slider("width", t("窗口宽度"), 45, 100)}
       {@render slider("lines", t("最大行数"), 1, 6)}
       {@render slider("transparency", t("背景透明度"), 0, 100)}
+      {#if reader}
+        <div class="mode">
+          {t("本游戏位置")}
+          <button class="quiet" disabled={!reader.options.position} onclick={() => reader?.save({ position: undefined })}>{t("跟随全局")}</button>
+        </div>
+      {/if}
+      <div class="mode">
+        {t("字幕对齐")}
+        <SettingsSeg label={t("字幕对齐")} value={style.align ?? "center"} onpick={align => change({ align })}
+          options={[{ value: "center", label: t("居中") }, { value: "left", label: t("左对齐") }]} />
+      </div>
+      <div class="mode">
+        {t("锁定时允许选词")}
+        <SettingsSwitch touch={device.touch || device.phone} label={t("锁定时允许选词")} checked={!!style.selectLocked}
+          onchange={selectLocked => change({ selectLocked })} />
+      </div>
       <div class="mode">
         {t("仅显示译文")}
         <SettingsSwitch touch={device.touch || device.phone} label={t("仅显示译文")} checked={!!style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
@@ -148,6 +168,7 @@
   .position { display: flex; justify-content: space-between; margin-top: 4px; }
   .position span { display: flex; }
   .position [aria-pressed="true"] { color: var(--accent); background: var(--sel); }
+  .lines.left div { text-wrap: wrap; }
   .lines div {
     display: -webkit-box;
     -webkit-box-orient: vertical;
@@ -185,8 +206,13 @@
   }
   .swatch input::-webkit-color-swatch-wrapper { padding: 0; }
   .swatch input::-webkit-color-swatch { border: none; }
-  @media (max-height: 400px) {
-    .sample { align-self: start; }
+  @container (width > 540px) {
+    :global(:root:not([data-input="pad"])) .sample {
+      align-self: start;
+      position: sticky;
+      top: 0;
+    }
+    :global(:root:not([data-input="pad"])) .preview { min-height: clamp(102px, 100dvh - 270px, 240px); }
   }
   @media (max-height: 350px) {
     .slider { min-height: 28px; }

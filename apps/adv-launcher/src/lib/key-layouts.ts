@@ -171,7 +171,8 @@ export function defaultRadialSlots(): RadialSlots {
   ];
 }
 
-const radialActions: SystemKeyKind[] = ["shot", ...SUBTITLE_BINDINGS.map(b => b.sys)];
+const subtitleActions = SUBTITLE_BINDINGS.map(b => b.sys);
+const radialActions: SystemKeyKind[] = ["shot", ...subtitleActions];
 
 export function normalizeRadialSlots(raw: unknown): RadialSlots | null {
   if (!Array.isArray(raw)) return null;
@@ -288,6 +289,7 @@ export const KEY_CATALOG: Record<KeyCategory, KeyBinding[]> = {
     { kind: "vk", vk: 0x6c, label: "Num ," },
   ],
   system: [
+    ...SUBTITLE_BINDINGS,
     { kind: "sys", sys: "menu", label: "菜单" },
     { kind: "sys", sys: "hide", label: "显隐" },
     { kind: "sys", sys: "kbd", label: "键盘" },
@@ -560,7 +562,7 @@ function validItem(raw: unknown, fallbackIdx: number): OverlayItem | null {
     };
   }
   if (it.type === "key") {
-    const binding = validBinding(it.binding);
+    const binding = validBinding(it.binding, subtitleActions);
     if (!binding) return null;
     return {
       id,

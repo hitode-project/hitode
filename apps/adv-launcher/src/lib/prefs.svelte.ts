@@ -16,6 +16,8 @@ export type TouchMode = "direct" | "trackpad";
 
 export interface SubtitleStyle {
   translationOnly?: boolean;
+  align?: "left" | "center";
+  selectLocked?: boolean;
   position: { x: number; y: number } | null;
   locked: boolean;
   scale: number;

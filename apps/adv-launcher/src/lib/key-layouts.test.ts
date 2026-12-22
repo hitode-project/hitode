@@ -182,9 +182,14 @@ test("Pencil shortcuts default to a right click and the radial, and keep an empt
   assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
 });
 
-test("subtitle shortcuts round-trip through the quick wheel as one-shot actions", () => {
+// spec: HOST-OVL-11
+test("subtitle shortcuts round-trip through the quick wheel and on-screen keys", () => {
   const radial = SUBTITLE_BINDINGS.map(binding => ({ binding, latch: true }));
-  const stored = normalizeStoredKeyLayouts({ radial });
+  const items = SUBTITLE_BINDINGS.map((binding, i) => ({
+    id: String(i), type: "key", rx: 0.5, ry: 0.5, scale: 1, latch: false, binding,
+  }));
+  const stored = normalizeStoredKeyLayouts({ radial, profiles: [{ id: "p", name: "P", items }] });
+  assert.deepEqual(stored.profiles.find(p => p.id === "p")?.items.map(item => item.type === "key" && item.binding), SUBTITLE_BINDINGS);
   assert.deepEqual(stored.radial.slice(0, radial.length), SUBTITLE_BINDINGS.map(binding => ({ binding, latch: false })));
 });
 

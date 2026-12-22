@@ -3,6 +3,7 @@
   import { t } from "../lib/i18n.svelte";
   import { region } from "../lib/overlay";
   import { prefs, savePrefs, subtitleBackground, translationColor } from "../lib/prefs.svelte";
+  import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { originalLang } from "../lib/subtitles";
   import type { TranslationTarget } from "../lib/translation";
@@ -22,11 +23,17 @@
     waiting: boolean;
     profile: string;
     onopen: () => void;
-    onretry: () => void;
+    reader: SubtitleReader;
+    ontranslate: (() => void) | undefined;
+    onauto: (() => void) | undefined;
   }
-  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, needsConfirmation, waiting, profile, onopen, onretry }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, needsConfirmation, waiting, profile, reader, onopen, ontranslate, onauto }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(translationColor(target?.color ?? "zh", profile));
+  const passthrough = $derived(style.locked && !style.selectLocked);
+  const interactive = $derived(!passthrough && !!text);
+  let moving = $state.raw<{ x: number; y: number }>();
+  const position = $derived(moving ?? reader.options.position ?? style.position);
   const movable = $derived(!style.locked && !!text);
   const reserve = $derived(style.translationOnly && waiting && !needsConfirmation);
   const showOriginal = $derived(!!text && (!style.translationOnly || (!translation && !waiting) || !!problem || needsConfirmation));
@@ -101,7 +108,7 @@
       const ratio = 1 + (dx + dy) * 2 / box.width;
       resize(drag.width * ratio, drag.scale * ratio);
     } else {
-      style.position = {
+      moving = {
         x: Math.min(1, Math.max(0, (box.left - area.left + dx) / Math.max(1, area.width - box.width))),
         y: Math.min(1, Math.max(0, (box.top - area.top + dy) / Math.max(1, area.height - box.height))),
       };
@@ -112,53 +119,56 @@
     if (drag?.id !== event.pointerId) return;
     if (event.type === "lostpointercapture" && event.target !== bar) return;
     drag = null;
-    if (dragging) savePrefs();
+    if (moving) reader.save({ position: moving });
+    else if (dragging) savePrefs();
+    moving = undefined;
     dragging = false;
   }
 
   function toggleLock() {
     drag = null;
     dragging = false;
+    moving = undefined;
     style.locked = !style.locked;
     savePrefs();
   }
 </script>
 
-<!-- With the bar locked, only its buttons claim input. The shortcut also
+<!-- In pass-through mode only the side buttons claim input. The shortcut also
      keeps the webview visible between lines, before the first hook hit. -->
 <div class="area">
-  <div class="caption" class:compact class:movable class:empty={!text && !needsConfirmation} class:locked={style.locked && !needsConfirmation} role="group" aria-label={t("字幕")}
+  <div class="caption" class:compact class:movable class:interactive class:empty={!text && !needsConfirmation} class:locked={passthrough && !needsConfirmation} role="group" aria-label={t("字幕")}
     style:background={subtitleBackground()}
     bind:this={bar}
     style:--frame-width={frame ? `${frame.width}px` : "100%"}
-    style:--x={style.position?.x ?? 0.5} style:--y={style.position?.y ?? 0}
-    style:--offset={style.position ? "0px" : `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
+    style:--x={position?.x ?? 0.5} style:--y={position?.y ?? 0}
+    style:--offset={position ? "0px" : `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
     style:--count={showOriginal && (translation || problem || needsConfirmation) ? 2 : 1}
     style:--scale={style.scale / 100} style:--width={style.width / 100} style:--lines={style.lines}
     class:dragging onpointerdown={start} onpointermove={move}
     onpointerup={finish} onpointercancel={finish} onlostpointercapture={finish}
-    {@attach movable ? region : undefined}
+    {@attach interactive ? region : undefined}
   >
-    <button class:waiting={waiting && !translation && !needsConfirmation} aria-label={openLabel} title={openLabel} onclick={onopen} {@attach movable ? undefined : region}>
+    <button class:waiting={waiting && !translation && !needsConfirmation} aria-label={openLabel} title={openLabel} onclick={onopen} {@attach interactive ? undefined : region}>
       <Icon name="captions" size={20} />
     </button>
     {#if text || needsConfirmation}
-      <div class="line" class:reserve role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
-        {@attach movable ? selectable : undefined}>
+      <div class="line" class:reserve class:left={style.align === "left"} class:waiting role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
+        {@attach interactive ? selectable : undefined}>
         {#if showOriginal}<span data-subtitle="original" lang={originalLang(text)}>{text}</span>{/if}
         {#if needsConfirmation}
-          {#if style.locked}
+          {#if passthrough}
             <span class="prompt">{t("自动翻译已暂停，请用字幕按钮确认文本来源")}</span>
           {:else}
-            <button class="prompt" onclick={onopen} {@attach movable ? undefined : region}>
+            <button class="prompt" onclick={onopen} {@attach interactive ? undefined : region}>
               <span>{t("自动翻译已暂停，点此确认文本来源")}</span>
             </button>
           {/if}
         {:else if problem}
-          {#if style.locked}
+          {#if passthrough || !ontranslate}
             <span class="problem" role="alert">{problem}</span>
           {:else}
-            <button class="problem" aria-label={t("重试")} onclick={onretry}>
+            <button class="problem" aria-label={t("重试")} onclick={ontranslate}>
               <span role="alert">{problem}</span>
               <strong><Icon name="refresh" size={16} stroke={1.7} />{t("重试")}</strong>
             </button>
@@ -171,10 +181,18 @@
             <span class="translation" aria-label={t("翻译中…")}>…</span>
           {/if}
         {/if}
+        {#if interactive && onauto && !needsConfirmation && !waiting && !problem}
+          <button class="prompt" onclick={onauto}>{t("开启自动翻译")}</button>
+        {/if}
       </div>
     {/if}
+    {#if interactive && ontranslate && !problem && !waiting && !translation}
+      <button class="translate" aria-label={t("翻译本句")} title={t("翻译本句")} onclick={ontranslate}>
+        <Icon name="translate" size={19} />
+      </button>
+    {/if}
     <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
-      onclick={toggleLock} {@attach movable ? undefined : region}>
+      onclick={toggleLock} {@attach interactive ? undefined : region}>
       <Icon name={style.locked ? "lock" : "unlock"} size={17} />
     </button>
     {#if movable}
@@ -290,9 +308,13 @@
     .movable > button:first-child { margin-left: 10px; }
     .movable .line { padding-left: calc(0.42em + 30px); }
   }
-  .movable { cursor: grab; pointer-events: auto; touch-action: none; }
+  .interactive { pointer-events: auto; }
+  .movable { cursor: grab; touch-action: none; }
+  .line.waiting, .line.left { text-wrap: wrap; }
+  .line.left [data-subtitle], .line.left [aria-hidden] { justify-self: stretch; text-align: left; }
+  .caption .translate { color: #c6dcff; background: rgb(166 201 255 / 14%); }
   .dragging { cursor: grabbing; }
-  .movable:not(.dragging) [data-subtitle] {
+  .interactive:not(.dragging) [data-subtitle] {
     cursor: text;
     user-select: text;
     -webkit-user-select: text;
@@ -319,7 +341,7 @@
   }
   .locked button:not(:hover, :active, :focus-visible, .waiting) { opacity: 0.4; }
   @media (prefers-reduced-motion: no-preference) {
-    .waiting :global(svg) { animation: pulse 1.3s ease-in-out infinite alternate; }
+    button.waiting :global(svg) { animation: pulse 1.3s ease-in-out infinite alternate; }
     @keyframes pulse { to { background: rgb(156 213 255 / 38%); color: white; } }
   }
   .resize {

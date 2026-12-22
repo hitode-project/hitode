@@ -40,6 +40,12 @@ test("automatic translation counts dialogue candidates without startup captions,
   assert.equal(sourceKind({ ...line, hook: true }, true), "candidate");
   assert.equal(sourceKind({ ...line, hook: true, text: "Voice\\音声" }, false), "ignore");
   assert.equal(sourceKind({ ...line, hook: true, text: "Menu01" }, false), "ignore");
+  for (const text of ["「……！？」", "「OK！」", "「A棟？」", "OK!"]) {
+    const reply = { ...line, hook: true, text };
+    assert.equal(sourceKind(reply, false), "ignore");
+    assert.equal(sourceKind(reply, false, true), "candidate");
+  }
+  assert.equal(sourceKind({ ...line, hook: true, text: "C:/音声/OK！" }, false, true), "ignore");
 });
 
 // spec: HOST-OVL-10
@@ -108,6 +114,9 @@ test("history keeps quick replies but coalesces redraws, speaker joins and typew
   assert.equal(endsDialogue(line, { ...line, source: "B + A", text: "海\nえっ" }, 240), false);
   assert.equal(endsDialogue(line, { ...line, text: "えっ？" }, 900), false);
   assert.equal(endsDialogue(line, undefined, 400), true);
+  const first = { ...line, text: "えっ。", readyAt: 300, signature: "a" };
+  const wrapped = advanceLine({ ...first, hook: true, manual: false, text: "えっ。\nはい。", settleMs: 1500 }, first, 800);
+  assert.equal(endsDialogue(first, wrapped, 800), false);
 });
 
 // spec: HOST-OVL-11

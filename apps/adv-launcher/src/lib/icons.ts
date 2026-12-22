@@ -3,6 +3,7 @@
  * use the stroke width given by <Icon>; entries starting with "fill:" are filled.
  */
 export const icons = {
+  translate: '<path d="M1.5 3h8M5.5 1.5V3m2.5 0c-.8 4-3.2 6.6-6.4 8M3.5 5.5c.5 1.5 1.8 3 3.5 4M8 14l3-8 3.3 8M9 11.5h4.2"/>',
   captions: '<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M4 7h2m2 0h4m-8 3h4m2 0h2"/>',
   lock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0v2m-3 3v1"/>',
   unlock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0M8 10v1"/>',

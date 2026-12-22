@@ -16,6 +16,7 @@ use std::{
 };
 
 const MAX_STREAMS: usize = 128;
+const SENTENCE: Duration = Duration::from_millis(200);
 const QUIET: Duration = Duration::from_millis(500);
 const CONTINUATION: Duration = Duration::from_millis(1500);
 const MAX_BUFFER: usize = 3000;
@@ -85,7 +86,8 @@ struct Stream {
     last: String,
     pending: Option<String>,
     last_push: Option<Instant>,
-    fragmented: bool,
+    translation_delay: Option<Duration>,
+    has_continuation_rows: bool,
     sequence: u64,
     characters: Vec<u8>,
     // Only whole GDI runs settle on presentation. A line drawn glyph by
@@ -113,7 +115,6 @@ impl Stream {
         }
         let previous = self.pending.as_ref().unwrap_or(&self.last);
         let delay = self.last_push.replace(now).map(|t| now.duration_since(t));
-        self.fragmented = !full;
         let boundary = !full
             && !row
             && (text.starts_with(['「', '『', '　'])
@@ -127,6 +128,24 @@ impl Stream {
             && delay.is_some_and(|gap| gap <= window)
             && !text.starts_with(previous)
             && (previous.len() < MAX_BUFFER || previous.encode_utf16().count() < MAX_BUFFER);
+        // Translation can start early without shortening the assembly window.
+        // Once a source wraps with control rows, punctuation alone is unsafe.
+        self.has_continuation_rows |= row && join;
+        self.translation_delay = Some(
+            if !join
+                && !self.has_continuation_rows
+                && text.chars().nth(1).is_some()
+                && text
+                    .trim_end()
+                    .ends_with(['。', '！', '？', '」', '』', '…'])
+            {
+                SENTENCE
+            } else if full {
+                QUIET
+            } else {
+                CONTINUATION
+            },
+        );
         if join {
             let line = self.pending.get_or_insert_with(|| self.last.clone());
             if row || full {
@@ -144,8 +163,7 @@ impl Stream {
             signature: self.signature.unwrap_or_default(),
             engine: self.engine.clone(),
             text,
-            // A control-prefixed row can follow even terminal punctuation.
-            settle_delay: if self.fragmented { CONTINUATION } else { QUIET },
+            settle_delay: self.translation_delay.unwrap_or(QUIET),
         }
     }
 
@@ -161,6 +179,7 @@ impl Stream {
         if !self.characters.is_empty() {
             if let Some(encoding) = self.encoding.take() {
                 self.hook_text(encoding.decode(&self.characters), false, now);
+                self.translation_delay = Some(CONTINUATION);
             }
             self.characters.clear();
             return;

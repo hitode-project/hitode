@@ -103,18 +103,18 @@ pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
     let mut pairs = Vec::new();
     // The roster has no localized names. Fetch details only on explicit
     // import and bound the number of individual lookups.
-    for key in cast
-        .iter()
-        .filter(|c| c["relation"] == "主角")
+    for key in ["主角", "配角"]
+        .into_iter()
+        .flat_map(|role| cast.iter().filter(move |c| c["relation"] == role))
         .filter_map(|c| c["id"].as_u64())
-        .take(8)
+        .take(16)
     {
         let detail: Value = request(client.get(format!("{API}/characters/{key}")), "Bangumi")?;
         if let Some(original) = string(&detail["name"])
             && let Some(translated) = fields(&detail, "简体中文名")
                 .next()
                 .or_else(|| fields(&detail, "中文名").next())
-            && let Some(pair) = Character::pair(original, translated)
+            && let Some(pair) = Character::pair(original, translated, detail["gender"].as_str())
         {
             pairs.push(pair);
         }

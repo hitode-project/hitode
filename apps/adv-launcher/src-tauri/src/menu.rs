@@ -18,24 +18,46 @@ use tauri::{AppHandle, Manager, Runtime};
 const PAUSE: &str = "pause";
 const QUIT: &str = "quit";
 
-/// The pause item, enabled only while the game screen is shown.
-pub struct PauseItem<R: Runtime>(MenuItem<R>);
+// Menu IDs also name the overlay actions.
+const GAME_ITEMS: [(&str, &str, [&str; 3]); 4] = [
+    (PAUSE, "Cmd+Period", ["暂停", "一時停止", "Pause"]),
+    (
+        "subtitle-translate",
+        "Cmd+Shift+T",
+        ["翻译本句", "この行を翻訳", "Translate Line"],
+    ),
+    (
+        "subtitle-history",
+        "Cmd+Shift+Y",
+        ["字幕回看", "字幕履歴", "Subtitle History"],
+    ),
+    (
+        "subtitle-hide",
+        "Cmd+Shift+U",
+        ["显示或隐藏字幕", "字幕表示切替", "Toggle Subtitles"],
+    ),
+];
+
+struct GameItems<R: Runtime>(Vec<MenuItem<R>>);
 
 /// Builds the default menu with 暂停 (⌘.) after About in the application menu.
 pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let menu = Menu::default(app)?;
-    let pause = MenuItem::with_id(app, PAUSE, "暂停", false, Some("Cmd+Period"))?;
+    let mut items = Vec::new();
     if let Some(MenuItemKind::Submenu(app_menu)) = menu.items()?.into_iter().next() {
-        // About, separator, then the pause item in its own group.
-        app_menu.insert(&pause, 2)?;
-        app_menu.insert(&PredefinedMenuItem::separator(app)?, 3)?;
+        for (id, shortcut, labels) in GAME_ITEMS {
+            let item = MenuItem::with_id(app, id, labels[0], false, Some(shortcut))?;
+            app_menu.insert(&item, 2 + items.len())?;
+            items.push(item);
+        }
+        app_menu.insert(&PredefinedMenuItem::separator(app)?, 2 + items.len())?;
         if let Some(MenuItemKind::Predefined(quit)) = app_menu.items()?.last() {
             let text = quit.text()?;
             app_menu.remove(quit)?;
             app_menu.append(&MenuItem::with_id(app, QUIT, text, true, Some("Cmd+Q"))?)?;
         }
     }
-    app.manage(PauseItem(pause));
+    app.manage(GameItems(items));
     Ok(menu)
 }
 
@@ -46,6 +68,9 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             crate::game::pause(app);
             #[cfg(not(target_os = "macos"))]
             let _ = tauri::Emitter::emit(app, PAUSE, ());
+        }
+        action if GAME_ITEMS[1..].iter().any(|item| item.0 == action) => {
+            let _ = tauri::Emitter::emit(app, "subtitle-shortcut", action);
         }
         // While a game runs, Quit ends only the game; the next one quits.
         #[cfg(target_os = "macos")]
@@ -65,22 +90,25 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
 
 #[tauri::command]
 pub fn set_pause_available<R: Runtime>(app: AppHandle<R>, available: bool) -> Result<(), String> {
-    match app.try_state::<PauseItem<R>>() {
-        Some(item) => item.0.set_enabled(available).map_err(|e| e.to_string()),
-        None => Ok(()),
+    if let Some(items) = app.try_state::<GameItems<R>>() {
+        for item in &items.0 {
+            item.set_enabled(available).map_err(|e| e.to_string())?;
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
 pub fn set_menu_language<R: Runtime>(app: AppHandle<R>, language: String) -> Result<(), String> {
-    if let Some(item) = app.try_state::<PauseItem<R>>() {
-        item.0
-            .set_text(match language.as_str() {
-                "zh" => "暂停",
-                "ja" => "一時停止",
-                _ => "Pause",
-            })
-            .map_err(|e| e.to_string())?;
+    let index = match language.as_str() {
+        "zh" => 0,
+        "ja" => 1,
+        _ => 2,
+    };
+    if let Some(items) = app.try_state::<GameItems<R>>() {
+        for (item, (_, _, labels)) in items.0.iter().zip(GAME_ITEMS) {
+            item.set_text(labels[index]).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }

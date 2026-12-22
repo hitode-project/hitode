@@ -4,9 +4,10 @@
   import { originalLang, type Cleanup } from "../lib/subtitles";
   import Icon from "./Icon.svelte";
 
-  let { reader, selected, onselect, needsConfirmation }: {
+  let { reader, selected, onselect, needsConfirmation, ontrial }: {
     reader: SubtitleReader;
     selected: string[];
+    ontrial: () => void;
     onselect: (names?: string[]) => void;
     needsConfirmation: boolean;
   } = $props();
@@ -65,7 +66,12 @@
     </form>
   {/if}
   {#if reader.error}<p class="error" role="alert">{reader.error}</p>{/if}
-  {#if !needsConfirmation}<p>{t("可多选，按顺序合并。")}</p>{/if}
+  {#if order.length}
+    <p>{t("角色名与台词分开时，先选角色名，再选台词即可合并。")}</p>
+  {:else}
+    <p>{t("回到游戏推进一句对白，捕获到的文本来源会显示在这里。")}</p>
+  {/if}
+  <button class="quiet" onclick={ontrial}>{t("试读下一句")}<Icon name="chevron-right" size={14} /></button>
   {#if selected.includes("")}<p>{t("已保存的来源尚未匹配，可重新选择。")}</p>{/if}
   {#each order as name (name)}
     {@const line = reader.lines.get(name)!}

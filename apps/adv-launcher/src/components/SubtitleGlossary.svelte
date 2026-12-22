@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { call, invokeHost } from "../lib/bridge";
+  import { publishSubtitles } from "../lib/fake-settings";
   import { globalVocabulary, mergeTables, original, saveGlobal } from "../lib/glossary";
   import type { Novel } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
@@ -19,6 +20,7 @@
   let names = $state(untrack(() => saved.names));
   let inherit = $state(untrack(() => saved.inherit !== false));
   let busy = $state(false);
+  let includeGender = $state(false);
   let note = $state("");
   let editor: HTMLTextAreaElement;
   let nameEditor: HTMLTextAreaElement;
@@ -60,9 +62,12 @@
     note = "";
     try {
       if (action === "names" && catalog) {
-        const cast = await call<{ original: string; translated: string }[]>("metadata_characters", catalog, []);
+        const cast = await call<{ original: string; translated: string; gender?: string }[]>("metadata_characters", catalog, []);
         const merged = mergeTables({ terms, names }, {
-          terms: "", names: cast.map(c => c.original + " = " + c.translated).join("\n"),
+          terms: "", names: cast.map(c => {
+            const gender = c.gender === "f" ? t("女") : c.gender === "m" ? t("男") : "";
+            return c.original + " = " + c.translated + (includeGender && gender ? " (" + gender + ")" : "");
+          }).join("\n"),
         });
         const count = merged.names.split("\n").filter(Boolean).length - names.split("\n").filter(Boolean).length;
         names = merged.names;
@@ -111,7 +116,10 @@
     const next = { terms: terms.trim(), names: names.trim(), ...(inherit ? {} : { inherit }) };
     try {
       if (onsave) onsave(next);
-      else saveGlobal(target.id, next);
+      else {
+        saveGlobal(target.id, next);
+        publishSubtitles();
+      }
       saved = next;
       note = t("已保存");
       return true;
@@ -135,12 +143,15 @@
         </button>
       {/if}
     </div>
-    <textarea id="translation-names" bind:this={nameEditor} rows="5" bind:value={names} placeholder={t("原名 = 译名")} autocapitalize="none" spellcheck="false"></textarea>
+    <textarea id="translation-names" bind:this={nameEditor} rows="5" bind:value={names} placeholder={t("原名 = 译名（可附注性别、身份等）")} autocapitalize="none" spellcheck="false"></textarea>
   </div>
 </div>
 <div class="actions">
   {#if local}
     <label><input type="checkbox" bind:checked={inherit} />{t("继承全局词表")}</label>
+  {/if}
+  {#if catalog}
+    <label><input type="checkbox" bind:checked={includeGender} disabled={busy} />{t("导入时附加性别")}</label>
   {/if}
   <button class="quiet" disabled={busy} onclick={() => transfer("import")}>{t("导入 JSON")}</button>
   <button class="quiet" disabled={busy} onclick={() => transfer("export")}>{t("导出 JSON")}</button>

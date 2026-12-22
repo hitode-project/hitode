@@ -34,7 +34,7 @@ pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
         "character",
         &json!({
             "filters": ["vn", "=", ["id", "=", id]],
-            "fields": "original,name",
+            "fields": "original,name,gender",
             "results": 100
         }),
     )?;
@@ -47,7 +47,7 @@ pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
             if original == name {
                 return None;
             }
-            Character::pair(original, name)
+            Character::pair(original, name, entry["gender"][0].as_str())
         })
         .collect())
 }

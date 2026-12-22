@@ -1,6 +1,10 @@
 /** Only preferences belong on disk. Source names, readings and dialogue
  * history are local to one subscription or game. */
 export interface SubtitleOptions {
+  enabled?: boolean;
+  suggestAuto?: boolean;
+  position?: { x: number; y: number } | undefined;
+  sync?: boolean;
   code?: string;
   sources?: string[];
   clean?: Cleanup[];
@@ -33,7 +37,10 @@ export function advanceLine(change: Change, previous: Line | undefined, now: num
   const { source, text, signature, settleMs } = change;
   // A typewriter update extends an existing burst, even when its last
   // glyph arrives long after the speaker's name.
-  const at = previous && now <= previous.readyAt && text.startsWith(previous.text) ? previous.at : now;
+  // A wrapped row may arrive after a fast translation has already started.
+  const extendsBurst = previous && text.startsWith(previous.text) &&
+    (now <= previous.readyAt || text[previous.text.length] === "\n");
+  const at = extendsBurst ? previous.at : now;
   const repeatsNames = previous?.repeatsNames || (change.hook && (doubledName.exec(text)?.[1]?.length ?? 0) > 1);
   return { source, signature, text, at, repeatsNames, readyAt: now + settleMs };
 }
@@ -48,11 +55,17 @@ export function originalLang(text: string) {
 
 // A GDI caption can be the only Japanese text during startup. Keep it
 // available locally without treating it as a second dialogue hook.
-export function sourceKind({ hook, text }: Change, menu: boolean) {
+export function sourceKind({ hook, text }: Change, menu: boolean, established = false) {
   if ((!hook && menu) || /\\|[a-z]:\//i.test(text)) return "ignore";
   const japanese = originalLang(text) === "ja" ||
     (/\p{Script=Han}/u.test(text) && !/\p{Script=Latin}/u.test(text));
-  if (!japanese) return "ignore";
+  if (!japanese) {
+    // Keep established dialogue through reactions and mixed-script replies.
+    // Resource identifiers must not acquire candidate status.
+    if (hook && established && text.length <= 128 && !/\((?:[A-Z]|F\d{1,2})\)/.test(text) &&
+      (/^[\p{P}\p{Z}]+$/u.test(text) || /[「『。！？…」』!?\p{Script=Han}]/u.test(text))) return "candidate";
+    return "ignore";
+  }
   return hook || ending.test(text.trimEnd()) ? "candidate" : "preview";
 }
 
@@ -156,6 +169,7 @@ export function compose(lines: Map<string, Line>, sources: string[], filters: Cl
 
 // A short reply can leave the screen before the translation delay expires.
 export function endsDialogue(line: Reading, next: Reading | undefined, now: number): boolean {
+  if (next?.source === line.source && next.at === line.at && next.text.startsWith(line.text)) return false;
   if (now >= line.readyAt) return true;
   if (next?.text.startsWith(line.text)) return false;
   if (now - line.at > burstMs) return true;

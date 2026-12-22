@@ -1228,6 +1228,10 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
 }
 
 impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
+    fn protected(&self) -> bool {
+        self.current_cipher().is_some()
+    }
+
     fn transport_id(&self) -> &str {
         &self.effective_transport_id
     }

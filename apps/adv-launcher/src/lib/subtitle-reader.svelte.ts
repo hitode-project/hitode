@@ -41,7 +41,7 @@ export class SubtitleReader {
     this.restoreSelection();
   }
 
-  private save(patch: SubtitleOptions) {
+  save(patch: SubtitleOptions) {
     const setup = loadGameSetup(this.gameId, this.codepage);
     setup.subtitles = { ...this.options, ...patch };
     this.options = setup.subtitles;
@@ -88,7 +88,7 @@ export class SubtitleReader {
       this.lines.delete(source);
       if (this.selected.includes(source)) this.explicit = false;
     }
-    const kind = sourceKind(change, menu);
+    const kind = sourceKind(change, menu, this.candidates.has(source));
     if (kind === "candidate") this.candidates.add(source);
     else this.candidates.delete(source);
     if (kind === "ignore") {

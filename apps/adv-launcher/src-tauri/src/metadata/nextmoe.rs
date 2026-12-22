@@ -131,7 +131,13 @@ pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
         .ok_or("Invalid NextMoe roster")?;
     Ok(cast
         .iter()
-        .filter_map(|c| Character::pair(string(&c["display_name"])?, chinese(c)?))
+        .filter_map(|c| {
+            Character::pair(
+                string(&c["display_name"])?,
+                chinese(c)?,
+                c["gender"].as_str(),
+            )
+        })
         .collect())
 }
 

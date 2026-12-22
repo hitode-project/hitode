@@ -1464,6 +1464,10 @@ impl LocalInboxTransport {
 }
 
 impl SyncTransport for LocalInboxTransport {
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         "lan:inbox"
     }
@@ -1739,6 +1743,10 @@ impl LanPeerTransport {
 }
 
 impl SyncTransport for LanPeerTransport {
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
@@ -4309,6 +4317,7 @@ fn sync_game_over_lan_with_activity(
     let data_dir = roots.data_dir;
     let cfg = load_lan_config(data_dir)?;
     let mut final_report = GameSyncReport {
+        subtitles: Vec::new(),
         game_id: game.id.clone(),
         work_key: None,
         outcomes: Vec::new(),
@@ -4389,7 +4398,8 @@ fn sync_game_over_lan_with_activity(
                 is_game_running,
                 activity,
             ) {
-                Ok(peer_report) => {
+                Ok(mut peer_report) => {
+                    peer_report.subtitles.append(&mut final_report.subtitles);
                     synced_peers.push(transport.peer_device_name().to_owned());
                     let blocked = report_has_blocker(&peer_report);
                     final_report = peer_report;

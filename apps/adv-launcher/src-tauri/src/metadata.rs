@@ -145,10 +145,11 @@ pub enum Source {
 pub struct Character {
     original: String,
     translated: String,
+    gender: Option<&'static str>,
 }
 
 impl Character {
-    fn pair(original: &str, translated: &str) -> Option<Self> {
+    fn pair(original: &str, translated: &str, gender: Option<&str>) -> Option<Self> {
         // A catalog value can only contribute a single editable name pair.
         let name = |s: &str| {
             s.chars().count() <= 100 && !s.contains(['=', '＝']) && !s.chars().any(char::is_control)
@@ -156,6 +157,11 @@ impl Character {
         (name(original) && name(translated)).then(|| Self {
             original: original.to_owned(),
             translated: translated.to_owned(),
+            gender: match gender {
+                Some("male" | "m" | "男") => Some("m"),
+                Some("female" | "f" | "女") => Some("f"),
+                _ => None,
+            },
         })
     }
 }

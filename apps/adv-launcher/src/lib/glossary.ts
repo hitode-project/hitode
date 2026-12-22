@@ -2,11 +2,15 @@ import type { Vocabulary } from "./translation";
 
 const storageKey = "adv-launcher.glossary";
 
+export function globalTables(): Record<string, Vocabulary> {
+  return JSON.parse(localStorage.getItem(storageKey) ?? "{}");
+}
+
 export function globalVocabulary(target: string): Vocabulary {
-  return JSON.parse(localStorage.getItem(storageKey) ?? "{}")[targetKey(target)] ?? { terms: "", names: "" };
+  return globalTables()[targetKey(target)] ?? { terms: "", names: "" };
 }
 export function saveGlobal(target: string, value: Vocabulary) {
-  const tables = JSON.parse(localStorage.getItem(storageKey) ?? "{}");
+  const tables = globalTables();
   tables[targetKey(target)] = value;
   localStorage.setItem(storageKey, JSON.stringify(tables));
 }

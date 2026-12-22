@@ -327,7 +327,8 @@ fn hook_fragments_follow_their_own_source_across_slices() {
     reader.stream(a).hook_text("『あ".into(), false, start);
     reader.stream(b).hook_text("う。".into(), false, start);
     reader.collect(start, false, &mut changes);
-    assert_eq!(changes[1].settle_delay, Duration::from_millis(1500));
+    assert_eq!(changes[0].settle_delay, CONTINUATION);
+    assert_eq!(changes[1].settle_delay, Duration::from_millis(200));
     reader.stream(a).hook_text("い』".into(), false, at(900));
     reader
         .stream(b)
@@ -337,6 +338,8 @@ fn hook_fragments_follow_their_own_source_across_slices() {
         .hook_text("\x05お。".into(), false, at(960));
     reader.collect(at(960), false, &mut changes);
     assert_eq!(changes[2].text, "『あい』");
+    assert_eq!(changes[2].settle_delay, CONTINUATION);
+    assert_eq!(changes[3].settle_delay, CONTINUATION);
     assert_eq!(changes[3].text, "う。\nえ。\nお。");
     reader.stream(a).hook_text("かき".into(), false, at(1000));
     assert_eq!(reader.stream(a).pending.as_deref(), Some("かき"));
