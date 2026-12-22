@@ -390,6 +390,12 @@ impl Playback {
         options.install_dir = program_files;
         crate::drive::apply(app, &mut options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
+            // tools/dev.py opts in just this launcher process via adb run-as.
+            #[cfg(all(target_os = "android", debug_assertions))]
+            {
+                options.debug = std::fs::read_to_string(cache_root.join("hitode-debug"))
+                    .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
+            }
             let gpu_root = cache_root.join("gpu");
             options.gpu_health_dir = Some(gpu_root.clone());
             if let Some(game_id) = data_dir.file_name() {

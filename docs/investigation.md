@@ -93,6 +93,76 @@ The local `--report` audio section counts `CreateSoundBuffer` failures by reason
 
 **Tier verification.** `ADV_JIT_VERIFY=1` interprets the first native entries before running them natively and counts the comparisons in the report's `tier_verification`; `strict` stops at the first mismatch. The a64 engine checks the first runs from each entry PC by their retired instruction count. Mismatch reports carry guest addresses and stay local.
 
+## Development sessions
+
+Use `python3 tools/dev.py` from the checkout (`python tools/dev.py` on Windows).
+Each worktree keeps its selection
+and one active session under `target/dev/`. Changing `use` affects the next
+launch. Each run gets a directory in `target/investigations/dev/`. Keep it
+local, including screenshots, text, logs and paths. Wine can write in the
+original game folder even with a separate prefix.
+
+```sh
+python3 tools/dev.py doctor
+python3 tools/dev.py use mac --game NAME
+python3 tools/dev.py up --headless
+python3 tools/dev.py wait frames 5 --timeout 15
+python3 tools/dev.py ctl windows
+python3 tools/dev.py rec
+python3 tools/dev.py ctl key enter
+python3 tools/dev.py live --count 5
+python3 tools/dev.py stop
+python3 tools/dev.py shot
+python3 tools/dev.py triage slow --seconds 5
+python3 tools/dev.py down
+```
+
+- **Mac** uses a name from the smoke configuration or `use mac --exe PATH`.
+  Supply `--wine PATH` to override the normal Wine distribution. Omit
+  `--headless` to open a window. `up --seed-data DIR` copies a data root into
+  the run. Runner input includes `ctl click X Y`, `ctl key enter` and
+  `ctl text TEXT`. Use `wait window TEXT` or `wait hit X Y [TEXT]` for UI state.
+- **Android** starts with `doctor android`, `devices` and
+  `use android --serial SERIAL --app`. With one authorized device the serial
+  is optional. `up` installs and opens the development APK. It asks that
+  process for a debugger through its private cache using `run-as`. Start a
+  game on the phone, then use `wait ready`. The phone supports one active
+  debugger. `ctl tap X Y`, `ctl swipe X Y X2 Y2`, `ctl keyevent KEY`,
+  `ctl text TEXT` and `shot` require the development app in front. `down`
+  force-stops that app. Save in the game first.
+- **Android headless** uses `use android --exe PATH --wine DIR` with absolute
+  paths already accessible to the device shell. `up` pushes the arm64 runner
+  and uses the same controls as on Mac. The broker accepts commands over a
+  Windows named pipe or a Unix socket. Keep the same temporary directory
+  across invocations. The Android runner's temporary prefix and data are
+  removed at exit.
+- **Build and observe** with `up` or skip the build with `up --binary PATH`
+  pointing to a matching local runner or APK. Runner `up` and `wait ready`
+  wait for the debugger. For visible progress use `wait frames N` (additional
+  frames). `wait exit` includes the runner exit code. `status` and `live`
+  report lifecycle flags and ages of the last frame and execution step.
+  A still screen can be normal. Ctrl+C ends monitoring. Use `logs` for stderr
+  or APK logcat and `logs build` for the latest build.
+- **Measure** with `rec` and `stop` during one game. Stop leaves it running.
+  The interval folder holds both counter snapshots, deltas, timeline and
+  samples between the two target timestamps. Histories are bounded.
+  `sample_coverage` is `start_retained` when a preceding sample is present,
+  `unknown_start` otherwise, or `none` without samples. Check first and last
+  sample times. Counter deltas are independent of sample retention.
+- **Diagnose** with `triage stall` (threads and API gaps), `slow` (retirement,
+  modules and slow paths), `graphics` (D3D9, API gaps and screenshot) or
+  `audio` (device and PCM counters). `--seconds` scopes histories. Reports
+  show current session totals. If the guest cannot answer, inspect
+  `partial` and `errors` in `summary.json` alongside the immediate evidence.
+
+Add `--json` for UTF-8 stdout with `command` and `ok` on each result.
+`live` emits one object per line. Other commands emit one object on completion.
+Exit codes are 0 for success, 1 for operational errors and 2 for usage errors.
+Failures include `error.code`, `error.message` and, when available, a suggested
+`action`, `log` or `run`. Use bounded waits and `live --count N` in automation.
+A successful wait for exit means the process ended. Inspect `exit_code`
+for its outcome.
+
 ## Live sessions: the debugger
 
 For a stall, freeze or stutter the user sees, attach to the session they are playing instead of replaying it. Start `adv-run --debug`, or the launcher or `adv-run` with `ADV_DEBUG=1`. The session serves a socket under the temp folder's `hitode-debug/` and prints its path. Serving changes nothing in execution, so samples and timelines show the game as played. `observe on` records every host call, for `calls` and `boundary`, at the cost of direct bodies and computation (EXEC-CALL-1); `observe off` restores them.
@@ -102,7 +172,7 @@ python3 tools/debug/hitode_debug.py list               # sessions, newest first
 python3 tools/debug/hitode_debug.py [--pid PID]        # prompt; or append one command
 ```
 
-On Android, run `adb shell setprop debug.hitode.debug 1` before starting the game; the session then serves the abstract socket `hitode-debug`, and `hitode_debug.py --adb` forwards to it. Host functions are named from the unstripped `target/aarch64-linux-android/release/` library of the same build (or `HITODE_ANDROID_LIB`) through the NDK's `llvm-symbolizer` (`ANDROID_NDK_HOME`).
+For Android sessions started outside the development CLI, run `adb shell setprop debug.hitode.debug 1` before starting the game; the session then serves the abstract socket `hitode-debug`, and `hitode_debug.py --adb` forwards to it. Host functions are named from the unstripped `target/aarch64-linux-android/release/` library of the same build (or `HITODE_ANDROID_LIB`) through the NDK's `llvm-symbolizer` (`llvm-symbolizer.exe` on Windows, under `NDK_HOME` or `ANDROID_NDK_HOME`). The debugger honors `CARGO_TARGET_DIR`. For `tools/dev.py build android` set `HITODE_ANDROID_LIB` to that build's `aarch64-linux-android/debug/libadv_launcher.so`.
 
 - **At once, even while the guest is wedged:** `info` (build, platform, media and GPU features), `timeline` (one row per presented frame with execution-thread busy time), `samples` (the in-process sampler, 500 Hz by default, one minute kept; arm64 hosts. Linux and Android interrupt the running thread with SIGPROF and count a sleeping one as waiting), `profile off|HZ`, `mark`, `marks`, `snaps` and `pull`.
 - **At the next guest boundary, or a timeout that says the execution thread is stuck:** `observe on|off`, `threads` (state, waits, wait objects, parked API, caller and scanned return addresses), `stack`, `calls` (the last 256 host calls, while observing), `gaps` (unavailable and missing APIs, stubs, message boxes, failed lookups), `modules`, `mem`, `dis`, `slow [reset]` (helper and interpreter runs by EIP) and `report`.

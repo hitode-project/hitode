@@ -1,0 +1,511 @@
+"""Worktree-local development sessions. Only the selected broker or development APK is addressed."""
+from __future__ import annotations
+
+import argparse
+from collections import deque
+from contextlib import contextmanager
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import time
+import uuid
+
+import env
+from . import hitode_control as control
+from . import hitode_debug as debug
+from . import interval
+
+STATE = env.ROOT / 'target/dev'
+RUNS = env.ROOT / 'target/investigations/dev'
+APP = 'org.hitode.launcher.dev'
+
+
+class Failure(RuntimeError):
+    def __init__(self, code, message, **details):
+        super().__init__(message)
+        self.details = dict(code=code, message=message, **details)
+
+
+def positive(value):
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        raise argparse.ArgumentTypeError('expected a positive finite number')
+    return number
+
+
+def count(value):
+    n = int(value)
+    if n <= 0:
+        raise argparse.ArgumentTypeError('expected a positive integer')
+    return n
+
+
+def unique(parent, name, suffix=''):
+    parent.mkdir(parents=True, exist_ok=True)
+    return parent / f"{time.strftime('%Y%m%d-%H%M%S')}-{name}-{uuid.uuid4().hex[:8]}{suffix}"
+
+
+def read(path):
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
+
+def save(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(f'.{os.getpid()}.tmp')
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding='utf-8')
+    tmp.replace(path)
+
+
+def context():
+    return read(STATE / 'context.json') or {'target': 'mac' if env.apple() else 'android'}
+
+
+def select(args):
+    settings = context()
+    target = getattr(args, 'target', None)
+    if target and target != settings['target']:
+        settings = {'target': target}
+    if args.serial:
+        settings['serial'] = args.serial
+    if args.app or args.game or args.exe:
+        for k in ('game', 'exe'):
+            settings.pop(k, None)
+        if args.game:
+            settings['game'] = args.game
+        if args.exe:
+            settings['exe'] = args.exe
+    if args.wine:
+        settings['wine'] = args.wine
+    if settings['target'] == 'mac':
+        for key in ('exe', 'wine'):
+            if key in settings:
+                settings[key] = str(Path(settings[key]).expanduser().resolve())
+        if args.app or args.serial:
+            raise Failure('usage', '--app and --serial require the android target')
+    elif 'game' in settings:
+        raise Failure('usage', 'Use --exe and --wine with paths on the phone, or --app for its library')
+    if args.command == 'use':
+        save(STATE / 'context.json', settings)
+    return settings
+
+
+def adb(serial, *args, timeout=15, check=True, binary=False):
+    cmd = ['adb', *(['-s', serial] if serial else []), *args]
+    result = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    if check and result.returncode:
+        raise Failure('adb_failed', (result.stderr or result.stdout).decode(errors='replace').strip(),
+                      action='Check devices and USB authorization')
+    return result.stdout if binary else result.stdout.decode(errors='replace').strip()
+
+
+def devices():
+    present = bool(shutil.which('adb'))
+    rows = []
+    if present:
+        for line in adb(None, 'devices', '-l').splitlines()[1:]:
+            if line.strip():
+                serial, state, *attrs = line.split()
+                rows.append(dict(serial=serial, state=state, **dict(
+                    word.split(':', 1) for word in attrs if word.startswith(('model:', 'product:')))))
+    return {'mac': env.apple(), 'adb': present, 'android': rows, 'selected': context()}
+
+
+def select_device(serial):
+    serial = serial or os.environ.get('ANDROID_SERIAL')
+    rows = devices()['android']
+    matches = [r['serial'] for r in rows if r['state'] == 'device' and (not serial or r['serial'] == serial)]
+    if len(matches) != 1:
+        raise Failure('device_selection', 'Select one authorized Android device',
+                      action='Run devices, then use android --serial SERIAL', devices=rows)
+    return matches[0]
+
+
+def app_pid(serial):
+    return adb(serial, 'shell', f'pidof {APP} || true')
+
+
+def running(session):
+    if not session:
+        return False
+    if session['kind'] == 'app':
+        return app_pid(session['serial']) == session['pid']
+    entry = control.read_entry(control.registry_dir() / f"{session['pid']}.json")
+    return entry.get('run') == session['run'] and control.alive(session)
+
+
+def active():
+    session = read(STATE / 'session.json')
+    return session if running(session) else None
+
+
+def current():
+    session = active()
+    if not session:
+        raise Failure('no_session', 'No active session in this worktree', action='Run use, then up')
+    return session
+
+
+def mac_inputs(config):
+    import smoke
+    codepage = 'auto'
+    if 'game' in config:
+        game = next((game for game in smoke.load(os.environ) if game.name == config['game']), None)
+        if not game:
+            raise Failure('unknown_game', f"Unknown sample {config['game']}", action='Run python tools/smoke.py --list')
+        exe, codepage = game.exe, game.codepage
+    else:
+        exe = Path(config['exe']).expanduser()
+    if not exe.is_file():
+        raise Failure('missing_exe', f'No executable at {exe}')
+    inputs = dict(os.environ)
+    if 'wine' in config:
+        inputs['ADV_WINE_DIST'] = config['wine']
+    return exe.resolve(), codepage, env.wine_dist(inputs)
+
+
+def start_mac(args, inputs, binary, run):
+    exe, codepage, wine = inputs
+    parser = argparse.ArgumentParser()
+    control.play_session.add_launch_arguments(parser)
+    options = parser.parse_args(['--exe', str(exe), '--wine', str(wine), '--output', str(run),
+                                 '--binary', str(binary), '--pin-runner', '--audio',
+                                 '--mode', 'headless' if args.headless else 'window'])
+    options.headless_gpu = args.headless
+    options.codepage, options.seed_data = codepage, args.seed_data
+    options.debug, options.seconds = True, args.seconds
+    return control.launch(options)
+
+
+def start_android(args, config, binary, run):
+    serial = config['serial']
+    if 'exe' not in config:
+        run.mkdir()
+        adb(serial, 'install', '-r', str(binary), timeout=180)
+        adb(serial, 'shell', 'am', 'start', '-W', '-n', f'{APP}/org.hitode.launcher.MainActivity', timeout=60)
+        pid = app_pid(serial)
+        if not pid:
+            raise Failure('launch_failed', 'Android did not start the development APK')
+        adb(serial, 'shell', shlex.join(['run-as', APP, 'sh', '-c', f'echo {int(pid)} > cache/hitode-debug']))
+        return dict(kind='app', pid=pid, run=str(run))
+    remote = '/data/local/tmp/hitode-' + uuid.uuid4().hex
+    run.mkdir()
+    (run / 'bin').mkdir()
+    pinned = Path(shutil.copy2(binary, run / 'bin' / 'adv-run'))
+    guest_hash = adb(serial, 'shell', shlex.join(['sha256sum', config['exe']])).split()[0]
+    command = ['./adv-run', config['exe'], '--wine', config['wine'], '--data-dir', remote + '/overlay',
+               '--wine-prefix', remote + '/prefix', '--headless', '--headless-gpu', '--audio', '--debug',
+               '--control-stdin', '--report', 'final.json', '--screenshot', 'final.png']
+    if args.seconds:
+        command.extend(['--seconds', str(args.seconds)])
+    shell = f'cd {remote} && TMPDIR={remote} exec {shlex.join(command)}'
+    metadata = dict(command=['adb', '-s', serial, 'shell', '-T', shell], serial=serial, device_dir=remote,
+                    guest_exe_sha256=guest_hash, binary_sha256=hashlib.sha256(pinned.read_bytes()).hexdigest())
+    adb(serial, 'shell', 'mkdir', remote)
+    try:
+        adb(serial, 'push', str(pinned), remote + '/adv-run', timeout=180)
+        adb(serial, 'shell', 'chmod', '700', remote + '/adv-run')
+        broker = control.start_broker(run, dict(os.environ), metadata)
+    except BaseException:
+        adb(serial, 'shell', 'rm', '-rf', remote, check=False)
+        raise
+    return dict(broker, device_dir=remote)
+
+
+def up(args, build_runner, build_apk):
+    config = select(args)
+    target = config['target']
+    app = target == 'android' and 'exe' not in config
+    if active():
+        raise Failure('already_running', 'This worktree has a session', action='Check status, then down before up')
+    if target == 'mac' and not ('game' in config or 'exe' in config):
+        raise Failure('missing_game', 'Select a game first', action='use mac --game NAME or use mac --exe PATH')
+    if target == 'android':
+        if args.seed_data or (app and (args.headless or args.seconds)):
+            raise Failure('usage', 'Use --seed-data on Mac. --headless and --seconds require a runner.')
+        if not app and not all(config.get(k, '').startswith('/') for k in ('exe', 'wine')):
+            raise Failure('usage', 'Android runner needs absolute device paths for --exe and --wine')
+        config['serial'] = select_device(config.get('serial'))
+        if app and app_pid(config['serial']):
+            raise Failure('app_running', f'{APP} is already running. Close it before deploying a new build.')
+    inputs = mac_inputs(config) if target == 'mac' else config
+    built = {}
+    if args.binary:
+        binary = args.binary.resolve(strict=True)
+    else:
+        built = build_apk() if app else build_runner(target)
+        binary = Path(built['apk' if app else 'binary'])
+    run = unique(RUNS, target)
+    start = start_mac if target == 'mac' else start_android
+    session = {'kind': 'runner', **config, **start(args, inputs, binary, run), 'build': built}
+    save(STATE / 'session.json', session)
+    if app:
+        return status(session)
+    return wait_ready(session, args.timeout)
+
+
+def send(session, line, timeout=30):
+    if not line.strip() or '\n' in line or '\r' in line:
+        raise Failure('usage', 'Provide one nonempty control command')
+    with control.connect_session(session, timeout) as (write, read_reply):
+        write(line)
+        reply = read_reply()
+    if not reply:
+        raise Failure('session_ended', 'Control connection closed', run=session['run'])
+    data = json.loads(reply)
+    if not data['ok']:
+        message = data['text']
+        raise Failure('timeout' if 'timed out' in message else 'control_failed', message, run=session['run'])
+    return data['text']
+
+
+@contextmanager
+def debugger(session):
+    port = client = None
+    try:
+        if session['target'] == 'mac':
+            sockets = list(debug.socket_dir().glob(f"{session['runner_pid']}-*.sock"))
+            if not sockets:
+                raise ConnectionError('Waiting for the runner debugger')
+            client = debug.Session(path=sockets[0], timeout=8)
+            client.info = client.read_info()
+        else:
+            port = adb(session['serial'], 'forward', 'tcp:0', 'localabstract:hitode-debug')
+            client = debug.Session(port=int(port), timeout=8)
+        fields = client.info
+        if session['kind'] == 'app':
+            matches = fields['pid'] == session['pid']
+        elif 'device_dir' in session:
+            matches = fields['data_dir'] == session['device_dir'] + '/overlay'
+        else:
+            matches = fields['data_dir'] == str(Path(session['run']) / 'overlay')
+        if not matches:
+            raise Failure('wrong_session', 'The debugger belongs to a different session')
+        if 'last_step_us' not in fields:
+            raise Failure('old_debugger', 'This build lacks live counters', action='Run down, then up without --binary')
+        yield client
+    finally:
+        if client:
+            client.reader.close()
+            client.sock.close()
+        if port:
+            adb(session['serial'], 'forward', '--remove', f'tcp:{port}', check=False)
+
+
+def state(session, info):
+    now = int(info['unix_us'])
+    last = int(info['last_frame_us'])
+    step = int(info['last_step_us'])
+    reasons = [k for k in ('paused', 'sleeping', 'frozen') if info[k] == 'true']
+    return dict(target=session['target'], serial=session.get('serial'), run=session['run'],
+                pid=int(info['pid']), build=info['build'], game=info['exe'],
+                state='paused' if 'paused' in reasons or 'frozen' in reasons else 'running',
+                flags=reasons, frames=int(info['frames']), last_frame_ms=(now-last)//1000 if last else None,
+                last_step_ms=(now-step)//1000 if step else None,
+                elapsed_s=round((now-int(info['started_unix_us']))/1e6, 2),
+                sampler_hz=int(info['sampler_hz']), recording=(Path(session['run']) / 'recording.json').exists())
+
+
+def exited(session):
+    metadata = read(Path(session['run']) / 'session.json')
+    return dict(state='exited', run=session['run'], exit_code=metadata.get('exit_code'))
+
+
+def waiting(session, error):
+    return dict(state='waiting', target=session['target'], run=session['run'], reason=str(error),
+                action='Start a game in the launcher' if session['kind'] == 'app'
+                else 'Check logs if the debugger does not appear')
+
+
+def status(session=None):
+    session = session or read(STATE / 'session.json')
+    if not session:
+        return dict(state='idle', selected=context(), action='Run use, then up')
+    if not running(session):
+        return exited(session)
+    try:
+        with debugger(session) as client:
+            return state(session, client.info)
+    except (ConnectionError, FileNotFoundError) as error:
+        return waiting(session, error)
+
+
+def live(args):
+    session = read(STATE / 'session.json')
+    if not session:
+        yield status()
+        return
+    n = 0
+    while running(session):
+        try:
+            with debugger(session) as client:
+                info = client.info
+                previous = None
+                while True:
+                    result = state(session, info)
+                    if previous:
+                        elapsed = int(info['unix_us']) - int(previous['unix_us'])
+                        if elapsed > 0:
+                            frames = result['frames'] - int(previous['frames'])
+                            result['fps'] = round(frames * 1e6 / elapsed, 1)
+                    yield result
+                    n += 1
+                    if n == args.count:
+                        return
+                    time.sleep(args.interval)
+                    previous, info = info, client.read_info()
+        except (ConnectionError, FileNotFoundError) as error:
+            if not running(session):
+                break
+            yield waiting(session, error)
+            n += 1
+            if n == args.count:
+                return
+            time.sleep(args.interval)
+    yield exited(session)
+
+
+def summary(result):
+    if 'frames' not in result:
+        return result['state'] + '  ' + result.get('action', result.get('run', ''))
+    flags = ','.join(result['flags']) or result['state']
+    def age(key):
+        return f"{result[key]}ms" if result[key] is not None else '-'
+    return (f"{result['target']} {flags}  {result['elapsed_s']:.1f}s  frames {result['frames']}  "
+            f"{result.get('fps', '-')} fps  last {age('last_frame_ms')}  step {age('last_step_ms')}"
+            + ('  REC' if result['recording'] else ''))
+
+
+def wait_exit(session, deadline):
+    while running(session):
+        if time.monotonic() >= deadline:
+            raise Failure('timeout', 'Session is still running', run=session['run'])
+        time.sleep(.1)
+    return exited(session)
+
+
+def wait_ready(session, timeout):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = status(session)
+        if result['state'] in ('running', 'paused'):
+            return result
+        if result['state'] != 'waiting':
+            raise Failure('launch_failed', 'Runner exited before debugger startup', run=session['run'],
+                          log=str(Path(session['run']) / 'stderr.log'))
+        if time.monotonic() >= deadline:
+            raise Failure('timeout', 'Debugger did not become ready', run=session['run'], action='Check logs or down')
+        time.sleep(.1)
+
+
+def wait(args):
+    deadline = time.monotonic() + args.timeout
+    condition = args.condition
+    if condition in ('ready', 'exit') and args.values:
+        raise Failure('usage', f'wait {condition} takes no additional arguments')
+    if condition == 'exit':
+        previous = read(STATE / 'session.json')
+        if not previous:
+            raise Failure('no_session', 'No run to wait for')
+        return wait_exit(previous, deadline)
+    session = current()
+    if condition == 'ready':
+        return wait_ready(session, args.timeout)
+    words = ['--timeout', str(args.timeout), condition, *args.values]
+    try:
+        expected = control.parse_wait(words)
+    except ValueError as error:
+        raise Failure('usage', str(error)) from error
+    if session['kind'] == 'app':
+        if condition != 'frames':
+            raise Failure('unsupported', 'Window and hit tests require adv-run')
+        with debugger(session) as client:
+            first = int(client.info['frames'])
+            while time.monotonic() < deadline:
+                info = client.read_info()
+                if int(info['frames']) - first >= expected['frames']:
+                    return state(session, info)
+                time.sleep(.1)
+        raise Failure('timeout', 'No matching frame before the deadline')
+    return {'condition': expected, 'result': send(session, 'wait ' + ' '.join(words), args.timeout + 1)}
+
+
+def logs(args):
+    last = read(STATE / 'session.json')
+    if args.source == 'build':
+        path = max((STATE / 'logs').glob('*-build-*.log'), key=lambda p: p.stat().st_mtime_ns, default=None)
+    elif last.get('kind') == 'app':
+        lines = adb(last['serial'], 'logcat', '-d', '--pid', last['pid'], '-t', str(args.lines))
+        return {'path': 'logcat', 'lines': lines.splitlines()}
+    else:
+        path = Path(last['run']) / (args.source + '.log') if last else None
+    if not path or not path.is_file():
+        raise Failure('no_log', f'No {args.source} log yet')
+    with path.open(encoding='utf-8', errors='replace') as stream:
+        return {'path': str(path), 'lines': [line.rstrip() for line in deque(stream, args.lines)]}
+
+
+def shot(session):
+    if session['target'] == 'mac':
+        return send(session, 'shot')
+    path = unique(Path(session['run']) / 'shots', 'frame', '.png')
+    if session['kind'] == 'app':
+        ensure_foreground(session)
+        path.write_bytes(adb(session['serial'], 'exec-out', 'screencap', '-p', binary=True))
+    else:
+        remote = session['device_dir'] + '/' + path.name
+        send(session, 'capture ' + remote)
+        adb(session['serial'], 'pull', remote, str(path))
+    return str(path)
+
+
+def ensure_foreground(session):
+    windows = adb(session['serial'], 'shell', 'dumpsys', 'window')
+    if not any('mCurrentFocus=' in line and APP + '/' in line for line in windows.splitlines()):
+        raise Failure('not_foreground', 'Bring the development APK to the foreground first')
+
+
+def ctl(session, words):
+    if not words:
+        raise Failure('usage', 'ctl needs a command, e.g. ctl key enter')
+    if session['kind'] == 'app':
+        if words[0] not in ('tap', 'swipe', 'keyevent', 'text'):
+            raise Failure('unsupported', 'Use tap, swipe, keyevent or text for launcher input')
+        ensure_foreground(session)
+        adb(session['serial'], 'shell', shlex.join(['input', *words]))
+        return {'sent': words}
+    if words == ['windows']:
+        return json.loads(send(session, 'windows-json'))
+    if words[0] in ('shot', 'capture', 'report', 'checkpoint', 'close', 'wait', 'status'):
+        raise Failure('usage', 'Use shot, triage, down, wait or status as a top-level command')
+    reply = send(session, ' '.join(words))
+    if words[0] == 'hit':
+        return {'hit': json.loads(reply.removeprefix('hit '))}
+    return {'ack': reply}
+
+
+def execute(args):
+    session = current()
+    run = Path(session['run'])
+    if args.command == 'down':
+        if session['kind'] == 'app':
+            adb(session['serial'], 'shell', 'run-as', APP, 'rm', '-f', 'cache/hitode-debug')
+            adb(session['serial'], 'shell', 'am', 'force-stop', APP)
+        else:
+            send(session, 'close', timeout=62)
+        return wait_exit(session, time.monotonic() + 50)
+    if args.command == 'shot':
+        return {'path': shot(session)}
+    if args.command == 'ctl':
+        return ctl(session, args.words)
+    with debugger(session) as client:
+        if args.command == 'rec':
+            return interval.begin(run, client)
+        if args.command == 'stop':
+            return interval.stop(run, client)
+        return interval.triage(unique(run, args.symptom), client, args.symptom, args.seconds,
+                               lambda: shot(session))

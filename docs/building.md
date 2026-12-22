@@ -34,6 +34,13 @@ FFMPEG_DIR=<ffmpeg> LIBCLANG_PATH=<libclang dir> \
 
 A dynamic media build needs the FFmpeg libraries next to the runner or on the library search path. Without `media`, video sources fail with `VFW_E_UNSUPPORTED_STREAM` and the report records the gap. `adv-run --help` lists the options.
 
+For an Android arm64 CLI build, run `python tools/dev.py build runner` with
+cargo-ndk, the `aarch64-linux-android` Rust target and `ANDROID_NDK_HOME`.
+The executable is `target/aarch64-linux-android/debug/adv-run` by default.
+This build skips FFmpeg, the APK and launcher assets. In an adb shell use
+`--headless` with device paths for `--wine`, the executable and a writable
+per-run `--data-dir`. Windowed Android sessions use the launcher.
+
 ## Wine media distribution
 
 Wine 11.0 builds with the patches in `tools/wine/patches`; each one's header
@@ -147,6 +154,10 @@ mock game or `?phone&game&cutout=hole` for touch controls. The browser
 cannot exercise native pointer routing or composition. Run `pnpm check`,
 `pnpm test` and `pnpm build` in the launcher directory.
 
+With Python installed, `python tools/dev.py doctor` checks the browser tools
+and `python tools/dev.py ui` starts Vite. For the native desktop window run
+`python tools/dev.py doctor desktop` and `python tools/dev.py ui desktop`.
+
 On Windows x64 install the Rust MSVC toolchain, Visual Studio C++ build tools,
 CMake, LLVM and WebView2. The Windows development window uses the native title
 bar and keeps its library, WebView2 profile and caches under `hitode-dev` beside
@@ -175,7 +186,16 @@ Keep the Android debug key in a persistent location if you want to update an
 installed development build across cache cleanups. Use JDK 21 for Android and
 leave the legacy `ANDROID_SDK_HOME` unset when using `ANDROID_USER_HOME`.
 
-Native game builds use `media` and need FFmpeg. On Apple silicon:
+`python tools/dev.py gate` runs the CLI and broker tests. On Windows it also
+runs `tools/check.py --all`, Clippy and tests for `adv-pe`, `adv-report`,
+`adv-codepage` and the native launcher. On Apple silicon it runs
+`tools/check.py --ci`. Use `gate android` to include Android Clippy for the
+launcher and runner. Use the same current stable Rust version as CI.
+See [development sessions](investigation.md#development-sessions) for
+`devices`, `use`, `up`, live controls, recording, triage and JSON output.
+
+Native game builds use `media` and need FFmpeg. For desktop development on
+Apple silicon use `python3 tools/dev.py ui mac` or run Tauri directly:
 
 ```sh
 pnpm --dir apps/adv-launcher install --frozen-lockfile
@@ -249,6 +269,20 @@ set `LIBCLANG_PATH` to the LLVM bin directory containing `libclang.dll` and
 `FFMPEG_DIR` to the extracted `android-ffmpeg` artifact from the corresponding
 Android release workflow run. It contains `include/`, `lib/` and `build.json`.
 On macOS, leave `FFMPEG_DIR` unset to build the pinned Android libraries locally.
+These commands use the same Wine input as local packaging.
+
+```sh
+python tools/dev.py doctor android
+python tools/dev.py build android
+python tools/dev.py ui android
+```
+
+`build android` builds a debug-signed APK and checks its alignment and assets.
+`ui android` starts Tauri and Vite with a single connected Android arm64 device
+and forwards its port 5173 over USB. Both use the application ID
+`org.hitode.launcher.dev` and set Cargo's dev optimization level to 2 unless
+`CARGO_PROFILE_DEV_OPT_LEVEL` is already set. Svelte and CSS edits go through
+Vite. Native edits require a rebuild and restart.
 
 The Android app is the launcher built for Android. It needs Android SDK platform and build tools 36, NDK r28c or newer, JDK 21 and the `aarch64-linux-android` Rust target, with `JAVA_HOME`, `ANDROID_HOME` and `NDK_HOME` set. Like the iOS app, it links a decode-only static FFmpeg built from `ffmpeg.json`.
 
@@ -259,7 +293,7 @@ python3 tools/macos/package_launcher.py android
 - `build.py --android` writes a `cargo` wrapper into `target/android-ffmpeg/bin` that sets `FFMPEG_DIR` and points bindgen at the NDK headers.
 
 - The wrapper strips symbols and line tables from release binaries by default (override with `CARGO_PROFILE_RELEASE_STRIP=none` when keeping an unstripped Android library for `hitode_debug.py --adb`). Release workflow builds also enable fat LTO with one codegen unit while keeping execution, NT, graphics and media crates at `opt-level = 3`. The release APK is `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk`. Sign it with `apksigner` and a keystore kept outside the repository, since `cargo clean` empties `target/`. Keep that keystore: only the same key can update an installed copy without losing its library and saves.
-- `--debug` builds a debuggable APK signed with the SDK debug key. Its native code is unoptimized, so use it for startup and lifecycle checks, not gameplay.
+- Direct Tauri builds with `--debug` use the SDK debug key and the default Cargo dev profile. Use `tools/dev.py build android` for optimized native code.
 - Gradle packages the Wine archive generated by Cargo as a stored asset and deflates the General MIDI bank. The app maps Wine directly from the APK and reads the bank through Android's asset manager. Other platforms embed the payloads in the binary.
 - `python3 tools/android/check-apk.py <apk>` checks 16 KiB ELF and ZIP alignment and verifies the compression method of each payload.
 - `tools/android/run-cpu-tests.ps1` runs the CPU tests on a device through adb. [tools/android/README.md](../tools/android/README.md) covers its options.
