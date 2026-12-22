@@ -41,6 +41,8 @@ mod pipes {
         pub fn sendmsg(fd: libc::c_int, msg: *const libc::msghdr, flags: libc::c_int) -> isize;
         #[link_name = "hitode_recvmsg"]
         pub fn recvmsg(fd: libc::c_int, msg: *mut libc::msghdr, flags: libc::c_int) -> isize;
+        #[cfg(target_os = "android")]
+        pub fn hitode_abstract_master() -> *const libc::c_char;
         pub fn hitode_server_connected();
         pub fn hitode_channel_forget(fd: libc::c_int);
         pub fn hitode_channel_watch(
@@ -934,6 +936,19 @@ impl Connection {
         progress: &mut dyn Progress,
         time: Time,
     ) -> Result<(Connection, FirstThread), Error> {
+        #[cfg(target_os = "android")]
+        {
+            use std::os::android::net::SocketAddrExt;
+            // SAFETY: the server publishes its static, NUL-terminated autobind
+            // name before the first step yields, or null for a socket file.
+            let name = unsafe { pipes::hitode_abstract_master() };
+            if !name.is_null() {
+                // SAFETY: the non-null name remains live for the server lifetime.
+                let name = unsafe { std::ffi::CStr::from_ptr(name) };
+                let addr = std::os::unix::net::SocketAddr::from_abstract_name(name.to_bytes())?;
+                return Self::from_socket(UnixStream::connect_addr(&addr)?, progress, time);
+            }
+        }
         let socket = {
             let directory = std::fs::File::open(socket_dir)?;
             // There is no connectat; a helper thread with its own working
