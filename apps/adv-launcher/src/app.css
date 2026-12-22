@@ -168,8 +168,11 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 :root[data-touch][data-device="desktop"] .icon-btn { width: 44px; height: 44px; }
 :root[data-touch][data-device="desktop"] :is(.field, .pill) { height: 40px; }
 :root[data-touch][data-device="desktop"] .field input { font-size: 15px; }
-:root[data-touch][data-device="desktop"] :is(.primary, .secondary) { height: 44px; border-radius: 22px; }
-:root[data-touch][data-device="desktop"] .ghost { width: 44px; height: 44px; border-radius: 22px; }
+/* Immersive's actions are labeled rows that ImmersiveLibrary.svelte sizes: a
+   fixed width would wrap each label one character per line. */
+:root[data-touch][data-device="desktop"] :is(.primary, .secondary):where(:not(.immersive > *)) { height: 44px; border-radius: 22px; }
+:root[data-touch][data-device="desktop"] .ghost:where(:not(.immersive > *)) { width: 44px; height: 44px; border-radius: 22px; }
+:root[data-touch][data-device="desktop"] .immersive > .ghost { min-height: 44px; }
 :root[data-touch][data-device="desktop"] .quiet { padding: 10px 12px; font-size: 15px; }
 
 .primary { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: center; gap: 8px; height: 38px; padding: 0 18px; border-radius: 19px; background: var(--accent-fill); color: var(--on-accent); font-size: 14px; font-weight: 500; cursor: pointer; }
