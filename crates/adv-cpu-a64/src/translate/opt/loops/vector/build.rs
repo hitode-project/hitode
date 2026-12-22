@@ -1,6 +1,7 @@
 //! The order of a strip: its loads, everything that can fail, its stores and
 //! then the registers it leaves exact.
 
+use super::flow::Guard;
 use super::{
     Access, AllocatedCode, Binary, Cost, Inst, Mask, Memory, Op, OpCode, Shape, Stream, Tree,
     Unary, Value, Values, low_mask, sums,
@@ -92,43 +93,7 @@ impl<'a> Builder<'a> {
         self.read_inputs(groups)?;
         // Emit the entire read set and all computations + pre-store lane
         // validations (`A64-OPT-10`) before any store commits.
-        let mut pending_stores = Vec::new();
-        for group in groups {
-            let stream = group[0].1;
-            if !stream.write() {
-                continue;
-            }
-            if let Some(guard) = &self.values.paths.guard
-                && stream.width == guard.stream.width
-                && group.iter().any(|(_, s)| s.addr == guard.stream.addr)
-            {
-                if group.len() != 1 {
-                    return None;
-                }
-                self.memory_shape(stream, 1)?;
-                continue;
-            }
-            self.memory_shape(stream, group.len())?;
-            let mut inputs = Vec::new();
-            for &(_, s) in group {
-                let Access::Store(v) = s.access else {
-                    unreachable!()
-                };
-                let value = match self.shape {
-                    Shape::Scalar(_) => self.scalar(v, low_mask(s.width))?,
-                    Shape::Packed(_) => self.packed(v)?,
-                    Shape::Float32 | Shape::Float64 => self.float_store(v, s.width)?,
-                };
-                inputs.push(value);
-            }
-            pending_stores.push((
-                Memory {
-                    stream,
-                    count: group.len(),
-                },
-                inputs,
-            ));
-        }
+        let stores = self.stored_values(groups)?;
         let mut reduction_term = None;
         if let Some(red) = self.values.reduction {
             let double = self.shape == Shape::Float64;
@@ -139,51 +104,14 @@ impl<'a> Builder<'a> {
             self.mapped.insert((red.next, u32::MAX), term);
             reduction_term = Some((term, double));
         }
-        if self.shape.is_float() {
-            // Every potentially-failing FP op in the loop body must be covered
-            // by our validated data path so no exception can be skipped.
-            for &b in &self.values.loop_.blocks {
-                for &(res, op) in &self.values.func.blocks[b.0 as usize].insts {
-                    if let Op::FpValidate { values, .. } = op {
-                        if values
-                            .into_iter()
-                            .flatten()
-                            .any(|v| !self.mapped.contains_key(&(v, u32::MAX)))
-                        {
-                            return None;
-                        }
-                        continue;
-                    }
-                    if op.can_fail()
-                        && !matches!(
-                            op,
-                            Op::Load { .. }
-                                | Op::Store { .. }
-                                | Op::PageCross { .. }
-                                | Op::FrameDisjoint { .. }
-                        )
-                    {
-                        let v = res?;
-                        if !self.mapped.contains_key(&(v, u32::MAX)) {
-                            return None;
-                        }
-                    }
-                }
-            }
+        if self.shape.is_float() && !self.covers_failures() {
+            return None;
         }
-        for (memory, inputs) in pending_stores {
-            self.insts.push(Inst {
-                op: OpCode::Store(memory),
-                inputs,
-                outputs: vec![],
-            });
+        for (memory, inputs) in stores {
+            self.effect(OpCode::Store(memory), inputs);
         }
         if let Some((term, double)) = reduction_term {
-            self.insts.push(Inst {
-                op: OpCode::ReduceAdd { double },
-                inputs: vec![term],
-                outputs: vec![],
-            });
+            self.effect(OpCode::ReduceAdd { double }, vec![term]);
         }
         let values = self.values;
         let stored = if let Some(guard) = &values.paths.guard {
@@ -216,20 +144,7 @@ impl<'a> Builder<'a> {
             self.effect(OpCode::RetainLast(param, bits, ones), vec![value, mask]);
         }
         if let Some(guard) = &values.paths.guard {
-            let (mask, ones) = stored.register()?;
-            let at = self.insts.len();
-            self.effect(OpCode::AnyStores { ones }, vec![mask]);
-            let value = guard.value.map(&|v| v.map(Tree::Leaf))?;
-            let value = self.choose(&value, low_mask(guard.stream.width))?;
-            let retained = with_store
-                .into_iter()
-                .map(|(param, left)| Some((param, self.retained(param, left)?)))
-                .collect::<Option<Vec<_>>>()?;
-            self.effect(OpCode::Guarded, vec![value]);
-            for (param, (bits, value)) in retained {
-                self.effect(OpCode::Retain(param, bits), vec![value]);
-            }
-            self.defer_loads(at);
+            self.guarded_store(guard, stored, with_store)?;
         }
         // Before the strip changes them.
         self.insts
@@ -322,6 +237,126 @@ impl<'a> Builder<'a> {
         let late = self.insts.extract_if(.., late).collect::<Vec<_>>();
         self.insts.extend(late);
         self.insts.extend(rest);
+    }
+
+    /// What each group of stores writes, except for a store that only some
+    /// iterations reach.
+    fn stored_values(
+        &mut self,
+        groups: &[Vec<(usize, Stream)>],
+    ) -> Option<Vec<(Memory, Vec<usize>)>> {
+        let mut stores = Vec::new();
+        for group in groups {
+            let stream = group[0].1;
+            if !stream.write() {
+                continue;
+            }
+            if let Some(guard) = &self.values.paths.guard
+                && stream.width == guard.stream.width
+                && group.iter().any(|(_, s)| s.addr == guard.stream.addr)
+            {
+                if group.len() != 1 {
+                    return None;
+                }
+                self.memory_shape(stream, 1)?;
+                continue;
+            }
+            self.memory_shape(stream, group.len())?;
+            let mut inputs = Vec::new();
+            for &(_, s) in group {
+                let Access::Store(v) = s.access else {
+                    unreachable!()
+                };
+                let value = match self.shape {
+                    Shape::Scalar(_) => self.scalar(v, low_mask(s.width))?,
+                    Shape::Packed(_) => self.packed(v)?,
+                    Shape::Float32 | Shape::Float64 => self.float_store(v, s.width)?,
+                };
+                inputs.push(value);
+            }
+            stores.push((
+                Memory {
+                    stream,
+                    count: group.len(),
+                },
+                inputs,
+            ));
+        }
+        Some(stores)
+    }
+
+    /// Every potentially-failing FP op in the loop body must be covered by our
+    /// validated data path so no exception can be skipped.
+    fn covers_failures(&self) -> bool {
+        for &b in &self.values.loop_.blocks {
+            for &(res, op) in &self.values.func.blocks[b.0 as usize].insts {
+                if let Op::FpValidate { values, .. } = op {
+                    if values
+                        .into_iter()
+                        .flatten()
+                        .any(|v| !self.mapped.contains_key(&(v, u32::MAX)))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+                if op.can_fail()
+                    && !matches!(
+                        op,
+                        Op::Load { .. }
+                            | Op::Store { .. }
+                            | Op::PageCross { .. }
+                            | Op::FrameDisjoint { .. }
+                    )
+                    && res.is_none_or(|v| !self.mapped.contains_key(&(v, u32::MAX)))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The store that only the lanes of `stored` reach, with the registers that
+    /// change in just those.
+    fn guarded_store(
+        &mut self,
+        guard: &Guard,
+        stored: Mask,
+        with_store: Vec<(Value, &Tree<Value>)>,
+    ) -> Option<()> {
+        let (mask, ones) = stored.register()?;
+        let at = self.insts.len();
+        self.effect(OpCode::AnyStores { ones }, vec![mask]);
+        let value = guard.value.map(&|v| v.map(Tree::Leaf))?;
+        let value = self.choose(&value, low_mask(guard.stream.width))?;
+        let retained = with_store
+            .into_iter()
+            .map(|(param, left)| Some((param, self.retained(param, left)?)))
+            .collect::<Option<Vec<_>>>()?;
+        self.effect(OpCode::Guarded, vec![value]);
+        for (param, (bits, value)) in retained {
+            self.effect(OpCode::Retain(param, bits), vec![value]);
+        }
+        self.defer_loads(at);
+        Some(())
+    }
+
+    /// The registers of the scalar loop that the strip reads.
+    pub fn scalar_inputs(&self) -> Vec<Value> {
+        let mut inputs: Vec<Value> = self
+            .insts
+            .iter()
+            .filter_map(|i| match i.op {
+                OpCode::Broadcast(v)
+                | OpCode::Current(v)
+                | OpCode::BroadcastExactF32(v)
+                | OpCode::ScalarInvariant(v, _) => Some(v),
+                _ => None,
+            })
+            .collect();
+        inputs.extend(self.values.reduction.map(|red| red.param));
+        inputs
     }
 
     pub fn effect(&mut self, op: OpCode, inputs: Vec<usize>) {

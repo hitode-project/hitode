@@ -1,7 +1,10 @@
 //! Registers for the values of a strip. Values that no iteration changes move
 //! out of the loop as far as registers last.
 
-use super::{ADDRESS, Builder, Memory, OpCode, SCALAR, Shape, Step, Transfer, Unary, guarded};
+use super::{
+    ADDRESS, Builder, FpReduction, Memory, OpCode, SCALAR, Shape, Step, Stream, Transfer, Unary,
+    guarded,
+};
 use crate::encode::{
     Arr, Index, Size, VReg, VSize, ldp_v, mov, movz, stp_v, vdup, vtransfer_four_post,
 };
@@ -14,10 +17,89 @@ pub(super) struct AllocatedCode {
     pub stored: Option<guarded::Stored>,
 }
 
+/// The values in `v16..=v27`.
+#[derive(Clone, Copy, Default)]
+struct Slots {
+    owners: [Option<usize>; 12],
+    /// Held for the whole loop.
+    pinned: [bool; 12],
+}
+
+impl Slots {
+    fn register(slot: usize) -> VReg {
+        VReg::new(16 + slot as u8)
+    }
+
+    fn pin(&mut self) -> Option<VReg> {
+        let slot = self.owners.iter().position(Option::is_none)?;
+        self.owners[slot] = Some(usize::MAX);
+        self.pinned[slot] = true;
+        Some(Self::register(slot))
+    }
+
+    fn take_one(&mut self, v: usize) -> Option<VReg> {
+        let slot = self.owners.iter().position(Option::is_none)?;
+        self.owners[slot] = Some(v);
+        Some(Self::register(slot))
+    }
+
+    fn take(&mut self, outputs: &[usize]) -> Option<Vec<VReg>> {
+        let n = outputs.len();
+        // Prefer consecutive slots so LD2/LD3/LD4 transfers need zero temporary moves.
+        if n > 1
+            && let Some(start) =
+                (0..=12 - n).find(|&s| self.owners[s..s + n].iter().all(Option::is_none))
+        {
+            for (k, &v) in outputs.iter().enumerate() {
+                self.owners[start + k] = Some(v);
+            }
+            return Some((start..start + n).map(Self::register).collect());
+        }
+        outputs.iter().map(|&v| self.take_one(v)).collect()
+    }
+
+    /// Whether the value in a slot has no use after `at`.
+    fn ends(&self, slot: usize, last: &[usize], at: usize) -> bool {
+        !self.pinned[slot] && self.owners[slot].is_some_and(|v| last[v] <= at)
+    }
+
+    /// A slot with one of `inputs` that has no use after `at`.
+    fn last_read(&self, last: &[usize], at: usize, inputs: &[usize]) -> Option<usize> {
+        (0..12).rfind(|&slot| {
+            self.ends(slot, last, at) && self.owners[slot].is_some_and(|v| inputs.contains(&v))
+        })
+    }
+
+    fn release(&mut self, last: &[usize], at: usize) {
+        for slot in 0..12 {
+            if self.ends(slot, last, at) {
+                self.owners[slot] = None;
+            }
+        }
+    }
+}
+
 impl Builder<'_> {
     pub fn allocate(&self) -> Option<AllocatedCode> {
-        // For a plain forward copy the checked pointers advance in lockstep
-        // with the IVs. Keep them in batch scratch registers across strips.
+        if let Some(copy) = self.plain_copy() {
+            return Some(copy);
+        }
+        let max_hoist = self
+            .insts
+            .iter()
+            .filter(|i| self.is_hoistable(&i.op) && i.outputs.len() == 1)
+            .count();
+        for limit in (0..=max_hoist).rev() {
+            if let Some(allocated) = self.try_allocate(limit) {
+                return Some(allocated);
+            }
+        }
+        None
+    }
+
+    /// For a plain forward copy the checked pointers advance in lockstep with
+    /// the IVs. Keep them in batch scratch registers across strips.
+    fn plain_copy(&self) -> Option<AllocatedCode> {
         if self.shape == Shape::Packed(16)
             && let [load, store] = self.insts.as_slice()
             && let (OpCode::Load(src), OpCode::Store(dst)) = (&load.op, &store.op)
@@ -50,16 +132,6 @@ impl Builder<'_> {
                 stored: None,
             });
         }
-        let max_hoist = self
-            .insts
-            .iter()
-            .filter(|i| self.is_hoistable(&i.op) && i.outputs.len() == 1)
-            .count();
-        for limit in (0..=max_hoist).rev() {
-            if let Some(allocated) = self.try_allocate(limit) {
-                return Some(allocated);
-            }
-        }
         None
     }
 
@@ -71,76 +143,19 @@ impl Builder<'_> {
             }
         }
 
-        let mut owners = [None; 12];
+        let mut slots = Slots::default();
         let mut locations = vec![VReg::new(0); self.next];
         let mut preheader = Vec::new();
         let mut epilogue = Vec::new();
-        let mut pinned = vec![false; 12];
-
-        // Reserve dedicated register for exact-integer FP reduction accumulator.
-        let acc_reg = if let Some(red) = self.values.reduction {
-            let slot = owners.iter().position(Option::is_none)?;
-            owners[slot] = Some(usize::MAX);
-            pinned[slot] = true;
-            let reg = VReg::new(16 + slot as u8);
-            let double = self.shape == Shape::Float64;
-            let half_limit: u128 = if double { 1u128 << 52 } else { 1u128 << 23 };
-            let per_strip = u128::from(self.shape.lanes()).saturating_mul(red.max_term);
-            let max_strips = (half_limit / per_strip) as u64;
-            if max_strips == 0 {
-                return None;
-            }
-            preheader.push(Step::ReduceInit {
-                acc: red.param,
-                dst: reg,
-                double,
-                max_strips,
-            });
-            epilogue.push(Step::ReduceFinish {
-                acc: red.param,
-                src: reg,
-                double,
-            });
-            Some(reg)
-        } else {
-            None
-        };
-
-        // Hoist FpNeg/FpAbs sign-bit mask out of the inner loop into preheader.
-        let sign_mask_double = self.insts.iter().find_map(|inst| match inst.op {
-            OpCode::Unary(Unary::FpNeg(d) | Unary::FpAbs(d)) => Some(d),
-            _ => None,
-        });
-        let has_count4 = self
-            .insts
-            .iter()
-            .any(|inst| matches!(inst.op, OpCode::Load(m) | OpCode::Store(m) if m.count == 4));
-        let sign_mask_reg = if let Some(double) = sign_mask_double {
-            // `v31` is untouched unless temporary LD4/ST4 uses `v28..v31`.
-            let reg = if !has_count4 {
-                VReg::new(31)
-            } else if let Some(slot) = owners.iter().position(Option::is_none) {
-                owners[slot] = Some(usize::MAX);
-                pinned[slot] = true;
-                VReg::new(16 + slot as u8)
-            } else {
-                VReg::new(28)
-            };
-            if reg != VReg::new(28) {
-                if double {
-                    preheader.push(Step::Word(movz(Size::X, SCALAR, 0x8000, 48)));
-                    preheader.push(Step::Word(vdup(Arr::D2, reg, SCALAR)));
-                } else {
-                    preheader.push(Step::Word(movz(Size::W, SCALAR, 0x8000, 16)));
-                    preheader.push(Step::Word(vdup(Arr::S4, reg, SCALAR)));
-                }
+        let acc_reg = match self.values.reduction {
+            Some(red) => {
+                let reg = slots.pin()?;
+                self.reduce_in(red, reg, &mut preheader, &mut epilogue)?;
                 Some(reg)
-            } else {
-                None
             }
-        } else {
-            None
+            None => None,
         };
+        let sign_mask_reg = self.hoist_sign_mask(&mut slots, &mut preheader);
 
         // Hoist loop-invariant constants, broadcasts, scalar invariants, and
         // `stride == 0` LD1R loads into preheader up to `hoist_limit`.
@@ -153,11 +168,8 @@ impl Builder<'_> {
             {
                 continue;
             }
-            if let Some(slot) = owners.iter().position(Option::is_none) {
-                let v = inst.outputs[0];
-                owners[slot] = Some(usize::MAX);
-                pinned[slot] = true;
-                locations[v] = VReg::new(16 + slot as u8);
+            if let Some(reg) = slots.pin() {
+                locations[inst.outputs[0]] = reg;
                 hoisted[i] = true;
                 hoisted_count += 1;
                 self.emit_inst(&mut preheader, inst, &locations, sign_mask_reg, acc_reg, 0);
@@ -165,31 +177,24 @@ impl Builder<'_> {
         }
 
         // Allocate the single-strip body.
-        let mut body_owners = owners;
+        let mut body_slots = slots;
         let mut body = Vec::new();
         let mut stored = None::<guarded::Stored>;
         for (i, inst) in self.insts.iter().enumerate() {
             if hoisted[i] {
                 continue;
             }
-            let mut freed = None;
-            for (slot, owner) in body_owners.iter_mut().enumerate() {
-                if !pinned[slot] && owner.is_some_and(|v| last[v] <= i) {
-                    if owner.is_some_and(|v| inst.inputs.contains(&v)) {
-                        freed = Some(slot);
-                    }
-                    *owner = None;
-                }
-            }
+            let freed = body_slots.last_read(&last, i, &inst.inputs);
+            body_slots.release(&last, i);
             // A blend that overwrites an input needs no copy.
-            let slots = if let (OpCode::Blend, Some(slot)) = (&inst.op, freed) {
-                body_owners[slot] = Some(inst.outputs[0]);
-                vec![slot]
+            if let (OpCode::Blend, Some(slot)) = (&inst.op, freed) {
+                body_slots.owners[slot] = Some(inst.outputs[0]);
+                locations[inst.outputs[0]] = Slots::register(slot);
             } else {
-                Self::alloc_slots(&mut body_owners, &inst.outputs)?
-            };
-            for (&v, slot) in inst.outputs.iter().zip(slots) {
-                locations[v] = VReg::new(16 + slot as u8);
+                let regs = body_slots.take(&inst.outputs)?;
+                for (&v, reg) in inst.outputs.iter().zip(regs) {
+                    locations[v] = reg;
+                }
             }
             let input = |n: usize| locations[inst.inputs[n]];
             match (&inst.op, &mut stored) {
@@ -217,14 +222,7 @@ impl Builder<'_> {
         // Attempt 2× strip unrolling for eligible FP vector strips without
         // increasing register pressure (must fit cleanly in remaining `v16..v27`).
         let unroll2 = if self.shape.is_float() && !self.shape.repeat() {
-            self.try_allocate_unroll2(
-                &hoisted,
-                &owners,
-                &pinned,
-                &locations,
-                sign_mask_reg,
-                acc_reg,
-            )
+            self.try_allocate_unroll2(&hoisted, slots, &locations, sign_mask_reg, acc_reg)
         } else {
             None
         };
@@ -238,11 +236,67 @@ impl Builder<'_> {
         })
     }
 
+    /// Starts a reduction before the loop and ends it after, unless lanes could
+    /// pass the exact integers within one strip.
+    fn reduce_in(
+        &self,
+        red: FpReduction,
+        reg: VReg,
+        preheader: &mut Vec<Step>,
+        epilogue: &mut Vec<Step>,
+    ) -> Option<()> {
+        let double = self.shape == Shape::Float64;
+        let half_limit: u128 = if double { 1u128 << 52 } else { 1u128 << 23 };
+        let per_strip = u128::from(self.shape.lanes()).saturating_mul(red.max_term);
+        let max_strips = (half_limit / per_strip) as u64;
+        if max_strips == 0 {
+            return None;
+        }
+        preheader.push(Step::ReduceInit {
+            acc: red.param,
+            dst: reg,
+            double,
+            max_strips,
+        });
+        epilogue.push(Step::ReduceFinish {
+            acc: red.param,
+            src: reg,
+            double,
+        });
+        Some(())
+    }
+
+    /// Keeps the sign bits for `FpNeg` and `FpAbs` in a register, if the strip
+    /// has any of them and there is one left.
+    fn hoist_sign_mask(&self, slots: &mut Slots, preheader: &mut Vec<Step>) -> Option<VReg> {
+        let double = self.insts.iter().find_map(|inst| match inst.op {
+            OpCode::Unary(Unary::FpNeg(d) | Unary::FpAbs(d)) => Some(d),
+            _ => None,
+        })?;
+        let has_count4 = self
+            .insts
+            .iter()
+            .any(|inst| matches!(inst.op, OpCode::Load(m) | OpCode::Store(m) if m.count == 4));
+        // `v31` is untouched unless temporary LD4/ST4 uses `v28..v31`.
+        let reg = if has_count4 {
+            slots.pin()?
+        } else {
+            VReg::new(31)
+        };
+        let (size, arr, shift) = if double {
+            (Size::X, Arr::D2, 48)
+        } else {
+            (Size::W, Arr::S4, 16)
+        };
+        preheader.push(Step::Word(movz(size, SCALAR, 0x8000, shift)));
+        preheader.push(Step::Word(vdup(arr, reg, SCALAR)));
+        Some(reg)
+    }
+
     fn try_allocate_unroll2(
         &self,
         hoisted: &[bool],
-        base_owners: &[Option<usize>; 12],
-        pinned: &[bool],
+        mut slots: Slots,
         base_locations: &[VReg],
         sign_mask_reg: Option<VReg>,
         acc_reg: Option<VReg>,
@@ -303,7 +357,6 @@ impl Builder<'_> {
             }
         }
 
-        let mut owners = *base_owners;
         let mut locs0 = base_locations.to_vec();
         let mut locs1 = base_locations.to_vec();
         let mut code = Vec::new();
@@ -315,40 +368,18 @@ impl Builder<'_> {
             let step1 = k * 2 + 1;
 
             // Free values dead at or before step0.
-            for (slot, owner) in owners.iter_mut().enumerate() {
-                if !pinned[slot] && owner.is_some_and(|v| last[v] <= step0) {
-                    *owner = None;
-                }
-            }
+            slots.release(&last, step0);
 
             // Paired contiguous `Load` -> single `LDP`!
             if let OpCode::Load(memory) = inst.op
                 && let Some(vsize) = self.can_pair_memory(memory)
             {
                 let v0 = inst.outputs[0];
-                let v1 = v0 + n_vals;
-                let s0 = owners.iter().position(Option::is_none)?;
-                owners[s0] = Some(v0);
-                let s1 = owners.iter().position(Option::is_none)?;
-                owners[s1] = Some(v1);
-                let r0 = VReg::new(16 + s0 as u8);
-                let r1 = VReg::new(16 + s1 as u8);
+                let r0 = slots.take_one(v0)?;
+                let r1 = slots.take_one(v0 + n_vals)?;
                 locs0[v0] = r0;
                 locs1[v0] = r1;
-                let s = memory.stream;
-                if s.stride > 0 {
-                    code.push(Step::AddressShift(
-                        s,
-                        0,
-                        Transfer::Host(ldp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0)),
-                    ));
-                } else {
-                    code.push(Step::AddressShift(
-                        s,
-                        2 * lanes - 1,
-                        Transfer::Host(ldp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0)),
-                    ));
-                }
+                code.push(self.pair_transfer(memory.stream, vsize, [r0, r1]));
                 continue;
             }
 
@@ -358,43 +389,25 @@ impl Builder<'_> {
             {
                 let r0 = locs0[inst.inputs[0]];
                 let r1 = locs1[inst.inputs[0]];
-                let s = memory.stream;
-                if s.stride > 0 {
-                    code.push(Step::AddressShift(
-                        s,
-                        0,
-                        Transfer::Host(stp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0)),
-                    ));
-                } else {
-                    code.push(Step::AddressShift(
-                        s,
-                        2 * lanes - 1,
-                        Transfer::Host(stp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0)),
-                    ));
-                }
+                code.push(self.pair_transfer(memory.stream, vsize, [r0, r1]));
                 continue;
             }
 
             // Allocate outputs for strip 0 and emit strip 0.
-            let outs0: Vec<usize> = inst.outputs.clone();
-            let slots0 = Self::alloc_slots(&mut owners, &outs0)?;
-            for (&v, slot) in outs0.iter().zip(slots0) {
-                locs0[v] = VReg::new(16 + slot as u8);
+            let regs0 = slots.take(&inst.outputs)?;
+            for (&v, reg) in inst.outputs.iter().zip(regs0) {
+                locs0[v] = reg;
             }
             self.emit_inst(&mut code, inst, &locs0, sign_mask_reg, acc_reg, 0);
 
             // Free values dead at or before step1.
-            for (slot, owner) in owners.iter_mut().enumerate() {
-                if !pinned[slot] && owner.is_some_and(|v| last[v] <= step1) {
-                    *owner = None;
-                }
-            }
+            slots.release(&last, step1);
 
             // Allocate outputs for strip 1 and emit strip 1.
             let outs1: Vec<usize> = inst.outputs.iter().map(|&v| v + n_vals).collect();
-            let slots1 = Self::alloc_slots(&mut owners, &outs1)?;
-            for (&v, slot) in inst.outputs.iter().zip(slots1) {
-                locs1[v] = VReg::new(16 + slot as u8);
+            let regs1 = slots.take(&outs1)?;
+            for (&v, reg) in inst.outputs.iter().zip(regs1) {
+                locs1[v] = reg;
             }
             self.emit_inst(&mut code, inst, &locs1, sign_mask_reg, acc_reg, lanes);
         }
@@ -414,28 +427,16 @@ impl Builder<'_> {
         ) || matches!(op, OpCode::Load(mem) if mem.stream.stride == 0 && mem.count == 1)
     }
 
-    fn alloc_slots(owners: &mut [Option<usize>; 12], outputs: &[usize]) -> Option<Vec<usize>> {
-        if outputs.len() > 1 {
-            // Prefer consecutive slots so LD2/LD3/LD4 transfers need zero temporary moves.
-            let n = outputs.len();
-            if let Some(start) =
-                (0..=12 - n).find(|&s| owners[s..s + n].iter().all(Option::is_none))
-            {
-                let mut slots = Vec::with_capacity(n);
-                for (k, &v) in outputs.iter().enumerate() {
-                    owners[start + k] = Some(v);
-                    slots.push(start + k);
-                }
-                return Some(slots);
-            }
-        }
-        let mut slots = Vec::with_capacity(outputs.len());
-        for &v in outputs {
-            let slot = owners.iter().position(Option::is_none)?;
-            owners[slot] = Some(v);
-            slots.push(slot);
-        }
-        Some(slots)
+    /// The same column of two strips in one transfer.
+    fn pair_transfer(&self, s: Stream, size: VSize, [r0, r1]: [VReg; 2]) -> Step {
+        let (iteration, low, high) = if s.stride > 0 {
+            (0, r0, r1)
+        } else {
+            (2 * u32::from(self.shape.lanes()) - 1, r1, r0)
+        };
+        let transfer = if s.write() { stp_v } else { ldp_v };
+        let word = transfer(size, Index::Offset, low, high, ADDRESS, 0);
+        Step::AddressShift(s, iteration, Transfer::Host(word))
     }
 
     fn can_pair_memory(&self, memory: Memory) -> Option<VSize> {

@@ -42,7 +42,7 @@ use flow::{Cost, Paths, Tree};
 use integer::Mask;
 use ops::{Integer, PackedUnary, packed_binary};
 use program::{ADDRESS, Program, SCALAR, Step, Transfer};
-use values::{Known, MASKED, Values};
+use values::{FpReduction, Known, MASKED, Values};
 
 /// The iterations that a case of a strip replaces.
 pub(in crate::translate::opt) enum Work {
@@ -154,37 +154,7 @@ impl LoopKernel for Vector {
             return None;
         }
         let width = loop_.streams.iter().map(|s| s.width).max()?;
-        let shapes = if has_fp {
-            if paths.branches
-                || loop_
-                    .streams
-                    .iter()
-                    .any(|s| s.write() && !matches!(s.width, 4 | 8))
-            {
-                return None;
-            }
-            if let Some(red) = values.reduction {
-                if red.single {
-                    vec![Shape::Float32]
-                } else {
-                    vec![Shape::Float64]
-                }
-            } else {
-                vec![Shape::Float32, Shape::Float64]
-            }
-        } else if width >= 8 {
-            if paths.branches
-                || !matches!(width, 8 | 16)
-                || groups
-                    .iter()
-                    .any(|g| g[0].1.stride != 0 && g[0].1.width != width)
-            {
-                return None;
-            }
-            vec![Shape::Packed(width)]
-        } else {
-            vec![Shape::Scalar(1), Shape::Scalar(2), Shape::Scalar(4)]
-        };
+        let shapes = shapes(loop_, &values, &groups, has_fp, width)?;
         for shape in shapes {
             if matches!(shape, Shape::Scalar(w) if w < width) {
                 continue;
@@ -194,20 +164,7 @@ impl LoopKernel for Vector {
             }
             let mut builder = Builder::new(&values, shape);
             if let Some(allocated) = builder.build(&groups) {
-                let mut inputs: Vec<Value> = builder
-                    .insts
-                    .iter()
-                    .filter_map(|i| match i.op {
-                        OpCode::Broadcast(v)
-                        | OpCode::Current(v)
-                        | OpCode::BroadcastExactF32(v)
-                        | OpCode::ScalarInvariant(v, _) => Some(v),
-                        _ => None,
-                    })
-                    .collect();
-                if let Some(red) = values.reduction {
-                    inputs.push(red.param);
-                }
+                let inputs = builder.scalar_inputs();
                 let program = Program {
                     shape,
                     backwards: values.backwards(),
@@ -239,6 +196,47 @@ impl LoopKernel for Vector {
         }
         None
     }
+}
+
+/// The shapes a strip may have, in the order to try them.
+fn shapes(
+    loop_: &Loop,
+    values: &Values<'_>,
+    groups: &[Vec<(usize, Stream)>],
+    has_fp: bool,
+    width: u8,
+) -> Option<Vec<Shape>> {
+    Some(if has_fp {
+        if values.paths.branches
+            || loop_
+                .streams
+                .iter()
+                .any(|s| s.write() && !matches!(s.width, 4 | 8))
+        {
+            return None;
+        }
+        if let Some(red) = values.reduction {
+            if red.single {
+                vec![Shape::Float32]
+            } else {
+                vec![Shape::Float64]
+            }
+        } else {
+            vec![Shape::Float32, Shape::Float64]
+        }
+    } else if width >= 8 {
+        if values.paths.branches
+            || !matches!(width, 8 | 16)
+            || groups
+                .iter()
+                .any(|g| g[0].1.stride != 0 && g[0].1.width != width)
+        {
+            return None;
+        }
+        vec![Shape::Packed(width)]
+    } else {
+        vec![Shape::Scalar(1), Shape::Scalar(2), Shape::Scalar(4)]
+    })
 }
 
 fn low_mask(width: u8) -> u32 {

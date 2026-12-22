@@ -84,6 +84,71 @@ pub(super) struct Program {
     pub epilogue: Vec<Step>,
 }
 
+/// Narrows a binary64 that must not change into a scratch register.
+fn narrow_exact(emitter: &mut BatchEmitter<'_, '_>, src: VReg) -> VReg {
+    let tmp = VReg::new(28);
+    let gp2 = Reg::new(17);
+    emitter.asm().emit_all(&[
+        unary(Unary::Narrow, tmp, src),
+        unary(Unary::Widen, VReg::new(29), tmp),
+        fmov_from_v(Size::X, SCALAR, src),
+        fmov_from_v(Size::X, gp2, VReg::new(29)),
+        cmp(Size::X, SCALAR, gp2, Shift::Lsl, 0),
+    ]);
+    let bail = emitter.bail();
+    emitter.asm().b_cond(Cond::Ne, bail);
+    tmp
+}
+
+/// Puts an accumulator that is an integer far from the limit of exact ones in
+/// the first lane, or leaves the region.
+fn start_reduction(emitter: &mut BatchEmitter<'_, '_>, acc: Value, dst: VReg, double: bool) {
+    let src = emitter.vector_invariant(acc, VReg::new(29));
+    let tmp = VReg::new(28);
+    let gp2 = Reg::new(17);
+    let bail = emitter.bail();
+    // Verify initial accumulator is a finite exact integer within half
+    // the exact integer range (`2^52` for f64, `2^23` for f32).
+    let half_limit = if double {
+        ((1u64 << 52) as f64).to_bits()
+    } else {
+        ((1u64 << 23) as f64).to_bits()
+    };
+    emitter
+        .asm()
+        .emit_all(&[unary(Unary::Frintz, tmp, src), fcmp(tmp, src)]);
+    emitter.asm().b_cond(Cond::Ne, bail);
+    emitter.asm().emit_all(&[
+        fmov_from_v(Size::X, SCALAR, src),
+        and_imm(Size::X, SCALAR, SCALAR, i64::MAX as u64),
+    ]);
+    emitter.immediate(gp2, half_limit);
+    emitter.asm().emit(cmp(Size::X, SCALAR, gp2, Shift::Lsl, 0));
+    emitter.asm().b_cond(Cond::Hi, bail);
+    // Put `init` in lane 0 and `+0.0` in upper lanes (`fmov_d` / `fcvt s, d`
+    // both zero upper bits).
+    if double {
+        emitter.asm().emit(fmov_d(dst, src));
+    } else {
+        emitter.asm().emit(unary(Unary::Narrow, dst, src));
+    }
+}
+
+/// Adds all lanes to the accumulator.
+fn finish_reduction(emitter: &mut BatchEmitter<'_, '_>, acc: Value, src: VReg, double: bool) {
+    let tmp = VReg::new(28);
+    if double {
+        emitter.asm().emit(sfaddp(true, tmp, src));
+    } else {
+        emitter.asm().emit_all(&[
+            vfaddp(false, tmp, src, src),
+            sfaddp(false, tmp, tmp),
+            unary(Unary::Widen, tmp, tmp),
+        ]);
+    }
+    emitter.write_f64(acc, tmp);
+}
+
 impl Program {
     pub fn lower_steps(&self, steps: &[Step], emitter: &mut BatchEmitter<'_, '_>, iteration: u32) {
         for &step in steps {
@@ -125,21 +190,11 @@ impl Program {
                     if double {
                         emitter.asm().emit(vdup_lane(Arr::D2, dst, src, 0));
                     } else if check_exact {
-                        let tmp = VReg::new(28);
-                        let gp2 = Reg::new(17);
-                        emitter.asm().emit_all(&[
-                            unary(crate::encode::Unary::Narrow, tmp, src),
-                            unary(crate::encode::Unary::Widen, VReg::new(29), tmp),
-                            fmov_from_v(Size::X, SCALAR, src),
-                            fmov_from_v(Size::X, gp2, VReg::new(29)),
-                            cmp(Size::X, SCALAR, gp2, Shift::Lsl, 0),
-                        ]);
-                        let bail = emitter.bail();
-                        emitter.asm().b_cond(Cond::Ne, bail);
+                        let tmp = narrow_exact(emitter, src);
                         emitter.asm().emit(vdup_lane(Arr::S4, dst, tmp, 0));
                     } else {
                         emitter.asm().emit_all(&[
-                            unary(crate::encode::Unary::Narrow, dst, src),
+                            unary(Unary::Narrow, dst, src),
                             vdup_lane(Arr::S4, dst, dst, 0),
                         ]);
                     }
@@ -151,22 +206,10 @@ impl Program {
                             emitter.asm().emit(fmov_d(dst, src));
                         }
                     } else if check_exact {
-                        let tmp = VReg::new(28);
-                        let gp2 = Reg::new(17);
-                        emitter.asm().emit_all(&[
-                            unary(crate::encode::Unary::Narrow, tmp, src),
-                            unary(crate::encode::Unary::Widen, VReg::new(29), tmp),
-                            fmov_from_v(Size::X, SCALAR, src),
-                            fmov_from_v(Size::X, gp2, VReg::new(29)),
-                            cmp(Size::X, SCALAR, gp2, Shift::Lsl, 0),
-                        ]);
-                        let bail = emitter.bail();
-                        emitter.asm().b_cond(Cond::Ne, bail);
+                        let tmp = narrow_exact(emitter, src);
                         emitter.asm().emit(vmov(false, dst, tmp));
                     } else {
-                        emitter
-                            .asm()
-                            .emit(unary(crate::encode::Unary::Narrow, dst, src));
+                        emitter.asm().emit(unary(Unary::Narrow, dst, src));
                     }
                 }
                 Step::ReduceInit {
@@ -176,51 +219,10 @@ impl Program {
                     max_strips,
                 } => {
                     emitter.bail_if_strips_exceed(max_strips);
-                    let src = emitter.vector_invariant(acc, VReg::new(29));
-                    let tmp = VReg::new(28);
-                    let gp2 = Reg::new(17);
-                    let bail = emitter.bail();
-                    // Verify initial accumulator is a finite exact integer within half
-                    // the exact integer range (`2^52` for f64, `2^23` for f32).
-                    let half_limit = if double {
-                        ((1u64 << 52) as f64).to_bits()
-                    } else {
-                        ((1u64 << 23) as f64).to_bits()
-                    };
-                    emitter.asm().emit_all(&[
-                        unary(crate::encode::Unary::Frintz, tmp, src),
-                        fcmp(tmp, src),
-                    ]);
-                    emitter.asm().b_cond(Cond::Ne, bail);
-                    emitter.asm().emit_all(&[
-                        fmov_from_v(Size::X, SCALAR, src),
-                        and_imm(Size::X, SCALAR, SCALAR, i64::MAX as u64),
-                    ]);
-                    emitter.immediate(gp2, half_limit);
-                    emitter.asm().emit(cmp(Size::X, SCALAR, gp2, Shift::Lsl, 0));
-                    emitter.asm().b_cond(Cond::Hi, bail);
-                    // Put `init` in lane 0 and `+0.0` in upper lanes (`fmov_d` / `fcvt s, d`
-                    // both zero upper bits).
-                    if double {
-                        emitter.asm().emit(fmov_d(dst, src));
-                    } else {
-                        emitter
-                            .asm()
-                            .emit(unary(crate::encode::Unary::Narrow, dst, src));
-                    }
+                    start_reduction(emitter, acc, dst, double);
                 }
                 Step::ReduceFinish { acc, src, double } => {
-                    let tmp = VReg::new(28);
-                    if double {
-                        emitter.asm().emit(sfaddp(true, tmp, src));
-                    } else {
-                        emitter.asm().emit_all(&[
-                            vfaddp(false, tmp, src, src),
-                            sfaddp(false, tmp, tmp),
-                            unary(crate::encode::Unary::Widen, tmp, tmp),
-                        ]);
-                    }
-                    emitter.write_f64(acc, tmp);
+                    finish_reduction(emitter, acc, src, double);
                 }
                 Step::BailCond(cond) => {
                     let bail = emitter.bail();

@@ -64,6 +64,92 @@ fn remember<K: Ord + Copy, T: Copy>(
     found
 }
 
+impl FpReduction {
+    /// Only admit a single loop-carried FP addition whose term is statically
+    /// proved to be a non-negative-zero exact integer; general floating-point
+    /// reductions are NEVER reassociated.
+    fn new(func: &Func, defs: &Defs, param: Value, next: Value) -> Option<Self> {
+        let p = param;
+        let (term, single) = match defs.op(next)? {
+            Op::Fp(FpOp::Add, lhs, rhs, _) if lhs == p && rhs != p => (rhs, false),
+            Op::Fp(FpOp::Add, lhs, rhs, _) if rhs == p && lhs != p => (lhs, false),
+            Op::X87Single(FpOp::Add, lhs, rhs, _) if lhs == p && rhs != p => (rhs, true),
+            Op::X87Single(FpOp::Add, lhs, rhs, _) if rhs == p && lhs != p => (lhs, true),
+            _ => return None,
+        };
+        let facts = crate::translate::opt::front::passes::exact_integer_facts(func);
+        let (max_term, f32_exact) = (*facts.get(term.0 as usize)?)?;
+        if max_term == 0 {
+            return None;
+        }
+        if single && (!f32_exact || max_term > (1u128 << 20)) {
+            return None;
+        }
+        if !single && max_term > (1u128 << 48) {
+            return None;
+        }
+        Some(Self {
+            param,
+            next,
+            term,
+            single,
+            max_term,
+        })
+    }
+}
+
+fn body_uses(func: &Func, loop_: &Loop, v: Value) -> usize {
+    let blocks = loop_.blocks.iter().map(|b| &func.blocks[b.0 as usize]);
+    blocks
+        .flat_map(|data| &data.insts)
+        .flat_map(|(_, op)| op.uses())
+        .filter(|&u| u == v)
+        .count()
+}
+
+/// The scalar results that the next iteration or the code after the loop reads.
+fn observed(func: &Func, loop_: &Loop) -> Vec<Value> {
+    let End::Branch { taken, fall, .. } = &func.blocks[loop_.latch.0 as usize].end else {
+        unreachable!()
+    };
+    let exit = if loop_.latch_taken { fall } else { taken };
+    let mut observed = loop_.carried.iter().map(|&(_, a)| a).collect::<Vec<_>>();
+    observed.extend(
+        loop_
+            .flag_carried
+            .iter()
+            .filter_map(|&(p, a)| (p != a).then_some(a)),
+    );
+    // The latch's fall path may be a direct record or the remainder of
+    // the form. Every edge argument on that path is a scalar result.
+    observed.extend(&exit.args);
+    let mut pending = vec![exit.block];
+    let mut seen = vec![false; func.blocks.len()];
+    while let Some(b) = pending.pop() {
+        let i = b.0 as usize;
+        if loop_.blocks.contains(&b) || std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let data = &func.blocks[i];
+        for (_, op) in &data.insts {
+            observed.extend(op.uses());
+        }
+        if let Some(head) = data.head {
+            observed.extend(func.records[head.record.0 as usize].uses());
+        }
+        match data.end {
+            End::Exit(id) => observed.extend(func.records[id.0 as usize].uses()),
+            End::Branch { cond, .. } => observed.push(cond),
+            _ => {}
+        }
+        for edge in data.end.targets() {
+            observed.extend(&edge.args);
+            pending.push(edge.block);
+        }
+    }
+    observed
+}
+
 impl<'a> Values<'a> {
     pub fn new(
         func: &'a Func,
@@ -85,61 +171,20 @@ impl<'a> Values<'a> {
             reduction: None,
             known: Known::default(),
         };
-        let mut exact_int_facts: Option<Vec<Option<(u128, bool)>>> = None;
         for &(p, a) in &loop_.carried {
             let mask = if p == a {
                 u32::MAX
             } else if func.ty(p) == Type::F64 {
-                // Count loop-body uses of `p`. A loop-carried F64 with zero
-                // loop-body uses (e.g. a saved C1 operand for the exit record)
-                // has no loop-carried data dependence and is refreshed by the
-                // scalar tail iteration before loop exit.
-                let mut body_uses = 0usize;
-                for &b in &loop_.blocks {
-                    for &(_, op) in &func.blocks[b.0 as usize].insts {
-                        for u in op.uses() {
-                            if u == p {
-                                body_uses += 1;
-                            }
-                        }
-                    }
-                }
-                if body_uses == 0 {
+                // Without a use in the loop, such as a saved C1 operand for the
+                // exit record, the scalar tail iteration refreshes it.
+                let uses = body_uses(func, loop_, p);
+                if uses == 0 {
                     continue;
                 }
-                // Only admit a single loop-carried FP addition whose term is
-                // statically proved to be a non-negative-zero exact integer;
-                // general floating-point reductions are NEVER reassociated.
-                if values.reduction.is_some() || body_uses != 1 {
+                if values.reduction.is_some() || uses != 1 {
                     return None;
                 }
-                let (term, single) = match defs.op(a)? {
-                    Op::Fp(FpOp::Add, lhs, rhs, _) if lhs == p && rhs != p => (rhs, false),
-                    Op::Fp(FpOp::Add, lhs, rhs, _) if rhs == p && lhs != p => (lhs, false),
-                    Op::X87Single(FpOp::Add, lhs, rhs, _) if lhs == p && rhs != p => (rhs, true),
-                    Op::X87Single(FpOp::Add, lhs, rhs, _) if rhs == p && lhs != p => (lhs, true),
-                    _ => return None,
-                };
-                let facts = exact_int_facts.get_or_insert_with(|| {
-                    crate::translate::opt::front::passes::exact_integer_facts(func)
-                });
-                let (max_term, f32_exact) = (*facts.get(term.0 as usize)?)?;
-                if max_term == 0 {
-                    return None;
-                }
-                if single && (!f32_exact || max_term > (1u128 << 20)) {
-                    return None;
-                }
-                if !single && max_term > (1u128 << 48) {
-                    return None;
-                }
-                values.reduction = Some(FpReduction {
-                    param: p,
-                    next: a,
-                    term,
-                    single,
-                    max_term,
-                });
+                values.reduction = Some(FpReduction::new(func, defs, p, a)?);
                 continue;
             } else if loop_.ivs.iter().any(|iv| iv.base == p) {
                 continue;
@@ -171,45 +216,7 @@ impl<'a> Values<'a> {
                 }
             }
         }
-        let End::Branch { taken, fall, .. } = &func.blocks[loop_.latch.0 as usize].end else {
-            unreachable!()
-        };
-        let exit = if loop_.latch_taken { fall } else { taken };
-        let mut observed = loop_.carried.iter().map(|&(_, a)| a).collect::<Vec<_>>();
-        observed.extend(
-            loop_
-                .flag_carried
-                .iter()
-                .filter_map(|&(p, a)| (p != a).then_some(a)),
-        );
-        // The latch's fall path may be a direct record or the remainder of
-        // the form. Every edge argument on that path is a scalar result.
-        observed.extend(&exit.args);
-        let mut pending = vec![exit.block];
-        let mut seen = vec![false; func.blocks.len()];
-        while let Some(b) = pending.pop() {
-            let i = b.0 as usize;
-            if loop_.blocks.contains(&b) || std::mem::replace(&mut seen[i], true) {
-                continue;
-            }
-            let data = &func.blocks[i];
-            for (_, op) in &data.insts {
-                observed.extend(op.uses());
-            }
-            if let Some(head) = data.head {
-                observed.extend(func.records[head.record.0 as usize].uses());
-            }
-            match data.end {
-                End::Exit(id) => observed.extend(func.records[id.0 as usize].uses()),
-                End::Branch { cond, .. } => observed.push(cond),
-                _ => {}
-            }
-            for edge in data.end.targets() {
-                observed.extend(&edge.args);
-                pending.push(edge.block);
-            }
-        }
-        for v in observed {
+        for v in observed(func, loop_) {
             if let Some(red) = values.reduction
                 && (v == red.next || v == red.param)
             {

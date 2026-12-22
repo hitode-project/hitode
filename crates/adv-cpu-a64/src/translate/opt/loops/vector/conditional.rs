@@ -382,75 +382,7 @@ pub(super) fn recognize(
         let mut row = Vec::new();
         for (b, right) in walk.arms.iter().enumerate() {
             row.push(program(&mut |builder| {
-                let mut stores = Vec::new();
-                let mut outputs = Vec::new();
-                let mut publish = [Vec::new(), Vec::new()];
-                for &(param, returned) in &lp.carried {
-                    if lp.ivs.iter().any(|iv| iv.base == param) {
-                        continue;
-                    }
-                    let ty = func.ty(param);
-                    if ty == Type::I32
-                        && let (Some((k0, s0)), Some((k1, s1))) = (
-                            transform(defs, left, returned, param),
-                            transform(defs, right, returned, param),
-                        )
-                    {
-                        let (keep, set) = (k0 & k1, (s0 & k1) | s1);
-                        if (keep, set) != (u32::MAX, 0) {
-                            outputs.push((OpCode::Update(param, keep, set), Vec::new()));
-                        }
-                        continue;
-                    }
-                    let lane = usize::from(right.value(returned) != param);
-                    let arm = [left, right][lane];
-                    let value = arm.value(returned);
-                    if value != param {
-                        publish[lane].push((param, value, ty));
-                    }
-                }
-                let loads = builder.mapped.clone();
-                let first = usize::from(a == b);
-                for (lane, arm) in [(0usize, left), (1, right)].into_iter().skip(first) {
-                    builder.bind(&arm.bindings, &loads);
-                    if let Some(s) = arm.store {
-                        let Access::Store(value) = s.access else {
-                            unreachable!()
-                        };
-                        let value = builder.packed(value)?;
-                        if a == b {
-                            stores.push((
-                                OpCode::Store(Memory {
-                                    stream: s,
-                                    count: 1,
-                                }),
-                                value,
-                            ));
-                        } else {
-                            stores.push((OpCode::LaneStore(s, lane as u32), value));
-                        }
-                    }
-                    for &(param, value, ty) in &publish[lane] {
-                        let value = match ty {
-                            Type::I32 => builder.scalar(value, u32::MAX)?,
-                            Type::V128 => builder.packed(value)?,
-                            _ => return None,
-                        };
-                        let physical = lane as u32 ^ u32::from(backwards);
-                        outputs.push((OpCode::Publish(param, physical, ty), vec![value]));
-                    }
-                }
-                for (op, value) in stores {
-                    builder.effect(op, vec![value]);
-                }
-                for (op, values) in outputs {
-                    builder.effect(op, values);
-                }
-                let debit = left.charge + right.charge;
-                if debit != 0 {
-                    builder.effect(OpCode::Debit(debit), Vec::new());
-                }
-                Some(())
+                pair(builder, [left, right], a == b, backwards)
             })?);
         }
         cases.push(row);
@@ -472,4 +404,83 @@ pub(super) fn recognize(
             paths: walk.arms.into_iter().map(|arm| arm.path).collect(),
         }),
     })
+}
+
+/// Two iterations that take the arms `left` and `right`.
+fn pair(
+    builder: &mut Builder<'_>,
+    [left, right]: [&Arm; 2],
+    same: bool,
+    backwards: bool,
+) -> Option<()> {
+    let values = builder.values;
+    let mut stores = Vec::new();
+    let mut outputs = Vec::new();
+    let mut publish = [Vec::new(), Vec::new()];
+    for &(param, returned) in &values.loop_.carried {
+        if values.loop_.ivs.iter().any(|iv| iv.base == param) {
+            continue;
+        }
+        let ty = values.func.ty(param);
+        if ty == Type::I32
+            && let (Some((k0, s0)), Some((k1, s1))) = (
+                transform(values.defs, left, returned, param),
+                transform(values.defs, right, returned, param),
+            )
+        {
+            let (keep, set) = (k0 & k1, (s0 & k1) | s1);
+            if (keep, set) != (u32::MAX, 0) {
+                outputs.push((OpCode::Update(param, keep, set), Vec::new()));
+            }
+            continue;
+        }
+        let lane = usize::from(right.value(returned) != param);
+        let arm = [left, right][lane];
+        let value = arm.value(returned);
+        if value != param {
+            publish[lane].push((param, value, ty));
+        }
+    }
+    let loads = builder.mapped.clone();
+    let first = usize::from(same);
+    for (lane, arm) in [(0usize, left), (1, right)].into_iter().skip(first) {
+        builder.bind(&arm.bindings, &loads);
+        if let Some(s) = arm.store {
+            let Access::Store(value) = s.access else {
+                unreachable!()
+            };
+            let value = builder.packed(value)?;
+            if same {
+                stores.push((
+                    OpCode::Store(Memory {
+                        stream: s,
+                        count: 1,
+                    }),
+                    value,
+                ));
+            } else {
+                stores.push((OpCode::LaneStore(s, lane as u32), value));
+            }
+        }
+        for &(param, value, ty) in &publish[lane] {
+            let value = match ty {
+                Type::I32 => builder.scalar(value, u32::MAX)?,
+                Type::V128 => builder.packed(value)?,
+                _ => return None,
+            };
+            let physical = lane as u32 ^ u32::from(backwards);
+            outputs.push((OpCode::Publish(param, physical, ty), vec![value]));
+        }
+    }
+    for (op, value) in stores {
+        builder.effect(op, vec![value]);
+    }
+    for (op, values) in outputs {
+        builder.effect(op, values);
+    }
+    let debit = left.charge + right.charge;
+    if debit != 0 {
+        builder.effect(OpCode::Debit(debit), Vec::new());
+    }
+    Some(())
 }
