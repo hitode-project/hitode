@@ -15,6 +15,31 @@ pub(crate) struct Value(pub u32);
 
 pub(crate) use crate::policy::resident::{MAX_DOMAIN_GUARDS, MAX_PLAIN_FACTS};
 
+/// The value and the constant whose sum modulo 2^32 is `v`.
+pub(super) fn affine(op: impl Fn(Value) -> Option<Op>, mut v: Value) -> (Value, u32) {
+    let constant = |v| match op(v) {
+        Some(Op::Constant(_, bits)) => Some(bits as u32),
+        _ => None,
+    };
+    let mut offset = 0u32;
+    loop {
+        let (base, n) = match op(v) {
+            Some(Op::Int(IntOp::Add, a, b)) => match (constant(a), constant(b)) {
+                (_, Some(n)) => (a, n),
+                (Some(n), None) => (b, n),
+                _ => return (v, offset),
+            },
+            Some(Op::Int(IntOp::Sub, a, b)) => match constant(b) {
+                Some(n) => (a, n.wrapping_neg()),
+                None => return (v, offset),
+            },
+            _ => return (v, offset),
+        };
+        offset = offset.wrapping_add(n);
+        v = base;
+    }
+}
+
 /// Disjoint byte ranges in wrapping 32-bit guest address arithmetic.
 pub(crate) fn disjoint_ranges(a: u32, aw: u32, b: u32, bw: u32) -> bool {
     b.wrapping_sub(a) >= aw && a.wrapping_sub(b) >= bw

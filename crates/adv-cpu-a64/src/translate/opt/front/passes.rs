@@ -6,7 +6,7 @@ pub(in crate::translate::opt) mod slp;
 
 use super::{
     BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Source, Target, Type, Value, VecOp, VecUnary,
+    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Source, Target, Type, Value, VecOp, VecUnary, affine,
     disjoint_ranges, facts,
 };
 use crate::translate::front::flags::FlagSet;
@@ -2198,23 +2198,6 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
     every
 }
 
-fn addr_base_offset(defs: &[Option<Op>], addr: Value) -> (Value, i32) {
-    match defs[addr.0 as usize] {
-        Some(Op::Int(IntOp::Add, base, off)) => match defs[off.0 as usize] {
-            Some(Op::Constant(Type::I32, c)) => (base, c as u32 as i32),
-            _ => match defs[base.0 as usize] {
-                Some(Op::Constant(Type::I32, c)) => (off, c as u32 as i32),
-                _ => (addr, 0),
-            },
-        },
-        Some(Op::Int(IntOp::Sub, base, off)) => match defs[off.0 as usize] {
-            Some(Op::Constant(Type::I32, c)) => (base, (c as u32 as i32).wrapping_neg()),
-            _ => (addr, 0),
-        },
-        _ => (addr, 0),
-    }
-}
-
 /// Whether `[base + a_off, base + a_off + a_width)` and
 /// `[base + b_off, base + b_off + b_width)` are disjoint modulo `PAGE_SIZE`
 /// for every `base`.
@@ -2224,9 +2207,9 @@ fn addr_base_offset(defs: &[Option<Op>], addr: Value) -> (Value, i32) {
 /// preserve byte offsets modulo `PAGE_SIZE`. Checking disjointness modulo
 /// `PAGE_SIZE` therefore rules out both direct virtual overlap and shared
 /// file-mapping aliases.
-fn disjoint_mod_page(a_off: i32, a_width: u8, b_off: i32, b_width: u8) -> bool {
+fn disjoint_mod_page(a_off: u32, a_width: u8, b_off: u32, b_width: u8) -> bool {
     let page = PAGE_SIZE as u32;
-    let d = (b_off as u32).wrapping_sub(a_off as u32) & (page - 1);
+    let d = b_off.wrapping_sub(a_off) & (page - 1);
     d >= u32::from(a_width) && d + u32::from(b_width) <= page
 }
 
@@ -2241,8 +2224,8 @@ fn forward_stores(func: &mut Func) -> bool {
     let mut forwarded = false;
 
     for block in &mut func.blocks {
-        // (addr, base, offset, width, scope, value)
-        let mut recent: Vec<(Value, Value, i32, u8, Option<u8>, Value)> = Vec::new();
+        // (base, offset, width, scope, value)
+        let mut recent: Vec<(Option<Value>, u32, u8, Option<u8>, Value)> = Vec::new();
         let mut out = Vec::with_capacity(block.insts.len());
         for &(result, op) in &block.insts {
             match (result, op) {
@@ -2257,15 +2240,15 @@ fn forward_stores(func: &mut Func) -> bool {
                         ..
                     },
                 ) => {
-                    let (base, off) = addr_base_offset(&defs, addr);
-                    recent.retain(|&(_, pb, poff, pw, _, _)| {
+                    let (base, off) = address(&defs, addr);
+                    recent.retain(|&(pb, poff, pw, _, _)| {
                         pb == base && disjoint_mod_page(poff, pw, off, width)
                     });
                     if !checked {
                         if recent.len() == 16 {
                             recent.remove(0);
                         }
-                        recent.push((addr, base, off, width, scope, value));
+                        recent.push((base, off, width, scope, value));
                     }
                     out.push((result, op));
                 }
@@ -2285,12 +2268,10 @@ fn forward_stores(func: &mut Func) -> bool {
                         ..
                     },
                 ) => {
-                    let (base, off) = addr_base_offset(&defs, addr);
+                    let (base, off) = address(&defs, addr);
                     let hit = recent.iter().rev().find_map(
-                        |&(s_addr, s_base, s_off, s_width, s_scope, s_val)| {
-                            ((s_addr == addr || (s_base == base && s_off == off))
-                                && s_width == width
-                                && s_scope == scope)
+                        |&(s_base, s_off, s_width, s_scope, s_val)| {
+                            ((s_base, s_off) == (base, off) && s_width == width && s_scope == scope)
                                 .then_some(s_val)
                         },
                     );
@@ -2467,17 +2448,12 @@ fn definitions(func: &Func) -> Vec<Option<Op>> {
 }
 
 /// An SSA base plus a constant displacement in guest address arithmetic.
-fn address(defs: &[Option<Op>], mut addr: Value) -> (Option<Value>, u32) {
-    let mut offset = 0u32;
-    loop {
-        match defs[addr.0 as usize] {
-            Some(Op::Constant(Type::I32, n)) => return (None, offset.wrapping_add(n as u32)),
-            Some(Op::Int(IntOp::Add, base, c)) if constant(defs, c).is_some() => {
-                offset = offset.wrapping_add(constant(defs, c).unwrap() as u32);
-                addr = base;
-            }
-            _ => return (Some(addr), offset),
-        }
+/// `addr` as an optional base and an offset; a constant address has no base.
+fn address(defs: &[Option<Op>], addr: Value) -> (Option<Value>, u32) {
+    let (base, offset) = affine(|v| defs[v.0 as usize], addr);
+    match constant(defs, base) {
+        Some(n) => (None, offset.wrapping_add(n as u32)),
+        None => (Some(base), offset),
     }
 }
 

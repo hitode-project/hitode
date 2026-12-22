@@ -213,19 +213,9 @@ impl Defs {
             || self.blocks[v.0 as usize].is_some_and(|b| !blocks.contains(&b))
     }
 
-    pub fn affine(&self, mut v: Value) -> Affine {
-        let mut offset = 0u32;
-        while let Some(Op::Int(op @ (IntOp::Add | IntOp::Sub), a, b)) = self.op(v) {
-            let Some(n) = self.constant(b) else { break };
-            let n = n as u32;
-            offset = offset.wrapping_add(if op == IntOp::Add {
-                n
-            } else {
-                n.wrapping_neg()
-            });
-            v = a;
-        }
-        Affine { base: v, offset }
+    pub fn affine(&self, v: Value) -> Affine {
+        let (base, offset) = affine(|v| self.op(v), v);
+        Affine { base, offset }
     }
 }
 
