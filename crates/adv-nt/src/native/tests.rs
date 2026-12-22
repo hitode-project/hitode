@@ -198,6 +198,7 @@ fn native_body_decline_allocation_gate() {
     })
     .unwrap();
     assert_eq!(*dib::LAYOUT.get_or_init(|| synthetic), synthetic);
+    super::nls::bind_test_layout();
     let mut calls = 0;
     for (index, body) in BODIES.iter().chain(dib::BODIES).enumerate() {
         let function = body.body;

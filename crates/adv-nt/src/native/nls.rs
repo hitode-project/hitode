@@ -1261,19 +1261,25 @@ pub(super) fn bodies() -> impl Iterator<Item = super::Body> {
     })
 }
 
+/// The layout every test of the process shares, whichever runs first.
 #[cfg(test)]
-pub(super) fn check_comparison_memory(cpu: &mut dyn adv_cpu::backend::Guest) {
-    use super::tests::{ALLOCATIONS, COUNTING};
-    use adv_cpu::backend::{GuestExt, Prot};
-    use adv_cpu::body::{BodyContext, GuestMem, Scratch};
-    const BASE: u32 = 0x1000000;
-    // Each datum 0x800 apart, clear of the test's own structures.
+pub(super) fn bind_test_layout() {
+    // Each datum 0x800 apart, clear of the comparison test's own structures.
     let synthetic = Layout::resolve(|_, name| {
         let index = Layout::NAMES.iter().position(|n| *n == name)?;
         Some(0x80000 + 0x800 * index as u32)
     })
     .unwrap();
     assert_eq!(*LAYOUT.get_or_init(|| synthetic), synthetic);
+}
+
+#[cfg(test)]
+pub(super) fn check_comparison_memory(cpu: &mut dyn adv_cpu::backend::Guest) {
+    use super::tests::{ALLOCATIONS, COUNTING};
+    use adv_cpu::backend::{GuestExt, Prot};
+    use adv_cpu::body::{BodyContext, GuestMem, Scratch};
+    const BASE: u32 = 0x1000000;
+    bind_test_layout();
     cpu.map(BASE, 0x200000, Prot::RW).unwrap();
     let (thread, stack, guid, keys, mb) = (
         BASE + 0x1000,
