@@ -36,6 +36,52 @@ impl Affine {
     }
 }
 
+/// `base + (index << shift) + offset`, modulo 2^32. An unscaled index comes
+/// after its base in value order, so equal sums compare equal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Address {
+    pub base: Option<Value>,
+    pub index: Option<(Value, u32)>,
+    pub offset: u32,
+}
+
+impl From<Affine> for Address {
+    fn from(value: Affine) -> Self {
+        Self {
+            base: Some(value.base),
+            index: None,
+            offset: value.offset,
+        }
+    }
+}
+
+impl Address {
+    pub fn shifted(self, offset: u32) -> Self {
+        Self {
+            offset: self.offset.wrapping_add(offset),
+            ..self
+        }
+    }
+
+    /// What two addresses a constant apart share.
+    fn origin(self) -> Self {
+        Self { offset: 0, ..self }
+    }
+
+    pub fn values(self) -> impl Iterator<Item = Value> {
+        self.base.into_iter().chain(self.index.map(|(v, _)| v))
+    }
+
+    /// The change per iteration, given each value's own.
+    fn stride(self, stride: impl Fn(Value) -> Option<i32>) -> Option<i32> {
+        let base = self.base.map_or(Some(0), &stride)?;
+        let index = self
+            .index
+            .map_or(Some(0), |(v, shift)| Some(stride(v)? << shift))?;
+        Some(base.wrapping_add(index))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Iv {
     pub base: Value,
@@ -76,7 +122,7 @@ pub(super) enum Access {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Stream {
-    pub addr: Affine,
+    pub addr: Address,
     pub stride: i32,
     pub width: u8,
     pub access: Access,
@@ -105,7 +151,25 @@ pub(super) struct Loop {
     pub charge: u32,
 }
 
+/// How far `v` moves in one iteration, if by a constant.
+fn advance(
+    defs: &Defs,
+    blocks: &[Block],
+    ivs: &[Iv],
+    carried: &[(Value, Value)],
+    v: Value,
+) -> Option<i32> {
+    ivs.iter()
+        .find(|iv| iv.base == v)
+        .map(|iv| iv.stride)
+        .or_else(|| (defs.invariant(blocks, v) || carried.contains(&(v, v))).then_some(0))
+}
+
 impl Loop {
+    fn stride(&self, defs: &Defs, addr: Address) -> Option<i32> {
+        addr.stride(|v| advance(defs, &self.blocks, &self.ivs, &self.carried, v))
+    }
+
     fn covering_read(&self, narrow: Stream) -> Option<(Value, u32)> {
         if narrow.width != 4 || narrow.write() || narrow.stride == 0 {
             return None;
@@ -117,14 +181,14 @@ impl Loop {
             let offset = narrow.addr.offset.wrapping_sub(wide.addr.offset);
             (wide.width == 8
                 && wide.stride == narrow.stride
-                && wide.addr.base == narrow.addr.base
+                && wide.addr.origin() == narrow.addr.origin()
                 && matches!(offset, 0 | 4))
             .then(|| (value, offset * 8))
         })
     }
 
     fn groups(&self) -> Vec<Vec<(usize, Stream)>> {
-        type BucketKey = (Value, i32, u8, bool);
+        type BucketKey = (Address, i32, u8, bool);
         type IndexedStream = (usize, Stream);
         // Group adjacent columns of an AoS interleave regardless of IR load
         // order (e.g. loading RGB as B, G, R or XY as Y, X) while keeping
@@ -133,7 +197,7 @@ impl Loop {
             std::collections::BTreeMap::new();
         let mut order: Vec<BucketKey> = Vec::new();
         for (i, &s) in self.streams.iter().enumerate() {
-            let key = (s.addr.base, s.stride, s.width, s.write());
+            let key = (s.addr.origin(), s.stride, s.width, s.write());
             if !buckets.contains_key(&key) {
                 order.push(key);
             }
@@ -158,7 +222,7 @@ impl Loop {
                         && previous.write() == s.write()
                         && previous.addr.offset.checked_add(u32::from(s.width))
                             == Some(s.addr.offset)
-                        && previous.addr.base == s.addr.base
+                        && previous.addr.origin() == s.addr.origin()
                         && bytes <= s.stride.unsigned_abs()
                 }) {
                     group.push((i, s));
@@ -216,6 +280,57 @@ impl Defs {
     pub fn affine(&self, v: Value) -> Affine {
         let (base, offset) = affine(|v| self.op(v), v);
         Affine { base, offset }
+    }
+
+    /// The address `v` holds inside the loop of `blocks`. A sum of two
+    /// invariant values stays one value, already computed outside.
+    pub fn address(&self, blocks: &[Block], v: Value) -> Address {
+        let whole = self.affine(v);
+        let opaque = Address::from(whole);
+        if self.invariant(blocks, whole.base) {
+            return opaque;
+        }
+        let term = |v| {
+            let Affine { base, offset } = self.affine(v);
+            let shift = match self.op(base) {
+                _ if self.invariant(blocks, base) => None,
+                Some(Op::Int(IntOp::Shl, a, n)) => self.constant(n).map(|n| (a, n as u32 & 31)),
+                Some(Op::Int(IntOp::Mul, a, n)) => self
+                    .constant(n)
+                    .filter(|n| n.is_power_of_two())
+                    .map(|n| (a, n.trailing_zeros())),
+                _ => None,
+            };
+            shift.map_or((base, 0, offset), |(a, shift)| {
+                let inner = self.affine(a);
+                let scaled = inner.offset << shift;
+                (inner.base, shift, offset.wrapping_add(scaled))
+            })
+        };
+        let (base, index, offset) = match self.op(whole.base) {
+            Some(Op::Int(IntOp::Add, a, b)) => {
+                let (mut a, mut b) = (term(a), term(b));
+                if a.1 != 0 || b.1 == 0 && b.0 < a.0 {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if a.1 != 0 {
+                    return opaque;
+                }
+                (Some(a.0), (b.0, b.1), a.2.wrapping_add(b.2))
+            }
+            _ => {
+                let (value, shift, offset) = term(whole.base);
+                if shift == 0 {
+                    return opaque;
+                }
+                (None, (value, shift), offset)
+            }
+        };
+        Address {
+            base,
+            index: Some(index),
+            offset: whole.offset.wrapping_add(offset),
+        }
     }
 }
 
@@ -443,18 +558,14 @@ fn classify(
                 } => (addr, width, Access::Store(value)),
                 _ => continue,
             };
-            let addr = defs.affine(addr);
+            let addr = defs.address(&blocks, addr);
+            let stride = addr
+                .stride(|v| advance(defs, &blocks, &ivs, &carried, v))
+                .filter(|&n| n != 0 || func.resident && matches!(access, Access::Load(_)))
+                .ok_or(Reject::Address)?;
             streams.push(Stream {
                 addr,
-                stride: stride(addr.base)
-                    .or_else(|| {
-                        (func.resident
-                            && matches!(access, Access::Load(_))
-                            && (defs.invariant(&blocks, addr.base)
-                                || carried.contains(&(addr.base, addr.base))))
-                        .then_some(0)
-                    })
-                    .ok_or(Reject::Address)?,
+                stride,
                 width,
                 access,
             });
@@ -537,7 +648,7 @@ pub(super) struct Plan {
 
 #[derive(Clone, Copy)]
 pub(super) struct Span {
-    pub start: Affine,
+    pub start: Address,
     pub width: u32,
     pub step: u32,
     pub write: bool,
@@ -556,7 +667,7 @@ pub(super) struct Batch {
     pub backwards: bool,
     pub alias: Vec<(usize, usize, bool)>,
     pub frame: Vec<Frame>,
-    pub alignments: Vec<Affine>,
+    pub alignments: Vec<Address>,
     pub crossings: Vec<Stream>,
     pub prefix_charge: u64,
     pub recovery: Vec<(Value, Affine)>,
@@ -576,12 +687,7 @@ impl Batch {
             .map(|iv| iv.base)
             .chain(self.recovery.iter().map(|(_, a)| a.base))
             .chain(self.loop_.trip.bound)
-            .chain(
-                self.spans
-                    .iter()
-                    .filter(|s| s.step == 0)
-                    .map(|s| s.start.base),
-            )
+            .chain(self.spans.iter().flat_map(|s| s.start.values()))
             .chain(self.frame.iter().map(|f| f.start.base))
             .chain(self.plan.inputs.iter().copied())
     }
@@ -681,9 +787,9 @@ impl Batch {
                 match op {
                     Op::Aligned { addr, .. } => {
                         // MOVDQA checks the same low bits on every iteration.
-                        let mut addr = defs.affine(addr);
-                        let iv = loop_.ivs.iter().find(|iv| iv.base == addr.base)?;
-                        if iv.stride % 16 != 0 {
+                        let mut addr = defs.address(&loop_.blocks, addr);
+                        let stride = loop_.stride(&defs, addr)?;
+                        if stride % 16 != 0 {
                             return None;
                         }
                         addr.offset &= 15;
@@ -710,7 +816,7 @@ impl Batch {
                         }
                     }
                     Op::PageCross { addr, .. } => {
-                        let addr = defs.affine(addr);
+                        let addr = defs.address(&loop_.blocks, addr);
                         crossings.extend(
                             loop_
                                 .streams

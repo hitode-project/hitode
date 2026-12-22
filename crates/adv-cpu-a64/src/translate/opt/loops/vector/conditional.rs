@@ -92,7 +92,7 @@ impl Walk<'_> {
                         width: 8,
                         ..
                     } if arm.store.is_none() => {
-                        let addr = self.defs.affine(addr);
+                        let addr = self.defs.address(&self.lp.blocks, addr);
                         arm.store = self
                             .lp
                             .streams

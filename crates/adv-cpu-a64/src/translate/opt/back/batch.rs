@@ -1,13 +1,13 @@
 use super::{
     Asm, COUNT, Cond, Emitter, Extend, Host, IntOp, Label, Lsl, Op, RT, Reg, T, Type, U, VReg,
     Value, W, X, X0, X1, X2, X3, add, add_ext, add_imm, add_immediate, and_imm, cmp, csel, eor_imm,
-    int_immediate, ldr, loops, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub, sub_imm,
-    subs, subs_imm, udiv, umulh,
+    int_immediate, ldr, loops, lsl_imm, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub,
+    sub_imm, subs, subs_imm, udiv, umulh,
 };
 use crate::translate::lower::{X4, X5};
 
 use crate::translate::front::tags::ConditionCode as Cc;
-use loops::{Affine, Batch, Span, Trip};
+use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
 use crate::encode::{Shift, and, orr, vumov};
@@ -127,7 +127,7 @@ impl BatchEmitter<'_, '_> {
         });
     }
 
-    pub fn address(&mut self, addr: Affine) -> Reg {
+    pub fn address(&mut self, addr: Address) -> Reg {
         self.emitter.batch_address(addr, T, U);
         let view = self.emitter.data_view();
         self.asm().emit(add_ext(X, T, view, T, Extend::Uxtw, 0));
@@ -219,7 +219,7 @@ impl Emitter<'_> {
         for frame in &batch.frame {
             for &span in batch.spans.iter().filter(|s| s.write) {
                 let frame = Span {
-                    start: frame.start,
+                    start: frame.start.into(),
                     width: frame.bytes,
                     step: 0,
                     write: false,
@@ -484,8 +484,21 @@ impl Emitter<'_> {
         }
     }
 
-    fn batch_address(&mut self, addr: Affine, dst: Reg, scratch: Reg) {
-        let src = self.batch_gp(addr.base, dst);
+    fn batch_address(&mut self, addr: impl Into<Address>, dst: Reg, scratch: Reg) {
+        let addr = addr.into();
+        let base = addr.base.map(|v| self.batch_gp(v, dst));
+        let src = match (base, addr.index) {
+            (Some(base), None) => base,
+            (base, index) => {
+                let (index, shift) = index.expect("an address has a value");
+                let index = self.batch_gp(index, scratch);
+                self.asm.emit(match base {
+                    Some(base) => add(W, dst, base, index, Lsl, shift),
+                    None => lsl_imm(W, dst, index, shift),
+                });
+                dst
+            }
+        };
         self.batch_add(dst, src, addr.offset, scratch);
     }
 

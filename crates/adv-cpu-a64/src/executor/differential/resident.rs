@@ -2679,6 +2679,287 @@ fn vector_region_walks_backwards_with_an_unsigned_trip_bound() {
     assert_eq!(trial.live.native.as_ref().unwrap().vector_regions(), 2);
 }
 
+/// Loops over dwords, or bytes for `Offset` and `Delta`, that name their
+/// streams by a base and an index. EBX bounds the trip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Indexed {
+    /// `[esi + ecx * 4]`, counting up.
+    Scaled,
+    /// The same with two dwords per iteration.
+    Unrolled,
+    /// `[esi + ecx * 4 - 4]`, counting down to zero.
+    Descending,
+    /// `[ecx * 4 + constant]`.
+    Absolute,
+    /// An index scaled by its own instruction.
+    Shifted,
+    /// `[esi + ecx]`.
+    Offset,
+    /// One pointer and the distance to the other stream.
+    Delta,
+    /// Both the base and the index advance.
+    Both,
+}
+
+impl Indexed {
+    const ALL: [Self; 8] = [
+        Self::Scaled,
+        Self::Unrolled,
+        Self::Descending,
+        Self::Absolute,
+        Self::Shifted,
+        Self::Offset,
+        Self::Delta,
+        Self::Both,
+    ];
+
+    fn bytes(self) -> u32 {
+        match self {
+            Self::Offset | Self::Delta => 1,
+            Self::Unrolled => 8,
+            _ => 4,
+        }
+    }
+
+    fn lanes(self) -> u8 {
+        if self.bytes() == 1 { 16 } else { 4 }
+    }
+
+    fn image(self) -> Image {
+        Image::loop_body(|a, head, _| {
+            let up = |a: &mut CodeAssembler| {
+                a.inc(ecx).unwrap();
+                a.cmp(ecx, ebx).unwrap();
+                a.jl(head).unwrap();
+            };
+            let dword = |a: &mut CodeAssembler, from: AsmMemoryOperand, to: AsmMemoryOperand| {
+                a.mov(eax, from).unwrap();
+                a.xor(eax, 0x1357_9bdf).unwrap();
+                a.mov(to, eax).unwrap();
+            };
+            match self {
+                Self::Scaled => {
+                    dword(a, dword_ptr(esi + ecx * 4), dword_ptr(edi + ecx * 4));
+                    up(a);
+                }
+                Self::Unrolled => {
+                    dword(a, dword_ptr(esi + ecx * 8), dword_ptr(edi + ecx * 8));
+                    dword(
+                        a,
+                        dword_ptr(esi + ecx * 8 + 4),
+                        dword_ptr(edi + ecx * 8 + 4),
+                    );
+                    up(a);
+                }
+                Self::Descending => {
+                    dword(
+                        a,
+                        dword_ptr(esi + ecx * 4 - 4),
+                        dword_ptr(edi + ecx * 4 - 4),
+                    );
+                    latch(a, head);
+                }
+                Self::Absolute => {
+                    dword(a, dword_ptr(ecx * 4 + DATA), dword_ptr(ecx * 4 + OUTPUT));
+                    up(a);
+                }
+                Self::Shifted => {
+                    a.mov(edx, ecx).unwrap();
+                    a.shl(edx, 2).unwrap();
+                    dword(a, dword_ptr(esi + edx), dword_ptr(edi + edx));
+                    up(a);
+                }
+                Self::Offset => {
+                    a.mov(al, byte_ptr(esi + ecx)).unwrap();
+                    a.xor(al, 0x5a).unwrap();
+                    a.mov(byte_ptr(edi + ecx), al).unwrap();
+                    up(a);
+                }
+                Self::Delta => {
+                    a.mov(al, byte_ptr(edi + edx)).unwrap();
+                    a.xor(al, 0x5a).unwrap();
+                    a.mov(byte_ptr(edi), al).unwrap();
+                    a.inc(edi).unwrap();
+                    a.cmp(edi, ebx).unwrap();
+                    a.jb(head).unwrap();
+                }
+                Self::Both => {
+                    dword(a, dword_ptr(esi + ecx * 2), dword_ptr(edi + ecx * 2));
+                    a.add(esi, 2).unwrap();
+                    a.add(edi, 2).unwrap();
+                    up(a);
+                }
+            }
+        })
+    }
+
+    fn state(self, source: u32, output: u32, count: u32) -> CpuState {
+        let mut cpu = initial(0);
+        cpu.regs[1] = if self == Self::Descending { count } else { 0 };
+        cpu.regs[2] = source.wrapping_sub(output);
+        cpu.regs[3] = match self {
+            Self::Delta => output + count,
+            _ => count,
+        };
+        cpu.regs[6] = source;
+        cpu.regs[7] = output;
+        cpu
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_streams_take_every_indexed_address() {
+    let data = vector_data(0x51de);
+    for form in Indexed::ALL {
+        let image = form.image();
+        let lanes = u32::from(form.lanes());
+        for count in [1, lanes - 1, lanes, lanes + 1, 3 * lanes + 3, 131] {
+            let cpu = form.state(DATA, OUTPUT, count);
+            let mut trial = Trial::new(&image, &cpu, format!("{form:?} x{count}"), &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            vector_install(&mut trial, cpu, form.lanes());
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+            trial.compare_epilogue();
+            let regions = trial.live.native.as_ref().unwrap().vector_regions();
+            assert!(
+                (1..=3).contains(&regions),
+                "{form:?} x{count}: {regions} region entries"
+            );
+        }
+    }
+}
+
+// spec: A64-OPT-10, A64-OPT-6
+#[test]
+fn vector_indexed_streams_keep_overlap_budget_and_wrapped_bases() {
+    let data = vector_data(0xb00c);
+    for form in Indexed::ALL {
+        let image = form.image();
+        if form != Indexed::Absolute {
+            for gap in [0, 3, 4, 29, 64] {
+                for (source, output) in [(DATA + 64, DATA + 64 + gap), (DATA + 64 + gap, DATA + 64)]
+                {
+                    let cpu = form.state(source, output, 91);
+                    let context = format!("{form:?} from {source:#x} to {output:#x}");
+                    let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                        m.write(DATA, &data).unwrap();
+                    });
+                    vector_install(&mut trial, cpu, form.lanes());
+                    assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+                }
+            }
+        }
+        for fuel in [40, 97, 98, 99, 100, 101, 102] {
+            let cpu = form.state(DATA, OUTPUT, 91);
+            let mut trial = Trial::new(&image, &cpu, format!("{form:?} fuel {fuel}"), &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            vector_install(&mut trial, cpu, form.lanes());
+            assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
+            trial.same_state();
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+    }
+    // A base below its stream: the index carries the sum past 2^32.
+    let form = Indexed::Offset;
+    let image = form.image();
+    let mut cpu = form.state(
+        DATA.wrapping_sub(0x8000_0000),
+        OUTPUT.wrapping_sub(0x8000_0000),
+        0,
+    );
+    cpu.regs[1] = 0x8000_0000;
+    cpu.regs[3] = 0x8000_0000 + 77;
+    let mut trial = Trial::new(&image, &cpu, "wrapped base", &[], |m| {
+        m.write(DATA, &data).unwrap();
+    });
+    vector_install(&mut trial, cpu, form.lanes());
+    assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+}
+
+// spec: A64-OPT-10, A64-OPT-6
+#[test]
+fn vector_indexed_streams_stop_at_a_protected_page() {
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    let data = vector_data(0xfa57);
+    for form in Indexed::ALL {
+        if matches!(form, Indexed::Absolute | Indexed::Descending) {
+            continue;
+        }
+        let image = form.image();
+        for store in [false, true] {
+            let edge = boundary - 49 * form.bytes();
+            let (source, output) = if store { (DATA, edge) } else { (edge, OUTPUT) };
+            let cpu = form.state(source, output, 80);
+            let mut trial = Trial::new(
+                &image,
+                &cpu,
+                format!("{form:?} store {store} at a protected page"),
+                &[(SPECIAL, HOST_PAGE)],
+                |m| {
+                    m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+                    m.map(boundary, HOST_PAGE, if store { READ } else { 0 })
+                        .unwrap();
+                    m.write(DATA, &data).unwrap();
+                    m.write(edge, &data[..49 * form.bytes() as usize]).unwrap();
+                },
+            );
+            vector_install(&mut trial, cpu, form.lanes());
+            let outcome = trial.compare(4096).0;
+            assert!(
+                matches!(outcome, RunOutcome::WriteFault { address, .. } if store && address == boundary)
+                    || matches!(outcome, RunOutcome::ReadFault { address, .. } if !store && address == boundary),
+                "{form:?} store {store}: {outcome:?}"
+            );
+            assert!(
+                trial.live.native.as_ref().unwrap().vector_regions() > 0,
+                "{form:?} store {store} never reached a batch"
+            );
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_indexed_aligned_streams_check_the_whole_sum() {
+    let image = Image::loop_body(|a, head, _| {
+        a.movdqa(xmm0, xmmword_ptr(esi + ecx)).unwrap();
+        a.paddusb(xmm0, xmm1).unwrap();
+        a.movdqa(xmmword_ptr(edi + ecx), xmm0).unwrap();
+        a.add(ecx, 16).unwrap();
+        a.cmp(ecx, ebx).unwrap();
+        a.jl(head).unwrap();
+    });
+    for (base, index, aligned) in [(0, 0, true), (8, 8, true), (8, 0, false)] {
+        let mut cpu = initial(index);
+        cpu.regs[3] = 16 * 40;
+        cpu.regs[6] = DATA + base;
+        cpu.regs[7] = OUTPUT + base;
+        cpu.xmm[1] = [77; 16];
+        let mut trial = Trial::new(
+            &image,
+            &cpu,
+            format!("base {base} index {index}"),
+            &[],
+            |m| {
+                m.write(DATA, &vector_data(41)).unwrap();
+            },
+        );
+        vector_install(&mut trial, cpu, 2);
+        if aligned {
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+            assert!(trial.live.native.as_ref().unwrap().vector_regions() <= 3);
+        } else {
+            let outcome = trial.live.run(trial.stop, 4096).unwrap();
+            assert!(matches!(outcome, RunOutcome::Trap { vector: 13, .. }));
+            assert_eq!(outcome, trial.reference.run(trial.stop, 4096).unwrap());
+            trial.same_state();
+        }
+    }
+}
+
 // spec: A64-OPT-10
 #[test]
 fn vector_region_stops_at_watched_and_checked_pages() {
