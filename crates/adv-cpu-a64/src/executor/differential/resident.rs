@@ -8307,3 +8307,38 @@ fn loops_run_rarer_integer_instructions() {
         }
     }
 }
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_path_around_an_instruction_keeps_the_loop() {
+    // `rcl` runs in Tier-1 code only.
+    let around = |every: bool| {
+        Image::loop_body(move |a, head, _| {
+            let mut skip = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.test(eax, 0x1f).unwrap();
+            if !every {
+                a.jne(skip).unwrap();
+            }
+            a.rcl(eax, 3).unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(head).unwrap();
+        })
+    };
+    for every in [false, true] {
+        let image = around(every);
+        let cpu = initial(200);
+        let mut trial = Trial::new(&image, &cpu, format!("every: {every}"), &[], |m| {
+            m.write(DATA, &vector_data(0x6b)).unwrap();
+        });
+        assert_eq!(trial.try_install_at(cpu), !every, "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}

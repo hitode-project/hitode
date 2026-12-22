@@ -301,12 +301,18 @@ fn build_form(
             Err(reject) => reject,
         };
         match reject.index() {
-            Some(i) if scope.is_none() && i >= unit.trace.primary && cut.get(i) == Some(&false) => {
-                cut[i] = true
-            }
+            Some(i) if scope.is_none() && cut.get(i) == Some(&false) => cut[i] = true,
             _ => return Err(reject),
         }
-        view = Some(unit.cut(&cut));
+        let left = unit.cut(&cut);
+        // The ordinary form of a job runs the whole primary path. A resident
+        // form may leave it where iterations can go around.
+        if reject.index() < Some(unit.trace.primary)
+            && (resident.is_none() || !left.trace.reaches_latch_without(&|_| false))
+        {
+            return Err(reject);
+        }
+        view = Some(left);
     }
 }
 
