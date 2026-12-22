@@ -259,6 +259,11 @@ pub const fn mul(size: Size, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x1B00_7C00 | size.sf() | rm.number() << 16 | rn.number() << 5 | rd.number()
 }
 
+/// `madd rd, rn, rm, ra`: `ra + rn * rm`.
+pub const fn madd(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
+    0x1B00_0000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
+}
+
 /// `msub rd, rn, rm, ra`: `ra - rn * rm`.
 pub const fn msub(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
     0x1B00_8000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()

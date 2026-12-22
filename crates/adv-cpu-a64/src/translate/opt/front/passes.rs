@@ -129,6 +129,7 @@ pub(super) fn run(
 fn map_op(op: &mut Op, aliases: &[Value]) {
     let f = |v: &mut Value| *v = resolve(*v, aliases);
     match op {
+        Op::Fused(_) => unreachable!("selection follows the passes"),
         Op::Constant(..) | Op::Validate | Op::ScopeWritten(_) => {}
         Op::FpValidate { values, .. } => {
             for v in values.iter_mut().flatten() {
@@ -713,7 +714,7 @@ fn constant(defs: &[Option<Op>], v: Value) -> Option<u128> {
 }
 
 /// How many low bits of an integer value may be set: the rest are zero.
-fn significant(defs: &[Option<Op>], v: Value, depth: u8) -> u32 {
+pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, depth: u8) -> u32 {
     let bits = |v| {
         if depth == 0 {
             64

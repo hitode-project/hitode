@@ -14,6 +14,7 @@ mod inline;
 mod integer;
 mod memory;
 mod resident;
+mod select;
 
 #[cfg(test)]
 pub(crate) use cost::{CoreClass, with_core_class};
@@ -334,6 +335,9 @@ fn lower_form(
 ) -> Lowered {
     assert_eq!(super::verify::verify(func), Ok(()));
     let mut batches = loops::plan(func, &[&loops::vector::Vector]);
+    let selected = select::select(func, &batches);
+    debug_assert_eq!(super::verify::verify(&selected), Ok(()));
+    let func = &selected;
     let mut asm = Asm::new();
     let (mut e, exit, miss, cold, spill_cells, spills, vector_spills) = loop {
         let allocation = alloc::allocate(func, inline.is_some(), resident, &batches);
@@ -1236,9 +1240,9 @@ fn emit<'a>(
                 let test = if let Some(Op::Test { flags, cond: cc }) = e.defs[cond.0 as usize]
                     && branch_only[cond.0 as usize]
                 {
-                    Ok(e.condition(e.locations[flags.0 as usize], cc))
+                    e.branch_test(e.locations[flags.0 as usize], cc)
                 } else {
-                    Err(e.gp(*cond, T))
+                    flags::BranchTest::NonZero(e.gp(*cond, T), true)
                 };
                 // Branch straight to a target whose edge needs no code and
                 // place the other edge inline, so a charged backedge costs no
@@ -1258,10 +1262,7 @@ fn emit<'a>(
                     e.edges.push((label, jump.clone(), b, usize::from(!when)));
                     label
                 };
-                match test {
-                    Ok(c) => e.asm.b_cond(if when { c } else { c.invert() }, target),
-                    Err(r) => e.asm.cbz(W, when, r, target),
-                }
+                test.branch(&mut e.asm, when, target);
                 let edge = e.asm.offset();
                 e.edge(inline, b + 1, b);
                 costs[b].edges[usize::from(when)] = e.words_since(edge);
@@ -3619,6 +3620,7 @@ impl<'a> Emitter<'a> {
             | Op::Div { .. }
             | Op::Remainder { .. }
             | Op::Select { .. }
+            | Op::Fused(_)
             | Op::Bits { .. } => self.integer(out, d, q, op),
             Op::Load { .. }
             | Op::Host(_)

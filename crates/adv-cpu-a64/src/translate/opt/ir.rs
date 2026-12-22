@@ -328,6 +328,9 @@ pub(crate) enum Op {
         a: Value,
         b: Value,
     },
+    /// Several operations in one host instruction. Only the back end's
+    /// selection makes these.
+    Fused(Fused),
     /// Reinterprets bits, truncating or zero-extending to the target width.
     Bits {
         to: Type,
@@ -621,11 +624,57 @@ pub(crate) enum Op {
     Validate,
 }
 
+/// Integer operations selected to one host instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fused {
+    /// `a op (b shift count)`.
+    Shifted {
+        op: IntOp,
+        a: Value,
+        b: Value,
+        shift: IntOp,
+        count: u8,
+    },
+    /// `width` bits of `value` from `low` up, extended.
+    Extract {
+        value: Value,
+        low: u8,
+        width: u8,
+        signed: bool,
+    },
+    /// `c + a * b`, or `c - a * b`.
+    Product {
+        a: Value,
+        b: Value,
+        c: Value,
+        subtract: bool,
+    },
+    /// `a` if the condition holds, else `b`.
+    Choose {
+        flags: Value,
+        cond: ConditionCode,
+        a: Value,
+        b: Value,
+    },
+}
+
+impl Fused {
+    fn uses(self) -> [Option<Value>; 4] {
+        match self {
+            Self::Shifted { a, b, .. } => [Some(a), Some(b), None, None],
+            Self::Extract { value, .. } => [Some(value), None, None, None],
+            Self::Product { a, b, c, .. } => [Some(a), Some(b), Some(c), None],
+            Self::Choose { flags, a, b, .. } => [Some(flags), Some(a), Some(b), None],
+        }
+    }
+}
+
 impl Op {
     pub(crate) fn uses(&self) -> impl Iterator<Item = Value> {
         let list: [Option<Value>; 4] = match *self {
             Op::Constant(..) | Op::Validate | Op::ScopeWritten(_) => [None; 4],
             Op::FpValidate { values, .. } => values,
+            Op::Fused(fused) => fused.uses(),
             Op::SseInput { a, b, .. } => [Some(a), b, None, None],
             Op::DomainGuard { kind, .. } => match kind {
                 DomainGuardKind::FpWindow { value: a, .. }
@@ -987,7 +1036,7 @@ impl Func {
         self.types[value.0 as usize]
     }
 
-    fn value(&mut self, ty: Type) -> Value {
+    pub(super) fn value(&mut self, ty: Type) -> Value {
         self.types.push(ty);
         Value(self.types.len() as u32 - 1)
     }
@@ -1000,6 +1049,12 @@ impl Func {
             | Op::FrameLoad { ty, .. } => ty,
             Op::Host(_) => Type::I64,
             Op::Int(_, a, _) | Op::Select { a, .. } => self.ty(a),
+            Op::Fused(
+                Fused::Shifted { a, .. }
+                | Fused::Extract { value: a, .. }
+                | Fused::Product { a, .. }
+                | Fused::Choose { a, .. },
+            ) => self.ty(a),
             Op::IntUnary(IntUnary::Low32 | IntUnary::High32, _) => Type::I32,
             Op::IntUnary(IntUnary::Widen | IntUnary::SignWiden, _) => Type::I64,
             Op::IntUnary(_, a) => self.ty(a),

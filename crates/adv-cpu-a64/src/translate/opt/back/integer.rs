@@ -1,10 +1,10 @@
 //! Integer arithmetic, tests and moves between register files.
 
 use super::{
-    A, Arr, Asr, B, C, Cond, Emitter, Host, IntOp, IntUnary, Logic, Lsl, Lsr, Op, Reg,
+    A, Arr, Asr, B, C, Cond, Emitter, Fused, Host, IntOp, IntUnary, Logic, Lsl, Lsr, Op, Reg,
     ResidentCold, T, Type, U, VReg, Value, W, X, add, and, cmp, cmp_imm, csel, cset, eor, fcsel,
-    fmov_d, fmov_from_v, fmov_to_v, int_immediate, lsr_imm, mov, msub, mul, mvn, orr, rev, rorv,
-    sbfx, sdiv, shiftv, smulh, smull, sub, ubfx, udiv, umulh, umull, vdup, vlogic, vmov,
+    fmov_d, fmov_from_v, fmov_to_v, int_immediate, lsr_imm, madd, mov, msub, mul, mvn, orr, rev,
+    rorv, sbfx, sdiv, shiftv, smulh, smull, sub, ubfx, udiv, umulh, umull, vdup, vlogic, vmov,
 };
 
 impl Emitter<'_> {
@@ -119,25 +119,7 @@ impl Emitter<'_> {
             Op::Select { cond, a, b } => {
                 let c = self.gp(cond, T);
                 self.asm.emit(cmp_imm(W, c, 0, false));
-                if matches!(self.func.ty(out), Type::F64 | Type::V128) {
-                    let a = self.vr(a, A);
-                    let b = self.vr(b, B);
-                    if self.func.ty(out) == Type::F64 {
-                        self.asm.emit(fcsel(q, a, b, Cond::Ne));
-                    } else {
-                        self.asm.emit_all(&[
-                            cset(W, T, Cond::Ne),
-                            sub(X, T, Reg::ZR, T, Lsl, 0),
-                            vdup(Arr::D2, C, T),
-                            vlogic(Logic::Bsl, true, C, a, b),
-                        ]);
-                        self.asm.emit(vmov(true, q, C));
-                    }
-                } else {
-                    let a = self.gp(a, T);
-                    let b = self.gp(b, U);
-                    self.asm.emit(csel(self.size(out), d, a, b, Cond::Ne));
-                }
+                self.choose(out, d, q, Cond::Ne, a, b);
             }
             Op::Bits { to, value } => {
                 let from = self.func.ty(value);
@@ -170,7 +152,90 @@ impl Emitter<'_> {
                     }
                 }
             }
+            Op::Fused(fused) => self.fused(out, d, q, fused),
             _ => unreachable!("not an integer operation"),
+        }
+    }
+
+    /// Leaves `a` if NZCV meets `cond`, else `b`.
+    fn choose(&mut self, out: Value, d: Reg, q: VReg, cond: Cond, a: Value, b: Value) {
+        if matches!(self.func.ty(out), Type::F64 | Type::V128) {
+            let a = self.vr(a, A);
+            let b = self.vr(b, B);
+            if self.func.ty(out) == Type::F64 {
+                self.asm.emit(fcsel(q, a, b, cond));
+            } else {
+                self.asm.emit_all(&[
+                    cset(W, T, cond),
+                    sub(X, T, Reg::ZR, T, Lsl, 0),
+                    vdup(Arr::D2, C, T),
+                    vlogic(Logic::Bsl, true, C, a, b),
+                ]);
+                self.asm.emit(vmov(true, q, C));
+            }
+        } else {
+            let a = self.gp(a, T);
+            let b = self.gp(b, U);
+            self.asm.emit(csel(self.size(out), d, a, b, cond));
+        }
+    }
+
+    fn fused(&mut self, out: Value, d: Reg, q: VReg, fused: Fused) {
+        let size = self.size(out);
+        match fused {
+            Fused::Shifted {
+                op,
+                a,
+                b,
+                shift,
+                count,
+            } => {
+                let a = self.gp(a, T);
+                let b = self.gp(b, U);
+                let shift = match shift {
+                    IntOp::Shl => Lsl,
+                    IntOp::Shr => Lsr,
+                    _ => Asr,
+                };
+                let count = u32::from(count);
+                self.asm.emit(match op {
+                    IntOp::Add => add(size, d, a, b, shift, count),
+                    IntOp::Sub => sub(size, d, a, b, shift, count),
+                    IntOp::And => and(size, d, a, b, shift, count),
+                    IntOp::Or => orr(size, d, a, b, shift, count),
+                    IntOp::Xor => eor(size, d, a, b, shift, count),
+                    _ => unreachable!("no shifted operand"),
+                });
+            }
+            Fused::Extract {
+                value,
+                low,
+                width,
+                signed,
+            } => {
+                let value = self.gp(value, T);
+                let field = if signed { sbfx } else { ubfx };
+                self.asm
+                    .emit(field(W, d, value, u32::from(low), u32::from(width)));
+            }
+            Fused::Product { a, b, c, subtract } => {
+                let a = self.gp(a, T);
+                let b = self.gp(b, U);
+                if let Host::Register(c) = self.locations[c.0 as usize] {
+                    let op = if subtract { msub } else { madd };
+                    self.asm.emit(op(size, d, a, b, c));
+                } else {
+                    // Two scratch registers cannot hold three operands.
+                    self.asm.emit(mul(size, T, a, b));
+                    let c = self.gp(c, U);
+                    let op = if subtract { sub } else { add };
+                    self.asm.emit(op(size, d, c, T, Lsl, 0));
+                }
+            }
+            Fused::Choose { flags, cond, a, b } => {
+                let cond = self.condition(self.locations[flags.0 as usize], cond);
+                self.choose(out, d, q, cond, a, b);
+            }
         }
     }
 }

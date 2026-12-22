@@ -1204,7 +1204,7 @@ fn resident_pointer_loop_keeps_its_fast_path_instruction_count() {
     let built = build_with(&unit, None, &initial(), &|_| false, &|_| false).unwrap();
     let lowered =
         super::super::back::lower_resident(&built.func, &built.assumed, &built.func.entry, false);
-    assert_eq!((lowered.iteration_retired, lowered.iteration_words), (3, 9));
+    assert_eq!((lowered.iteration_retired, lowered.iteration_words), (3, 8));
 }
 
 // spec: A64-OPT-2, A64-OPT-6
