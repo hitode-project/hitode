@@ -4432,6 +4432,85 @@ fn vector_conditional_stores_match_every_ordered_arm_pair() {
     }
 }
 
+/// Loops whose first flags come from an operation that keeps some of the last
+/// iteration's.
+// spec: A64-FLAG-3, A64-OPT-6
+#[test]
+fn loops_that_start_with_a_shift_keep_exact_flags() {
+    type Start = (&'static str, fn(&mut CodeAssembler));
+    const STARTS: [Start; 9] = [
+        ("shr 1", |a| a.shr(eax, 1).unwrap()),
+        ("shr 24", |a| a.shr(eax, 24).unwrap()),
+        ("shl 1", |a| a.shl(eax, 1).unwrap()),
+        ("shl 31", |a| a.shl(eax, 31).unwrap()),
+        ("sar 7", |a| a.sar(eax, 7).unwrap()),
+        ("shr al, 8", |a| a.shr(al, 8).unwrap()),
+        ("shl ax, 20", |a| a.shl(ax, 20).unwrap()),
+        ("shr al, 9", |a| a.shr(al, 9).unwrap()),
+        ("sahf", |a| a.sahf().unwrap()),
+    ];
+    let mut faults = 0;
+    for (name, start) in STARTS {
+        // The latch leaves OF and AF of the last `add`, or writes them.
+        for writes in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                let mut skip = a.create_label();
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                start(a);
+                a.jz(skip).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.set_label(&mut skip).unwrap();
+                if writes {
+                    a.add(esi, 4).unwrap();
+                    a.add(edi, 4).unwrap();
+                    latch(a, head);
+                } else {
+                    a.lea(esi, dword_ptr(esi + 4)).unwrap();
+                    a.lea(edi, dword_ptr(edi + 4)).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.mov(eax, dword_ptr(esi)).unwrap();
+                    a.and(ah, 0xbf).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.sahf().unwrap();
+                    a.jnz(head).unwrap();
+                }
+            });
+            let cpu = initial(150);
+            let context = format!("{name}, latch writes {writes}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(41)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu.clone()), "{}", trial.context);
+            for fuel in [37, 1, 2, 3, 5, 7, 11, 100, 401] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A store that faults sees what the last iteration left.
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            for stored in 1..12 {
+                let mut cpu = cpu.clone();
+                cpu.regs[7] = boundary - 4 * stored;
+                let context = format!("{name}, latch writes {writes}, fault after {stored}");
+                let extra = [(SPECIAL, HOST_PAGE)];
+                let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                    m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                    m.protect(boundary, HOST_PAGE, READ).unwrap();
+                    m.write(DATA, &vector_data(41)).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+                // Some of these never store, and a budget may end anywhere.
+                if matches!(outcome, RunOutcome::WriteFault { .. }) {
+                    faults += 1;
+                    trial.same_state();
+                }
+            }
+        }
+    }
+    assert!(faults > 100, "{faults}");
+}
+
 /// A pixel of so many bytes that a strip of so many lanes copies unless its
 /// key test skips it.
 type Keyed = (&'static str, u32, u8, fn(&mut CodeAssembler, CodeLabel));
@@ -4588,10 +4667,9 @@ const TESTED: [Keyed; 14] = [
     ("clear, opaque or blended", 4, 4, |a, skip| {
         let mut blend = a.create_label();
         a.mov(eax, dword_ptr(esi)).unwrap();
-        a.cmp(eax, 0x0100_0000).unwrap();
-        a.jb(skip).unwrap();
         a.mov(edx, eax).unwrap();
         a.shr(edx, 24).unwrap();
+        a.jz(skip).unwrap();
         a.cmp(edx, 255).unwrap();
         a.jne(blend).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
