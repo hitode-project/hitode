@@ -12,8 +12,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::encode::*;
 
 mod conditional;
+mod flow;
 mod guarded;
-pub(in crate::translate::opt) use conditional::Path as ClassPath;
+use conditional::Path as ClassPath;
+use flow::{Cost, Paths, Tree};
+
+/// The iterations that a case of a strip replaces.
+pub(in crate::translate::opt) enum Work {
+    Paths([ClassPath; 2]),
+    /// How many iterations avoid the blocks and how many reach one.
+    Stores {
+        blocks: Vec<Block>,
+        lanes: [u32; 2],
+    },
+}
 
 pub(in crate::translate::opt) struct Vector;
 
@@ -142,7 +154,10 @@ enum OpCode {
         rounding: u8,
     },
     Blend,
+    /// What every lane retires.
     Charge(i32),
+    /// The sum of what each lane retires.
+    ChargeLanes,
     ClassTest(u8),
     LaneStore(Stream, u32),
     /// The guarded store of a value, in the lanes of ones in a mask or in
@@ -152,6 +167,9 @@ enum OpCode {
     },
     /// The low bits of a register from the last lane that stores.
     Retain(Value, u32),
+    /// The low bits of a register from the last lane of ones in a mask, or
+    /// of zeros.
+    RetainLast(Value, u32, bool),
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -207,7 +225,6 @@ enum Step {
     BailNonZero(Reg),
     BailNonZeroX(Reg),
     Imm(u64),
-    Charge(i32),
     LaneStore(Stream, u32, VReg),
     /// The steps up to the next `Retain` store the whole vector.
     Guarded {
@@ -216,6 +233,13 @@ enum Step {
         ones: bool,
     },
     Retain(Value, u32, VReg),
+    RetainLast {
+        value: Value,
+        bits: u32,
+        from: VReg,
+        mask: VReg,
+        ones: bool,
+    },
     Publish(Value, u32, Type, VReg),
     Update(Value, u32, u32),
     Debit(i32),
@@ -233,6 +257,8 @@ struct AllocatedCode {
 
 struct Program {
     shape: Shape,
+    /// Whether the last iteration has the first lane.
+    backwards: bool,
     preheader: Vec<Step>,
     code: Vec<Step>,
     unroll2: Option<Vec<Step>>,
@@ -390,7 +416,6 @@ impl Program {
                     emitter.asm().cbz(Size::X, true, reg, bail);
                 }
                 Step::Imm(bits) => emitter.immediate(SCALAR, bits),
-                Step::Charge(cost) => emitter.adjust_charge(SCALAR, cost),
                 Step::LaneStore(stream, lane, value) => {
                     emitter.address(stream.addr.shifted(lane.wrapping_mul(stream.stride as u32)));
                     let physical = lane ^ u32::from(stream.stride < 0);
@@ -401,6 +426,16 @@ impl Program {
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
+                Step::RetainLast {
+                    value,
+                    bits,
+                    from,
+                    mask,
+                    ones,
+                } => {
+                    let lane = (self.shape.arr().log2(), self.backwards);
+                    emitter.retain_last(value, bits, (from, mask, ones), lane);
+                }
                 Step::Guarded { .. } | Step::Retain(..) => {
                     unreachable!("`guarded::Body` lowers its store")
                 }
@@ -467,7 +502,7 @@ impl LoopKernel for Vector {
             }
         }
 
-        let paths = Paths::new(func, loop_, &defs)?;
+        let paths = Paths::new(func, loop_)?;
         if paths.guard.is_some() && !func.resident {
             return None;
         }
@@ -484,8 +519,7 @@ impl LoopKernel for Vector {
             });
         let width = loop_.streams.iter().map(|s| s.width).max()?;
         let shapes = if has_fp {
-            if !paths.selects.is_empty()
-                || paths.guard.is_some()
+            if paths.branches
                 || loop_
                     .streams
                     .iter()
@@ -503,8 +537,7 @@ impl LoopKernel for Vector {
                 vec![Shape::Float32, Shape::Float64]
             }
         } else if width >= 8 {
-            if !paths.selects.is_empty()
-                || paths.guard.is_some()
+            if paths.branches
                 || !matches!(width, 8 | 16)
                 || groups
                     .iter()
@@ -528,6 +561,8 @@ impl LoopKernel for Vector {
                 insts: Vec::new(),
                 next: 0,
                 bindings: BTreeMap::new(),
+                conditions: BTreeMap::new(),
+                masks: BTreeMap::new(),
             };
             if let Some(allocated) = builder.build(&groups) {
                 let mut inputs: Vec<Value> = builder
@@ -545,13 +580,15 @@ impl LoopKernel for Vector {
                 }
                 let program = Program {
                     shape,
+                    backwards: loop_.streams.iter().any(|s| s.stride < 0),
                     preheader: allocated.preheader,
                     code: allocated.body,
                     unroll2: allocated.unroll2,
                     epilogue: allocated.epilogue,
                 };
-                let body: Box<dyn BatchBody> = if paths.guard.is_some() {
-                    Box::new(guarded::Body::new(program, paths))
+                let guarded = paths.guard.is_some();
+                let body: Box<dyn BatchBody> = if let Some(guard) = paths.guard {
+                    Box::new(guarded::Body::new(program, guard))
                 } else {
                     Box::new(program)
                 };
@@ -560,6 +597,7 @@ impl LoopKernel for Vector {
                     lanes: shape.lanes(),
                     inputs,
                     conditional: false,
+                    exclusive_stores: guarded,
                     body,
                 });
             }
@@ -587,9 +625,9 @@ struct Values<'a> {
     loop_: &'a Loop,
     paths: &'a Paths,
     stable: BTreeMap<Value, u32>,
-    /// Registers that only an iteration that stores sets, with the value it
-    /// sets. A strip leaves them exact.
-    retained: BTreeMap<Value, Value>,
+    /// Registers that some iterations leave alone, with what each iteration
+    /// leaves in them. A strip leaves them exact.
+    retained: BTreeMap<Value, Tree<Value>>,
     reduction: Option<FpReduction>,
 }
 
@@ -662,11 +700,16 @@ impl<'a> Values<'a> {
                 continue;
             } else if loop_.ivs.iter().any(|iv| iv.base == p) {
                 continue;
-            } else if let Some(set) = paths.set_by_store(p, a) {
-                values.retained.insert(p, set);
-                values.unchanged(p, set)
             } else {
-                values.unchanged(p, a)
+                let mask = values.unchanged(p, a);
+                let left = values.expand(p, a);
+                if mask != u32::MAX && !left.all(&|&v| v != p, &|_| true) {
+                    if !func.resident {
+                        return None;
+                    }
+                    values.retained.insert(p, left);
+                }
+                mask
             };
             values.stable.insert(p, mask);
         }
@@ -793,10 +836,27 @@ impl<'a> Values<'a> {
         Some(values)
     }
 
+    /// The value `v` as a choice between `p` and other values.
+    fn expand(&self, p: Value, v: Value) -> Tree<Value> {
+        let chosen = self.paths.selects.get(&v);
+        let whole = Tree::Leaf(v);
+        let Some(tree) = chosen.and_then(|tree| tree.map(&|&v| Some(self.expand(p, v)))) else {
+            return whole;
+        };
+        if tree.all(&|&v| v != p, &|_| true) {
+            whole
+        } else {
+            tree
+        }
+    }
+
     /// The bits of `p` that `a` always has.
     fn unchanged(&self, p: Value, a: Value) -> u32 {
         if p == a {
             return u32::MAX;
+        }
+        if let Some(tree) = self.paths.selects.get(&a) {
+            return tree.fold(&|&v| self.unchanged(p, v), &|a, b| a & b);
         }
         let Some(Op::Int(IntOp::Or, l, r)) = self.defs.op(a) else {
             return 0;
@@ -817,6 +877,9 @@ impl<'a> Values<'a> {
     }
 
     fn may_set(&self, v: Value) -> u32 {
+        if let Some(tree) = self.paths.selects.get(&v) {
+            return tree.fold(&|&v| self.may_set(v), &|a, b| a | b);
+        }
         match self.defs.op(v) {
             Some(Op::Constant(_, n)) => n as u32,
             Some(Op::Load { width: 1, .. } | Op::IntUnary(IntUnary::ZeroExtend8, _)) => 255,
@@ -856,10 +919,10 @@ impl<'a> Values<'a> {
         if self.loop_.ivs.iter().any(|iv| iv.base == v) {
             return true;
         }
-        if let Some(&(cond, a, b)) = self.paths.selects.get(&v) {
-            return self.independent(cond, u32::MAX)
-                && self.independent(a, bits)
-                && self.independent(b, bits);
+        if let Some(tree) = self.paths.selects.get(&v) {
+            return tree.all(&|&v| self.independent(v, bits), &|cond| {
+                self.independent(cond, u32::MAX)
+            });
         }
         match self.defs.op(v) {
             Some(Op::Load { .. }) => true,
@@ -901,104 +964,26 @@ impl<'a> Values<'a> {
     }
 }
 
-/// A pure branch diamond supplies SSA selects to the vector expression
-/// builder. Its retirement is tracked independently of the selected values.
-#[derive(Default)]
-struct Paths {
-    selects: BTreeMap<Value, (Value, Value, Value)>,
-    fixed: i32,
-    choices: Vec<(Value, i32)>,
-    guard: Option<guarded::Guard>,
+/// The lanes where something holds.
+#[derive(Clone, Copy, PartialEq)]
+enum Mask {
+    None,
+    All,
+    /// Those of ones in a register, or of zeros.
+    Ones(usize),
+    Zeros(usize),
 }
 
-impl Paths {
-    fn new(func: &Func, loop_: &Loop, defs: &Defs) -> Option<Self> {
-        let mut paths = Self::default();
-        let mut block = loop_.head;
-        let mut path: ClassPath = Vec::new();
-        while block != loop_.latch {
-            match &func.blocks[block.0 as usize].end {
-                End::Jump(t) => {
-                    paths.fixed += t.charge;
-                    match &mut paths.guard {
-                        Some(guard) => guard.follow((block, 0)),
-                        None => path.push((block, 0)),
-                    }
-                    block = t.block;
-                }
-                End::Branch { cond, taken, fall } => {
-                    fn chain<'a>(func: &'a Func, mut edge: &'a Target) -> Vec<&'a Target> {
-                        let mut result = Vec::new();
-                        loop {
-                            result.push(edge);
-                            let End::Jump(next) = &func.blocks[edge.block.0 as usize].end else {
-                                return result;
-                            };
-                            edge = next;
-                        }
-                    }
-                    let left = chain(func, taken);
-                    let right = chain(func, fall);
-                    let (l, r) = left.iter().enumerate().find_map(|(l, a)| {
-                        right
-                            .iter()
-                            .position(|b| b.block == a.block)
-                            .map(|r| (l, r))
-                    })?;
-                    if left[..l].iter().chain(&right[..r]).any(|e| {
-                        func.blocks[e.block.0 as usize]
-                            .insts
-                            .iter()
-                            .any(|(_, op)| !op.pure())
-                    }) {
-                        // The price of a guarded store knows one branch.
-                        if !paths.selects.is_empty() || paths.guard.is_some() {
-                            return None;
-                        }
-                        let arms = (&left[..=l], &right[..=r]);
-                        let at = (func, loop_, defs);
-                        paths.guard = Some(guarded::Guard::new(at, *cond, arms, &path, block)?);
-                    } else if paths.guard.is_some() {
-                        return None;
-                    }
-                    let guarded = paths.guard.is_some();
-                    block = left[l].block;
-                    let params = &func.blocks[block.0 as usize].params;
-                    if params.is_empty() && !guarded {
-                        return None;
-                    }
-                    for ((&p, &a), &b) in params.iter().zip(&left[l].args).zip(&right[r].args) {
-                        paths.selects.insert(p, (*cond, a, b));
-                    }
-                    if guarded {
-                        continue;
-                    }
-                    let taken = left[..=l].iter().map(|t| t.charge).sum::<i32>();
-                    let fall = right[..=r].iter().map(|t| t.charge).sum::<i32>();
-                    paths.fixed += fall;
-                    if taken != fall {
-                        paths.choices.push((*cond, taken - fall));
-                    }
-                }
-                _ => return None,
-            }
-        }
-        if let Some(guard) = &mut paths.guard {
-            guard.follow((block, usize::from(!loop_.latch_taken)));
-        }
-        Some(paths)
-    }
+impl std::ops::Not for Mask {
+    type Output = Self;
 
-    /// What an iteration that stores sets `param` to, if any other keeps it.
-    fn set_by_store(&self, param: Value, returned: Value) -> Option<Value> {
-        let guard = self.guard.as_ref()?;
-        let &(_, taken, fall) = self.selects.get(&returned)?;
-        let (set, kept) = if guard.when {
-            (taken, fall)
-        } else {
-            (fall, taken)
-        };
-        (kept == param).then_some(set)
+    fn not(self) -> Self {
+        match self {
+            Self::None => Self::All,
+            Self::All => Self::None,
+            Self::Ones(id) => Self::Zeros(id),
+            Self::Zeros(id) => Self::Ones(id),
+        }
     }
 }
 
@@ -1018,6 +1003,8 @@ struct Builder<'a> {
     insts: Vec<Inst>,
     next: usize,
     bindings: BTreeMap<Value, Value>,
+    conditions: BTreeMap<Value, Mask>,
+    masks: BTreeMap<(bool, usize, usize), usize>,
 }
 
 impl Builder<'_> {
@@ -1069,7 +1056,8 @@ impl Builder<'_> {
                 continue;
             }
             if let Some(guard) = &self.values.paths.guard
-                && group.iter().any(|&(_, s)| s == guard.stream)
+                && stream.width == guard.stream.width
+                && group.iter().any(|(_, s)| s.addr == guard.stream.addr)
             {
                 if group.len() != 1 {
                     return None;
@@ -1154,48 +1142,33 @@ impl Builder<'_> {
                 outputs: vec![],
             });
         }
-        if self.values.paths.fixed != 0 {
-            self.insts.push(Inst {
-                op: OpCode::Charge(self.values.paths.fixed),
-                inputs: vec![],
-                outputs: vec![],
-            });
+        let values = self.values;
+        let stored = if let Some(guard) = &values.paths.guard {
+            let stores = guard.value.map(&|v| Some(Tree::Leaf(v.is_some())))?;
+            self.lanes(&stores)?
+        } else {
+            Mask::None
+        };
+        if values
+            .paths
+            .guard
+            .as_ref()
+            .is_none_or(|guard| guard.charges.is_none())
+        {
+            self.charge(&values.paths.cost)?;
         }
-        for &(test, charge) in &self.values.paths.choices {
-            let cmp = self.compare(test)?;
-            let mut mask = self.binary(cmp.op, cmp.left, cmp.right);
-            if cmp.inverted {
-                mask = self.emit(OpCode::Unary(Unary::Not), vec![mask]);
-            }
-            self.insts.push(Inst {
-                op: OpCode::Charge(charge),
-                inputs: vec![mask],
-                outputs: vec![],
-            });
-        }
-        if let Some(guard) = &self.values.paths.guard {
-            let Access::Store(value) = guard.stream.access else {
-                unreachable!()
+        let retained = self.retain(stored)?;
+        if let Some(guard) = &values.paths.guard {
+            let value = guard.value.map(&|v| v.map(Tree::Leaf))?;
+            let value = self.choose(&value, low_mask(guard.stream.width))?;
+            let (mask, ones) = match stored {
+                Mask::Ones(mask) => (mask, true),
+                Mask::Zeros(mask) => (mask, false),
+                Mask::All | Mask::None => return None,
             };
-            let value = self.scalar(value, low_mask(guard.stream.width))?;
-            let cmp = self.compare(guard.cond)?;
-            let mask = self.binary(cmp.op, cmp.left, cmp.right);
-            let ones = guard.when != cmp.inverted;
-            let lane = low_mask((self.shape.arr().bits() / 8) as u8);
-            let mut retained = Vec::new();
-            for (&param, &set) in &self.values.retained {
-                let bits = match self.values.stable[&param] {
-                    0 if self.values.may_set(set) & !lane == 0 => 32,
-                    0xffff_0000 if lane >= 0xffff => 16,
-                    0xffff_ff00 => 8,
-                    _ => return None,
-                };
-                let mask = if bits == 32 { lane } else { (1 << bits) - 1 };
-                retained.push((param, bits, self.scalar(set, mask)?));
-            }
             self.effect(OpCode::Guarded { ones }, vec![value, mask]);
-            for (param, bits, value) in retained {
-                self.effect(OpCode::Retain(param, bits), vec![value]);
+            for (op, value) in retained {
+                self.effect(op, vec![value]);
             }
         }
         self.allocate()
@@ -1333,8 +1306,8 @@ impl Builder<'_> {
         {
             return Some(self.emit(OpCode::Broadcast(v), vec![]));
         }
-        if let Some(&(cond, a, b)) = self.values.paths.selects.get(&v) {
-            return self.select(cond, a, b, mask);
+        if let Some(tree) = self.values.paths.selects.get(&v) {
+            return self.choose(tree, mask);
         }
         Some(match defs.op(v)? {
             Op::Load { .. } => {
@@ -1464,7 +1437,7 @@ impl Builder<'_> {
             return None;
         };
         let Op::Flags {
-            kind: kind @ (FlagKind::Sub | FlagKind::Logic),
+            kind,
             width,
             mut a,
             mut b,
@@ -1475,7 +1448,18 @@ impl Builder<'_> {
         };
         invert(cond)?;
         let signed = matches!(cond, Cc::l | Cc::le | Cc::g | Cc::ge);
-        if kind == FlagKind::Logic && (self.shape.is_float() || !matches!(cond, Cc::e | Cc::ne)) {
+        let compare_mask = low_mask(width);
+        // The bits of `a` that make the result, if zero is what it compares
+        // with. A shift by zero keeps older flags.
+        let count = self.values.defs.constant(b).map(|n| n as u32 & 31);
+        let tested = match kind {
+            FlagKind::Sub => None,
+            FlagKind::Logic => Some(compare_mask),
+            FlagKind::Shr => Some(compare_mask & u32::MAX << count.filter(|&n| n != 0)?),
+            FlagKind::Shl => Some(compare_mask >> count.filter(|&n| n != 0)?),
+            _ => return None,
+        };
+        if tested.is_some() && (self.shape.is_float() || !matches!(cond, Cc::e | Cc::ne)) {
             return None;
         }
         let arr = self.shape.integers();
@@ -1489,9 +1473,12 @@ impl Builder<'_> {
             std::mem::swap(&mut a, &mut b);
         }
         let inverted = matches!(cond, Cc::ne | Cc::ge | Cc::le | Cc::ae | Cc::be);
-        let compare_mask = low_mask(width);
-        let left = self.scalar(a, compare_mask)?;
-        let right = if kind == FlagKind::Logic {
+        let mut left = self.scalar(a, tested.unwrap_or(compare_mask))?;
+        if let Some(bits) = tested.filter(|&bits| bits != compare_mask) {
+            let bits = self.constant(u128::from(bits));
+            left = self.binary(Binary::Logic(Logic::And), left, bits);
+        }
+        let right = if tested.is_some() {
             self.constant(0)
         } else {
             self.scalar(b, compare_mask)?
@@ -1515,6 +1502,186 @@ impl Builder<'_> {
             right,
             inverted,
         })
+    }
+
+    /// The lanes where `test` holds.
+    fn condition(&mut self, test: Value) -> Option<Mask> {
+        if let Some(&mask) = self.conditions.get(&test) {
+            return Some(mask);
+        }
+        let Comparison {
+            op,
+            left,
+            right,
+            inverted,
+            ..
+        } = self.compare(test)?;
+        let id = self.binary(op, left, right);
+        let mask = if inverted {
+            Mask::Zeros(id)
+        } else {
+            Mask::Ones(id)
+        };
+        self.conditions.insert(test, mask);
+        Some(mask)
+    }
+
+    fn both(&mut self, a: Mask, b: Mask) -> Mask {
+        let (a, b, but, inverted) = match (a, b) {
+            (Mask::None, _) | (_, Mask::None) => return Mask::None,
+            (Mask::All, other) | (other, Mask::All) => return other,
+            (Mask::Ones(a), Mask::Ones(b)) => (a, b, false, false),
+            (Mask::Ones(a), Mask::Zeros(b)) | (Mask::Zeros(b), Mask::Ones(a)) => {
+                (a, b, true, false)
+            }
+            (Mask::Zeros(a), Mask::Zeros(b)) => (a, b, false, true),
+        };
+        if inverted {
+            return Mask::Zeros(self.binary(Binary::Logic(Logic::Orr), a, b));
+        }
+        let id = if let Some(&id) = self.masks.get(&(but, a, b)) {
+            id
+        } else {
+            let op = if but { Logic::Bic } else { Logic::And };
+            let id = self.binary(Binary::Logic(op), a, b);
+            self.masks.insert((but, a, b), id);
+            id
+        };
+        Mask::Ones(id)
+    }
+
+    /// The lanes that take a leaf that holds.
+    fn lanes(&mut self, tree: &Tree<bool>) -> Option<Mask> {
+        Some(match tree {
+            Tree::Leaf(true) => Mask::All,
+            Tree::Leaf(false) => Mask::None,
+            Tree::Test(cond, sides) => {
+                let cond = self.condition(*cond)?;
+                let (yes, no) = (self.lanes(&sides[0])?, self.lanes(&sides[1])?);
+                match (yes, no) {
+                    (Mask::All, no) => !self.both(!cond, !no),
+                    (yes, Mask::All) => !self.both(cond, !yes),
+                    (yes, no) => {
+                        let (yes, no) = (self.both(cond, yes), self.both(!cond, no));
+                        !self.both(!yes, !no)
+                    }
+                }
+            }
+        })
+    }
+
+    fn blend(&mut self, mask: Mask, yes: usize, no: usize) -> usize {
+        let (mask, yes, no) = match mask {
+            Mask::All => return yes,
+            Mask::None => return no,
+            Mask::Ones(mask) => (mask, yes, no),
+            Mask::Zeros(mask) => (mask, no, yes),
+        };
+        self.emit(OpCode::Blend, vec![mask, yes, no])
+    }
+
+    fn choose(&mut self, tree: &Tree<Value>, mask: u32) -> Option<usize> {
+        match tree {
+            &Tree::Leaf(value) => self.scalar(value, mask),
+            Tree::Test(cond, sides) => {
+                if let [Tree::Leaf(yes), Tree::Leaf(no)] = **sides {
+                    return self.select(*cond, yes, no, mask);
+                }
+                let cond = self.condition(*cond)?;
+                let yes = self.choose(&sides[0], mask)?;
+                let no = self.choose(&sides[1], mask)?;
+                Some(self.blend(cond, yes, no))
+            }
+        }
+    }
+
+    /// What every lane retires, and what each retires beyond that.
+    fn cost(&mut self, cost: &Cost) -> Option<(i32, Option<usize>)> {
+        let arr = self.shape.arr();
+        let mut fixed = cost.fixed;
+        let mut total = None;
+        for (cond, sides) in &cost.tests {
+            let cond = self.condition(*cond)?;
+            let sides = [self.cost(&sides[0])?, self.cost(&sides[1])?];
+            let least = sides[0].0.min(sides[1].0);
+            fixed += least;
+            let mut beyond = [None; 2];
+            for ((side, lanes), beyond) in sides.into_iter().zip(&mut beyond) {
+                *beyond = lanes;
+                if side != least {
+                    let more = self.constant((side - least) as u128);
+                    *beyond = Some(lanes.map_or(more, |lanes| {
+                        self.binary(Binary::Same(Same::Add, arr), lanes, more)
+                    }));
+                }
+            }
+            let mut masked = |lanes, side| {
+                let (mask, op) = match side {
+                    Mask::Ones(mask) => (mask, Logic::And),
+                    Mask::Zeros(mask) => (mask, Logic::Bic),
+                    Mask::All | Mask::None => unreachable!("a comparison has a register"),
+                };
+                self.binary(Binary::Logic(op), lanes, mask)
+            };
+            let lanes = match beyond {
+                [None, None] => continue,
+                [Some(yes), None] => masked(yes, cond),
+                [None, Some(no)] => masked(no, !cond),
+                [Some(yes), Some(no)] => self.blend(cond, yes, no),
+            };
+            total = Some(total.map_or(lanes, |total| {
+                self.binary(Binary::Same(Same::Add, arr), total, lanes)
+            }));
+        }
+        Some((fixed, total))
+    }
+
+    fn charge(&mut self, cost: &Cost) -> Option<()> {
+        // A lane holds what an iteration retires beyond the least.
+        if cost.most() - cost.least() > i32::from(u8::MAX) {
+            return None;
+        }
+        let (fixed, lanes) = self.cost(cost)?;
+        if fixed != 0 {
+            self.effect(OpCode::Charge(fixed), Vec::new());
+        }
+        if let Some(lanes) = lanes {
+            self.effect(OpCode::ChargeLanes, vec![lanes]);
+        }
+        Some(())
+    }
+
+    /// Leaves the registers that only some iterations set as the last of
+    /// them does. `stored` are the lanes that store.
+    fn retain(&mut self, stored: Mask) -> Option<Vec<(OpCode, usize)>> {
+        let values = self.values;
+        let lane = low_mask((self.shape.arr().bits() / 8) as u8);
+        let mut after = Vec::new();
+        for (&param, left) in &values.retained {
+            let set = left.map(&|&v| (v != param).then_some(Tree::Leaf(v)))?;
+            let fits = set.fold(&|&v| values.may_set(v), &|a, b| a | b) & !lane == 0;
+            let bits = match values.stable[&param] {
+                0 if fits => 32,
+                0xffff_0000 if lane >= 0xffff => 16,
+                0xffff_ff00 => 8,
+                _ => return None,
+            };
+            let mask = if bits == 32 { lane } else { (1 << bits) - 1 };
+            let value = self.choose(&set, mask)?;
+            let lanes = left.map(&|&v| Some(Tree::Leaf(v != param)))?;
+            let lanes = self.lanes(&lanes)?;
+            if lanes == stored {
+                after.push((OpCode::Retain(param, bits), value));
+                continue;
+            }
+            let (mask, ones) = match lanes {
+                Mask::Ones(mask) => (mask, true),
+                Mask::Zeros(mask) => (mask, false),
+                Mask::All | Mask::None => return None,
+            };
+            self.effect(OpCode::RetainLast(param, bits, ones), vec![value, mask]);
+        }
+        Some(after)
     }
 
     fn select(&mut self, test: Value, mut t: Value, mut f: Value, mask: u32) -> Option<usize> {
@@ -1543,10 +1710,10 @@ impl Builder<'_> {
                 return Some(self.binary(Binary::Same(op, arr), left, right));
             }
         }
-        let cond = self.binary(op, left, right);
+        let cond = self.condition(test)?;
         let t = self.scalar(t, mask)?;
         let f = self.scalar(f, mask)?;
-        Some(self.emit(OpCode::Blend, vec![cond, t, f]))
+        Some(self.blend(if inverted { !cond } else { cond }, t, f))
     }
 
     fn packed(&mut self, v: Value) -> Option<usize> {
@@ -2369,32 +2536,32 @@ impl Builder<'_> {
                 self.memory(code, Memory { stream, count: 1 }, &[read(0)], 0);
             }
             OpCode::Retain(value, bits) => code.push(Step::Retain(value, bits, read(0))),
+            OpCode::RetainLast(value, bits, ones) => code.push(Step::RetainLast {
+                value,
+                bits,
+                from: read(0),
+                mask: read(1),
+                ones,
+            }),
             OpCode::Charge(cost) => {
-                if inst.inputs.is_empty() {
-                    let lanes = if self.shape.repeat() {
-                        1
-                    } else {
-                        self.shape.lanes()
-                    };
-                    code.push(Step::Imm(u64::from(lanes)));
+                let lanes = if self.shape.repeat() {
+                    1
                 } else {
-                    let arr = self.shape.arr();
-                    let tmp = VReg::new(28);
-                    code.push(Step::Word(
-                        0x4E31_B800 | (arr.log2() << 22) | (read(0).number() << 5) | tmp.number(),
-                    ));
-                    code.push(Step::Word(vumov(arr.log2(), SCALAR, tmp, 0)));
-                    code.push(Step::Word(sbfx(Size::X, SCALAR, SCALAR, 0, arr.bits())));
-                    code.push(Step::Word(sub(
-                        Size::X,
-                        SCALAR,
-                        Reg::new(31),
-                        SCALAR,
-                        Shift::Lsl,
-                        0,
-                    )));
-                }
-                code.push(Step::Charge(cost));
+                    self.shape.lanes()
+                };
+                code.push(Step::Debit(cost * i32::from(lanes)));
+            }
+            OpCode::ChargeLanes => {
+                use crate::translate::lower::X5;
+                let sum = VReg::new(28);
+                code.extend(
+                    [
+                        uaddlv(self.shape.arr(), sum, read(0)),
+                        fmov_from_v(Size::X, SCALAR, sum),
+                        add(Size::X, X5, X5, SCALAR, Shift::Lsl, 0),
+                    ]
+                    .map(Step::Word),
+                );
             }
             OpCode::Blend => {
                 let (mask, yes, no, out) = (read(0), read(1), read(2), target());
@@ -2634,6 +2801,8 @@ impl Builder<'_> {
                         | OpCode::Debit(_)
                         | OpCode::Guarded { .. }
                         | OpCode::Retain(..)
+                        | OpCode::RetainLast(..)
+                        | OpCode::ChargeLanes
                 )
             })
         {

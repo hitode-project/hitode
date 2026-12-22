@@ -123,6 +123,7 @@ impl LoopKernel for TestKernel {
             lanes: 16,
             inputs: vec![],
             conditional: false,
+            exclusive_stores: false,
             body: Box::new(Self),
         })
     }

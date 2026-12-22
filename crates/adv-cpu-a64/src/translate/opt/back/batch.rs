@@ -10,12 +10,14 @@ use crate::translate::front::tags::ConditionCode as Cc;
 use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, VMem, and, bfi, orr, vldr_reg, vstr_reg, vumov};
-use loops::vector::ClassPath;
+use crate::encode::{
+    Arr, Shift, VMem, and, bfi, clz, cmp_imm, fmov_from_v, orr, rbit, shiftv, ubfx, vldr_reg,
+    vshrn, vstr_reg, vumov,
+};
+use loops::vector::Work;
 
 pub(super) struct ClassPrice {
-    pub first: ClassPath,
-    pub second: ClassPath,
+    pub work: Work,
     pub words: u32,
 }
 
@@ -64,22 +66,12 @@ impl BatchEmitter<'_, '_> {
         self.emitter.vr(value, scratch)
     }
 
-    pub fn adjust_charge(&mut self, count: Reg, extra: i32) {
-        self.emitter.imm(U, i64::from(extra) as u64);
-        self.asm()
-            .emit_all(&[mul(X, U, count, U), add(X, X5, X5, U, Lsl, 0)]);
-    }
-
     pub fn count_class(&mut self, class: u8) {
         self.emitter.count(self.head, Counter::Class(class));
     }
 
-    pub fn price_class(&mut self, first: ClassPath, second: ClassPath, words: u32) {
-        self.emitter.class_prices.push(ClassPrice {
-            first,
-            second,
-            words,
-        });
+    pub fn price_class(&mut self, work: Work, words: u32) {
+        self.emitter.class_prices.push(ClassPrice { work, words });
     }
 
     pub fn publish(&mut self, value: Value, lane: u32, ty: Type, from: VReg) {
@@ -118,20 +110,18 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn debit(&mut self, cost: i32) {
-        self.emitter.imm(T, cost.unsigned_abs() as u64);
-        self.asm().emit(if cost >= 0 {
-            add(X, X5, X5, T, Lsl, 0)
-        } else {
-            sub(X, X5, X5, T, Lsl, 0)
-        });
-    }
-
-    /// `debit` for a few instructions, which needs no scratch register.
-    pub fn charge(&mut self, cost: i32) {
-        let op = if cost < 0 { sub_imm } else { add_imm };
-        if cost != 0 {
-            self.asm().emit(op(X, X5, X5, cost.unsigned_abs(), false));
+        let size = cost.unsigned_abs();
+        if size == 0 {
+            return;
         }
+        if size < 4096 {
+            let op = if cost < 0 { sub_imm } else { add_imm };
+            self.asm().emit(op(X, X5, X5, size, false));
+            return;
+        }
+        self.emitter.imm(T, u64::from(size));
+        let op = if cost < 0 { sub } else { add };
+        self.asm().emit(op(X, X5, X5, T, Lsl, 0));
     }
 
     /// Puts the low `bits` of a lane of `1 << log2` bytes in a register.
@@ -146,6 +136,53 @@ impl BatchEmitter<'_, '_> {
                 .emit_all(&[vumov(log2, U, from, lane), bfi(W, out, U, 0, bits)]);
         }
         self.emitter.copy(loc, Host::Register(out), Type::I32);
+    }
+
+    /// Puts the low `bits` of the last lane that a mask selects in a
+    /// register. Lanes run down in memory if `backwards`.
+    pub fn retain_last(
+        &mut self,
+        value: Value,
+        bits: u32,
+        (from, mask, ones): (VReg, VReg, bool),
+        (log2, backwards): (u32, bool),
+    ) {
+        let (at, low, narrow) = (X0, X1, VReg::new(28));
+        let next = self.asm().label();
+        self.asm()
+            .emit_all(&[vshrn(Arr::B8, narrow, mask, 4), fmov_from_v(X, at, narrow)]);
+        if !ones {
+            self.asm().emit(mvn(X, at, at));
+        }
+        self.asm().cbz(X, false, at, next);
+        // Four bits for each byte: the lane starts at twice their position.
+        if backwards {
+            self.asm()
+                .emit_all(&[rbit(X, at, at), clz(X, at, at), lsl_imm(X, at, at, 1)]);
+        } else {
+            self.asm().emit_all(&[
+                clz(X, at, at),
+                movz(W, low, 128 - (8 << log2), 0),
+                sub(X, at, low, at, Lsl, 1),
+            ]);
+        }
+        self.asm().emit_all(&[
+            fmov_from_v(X, low, from),
+            vumov(3, U, from, 1),
+            cmp_imm(X, at, 64, false),
+            csel(X, low, U, low, Cond::Hs),
+            shiftv(X, Shift::Lsr, low, low, at),
+        ]);
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(ubfx(W, out, low, 0, 8 << log2));
+        } else {
+            self.emitter.gp_at(loc, out);
+            self.asm().emit(bfi(W, out, low, 0, bits));
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+        self.asm().bind(next);
     }
 
     pub fn address(&mut self, addr: Address) -> Reg {

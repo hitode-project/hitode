@@ -647,6 +647,9 @@ pub(super) struct Plan {
     pub lanes: u8,
     pub inputs: Vec<Value>,
     pub conditional: bool,
+    /// Stores to one place belong to paths that exclude each other, and no
+    /// path reads the place after its store.
+    pub exclusive_stores: bool,
     pub body: Box<dyn BatchBody>,
 }
 
@@ -698,18 +701,18 @@ impl Batch {
     fn new(func: &Func, loop_: Loop, plan: Plan) -> Option<Self> {
         let mut groups = loop_.groups();
         if plan.conditional {
-            let mut stores = Vec::new();
             groups.retain(|group| {
-                let stream = group[0].1;
-                if !stream.write() {
-                    return !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some());
-                }
-                let range = (stream.addr, stream.stride, stream.width);
-                if stores.contains(&range) {
-                    return false;
-                }
-                stores.push(range);
-                true
+                group[0].1.write() || !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some())
+            });
+        }
+        if plan.exclusive_stores {
+            // The last store in order follows every read of the paths.
+            let range = |s: Stream| (s.addr, s.stride, s.width);
+            let stores = loop_.streams.iter().enumerate().filter(|(_, s)| s.write());
+            let last = stores.map(|(i, &s)| (range(s), i)).collect::<Vec<_>>();
+            groups.retain(|group| {
+                let (at, s) = group[0];
+                !s.write() || !last.iter().any(|&(place, i)| place == range(s) && i > at)
             });
         }
         let backwards = groups

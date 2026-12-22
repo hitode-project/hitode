@@ -2298,7 +2298,9 @@ fn vector_image(width: u8) -> Image {
 }
 
 fn vector_install(trial: &mut Trial<'_>, at: CpuState, lanes: u8) {
-    let compiled = crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(at)));
+    let compiled = crate::jit_map::collect_vectorized(|| {
+        assert!(trial.try_install_at(at), "{}", trial.context)
+    });
     assert!(
         compiled.contains(&(trial.head, lanes)),
         "{}: expected {lanes} vector lanes, got {compiled:?}",
@@ -4569,6 +4571,123 @@ const KEYED: [Keyed; 17] = [
     }),
 ];
 
+/// More than one test for each pixel.
+const TESTED: [Keyed; 10] = [
+    ("key, then alpha", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shr(edx, 24).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.imul_2(ebp, edx).unwrap();
+        a.add(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("clear, opaque or blended", 4, 4, |a, skip| {
+        let mut blend = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0100_0000).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shr(edx, 24).unwrap();
+        a.cmp(edx, 255).unwrap();
+        a.jne(blend).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut blend).unwrap();
+        a.mov(ebp, dword_ptr(edi)).unwrap();
+        a.and(ebp, 0x00fe_fefe).unwrap();
+        a.shr(ebp, 1).unwrap();
+        a.add(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two ways to one store", 4, 4, |a, skip| {
+        let mut copy = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0100_0000).unwrap();
+        a.jb(skip).unwrap();
+        a.cmp(eax, 0xff00_0000u32).unwrap();
+        a.jae(copy).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.set_label(&mut copy).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("either of two keys", 4, 4, |a, skip| {
+        let mut store = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(store).unwrap();
+        a.cmp(dword_ptr(edi), 0).unwrap();
+        a.jne(skip).unwrap();
+        a.set_label(&mut store).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a clamp after the key", 1, 8, |a, skip| {
+        let mut fits = a.create_label();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, byte_ptr(edi)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.cmp(eax, 255).unwrap();
+        a.jbe(fits).unwrap();
+        a.mov(eax, 255).unwrap();
+        a.set_label(&mut fits).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a clamp before the key", 1, 16, |a, skip| {
+        let mut fits = a.create_label();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(eax, 0x30).unwrap();
+        a.jae(fits).unwrap();
+        a.mov(eax, 0x30).unwrap();
+        a.nop().unwrap();
+        a.nop().unwrap();
+        a.set_label(&mut fits).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two word tests", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, word_ptr(edi)).unwrap();
+        a.cmp(edx, 0x400).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("two byte tests", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dl, byte_ptr(edi)).unwrap();
+        a.cmp(dl, 2).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a register set without a store", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.lea(edx, dword_ptr(eax + 7)).unwrap();
+    }),
+    ("a byte register set without a store", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dl, al).unwrap();
+        a.nop().unwrap();
+    }),
+];
+
 fn keyed_image((_, width, _, pixel): Keyed, down: bool) -> Image {
     Image::loop_body(|a, head, _| {
         let mut skip = a.create_label();
@@ -4597,10 +4716,16 @@ fn keyed_data((name, width, ..): Keyed) -> Vec<u8> {
                 2 => rng.next().is_multiple_of(2),
                 _ => rng.next().is_multiple_of(9),
             };
+            let alpha = match n / 16 % 4 {
+                0 => 1,
+                1 => 255,
+                2 => 0,
+                _ => rng.next() as u32 % 256,
+            };
             let pixel = if skips {
                 key
             } else {
-                rng.next() as u32 | 0x0100_0000
+                rng.next() as u32 & 0x00ff_ffff | (alpha << 24)
             };
             pixel.to_le_bytes().into_iter().take(width as usize)
         })
@@ -4617,7 +4742,7 @@ fn keyed_state(count: u32) -> CpuState {
 // spec: A64-OPT-10
 #[test]
 fn vector_keyed_copies_store_only_the_lanes_that_store() {
-    for keyed in KEYED {
+    for keyed in KEYED.into_iter().chain(TESTED) {
         let (name, width, lanes, _) = keyed;
         let mut data = keyed_data(keyed);
         // The scalar tail skips its pixels, so it sets no register anew.
@@ -4651,8 +4776,13 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
                 assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
                 trial.same_state();
                 let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                let cases = if name.ends_with("without a store") {
+                    &counts[..0]
+                } else {
+                    &counts[4..7]
+                };
                 assert!(
-                    counts[4..7].iter().all(|&n| n > 0),
+                    cases.iter().all(|&n| n > 0),
                     "{}: {counts:?}",
                     trial.context
                 );
@@ -4664,12 +4794,48 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
 // spec: A64-OPT-10
 #[test]
 fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
-    let declined: [Keyed; 2] = [
+    let declined: [Keyed; 5] = [
         ("a count of the stored pixels", 4, 0, |a, skip| {
             a.mov(eax, dword_ptr(esi)).unwrap();
             a.cmp(eax, ebx).unwrap();
             a.je(skip).unwrap();
             a.inc(edx).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("a read of what one of two stores wrote", 4, 0, |a, skip| {
+            let mut other = a.create_label();
+            let mut read = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(other).unwrap();
+            a.cmp(eax, 0x8000_0000u32).unwrap();
+            a.jb(read).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut read).unwrap();
+            a.mov(edx, dword_ptr(edi)).unwrap();
+            a.jmp(skip).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+        ("two stores on one path", 4, 0, |a, skip| {
+            let mut second = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(second).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut second).unwrap();
+            a.cmp(eax, 0x8000_0000u32).unwrap();
+            a.jb(skip).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+        }),
+        ("a store that every path overwrites", 4, 0, |a, _| {
+            let mut over = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(over).unwrap();
+            a.mov(dword_ptr(edi), ebx).unwrap();
+            a.set_label(&mut over).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
         }),
         ("one cell for every pixel", 4, 0, |a, skip| {

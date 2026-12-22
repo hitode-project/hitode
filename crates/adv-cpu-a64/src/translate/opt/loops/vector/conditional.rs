@@ -4,7 +4,7 @@
 use super::{
     Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, IntUnary, Loop,
     Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value, Values,
-    VecUnary, packed_binary,
+    VecUnary, Work, packed_binary,
 };
 use crate::asm::Label;
 use crate::encode::Reg;
@@ -248,11 +248,8 @@ impl BatchBody for Cases {
                 let body = ((emitter.asm().offset() - body_start) / 4) as u32;
                 let tests =
                     self.dispatch.words(left).unwrap() + self.dispatch.words(right).unwrap();
-                emitter.price_class(
-                    self.paths[left].clone(),
-                    self.paths[right].clone(),
-                    test_words + tests + body,
-                );
+                let paths = [left, right].map(|arm| self.paths[arm].clone());
+                emitter.price_class(Work::Paths(paths), test_words + tests + body);
             }
         }
         emitter.asm().bind(exit);
@@ -377,6 +374,8 @@ pub(super) fn recognize(
             insts: Vec::new(),
             next: 0,
             bindings: BTreeMap::new(),
+            conditions: BTreeMap::new(),
+            masks: BTreeMap::new(),
         };
         b.read_inputs(groups)?;
         build(&mut b)?;
@@ -387,6 +386,7 @@ pub(super) fn recognize(
         }));
         Some(Program {
             shape,
+            backwards,
             preheader: allocated.preheader,
             code: allocated.body,
             unroll2: None,
@@ -493,6 +493,7 @@ pub(super) fn recognize(
         lanes: 2,
         inputs,
         conditional: true,
+        exclusive_stores: true,
         body: Box::new(Cases {
             tests,
             dispatch,
