@@ -1,5 +1,5 @@
 import { t } from "./i18n.svelte";
-import { call, inTauri } from "./bridge";
+import { call, inTauri, libraryOnly } from "./bridge";
 import { prefs } from "./prefs.svelte";
 import { prepareCover, type CoverDraft } from "./cover-art";
 import {
@@ -282,7 +282,7 @@ export class ImportPick {
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
   adding = $state(false);
-  /** Library id once added; the button then starts the game. */
+  /** Library id once added. */
   addedId = $state<string | null>(null);
 
   readonly exes = $derived<ExeRow[]>(
@@ -295,6 +295,9 @@ export class ImportPick {
   );
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
+  readonly addLabel = $derived(this.adding ? t("正在添加…")
+    : this.addedId && !libraryOnly ? t("开始游戏")
+    : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
   readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
@@ -423,14 +426,15 @@ export class ImportPick {
     this.#edit(() => (this.vndb = v));
   }
 
-  /** Adds to the library; once added, starts the game instead. A program already added opens its entry. */
+  /** Start a newly added game where supported, otherwise show its library entry. */
   async add(): Promise<void> {
-    if (this.addedId) {
+    if (this.addedId && !libraryOnly) {
       nav.replace({ name: "launch", gameId: this.addedId });
       return;
     }
-    if (this.chosenInLibrary !== null) {
-      library.focus = this.chosenInLibrary;
+    const entry = this.addedId ?? this.chosenInLibrary;
+    if (entry !== null) {
+      library.focus = entry;
       nav.home();
       return;
     }

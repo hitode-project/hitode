@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
   import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -56,7 +57,7 @@
           lastPlayedLabel(game.lastPlayed, now) + " · " + playTimeLabel(game.playMinutes)}</span>
       </span>
     </button>
-    {#if !unavailable}
+    {#if !libraryOnly && !unavailable}
       <button class="primary" aria-label={playLabel + (phone ? " · " + game.title : "")}
         onclick={() => nav.go({ name: "launch", gameId: game.id })}>
         <Icon name="play" />
