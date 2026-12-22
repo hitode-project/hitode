@@ -20,7 +20,7 @@ After cloning, install the pre-commit hook:
 python3 tools/check.py --install-hook
 ```
 
-The hook runs `tools/check.py` on what is staged: formatting, whitespace, privacy, layering, specs, the document list and, when the launcher changed, its type check and build. Run `pnpm --dir apps/adv-launcher install --frozen-lockfile` once before committing launcher changes.
+The hook runs `tools/check.py` on what is staged: formatting, whitespace, privacy, layering, specs, the document list and, when the launcher changed, its type check, Node tests and build. Run `pnpm --dir apps/adv-launcher install --frozen-lockfile` once before committing launcher changes.
 
 ## Command-line runner
 
@@ -138,7 +138,16 @@ callback aborts the process.
 
 ## Launcher
 
-The launcher in `apps/adv-launcher` is a Tauri app with a Svelte front end. It builds with `media` on every platform, so it needs the FFmpeg variables.
+The launcher in `apps/adv-launcher` is a Tauri app with a Svelte front end.
+Browser development on Windows x64 or macOS needs only Node.js 24 and the
+pnpm version in `package.json`. From the repository root, run
+`pnpm --dir apps/adv-launcher install --frozen-lockfile` and
+`pnpm --dir apps/adv-launcher dev`. Open `http://localhost:5173/?game` for the
+mock game or `?phone&game&cutout=hole` for touch controls. The browser
+cannot exercise native pointer routing or composition. Run `pnpm check`,
+`pnpm test` and `pnpm build` in the launcher directory.
+
+Native game builds use `media` and need FFmpeg. On Apple silicon:
 
 ```sh
 pnpm --dir apps/adv-launcher install --frozen-lockfile
@@ -146,7 +155,7 @@ cd apps/adv-launcher
 FFMPEG_DIR=<ffmpeg> LIBCLANG_PATH=<libclang dir> pnpm tauri dev
 ```
 
-`pnpm check` runs the type check, and `pnpm tauri build` builds a release.
+`pnpm tauri build` builds a release.
 
 Set `ADV_WINE_DIST` to the complete stripped Wine installation, including its
 prefix template and identity tables, when building a playable launcher. Cargo

@@ -338,6 +338,10 @@
     width: auto;
     gap: 8px;
   }
+  .row.centre .group.across {
+    flex-wrap: wrap;
+    justify-content: center;
+  }
   .keys {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
