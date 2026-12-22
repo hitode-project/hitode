@@ -144,6 +144,7 @@ struct Shared {
     #[cfg(any(host_view, feature = "gpu"))]
     display: Option<Arc<crate::display::Shared>>,
     info: String,
+    suspension: AtomicU32,
     timeline: Mutex<VecDeque<FrameRow>>,
     retirement: Mutex<VecDeque<(u64, [u64; 5])>>,
     marks: Mutex<Vec<(u64, String)>>,
@@ -192,6 +193,7 @@ impl Debugger {
             #[cfg(any(host_view, feature = "gpu"))]
             display,
             info: format!("{info}\n{}", host_image()),
+            suspension: AtomicU32::new(0),
             timeline: Mutex::new(VecDeque::with_capacity(1024)),
             retirement: Mutex::default(),
             marks: Mutex::default(),
@@ -239,6 +241,14 @@ impl Debugger {
             stall_snapshots: 0,
             observing: false,
         })
+    }
+
+    /// Keep lifecycle reasons observable even while the guest cannot answer.
+    #[cfg(host_view)]
+    pub(crate) fn suspension(&self, state: &crate::Suspension, frozen: bool) {
+        let flags =
+            u32::from(state.paused) | (u32::from(state.sleeping) << 1) | (u32::from(frozen) << 2);
+        self.shared.suspension.store(flags, Ordering::Relaxed);
     }
 
     /// Answers queued guest-state requests at this boundary.
@@ -1283,17 +1293,44 @@ fn immediate(shared: &Shared, command: &str, args: &[&str]) -> Option<Result<Str
         }),
         "ping" => Ok("pong".into()),
         "help" => Ok(HELP.into()),
-        "info" => Ok(format!(
-            "{}\nsampler_hz={}\nframes={}",
-            shared.info,
-            shared.profiler.hz(),
-            shared
+        "info" => {
+            let flags = shared.suspension.load(Ordering::Relaxed);
+            let last = shared
                 .timeline
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .back()
-                .map_or(0, |row| row.frame)
-        )),
+                .copied();
+            let retired = shared
+                .retirement
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .back()
+                .copied();
+            let (step, [translated, apply, interpret, interpreter, rep_elements]) =
+                retired.unwrap_or_default();
+            Ok(format!(
+                concat!(
+                    "{}\nsampler_hz={}\nframes={}\nunix_us={}\nlast_frame_us={}",
+                    "\npaused={}\nsleeping={}\nfrozen={}\nlast_step_us={}",
+                    "\ntranslated={}\napply={}\ninterpret={}\ninterpreter={}\nrep_elements={}"
+                ),
+                shared.info,
+                shared.profiler.hz(),
+                last.map_or(0, |row| row.frame),
+                unix_us(),
+                last.map_or(0, |row| row.unix_us),
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 4 != 0,
+                step,
+                translated,
+                apply,
+                interpret,
+                interpreter,
+                rep_elements
+            ))
+        }
         "timeline" => Ok(timeline_text(shared, seconds_back(30))),
         "retirement" => Ok(retirement_text(shared, seconds_back(30))),
         "marks" => Ok(marks_text(shared, 0)),

@@ -1527,6 +1527,7 @@ fn drive(
                 break;
             }
             if let Some(debugger) = debugger.as_mut() {
+                debugger.suspension(&suspension, metrics.gate.frozen());
                 debugger.serve(&DebugSession {
                     session: &session,
                     options,
