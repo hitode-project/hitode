@@ -4894,7 +4894,7 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
 }
 
 /// Registers that add up something of each pixel.
-const SUMS: [Keyed; 26] = [
+const SUMS: [Keyed; 40] = [
     ("sum of bytes", 1, 16, |a, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
         a.add(edx, eax).unwrap();
@@ -5007,6 +5007,96 @@ const SUMS: [Keyed; 26] = [
     }),
     ("sum of sums", 4, 4, |a, _| {
         a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("hash of bytes", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 31).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash with a shift", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebx, edx).unwrap();
+        a.shl(ebx, 5).unwrap();
+        a.add(edx, ebx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash that adds first", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(edx, 77).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("hash of words in a word", 2, 8, |a, _| {
+        a.mov(ax, dx).unwrap();
+        a.shl(ax, 4).unwrap();
+        a.sub(ax, dx).unwrap();
+        a.add(ax, word_ptr(esi)).unwrap();
+        a.mov(dx, ax).unwrap();
+    }),
+    ("rotating checksum", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(edx, 5).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("checksum that rotates last", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+        a.xor(edx, 0x1234_5678).unwrap();
+        a.ror(edx, 7).unwrap();
+    }),
+    ("congruential key", 1, 4, |a, _| {
+        a.imul_3(edx, edx, 0x343fd).unwrap();
+        a.add(edx, 0x0026_9ec3).unwrap();
+        a.mov(eax, edx).unwrap();
+        a.shr(eax, 16).unwrap();
+        a.xor(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("congruential key used first", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0019_660d).unwrap();
+        a.add(edx, 0x3c6e_f35f).unwrap();
+    }),
+    ("key that only multiplies", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0001_0dcd).unwrap();
+    }),
+    ("rotating key", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.rol(edx, 3).unwrap();
+    }),
+    ("rotating key with a constant", 4, 4, |a, _| {
+        a.ror(edx, 11).unwrap();
+        a.xor(edx, 0x5bd1_e995).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("key that takes in the text", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.add(edx, eax).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("byte key", 1, 16, |a, _| {
+        a.mov(al, dl).unwrap();
+        a.shl(al, 2).unwrap();
+        a.add(dl, al).unwrap();
+        a.add(dl, 0x35).unwrap();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, dl).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two sums over each other", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
         a.add(ebp, edx).unwrap();
     }),
     ("sum and last of the stored pixels", 1, 16, |a, skip| {
@@ -5484,7 +5574,7 @@ fn vector_recognition_visits_shared_values_once() {
 // spec: A64-OPT-10
 #[test]
 fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
-    let declined: [Keyed; 8] = [
+    let declined: [Keyed; 10] = [
         ("a read of what one of two stores wrote", 4, 0, |a, skip| {
             let mut other = a.create_label();
             let mut read = a.create_label();
@@ -5520,6 +5610,22 @@ fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
             a.mov(dword_ptr(edi), ebx).unwrap();
             a.set_label(&mut over).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("a hash of some pixels", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a hash that adds some pixels", 4, 0, |a, _| {
+            let mut other = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(other).unwrap();
+            a.add(edx, eax).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
         }),
         ("a sum that turns", 4, 0, |a, _| {
             a.add(edx, dword_ptr(esi)).unwrap();

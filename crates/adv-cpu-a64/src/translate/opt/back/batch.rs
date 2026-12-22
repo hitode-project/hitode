@@ -11,8 +11,8 @@ use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
 use crate::encode::{
-    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, orr, rbit, shiftv, uaddlv,
-    ubfx, vext, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, orr, rbit, rorv, shiftv,
+    uaddlv, ubfx, vext, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
 };
 use loops::vector::Work;
 
@@ -186,6 +186,24 @@ impl BatchEmitter<'_, '_> {
         }
         self.emitter.copy(loc, Host::Register(out), Type::I32);
         self.asm().bind(next);
+    }
+
+    /// Multiplies the low `bits` of a register by a constant.
+    pub fn scale(&mut self, value: Value, bits: u32, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, bits, |size, rd, rn, rm, _, _| mul(size, rd, rn, rm));
+    }
+
+    /// Rotates a register to the right.
+    pub fn rotate(&mut self, value: Value, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, 32, |size, rd, rn, rm, _, _| rorv(size, rd, rn, rm));
+    }
+
+    /// Sets the low `bits` of a register to a lane.
+    pub fn set_lane(&mut self, value: Value, bits: u32, from: VReg, (arr, lane): (Arr, u32)) {
+        self.asm().emit(vumov(arr.log2(), U, from, lane));
+        self.combine(value, bits, |size, rd, _, rm, _, _| mov(size, rd, rm));
     }
 
     /// Adds the sum of all lanes to the low `bits` of a register, or

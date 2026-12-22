@@ -2,15 +2,61 @@
 //! exclusive or. Any order gives the same bits, so a strip combines its lanes
 //! first and leaves the register exact. If something else in the iteration
 //! uses the register, each lane gets its value from those of earlier lanes.
+//!
+//! An iteration may also multiply such a register by a constant, or rotate it
+//! if it uses exclusive or. Both distribute over the combination.
 
 use super::{
-    Access, Arr, BTreeSet, Binary, Builder, Cell, IntOp, IntUnary, Logic, Mask, Op, OpCode, Same,
-    Shape, Stream, Tree, Type, Value, Values, low_mask,
+    Access, Arr, BTreeSet, BatchEmitter, Binary, Builder, Cell, IntOp, IntUnary, Logic, Mask, Op,
+    OpCode, Same, Shape, Stream, Tree, Type, Value, Values, low_mask,
 };
+
+/// What an iteration does to a register before it adds to it.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Turn {
+    scale: u32,
+    /// Bits to the right. One of the two does nothing.
+    rotate: u32,
+}
+
+impl Turn {
+    const NONE: Self = Self {
+        scale: 1,
+        rotate: 0,
+    };
+
+    /// This done `n` times.
+    fn times(self, n: u32) -> Self {
+        Self {
+            scale: self.scale.wrapping_pow(n),
+            rotate: self.rotate * n % 32,
+        }
+    }
+
+    fn then(self, next: Self) -> Self {
+        Self {
+            scale: self.scale.wrapping_mul(next.scale),
+            rotate: (self.rotate + next.rotate) % 32,
+        }
+    }
+
+    pub fn emit(self, emitter: &mut BatchEmitter<'_, '_>, param: Value, bits: u32) {
+        if self.scale != 1 {
+            emitter.scale(param, bits, self.scale);
+        } else if self.rotate != 0 {
+            emitter.rotate(param, self.rotate);
+        }
+    }
+
+    fn of(self, n: u32) -> u32 {
+        n.wrapping_mul(self.scale).rotate_right(self.rotate)
+    }
+}
 
 pub(super) struct Sum {
     /// Whether it combines with exclusive or.
     pub xor: bool,
+    turn: Turn,
     /// The low bits of the register that change.
     pub bits: u32,
     /// What holds these bits of the register after the iteration.
@@ -33,19 +79,27 @@ pub(super) struct Echo {
 /// The lanes of a register that changes in each iteration.
 #[derive(Clone, Copy)]
 pub(super) struct Running {
-    xor: bool,
     /// What the iteration adds.
     added: Option<usize>,
-    /// The register after it.
+    /// The register before the strip.
+    now: usize,
+    /// The register after the iteration.
     after: usize,
 }
 
 /// What an iteration adds.
 #[derive(Clone, PartialEq)]
 struct Terms {
-    /// Each with whether it is subtracted.
-    always: Vec<(Term, bool)>,
+    always: Vec<Added>,
     chosen: Option<Box<Tree<Terms>>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Added {
+    term: Term,
+    minus: bool,
+    /// What happens to the register, and so to this, later in the iteration.
+    turn: Turn,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +110,9 @@ enum Term {
 
 impl Terms {
     fn any(&self, test: &impl Fn(Term, bool) -> bool) -> bool {
-        self.always.iter().any(|&(term, minus)| test(term, minus))
+        self.always
+            .iter()
+            .any(|added| test(added.term, added.minus))
             || self
                 .chosen
                 .as_ref()
@@ -64,15 +120,16 @@ impl Terms {
     }
 
     /// What every iteration adds, if that is one constant.
-    fn constant(&self) -> Option<u32> {
+    fn constant(&self, xor: bool) -> Option<u32> {
         if self.chosen.is_some() {
             return None;
         }
         self.always
             .iter()
-            .try_fold(0u32, |sum, &(term, minus)| match term {
-                Term::Constant(n) if minus => Some(sum.wrapping_sub(n)),
-                Term::Constant(n) => Some(sum.wrapping_add(n)),
+            .try_fold(0u32, |sum, added| match added.term {
+                Term::Constant(n) if xor => Some(sum ^ added.turn.of(n)),
+                Term::Constant(n) if added.minus => Some(sum.wrapping_sub(added.turn.of(n))),
+                Term::Constant(n) => Some(sum.wrapping_add(added.turn.of(n))),
                 Term::Value(_) => None,
             })
     }
@@ -80,7 +137,7 @@ impl Terms {
     /// The most one iteration adds, or the bits it can change.
     fn most(&self, xor: bool, most: &impl Fn(Term) -> u32) -> u64 {
         let join = |a: u64, b: u64| if xor { a | b } else { a.saturating_add(b) };
-        let always = self.always.iter().map(|&(term, _)| u64::from(most(term)));
+        let always = self.always.iter().map(|added| u64::from(most(added.term)));
         let chosen = self.chosen.as_ref().map_or(0, |tree| {
             let either = |a: u64, b: u64| if xor { a | b } else { a.max(b) };
             tree.fold(&|terms| terms.most(xor, most), &either)
@@ -106,9 +163,24 @@ impl Values<'_> {
 
     fn sum_of(&self, param: Value, next: Value, bits: u32) -> Option<Sum> {
         let xor = Cell::new(None);
-        let terms = self.terms(param, next, bits, (&xor, &Cell::new(64)))?;
+        let (terms, turn) = self.terms(param, next, bits, (&xor, &Cell::new(64)))?;
+        let xor = xor.get().unwrap_or(turn.rotate != 0);
+        let distributes = |turn: Turn| {
+            if xor {
+                turn.scale == 1
+            } else {
+                turn.rotate == 0
+            }
+        };
+        if turn == Turn::NONE && terms.always.is_empty() && terms.chosen.is_none()
+            || !distributes(turn)
+            || !terms.always.iter().all(|added| distributes(added.turn))
+        {
+            return None;
+        }
         Some(Sum {
-            xor: xor.get()?,
+            xor,
+            turn,
             bits,
             totals: self.same_bits(next, bits),
             terms,
@@ -179,23 +251,39 @@ impl Values<'_> {
         mut v: Value,
         bits: u32,
         (xor, budget): (&Cell<Option<bool>>, &Cell<u32>),
-    ) -> Option<Terms> {
+    ) -> Option<(Terms, Turn)> {
         let low = u32::MAX >> (32 - bits);
         let mut terms = Terms {
             always: Vec::new(),
             chosen: None,
         };
+        let mut turn = Turn::NONE;
         while v != param {
             budget.set(budget.get().checked_sub(1)?);
+            if let Some(scale) = self.multiple(param, v, bits, &Cell::new(16)) {
+                turn = Turn { scale, rotate: 0 }.then(turn);
+                break;
+            }
             if let Some(tree) = self.paths.selects.get(&v) {
                 let leaf = |&v: &Value| {
-                    let terms = self.terms(param, v, bits, (xor, budget))?;
-                    Some(Tree::Leaf(terms))
+                    let (terms, turn) = self.terms(param, v, bits, (xor, budget))?;
+                    (turn == Turn::NONE).then_some(Tree::Leaf(terms))
                 };
+                if turn != Turn::NONE {
+                    return None;
+                }
                 terms.chosen = Some(Box::new(tree.graft(&leaf)?));
                 break;
             }
             if let Some(inner) = self.passes_bits(v, bits) {
+                v = inner;
+                continue;
+            }
+            if let Some((inner, by)) = self
+                .turned(v)
+                .filter(|(_, by)| by.rotate == 0 || bits == 32)
+            {
+                turn = by.then(turn);
                 v = inner;
                 continue;
             }
@@ -212,17 +300,68 @@ impl Values<'_> {
                 _ => return None,
             };
             let minus = op == IntOp::Sub;
-            terms.always.push(match self.defs.constant(term) {
+            let (term, minus) = match self.defs.constant(term) {
                 // An addition of the complement is how a decrement may look.
                 Some(n) if op != IntOp::Xor && bits == 32 && (n as i32) < 0 => {
                     (Term::Constant((n as u32).wrapping_neg()), !minus)
                 }
                 Some(n) => (Term::Constant(n as u32 & low), minus),
                 None => (Term::Value(term), minus),
-            });
+            };
+            terms.always.push(Added { term, minus, turn });
             v = inner;
         }
-        Some(terms)
+        Some((terms, turn))
+    }
+
+    /// The value that `v` multiplies by a constant or rotates.
+    fn turned(&self, v: Value) -> Option<(Value, Turn)> {
+        let Op::Int(op, a, b) = self.defs.op(v)? else {
+            return None;
+        };
+        let by = |b| self.defs.constant(b).map(|n| n as u32);
+        let scaled = |v, scale| Some((v, Turn { scale, rotate: 0 }));
+        match op {
+            IntOp::Mul => match by(b) {
+                Some(n) => scaled(a, n),
+                None => scaled(b, by(a)?),
+            },
+            IntOp::Shl => scaled(a, 1 << (by(b)? % 32)),
+            IntOp::Ror => {
+                let rotate = by(b)? % 32;
+                Some((a, Turn { scale: 1, rotate }))
+            }
+            _ => None,
+        }
+    }
+
+    /// Which multiple of `param` has the low `bits` of `v`.
+    fn multiple(&self, param: Value, v: Value, bits: u32, budget: &Cell<u32>) -> Option<u32> {
+        if v == param {
+            return Some(1);
+        }
+        budget.set(budget.get().checked_sub(1)?);
+        if let Some(inner) = self.passes_bits(v, bits) {
+            return self.multiple(param, inner, bits, budget);
+        }
+        if let Some((inner, turn)) = self.turned(v).filter(|(_, turn)| turn.rotate == 0) {
+            return Some(
+                self.multiple(param, inner, bits, budget)?
+                    .wrapping_mul(turn.scale),
+            );
+        }
+        match self.defs.op(v)? {
+            Op::Int(op @ (IntOp::Add | IntOp::Sub), a, b) => {
+                let a = self.multiple(param, a, bits, budget)?;
+                let b = self.multiple(param, b, bits, budget)?;
+                Some(if op == IntOp::Add {
+                    a.wrapping_add(b)
+                } else {
+                    a.wrapping_sub(b)
+                })
+            }
+            _ => None,
+        }
     }
 
     /// The value that gives `v` its low `bits` unchanged.
@@ -306,6 +445,15 @@ impl Builder<'_> {
         // A lane as wide as the register wraps as it does. A narrower one
         // must hold every total.
         if lane < low {
+            if sum.turn != Turn::NONE
+                || sum
+                    .terms
+                    .always
+                    .iter()
+                    .any(|added| added.turn != Turn::NONE)
+            {
+                return None;
+            }
             let most = |term| match term {
                 Term::Value(v) => values.may_set(v),
                 Term::Constant(n) => n,
@@ -321,14 +469,25 @@ impl Builder<'_> {
             negated,
             mask: lane & low,
         };
+        let bits = sum.bits;
+        if sum.turn != Turn::NONE
+            && (sum.terms.constant(sum.xor).is_some() || self.totals.contains_key(&param))
+        {
+            let after = self.whole(param, how.mask)?.after;
+            self.effect(OpCode::Last(param, bits), vec![after]);
+            return Some(());
+        }
         if let Some(total) = self.terms(&sum.terms, how)? {
-            let (xor, bits) = (sum.xor, sum.bits);
+            let lanes = u32::from(self.shape.lanes());
+            let total = self.turn(total, sum.turn, |iteration| lanes - 1 - iteration);
+            let xor = sum.xor;
             self.effect(
                 OpCode::Reduce {
                     param,
                     bits,
                     xor,
                     negated,
+                    turn: sum.turn.times(lanes),
                 },
                 vec![total],
             );
@@ -343,10 +502,13 @@ impl Builder<'_> {
             Some(tree) => self.chosen_terms(tree, how)?,
             None => None,
         };
-        for &(term, minus) in &terms.always {
+        for &Added { term, minus, turn } in &terms.always {
             let term = match term {
-                Term::Value(v) => self.scalar(v, how.mask)?,
-                Term::Constant(n) => self.constant(u128::from(n & how.mask)),
+                Term::Value(v) => {
+                    let term = self.scalar(v, how.mask)?;
+                    self.turn(term, turn, |_| 1)
+                }
+                Term::Constant(n) => self.constant(u128::from(turn.of(n) & how.mask)),
             };
             let op = combination(how.xor, minus != how.negated, arr);
             total = Some(match total {
@@ -404,32 +566,76 @@ impl Builder<'_> {
         if let Some(iv) = iv {
             let now = self.emit(OpCode::Current(param), Vec::new());
             let by = iv.stride as u32;
-            let steps = self.steps(0, by);
+            let steps = self.lanes(|iteration| by.wrapping_mul(iteration));
             return Some(Some(self.binary(Binary::Same(Same::Add, arr), now, steps)));
         }
-        let running = match self.totals.get(&param) {
-            Some(&running) => running?,
-            None => {
-                self.totals.insert(param, None);
-                let running = self.run(param, sum.unwrap(), echo, low_mask(width) & low)?;
-                self.totals.insert(param, Some(running));
-                running
-            }
-        };
-        let Some(added) = running.added.filter(|_| v == param) else {
-            return Some(Some(running.after));
-        };
-        let undo = combination(running.xor, true, arr);
-        Some(Some(self.binary(undo, running.after, added)))
+        let Running { added, now, after } = self.whole(param, low_mask(width) & low)?;
+        if v != param {
+            return Some(Some(after));
+        }
+        if echo.is_none_or(|echo| echo.lag == 1) {
+            // Each iteration starts with what the one before left.
+            return Some(Some(self.slide(arr.bits() / 8, now, after)));
+        }
+        if sum?.turn != Turn::NONE {
+            return None;
+        }
+        let undo = combination(sum?.xor, true, arr);
+        Some(Some(
+            added.map_or(now, |added| self.binary(undo, after, added)),
+        ))
     }
 
-    /// A multiple of a value for each iteration, from the first multiple.
-    fn steps(&mut self, first: u32, by: u32) -> usize {
+    /// The lanes of a register or an echo.
+    fn whole(&mut self, param: Value, mask: u32) -> Option<Running> {
+        if let Some(&running) = self.totals.get(&param) {
+            return running;
+        }
+        self.totals.insert(param, None);
+        let values = self.values;
+        let running = match values.echoes.get(&param) {
+            Some(echo) => self.run(param, &echo.sum, Some(echo), mask)?,
+            None => self.run(param, values.sums.get(&param)?, None, mask)?,
+        };
+        self.totals.insert(param, Some(running));
+        Some(running)
+    }
+
+    /// Moves lanes this many bytes toward later iterations. Those of the last
+    /// iterations of `earlier` take the first places.
+    fn slide(&mut self, bytes: u32, earlier: usize, lanes: usize) -> usize {
+        if self.backwards() {
+            self.emit(OpCode::Slide(bytes), vec![lanes, earlier])
+        } else {
+            self.emit(OpCode::Slide(16 - bytes), vec![earlier, lanes])
+        }
+    }
+
+    /// Does this to each lane, as often as its iteration says.
+    fn turn(&mut self, lanes: usize, turn: Turn, times: impl Fn(u32) -> u32) -> usize {
+        let arr = self.shape.arr();
+        if turn.scale != 1 {
+            let scales = self.lanes(|iteration| turn.times(times(iteration)).scale);
+            return self.binary(Binary::Same(Same::Mul, arr), lanes, scales);
+        }
+        if turn.rotate == 0 {
+            return lanes;
+        }
+        let bits = |iteration| turn.times(times(iteration)).rotate;
+        let right = self.lanes(|iteration| bits(iteration).wrapping_neg());
+        let left = self.lanes(|iteration| 32 - bits(iteration));
+        let right = self.binary(Binary::Same(Same::Ushl, arr), lanes, right);
+        let left = self.binary(Binary::Same(Same::Ushl, arr), lanes, left);
+        self.binary(Binary::Logic(Logic::Orr), right, left)
+    }
+
+    /// A constant for each iteration.
+    fn lanes(&mut self, value: impl Fn(u32) -> u32) -> usize {
         let bits = self.shape.arr().bits();
         let lanes = 128 / bits;
         let mut all = 0;
         for iteration in 0..lanes {
-            let step = by.wrapping_mul(first + iteration) & (u32::MAX >> (32 - bits));
+            let step = value(iteration) & (u32::MAX >> (32 - bits));
             let at = if self.backwards() {
                 lanes - 1 - iteration
             } else {
@@ -481,31 +687,37 @@ impl Builder<'_> {
         };
         let lag = echo.map_or(1, |echo| echo.lag);
         let combine = combination(sum.xor, false, arr);
-        let mut after = now;
-        if let Some(by) = sum.terms.constant().filter(|_| !sum.xor && lag == 1) {
-            let steps = self.steps(1, by);
-            after = self.binary(combine, now, steps);
+        let mut after = self.turn(now, sum.turn, |iteration| iteration / lag + 1);
+        if let Some(by) = sum.terms.constant(sum.xor) {
+            if by != 0 {
+                let steps = self.lanes(|iteration| {
+                    (0..iteration / lag).fold(by, |all, _| {
+                        let all = sum.turn.of(all);
+                        if sum.xor {
+                            all ^ by
+                        } else {
+                            all.wrapping_add(by)
+                        }
+                    })
+                });
+                after = self.binary(combine, after, steps);
+            }
         } else if let Some(added) = added {
             // Each pass doubles the iterations a lane has the terms of.
             let zero = self.constant(0);
             let mut run = added;
             let mut bytes = lag * arr.bits() / 8;
+            let mut turn = sum.turn;
             while bytes < 16 {
-                let earlier = if self.backwards() {
-                    self.emit(OpCode::Slide(bytes), vec![run, zero])
-                } else {
-                    self.emit(OpCode::Slide(16 - bytes), vec![zero, run])
-                };
+                let earlier = self.slide(bytes, zero, run);
+                let earlier = self.turn(earlier, turn, |_| 1);
                 run = self.binary(combine, run, earlier);
                 bytes *= 2;
+                turn = turn.times(2);
             }
-            after = self.binary(combine, now, run);
+            after = self.binary(combine, after, run);
         }
-        Some(Running {
-            xor: sum.xor,
-            added,
-            after,
-        })
+        Some(Running { added, now, after })
     }
 
     /// The first value in the lanes of a mask and the second in the others,

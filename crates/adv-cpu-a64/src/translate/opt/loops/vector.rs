@@ -189,7 +189,10 @@ enum OpCode {
         bits: u32,
         xor: bool,
         negated: bool,
+        turn: sums::Turn,
     },
+    /// Sets the low bits of a register to the lane of the last iteration.
+    Last(Value, u32),
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -251,8 +254,10 @@ enum Step {
         bits: u32,
         xor: bool,
         negated: bool,
+        turn: sums::Turn,
         from: VReg,
     },
+    Last(Value, u32, VReg),
     RetainLast {
         value: Value,
         bits: u32,
@@ -452,14 +457,24 @@ impl Program {
                     bits,
                     xor,
                     negated,
+                    turn,
                     from,
                 } => {
                     let arr = self.shape.arr();
+                    turn.emit(emitter, param, bits);
                     if xor {
                         emitter.reduce_xor(param, bits, from, arr);
                     } else {
                         emitter.reduce_sum(param, bits, from, arr, negated);
                     }
+                }
+                Step::Last(param, bits, from) => {
+                    let last = if self.backwards {
+                        0
+                    } else {
+                        u32::from(self.shape.lanes()) - 1
+                    };
+                    emitter.set_lane(param, bits, from, (self.shape.arr(), last));
                 }
                 Step::RetainLast {
                     value,
@@ -478,7 +493,12 @@ impl Program {
 
 impl BatchBody for Program {
     fn priced(&self) -> bool {
-        let writes = |step: &Step| matches!(step, Step::RetainLast { .. } | Step::Reduce { .. });
+        let writes = |step: &Step| {
+            matches!(
+                step,
+                Step::RetainLast { .. } | Step::Reduce { .. } | Step::Last(..)
+            )
+        };
         self.code.iter().any(writes)
     }
 
@@ -797,7 +817,7 @@ impl<'a> Values<'a> {
             }
             for &(_, op) in &data.insts {
                 let allowed = match op {
-                    Op::Int(IntOp::Shl | IntOp::Shr | IntOp::Sar, _, b) => {
+                    Op::Int(IntOp::Shl | IntOp::Shr | IntOp::Sar | IntOp::Ror, _, b) => {
                         defs.constant(b).is_some()
                     }
                     Op::Int(
@@ -822,6 +842,8 @@ impl<'a> Values<'a> {
                             | FlagKind::Shl
                             | FlagKind::Shr
                             | FlagKind::Sar
+                            | FlagKind::Rol
+                            | FlagKind::Ror
                             | FlagKind::MulSigned,
                         ..
                     }
@@ -2736,13 +2758,16 @@ impl<'a> Builder<'a> {
                 bits,
                 xor,
                 negated,
+                turn,
             } => code.push(Step::Reduce {
                 param,
                 bits,
                 xor,
                 negated,
+                turn,
                 from: read(0),
             }),
+            OpCode::Last(param, bits) => code.push(Step::Last(param, bits, read(0))),
             OpCode::RetainLast(value, bits, ones) => code.push(Step::RetainLast {
                 value,
                 bits,
@@ -3033,6 +3058,7 @@ impl<'a> Builder<'a> {
                         | OpCode::Retain(..)
                         | OpCode::RetainLast(..)
                         | OpCode::Reduce { .. }
+                        | OpCode::Last(..)
                         | OpCode::ChargeLanes
                 )
             })
