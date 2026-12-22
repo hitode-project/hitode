@@ -210,7 +210,8 @@ def parser():
     up.add_argument('--seconds', type=dev.positive, help='limit runner lifetime')
     up.add_argument('--seed-data', type=Path, help='copy a Mac data root into the isolated run')
     up.add_argument('--timeout', type=dev.positive, default=60, help='startup timeout in seconds')
-    add('down', 'close the current session, keeping the run directory')
+    add('down', 'close the current session, keeping the run directory').add_argument(
+        '--forget', action='store_true', help='detach a disconnected Android app without stopping it')
     add('status', 'show target, game, lifecycle, frame count and recording status')
     live = add('live', 'stream status until exit or Ctrl+C')
     live.add_argument('--interval', type=dev.positive, default=1)

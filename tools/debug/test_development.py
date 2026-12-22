@@ -54,6 +54,28 @@ class Development(unittest.TestCase):
         self.assertNotIn('frontend', gate['passed'])
         self.assertEqual(gate['skipped'], ['frontend'])
 
+    def test_up_is_exclusive(self):
+        with sessions.session_lock():
+            self.assertEqual(self.cli('up', code=1)['error']['code'], 'session_busy')
+        self.assertEqual(self.cli('use', 'mac')['target'], 'mac')
+        self.assertEqual(self.cli('up', code=1)['error']['code'], 'missing_game')
+
+    def test_down_releases_device(self):
+        sessions.save(self.run_dir / 'session.json', self.session)
+        with patch.object(sessions, 'adb', side_effect=['42', '', '', '']):
+            self.assertEqual(self.cli('down')['state'], 'exited')
+            self.cli('use', 'mac')
+            self.assertEqual(self.cli('status')['state'], 'exited')
+            self.assertEqual(self.cli('wait', 'exit')['state'], 'exited')
+            self.assertEqual(self.cli('up', code=1)['error']['code'], 'missing_game')
+
+    def test_detach_disconnected_app(self):
+        sessions.save(self.run_dir / 'session.json', self.session)
+        with patch.object(sessions, 'adb', side_effect=sessions.Failure('adb_failed', 'offline')):
+            self.assertIn('down --forget', self.cli('status', code=1)['error']['action'])
+            self.assertEqual(self.cli('down', '--forget')['state'], 'detached')
+            self.assertEqual(self.cli('status')['state'], 'idle')
+
     def test_never_guess_between_devices(self):
         rows = 'List of devices attached\none device model:A\ntwo device\nthree unauthorized'
         with patch.object(sessions, 'adb', return_value=rows), patch('shutil.which', return_value='adb'), \

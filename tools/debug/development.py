@@ -61,6 +61,24 @@ def save(path, data):
     tmp.replace(path)
 
 
+@contextmanager
+def session_lock():
+    """Keep the active check, build and registration together. Close releases the OS lock."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / 'session.lock').open('a+b') as lock:
+        try:
+            if os.name == 'nt':
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as error:
+            raise Failure('session_busy', 'Another command is starting or changing this session',
+                          action='Wait for it to finish, then check status') from error
+        yield
+
+
 def context():
     return read(STATE / 'context.json') or {'target': 'mac' if env.apple() else 'android'}
 
@@ -133,7 +151,18 @@ def running(session):
     if not session:
         return False
     if session['kind'] == 'app':
-        return app_pid(session['serial']) == session['pid']
+        ended = Path(session['run']) / 'exited'
+        if ended.exists():
+            return False
+        try:
+            pid = app_pid(session['serial'])
+        except Failure as error:
+            error.details['action'] = 'Reconnect the device or run down --forget to detach without stopping the app'
+            raise
+        if pid == session['pid']:
+            return True
+        ended.touch()
+        return False
     entry = control.read_entry(control.registry_dir() / f"{session['pid']}.json")
     return entry.get('run') == session['run'] and control.alive(session)
 
@@ -217,6 +246,14 @@ def start_android(args, config, binary, run):
 
 
 def up(args, build_runner, build_apk):
+    with session_lock():
+        session = launch(args, build_runner, build_apk)
+    if session['kind'] == 'app':
+        return status(session)
+    return wait_ready(session, args.timeout)
+
+
+def launch(args, build_runner, build_apk):
     config = select(args)
     target = config['target']
     app = target == 'android' and 'exe' not in config
@@ -243,9 +280,7 @@ def up(args, build_runner, build_apk):
     start = start_mac if target == 'mac' else start_android
     session = {'kind': 'runner', **config, **start(args, inputs, binary, run), 'build': built}
     save(STATE / 'session.json', session)
-    if app:
-        return status(session)
-    return wait_ready(session, args.timeout)
+    return session
 
 
 def send(session, line, timeout=30):
@@ -489,6 +524,14 @@ def ctl(session, words):
 
 
 def execute(args):
+    if args.command == 'down' and args.forget:
+        with session_lock():
+            path = STATE / 'session.json'
+            session = read(path)
+            if session.get('kind') != 'app':
+                raise Failure('no_app', 'Only an Android app session can be detached')
+            path.unlink()
+            return dict(state='detached', run=session['run'], action='The app may still be running on the device')
     session = current()
     run = Path(session['run'])
     if args.command == 'down':

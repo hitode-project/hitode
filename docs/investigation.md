@@ -98,7 +98,8 @@ The local `--report` audio section counts `CreateSoundBuffer` failures by reason
 Use `python3 tools/dev.py` from the checkout (`python tools/dev.py` on Windows).
 Each worktree keeps its selection
 and one active session under `target/dev/`. Changing `use` affects the next
-launch. Each run gets a directory in `target/investigations/dev/`. Keep it
+launch. Concurrent launches return `session_busy` while the first is starting.
+Each run gets a directory in `target/investigations/dev/`. Keep it
 local, including screenshots, text, logs and paths. Wine can write in the
 original game folder even with a separate prefix.
 
@@ -129,7 +130,10 @@ python3 tools/dev.py down
   game on the phone, then use `wait ready`. The phone supports one active
   debugger. `ctl tap X Y`, `ctl swipe X Y X2 Y2`, `ctl keyevent KEY`,
   `ctl text TEXT` and `shot` require the development app in front. `down`
-  force-stops that app. Save in the game first.
+  force-stops that app. Save in the game first. After `down` reports `exited`,
+  you can unplug the device. If the connection is already lost, reconnect
+  or use `down --forget` to detach locally. This leaves the app running if
+  it was still open.
 - **Android headless** uses `use android --exe PATH --wine DIR` with absolute
   paths already accessible to the device shell. `up` pushes the arm64 runner
   and uses the same controls as on Mac. The broker accepts commands over a
