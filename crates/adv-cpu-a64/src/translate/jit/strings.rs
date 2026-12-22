@@ -20,6 +20,9 @@
 //! needs one view that allows both pages. A blocked element leaves with a
 //! precise access event. Source overrides use FS's thread base or the flat
 //! segment base. Word addresses wrap before adding the segment base.
+//!
+//! Longer forward MOVS and STOS leave for a cold vector loop that moves whole
+//! blocks and returns to the test after an element (A64-TR-10).
 
 use crate::translate::front::forms::{Rep, StringKind as Kind, Strings};
 #[cfg(test)]
@@ -29,7 +32,7 @@ use crate::translate::lower::stubs;
 use iced_x86::Instruction;
 
 use crate::asm::Label;
-use crate::encode::Shift::Lsl;
+use crate::encode::Shift::{Asr, Lsl};
 use crate::encode::Size::{W, X};
 use crate::encode::*;
 use crate::runtime::{self, Event, Exit};
@@ -38,7 +41,13 @@ use super::{
     State, Translator, WINDOW, X0, X1, X2, X4, X5, X6, X9, X10, X11, X12, X13, X14, X15, X16, X17,
     host, temp,
 };
-use crate::translate::lower::access::PAGE_SHIFT;
+use crate::translate::lower::access::{Dir, PAGE_SHIFT};
+
+/// Bytes from which a repeat tries the vector loop, and its two block sizes.
+const BULK_LOG: u32 = 5;
+const LARGE: u32 = 64;
+const PAGE: u32 = 1 << PAGE_SHIFT;
+const SMALL: u32 = 16;
 
 const EAX: u8 = 0;
 const ECX: u8 = 1;
@@ -93,6 +102,17 @@ impl Translator<'_> {
             // No guest page has this index: the first element checks both pointers.
             self.emit_all(&[movz(W, X13, 0xffff, 16), movz(W, X14, 0xffff, 16)]);
         }
+        let bulk = (rep
+            && matches!(op.kind, Kind::Movs | Kind::Stos)
+            && !op.word
+            && !op.fs
+            && !self.checking)
+            .then(|| self.asm.label());
+        if let Some(bulk) = bulk {
+            self.emit(lsr_imm(W, X16, ecx, BULK_LOG - log));
+            self.asm.cbz(W, true, X16, bulk);
+        }
+        let latch = self.asm.label();
         self.asm.bind(top);
         let mut from = esi;
         if op.word && matches!(op.kind, Kind::Movs | Kind::Lods | Kind::Cmps) {
@@ -182,6 +202,7 @@ impl Translator<'_> {
                 }
                 self.asm.cbz(W, op.rep == Rep::Rep, X16, finish);
             }
+            self.asm.bind(latch);
             self.string_count_branch(op.word, ecx, finish);
             self.asm.cbz(X, true, X9, top);
             self.asm.b(exhausted);
@@ -230,9 +251,163 @@ impl Translator<'_> {
                 self.follow_exit(self.budget_exit(), inst.pc, refund, false);
             }
         }
+        if let Some(bulk) = bulk {
+            self.asm.bind(bulk);
+            self.string_blocks(op.kind == Kind::Movs, log, refund, top, latch);
+        }
         self.asm.bind(done);
         self.vector.cpu = false;
         self.state = State::CANONICAL;
+    }
+
+    /// Moves whole blocks forward, then leaves for `latch`, or for `top` when
+    /// it moved none. NZCV, x10 and x11 hold the guest flags throughout. A block loads
+    /// before it stores and stores within one page, so one that faults has
+    /// written nothing, and the guest registers and the countdown advance
+    /// after it. Elements carry the 16 bytes that cross into the next page.
+    // spec: A64-TR-10
+    fn string_blocks(&mut self, copy: bool, log: u32, refund: u32, top: Label, latch: Label) {
+        const SOURCE: Reg = X0;
+        const DESTINATION: Reg = X1;
+        const BLOCKS: Reg = X2;
+        const HERE: Reg = X5;
+        const SHORT: Reg = X4;
+        let v = VReg::new;
+        let small_log = SMALL.trailing_zeros();
+        let (eax, ecx, esi, edi) = (host(EAX), host(ECX), host(ESI), host(EDI));
+        self.asm.cbz(W, true, X12, top);
+        self.emit_all(&[
+            // The blocks in the smaller of the count and the countdown.
+            mov(W, X4, ecx),
+            sub(X, X16, X9, X4, Lsl, 0),
+            and(X, X16, X16, X16, Asr, 63),
+            add(X, X4, X4, X16, Lsl, 0),
+            lsr_imm(X, BLOCKS, X4, small_log - log),
+        ]);
+        self.asm.cbz(X, false, BLOCKS, top);
+        // Neither range may reach the end of the guest space.
+        self.emit_all(&[
+            lsl_imm(X, X5, BLOCKS, small_log),
+            mov(W, DESTINATION, edi),
+            add(X, X16, DESTINATION, X5, Lsl, 0),
+        ]);
+        if copy {
+            self.emit_all(&[
+                mov(W, SOURCE, esi),
+                add(X, X6, SOURCE, X5, Lsl, 0),
+                orr(X, X16, X16, X6, Lsl, 0),
+            ]);
+        }
+        self.emit(lsr_imm(X, X16, X16, 32));
+        self.asm.cbz(X, true, X16, top);
+        if copy {
+            // An element may not read what an earlier one of its block
+            // wrote, also through another view of the page. SHORT is not
+            // zero for a distance that only small blocks can take.
+            let apart = self.asm.label();
+            self.emit_all(&[
+                sub(W, X16, DESTINATION, SOURCE, Lsl, 0),
+                and_imm(W, X16, X16, u64::from(PAGE - 1)),
+                movz(W, SHORT, 0, 0),
+            ]);
+            self.asm.cbz(W, false, X16, apart);
+            self.emit(lsr_imm(W, SHORT, X16, small_log));
+            self.asm.cbz(W, false, SHORT, top);
+            self.emit(lsr_imm(W, X16, X16, LARGE.trailing_zeros()));
+            self.asm.cbz(W, false, X16, apart);
+            self.emit(movz(W, SHORT, 0, 0));
+            self.asm.bind(apart);
+            self.emit(add(X, SOURCE, WINDOW, SOURCE, Lsl, 0));
+        } else {
+            self.emit(vdup(Arr::new(log, true), v(0), eax));
+        }
+        self.emit(add(X, DESTINATION, WINDOW, DESTINATION, Lsl, 0));
+        let [page, large, rest, small, next, cross, element] = [(); 7].map(|()| self.asm.label());
+        let advance = |t: &mut Self, bytes: u32| {
+            if copy {
+                t.emit(add_imm(W, esi, esi, bytes, false));
+            }
+            t.emit_all(&[
+                add_imm(W, edi, edi, bytes, false),
+                sub_imm(W, ecx, ecx, bytes >> log, false),
+                sub_imm(X, X9, X9, bytes >> log, false),
+            ]);
+        };
+        self.asm.bind(page);
+        self.emit_all(&[
+            // The blocks left that end in this page.
+            and_imm(X, HERE, DESTINATION, u64::from(PAGE - 1)),
+            movz(X, X16, PAGE as u16, 0),
+            sub(X, HERE, X16, HERE, Lsl, 0),
+            lsr_imm(X, HERE, HERE, small_log),
+            sub(X, X16, BLOCKS, HERE, Lsl, 0),
+            and(X, X16, X16, X16, Asr, 63),
+            add(X, HERE, HERE, X16, Lsl, 0),
+        ]);
+        self.asm.cbz(X, false, HERE, cross);
+        self.emit_all(&[
+            sub(X, BLOCKS, BLOCKS, HERE, Lsl, 0),
+            sub_imm(X, HERE, HERE, LARGE / SMALL, false),
+        ]);
+        self.asm.tbz(true, HERE, 63, rest);
+        if copy {
+            self.asm.cbz(W, true, SHORT, rest);
+        }
+        self.asm.bind(large);
+        if copy {
+            self.site_with_refund(refund);
+            self.emit(vtransfer_four_post(false, v(0), SOURCE));
+            self.site_with_refund(refund);
+            self.emit(vtransfer_four_post(true, v(0), DESTINATION));
+        } else {
+            let half = LARGE as i32 / 2;
+            for (index, offset) in [(Index::Post, 2 * half), (Index::Offset, -half)] {
+                self.site_with_refund(refund);
+                self.emit(stp_v(VSize::Q, index, v(0), v(0), DESTINATION, offset));
+            }
+        }
+        advance(self, LARGE);
+        self.emit(sub_imm(X, HERE, HERE, LARGE / SMALL, false));
+        self.asm.tbz(false, HERE, 63, large);
+        self.asm.bind(rest);
+        self.emit(add_imm(X, HERE, HERE, LARGE / SMALL, false));
+        self.asm.cbz(X, false, HERE, next);
+        self.asm.bind(small);
+        if copy {
+            self.site_with_refund(refund);
+            self.emit(vldr(VMem::Q, v(0), SOURCE, 0));
+            self.emit(add_imm(X, SOURCE, SOURCE, SMALL, false));
+        }
+        self.site_with_refund(refund);
+        self.emit(vstr(VMem::Q, v(0), DESTINATION, 0));
+        self.emit(add_imm(X, DESTINATION, DESTINATION, SMALL, false));
+        advance(self, SMALL);
+        self.emit(sub_imm(X, HERE, HERE, 1, false));
+        self.asm.cbz(X, true, HERE, small);
+        self.asm.bind(next);
+        self.asm.cbz(X, true, BLOCKS, page);
+        self.asm.b(latch);
+        self.asm.bind(cross);
+        self.emit_all(&[
+            movz(W, HERE, (SMALL >> log) as u16, 0),
+            sub_imm(X, BLOCKS, BLOCKS, 1, false),
+            add_imm(X, DESTINATION, DESTINATION, SMALL, false),
+        ]);
+        if copy {
+            self.emit(add_imm(X, SOURCE, SOURCE, SMALL, false));
+        }
+        self.asm.bind(element);
+        let value = if copy { X6 } else { eax };
+        if copy {
+            self.site_with_refund(refund);
+            self.emit(Dir::Load.window(1 << log, value, WINDOW, esi));
+        }
+        self.site_with_refund(refund);
+        self.emit(Dir::Store.window(1 << log, value, WINDOW, edi));
+        advance(self, 1 << log);
+        self.emit(sub_imm(W, HERE, HERE, 1, false));
+        self.asm.cbz(W, true, HERE, element);
+        self.asm.b(next);
     }
 
     fn string_count_branch(&mut self, word: bool, count: Reg, label: Label) {

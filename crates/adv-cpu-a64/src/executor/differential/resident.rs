@@ -2972,12 +2972,298 @@ fn vector_conditional_loads_need_contiguous_qwords() {
     }
 }
 
+/// Maps one file, writable and coherent, at both addresses.
+#[cfg(native)]
+fn map_two_views(memory: &mut Memory, first: u32, second: u32) {
+    use adv_cpu_core::shared_memory::SharedAllocation;
+    use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("adv-two-views-{}-{id}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.set_len(HOST_PAGE as u64).unwrap();
+    for at in [first, second] {
+        let storage = SharedAllocation::map_file(file.as_fd(), 0, HOST_PAGE, true).unwrap();
+        memory
+            .map_shared_file(at, HOST_PAGE, storage, READ | WRITE, true)
+            .unwrap();
+    }
+}
+
+/// `rep movs` or `rep stos` of one width, between flags that must survive.
+fn repeat_image(copy: bool, width: u32, down: bool) -> Image {
+    Image::loop_body(|a, _, _| {
+        a.cmp(ebx, edx).unwrap();
+        if down {
+            a.std().unwrap();
+        }
+        match (copy, width) {
+            (true, 1) => a.rep().movsb(),
+            (true, 2) => a.rep().movsw(),
+            (true, _) => a.rep().movsd(),
+            (_, 1) => a.rep().stosb(),
+            (_, 2) => a.rep().stosw(),
+            _ => a.rep().stosd(),
+        }
+        .unwrap();
+        a.setb(bl).unwrap();
+        a.cld().unwrap();
+    })
+}
+
+fn repeat_state(count: u32, source: u32, output: u32) -> CpuState {
+    let mut cpu = initial(count);
+    cpu.regs[0] = 0xa1b2_c3d4;
+    cpu.regs[2] = 7;
+    cpu.regs[6] = source;
+    cpu.regs[7] = output;
+    cpu
+}
+
+// spec: A64-TR-10, A64-MEM-5
+#[test]
+fn repeated_moves_and_stores_match_at_every_length_distance_and_budget() {
+    let data = vector_data(0x57a5);
+    let check = |copy, width: u32, down, cpu: &CpuState, fuel: Option<u64>| {
+        let image = repeat_image(copy, width, down);
+        let context = format!(
+            "copy {copy} width {width} down {down} count {} from {:#x} to {:#x} fuel {fuel:?}",
+            cpu.regs[1], cpu.regs[6], cpu.regs[7]
+        );
+        let mut trial = Trial::new(&image, cpu, context, &[], |m| {
+            m.write(DATA, &data).unwrap();
+        });
+        if let Some(fuel) = fuel {
+            assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(20_000).0, RunOutcome::ReachedStop);
+    };
+    let middle = DATA + 0x800;
+    for copy in [false, true] {
+        for width in [1, 2, 4] {
+            for bytes in [0, 4, 28, 32, 36, 64, 68, 80, 128, 132, 200, 772] {
+                for odd in [0, 1] {
+                    let cpu = repeat_state(bytes / width + odd, DATA + 5, OUTPUT + 0xe83);
+                    check(copy, width, false, &cpu, None);
+                }
+            }
+            for fuel in [1, 3, 9, 17, 18, 40, 66, 67, 68, 130] {
+                let cpu = repeat_state(150, DATA + 5, OUTPUT + 0xe83);
+                check(copy, width, false, &cpu, Some(fuel));
+            }
+            let cpu = repeat_state(90, middle, OUTPUT + 0x800);
+            check(copy, width, true, &cpu, None);
+        }
+    }
+    // Overlaps on either side, and the same offset in another page.
+    for distance in [
+        0, 1, 4, 15, 16, 17, 31, 32, 48, 63, 64, 65, 128, 4032, 4033, 4096,
+    ] {
+        for (source, output) in [(middle, middle + distance), (middle + distance, middle)] {
+            for width in [1, 4] {
+                let cpu = repeat_state(500 / width, source, output);
+                check(true, width, false, &cpu, None);
+            }
+        }
+    }
+}
+
+// spec: A64-TR-10, A64-MEM-5
+#[test]
+fn repeated_moves_and_stores_stop_at_the_exact_faulting_element() {
+    let data = vector_data(0xfa11);
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    for (copy, store) in [(false, true), (true, true), (true, false)] {
+        for width in [1, 4] {
+            for ahead in [0, 1, 2, 15, 16, 24, 32, 63, 64, 65, 100, 200] {
+                let edge = boundary - ahead;
+                let (source, output) = if store { (DATA, edge) } else { (edge, OUTPUT) };
+                let cpu = repeat_state(400 / width, source, output);
+                let image = repeat_image(copy, width, false);
+                let context = format!("copy {copy} store {store} width {width} ahead {ahead}");
+                let mut trial = Trial::new(&image, &cpu, context, &[(SPECIAL, HOST_PAGE)], |m| {
+                    m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+                    m.map(boundary, HOST_PAGE, if store { READ } else { 0 })
+                        .unwrap();
+                    m.write(DATA, &data).unwrap();
+                    m.write(edge, &data[..ahead as usize]).unwrap();
+                });
+                let outcome = trial.live.run(trial.stop, 4096).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 4096).unwrap());
+                assert!(
+                    matches!(
+                        outcome,
+                        RunOutcome::WriteFault { .. } | RunOutcome::ReadFault { .. }
+                    ),
+                    "{outcome:?}"
+                );
+                trial.same_state();
+                assert_eq!(trial.live.state.fuel, trial.reference.state.fuel);
+                trial.same_position_and_memory(0, true);
+            }
+        }
+    }
+}
+
+/// The faulting block of an overlapping copy must still have its source.
+// spec: A64-TR-10, A64-MEM-5
+#[test]
+fn a_repeated_move_down_onto_its_source_faults_with_the_source_intact() {
+    let data = vector_data(0xd0e1);
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    for distance in [1, 8, 16, 33, 63, 64] {
+        for ahead in [16, 32, 40, 48, 96, 100] {
+            let output = boundary - ahead;
+            let cpu = repeat_state(300, output + distance, output);
+            let image = repeat_image(true, 1, false);
+            let context = format!("down by {distance}, fault after {ahead}");
+            let mut trial = Trial::new(&image, &cpu, context, &[(SPECIAL, HOST_PAGE)], |m| {
+                m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                m.write(output, &data[..600]).unwrap();
+                m.protect(boundary, HOST_PAGE, READ).unwrap();
+            });
+            let outcome = trial.live.run(trial.stop, 4096).unwrap();
+            assert_eq!(outcome, trial.reference.run(trial.stop, 4096).unwrap());
+            assert!(matches!(outcome, RunOutcome::WriteFault { .. }));
+            trial.same_state();
+            trial.same_position_and_memory(0, true);
+        }
+    }
+}
+
+/// An interrupt can land right after the interpreter's one element, so a
+/// block that faulted may not have written any further.
+// spec: A64-TR-10, A64-MEM-5
+#[test]
+fn a_faulting_repeat_writes_only_the_elements_it_counts() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    struct Interrupt(Arc<AtomicU32>);
+    impl adv_cpu_core::trap::ExecutionTrap for Interrupt {
+        fn required_redirect(&self, _: u32) -> Option<(u32, &[u8])> {
+            self.0
+                .fetch_or(adv_sync::pending::INTERRUPT, Ordering::Release);
+            None
+        }
+        fn call(&mut self, _: &mut CpuState, _: &mut Memory, _: u32) -> Result<bool, String> {
+            unreachable!()
+        }
+    }
+    let data = [0xd4; 256];
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    let far = OUTPUT + 0x100;
+    for (copy, store) in [(false, true), (true, true), (true, false)] {
+        for width in [1, 2, 4] {
+            for ahead in [1, 8, 16, 32, 40, 64, 72, 100, 200] {
+                let edge = boundary - ahead;
+                let (source, output) = if store { (DATA, edge) } else { (edge, far) };
+                let mut cpu = repeat_state(256 / width, source, output);
+                cpu.regs[0] = 0xd4d4_d4d4;
+                let image = repeat_image(copy, width, false);
+                let context = format!("copy {copy} store {store} width {width} ahead {ahead}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+                    m.map(boundary, HOST_PAGE, if store { READ } else { 0 })
+                        .unwrap();
+                    m.write(DATA, &data).unwrap();
+                    if !store {
+                        m.write(edge, &data[..ahead as usize]).unwrap();
+                    }
+                });
+                let mut trap = Interrupt(Arc::new(AtomicU32::new(0)));
+                trial.live.set_host_interrupt_flag(trap.0.clone());
+                let outcome = trial
+                    .live
+                    .run_with_traps(trial.stop, 4096, &mut trap, false)
+                    .unwrap();
+                let counted = trial.live.state.regs[7] - output;
+                if !store && ahead == 32 {
+                    // The first block faults on its source.
+                    assert_eq!((outcome, counted), (RunOutcome::Interrupted, width));
+                }
+                let room = if store { ahead } else { 256 };
+                let written = trial.live.memory.read_data(output, room as usize).unwrap();
+                let written = written.iter().filter(|&&byte| byte == 0xd4).count();
+                assert_eq!(written, counted as usize, "{}", trial.context);
+            }
+        }
+    }
+}
+
+// spec: A64-TR-10
+#[test]
+fn repeats_stop_at_the_budget_and_wrap_at_the_end_of_the_space() {
+    let data = vector_data(0x4a11);
+    let last = 0u32.wrapping_sub(HOST_PAGE as u32);
+    for copy in [false, true] {
+        for width in [1, 2, 4] {
+            let image = repeat_image(copy, width, false);
+            for fuel in [18, 34, 65, 66, 67, 130] {
+                let cpu = repeat_state(u32::MAX, DATA + 5, OUTPUT + 0xe83);
+                let mut trial = Trial::new(&image, &cpu, "largest count", &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
+                trial.same_state();
+            }
+            // A wider element across the end would fault.
+            for before in [32, 64, 64 + width, 100] {
+                let edge = 0u32.wrapping_sub(before);
+                for (source, output) in [(DATA, edge), (edge, OUTPUT + 0x200)] {
+                    let cpu = repeat_state(200 / width, source, output);
+                    let context = format!("wrap copy {copy} width {width} before {before}");
+                    let extra = [(last, HOST_PAGE), (0, HOST_PAGE)];
+                    let mut trial =
+                        Trial::new_window(0, 1 << 32, &image, &cpu, context, &extra, |m| {
+                            for (at, len) in extra {
+                                m.map(at, len, READ | WRITE).unwrap();
+                            }
+                            m.write(DATA, &data).unwrap();
+                            m.write(last + 0x2000, &data[..0x1000]).unwrap();
+                        });
+                    assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-TR-10, A64-MEM-13
+#[cfg(native)]
+#[test]
+fn repeated_moves_between_two_views_of_a_file_keep_element_order() {
+    let second = SPECIAL + HOST_PAGE as u32 * 6;
+    let data = vector_data(0x2f11);
+    for distance in [0, 1, 4, 15, 16, 33, 63, 64, 100, 4095] {
+        for swap in [false, true] {
+            let (mut source, mut output) = (SPECIAL + 64, second + 64 + distance);
+            if swap {
+                std::mem::swap(&mut source, &mut output);
+            }
+            let cpu = repeat_state(500, source, output);
+            let image = repeat_image(true, 1, false);
+            let context = format!("views {distance} apart, swapped {swap}");
+            let mut trial = Trial::new(&image, &cpu, context, &[(SPECIAL, HOST_PAGE)], |m| {
+                map_two_views(m, SPECIAL, second);
+                m.write(SPECIAL, &data).unwrap();
+            });
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+    }
+}
+
 // spec: A64-OPT-5, A64-MEM-13
 #[cfg(native)]
 #[test]
 fn a_load_never_passes_a_store_through_another_view_of_its_file() {
-    use adv_cpu_core::shared_memory::SharedAllocation;
-    use std::os::fd::AsFd;
     let second = SPECIAL + HOST_PAGE as u32 * 6;
     let view = |form: usize| {
         Image::loop_body(|a, head, _| {
@@ -3017,24 +3303,7 @@ fn a_load_never_passes_a_store_through_another_view_of_its_file() {
             format!("shared view {form}"),
             &[(SPECIAL, HOST_PAGE)],
             |m| {
-                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let path =
-                    std::env::temp_dir().join(format!("adv-two-views-{}-{id}", std::process::id()));
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .open(&path)
-                    .unwrap();
-                std::fs::remove_file(path).unwrap();
-                file.set_len(HOST_PAGE as u64).unwrap();
-                for at in [SPECIAL, second] {
-                    let storage =
-                        SharedAllocation::map_file(file.as_fd(), 0, HOST_PAGE, true).unwrap();
-                    m.map_shared_file(at, HOST_PAGE, storage, READ | WRITE, true)
-                        .unwrap();
-                }
+                map_two_views(m, SPECIAL, second);
             },
         );
         assert!(trial.try_install_at(cpu));
