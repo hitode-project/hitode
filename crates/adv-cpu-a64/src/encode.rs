@@ -1383,6 +1383,11 @@ pub const fn umaxv(rd: VReg, rn: VReg) -> u32 {
     0x6EB0_A800 | rn.number() << 5 | rd.number()
 }
 
+/// `uaddlv <v>d, vn.<t>`: the sum of all lanes, in one twice as wide.
+pub const fn uaddlv(arr: Arr, rd: VReg, rn: VReg) -> u32 {
+    0x2E30_3800 | arr.q() | arr.log2() << 22 | rn.number() << 5 | rd.number()
+}
+
 /// `<op> sd, sn, sm`: the scalar single-precision form.
 pub const fn sfloat(op: Float, rd: VReg, rn: VReg, rm: VReg) -> u32 {
     let opcode = match op {
@@ -1948,6 +1953,9 @@ mod tests {
             (fcvt_int_mode(W, 2, r(0), v(1)), "fcvtps w0, d1"),
             (msr_fpsr(Reg::ZR), "msr fpsr, xzr"),
             (umaxv(v(0), v(0)), "umaxv s0, v0.4s"),
+            (uaddlv(Arr::B16, v(28), v(17)), "uaddlv h28, v17.16b"),
+            (uaddlv(Arr::H8, v(28), v(17)), "uaddlv s28, v17.8h"),
+            (uaddlv(Arr::S4, v(28), v(17)), "uaddlv d28, v17.4s"),
             (vfromint(v(0), v(1)), "scvtf v0.4s, v1.4s"),
             (vwiden(v(0), v(1)), "fcvtl v0.2d, v1.2s"),
             (vext(v(0), v(1), v(2), 3), "ext v0.16b, v1.16b, v2.16b, #3"),

@@ -209,6 +209,9 @@ dac01231	clz x17, x17
 d53b4431	mrs x17, fpsr
 d51b443f	msr fpsr, xzr
 6eb0a800	umaxv s0, v0.4s
+6e303a3c	uaddlv h28, v17.16b
+6e703a3c	uaddlv s28, v17.8h
+6eb03a3c	uaddlv d28, v17.4s
 0e21a820	fcvtns v0.2s, v1.2s
 0ea1b820	fcvtzs v0.2s, v1.2s
 4ea1b820	fcvtzs v0.4s, v1.4s

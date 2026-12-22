@@ -132,6 +132,12 @@ impl Stream {
     pub fn write(self) -> bool {
         matches!(self.access, Access::Store(_))
     }
+
+    /// Whether both store to one place.
+    fn shares_place(self, store: Self) -> bool {
+        self.write()
+            && (self.addr, self.stride, self.width) == (store.addr, store.stride, store.width)
+    }
 }
 
 /// The blocks are in topological order inside the iteration.
@@ -636,13 +642,26 @@ pub(super) trait BatchBody {
     fn is_float(&self) -> bool {
         false
     }
+    /// The blocks that make an iteration one of those that store.
+    fn through(&self) -> &[Block] {
+        &[]
+    }
+    /// Whether its cost or that of a case can exceed the scalar loop's.
+    fn priced(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Plan {
     pub name: &'static str,
     pub lanes: u8,
     pub inputs: Vec<Value>,
-    pub conditional: bool,
+    /// Whether a batch is a pair of arms, whose reads all precede their
+    /// stores.
+    pub arm_pairs: bool,
+    /// Every store to this one's place is on a path that excludes the others
+    /// and does not read the place later.
+    pub exclusive: Option<Stream>,
     pub body: Box<dyn BatchBody>,
 }
 
@@ -674,7 +693,8 @@ pub(super) struct Batch {
 
 impl Batch {
     pub fn priced(&self) -> bool {
-        self.plan.conditional
+        self.plan.arm_pairs
+            || self.plan.body.priced()
             || self.loop_.trip.sign
             || self.loop_.streams.iter().any(|s| s.stride == 0)
     }
@@ -692,19 +712,17 @@ impl Batch {
 
     fn new(func: &Func, loop_: Loop, plan: Plan) -> Option<Self> {
         let mut groups = loop_.groups();
-        if plan.conditional {
-            let mut stores = Vec::new();
+        if plan.arm_pairs {
             groups.retain(|group| {
-                let stream = group[0].1;
-                if !stream.write() {
-                    return !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some());
-                }
-                let range = (stream.addr, stream.stride, stream.width);
-                if stores.contains(&range) {
-                    return false;
-                }
-                stores.push(range);
-                true
+                group[0].1.write() || !group.iter().all(|&(_, s)| loop_.covering_read(s).is_some())
+            });
+        }
+        if let Some(store) = plan.exclusive {
+            // The last store in order follows every read of the paths.
+            let last = loop_.streams.iter().rposition(|s| s.shares_place(store));
+            groups.retain(|group| {
+                let (at, s) = group[0];
+                !s.shares_place(store) || Some(at) == last
             });
         }
         let backwards = groups
@@ -741,7 +759,7 @@ impl Batch {
                 } else {
                     (group, other)
                 };
-                let in_place = plan.conditional
+                let in_place = plan.arm_pairs
                     && !reads[0].1.write()
                     && reads[0].1.stride != 0
                     && spans[a].step == spans[b].step
