@@ -15,6 +15,7 @@ use crate::translate::opt::computation::Proof;
 
 mod cells;
 pub(crate) mod facts;
+mod frame;
 use facts::{Facts, Local, ProofLocal};
 use integer::part;
 mod integer;
@@ -25,6 +26,8 @@ mod simd;
 #[cfg(test)]
 mod tests;
 mod x87;
+
+use frame::{Layout, frame_offset};
 
 pub(crate) struct Built {
     pub func: Func,
@@ -383,54 +386,6 @@ fn assume(unit: &Unit, at: &CpuState, pending_wait: bool) -> Result<(CpuState, A
     Ok((forced, assumed))
 }
 
-/// No frame byte is a value.
-fn frameless(unit: &Unit) -> Layout {
-    (
-        vec![[None; 8]; unit.trace.insts.len()],
-        Vec::new(),
-        BTreeMap::new(),
-        false,
-    )
-}
-
-/// The frame bytes that can be values, with EBP as another name for ESP where
-/// the entry can check that.
-fn frame_layout(
-    unit: &Unit,
-    at: &CpuState,
-    assumed: &mut Assumed,
-    accesses: Option<&[Option<Vec<facts::Access>>]>,
-) -> Result<Layout, Reject> {
-    let resident = accesses.is_some();
-    let ebp = at.regs[EBP as usize].wrapping_sub(at.regs[ESP as usize]);
-    let ebp = (ebp <= 64 * 1024
-        && accesses.is_some_and(|uses| {
-            uses.iter()
-                .flatten()
-                .flatten()
-                .any(|a| a.mem.base == Some(EBP))
-        }))
-    .then_some(ebp as i32);
-    if accesses.is_some_and(|uses| uses.iter().any(Option::is_none)) {
-        return Ok(frameless(unit));
-    }
-    let analyze = |ebp| layout(unit, assumed.esp_low.unwrap_or(0), ebp, resident);
-    Ok(match analyze(ebp) {
-        Ok(layout) => {
-            assumed.ebp = (!layout.2.is_empty()).then_some(ebp).flatten();
-            layout
-        }
-        Err(Reject::Stack(_)) if resident => {
-            if ebp.is_some() {
-                analyze(None).unwrap_or_else(|_| frameless(unit))
-            } else {
-                frameless(unit)
-            }
-        }
-        Err(reason) => return Err(reason),
-    })
-}
-
 /// The instructions that lead to each instruction.
 fn arrivals(unit: &Unit) -> Vec<Vec<usize>> {
     let mut arrivals = vec![Vec::new(); unit.trace.len()];
@@ -608,12 +563,21 @@ fn build_trace(
     let insts = &unit.trace.insts;
     let (at, mut assumed) = assume(unit, at, pending_wait)?;
     let at = &at;
-    let accesses = resident.map(|_| facts::accesses(unit, facts));
+    let uses = facts::uses(unit, facts);
+    let accesses: Option<Vec<Option<Vec<_>>>> = resident.map(|_| {
+        let memory = |uses: &Vec<facts::Use>| uses.iter().filter_map(facts::Use::memory).collect();
+        uses.iter().map(|uses| uses.as_ref().map(memory)).collect()
+    });
     let no_frame = scope_access.is_some() || resident.is_some_and(|r| (r.refused)(u32::MAX));
-    let (offsets, frame, cells, escaped) = if no_frame {
-        frameless(unit)
+    let Layout {
+        offsets,
+        frame,
+        cells,
+        escaped,
+    } = if no_frame {
+        Layout::none(unit)
     } else {
-        frame_layout(unit, at, &mut assumed, accesses.as_deref())?
+        Layout::new(unit, &uses, at, &mut assumed, resident.is_some())?
     };
     let non_frame_store = |i: usize| {
         accesses.as_ref().is_some_and(|uses| {
@@ -662,7 +626,7 @@ fn build_trace(
         // values the next iteration will overwrite belong to that checkpoint.
         complete.push(true);
     }
-    let first = model::analyze(unit, at, &offsets, &[], write_through)?;
+    let first = model::analyze(unit, &uses, at, &offsets, &[], write_through)?;
     let live = live::analyze(unit, facts, &offsets, &frame, &first.models, &complete);
     let plan = cells::Cells {
         cells: &cells,
@@ -673,7 +637,14 @@ fn build_trace(
         models,
         reachable: model_reachable,
         branch: model_branch,
-    } = model::analyze(unit, at, &offsets, &plan.kept(&carried), write_through)?;
+    } = model::analyze(
+        unit,
+        &uses,
+        at,
+        &offsets,
+        &plan.kept(&carried),
+        write_through,
+    )?;
     let held = plan.held(unit, &live, &carried, &models);
     let local = Local {
         models: &models,
@@ -1399,423 +1370,6 @@ fn half(mem: Mem) -> Mem {
         disp: mem.disp.wrapping_add(8),
         ..mem
     }
-}
-
-fn frame_offset(mem: Mem, offsets: &[Option<i32>; 8]) -> Option<i32> {
-    if mem.fs || mem.address_bits != 32 || mem.index.is_some() {
-        return None;
-    }
-    Some(offsets[mem.base? as usize]?.wrapping_add(mem.disp as i32))
-}
-
-/// Register frame offsets at each instruction, the frame bytes accessed, and
-/// the cells their accesses cut them into.
-type Layout = (Vec<Offsets>, Vec<i32>, BTreeMap<i32, u8>, bool);
-
-fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<Layout, Reject> {
-    use crate::translate::front::forms::Integer;
-    use decode::Op as D;
-
-    let trace = &unit.trace;
-    let mut offsets = vec![None; trace.len()];
-    let mut entry = [None; 8];
-    entry[ESP as usize] = Some(0);
-    entry[EBP as usize] = ebp;
-    offsets[0] = Some(entry);
-    let mut slots = vec![BTreeMap::<i32, i32>::new(); trace.len()];
-    let mut work = vec![0];
-    let mut frame = std::collections::BTreeSet::new();
-    let mut cuts = std::collections::BTreeSet::new();
-    let mut escaped = false;
-    while let Some(i) = work.pop() {
-        let mut regs = offsets[i].unwrap();
-        let mut saved = slots[i].clone();
-        let inst = trace.insts[i];
-        let stack_mem = |offset: i32| Mem {
-            base: Some(ESP),
-            index: None,
-            scale: 1,
-            address_bits: 32,
-            disp: offset as u32,
-            fs: false,
-        };
-        let mut outside_layout = false;
-        let mut access = |mem, width| {
-            if let Some(start) = frame_offset(mem, &regs) {
-                if let Some(end) = start.checked_add(i32::from(width)) {
-                    frame.extend(start..end);
-                    cuts.extend([start, end]);
-                    // Cells are at most eight bytes: a vector splits in halves.
-                    if width == 16 {
-                        cuts.insert(start + 8);
-                    }
-                } else {
-                    outside_layout = true;
-                }
-            }
-        };
-        match inst.op {
-            decode::Op::Mov(dst, src) | decode::Op::Alu(_, dst, src) => {
-                for s in [dst, src] {
-                    if let Src::Mem(mem) = s {
-                        access(mem, 4);
-                    }
-                }
-            }
-            decode::Op::Narrow(_, width, dst, src) => {
-                for p in [dst, src] {
-                    if let Part::Mem(mem) = p {
-                        access(mem, width);
-                    }
-                }
-            }
-            decode::Op::Push(src) => {
-                if let Src::Mem(mem) = src {
-                    access(mem, 4);
-                }
-                access(stack_mem(-4), 4);
-            }
-            decode::Op::Call(_) => access(stack_mem(-4), 4),
-            decode::Op::Pop(_) | decode::Op::Ret(_) => access(stack_mem(0), 4),
-            decode::Op::Leave => access(
-                Mem {
-                    base: Some(EBP),
-                    ..stack_mem(0)
-                },
-                4,
-            ),
-            decode::Op::X87(x) => {
-                if let Some(mem) = x.mem {
-                    use adv_cpu_core::floating::fast::{Fast, Source};
-                    let width = match x.fast {
-                        Fast::Load(Source::F64)
-                        | Fast::Arith {
-                            source: Source::F64,
-                            ..
-                        }
-                        | Fast::Compare {
-                            source: Source::F64,
-                            ..
-                        } => 8,
-                        Fast::Store { width, .. } => width,
-                        Fast::LoadControl | Fast::StoreControl | Fast::StoreStatus => 2,
-                        _ => 4,
-                    };
-                    access(mem, width);
-                }
-            }
-            decode::Op::Fild64(mem, ..) => access(mem, 8),
-            decode::Op::Simd(s) if s.memory() => access(s.mem, s.width),
-            D::Integer(
-                Integer::Divide(Src::Mem(mem), ..)
-                | Integer::Multiply(Src::Mem(mem), _)
-                | Integer::TestBit(Src::Mem(mem), _),
-            )
-            | D::Cmov(_, _, Src::Mem(mem)) => access(mem, 4),
-            D::Integer(
-                Integer::Cmov(_, _, Part::Mem(mem), width)
-                | Integer::Extend(_, Part::Mem(mem), width, ..),
-            ) => access(mem, width),
-            D::Integer(Integer::Set(_, Part::Mem(mem))) => access(mem, 1),
-            decode::Op::Parts(p) => {
-                if let Some(mem) = p.memory() {
-                    access(mem, p.width);
-                }
-            }
-            decode::Op::Extend(_, decode::Narrow8or16::Mem(mem, word), _) => {
-                access(mem, if word { 2 } else { 1 })
-            }
-            decode::Op::Imul(_, Src::Mem(mem), _)
-            | decode::Op::Carry(_, _, Src::Mem(mem))
-            | decode::Op::Shift(_, Src::Mem(mem), _)
-            | decode::Op::StepMemory(_, mem) => access(mem, 4),
-            decode::Op::NarrowStep(_, width, Part::Mem(mem)) => access(mem, width),
-            decode::Op::Lea(..)
-            | decode::Op::Jcc(..)
-            | decode::Op::Jmp(..)
-            | decode::Op::Nop
-            | decode::Op::Cdq => {}
-            _ => {}
-        }
-        if outside_layout {
-            return Err(Reject::Stack(i));
-        }
-        let mut escape = |value| {
-            if !resident {
-                Err(Reject::Escape(i))
-            } else {
-                escaped = true;
-                Ok(value)
-            }
-        };
-        match inst.op {
-            decode::Op::Mov(Src::Reg(dst), Src::Reg(src)) => {
-                regs[dst as usize] = if regs[src as usize].is_some() && ![ESP, EBP].contains(&dst) {
-                    escape(None)?
-                } else {
-                    regs[src as usize]
-                };
-            }
-            decode::Op::Mov(Src::Reg(dst), Src::Mem(mem)) => {
-                let value = frame_offset(mem, &regs).and_then(|p| saved.get(&p).copied());
-                regs[dst as usize] = if value.is_some() && ![ESP, EBP].contains(&dst) {
-                    escape(None)?
-                } else {
-                    value
-                };
-            }
-            decode::Op::Mov(Src::Reg(dst), _) => regs[dst as usize] = None,
-            decode::Op::Mov(Src::Mem(mem), src) => {
-                let offset = frame_offset(mem, &regs);
-                let value = if let Src::Reg(r) = src {
-                    regs[r as usize]
-                } else {
-                    None
-                };
-                if value.is_some() && offset.is_none() {
-                    escape(None)?;
-                }
-                if let Some(p) = offset {
-                    saved.retain(|&s, _| s + 4 <= p || p + 4 <= s);
-                    if let Some(v) = value {
-                        saved.insert(p, v);
-                    }
-                }
-            }
-            decode::Op::Lea(dst, mem) => {
-                let offset = frame_offset(mem, &regs);
-                regs[dst as usize] = if offset.is_some() && ![ESP, EBP].contains(&dst) {
-                    escape(None)?
-                } else {
-                    offset
-                };
-            }
-            decode::Op::Alu(op, Src::Reg(dst), Src::Imm(n)) if regs[dst as usize].is_some() => {
-                use decode::Alu::*;
-                let offset = regs[dst as usize].unwrap();
-                regs[dst as usize] = match op {
-                    Add => Some(offset.wrapping_add(n as i32)),
-                    Sub => Some(offset.wrapping_sub(n as i32)),
-                    And if dst == ESP
-                        && n.wrapping_neg().is_power_of_two()
-                        && n.wrapping_neg() <= 16 =>
-                    {
-                        let before = i32::from(esp_low).wrapping_add(offset);
-                        Some((before & n as i32).wrapping_sub(i32::from(esp_low)))
-                    }
-                    Cmp | Test => Some(offset),
-                    _ => return Err(Reject::Stack(i)),
-                };
-            }
-            decode::Op::Push(src) => {
-                let p = regs[ESP as usize].ok_or(Reject::Stack(i))?.wrapping_sub(4);
-                saved.retain(|&s, _| s + 4 <= p || p + 4 <= s);
-                if let Src::Reg(r) = src
-                    && let Some(v) = regs[r as usize]
-                {
-                    saved.insert(p, v);
-                }
-                regs[ESP as usize] = Some(p);
-            }
-            decode::Op::Call(_) => {
-                let p = regs[ESP as usize].ok_or(Reject::Stack(i))?.wrapping_sub(4);
-                saved.remove(&p);
-                regs[ESP as usize] = Some(p);
-            }
-            decode::Op::Pop(dst) => {
-                let p = regs[ESP as usize].ok_or(Reject::Stack(i))?;
-                let value = saved.get(&p).copied();
-                regs[ESP as usize] = Some(p.wrapping_add(4));
-                regs[dst as usize] = if value.is_some() && ![ESP, EBP].contains(&dst) {
-                    escape(None)?
-                } else {
-                    value
-                };
-            }
-            decode::Op::Ret(n) => {
-                regs[ESP as usize] = Some(
-                    regs[ESP as usize]
-                        .ok_or(Reject::Stack(i))?
-                        .wrapping_add(4 + i32::from(n)),
-                )
-            }
-            decode::Op::Leave => {
-                let p = regs[EBP as usize].ok_or(Reject::Stack(i))?;
-                regs[ESP as usize] = Some(p.wrapping_add(4));
-                regs[EBP as usize] = saved.get(&p).copied();
-            }
-            decode::Op::Alu(op, Src::Reg(dst), _)
-                if !matches!(op, decode::Alu::Cmp | decode::Alu::Test) =>
-            {
-                regs[dst as usize] = None
-            }
-            decode::Op::Step(up, dst) => {
-                regs[dst as usize] = regs[dst as usize].map(|p| {
-                    if up {
-                        p.wrapping_add(1)
-                    } else {
-                        p.wrapping_sub(1)
-                    }
-                });
-            }
-            decode::Op::Neg(dst)
-            | decode::Op::Not(dst)
-            | decode::Op::Imul(dst, ..)
-            | decode::Op::Extend(dst, ..)
-            | decode::Op::Carry(_, dst, _) => regs[dst as usize] = None,
-            D::Shift(_, Src::Reg(dst), _)
-            | D::Cmov(_, dst, _)
-            | D::Integer(Integer::Bswap(dst)) => regs[dst as usize] = None,
-            D::Integer(Integer::Multiply(..)) => {
-                regs[0] = None;
-                regs[2] = None;
-            }
-            D::Setcc(_, dst) => regs[(dst % 4) as usize] = None,
-            D::Integer(Integer::Set(_, Part::Reg(dst))) => regs[(dst % 4) as usize] = None,
-            D::Integer(
-                Integer::Cmov(_, Part::Reg(dst), _, _)
-                | Integer::Extend(Part::Reg(dst), ..)
-                | Integer::NarrowShift(_, dst, _, _),
-            ) => regs[dst as usize] = None,
-            D::Parts(p)
-                if matches!(
-                    p.kind,
-                    crate::translate::front::tags::Mnemonic::Adc
-                        | crate::translate::front::tags::Mnemonic::Sbb
-                ) =>
-            {
-                if let Part::Reg(dst) = p.dst {
-                    let dst = if p.width == 1 { dst % 4 } else { dst };
-                    regs[dst as usize] = None;
-                }
-            }
-            decode::Op::NarrowStep(_, width, Part::Reg(dst)) if resident => {
-                let dst = if width == 1 && dst >= 4 { dst - 4 } else { dst };
-                regs[dst as usize] = None;
-            }
-            decode::Op::Narrow(alu, width, dst, _)
-                if !matches!(alu, Some(decode::Alu::Cmp | decode::Alu::Test)) =>
-            {
-                match dst {
-                    Part::Reg(r) => {
-                        let r = if width == 1 && r >= 4 { r - 4 } else { r };
-                        regs[r as usize] = None;
-                    }
-                    Part::Mem(mem) => {
-                        if let Some(p) = frame_offset(mem, &regs) {
-                            saved.retain(|&s, _| s + 4 <= p || p + i32::from(width) <= s);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            decode::Op::X87(x)
-                if x.fast == adv_cpu_core::floating::fast::Fast::StoreStatus && x.mem.is_none() =>
-            {
-                regs[0] = None;
-            }
-            _ => {}
-        }
-        let overwritten = match inst.op {
-            decode::Op::X87(x) => {
-                use adv_cpu_core::floating::fast::Fast;
-                match x.fast {
-                    Fast::Store { width, .. } => x.mem.map(|m| (m, width)),
-                    Fast::StoreControl | Fast::StoreStatus => x.mem.map(|m| (m, 2)),
-                    _ => None,
-                }
-            }
-            decode::Op::Simd(s) if s.dst == crate::translate::front::forms::Loc::Mem => {
-                Some((s.mem, s.width))
-            }
-            decode::Op::Alu(op, Src::Mem(mem), _)
-                if !matches!(op, decode::Alu::Cmp | decode::Alu::Test) =>
-            {
-                Some((mem, 4))
-            }
-            decode::Op::StepMemory(_, mem) => Some((mem, 4)),
-            D::NarrowStep(_, width, Part::Mem(mem)) => Some((mem, width)),
-            D::Shift(_, Src::Mem(mem), _) => Some((mem, 4)),
-            D::Integer(Integer::Set(_, Part::Mem(mem))) => Some((mem, 1)),
-            D::Parts(p)
-                if matches!(
-                    p.kind,
-                    crate::translate::front::tags::Mnemonic::Adc
-                        | crate::translate::front::tags::Mnemonic::Sbb
-                ) =>
-            {
-                match p.dst {
-                    Part::Mem(mem) => Some((mem, p.width)),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        if let Some((mem, width)) = overwritten
-            && let Some(p) = frame_offset(mem, &offsets[i].unwrap())
-        {
-            saved.retain(|&s, _| s + 4 <= p || p + i32::from(width) <= s);
-        }
-        if let decode::Op::Simd(s) = inst.op
-            && let crate::translate::front::forms::Loc::Gpr(r) = s.dst
-        {
-            regs[r as usize] = None;
-        }
-        if regs[ESP as usize].is_none() {
-            return Err(Reject::Stack(i));
-        }
-        let fall = match inst.next {
-            Next::Fall => Some(Edge::Internal(i + 1)),
-            Next::Edge(e) => Some(e),
-            Next::Dynamic => None,
-        };
-        for edge in [fall, inst.taken].into_iter().flatten() {
-            let Edge::Internal(to) = edge else {
-                continue;
-            };
-            if let Some(old) = offsets[to] {
-                if old != regs {
-                    return Err(Reject::Stack(to));
-                }
-                let before = slots[to].clone();
-                slots[to].retain(|p, v| saved.get(p) == Some(v));
-                if slots[to] != before {
-                    work.push(to);
-                }
-            } else {
-                offsets[to] = Some(regs);
-                slots[to] = saved.clone();
-                work.push(to);
-            }
-        }
-    }
-    if let Some((&lo, &hi)) = frame.first().zip(frame.last())
-        && hi.checked_sub(lo).is_none()
-    {
-        return Err(Reject::Stack(0));
-    }
-    // A cell runs from a cut or a gap to the next one.
-    let mut cells = BTreeMap::new();
-    let mut open: Option<i32> = None;
-    for &p in &frame {
-        if let Some(start) = open
-            && (cuts.contains(&p) || !frame.contains(&p.wrapping_sub(1)))
-        {
-            cells.insert(start, (p - start) as u8);
-            open = None;
-        }
-        open.get_or_insert(p);
-        if !frame.contains(&(p + 1)) {
-            let start = open.take().unwrap();
-            cells.insert(start, (p + 1 - start) as u8);
-        }
-    }
-    Ok((
-        offsets.into_iter().map(|r| r.unwrap_or(entry)).collect(),
-        frame.into_iter().collect(),
-        cells,
-        escaped,
-    ))
 }
 
 fn metadata_live(unit: &Unit, start: usize) -> bool {
