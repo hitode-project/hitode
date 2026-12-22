@@ -309,7 +309,8 @@ fn load_cloud_secrets_unlocked(data_dir: &Path) -> CloudSecrets {
     CloudSecrets::default()
 }
 
-fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
+/// Replaces a file only this app may read.
+pub(crate) fn write_private_json(path: &Path, secrets: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -514,7 +515,7 @@ pub fn configure_cloud(
             None
         },
     };
-    write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
@@ -789,7 +790,7 @@ pub fn import_cloud_bundle(
     };
 
     let _guard = lock_cloud_state();
-    write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
@@ -819,7 +820,10 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-fn validate_endpoint_url(raw: &str, allow_insecure_http: bool) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_endpoint_url(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("server URL cannot be empty".into());
@@ -2019,7 +2023,7 @@ fn unescape_xml_basic(s: &str) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

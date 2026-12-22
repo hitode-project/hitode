@@ -31,6 +31,8 @@ mod menu;
 #[cfg(mobile)]
 mod mobile_view;
 #[cfg(not(windows))]
+mod network;
+#[cfg(not(windows))]
 pub mod overlay;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod play;
@@ -165,6 +167,7 @@ pub fn run() {
     #[cfg(not(windows))]
     let builder = builder
         .manage(overlay::OverlayState::default())
+        .manage(network::Network::default())
         .manage(sync_lan::LanRuntime::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());
@@ -260,6 +263,17 @@ pub fn run() {
                 game::game_lock_ctrl,
                 game::game_mouse_button,
                 game::game_wheel,
+                network::network_servers,
+                network::network_save_server,
+                network::network_remove_server,
+                network::network_browse,
+                network::network_add,
+                network::network_cancel,
+                network::network_games,
+                network::network_free,
+                network::network_download,
+                network::network_set_limit,
+                network::network_waiting,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
                 game_storage::cover_orphans,
@@ -437,6 +451,17 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -578,6 +603,17 @@ pub fn run() {
         library::library_delete_record,
         haptics::haptic_tick,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -732,6 +768,17 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,

@@ -402,6 +402,34 @@ Transfers in flight can exceed the limit by one run of blocks for each worker.
 **Rule**: A read whose bytes cannot be fetched MUST wait and retry, and MUST NOT fail or return other bytes. A server file that differs from the listed version MUST NOT supply bytes until the listing is refreshed. Closing the store MUST end every wait.
 **Verification**: Test
 
+### HOST-NET-5 Servers
+
+**Rule**: The launcher MUST read network games over SMB 2 or later and over WebDAV with ranged requests. A redirect MUST NOT take the account to another server. Unencrypted HTTP MUST need the player's consent.
+**Applies to**: Launcher
+**Verification**: Test
+
+A WebDAV server can redirect a read to a cloud drive's own servers. A server that ignores ranges supplies only files that fit into one read.
+
+### HOST-NET-6 Adding and starting
+
+**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
+**Applies to**: Launcher
+**Verification**: Test
+
+An incomplete copy cannot be exported.
+
+### HOST-NET-7 Shared limit
+
+**Rule**: All network games MUST share one storage limit. Starting a game MUST leave it at least half of the limit, taken first from the games played longest ago.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-NET-8 Server passwords
+
+**Rule**: Passwords MUST be stored apart from the server list and MUST NOT reach the front end, a log or a backup. A changed address, account or protocol MUST discard the stored password.
+**Applies to**: Launcher
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

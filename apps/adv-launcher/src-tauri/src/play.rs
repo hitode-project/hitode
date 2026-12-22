@@ -356,7 +356,16 @@ impl Playback {
                 });
             }
         }
-        let mut options = self.options(exe, data_dir.clone(), codepage)?;
+        let mut options = self.options(exe.clone(), data_dir.clone(), codepage)?;
+        #[cfg(not(windows))]
+        {
+            let (network, discs) = (app.clone(), self.discs.clone());
+            options.network = tauri::async_runtime::spawn_blocking(move || {
+                crate::network::attach(&network, &exe, &discs)
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+        }
         options.main_arguments = main_arguments;
         options.program = program.map(|path| adv_shell::Program {
             image: adv_shell::ProgramImage::Host(path),

@@ -1,0 +1,420 @@
+use super::*;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+
+/// What a test server saw: method, path and whether credentials came along.
+type Seen = Arc<Mutex<Vec<(String, String, bool)>>>;
+
+struct Server {
+    address: String,
+    seen: Seen,
+}
+
+fn serve(
+    answer: impl Fn(&str, &str, Option<(usize, usize)>, &mut TcpStream) + Send + 'static,
+) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}/dav", listener.local_addr().unwrap());
+    let seen = Seen::default();
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            let mut parts = request.split(' ');
+            let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let (mut length, mut range, mut account) = (0, None, false);
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let Some((name, value)) = line.trim().split_once(':') else {
+                    break;
+                };
+                let value = value.trim();
+                match name.to_ascii_lowercase().as_str() {
+                    "content-length" => length = value.parse().unwrap(),
+                    "authorization" => account = true,
+                    "range" => {
+                        let (from, to) = value["bytes=".len()..].split_once('-').unwrap();
+                        range = Some((from.parse().unwrap(), to.parse().unwrap()));
+                    }
+                    _ => {}
+                }
+            }
+            io::copy(&mut reader.take(length), &mut io::sink()).unwrap();
+            log.lock()
+                .unwrap()
+                .push((method.into(), path.into(), account));
+            answer(method, path, range, &mut stream);
+        }
+    });
+    Server { address, seen }
+}
+
+fn reply(stream: &mut TcpStream, status: &str, headers: &str, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
+}
+
+fn part(stream: &mut TcpStream, data: &[u8], (from, to): (usize, usize)) {
+    let range = format!("Content-Range: bytes {from}-{to}/{}\r\n", data.len());
+    reply(stream, "206 Partial Content", &range, &data[from..=to]);
+}
+
+fn version(size: u64, tag: &str) -> Version {
+    Version {
+        size,
+        modified: 0,
+        tag: tag.into(),
+    }
+}
+
+// spec: HOST-NET-5
+#[test]
+fn webdav_lists_direct_children_with_their_versions() {
+    let listing = r#"<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+<D:response><D:href>/dav/%E3%82%B2/</D:href><D:propstat><D:prop>
+ <D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+<D:response><D:href>http://nas.example/dav/%E3%82%B2/a%20&amp;%20b.xp3</D:href><D:propstat><D:prop>
+ <D:resourcetype/><D:getcontentlength>4294967297</D:getcontentlength>
+ <D:getlastmodified>Tue, 01 Dec 2026 00:00:10 GMT</D:getlastmodified>
+ <D:getetag>&quot;v&#49;&quot;</D:getetag></D:prop></D:propstat></D:response>
+<D:response><D:href>/dav/%E3%82%B2/save/</D:href><D:propstat><D:prop>
+ <D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat></D:response>
+<D:response><D:href>/dav/%E3%82%B2/save/deep.dat</D:href></D:response>
+<D:response><D:href>/dav/%E3%82%B2/..%2Fout</D:href></D:response>
+</D:multistatus>"#;
+    let server = serve(move |method, _, _, stream| {
+        assert_eq!(method, "PROPFIND");
+        let host = format!("http://{}/", stream.local_addr().unwrap());
+        let body = listing.replace("http://nas.example/", &host);
+        reply(stream, "207 Multi-Status", "", body.as_bytes());
+    });
+    let dav = webdav::WebDav::new(&server.address, "me", "secret", false).unwrap();
+    let children = dav.list("ゲ").unwrap();
+    let expected = [
+        Listed {
+            name: "a & b.xp3".into(),
+            directory: false,
+            version: Version {
+                size: 4_294_967_297,
+                modified: 1_796_083_210,
+                tag: "\"v1\"".into(),
+            },
+        },
+        Listed {
+            name: "save".into(),
+            directory: true,
+            version: Version::default(),
+        },
+    ];
+    assert_eq!(children, expected);
+    let seen = server.seen.lock().unwrap();
+    assert_eq!(*seen, [("PROPFIND".into(), "/dav/%E3%82%B2/".into(), true)]);
+}
+
+// spec: HOST-NET-5
+#[test]
+fn webdav_reads_ranges_and_keeps_the_password_from_other_servers() {
+    let data: Vec<u8> = (0..=255).cycle().take(5000).collect();
+    let bytes = data.clone();
+    let storage = serve(move |_, _, range, stream| part(stream, &bytes, range.unwrap()));
+    let target = storage.address.clone();
+    let server = serve(move |_, _, _, stream| {
+        reply(
+            stream,
+            "302 Found",
+            &format!("Location: {target}/signed\r\n"),
+            b"",
+        );
+    });
+    let dav = webdav::WebDav::new(&server.address, "me", "secret", true).unwrap();
+    let mut read = vec![0; 1000];
+    dav.read("a.xp3", &version(5000, "\"v1\""), 3000, &mut read)
+        .unwrap();
+    assert_eq!(read, data[3000..4000]);
+    assert!(server.seen.lock().unwrap()[0].2);
+    assert!(!storage.seen.lock().unwrap()[0].2);
+    // The file grew since it was listed.
+    let changed = dav.read("a.xp3", &version(4000, ""), 0, &mut read);
+    assert_eq!(changed, Err(Failure::Changed));
+    // Without consent an encrypted server cannot lead to an open one either.
+    let strict = webdav::WebDav::new(&server.address, "me", "secret", false).unwrap();
+    let refused = strict.read("a.xp3", &version(5000, ""), 0, &mut read);
+    assert!(matches!(refused, Err(Failure::Unreachable(_))));
+    assert_eq!(storage.seen.lock().unwrap().len(), 2);
+}
+
+// spec: HOST-NET-5
+#[test]
+fn webdav_recognizes_servers_without_ranges_and_other_answers() {
+    let server = serve(|_, path, range, stream| match path {
+        "/dav/whole" => reply(stream, "200 OK", "", &[7; 100]),
+        "/dav/tag" => {
+            let (from, to) = range.unwrap();
+            let headers = format!("Content-Range: bytes {from}-{to}/100\r\nETag: \"v2\"\r\n");
+            reply(stream, "206 Partial Content", &headers, &[7; 10]);
+        }
+        "/dav/busy" => reply(stream, "429 Too Many Requests", "", b""),
+        "/dav/locked" => reply(stream, "401 Unauthorized", "", b""),
+        _ => reply(stream, "404 Not Found", "", b""),
+    });
+    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    let mut ten = [0; 10];
+    let mut read = |path, tag| dav.read(path, &version(100, tag), 0, &mut ten);
+    assert_eq!(read("whole", ""), Err(Failure::Unsupported));
+    assert_eq!(read("tag", "\"v2\""), Ok(()));
+    assert_eq!(read("tag", "v2"), Ok(()));
+    assert_eq!(read("tag", "\"v1\""), Err(Failure::Changed));
+    assert_eq!(read("busy", ""), Err(Failure::Busy));
+    assert!(matches!(read("locked", ""), Err(Failure::Denied(_))));
+    assert_eq!(read("gone", ""), Err(Failure::Missing));
+    let mut all = [0; 100];
+    assert_eq!(dav.read("whole", &version(100, ""), 0, &mut all), Ok(()));
+    assert!(!server.seen.lock().unwrap().iter().any(|(_, _, sent)| *sent));
+}
+
+/// A server in memory, with a file's bytes derived from its path.
+struct Fake(Vec<(&'static str, u64)>);
+
+impl Remote for Fake {
+    fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
+        let mut children = BTreeMap::new();
+        for (file, size) in &self.0 {
+            let Some(rest) = file.strip_prefix(&format!("{path}/")) else {
+                continue;
+            };
+            let (name, directory) = match rest.split_once('/') {
+                Some((name, _)) => (name, true),
+                None => (rest, false),
+            };
+            let version = version(if directory { 0 } else { *size }, "");
+            children.insert(
+                name,
+                Listed {
+                    name: name.into(),
+                    directory,
+                    version,
+                },
+            );
+        }
+        Ok(children.into_values().collect())
+    }
+    fn read(&self, path: &str, _: &Version, at: u64, bytes: &mut [u8]) -> Result<(), Failure> {
+        let first = path.len() as u64 + at;
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = (first + i as u64) as u8;
+        }
+        Ok(())
+    }
+}
+
+fn home(name: &str) -> Home {
+    let root = std::env::temp_dir().join(format!("hitode-network-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("imports")).unwrap();
+    Home(root.canonicalize().unwrap())
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn add(home: &Home, game: &'static str) -> String {
+    let files = vec![
+        (game, 0),
+        ("vn/a/game.exe", 3000),
+        ("vn/a/data/voice.xp3", 8 * MIB),
+        ("vn/a/@eaDir/thumb", 10),
+        ("vn/b/game.exe", 3000),
+        ("vn/b/data/voice.xp3", 8 * MIB),
+    ];
+    let folder = create(
+        home,
+        "server",
+        game,
+        Arc::new(Fake(files)),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let id = folder.parent().unwrap().file_name().unwrap();
+    id.to_string_lossy().into_owned()
+}
+
+// spec: HOST-NET-6
+#[test]
+fn adding_a_game_takes_only_what_the_host_reads() {
+    let home = home("add");
+    let id = add(&home, "vn/a");
+    let folder = home.imports().join(&id).join("a");
+    let exe = fs::read(folder.join("game.exe")).unwrap();
+    assert_eq!(exe.len(), 3000);
+    assert_eq!(exe[0], "vn/a/game.exe".len() as u8);
+    use std::os::unix::fs::MetadataExt;
+    let voice = fs::metadata(folder.join("data/voice.xp3")).unwrap();
+    assert_eq!((voice.len(), voice.blocks()), (8 * MIB, 0));
+    assert!(!folder.join("@eaDir").exists());
+    let (found, origin) = copy_of(&home, &folder.join("game.exe")).unwrap().unwrap();
+    assert_eq!((found, origin.path.as_str()), (id, "vn/a"));
+    assert!(
+        copy_of(&home, Path::new("/elsewhere/game.exe"))
+            .unwrap()
+            .is_none()
+    );
+
+    let cancelled = AtomicBool::new(true);
+    let fake = Arc::new(Fake(vec![("vn/a/game.exe", 3000)]));
+    let stopped = create(&home, "server", "vn/a", fake, &cancelled, |_| {});
+    assert_eq!(stopped, Err("cancelled".into()));
+    assert_eq!(fs::read_dir(home.imports()).unwrap().count(), 1);
+    assert_eq!(home.games().unwrap().len(), 1);
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-7
+#[test]
+fn games_share_one_limit_and_the_oldest_gives_way() {
+    let home = home("limit");
+    let network = Network::default();
+    let ids = [add(&home, "vn/a"), add(&home, "vn/b")];
+    for (age, id) in ids.iter().enumerate() {
+        let mut origin = home.origin(id).unwrap().unwrap();
+        origin.last_used = age as u64;
+        home.save_origin(id, &origin).unwrap();
+        // The server is unknown here, so this fills the cache by hand.
+        let store = Store::open(
+            home.imports().join(id).join(&origin.folder),
+            home.dir().join(id).join("manifest"),
+            u64::MAX,
+            Box::new(Folder {
+                remote: Arc::new(Fake(Vec::new())),
+                path: origin.path,
+            }),
+        )
+        .unwrap();
+        let voice = home
+            .imports()
+            .join(id)
+            .join(&origin.folder)
+            .join("data/voice.xp3");
+        let file = store.of_path(&voice).unwrap();
+        let mut bytes = vec![0; 8 * MIB as usize];
+        store.read(&file, 0, &mut bytes).unwrap();
+        assert_eq!(store.evictable(), 8 * MIB);
+    }
+    let held = |id: &str| {
+        let origin = home.origin(id).unwrap().unwrap();
+        let store = network.open(&home, id, &origin, u64::MAX).unwrap();
+        store.evictable()
+    };
+    // A third game gets half of 20 MiB; the others keep the other half.
+    assert_eq!(network.make_room(&home, "third", 20 * MIB), Ok(10 * MIB));
+    assert_eq!(held(&ids[0]), 2 * MIB);
+    assert_eq!(held(&ids[1]), 8 * MIB);
+    // The game to play is not asked for room, and gets what others leave.
+    assert_eq!(network.make_room(&home, &ids[1], 20 * MIB), Ok(18 * MIB));
+    assert_eq!(held(&ids[1]), 8 * MIB);
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-8
+#[test]
+fn a_changed_server_loses_its_stored_password() {
+    let home = home("password");
+    let server = super::Server {
+        id: String::new(),
+        kind: Kind::WebDav,
+        name: String::new(),
+        address: "https://nas.example/dav".into(),
+        username: "me".into(),
+        allow_http: false,
+    };
+    let mut saved = save_server(&home, server, Some("secret".into())).unwrap();
+    assert_eq!(saved.name, saved.address);
+    let passwords = || home.passwords().unwrap();
+    assert_eq!(passwords()[&saved.id].as_str(), "secret");
+    saved.name = "NAS".into();
+    save_server(&home, saved.clone(), None).unwrap();
+    assert_eq!(passwords()[&saved.id].as_str(), "secret");
+    let config = fs::read_to_string(home.dir().join("config.json")).unwrap();
+    assert!(!config.contains("secret"));
+    saved.address = "https://other.example/dav".into();
+    save_server(&home, saved, None).unwrap();
+    assert!(passwords().is_empty());
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+/// Compares a server folder with a local copy of it:
+/// `HITODE_NETWORK_SERVER='smb|127.0.0.1:4450|user|password|share/folder'` and
+/// `HITODE_NETWORK_COPY=/path/to/folder`.
+#[test]
+#[ignore = "needs a server"]
+fn a_real_server_gives_the_same_bytes() {
+    let server = std::env::var("HITODE_NETWORK_SERVER").unwrap();
+    let copy = PathBuf::from(std::env::var("HITODE_NETWORK_COPY").unwrap());
+    let parts: Vec<_> = server.split('|').collect();
+    let [kind, address, username, password, path] = parts[..] else {
+        panic!("five fields");
+    };
+    let server = super::Server {
+        id: String::new(),
+        kind: if kind == "smb" {
+            Kind::Smb
+        } else {
+            Kind::WebDav
+        },
+        name: String::new(),
+        address: address.into(),
+        username: username.into(),
+        allow_http: true,
+    };
+    assert!(matches!(
+        server.connect("wrong").unwrap().list(path),
+        Err(Failure::Denied(_))
+    ));
+    let remote = server.connect(password).unwrap();
+    assert!(!remote.list("").unwrap().is_empty());
+    let missing = remote.read(&join(path, "missing"), &version(1, ""), 0, &mut [0]);
+    assert_eq!(missing, Err(Failure::Missing));
+    let mut files = 0;
+    for entry in walk(&*remote, path, |_| true).unwrap() {
+        let local = copy.join(&entry.path);
+        assert_eq!(local.is_dir(), entry.directory, "{}", entry.path);
+        if entry.directory || entry.version.size == 0 {
+            continue;
+        }
+        let expected = fs::read(local).unwrap();
+        assert_eq!(expected.len() as u64, entry.version.size);
+        // Four readers at once, as the store has.
+        std::thread::scope(|scope| {
+            for reader in 0..4 {
+                let (entry, expected, remote) = (&entry, &expected, &remote);
+                scope.spawn(move || {
+                    for (i, chunk) in expected.chunks(1 << 20).enumerate() {
+                        if i % 4 == reader {
+                            let mut bytes = vec![0; chunk.len()];
+                            let at = (i as u64) << 20;
+                            let path = join(path, &entry.path);
+                            remote.read(&path, &entry.version, at, &mut bytes).unwrap();
+                            assert!(bytes == chunk, "{path} at {at}");
+                        }
+                    }
+                });
+            }
+        });
+        files += 1;
+        let mut stale = entry.version.clone();
+        stale.size += 1;
+        let changed = remote.read(&join(path, &entry.path), &stale, 0, &mut [0]);
+        assert_eq!(changed, Err(Failure::Changed));
+    }
+    assert!(files > 0);
+}

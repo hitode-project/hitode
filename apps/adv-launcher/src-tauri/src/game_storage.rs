@@ -256,7 +256,7 @@ pub(crate) fn exclude_from_backup(path: &Path) {
 /// Excludes large rebuildable or re-importable directories from iCloud backup.
 #[cfg(target_os = "ios")]
 pub(crate) fn mark_backup_exclusions(data_dir: &Path) {
-    for name in ["runtime", "imports", "files", crate::covers::DIR] {
+    for name in ["runtime", "imports", "network", "files", crate::covers::DIR] {
         let dir = data_dir.join(name);
         if real_directory(&dir).unwrap_or(false) {
             exclude_from_backup(&dir);
@@ -773,10 +773,21 @@ fn folder_bytes(folder: &Path) -> io::Result<u64> {
         if kind.is_dir() {
             bytes += folder_bytes(&item.path())?;
         } else if kind.is_file() {
-            bytes += item.metadata()?.len();
+            bytes += used_bytes(&item.metadata()?);
         }
     }
     Ok(bytes)
+}
+
+/// What a file takes on the disk. A network game's files are sparse.
+fn used_bytes(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.len().min(meta.blocks() * 512)
+    }
+    #[cfg(not(unix))]
+    meta.len()
 }
 
 fn describe(id: String, directory: PathBuf) -> io::Result<GameCopy> {
@@ -976,7 +987,10 @@ pub(crate) async fn delete_game_copy(app: AppHandle, id: String) -> Reply<()> {
     let root = imports(&app).map_err(error)?;
     worker(move || {
         let _files = files;
-        delete_copy(&root, &id)
+        delete_copy(&root, &id)?;
+        #[cfg(not(windows))]
+        crate::network::forget(root.parent().unwrap(), &id)?;
+        Ok(())
     })
     .await
 }
@@ -1021,6 +1035,10 @@ pub(crate) async fn export_game_copy(app: AppHandle, id: String) -> Reply<Option
     let _files = app.state::<Activity>().acquire()?;
     let root = imports(&app).map_err(error)?;
     let source = checked_copy(&root, &id).map_err(error)?;
+    #[cfg(not(windows))]
+    if !crate::network::complete(&app, &id)? {
+        return Err("network_incomplete".into());
+    }
     let source = export_source(&source).map_err(error)?;
     let name = source.file_name().unwrap().to_string_lossy().into_owned();
     #[cfg(desktop)]

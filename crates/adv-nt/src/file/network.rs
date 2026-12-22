@@ -42,6 +42,8 @@ const WORKERS: usize = 4;
 const WANT_LIFE: Duration = Duration::from_secs(2);
 /// Fetched bytes after which the manifest is written again.
 const SAVE_EVERY: u64 = 32 * 1024 * 1024;
+/// How long a download that the player watches retries before it fails.
+const PATIENCE: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(8);
 const MAGIC: &[u8; 8] = b"HTNETF02";
@@ -82,6 +84,18 @@ pub enum Trouble {
     /// This device cannot store the bytes.
     Storage(String),
 }
+
+impl std::fmt::Display for Trouble {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Offline(detail) => write!(f, "the server does not answer: {detail}"),
+            Self::Changed(path) => write!(f, "{path} changed on the server"),
+            Self::Storage(detail) => write!(f, "cannot store the download: {detail}"),
+        }
+    }
+}
+
+impl std::error::Error for Trouble {}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -398,8 +412,8 @@ fn inode(metadata: &std::fs::Metadata) -> (u64, u64) {
 /// Files the host reads itself, outside the guest's file calls: program images,
 /// fonts, and the scripts and settings a session prepares from.
 fn host_reads(path: &Path) -> bool {
-    const KINDS: [&str; 9] = [
-        "exe", "dll", "ini", "bat", "cmd", "ttf", "ttc", "otf", "fon",
+    const KINDS: [&str; 10] = [
+        "exe", "dll", "ini", "bat", "cmd", "reg", "ttf", "ttc", "otf", "fon",
     ];
     let name = path
         .file_name()
@@ -1072,27 +1086,40 @@ impl Store {
         length: u64,
     ) -> io::Result<RwLockReadGuard<'a, ()>> {
         loop {
-            let revision = lock(&self.shared.queue).revision;
-            if let Access::Ready(gate) = self.access(file, offset, length) {
+            if let Some(gate) = self.wait_once(file, offset, length)? {
                 return Ok(gate);
             }
-            let queue = lock(&self.shared.queue);
-            // Renews the wait's claim on its blocks well within WANT_LIFE.
-            drop(
-                self.shared
-                    .arrived
-                    .wait_timeout_while(queue, WANT_LIFE / 4, |queue| {
-                        queue.revision == revision && !self.shared.closed.load(Ordering::Acquire)
-                    })
-                    .unwrap_or_else(|poison| poison.into_inner()),
-            );
-            if self.shared.closed.load(Ordering::Acquire) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "the game is closing",
-                ));
-            }
         }
+    }
+
+    /// Waits for one change of the store at most.
+    fn wait_once<'a>(
+        &self,
+        file: &'a RemoteFile,
+        offset: u64,
+        length: u64,
+    ) -> io::Result<Option<RwLockReadGuard<'a, ()>>> {
+        let revision = lock(&self.shared.queue).revision;
+        if let Access::Ready(gate) = self.access(file, offset, length) {
+            return Ok(Some(gate));
+        }
+        let queue = lock(&self.shared.queue);
+        // Renews the wait's claim on its blocks well within WANT_LIFE.
+        drop(
+            self.shared
+                .arrived
+                .wait_timeout_while(queue, WANT_LIFE / 4, |queue| {
+                    queue.revision == revision && !self.shared.closed.load(Ordering::Acquire)
+                })
+                .unwrap_or_else(|poison| poison.into_inner()),
+        );
+        if self.shared.closed.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the game is closing",
+            ));
+        }
+        Ok(None)
     }
 
     /// Reads what is in the file at `offset`, fetching it first if needed.
@@ -1205,7 +1232,17 @@ impl Store {
             let mut offset = 0;
             while offset < file.size() {
                 let length = (file.size() - offset).min(RUN * BLOCK * WORKERS as u64);
-                drop(self.wait(&file, offset, length)?);
+                let started = Instant::now();
+                while self.wait_once(&file, offset, length)?.is_none() {
+                    if !progress(done + offset) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    if started.elapsed() > PATIENCE
+                        && let Some(trouble) = lock(&self.shared.queue).trouble.clone()
+                    {
+                        return Err(io::Error::other(trouble));
+                    }
+                }
                 offset += length;
                 if !progress(done + offset) {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -1214,6 +1251,25 @@ impl Store {
             done += file.size();
         }
         self.shared.save()
+    }
+
+    /// Whether the host reads `path` itself, outside the guest's file calls.
+    pub fn host_reads(path: &Path) -> bool {
+        host_reads(path)
+    }
+
+    /// Whether every file that `select` names is here completely.
+    pub fn has(&self, select: impl Fn(&Path) -> bool) -> bool {
+        let files = self.shared.files.read().unwrap();
+        files
+            .by_id
+            .values()
+            .all(|file| !select(&lock(&file.path)) || file.complete(0..file.blocks()))
+    }
+
+    /// Bytes that count toward the limit.
+    pub fn evictable(&self) -> u64 {
+        self.shared.evictable.load(Ordering::Acquire)
     }
 
     /// Downloads the files the host reads itself. A session starts after this.

@@ -1,0 +1,230 @@
+//! SMB 2 and 3 as a source of game files.
+use super::{Failure, Listed, Remote};
+use adv_shell::network::Version;
+use smb2::client::stream::FileReader;
+use smb2::client::tree::Tree;
+use smb2::{ClientConfig, ErrorKind, SmbClient};
+use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
+use tokio::runtime::{Builder, Runtime};
+use tokio::sync::Mutex;
+
+/// Open files kept between reads; a game reads from a few archives at a time.
+const READERS: usize = 8;
+const CONNECT: Duration = Duration::from_secs(8);
+/// A sleeping disk answers its first request late.
+const RESPONSE: Duration = Duration::from_secs(20);
+
+pub struct Smb {
+    runtime: Runtime,
+    config: ClientConfig,
+    session: Mutex<Option<Session>>,
+}
+
+struct Session {
+    client: SmbClient,
+    share: Option<(String, Tree)>,
+    /// Most recently used last.
+    readers: Vec<(String, Arc<FileReader>)>,
+}
+
+/// `share/folder/file` as its share and the path in it.
+fn split(path: &str) -> (&str, &str) {
+    path.split_once('/').unwrap_or((path, ""))
+}
+
+fn failure(error: smb2::Error) -> Failure {
+    match error.kind() {
+        ErrorKind::AuthRequired | ErrorKind::SigningRequired | ErrorKind::AccessDenied => {
+            Failure::Denied(error.to_string())
+        }
+        ErrorKind::NotFound => Failure::Missing,
+        _ => Failure::Unreachable(error.to_string()),
+    }
+}
+
+fn seconds(time: smb2::pack::FileTime) -> u64 {
+    time.to_system_time()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |time| time.as_secs())
+}
+
+fn is_version(reader: &FileReader, version: &Version) -> bool {
+    let info = reader.info();
+    info.size == version.size && seconds(info.modified) == version.modified
+}
+
+impl Smb {
+    pub fn new(address: &str, username: &str, password: &str) -> Result<Self, Failure> {
+        let address = address
+            .trim()
+            .trim_start_matches("smb://")
+            .trim_matches('/');
+        // A bare IPv6 address holds colons of its own.
+        let addr = match address.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
+                address.to_owned()
+            }
+            _ if address.contains(':') && !address.starts_with('[') => format!("[{address}]:445"),
+            _ => format!("{address}:445"),
+        };
+        let (domain, username) = username.split_once('\\').unwrap_or(("", username));
+        Ok(Self {
+            runtime: Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("smb")
+                .enable_all()
+                .build()
+                .map_err(|error| Failure::Unreachable(error.to_string()))?,
+            config: ClientConfig {
+                addr,
+                timeout: CONNECT,
+                username: username.into(),
+                password: password.into(),
+                domain: domain.into(),
+                // The store retries, and a new session needs new handles.
+                auto_reconnect: false,
+                response_timeout: Some(RESPONSE),
+                ..ClientConfig::default()
+            },
+            session: Mutex::new(None),
+        })
+    }
+
+    async fn connected<'a>(
+        &self,
+        session: &'a mut Option<Session>,
+    ) -> Result<&'a mut Session, Failure> {
+        if session.as_ref().is_none_or(|s| s.client.is_disconnected()) {
+            *session = None;
+            let client = SmbClient::connect(self.config.clone())
+                .await
+                .map_err(failure)?;
+            *session = Some(Session {
+                client,
+                share: None,
+                readers: Vec::new(),
+            });
+        }
+        Ok(session.as_mut().expect("connected above"))
+    }
+
+    async fn reader(&self, path: &str, version: &Version) -> Result<Arc<FileReader>, Failure> {
+        let mut session = self.session.lock().await;
+        let session = self.connected(&mut session).await?;
+        if let Some(at) = session.readers.iter().position(|(open, _)| open == path) {
+            let entry = session.readers.remove(at);
+            if entry.1.is_current() && is_version(&entry.1, version) {
+                session.readers.push(entry.clone());
+                return Ok(entry.1);
+            }
+        }
+        let (share, file) = split(path);
+        session.enter(share).await?;
+        let Session { client, share, .. } = &mut *session;
+        let (_, tree) = share.as_ref().expect("entered above");
+        let reader = client.open_file_reader(tree, file).await.map_err(failure)?;
+        if !is_version(&reader, version) {
+            return Err(Failure::Changed);
+        }
+        let reader = Arc::new(reader);
+        if session.readers.len() == READERS {
+            session.readers.remove(0);
+        }
+        session.readers.push((path.into(), reader.clone()));
+        Ok(reader)
+    }
+}
+
+impl Session {
+    async fn enter(&mut self, share: &str) -> Result<(), Failure> {
+        if self.share.as_ref().is_none_or(|(open, _)| open != share) {
+            self.readers.clear();
+            let tree = self.client.connect_share(share).await.map_err(failure)?;
+            self.share = Some((share.into(), tree));
+        }
+        Ok(())
+    }
+}
+
+impl Remote for Smb {
+    fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
+        self.runtime.block_on(async {
+            let mut guard = self.session.lock().await;
+            let session = self.connected(&mut guard).await?;
+            if path.is_empty() {
+                let shares = session.client.list_shares().await.map_err(failure)?;
+                return Ok(shares
+                    .into_iter()
+                    // Hidden and administrative shares end in `$`.
+                    .filter(|share| !share.name.ends_with('$'))
+                    .map(|share| Listed {
+                        name: share.name,
+                        directory: true,
+                        version: Version::default(),
+                    })
+                    .collect());
+            }
+            let (share, folder) = split(path);
+            session.enter(share).await?;
+            let (_, tree) = session.share.as_mut().expect("entered above");
+            let entries = match session.client.list_directory(tree, folder).await {
+                Ok(entries) => entries,
+                Err(error) => {
+                    // The next call starts over on a new connection.
+                    let failure = failure(error);
+                    if matches!(failure, Failure::Unreachable(_)) {
+                        *guard = None;
+                    }
+                    return Err(failure);
+                }
+            };
+            Ok(entries
+                .into_iter()
+                .filter(|entry| !matches!(entry.name.as_str(), "." | "..") && !entry.is_link())
+                .map(|entry| Listed {
+                    version: Version {
+                        size: entry.size,
+                        modified: seconds(entry.modified),
+                        tag: String::new(),
+                    },
+                    name: entry.name,
+                    directory: entry.is_directory,
+                })
+                .collect())
+        })
+    }
+
+    fn read(
+        &self,
+        path: &str,
+        version: &Version,
+        offset: u64,
+        bytes: &mut [u8],
+    ) -> Result<(), Failure> {
+        self.runtime.block_on(async {
+            let reader = self.reader(path, version).await?;
+            let read = reader.read_at(offset, bytes.len() as u64).await;
+            match read {
+                Ok(data) if data.len() == bytes.len() => {
+                    bytes.copy_from_slice(&data);
+                    Ok(())
+                }
+                // The file was cut since it was opened.
+                Ok(_) => Err(Failure::Changed),
+                Err(error) => {
+                    let mut session = self.session.lock().await;
+                    // Another read may have replaced the session meanwhile.
+                    if session.as_ref().is_some_and(|open| {
+                        open.readers
+                            .iter()
+                            .any(|(_, other)| Arc::ptr_eq(other, &reader))
+                    }) {
+                        *session = None;
+                    }
+                    Err(failure(error))
+                }
+            }
+        })
+    }
+}

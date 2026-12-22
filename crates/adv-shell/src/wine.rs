@@ -424,6 +424,7 @@ fn session_options(options: &Options) -> SessionOptions {
         },
         font_files: options.font_files.clone(),
         cdroms: options.cdroms.clone(),
+        network: options.network.clone(),
         install_dir: options.install_dir.clone(),
         main_arguments: options.main_arguments.clone(),
         program: options.program.as_ref().map(|program| Program {
