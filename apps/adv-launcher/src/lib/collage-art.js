@@ -134,6 +134,54 @@ const scenes = {
   blue: ["winter", "nsnow"],
   graphite: ["cat", "ncat"],
 };
+const SKY = {
+  spring: ["#ffe3ec", "#fff4f7"],
+  nspring: ["#191c3d", "#33305f"],
+  summer: ["#a9defa", "#e3f6ff"],
+  nsky: ["#0f1a42", "#2a4684"],
+  sea: ["#c3f0ea", "#a3e1d9"],
+  nsea: ["#0a222e", "#124150"],
+  clover: ["#d2efd6", "#f0faf0"],
+  nfire: ["#0e211c", "#1a392b"],
+  wood: ["#ffe6c4", "#fff5e4"],
+  nlamp: ["#181a30", "#42303a"],
+  ajisai: ["#e1dafb", "#f4f1fe"],
+  nrain: ["#171634", "#2a2857"],
+  winter: ["#cfe0f7", "#eef4fd"],
+  nsnow: ["#0f1936", "#263f72"],
+  cat: ["#e7e7eb", "#e7e7eb"],
+  ncat: ["#222228", "#2b2b33"],
+};
+const FRAMES = {
+  spring: "#ffffff",
+  nspring: "#d8cbdc",
+  summer: "#ffffff",
+  nsky: "#bccbe8",
+  sea: "#ffffff",
+  nsea: "#bcd6d6",
+  clover: "#ffffff",
+  nfire: "#c3d6c8",
+  wood: "#ffffff",
+  nlamp: "#dccab5",
+  ajisai: "#ffffff",
+  nrain: "#cbc2e8",
+  winter: "#ffffff",
+  nsnow: "#bfcbe7",
+  cat: "#ffffff",
+  ncat: "#cfccd8",
+};
+const wrapSvg = (W, HH, df, o, raw) => {
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`;
+  return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+};
+const wrapAt = (tiled, HH, y, margin, fn) => {
+  if (!tiled) return fn(y);
+  const y0 = ((y % HH) + HH) % HH;
+  let out = fn(y0);
+  if (y0 < margin) out += fn(y0 + HH);
+  if (y0 > HH - margin) out += fn(y0 - HH);
+  return out;
+};
 
 export function illustrations(PH) {
   const cache = new Map();
@@ -296,40 +344,46 @@ export function illustrations(PH) {
           `<g transform="translate(${x} ${-h + y})"><rect x="-12" y="-13" width="24" height="26" rx="4" fill="#ffd98c"/><path d="M0,-13 V13 M-12,0 H12" stroke="${c}" stroke-width="2.6"/><path d="M-15,15 H15" stroke="#dfe9fb" stroke-width="5" stroke-linecap="round"/></g>`,
       )
       .join("");
-  const night = (kind, W, HH, raw) => {
+  const snowLamp = (x, y, z, len) =>
+    orb(x, y, 330 * z, "wg") +
+    G(
+      x,
+      y,
+      0,
+      z,
+      `<rect x="-5" y="34" width="10" height="${len}" fill="#0f1830"/><path d="M-16,34 H16 L10,46 H-10 Z" fill="#0f1830"/><path d="M-30,-34 H30 L19,34 H-19 Z" fill="url(#gl)"/><path d="M0,-34 V34 M-30,-34 L-19,34 M30,-34 L19,34" stroke="#0f1830" stroke-width="4" fill="none"/><path d="M-40,-34 L-13,-58 H13 L40,-34 Z" fill="#0f1830"/><path d="M-43,-34 C-40,-46 -24,-52 -15,-64 C-8,-72 9,-72 15,-64 C24,-52 40,-46 43,-34 C36,-29 30,-38 22,-36 C14,-34 10,-40 2,-38 C-8,-35 -12,-40 -22,-37 C-30,-35 -36,-29 -43,-34 Z" fill="#f4f8ff"/>`,
+    );
+  const snowGround = (raw = false) => {
+    const W = PH ? 390 : 1280,
+      GH = PH ? 380 : 740,
+      T = PH ? 0.62 : 1,
+      gy = GH - (PH ? 108 : 134),
+      df =
+        rg("wg", "#ffcf86", 0.6) +
+        `<linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3cf"/><stop offset="1" stop-color="#ffc869"/></linearGradient>`,
+      hill = (dy, c, f) =>
+        `<path d="M0,${N2(gy + dy * T)} C${N2(W * 0.25)},${N2(gy + (dy + 26 * f) * T)} ${N2(W * 0.45)},${N2(gy + (dy - 34 * f) * T)} ${N2(W * 0.7)},${N2(gy + (dy - 10 * f) * T)} S${N2(W * 0.92)},${N2(gy + (dy + 18 * f) * T)} ${W},${N2(gy + (dy - 10 * f) * T)} V${GH} H0 Z" fill="${c}"/>`,
+      o =
+        hill(-18, "#35508a", 1) +
+        snowLamp(W * (PH ? 0.84 : 0.86), gy - (PH ? 92 : 236), PH ? 0.5 : 1.06, PH ? 190 : 260) +
+        hill(12, "#5f7dbb", -1);
+    return { svg: wrapSvg(W, GH, df, o, raw), ratio: W / GH };
+  };
+  const night = (kind, W, HH, raw, tiled = false) => {
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("nt" + kind + a, b),
       big = W === 1280 || W === 390,
-      n = big ? Math.ceil(HH / (PH ? 300 : 400)) : 1,
+      n = big ? Math.max(2, Math.round(HH / (PH ? 300 : 400) / 2) * 2) : 1,
       st = HH / n,
-      T = big ? S : W / 520;
+      T = big ? S : W / 520,
+      put = (y, margin, fn) => wrapAt(tiled, HH, y, margin, fn);
     let o = "",
       df = "";
-    const bg = {
-      nspring: ["#191c3d", "#33305f"],
-      nsky: ["#0f1a42", "#2a4684"],
-      nrain: ["#171634", "#2a2857"],
-      ncat: ["#222228", "#2b2b33"],
-      nsea: ["#0a222e", "#124150"],
-      nfire: ["#0e211c", "#1a392b"],
-      nlamp: ["#181a30", "#42303a"],
-      nsnow: ["#0f1936", "#263f72"],
-    }[kind];
-    df = `<linearGradient id="sk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${bg[0]}"/><stop offset="1" stop-color="${bg[1]}"/></linearGradient>`;
-    o = `<rect width="${W}" height="${HH}" fill="url(#sk)"/>`;
-    const gaps =
-      W === 1280
-        ? [
-            [606, 440, 1],
-            [1262, 452, 0.8],
-            [520, 116, 0.8],
-          ]
-        : W === 390
-          ? [
-              [128, 76, 0.42],
-              [196, 350, 0.5],
-            ]
-          : [];
+    if (!tiled) {
+      const bg = SKY[kind];
+      df = `<linearGradient id="sk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${bg[0]}"/><stop offset="1" stop-color="${bg[1]}"/></linearGradient>`;
+      o = `<rect width="${W}" height="${HH}" fill="url(#sk)"/>`;
+    }
     if (kind === "nspring") {
       df += rg("g1", "#ff9ec6", 0.3); // lit branches reaching in from the edge: dark flowers behind, pale ones in front
       const bough = (x, y, z, dir, sd) => {
@@ -367,16 +421,13 @@ export function illustrations(PH) {
         for (let k = 1; k < n; k++)
           at.push(k % 2 ? [W * 0.95, st * (k + 0.75), 1 * S, -1] : [W * 0.05, st * (k + 0.75), 1 * S, 1]);
       at.forEach(([x, y, z, d], i) => {
-        o += bough(x, y, z, d, i + 1);
+        o += put(y, 270 * z, (yy) => bough(x, yy, z, d, i + 1));
       });
-      for (let k = 0; k < (big ? n * 8 : 6); k++)
-        o += G(
-          W * R(k, 1),
-          HH * R(k, 2),
-          R(k, 3) * 360,
-          (0.2 + R(k, 4) * 0.16) * T,
-          `<path d="${PET}" fill="${k % 3 ? "#e9a6c6" : "#ffe0ec"}"/>`,
-        );
+      for (let k = 0; k < (big ? n * 8 : 6); k++) {
+        const z = (0.2 + R(k, 4) * 0.16) * T,
+          petal = `<path d="${PET}" fill="${k % 3 ? "#e9a6c6" : "#ffe0ec"}"/>`;
+        o += put(HH * R(k, 2), 90 * z, (yy) => G(W * R(k, 1), yy, R(k, 3) * 360, z, petal));
+      }
     }
     if (kind === "nsky") {
       df += rg("mw", "#8fa8ff", 0.2) + rg("mv", "#c9a6f5", 0.14); // the milky way: soft clouds strung along a slant, no edges
@@ -385,23 +436,39 @@ export function illustrations(PH) {
           const t = k / 8,
             x = W * (-0.08 + t * 1.16),
             y = big ? st * (j * 2 + (j % 2 ? 0.1 + t * 1.25 : 1.3 - t * 1.25)) : HH * (1 - t),
-            q = 0.8 + R(k + j * 9, 11) * 0.5;
-          o += `<g transform="translate(${N2(x)} ${N2(y)}) rotate(${j % 2 ? 34 : -34}) scale(${N2(1.9 * q)} ${N2(q * 0.95)})">${orb(0, (R(k + j * 9, 12) - 0.5) * 60 * T, 170 * T, k % 3 ? "mw" : "mv")}</g>`;
+            q = 0.8 + R(k + j * 9, 11) * 0.5,
+            cloudOrb = orb(0, (R(k + j * 9, 12) - 0.5) * 60 * T, 170 * T, k % 3 ? "mw" : "mv");
+          o += put(
+            y,
+            260 * q * T,
+            (yy) =>
+              `<g transform="translate(${N2(x)} ${N2(yy)}) rotate(${j % 2 ? 34 : -34}) scale(${N2(1.9 * q)} ${N2(q * 0.95)})">${cloudOrb}</g>`,
+          );
         }
       for (let k = 0; k < (big ? n * (PH ? 46 : 110) : 46); k++) {
-        const z = R(k, 3);
-        o += `<circle cx="${N2(W * R(k, 1))}" cy="${N2(HH * R(k, 2))}" r="${N2((0.9 + z * z * 2.5) * (PH ? 0.8 : 1))}" fill="${z > 0.8 ? "#fff" : k % 4 ? "#b8c9f7" : "#ffe3ae"}"/>`;
+        const z = R(k, 3),
+          rad = (0.9 + z * z * 2.5) * (PH ? 0.8 : 1),
+          fill = z > 0.8 ? "#fff" : k % 4 ? "#b8c9f7" : "#ffe3ae";
+        o += put(HH * R(k, 2), rad + 2, (yy) => `<circle cx="${N2(W * R(k, 1))}" cy="${N2(yy)}" r="${N2(rad)}" fill="${fill}"/>`);
       }
-      for (let k = 0; k < (big ? n * 4 : 4); k++)
-        o += G(W * R(k, 6), HH * R(k, 7), 0, (0.28 + R(k, 8) * 0.42) * T, twink(k % 3 ? "#e8eeff" : "#ffe2a3"));
+      for (let k = 0; k < (big ? n * 4 : 4); k++) {
+        const z = (0.28 + R(k, 8) * 0.42) * T,
+          star = twink(k % 3 ? "#e8eeff" : "#ffe2a3");
+        o += put(HH * R(k, 7), 34 * z, (yy) => G(W * R(k, 6), yy, 0, z, star));
+      }
       const con = (x, y, z, r, p) =>
-        G(
-          x,
+        put(
           y,
-          r,
-          z,
-          `<path d="M${p.map((q) => q.join(",")).join(" L")}" fill="none" stroke="#9db4f2" stroke-width="2.2"/>` +
-            p.map(([a, b], i) => `<circle cx="${a}" cy="${b}" r="${i % 3 ? 5 : 7.5}" fill="#fff"/>`).join(""),
+          175 * z,
+          (yy) =>
+            G(
+              x,
+              yy,
+              r,
+              z,
+              `<path d="M${p.map((q) => q.join(",")).join(" L")}" fill="none" stroke="#9db4f2" stroke-width="2.2"/>` +
+                p.map(([a, b], i) => `<circle cx="${a}" cy="${b}" r="${i % 3 ? 5 : 7.5}" fill="#fff"/>`).join(""),
+            ),
         );
       const dip = [
           [-160, -28],
@@ -421,7 +488,12 @@ export function illustrations(PH) {
           [130, -22],
         ];
       const shot = (x, y, z) =>
-        `<g transform="translate(${x} ${y}) rotate(-24) scale(${z})"><path d="M0,-3.4 A3.4,3.4 0 0 0 0,3.4 L190,0 Z" fill="url(#sh)"/></g>`;
+        put(
+          y,
+          95 * z,
+          (yy) =>
+            `<g transform="translate(${N2(x)} ${N2(yy)}) rotate(-24) scale(${z})"><path d="M0,-3.4 A3.4,3.4 0 0 0 0,3.4 L190,0 Z" fill="url(#sh)"/></g>`,
+        );
       df += `<linearGradient id="sh"><stop offset="0" stop-color="#fff"/><stop offset="1" stop-color="#cfdcff" stop-opacity="0"/></linearGradient>`;
       if (W === 1280)
         o += con(566, 438, 0.56, 0, dip) + con(944, 454, 0.46, 0, cyg) + shot(440, 160, 1) + shot(60, 470, 0.62);
@@ -461,13 +533,21 @@ export function illustrations(PH) {
                 [W * 0.84, HH * 0.4, T * 1.3, 1],
               ];
       if (big) for (let k = 1; k < n; k++) L.push([W * (k % 2 ? 0.97 : 0.03), st * (k + 0.95), 1.4 * S, k % 3]);
-      for (const [x, y, z, i] of L)
-        o += orb(x, y, z * 230, "hy") + G(x, y, (i - 1) * 14, z, leafy(ajisai(C[i], "n" + i)));
+      for (const [x, y, z, i] of L) {
+        const bush = leafy(ajisai(C[i], "n" + i));
+        o += put(y, z * 240, (yy) => orb(x, yy, z * 230, "hy") + G(x, yy, (i - 1) * 14, z, bush));
+      }
       for (let k = 0; k < (big ? n * (PH ? 24 : 54) : 16); k++) {
         const l = (22 + R(k, 3) * 34) * (PH ? 0.7 : 1),
           x = W * R(k, 1),
-          y = HH * R(k, 2);
-        o += `<path d="M${N2(x)},${N2(y)} l${N2(-l * 0.16)},${N2(l)}" stroke="#cfd6ff" stroke-opacity="${N2(0.25 + R(k, 4) * 0.45)}" stroke-width="${PH ? 1.4 : 2}" stroke-linecap="round"/>`;
+          y = HH * R(k, 2),
+          op = N2(0.25 + R(k, 4) * 0.45);
+        o += put(
+          y,
+          l + 4,
+          (yy) =>
+            `<path d="M${N2(x)},${N2(yy)} l${N2(-l * 0.16)},${N2(l)}" stroke="#cfd6ff" stroke-opacity="${op}" stroke-width="${PH ? 1.4 : 2}" stroke-linecap="round"/>`,
+        );
       }
     }
     if (kind === "nsea") {
@@ -476,12 +556,21 @@ export function illustrations(PH) {
         const y = big ? st * (k / 2 + 0.28) : HH * (0.3 + k * 0.42),
           a = 13 * T,
           l = 150 * T;
-        let d = `M${-l},${N2(y)}`;
-        for (let x = -l; x < W + l; x += l) d += ` q${l / 4},${-a} ${l / 2},0 t${l / 2},0`;
-        o += `<path d="${d}" fill="none" stroke="#7fd8d4" stroke-opacity="${k % 2 ? 0.16 : 0.26}" stroke-width="${N2(3.4 * T)}"/>`;
+        o += put(y, a * 2 + 6, (yy) => {
+          let d = `M${-l},${N2(yy)}`;
+          for (let x = -l; x < W + l; x += l) d += ` q${l / 4},${-a} ${l / 2},0 t${l / 2},0`;
+          return `<path d="${d}" fill="none" stroke="#7fd8d4" stroke-opacity="${k % 2 ? 0.16 : 0.26}" stroke-width="${N2(3.4 * T)}"/>`;
+        });
       }
-      for (let k = 0; k < (big ? n * 16 : 10); k++)
-        o += `<circle cx="${N2(W * R(k, 1))}" cy="${N2(HH * R(k, 2))}" r="${N2((1.3 + R(k, 3) * 2.6) * (PH ? 0.8 : 1))}" fill="#a9fff1" fill-opacity="${N2(0.3 + R(k, 4) * 0.5)}"/>`;
+      for (let k = 0; k < (big ? n * 16 : 10); k++) {
+        const rad = (1.3 + R(k, 3) * 2.6) * (PH ? 0.8 : 1),
+          op = N2(0.3 + R(k, 4) * 0.5);
+        o += put(
+          HH * R(k, 2),
+          rad + 2,
+          (yy) => `<circle cx="${N2(W * R(k, 1))}" cy="${N2(yy)}" r="${N2(rad)}" fill="#a9fff1" fill-opacity="${op}"/>`,
+        );
+      }
       const L =
         W === 1280
           ? [
@@ -503,12 +592,13 @@ export function illustrations(PH) {
               ];
       if (big)
         for (let k = 2; k < n; k++) L.push([W * (k % 2 ? 0.05 : 0.95), st * (k + 0.8), 1.25 * S, k % 2 ? -14 : 12]);
-      for (const [x, y, z, r] of L) o += orb(x, y, z * 200, "jg") + G(x, y, r, z, jelly);
+      for (const [x, y, z, r] of L)
+        o += put(y, z * 210, (yy) => orb(x, yy, z * 200, "jg") + G(x, yy, r, z, jelly));
     }
     if (kind === "nfire") {
       df += rg("fg", "#dcff7a", 0.55);
       const A = ["#1d4433", "#28553f", "#17372b"],
-        leaf = (x, y, r, z, i) => G(x, y, r, z, clover(A[i % 3], "#34684d", i % 2));
+        leaf = (x, y, r, z, i) => put(y, 85 * z, (yy) => G(x, yy, r, z, clover(A[i % 3], "#34684d", i % 2)));
       const L =
         W === 1280
           ? [
@@ -567,9 +657,18 @@ export function illustrations(PH) {
         for (let k = 0; k < (n - 1) * 6; k++)
           F.push([W * R(k, 1), st * 1.3 + (HH - st * 1.3) * R(k, 2), (0.4 + R(k, 3) * 0.6) * S]);
       for (const [x, y, z] of F)
-        o += orb(x, y, z * 58, "fg") + `<circle cx="${N2(x)}" cy="${N2(y)}" r="${N2(z * 6.5)}" fill="#f8ffc4"/>`;
+        o += put(
+          y,
+          z * 62,
+          (yy) => orb(x, yy, z * 58, "fg") + `<circle cx="${N2(x)}" cy="${N2(yy)}" r="${N2(z * 6.5)}" fill="#f8ffc4"/>`,
+        );
       const tr = (x, y, z) =>
-        `<path d="M0,0 C-30,-34 -70,-20 -64,8 C-60,30 -96,36 -126,16" transform="translate(${x} ${y}) scale(${z})" fill="none" stroke="#dcff7a" stroke-opacity=".5" stroke-width="3" stroke-dasharray="1 12" stroke-linecap="round"/>`;
+        put(
+          y,
+          50 * z,
+          (yy) =>
+            `<path d="M0,0 C-30,-34 -70,-20 -64,8 C-60,30 -96,36 -126,16" transform="translate(${N2(x)} ${N2(yy)}) scale(${z})" fill="none" stroke="#dcff7a" stroke-opacity=".5" stroke-width="3" stroke-dasharray="1 12" stroke-linecap="round"/>`,
+        );
       o +=
         W === 1280
           ? tr(594, 436, 0.9) + tr(902, 450, 0.7)
@@ -586,14 +685,24 @@ export function illustrations(PH) {
         `<linearGradient id="th" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d9a877" stop-opacity="0"/><stop offset=".5" stop-color="#d9a877" stop-opacity=".7"/></linearGradient><radialGradient id="bk"><stop offset="0" stop-color="#ffb45c" stop-opacity=".1"/><stop offset=".86" stop-color="#ffb45c" stop-opacity=".15"/><stop offset="1" stop-color="#ffb45c" stop-opacity="0"/></radialGradient>`;
       for (let k = 0; k < (big ? n * 5 : 6); k++) {
         const e = R(k, 1),
-          x = W * (big ? (k % 2 ? 1 - e * e * 0.42 : e * e * 0.42) : e);
-        o += orb(x, (HH * (k + R(k, 2))) / (big ? n * 5 : 6), (26 + R(k, 3) * 62) * T, "bk");
+          x = W * (big ? (k % 2 ? 1 - e * e * 0.42 : e * e * 0.42) : e),
+          rad = (26 + R(k, 3) * 62) * T;
+        o += put((HH * (k + R(k, 2))) / (big ? n * 5 : 6), rad + 4, (yy) => orb(x, yy, rad, "bk"));
       }
-      const hang = (x, y, z) =>
-        `<rect x="${N2(x - Math.max(0.6, 1.1 * z))}" y="${N2(y - 78 * z - (190 + 130 * z) * T)}" width="${N2(Math.max(1.2, 2.2 * z))}" height="${N2((190 + 130 * z) * T)}" fill="url(#th)"/>` +
-        orb(x, y, z * 250, "lg") +
-        G(x, y, 0, z, wood(-12) + `<circle cx="-4" cy="6" r="66" fill="url(#lf)"/>`) +
-        `<circle cx="${N2(x)}" cy="${N2(y - 82 * z)}" r="${N2(5 * z)}" fill="none" stroke="#e8c08c" stroke-width="${N2(2.4 * z)}"/>`;
+      const lantern = wood(-12) + `<circle cx="-4" cy="6" r="66" fill="url(#lf)"/>`;
+      const hang = (x, y, z) => {
+        const thread = (190 + 130 * z) * T,
+          reach = Math.max(255 * z, 82 * z + thread + 4);
+        return put(
+          y,
+          reach,
+          (yy) =>
+            `<rect x="${N2(x - Math.max(0.6, 1.1 * z))}" y="${N2(yy - 78 * z - thread)}" width="${N2(Math.max(1.2, 2.2 * z))}" height="${N2(thread)}" fill="url(#th)"/>` +
+            orb(x, yy, z * 250, "lg") +
+            G(x, yy, 0, z, lantern) +
+            `<circle cx="${N2(x)}" cy="${N2(yy - 82 * z)}" r="${N2(5 * z)}" fill="none" stroke="#e8c08c" stroke-width="${N2(2.4 * z)}"/>`,
+        );
+      };
       const L =
         W === 1280
           ? [
@@ -624,68 +733,72 @@ export function illustrations(PH) {
       for (const q of L) o += hang(...q);
     }
     if (kind === "nsnow") {
-      // one street lamp, and snow settling on everything (the caps on the covers are drawn with the covers)
-      df +=
-        rg("wg", "#ffcf86", 0.6) +
-        `<linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3cf"/><stop offset="1" stop-color="#ffc869"/></linearGradient>`;
-      const lamp = (x, y, z, len) =>
-        orb(x, y, 330 * z, "wg") +
-        G(
-          x,
-          y,
-          0,
-          z,
-          `<rect x="-5" y="34" width="10" height="${len}" fill="#0f1830"/><path d="M-16,34 H16 L10,46 H-10 Z" fill="#0f1830"/><path d="M-30,-34 H30 L19,34 H-19 Z" fill="url(#gl)"/><path d="M0,-34 V34 M-30,-34 L-19,34 M30,-34 L19,34" stroke="#0f1830" stroke-width="4" fill="none"/><path d="M-40,-34 L-13,-58 H13 L40,-34 Z" fill="#0f1830"/><path d="M-43,-34 C-40,-46 -24,-52 -15,-64 C-8,-72 9,-72 15,-64 C24,-52 40,-46 43,-34 C36,-29 30,-38 22,-36 C14,-34 10,-40 2,-38 C-8,-35 -12,-40 -22,-37 C-30,-35 -36,-29 -43,-34 Z" fill="#f4f8ff"/>`,
-        );
-      const gy = big ? HH - (PH ? 108 : 134) : HH * 0.84,
-        hill = (dy, c, f) =>
-          `<path d="M0,${N2(gy + dy * T)} C${N2(W * 0.25)},${N2(gy + (dy + 26 * f) * T)} ${N2(W * 0.45)},${N2(gy + (dy - 34 * f) * T)} ${N2(W * 0.7)},${N2(gy + (dy - 10 * f) * T)} S${N2(W * 0.92)},${N2(gy + (dy + 18 * f) * T)} ${W},${N2(gy + (dy - 10 * f) * T)} V${HH} H0 Z" fill="${c}"/>`;
-      o += hill(-18, "#35508a", 1);
-      if (big) o += lamp(W * (PH ? 0.84 : 0.86), gy - (PH ? 92 : 236), PH ? 0.5 : 1.06, PH ? 190 : 260);
-      else o += lamp(W * 0.64, HH * 0.42, T * 1.25, 300);
-      o += hill(12, "#5f7dbb", -1);
-      const N = big ? 0 : 34;
-      for (let k = 0; k < N; k++) {
-        const z = R(k, 3);
-        o += `<circle cx="${N2(W * R(k, 1))}" cy="${N2(HH * R(k, 2))}" r="${N2((1 + z * z * 3.4) * (PH ? 0.8 : 1))}" fill="#fff" fill-opacity="${N2(0.4 + z * 0.5)}"/>`;
+      // In tiled mode, the hills and street lamp sit at the bottom of the
+      // viewport (`ground()`), leaving quiet night stars in the repeating sky.
+      if (!tiled) {
+        df +=
+          rg("wg", "#ffcf86", 0.6) +
+          `<linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff3cf"/><stop offset="1" stop-color="#ffc869"/></linearGradient>`;
+        const gy = big ? HH - (PH ? 108 : 134) : HH * 0.84,
+          hill = (dy, c, f) =>
+            `<path d="M0,${N2(gy + dy * T)} C${N2(W * 0.25)},${N2(gy + (dy + 26 * f) * T)} ${N2(W * 0.45)},${N2(gy + (dy - 34 * f) * T)} ${N2(W * 0.7)},${N2(gy + (dy - 10 * f) * T)} S${N2(W * 0.92)},${N2(gy + (dy + 18 * f) * T)} ${W},${N2(gy + (dy - 10 * f) * T)} V${HH} H0 Z" fill="${c}"/>`;
+        o += hill(-18, "#35508a", 1);
+        if (big) o += snowLamp(W * (PH ? 0.84 : 0.86), gy - (PH ? 92 : 236), PH ? 0.5 : 1.06, PH ? 190 : 260);
+        else o += snowLamp(W * 0.64, HH * 0.42, T * 1.25, 300);
+        o += hill(12, "#5f7dbb", -1);
       }
-      for (let k = 0; k < (big ? 0 : 4); k++)
+      const N = tiled ? n * (PH ? 14 : 26) : big ? 0 : 34;
+      for (let k = 0; k < N; k++) {
+        const z = R(k, 3),
+          rad = (1 + z * z * (tiled ? 2.1 : 3.4)) * (PH ? 0.8 : 1),
+          op = N2((tiled ? 0.18 : 0.4) + z * (tiled ? 0.34 : 0.5));
+        o += put(
+          HH * R(k, 2),
+          rad + 2,
+          (yy) => `<circle cx="${N2(W * R(k, 1))}" cy="${N2(yy)}" r="${N2(rad)}" fill="#fff" fill-opacity="${op}"/>`,
+        );
+      }
+      for (let k = 0; k < (tiled ? 0 : big ? 0 : 4); k++)
         o += `<circle cx="${N2(W * R(k, 6))}" cy="${N2(HH * R(k, 7))}" r="${N2((4.5 + R(k, 8) * 3) * T)}" fill="#fff" fill-opacity=".92"/>`;
     }
     if (kind === "ncat") {
       df += rg("mo", "#f8e9b8", 0.26);
-      for (let k = 0; k < n * 2; k++)
-        o += G(
-          W * (k % 2 ? 0.86 - R(k, 1) * 0.18 : 0.1 + R(k, 1) * 0.2),
+      for (let k = 0; k < n * 2; k++) {
+        const z = (big ? 1.8 + R(k, 3) * 0.6 : 1.1) * T,
+          p = paw("#303039");
+        o += put(
           (HH * (k + 0.4)) / (n * 2),
-          (R(k, 4) - 0.5) * 70,
-          (big ? 1.8 + R(k, 3) * 0.6 : 1.1) * T,
-          paw("#303039"),
+          52 * z,
+          (yy) => G(W * (k % 2 ? 0.86 - R(k, 1) * 0.18 : 0.1 + R(k, 1) * 0.2), yy, (R(k, 4) - 0.5) * 70, z, p),
         );
-      if (big)
+      }
+      if (big) {
+        const stepPaw = paw("#4c4c58");
         for (let j = 0; j < n; j++) {
           const L = Math.round(W / (62 * S)) + 1;
           for (let i = 0; i < L; i++) {
             const t = i / (L - 1),
-              y = st * (j + 0.56) + Math.sin(t * 5 + j * 2) * st * 0.18 + (i % 2 ? 11 : -11) * S;
-            o += G(
-              W * (j % 2 ? 1 - t : t),
-              y,
-              (j % 2 ? -90 : 90) + Math.cos(t * 5 + j * 2) * 24 * (j % 2 ? -1 : 1),
-              0.27 * S,
-              paw("#4c4c58"),
-            );
+              y = st * (j + 0.56) + Math.sin(t * 5 + j * 2) * st * 0.18 + (i % 2 ? 11 : -11) * S,
+              rot = (j % 2 ? -90 : 90) + Math.cos(t * 5 + j * 2) * 24 * (j % 2 ? -1 : 1);
+            o += put(y, 24 * S, (yy) => G(W * (j % 2 ? 1 - t : t), yy, rot, 0.27 * S, stepPaw));
           }
         }
-      for (let k = 0; k < (big ? n * 10 : 8); k++)
-        o += `<circle cx="${N2(W * R(k, 6))}" cy="${N2(HH * R(k, 7))}" r="${N2((1.2 + R(k, 8) * 1.8) * (PH ? 0.8 : 1))}" fill="#d9d6e4" fill-opacity=".7"/>`;
+      }
+      for (let k = 0; k < (big ? n * 10 : 8); k++) {
+        const rad = (1.2 + R(k, 8) * 1.8) * (PH ? 0.8 : 1);
+        o += put(
+          HH * R(k, 7),
+          rad + 2,
+          (yy) => `<circle cx="${N2(W * R(k, 6))}" cy="${N2(yy)}" r="${N2(rad)}" fill="#d9d6e4" fill-opacity=".7"/>`,
+        );
+      }
       const M = W === 1280 ? [[616, 438, 0.86]] : W === 390 ? [[129, 76, 0.34]] : [[W * 0.78, HH * 0.34, T * 1.15]];
       if (big) for (let k = 1; k < n; k += 2) M.push([W * 0.3, st * (k + 0.9), 1.2 * S]);
-      for (const [x, y, z] of M) o += orb(x, y, z * 170, "mo") + G(x, y, -8, z, crescent);
+      for (const [x, y, z] of M)
+        o += put(y, z * 180, (yy) => orb(x, yy, z * 170, "mo") + G(x, yy, -8, z, crescent));
       if (!big) o += G(W * 0.38, HH * 0.97, 0, (1.5 * W) / 360, CATP.sit[1].replace(FUR, MOONCAT));
     }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}</defs>${o}</svg>`;
-    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    return wrapSvg(W, HH, df, o, raw);
   };
   const CE = PH ? 10 : 15,
     cap = (id, w, over) => {
@@ -739,110 +852,132 @@ export function illustrations(PH) {
           }).join(""),
         ),
       );
-  const backdrop = (kind, W, HH, raw = false) => {
-    if (kind.startsWith("n")) return night(kind, W, HH, raw);
+  const backdrop = (kind, W, HH, raw = false, tiled = false) => {
+    if (kind.startsWith("n")) return night(kind, W, HH, raw, tiled);
     const S = PH ? 0.62 : 1,
       R = (a, b) => seed("bd" + kind + a, b),
-      n = Math.ceil(HH / (PH ? 300 : 360)),
-      st = HH / n;
+      n = Math.max(2, Math.round(HH / (PH ? 300 : 360) / 2) * 2),
+      st = HH / n,
+      put = (y, margin, fn) => wrapAt(tiled, HH, y, margin, fn);
     let o = "",
       df = "";
     const hero = W === 1280 ? [[600, 427, 0.6]] : W === 390 ? [[129, 76, 0.29]] : [];
     const fill = (a) => `<rect width="${W}" height="${HH}" fill="${a}"/>`;
     if (kind === "cat") {
-      o = fill("#e7e7eb");
+      if (!tiled) o = fill("#e7e7eb");
       const pg0 = W === 1280 || W === 390,
-        s0 = pg0 ? S : W / 360;
+        s0 = pg0 ? S : W / 360,
+        bigPaw = paw("#dcdce2");
       // big soft patches, so the grey is not a blank sheet
-      for (let k = 0; k < n * 3; k++)
-        o += G(
-          W * (k % 2 ? 0.9 - R(k, 1) * 0.22 : 0.08 + R(k, 1) * 0.24),
+      for (let k = 0; k < n * 3; k++) {
+        const z = (pg0 ? 1.7 + R(k, 3) * 0.6 : 1.1) * s0;
+        o += put(
           (HH * (k + 0.35)) / (n * 3),
-          (R(k, 4) - 0.5) * 70,
-          (pg0 ? 1.7 + R(k, 3) * 0.6 : 1.1) * s0,
-          paw("#dcdce2"),
+          52 * z,
+          (yy) => G(W * (k % 2 ? 0.9 - R(k, 1) * 0.22 : 0.08 + R(k, 1) * 0.24), yy, (R(k, 4) - 0.5) * 70, z, bigPaw),
         );
+      }
       if (pg0) {
         // one thread of wool wandering down the page, and the ball it came from
-        const m = Math.round(HH / (PH ? 400 : 430));
+        const m = Math.max(2, Math.round(HH / (PH ? 400 : 430) / 2) * 2);
         let d = "";
         for (let k = 0; k < m; k++) {
           const f = k % 2,
             X = (t) => N2(f ? W * (1 - t) : W * t),
             y = (HH * (k + (PH ? 0.86 : 0.8))) / m,
-            q = (v) => N2(y + v * S),
             l = f ? 0.34 : 0.6,
             r = (58 * S) / W; // in from one side, one loop, out of the other
-          d += `M${X(-0.04)},${q(-50)} C${X(0.14)},${q(60)} ${X(l - 0.12)},${q(50)} ${X(l)},${q(0)} C${X(l + r * 1.2)},${q(-44)} ${X(l + r * 0.4)},${q(-92)} ${X(l - r * 0.2)},${q(-72)} C${X(l - r * 1.1)},${q(-46)} ${X(l - r * 0.2)},${q(26)} ${X(l + 0.12)},${q(18)} S${X(0.9)},${q(-70)} ${X(1.04)},${q(-20)}`;
+          d += put(y, 108 * S, (yy) => {
+            const q = (v) => N2(yy + v * S);
+            return `M${X(-0.04)},${q(-50)} C${X(0.14)},${q(60)} ${X(l - 0.12)},${q(50)} ${X(l)},${q(0)} C${X(l + r * 1.2)},${q(-44)} ${X(l + r * 0.4)},${q(-92)} ${X(l - r * 0.2)},${q(-72)} C${X(l - r * 1.1)},${q(-46)} ${X(l - r * 0.2)},${q(26)} ${X(l + 0.12)},${q(18)} S${X(0.9)},${q(-70)} ${X(1.04)},${q(-20)}`;
+          });
         }
         o += `<path d="${d}" fill="none" stroke="#f2b3ba" stroke-width="${N2(5 * S)}" stroke-linecap="round"/>`;
         // a walk of small prints
+        const smallPaw = paw("#b9b9c2");
         for (let j = 0; j < n; j++) {
           const L = Math.round(W / (62 * S)) + 1;
           for (let i = 0; i < L; i++) {
             const t = i / (L - 1),
-              y = st * (j + 0.5) + Math.sin(t * 5 + j * 2) * st * 0.2 + (i % 2 ? 11 : -11) * S;
-            o += G(
-              W * (j % 2 ? 1 - t : t),
-              y,
-              (j % 2 ? -90 : 90) + Math.cos(t * 5 + j * 2) * 24 * (j % 2 ? -1 : 1),
-              0.27 * S,
-              paw("#b9b9c2"),
-            );
+              y = st * (j + 0.5) + Math.sin(t * 5 + j * 2) * st * 0.2 + (i % 2 ? 11 : -11) * S,
+              rot = (j % 2 ? -90 : 90) + Math.cos(t * 5 + j * 2) * 24 * (j % 2 ? -1 : 1);
+            o += put(y, 24 * S, (yy) => G(W * (j % 2 ? 1 - t : t), yy, rot, 0.27 * S, smallPaw));
           }
         }
       } else o += G(W * 0.82, HH * 0.3, 0, 0.62 * s0, yarn) + G(W * 0.4, HH * 0.97, 0, 1.5 * s0, CATP.sit[1]);
     } else {
-      const X = {
-        spring: ["#ffe3ec", "#fff4f7"],
-        summer: ["#a9defa", "#e3f6ff"],
-        wood: ["#ffe6c4", "#fff5e4"],
-        winter: ["#cfe0f7", "#eef4fd"],
-        sea: ["#c3f0ea", "#e9faf7"],
-        clover: ["#d2efd6", "#f0faf0"],
-        ajisai: ["#e1dafb", "#f4f1fe"],
-      }[kind];
-      df = `<linearGradient id="sk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${X[0]}"/><stop offset="1" stop-color="${X[1]}"/></linearGradient>`;
-      o = fill("url(#sk)");
-      if (kind === "summer")
+      if (!tiled) {
+        const X = SKY[kind];
+        df = `<linearGradient id="sk" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${X[0]}"/><stop offset="1" stop-color="${X[1]}"/></linearGradient>`;
+        o = fill("url(#sk)");
+      }
+      if (kind === "summer") {
+        const whiteCloud = cloud("#ffffff"),
+          paleCloud = cloud("#d3f0ff");
         for (let k = 0; k < n * 2; k++) {
           const y = (st / 2) * (k + 0.9),
-            l = k % 2;
+            l = k % 2,
+            z1 = (1.15 + R(k, 3) * 0.8) * S,
+            z2 = (0.5 + R(k, 5) * 0.35) * S;
           o +=
-            G(
-              W * (l ? 0.86 : 0.12) + (R(k, 1) - 0.5) * W * 0.16,
+            put(
               y + R(k, 2) * 40,
-              0,
-              (1.15 + R(k, 3) * 0.8) * S,
-              cloud("#ffffff"),
-            ) + G(W * (0.4 + 0.24 * R(k, 4)), y - 60 * S, 0, (0.5 + R(k, 5) * 0.35) * S, cloud("#d3f0ff"));
+              162 * z1,
+              (yy) => G(W * (l ? 0.86 : 0.12) + (R(k, 1) - 0.5) * W * 0.16, yy, 0, z1, whiteCloud),
+            ) + put(y - 60 * S, 162 * z2, (yy) => G(W * (0.4 + 0.24 * R(k, 4)), yy, 0, z2, paleCloud));
         }
+      }
       if (kind === "sea") {
-        const step = PH ? 62 : 96,
-          cs = ["#b4e9e2", "#c9f1ec", "#a3e1d9"];
-        for (let y = step, k = 0; y < HH + step; y += step, k++) {
-          const L = PH ? 78 : 132,
-            A = PH ? 9 : 16,
-            ph = ((k % 2) * L) / 2;
-          let d = `M${-L * 2 + ph},${y}`;
-          for (let x = -L * 2 + ph; x < W + L; x += L)
-            d += ` q${L / 4},${-A * 2} ${L / 2},0 q${L / 4},${A * 2} ${L / 2},0`;
-          o += `<path d="${d} V${N2(HH + 40)} H${-L * 2} Z" fill="${cs[k % 3]}"/><path d="${d}" fill="none" stroke="#fff" stroke-width="${PH ? 3 : 5}" stroke-linecap="round"/>`;
+        const cs = ["#b4e9e2", "#c9f1ec", "#a3e1d9"],
+          L = PH ? 78 : 132,
+          A = PH ? 9 : 16;
+        if (tiled) {
+          // Exact 6-wave periods (`lcm(2, 3)`) so both phase and ribbon tint close seamlessly at y = 0 / HH.
+          const count = Math.max(6, Math.round(HH / (PH ? 62 : 96) / 6) * 6),
+            step = HH / count,
+            spans = Math.ceil((W + L * 3) / L),
+            forward = ` q${L / 4},${-A * 2} ${L / 2},0 q${L / 4},${A * 2} ${L / 2},0`.repeat(spans),
+            backward = ` q${-L / 4},${A * 2} ${-L / 2},0 q${-L / 4},${-A * 2} ${-L / 2},0`.repeat(spans);
+          for (let k = -1; k <= count; k++) {
+            const y0 = k * step,
+              y1 = (k + 1) * step,
+              ph0 = (((k % 2) + 2) % 2) * (L / 2),
+              ph1 = ((((k + 1) % 2) + 2) % 2) * (L / 2),
+              x0 = -L * 2 + ph0,
+              x1 = -L * 2 + ph1 + spans * L,
+              top = `M${N2(x0)},${N2(y0)}${forward}`,
+              color = cs[((k % 3) + 3) % 3];
+            o += `<path d="${top} L${N2(x1)},${N2(y1)}${backward} Z" fill="${color}" fill-opacity=".46"/>`;
+            if (k >= 0)
+              o += `<path d="${top}" fill="none" stroke="#fff" stroke-opacity=".88" stroke-width="${PH ? 3 : 5}" stroke-linecap="round"/>`;
+          }
+        } else {
+          const step = PH ? 62 : 96;
+          for (let y = step, k = 0; y < HH + step; y += step, k++) {
+            const ph = ((k % 2) * L) / 2;
+            let d = `M${-L * 2 + ph},${y}`;
+            for (let x = -L * 2 + ph; x < W + L; x += L)
+              d += ` q${L / 4},${-A * 2} ${L / 2},0 q${L / 4},${A * 2} ${L / 2},0`;
+            o += `<path d="${d} V${N2(HH + 40)} H${-L * 2} Z" fill="${cs[k % 3]}"/><path d="${d}" fill="none" stroke="#fff" stroke-width="${PH ? 3 : 5}" stroke-linecap="round"/>`;
+          }
         }
         for (let k = 0; k < n * 4; k++) {
           const l = k % 4,
             x = W * [0.08, 0.56, 0.93, 0.34][l] + (R(k, 1) - 0.5) * 60 * S,
-            y = (HH * (k + 0.35)) / (n * 4) + R(k, 2) * 30;
-          o += G(
-            x,
-            y,
-            R(k, 3) * 70 - 35,
-            (l % 2 ? 0.7 : 1.35 + R(k, 4) * 0.5) * S,
-            shell(["#ffc4b3", "#fff6e6", "#ffdf9e"][k % 3], ["#f79f8c", "#f0cfa6", "#f2bb5c"][k % 3]),
+            y = (HH * (k + 0.35)) / (n * 4) + R(k, 2) * 30,
+            z = (l % 2 ? 0.7 : 1.35 + R(k, 4) * 0.5) * S,
+            sh = shell(["#ffc4b3", "#fff6e6", "#ffdf9e"][k % 3], ["#f79f8c", "#f0cfa6", "#f2bb5c"][k % 3]);
+          o += put(y, 64 * z, (yy) => G(x, yy, R(k, 3) * 70 - 35, z, sh));
+        }
+        for (let k = 0; k < n * 16; k++) {
+          const rad = (6 + 16 * R(k, 9)) * S;
+          o += put(
+            HH * R(k, 8),
+            rad + 2,
+            (yy) =>
+              `<circle cx="${N2(W * R(k, 7))}" cy="${N2(yy)}" r="${N2(rad)}" fill="#fff" fill-opacity="${k % 3 ? 0.35 : 0.75}"/>`,
           );
         }
-        for (let k = 0; k < n * 16; k++)
-          o += `<circle cx="${N2(W * R(k, 7))}" cy="${N2(HH * R(k, 8))}" r="${N2((6 + 16 * R(k, 9)) * S)}" fill="#fff" fill-opacity="${k % 3 ? 0.35 : 0.75}"/>`;
       }
       if (kind === "ajisai") {
         const pal = [
@@ -850,13 +985,23 @@ export function illustrations(PH) {
           ["#a3b4f2", "#bccaf9", "#aebdf6", "#cfd9fc"],
           ["#dcaee9", "#ecc9f3", "#e4bbee", "#f4dcf8"],
         ];
-        for (let k = 0; k < n * 16; k++)
-          o += `<path d="M0,-16 C7,-4 9,2 9,7 A9,9 0 0 1 -9,7 C-9,2 -7,-4 0,-16 Z" fill="#c3d6fb" transform="translate(${N2(W * R(k, 7))} ${N2(HH * R(k, 8))}) scale(${N2((0.7 + R(k, 9) * 0.8) * S)})"/>`;
+        for (let k = 0; k < n * 16; k++) {
+          const z = (0.7 + R(k, 9) * 0.8) * S,
+            x = N2(W * R(k, 7));
+          o += put(
+            HH * R(k, 8),
+            20 * z,
+            (yy) =>
+              `<path d="M0,-16 C7,-4 9,2 9,7 A9,9 0 0 1 -9,7 C-9,2 -7,-4 0,-16 Z" fill="#c3d6fb" transform="translate(${x} ${N2(yy)}) scale(${N2(z)})"/>`,
+          );
+        }
         for (let k = 0; k < n * 5; k++) {
           const l = k % 5,
             x = W * [0.05, 0.95, 0.5, 0.27, 0.76][l],
-            y = st * Math.floor(k / 5) + st * [0.3, 0.12, 0.06, 0.86, 0.9][l];
-          o += G(x, y, 0, (l < 2 ? 1.45 : 0.95) * S, ajisai(pal[k % 3], k));
+            y = st * Math.floor(k / 5) + st * [0.3, 0.12, 0.06, 0.86, 0.9][l],
+            z = (l < 2 ? 1.45 : 0.95) * S,
+            bush = ajisai(pal[k % 3], k);
+          o += put(y, 145 * z, (yy) => G(x, yy, 0, z, bush));
         }
       }
       const many = { spring: 13, summer: 0, wood: 0, winter: 9, sea: 0, clover: 12, ajisai: 0 }[kind] * n,
@@ -867,19 +1012,19 @@ export function illustrations(PH) {
           y = (HH * (k + R(k, 2))) / many,
           z = (k % 5 === 0 ? big : 0.32 + R(k, 3) * 0.5) * S,
           r = R(k, 4) * 360;
-        o +=
+        o += put(y, 92 * z, (yy) =>
           kind === "spring"
             ? k % 5 === 0
-              ? G(x, y, r, z, sakura("#ffc3d6", "#f08db0"))
+              ? G(x, yy, r, z, sakura("#ffc3d6", "#f08db0"))
               : k % 2
-                ? G(x, y, r, z * 0.95, `<path d="${PET}" fill="#ffb0c9"/>`)
-                : G(x, y, r, z * 0.8, sakura("#ffffff", "#f6a5c0"))
+                ? G(x, yy, r, z * 0.95, `<path d="${PET}" fill="#ffb0c9"/>`)
+                : G(x, yy, r, z * 0.8, sakura("#ffffff", "#f6a5c0"))
             : kind === "clover"
               ? k % 6 === 4
-                ? G(x, y, 0, z * 0.9, puff)
+                ? G(x, yy, 0, z * 0.9, puff)
                 : G(
                     x,
-                    y,
+                    yy,
                     (r - 180) * 0.4,
                     z,
                     clover(
@@ -888,36 +1033,52 @@ export function illustrations(PH) {
                       k % 5 === 0,
                     ),
                   )
-              : G(x, y, r, z, flake(k % 2 ? "#ffffff" : "#bcd4f3"));
+              : G(x, yy, r, z, flake(k % 2 ? "#ffffff" : "#bcd4f3")),
+        );
       }
       if (kind === "winter")
-        for (let k = 0; k < n * 34; k++)
-          o += `<circle cx="${N2(W * R(k, 7))}" cy="${N2(HH * R(k, 8))}" r="${N2((4 + 8 * R(k, 9)) * S)}" fill="#fff"/>`;
+        for (let k = 0; k < n * 34; k++) {
+          const rad = (4 + 8 * R(k, 9)) * S;
+          o += put(
+            HH * R(k, 8),
+            rad + 2,
+            (yy) => `<circle cx="${N2(W * R(k, 7))}" cy="${N2(yy)}" r="${N2(rad)}" fill="#fff"/>`,
+          );
+        }
     }
     if (kind === "wood") {
       const gx = PH ? 98 : 172,
-        gy = PH ? 92 : 150,
-        nx = Math.ceil(W / gx) + 1,
-        ny = Math.ceil(HH / gy) + 1; // a whole table of stars she has carved: small enough to show whole between covers
+        ny = tiled ? Math.max(6, Math.round(HH / (PH ? 92 : 150) / 2) * 2) : Math.ceil(HH / (PH ? 92 : 150)) + 1,
+        gy = tiled ? HH / ny : PH ? 92 : 150,
+        nx = Math.ceil(W / gx) + 1; // a whole table of stars she has carved: small enough to show whole between covers
       for (let j = 0; j < ny; j++)
         for (let i = 0; i < nx; i++) {
           const k = j * nx + i,
             m = (i + j * 2) % 5,
             x = (i + (j % 2 ? 0.5 : 0)) * gx - gx * 0.2 + (R(k, 1) - 0.5) * gx * 0.3,
-            y = j * gy + (R(k, 2) - 0.5) * gy * 0.34,
+            y = (j + (tiled ? 0.5 : 0)) * gy + (R(k, 2) - 0.5) * gy * 0.34,
             t = (R(k, 3) - 0.5) * 44;
-          if (hero.some(([a, b, z]) => Math.hypot(a - x, b - y) < z * 85 + (PH ? 36 : 62))) continue;
-          o +=
+          if (
+            hero.some(([a, b, z]) => {
+              const dy = tiled ? Math.min(Math.abs(b - y), HH - Math.abs(b - y)) : Math.abs(b - y);
+              return Math.hypot(a - x, dy) < z * 85 + (PH ? 36 : 62);
+            })
+          )
+            continue;
+          const item =
             m === 1
-              ? G(x, y, t * 3, (0.4 + R(k, 4) * 0.12) * S, momiji(["#ffb488", "#ffa893", "#fbc873"][k % 3]))
+              ? [t * 3, (0.4 + R(k, 4) * 0.12) * S, momiji(["#ffb488", "#ffa893", "#fbc873"][k % 3])]
               : m === 3
-                ? G(x, y, 0, (0.4 + R(k, 4) * 0.1) * S, wood(t))
-                : G(x, y, 0, (0.56 + R(k, 4) * 0.2) * S, wood(t, true));
+                ? [0, (0.4 + R(k, 4) * 0.1) * S, wood(t)]
+                : [0, (0.56 + R(k, 4) * 0.2) * S, wood(t, true)];
+          o += put(y, 110 * item[1], (yy) => G(x, yy, item[0], item[1], item[2]));
         }
-      for (const [x, y, z] of hero) o += G(x, y, 0, z, wood(5));
+      for (const [x, y, z] of hero) {
+        const star = wood(5);
+        o += put(y, 110 * z, (yy) => G(x, yy, 0, z, star));
+      }
     }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" preserveAspectRatio="none" width="${W}" height="${N2(HH)}" viewBox="0 0 ${W} ${N2(HH)}"><defs>${df}${kind === "wood" ? woodDefs : ""}</defs>${o}</svg>`;
-    return raw ? svg : `url("data:image/svg+xml,${encodeURIComponent(svg).replace(/[()']/g, (m) => "%" + m.charCodeAt(0).toString(16))}")`;
+    return wrapSvg(W, HH, df + (kind === "wood" ? woodDefs : ""), o, raw);
   };
   // Small cutouts of the same illustrations for the palette transition.
   const motifs = {
@@ -938,22 +1099,32 @@ export function illustrations(PH) {
     nsnow: () => `<g transform="scale(.6)">${flake("#f2f6ff")}</g>`,
     ncat: () => `<g transform="translate(0 -4)">${paw(MOONCAT)}</g>`,
   };
+  const kindOf = (accent, dark) => (scenes[accent] ?? scenes.blue)[Number(dark)];
   return {
     preview(accent, dark) {
-      const kind = (scenes[accent] ?? scenes.blue)[Number(dark)];
+      const kind = kindOf(accent, dark);
       const wide = accent === "sky" || accent === "amber";
       const [w, h] = wide ? (PH ? [420, 330] : [900, 620]) : PH ? [190, 150] : [330, 230];
-      return once("preview-" + kind, () => backdrop(kind, w, h));
+      return once("preview-" + kind, () => backdrop(kind, w, h, false, false));
     },
     motif(accent, dark) {
-      const kind = (scenes[accent] ?? scenes.blue)[Number(dark)];
+      const kind = kindOf(accent, dark);
       return once("bit" + kind, () =>
         uri("-60 -60 120 120", (kind === "wood" ? `<defs>${woodDefs}</defs>` : "") + motifs[kind]()),
       );
     },
+    sky(accent, dark) {
+      return SKY[kindOf(accent, dark)];
+    },
+    frameColor(accent, dark) {
+      return FRAMES[kindOf(accent, dark)];
+    },
+    ground(accent, dark, raw = false) {
+      if (kindOf(accent, dark) !== "nsnow") return undefined;
+      return once("ground-nsnow-" + Number(raw), () => snowGround(raw));
+    },
     background(accent, dark, height, raw = false) {
-      const kind = (scenes[accent] ?? scenes.blue)[Number(dark)];
-      return backdrop(kind, PH ? 390 : 1280, height, raw);
+      return backdrop(kindOf(accent, dark), PH ? 390 : 1280, height, raw, true);
     },
     cats: catSpots,
     cap,

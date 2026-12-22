@@ -2,6 +2,7 @@
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
 import type { Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
+import { snapCollageScale } from "./collage";
 
 export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
@@ -124,8 +125,9 @@ function load(): Prefs {
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
-      if (!Number.isFinite(values.stickerScale) || values.stickerScale < .65 || values.stickerScale > 1.55)
+      if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;
+      else values.stickerScale = snapCollageScale(values.stickerScale);
       // Older profiles stored Columns even when the player never chose a style.
       // Start them on Float once, then honor any subsequent choice.
       if (skinVersion === undefined) {

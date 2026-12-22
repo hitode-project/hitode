@@ -107,3 +107,44 @@ export function paperOffset(delta: number, height: number) {
   const remainder = delta % height;
   return remainder > 0 ? remainder - height : remainder || 0;
 }
+
+/** Discrete sticker density stops (~1.24x geometric steps; 1 is standard). */
+export const COLLAGE_GEARS = [0.65, 0.8, 1, 1.25, 1.55] as const;
+export const COLLAGE_GEAR_LABELS = ["XS", "S", "M", "L", "XL"] as const;
+
+const END_STEP = Math.log(COLLAGE_GEARS[1] / COLLAGE_GEARS[0]);
+
+/** Continuous fractional gear index for a positive density `scale`. */
+export function scaleToGear(scale: number): number {
+  if (!(scale > 0) || !Number.isFinite(scale)) return 2;
+  const last = COLLAGE_GEARS.length - 1;
+  if (scale <= COLLAGE_GEARS[0]) return Math.log(scale / COLLAGE_GEARS[0]) / END_STEP;
+  if (scale >= COLLAGE_GEARS[last]!) return last + Math.log(scale / COLLAGE_GEARS[last]!) / END_STEP;
+  for (let i = 0; i < last; i++) {
+    const lo = COLLAGE_GEARS[i]!,
+      hi = COLLAGE_GEARS[i + 1]!;
+    if (scale <= hi) return i + Math.log(scale / lo) / Math.log(hi / lo);
+  }
+  return 2;
+}
+
+/** Effective density scale at fractional gear `g`. */
+export function gearToScale(g: number): number {
+  const last = COLLAGE_GEARS.length - 1;
+  if (g <= 0) return COLLAGE_GEARS[0] * Math.exp(g * END_STEP);
+  if (g >= last) return COLLAGE_GEARS[last]! * Math.exp((g - last) * END_STEP);
+  const i = Math.floor(g);
+  const lo = COLLAGE_GEARS[i]!,
+    hi = COLLAGE_GEARS[i + 1]!;
+  return lo * (hi / lo) ** (g - i);
+}
+
+/** Index in `COLLAGE_GEARS` closest to `scale` in logarithmic space. */
+export function collageGearIndex(scale: number): number {
+  return Math.min(COLLAGE_GEARS.length - 1, Math.max(0, Math.round(scaleToGear(scale))));
+}
+
+/** Snaps any persisted `stickerScale` to its nearest discrete gear. */
+export function snapCollageScale(scale: number): number {
+  return COLLAGE_GEARS[collageGearIndex(scale)]!;
+}

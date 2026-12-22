@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { illustrations } from "./collage-art.js";
-import { stickers, rowRange, stickerTraits, paperOffset } from "./collage.ts";
+import {
+  COLLAGE_GEARS,
+  collageGearIndex,
+  gearToScale,
+  paperOffset,
+  rowRange,
+  scaleToGear,
+  snapCollageScale,
+  stickers,
+  stickerTraits,
+} from "./collage.ts";
+import { captureCurtain, CollagePinch, waveEase, waveMaxRadius } from "./collage-motion.ts";
 import { gridZoom } from "./grid-zoom.ts";
 
 const items = Array.from({ length: 80 }, (_, index) => ({
@@ -49,23 +61,46 @@ test("aligned stickers share the bottom edge of each row and keep their aspect r
 });
 
 test("each accent has a distinct scalable day and night illustration at both widths", () => {
+  const css = readFileSync(new URL("../collage.css", import.meta.url), "utf8");
   for (const phone of [true, false]) {
     const art = illustrations(phone);
     const scenes = new Set<string>();
     for (const accent of ["blue", "sky", "teal", "green", "amber", "pink", "violet", "graphite"] as const) {
       for (const dark of [false, true]) {
+        const [skyTop, skyBottom] = art.sky(accent, dark);
+        const theme = dark ? "dark" : "light";
+        const block = css.split(`:root[data-accent="${accent}"][data-theme="${theme}"]`)[1]?.split("}")[0] ?? "";
+        assert.ok(block.includes(`--sky-top: ${skyTop};`), `${accent} ${theme} --sky-top matches collage.css`);
+        assert.ok(block.includes(`--sky-bottom: ${skyBottom};`), `${accent} ${theme} --sky-bottom matches collage.css`);
+        assert.ok(block.includes(`--frame: ${art.frameColor(accent, dark)};`), `${accent} ${theme} --frame matches collage.css`);
+
         const thumbnail = decodeURIComponent(art.preview(accent, dark));
         assert.ok(thumbnail.includes("viewBox="));
+        // Standalone palette thumbnails keep their own sky backdrop rect.
+        assert.match(thumbnail, /<rect width="\d+" height="\d+"/);
         assert.doesNotMatch(thumbnail, /NaN|undefined|Infinity|href="https?:/);
+
         const motif = decodeURIComponent(art.motif(accent, dark));
         assert.ok(motif.includes("viewBox="));
         assert.doesNotMatch(motif, /NaN|undefined|Infinity|href="https?:/);
+
         const scene = decodeURIComponent(art.background(accent, dark, 950));
         assert.ok(scene.includes('viewBox="0 0 ' + (phone ? 390 : 1280) + ' 950"'));
+        // Tiled backgrounds are transparent motif layers over the viewport sky gradient.
+        assert.doesNotMatch(scene, /<rect width="(390|1280)" height="950"/);
         assert.doesNotMatch(scene, /NaN|undefined|Infinity|href="https?:/);
         const svg = art.background(accent, dark, 950, true);
         assert.equal(scene, 'url("data:image/svg+xml,' + svg + '")');
         scenes.add(scene);
+
+        const ground = art.ground(accent, dark, true);
+        if (accent === "blue" && dark) {
+          assert.ok(ground && ground.ratio > 0);
+          assert.ok(ground.svg.includes("viewBox="));
+          assert.doesNotMatch(ground.svg, /NaN|undefined|Infinity/);
+        } else {
+          assert.equal(ground, undefined);
+        }
       }
     }
     assert.equal(scenes.size, 16);
@@ -222,4 +257,187 @@ test("collage cats use compositor translate and snow caps quantize widths into c
   const b = art.cap("g1", 162, 12);
   assert.equal(a, b);
   assert.ok(decodeURIComponent(a).includes('viewBox="0 0 160 '));
+});
+
+test("collage density gears round-trip logarithmically and snap legacy scales", () => {
+  for (const [index, gear] of COLLAGE_GEARS.entries()) {
+    assert.ok(Math.abs(scaleToGear(gear) - index) < 1e-12);
+    assert.ok(Math.abs(gearToScale(index) - gear) < 1e-12);
+    assert.equal(collageGearIndex(gear), index);
+    assert.equal(snapCollageScale(gear), gear);
+  }
+  for (let g = -0.6; g <= COLLAGE_GEARS.length - 0.4; g += 0.17) {
+    assert.ok(Math.abs(scaleToGear(gearToScale(g)) - g) < 1e-9);
+  }
+  assert.equal(snapCollageScale(0.66), 0.65);
+  assert.equal(snapCollageScale(0.83), 0.8);
+  assert.equal(snapCollageScale(1.05), 1);
+  assert.equal(snapCollageScale(1.22), 1.25);
+  assert.equal(snapCollageScale(1.5), 1.55);
+  assert.equal(snapCollageScale(Number.NaN), 1);
+});
+
+test("wave curtain easing is strictly monotonic and max radius clears all viewport corners", () => {
+  assert.equal(waveEase(0), 0);
+  assert.equal(waveEase(1), 1);
+  let prev = 0;
+  for (let step = 1; step <= 200; step++) {
+    const cur = waveEase(step / 200);
+    assert.ok(cur > prev, `waveEase must increase monotonically at step ${step}`);
+    prev = cur;
+  }
+  for (const [w, h] of [[873, 393], [1280, 800], [390, 844]] as const) {
+    for (const origin of [{ x: 0, y: 0 }, { x: w, y: 0 }, { x: 760, y: 165 }, { x: w / 2, y: h / 2 }]) {
+      const r = waveMaxRadius(origin, w, h) * (1 - 0.035);
+      for (const [cx, cy] of [[0, 0], [w, 0], [0, h], [w, h]] as const) {
+        assert.ok(r > Math.hypot(cx - origin.x, cy - origin.y));
+      }
+    }
+  }
+});
+
+test("captureCurtain reverses layer draw order under destination-over on interrupted waves", () => {
+  const ops: string[] = [];
+  const ctx = {
+    globalCompositeOperation: "source-over",
+    fillStyle: "",
+    createLinearGradient: () => ({ addColorStop() {} }),
+    fillRect() {
+      ops.push(`${this.globalCompositeOperation}:sky`);
+    },
+    drawImage(source: { kind: string }, _x: number, y: number) {
+      ops.push(`${this.globalCompositeOperation}:${source.kind}@${y}`);
+    },
+  } as unknown as CanvasRenderingContext2D;
+
+  const snapshot = {
+    sky: ["#0f1936", "#263f72"] as const,
+    paper: { kind: "paper" } as unknown as CanvasImageSource,
+    tileHeight: 600,
+    offsetY: -200,
+    ground: { img: { kind: "ground" } as unknown as CanvasImageSource, ratio: 2 },
+  };
+
+  captureCurtain(ctx, 800, 700, snapshot, false);
+  assert.deepEqual(ops, [
+    "source-over:sky",
+    "source-over:paper@-200",
+    "source-over:paper@400",
+    "source-over:ground@300",
+  ]);
+
+  ops.length = 0;
+  captureCurtain(ctx, 800, 700, snapshot, true);
+  assert.deepEqual(ops, [
+    "destination-over:ground@300",
+    "destination-over:paper@-200",
+    "destination-over:paper@400",
+    "destination-over:sky",
+  ]);
+});
+
+test("CollagePinch steps through discrete gears, culls off-screen cards, and reverses immediately at limits", () => {
+  const frames: FrameRequestCallback[] = [];
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  const prevStyle = globalThis.getComputedStyle;
+  let now = 100;
+  globalThis.requestAnimationFrame = (cb) => (frames.push(cb), frames.length);
+  globalThis.cancelAnimationFrame = () => {};
+  globalThis.getComputedStyle = () => ({ paddingBottom: "140px" }) as unknown as CSSStyleDeclaration;
+
+  try {
+    const width = 358;
+    const build = (gear: number) => stickers(items, width, true, false, true, false, COLLAGE_GEARS[gear]);
+    const initial = build(2);
+    const cards = items.map(() => {
+      const vars = new Map<string, string>();
+      return {
+        vars,
+        style: {
+          transform: "",
+          transformOrigin: "",
+          willChange: "",
+          setProperty: (k: string, v: string) => vars.set(k, v),
+          removeProperty: (k: string) => vars.delete(k),
+        },
+      };
+    });
+    const classes = new Set<string>();
+    const grid = {
+      children: cards,
+      classList: { add: (c: string) => classes.add(c), remove: (c: string) => classes.delete(c) },
+      getAnimations: () => [],
+      getBoundingClientRect: () => ({ left: 16, top: 80, width, height: initial.height }),
+      closest: () => ({}),
+    } as unknown as HTMLElement;
+    const scroller = {
+      scrollTop: 0,
+      clientHeight: 640,
+      getBoundingClientRect: () => ({ left: 0, top: 0, bottom: 640, width: 390, height: 640 }),
+    } as unknown as HTMLElement;
+
+    let restedGear = -1;
+    let restedScroll = -1;
+    let ticks = 0;
+    const pinch = new CollagePinch(
+      grid,
+      scroller,
+      2,
+      initial,
+      width,
+      true,
+      build,
+      (gear, scrollTop, clear) => {
+        restedGear = gear;
+        restedScroll = scrollTop;
+        clear();
+      },
+      () => ticks++,
+    );
+
+    const flush = () => {
+      while (frames.length) {
+        const cb = frames.shift()!;
+        now += 16;
+        cb(now);
+      }
+    };
+
+    // Small spread stays on gear 2 (1.0x) while flexing visible cards only.
+    pinch.pull(1.08, { x: 180, y: 220 });
+    flush();
+    assert.equal(ticks, 0);
+    assert.ok(classes.has("zoomable"));
+    const touchedDuringFlex = cards.filter((c) => c.style.transform !== "").length;
+    assert.ok(touchedDuringFlex > 0 && touchedDuringFlex < cards.length, "off-screen cards stay untouched");
+
+    // Deliberate spread crosses hysteresis into gear 3 (1.25x) with a haptic tick.
+    pinch.pull(1.25, { x: 180, y: 220 });
+    flush();
+    assert.equal(ticks, 1);
+    const activeCard = cards.find((c) => c.style.transform !== "")!;
+    const scaleMatch = /scale\(([^,]+),\s*([^)]+)\)/.exec(activeCard.style.transform);
+    assert.ok(scaleMatch);
+    const meanScale = (Number(scaleMatch[1]) + Number(scaleMatch[2])) * 0.5;
+    assert.ok(Math.abs(parseFloat(activeCard.vars.get("--bd")!) * meanScale - initial.border) < 0.01);
+    assert.ok(Math.abs(parseFloat(activeCard.vars.get("--corner")!) * meanScale - 14) < 0.01);
+
+    // Long wheel burst far past max gear (gear 4 = 1.55x), then immediate reversal by one notch.
+    pinch.pull(10, { x: 180, y: 220 });
+    assert.equal(ticks, 2);
+    pinch.pull(10 / 1.45, { x: 180, y: 220 });
+    assert.equal(ticks, 3);
+    pinch.release();
+    flush();
+
+    assert.equal(restedGear, 3);
+    assert.ok(restedScroll >= 0);
+    assert.equal(classes.has("zoomable"), false);
+    assert.ok(cards.every((c) => c.style.transform === "" && c.vars.size === 0));
+  } finally {
+    globalThis.requestAnimationFrame = prevRaf;
+    globalThis.cancelAnimationFrame = prevCaf;
+    globalThis.getComputedStyle = prevStyle;
+  }
 });
