@@ -484,13 +484,9 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
                 ..
             }) = *def
             {
-                let (kept, read) = head_flags::dependence(kind, width, constant(defs, b));
-                let passed = if matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
-                    FlagSet::of_bits(read)
-                } else {
-                    seen[v].and(FlagSet::of_bits(kept | read))
-                };
-                changed |= join(&mut seen, prior, passed);
+                let (always, wanted) = head_flags::needed(kind, width, constant(defs, b));
+                let wanted = seen[v].and(FlagSet::of_bits(wanted));
+                changed |= join(&mut seen, prior, wanted.or(FlagSet::of_bits(always)));
             }
         }
         for block in &func.blocks {

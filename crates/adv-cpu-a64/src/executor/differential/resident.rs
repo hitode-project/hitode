@@ -5323,8 +5323,58 @@ fn vector_sums_through_memory_match_the_interpreter() {
     }
 }
 
+/// The same with a source of wider elements, whose size comes first.
+const NARROWED: [Echoed; 3] = [
+    ("bytes of words two apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes of dwords six apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 6 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a second store in between", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi)).unwrap();
+        a.mov(byte_ptr(edi + 8 * sign), al).unwrap();
+        a.mov(byte_ptr(edi + sign), 1).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_narrower_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (name, step, body) in NARROWED {
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign).unwrap();
+                latch(a, head);
+            });
+            let count = 200;
+            let mut cpu = keyed_state(count);
+            cpu.regs[7] += 64;
+            if sign < 0 {
+                cpu.regs[6] += (count - 1) * step;
+                cpu.regs[7] += count - 1;
+            }
+            let context = format!("{name}, sign {sign}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+            trial.same_state();
+        }
+    }
+}
+
 /// Registers that add multiples of each other and of what a loop only reads.
-const DOTS: [Echoed; 13] = [
+const DOTS: [Echoed; 14] = [
     ("two sums of a byte", 1, |a, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
         a.add(edx, eax).unwrap();
@@ -5358,6 +5408,12 @@ const DOTS: [Echoed; 13] = [
         for at in 0..8 {
             a.movzx(eax, byte_ptr(esi + at)).unwrap();
             a.add(edx, eax).unwrap();
+        }
+    }),
+    ("difference of eight bytes", 8, |a, _| {
+        for at in 0..8 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.sub(edx, eax).unwrap();
         }
     }),
     ("hash of a byte", 1, |a, _| {
@@ -5437,6 +5493,115 @@ fn vector_sums_of_products_leave_every_bit_exact() {
             }
         }
     }
+}
+
+/// Sums whose parts do not simply add up. These stay exact in any form.
+const INEXACT: [Keyed; 7] = [
+    ("scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.shl(edx, 1).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, 0x4000_0001).unwrap();
+    }),
+    ("only scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.imul_3(edx, edx, 3).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("a bit set between rotations", 1, 0, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 8).unwrap();
+        a.xor(edx, 1).unwrap();
+        a.rol(edx, 8).unwrap();
+    }),
+    ("an addition between rotations", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 16).unwrap();
+        a.add(edx, eax).unwrap();
+        a.rol(edx, 16).unwrap();
+    }),
+    ("both of two byte totals", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of two narrow sums", 4, 0, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(ebp, dword_ptr(eax + 0x71)).unwrap();
+        a.add(eax, 0x92).unwrap();
+        a.and(eax, 0xff).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of a byte and a narrow total", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_of_mixed_steps_match_the_interpreter() {
+    for keyed in INEXACT {
+        let data = keyed_data(keyed);
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for seed in [0x4000_0000, 0xffff_fff0, 0x1234_56ff] {
+                let count = 1000 / keyed.1;
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = seed;
+                if down {
+                    cpu.regs[6] += (count - 1) * keyed.1;
+                    cpu.regs[7] += (count - 1) * keyed.1;
+                }
+                let context = format!("{}, down {down} seed {seed:x}", keyed.0);
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_plans_stay_small_for_shared_operands() {
+    // Each step asks for its operand under two masks.
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        for bit in 0..26 {
+            a.mov(ebx, eax).unwrap();
+            a.and(ebx, !(1 << bit)).unwrap();
+            a.xor(eax, ebx).unwrap();
+        }
+        a.add(edx, eax).unwrap();
+        a.add(esi, 4).unwrap();
+        latch(a, head);
+    });
+    let cpu = keyed_state(200);
+    let mut trial = Trial::new(&image, &cpu, "shared operands", &[], |m| {
+        m.write(DATA, &vector_data(0x31)).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
 }
 
 /// Loops that may stay scalar, but must not batch into something else.

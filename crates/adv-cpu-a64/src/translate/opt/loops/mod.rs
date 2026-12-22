@@ -680,9 +680,9 @@ pub(super) struct Plan {
     /// Every store to this one's place is on a path that excludes the others
     /// and does not read the place later.
     pub exclusive: Option<Stream>,
-    /// Loads whose place earlier iterations store to, which the body accounts
-    /// for.
-    pub echoes: Vec<Value>,
+    /// The first streams of a group of loads and of the group that stores to
+    /// the same places in earlier iterations, which the body accounts for.
+    pub echoes: Vec<(usize, usize)>,
     pub body: Box<dyn BatchBody>,
 }
 
@@ -781,9 +781,7 @@ impl Batch {
                 } else {
                     (group, other)
                 };
-                // One store each, a whole number of iterations away.
-                let echo = |&(_, s): &(usize, Stream)| matches!(s.access, Access::Load(v) if plan.echoes.contains(&v));
-                if reads.iter().all(echo) && loop_.lag(reads, writes).is_some() {
+                if plan.echoes.contains(&(reads[0].0, writes[0].0)) {
                     continue;
                 }
                 let in_place = plan.arm_pairs

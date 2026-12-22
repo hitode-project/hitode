@@ -4,7 +4,8 @@
 //! uses the register, each lane gets its value from those of earlier lanes.
 //!
 //! An iteration may also multiply such a register by a constant, or rotate it
-//! if it uses exclusive or. Both distribute over the combination.
+//! if it uses exclusive or. Both distribute over the combination, so each lane
+//! is first multiplied or rotated as often as the later iterations do it.
 
 use super::{
     Access, Arr, BTreeSet, BatchEmitter, Binary, Builder, Cell, IntOp, IntUnary, Logic, Mask, Op,
@@ -33,11 +34,15 @@ impl Turn {
         }
     }
 
-    fn then(self, next: Self) -> Self {
-        Self {
+    /// Both in this order. A multiplication loses bits that a rotation would
+    /// bring back, so the two do not mix.
+    fn then(self, next: Self) -> Option<Self> {
+        let scales = self.scale != 1 || next.scale != 1;
+        let rotates = self.rotate != 0 || next.rotate != 0;
+        (!(scales && rotates)).then(|| Self {
             scale: self.scale.wrapping_mul(next.scale),
             rotate: (self.rotate + next.rotate) % 32,
-        }
+        })
     }
 
     pub fn emit(self, emitter: &mut BatchEmitter<'_, '_>, param: Value, bits: u32) {
@@ -69,6 +74,8 @@ pub(super) struct Sum {
 pub(super) struct Echo {
     sum: Sum,
     stream: Stream,
+    /// The first stream of its group and of the group that stores there.
+    pub groups: (usize, usize),
     /// How many iterations earlier.
     lag: u32,
     /// The bytes that the strip needs from before it, and how many to load.
@@ -109,10 +116,8 @@ enum Term {
 }
 
 impl Terms {
-    fn any(&self, test: &impl Fn(Term, bool) -> bool) -> bool {
-        self.always
-            .iter()
-            .any(|added| test(added.term, added.minus))
+    fn any(&self, test: &impl Fn(&Added) -> bool) -> bool {
+        self.always.iter().any(test)
             || self
                 .chosen
                 .as_ref()
@@ -174,7 +179,7 @@ impl Values<'_> {
         };
         if turn == Turn::NONE && terms.always.is_empty() && terms.chosen.is_none()
             || !distributes(turn)
-            || !terms.always.iter().all(|added| distributes(added.turn))
+            || terms.any(&|added| !distributes(added.turn))
         {
             return None;
         }
@@ -188,17 +193,19 @@ impl Values<'_> {
     }
 
     /// Finds the groups of loads that read what earlier iterations store.
-    pub fn find_echoes(&mut self) {
-        let groups = self.loop_.groups();
-        for reads in &groups {
+    pub fn find_echoes(&mut self, groups: &[Vec<(usize, Stream)>]) {
+        for reads in groups {
+            // The guards keep the other stores to such places apart.
             let Some((writes, lag)) = groups
                 .iter()
-                .find_map(|writes| Some((writes, self.loop_.lag(reads, writes)?)))
+                .filter_map(|writes| Some((writes, self.loop_.lag(reads, writes)?)))
+                .min_by_key(|&(_, lag)| lag)
             else {
                 continue;
             };
+            let at = (reads[0].0, writes[0].0);
             let columns = reads.iter().zip(writes);
-            let echoes = columns.map(|(&(_, read), &(_, write))| self.echo(read, write, lag));
+            let echoes = columns.map(|(&(_, read), &(_, write))| self.echo(read, write, at, lag));
             let Some(echoes) = echoes.collect::<Option<Vec<_>>>() else {
                 continue;
             };
@@ -214,12 +221,21 @@ impl Values<'_> {
         }
     }
 
-    fn echo(&self, read: Stream, write: Stream, lag: u32) -> Option<(Value, Echo)> {
+    fn echo(
+        &self,
+        read: Stream,
+        write: Stream,
+        groups: (usize, usize),
+        lag: u32,
+    ) -> Option<(Value, Echo)> {
         let (Access::Load(param), Access::Store(next)) = (read.access, write.access) else {
             return None;
         };
         let guard = self.paths.guard.as_ref();
+        // Lanes as wide as the widest stream take the bytes before the strip
+        // as they are.
         if self.func.ty(param) != Type::I32
+            || self.loop_.streams.iter().any(|s| s.width > read.width)
             || guard.is_some_and(|guard| guard.stream.addr == write.addr)
         {
             return None;
@@ -234,6 +250,7 @@ impl Values<'_> {
         let echo = Echo {
             sum,
             stream: read,
+            groups,
             lag,
             bytes,
             loaded,
@@ -261,7 +278,7 @@ impl Values<'_> {
         while v != param {
             budget.set(budget.get().checked_sub(1)?);
             if let Some(scale) = self.multiple(param, v, bits, &Cell::new(16)) {
-                turn = Turn { scale, rotate: 0 }.then(turn);
+                turn = Turn { scale, rotate: 0 }.then(turn)?;
                 break;
             }
             if let Some(tree) = self.paths.selects.get(&v) {
@@ -283,7 +300,7 @@ impl Values<'_> {
                 .turned(v)
                 .filter(|(_, by)| by.rotate == 0 || bits == 32)
             {
-                turn = by.then(turn);
+                turn = by.then(turn)?;
                 v = inner;
                 continue;
             }
@@ -441,24 +458,18 @@ impl Builder<'_> {
         };
         let lane = low_mask(width);
         let low = u32::MAX >> (32 - sum.bits);
-        let negated = !sum.xor && !sum.terms.any(&|_, minus| !minus);
+        let negated = !sum.xor && !sum.terms.any(&|added| !added.minus);
         // A lane as wide as the register wraps as it does. A narrower one
         // must hold every total.
         if lane < low {
-            if sum.turn != Turn::NONE
-                || sum
-                    .terms
-                    .always
-                    .iter()
-                    .any(|added| added.turn != Turn::NONE)
-            {
+            if sum.turn != Turn::NONE || sum.terms.any(&|added| added.turn != Turn::NONE) {
                 return None;
             }
             let most = |term| match term {
                 Term::Value(v) => values.may_set(v),
                 Term::Constant(n) => n,
             };
-            if !negated && sum.terms.any(&|_, minus| minus)
+            if !negated && sum.terms.any(&|added| added.minus)
                 || sum.terms.most(sum.xor, &most) > u64::from(lane)
             {
                 return None;
@@ -560,7 +571,13 @@ impl Builder<'_> {
         };
         let low = u32::MAX >> (32 - bits);
         if mask & !low != 0 {
-            return None;
+            // The lanes hold anything above the bits of the register.
+            if mask & !low & values.may_set(v) != 0 {
+                return None;
+            }
+            let lanes = self.running(v, mask & low)??;
+            let low = self.constant(u128::from(low));
+            return Some(Some(self.binary(Binary::Logic(Logic::And), lanes, low)));
         }
         let arr = self.shape.arr();
         if let Some(iv) = iv {

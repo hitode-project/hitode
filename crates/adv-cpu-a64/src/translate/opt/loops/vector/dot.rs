@@ -23,12 +23,13 @@ const LOADED: VReg = VReg::new(30);
 const ZERO: VReg = VReg::new(31);
 const PRODUCT: VReg = VReg::new(28);
 const TOTAL: VReg = VReg::new(29);
-const WIDE: u8 = 24;
-/// The registers for weights end before these.
+/// The first register for weights, which end before the widened loads.
 const FIRST: u8 = 16;
+const WIDE: u8 = 24;
 
 enum Weights {
-    Ones,
+    /// Each load once, added or subtracted.
+    Once { minus: bool },
     /// As wide as the loads, with products that fit twice that.
     Narrow(VReg),
     /// 32 bits each, from this register on.
@@ -135,7 +136,7 @@ pub(super) fn recognize(
         let form = state.remove(&next)?;
         body.row(next, &form)?;
     }
-    if columns <= 4 && body.rows.iter().all(Row::is_sum) {
+    if columns <= 4 && body.rows.iter().all(Row::is_plain) {
         return None;
     }
     Some(Plan {
@@ -203,9 +204,12 @@ fn form(values: &Values<'_>, v: Value, known: &mut BTreeMap<Value, Form>) -> Opt
 }
 
 impl Row {
-    /// Whether every lane just adds to the register.
-    fn is_sum(&self) -> bool {
-        self.own == 1 && self.others.is_empty() && matches!(self.weights, Some(Weights::Ones))
+    /// Whether a strip of plain lanes does as well.
+    fn is_plain(&self) -> bool {
+        self.own == 1
+            && self.others.is_empty()
+            && self.constant == 0
+            && matches!(self.weights, Some(Weights::Once { .. }))
     }
 }
 
@@ -236,8 +240,10 @@ impl Body {
     }
 
     fn weights(&mut self, weights: &[u32]) -> Option<Weights> {
-        if weights.iter().all(|&n| n == 1) {
-            return Some(Weights::Ones);
+        for (once, minus) in [(1, false), (u32::MAX, true)] {
+            if weights.iter().all(|&n| n == once) {
+                return Some(Weights::Once { minus });
+            }
         }
         let first = FIRST + self.weights.len() as u8;
         let mut pack = |weights: &[u32], bits: u32| {
@@ -300,7 +306,7 @@ impl BatchBody for Body {
             }
             let (total, arr) = match row.weights {
                 None => continue,
-                Some(Weights::Ones) => (LOADED, arr),
+                Some(Weights::Once { .. }) => (LOADED, arr),
                 Some(Weights::Narrow(weights)) => {
                     let (low, twice) = match arr {
                         Arr::B16 => (Arr::B8, Arr::H8),
@@ -328,7 +334,8 @@ impl BatchBody for Body {
                     (TOTAL, Arr::S4)
                 }
             };
-            emitter.reduce_sum(register, 32, total, arr, false);
+            let minus = matches!(row.weights, Some(Weights::Once { minus: true }));
+            emitter.reduce_sum(register, 32, total, arr, minus);
         }
     }
 }

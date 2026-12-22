@@ -226,12 +226,6 @@ impl BatchEmitter<'_, '_> {
         self.combine(value, 32, |size, rd, rn, rm, _, _| rorv(size, rd, rn, rm));
     }
 
-    /// Sets the low `bits` of a register to a lane.
-    pub fn set_lane(&mut self, value: Value, bits: u32, from: VReg, (arr, lane): (Arr, u32)) {
-        self.asm().emit(vumov(arr.log2(), U, from, lane));
-        self.combine(value, bits, |size, rd, _, rm, _, _| mov(size, rd, rm));
-    }
-
     /// Adds the sum of all lanes to the low `bits` of a register, or
     /// subtracts it.
     pub fn reduce_sum(&mut self, value: Value, bits: u32, from: VReg, arr: Arr, negated: bool) {

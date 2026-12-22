@@ -1,5 +1,7 @@
-//! Replace an independent integer data path with a vector of guest iterations.
-//! Compute only the low bits observed by stores. The original scalar iteration
+//! Replace the integer or floating-point data path of a loop with a vector of
+//! guest iterations. Compute only the low bits that stores or sums observe.
+//! `sums` has what depends on earlier iterations, and `dot` the loops that only
+//! read. The original scalar iteration
 //! following the batch region establishes the architectural state. A strip
 //! leaves exact only the registers that some iterations do not set, and those
 //! that add up a value from each.
@@ -259,6 +261,7 @@ enum Step {
         from: VReg,
     },
     Last(Value, u32, VReg),
+    Lanes(VReg, u128),
     RetainLast {
         value: Value,
         bits: u32,
@@ -469,13 +472,14 @@ impl Program {
                         emitter.reduce_sum(param, bits, from, arr, negated);
                     }
                 }
+                Step::Lanes(dst, all) => emitter.vector_constant(dst, all),
                 Step::Last(param, bits, from) => {
                     let last = if self.backwards {
                         0
                     } else {
                         u32::from(self.shape.lanes()) - 1
                     };
-                    emitter.set_lane(param, bits, from, (self.shape.arr(), last));
+                    emitter.retain(param, bits, (from, self.shape.arr().log2(), last));
                 }
                 Step::RetainLast {
                     value,
@@ -547,11 +551,27 @@ impl LoopKernel for Vector {
         {
             return Some(plan);
         }
+        let fits = |group: &[(usize, Stream)]| {
+            // Full vectors use the twelve allocator slots directly. Narrower
+            // columns need an interleaved transfer, which takes at most four.
+            let limit = if group[0].1.width == 16 { 12 } else { 4 };
+            group.len() <= limit
+        };
+        let whole = |group: &[(usize, Stream)]| {
+            let s = group[0].1;
+            s.stride == 0 || s.stride.unsigned_abs() == group.len() as u32 * u32::from(s.width)
+        };
+        if !groups
+            .iter()
+            .all(|group| whole(group) && (!has_write || fits(group)))
+        {
+            return None;
+        }
         let paths = Paths::new(func, loop_)?;
         if paths.guard.is_some() && !func.resident {
             return None;
         }
-        let values = Values::new(func, loop_, &defs, &paths)?;
+        let values = Values::new(func, loop_, &defs, &paths, &groups)?;
         if !has_write
             && values.reduction.is_none()
             && values.sums.is_empty()
@@ -569,17 +589,8 @@ impl LoopKernel for Vector {
         if !has_fp && let Some(plan) = dot::recognize(&values, &paths, &groups) {
             return Some(plan);
         }
-        for group in &groups {
-            let s = group[0].1;
-            // Full vectors use the twelve allocator slots directly. Narrower
-            // columns need an interleaved transfer, which takes at most four.
-            let limit = if s.width == 16 { 12 } else { 4 };
-            if group.len() > limit
-                || s.stride != 0
-                    && s.stride.unsigned_abs() != group.len() as u32 * u32::from(s.width)
-            {
-                return None;
-            }
+        if !groups.iter().all(|group| fits(group)) {
+            return None;
         }
         let width = loop_.streams.iter().map(|s| s.width).max()?;
         let shapes = if has_fp {
@@ -645,7 +656,7 @@ impl LoopKernel for Vector {
                     epilogue: allocated.epilogue,
                 };
                 let exclusive = paths.guard.as_ref().map(|guard| guard.stream);
-                let echoes = values.echoes.keys().copied().collect();
+                let echoes = values.echoes.values().map(|echo| echo.groups).collect();
                 let body: Box<dyn BatchBody> = match (allocated.stored, paths.guard) {
                     (Some(stored), Some(guard)) => Box::new(guarded::Body {
                         program,
@@ -701,6 +712,9 @@ struct Values<'a> {
     known: Known,
 }
 
+/// How many pairs of a value and a mask a loop may take to vectorize.
+const MASKED: usize = 1024;
+
 /// What `Values` has found. Definitions share operands, so a walk without
 /// this could visit one many times.
 #[derive(Default)]
@@ -724,7 +738,13 @@ fn remember<K: Ord + Copy, T: Copy>(
 }
 
 impl<'a> Values<'a> {
-    fn new(func: &'a Func, loop_: &'a Loop, defs: &'a Defs, paths: &'a Paths) -> Option<Self> {
+    fn new(
+        func: &'a Func,
+        loop_: &'a Loop,
+        defs: &'a Defs,
+        paths: &'a Paths,
+        groups: &[Vec<(usize, Stream)>],
+    ) -> Option<Self> {
         let mut values = Self {
             func,
             defs,
@@ -936,7 +956,9 @@ impl<'a> Values<'a> {
                 return None;
             }
         }
-        values.find_echoes();
+        if loop_.streams.iter().any(|s| s.write()) {
+            values.find_echoes(groups);
+        }
         Some(values)
     }
 
@@ -1035,6 +1057,9 @@ impl<'a> Values<'a> {
     }
 
     fn independent(&self, v: Value, bits: u32) -> bool {
+        if self.known.independent.borrow().len() > MASKED {
+            return false;
+        }
         let find = || self.find_independent(v, bits);
         remember(&self.known.independent, (v, bits), find)
     }
@@ -1490,6 +1515,10 @@ impl<'a> Builder<'a> {
         if let Some(&id) = self.mapped.get(&(v, mask)) {
             return Some(id);
         }
+        // Shared operands may be wanted under very many masks.
+        if self.mapped.len() > MASKED {
+            return None;
+        }
         let id = self.scalar_op(v, mask)?;
         self.mapped.insert((v, mask), id);
         Some(id)
@@ -1561,11 +1590,16 @@ impl<'a> Builder<'a> {
             Op::Int(op, a, b) => match op {
                 IntOp::And | IntOp::Or | IntOp::Xor => {
                     let (a, b, kind) = match op {
-                        IntOp::And => (
-                            self.scalar(a, mask & self.values.may_set(b))?,
-                            self.scalar(b, mask & self.values.may_set(a))?,
-                            Logic::And,
-                        ),
+                        IntOp::And => {
+                            // Lanes hold anything where they are not asked, so
+                            // one side must be right where the other is not.
+                            let (sa, sb) = (self.values.may_set(a), self.values.may_set(b));
+                            (
+                                self.scalar(a, mask & sb)?,
+                                self.scalar(b, mask & (sa | !sb))?,
+                                Logic::And,
+                            )
+                        }
                         IntOp::Or => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Orr),
                         _ => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Eor),
                     };
@@ -2507,12 +2541,7 @@ impl<'a> Builder<'a> {
             OpCode::Select => {
                 code.push(Step::Word(vtbl(true, 1, target(), read(0), read(1))));
             }
-            OpCode::Lanes(all) => {
-                code.push(Step::Imm(all as u64));
-                code.push(Step::Word(fmov_to_v(Size::X, target(), SCALAR)));
-                code.push(Step::Imm((all >> 64) as u64));
-                code.push(Step::Word(vins_general(3, target(), 1, SCALAR)));
-            }
+            OpCode::Lanes(all) => code.push(Step::Lanes(target(), all)),
             OpCode::Slide(bytes) => {
                 code.push(Step::Word(vext(target(), read(0), read(1), bytes)));
             }
