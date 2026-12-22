@@ -143,11 +143,20 @@ def select_device(serial):
     return matches[0]
 
 
-def app_pid(serial):
-    return adb(serial, 'shell', f'pidof {APP} || true')
+def remaining(deadline, limit=None):
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise Failure('timeout', 'Wait deadline exceeded', action='Check status and logs')
+    return min(left, limit) if limit is not None else left
 
 
-def running(session):
+def app_pid(serial, deadline=None):
+    return adb(serial, 'shell', f'pidof {APP} || true', timeout=remaining(deadline, 15))
+
+
+def running(session, deadline=None):
     if not session:
         return False
     if session['kind'] == 'app':
@@ -155,9 +164,10 @@ def running(session):
         if ended.exists():
             return False
         try:
-            pid = app_pid(session['serial'])
+            pid = app_pid(session['serial'], deadline)
         except Failure as error:
-            error.details['action'] = 'Reconnect the device or run down --forget to detach without stopping the app'
+            if error.details['code'] == 'adb_failed':
+                error.details['action'] = 'Reconnect the device or run down --forget to detach without stopping the app'
             raise
         if pid == session['pid']:
             return True
@@ -167,13 +177,13 @@ def running(session):
     return entry.get('run') == session['run'] and control.alive(session)
 
 
-def active():
+def active(deadline=None):
     session = read(STATE / 'session.json')
-    return session if running(session) else None
+    return session if running(session, deadline) else None
 
 
-def current():
-    session = active()
+def current(deadline=None):
+    session = active(deadline)
     if not session:
         raise Failure('no_session', 'No active session in this worktree', action='Run use, then up')
     return session
@@ -250,7 +260,7 @@ def up(args, build_runner, build_apk):
         session = launch(args, build_runner, build_apk)
     if session['kind'] == 'app':
         return status(session)
-    return wait_ready(session, args.timeout)
+    return wait_ready(session, time.monotonic() + args.timeout)
 
 
 def launch(args, build_runner, build_apk):
@@ -299,18 +309,19 @@ def send(session, line, timeout=30):
 
 
 @contextmanager
-def debugger(session):
+def debugger(session, deadline=None):
     port = client = None
     try:
         if session['target'] == 'mac':
             sockets = list(debug.socket_dir().glob(f"{session['runner_pid']}-*.sock"))
             if not sockets:
                 raise ConnectionError('Waiting for the runner debugger')
-            client = debug.Session(path=sockets[0], timeout=8)
+            client = debug.Session(path=sockets[0], timeout=remaining(deadline, 8))
             client.info = client.read_info()
         else:
-            port = adb(session['serial'], 'forward', 'tcp:0', 'localabstract:hitode-debug')
-            client = debug.Session(port=int(port), timeout=8)
+            port = adb(session['serial'], 'forward', 'tcp:0', 'localabstract:hitode-debug',
+                       timeout=remaining(deadline, 15))
+            client = debug.Session(port=int(port), timeout=remaining(deadline, 8))
         fields = client.info
         if session['kind'] == 'app':
             matches = fields['pid'] == session['pid']
@@ -328,7 +339,9 @@ def debugger(session):
             client.reader.close()
             client.sock.close()
         if port:
-            adb(session['serial'], 'forward', '--remove', f'tcp:{port}', check=False)
+            # Always release an acquired forward, even if the wait just expired.
+            timeout = 15 if deadline is None else max(.1, min(15, deadline - time.monotonic()))
+            adb(session['serial'], 'forward', '--remove', f'tcp:{port}', check=False, timeout=timeout)
 
 
 def state(session, info):
@@ -356,14 +369,14 @@ def waiting(session, error):
                 else 'Check logs if the debugger does not appear')
 
 
-def status(session=None):
+def status(session=None, deadline=None):
     session = session or read(STATE / 'session.json')
     if not session:
         return dict(state='idle', selected=context(), action='Run use, then up')
-    if not running(session):
+    if not running(session, deadline):
         return exited(session)
     try:
-        with debugger(session) as client:
+        with debugger(session, deadline) as client:
             return state(session, client.info)
     except (ConnectionError, FileNotFoundError) as error:
         return waiting(session, error)
@@ -416,25 +429,22 @@ def summary(result):
 
 
 def wait_exit(session, deadline):
-    while running(session):
-        if time.monotonic() >= deadline:
-            raise Failure('timeout', 'Session is still running', run=session['run'])
-        time.sleep(.1)
+    while running(session, deadline):
+        time.sleep(min(.1, remaining(deadline)))
+    remaining(deadline)
     return exited(session)
 
 
-def wait_ready(session, timeout):
-    deadline = time.monotonic() + timeout
+def wait_ready(session, deadline):
     while True:
-        result = status(session)
+        result = status(session, deadline)
+        remaining(deadline)
         if result['state'] in ('running', 'paused'):
             return result
         if result['state'] != 'waiting':
             raise Failure('launch_failed', 'Runner exited before debugger startup', run=session['run'],
                           log=str(Path(session['run']) / 'stderr.log'))
-        if time.monotonic() >= deadline:
-            raise Failure('timeout', 'Debugger did not become ready', run=session['run'], action='Check logs or down')
-        time.sleep(.1)
+        time.sleep(min(.1, remaining(deadline)))
 
 
 def wait(args):
@@ -447,9 +457,9 @@ def wait(args):
         if not previous:
             raise Failure('no_session', 'No run to wait for')
         return wait_exit(previous, deadline)
-    session = current()
+    session = current(deadline)
     if condition == 'ready':
-        return wait_ready(session, args.timeout)
+        return wait_ready(session, deadline)
     words = ['--timeout', str(args.timeout), condition, *args.values]
     try:
         expected = control.parse_wait(words)
@@ -458,15 +468,20 @@ def wait(args):
     if session['kind'] == 'app':
         if condition != 'frames':
             raise Failure('unsupported', 'Window and hit tests require adv-run')
-        with debugger(session) as client:
+        with debugger(session, deadline) as client:
             first = int(client.info['frames'])
-            while time.monotonic() < deadline:
+            while True:
+                client.sock.settimeout(remaining(deadline, 8))
                 info = client.read_info()
                 if int(info['frames']) - first >= expected['frames']:
-                    return state(session, info)
-                time.sleep(.1)
-        raise Failure('timeout', 'No matching frame before the deadline')
-    return {'condition': expected, 'result': send(session, 'wait ' + ' '.join(words), args.timeout + 1)}
+                    break
+                time.sleep(min(.1, remaining(deadline)))
+        remaining(deadline)
+        return state(session, info)
+    words[1] = str(remaining(deadline))
+    result = send(session, 'wait ' + ' '.join(words), remaining(deadline))
+    remaining(deadline)
+    return {'condition': expected, 'result': result}
 
 
 def logs(args):

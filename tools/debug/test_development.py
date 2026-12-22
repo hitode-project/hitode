@@ -93,7 +93,15 @@ class Development(unittest.TestCase):
             with self.assertRaisesRegex(sessions.Failure, 'different session'):
                 with sessions.debugger(self.session):
                     self.fail('wrong process')
-            adb.assert_called_with('test', 'forward', '--remove', 'tcp:1234', check=False)
+            adb.assert_called_with('test', 'forward', '--remove', 'tcp:1234', check=False, timeout=15)
+
+    def test_wait_rejects_late_device_reply(self):
+        sessions.save(self.run_dir / 'session.json', self.session)
+        with patch.object(sessions, 'adb', return_value='') as adb, \
+                patch.object(sessions.time, 'monotonic', side_effect=[0, .01, .25]):
+            result = self.cli('wait', 'exit', '--timeout', '.02', code=1)
+        self.assertEqual(result['error']['code'], 'timeout')
+        self.assertAlmostEqual(adb.call_args.kwargs['timeout'], .01)
 
     def test_live_json_lines(self):
         sessions.save(self.run_dir / 'session.json', self.session)

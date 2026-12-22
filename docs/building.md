@@ -288,6 +288,15 @@ and forwards its port 5173 over USB. Both use the application ID
 `CARGO_PROFILE_DEV_OPT_LEVEL` is already set. Svelte and CSS edits go through
 Vite. Native edits require a rebuild and restart.
 
+To install the development APK and start a debug session, run
+`python tools/dev.py use android --app` then `python tools/dev.py up --binary <debug-apk>`.
+For a manual launch without the session tools, use the development package:
+
+```sh
+adb install -r <debug-apk>
+adb shell am start -W -n org.hitode.launcher.dev/org.hitode.launcher.MainActivity
+```
+
 The Android app is the launcher built for Android. It needs Android SDK platform and build tools 36, NDK r28c or newer, JDK 21 and the `aarch64-linux-android` Rust target, with `JAVA_HOME`, `ANDROID_HOME` and `NDK_HOME` set. Like the iOS app, it links a decode-only static FFmpeg built from `ffmpeg.json`.
 
 ```sh
@@ -302,7 +311,7 @@ python3 tools/macos/package_launcher.py android
 - `python3 tools/android/check-apk.py <apk>` checks 16 KiB ELF and ZIP alignment and verifies the compression method of each payload.
 - `tools/android/run-cpu-tests.ps1` runs the CPU tests on a device through adb. [tools/android/README.md](../tools/android/README.md) covers its options.
 
-Install and start the app:
+Install and start the signed **release** app:
 
 ```sh
 adb install -r <signed apk>

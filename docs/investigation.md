@@ -164,6 +164,8 @@ Add `--json` for UTF-8 stdout with `command` and `ok` on each result.
 Exit codes are 0 for success, 1 for operational errors and 2 for usage errors.
 Failures include `error.code`, `error.message` and, when available, a suggested
 `action`, `log` or `run`. Use bounded waits and `live --count N` in automation.
+`wait --timeout` gives device checks and debugger polling one shared deadline.
+A reply arriving after that deadline is a timeout.
 A successful wait for exit means the process ended. Inspect `exit_code`
 for its outcome.
 
