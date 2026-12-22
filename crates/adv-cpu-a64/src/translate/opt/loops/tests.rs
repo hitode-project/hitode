@@ -124,6 +124,7 @@ impl LoopKernel for TestKernel {
             inputs: vec![],
             arm_pairs: false,
             exclusive: None,
+            echoes: vec![],
             body: Box::new(Self),
         })
     }

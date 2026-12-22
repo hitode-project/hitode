@@ -316,13 +316,16 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         }
         let Some(Op::Flags {
             kind,
+            width,
+            b,
             prior: Some(prior),
             ..
         }) = defs[v.0 as usize]
         else {
             return false;
         };
-        if bits.minus(kept(kind)).any(FlagSet::ALL) {
+        let (kept, _) = head_flags::dependence(kind, width, constant(&defs, b));
+        if bits.minus(FlagSet::of_bits(kept)).any(FlagSet::ALL) {
             return false;
         }
         v = prior;
@@ -475,21 +478,15 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
         for (v, def) in defs.iter().enumerate() {
             if let Some(Op::Flags {
                 kind,
+                width,
+                b,
                 prior: Some(prior),
                 ..
             }) = *def
             {
-                let read = match kind {
-                    FlagKind::AddCarry | FlagKind::SubBorrow => FlagSet::CF,
-                    FlagKind::Shl
-                    | FlagKind::Shr
-                    | FlagKind::Sar
-                    | FlagKind::Rol
-                    | FlagKind::Ror => seen[v],
-                    _ => FlagSet::NONE,
-                };
-                let passed = seen[v].minus(seen[v].minus(kept(kind)));
-                changed |= join(&mut seen, prior, read.or(passed));
+                let (always, wanted) = head_flags::needed(kind, width, constant(defs, b));
+                let wanted = seen[v].and(FlagSet::of_bits(wanted));
+                changed |= join(&mut seen, prior, wanted.or(FlagSet::of_bits(always)));
             }
         }
         for block in &func.blocks {
@@ -504,19 +501,6 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
         if !changed {
             return seen;
         }
-    }
-}
-
-/// The status flags a kind leaves as its prior had them.
-fn kept(kind: FlagKind) -> FlagSet {
-    match kind {
-        FlagKind::Increment | FlagKind::Decrement => FlagSet::CF,
-        FlagKind::CarryBit => FlagSet::ALL.minus(FlagSet::CF),
-        FlagKind::MulSigned | FlagKind::MulUnsigned | FlagKind::Rol | FlagKind::Ror => {
-            FlagSet::ALL.minus(FlagSet::CF.or(FlagSet::OF))
-        }
-        FlagKind::Sahf | FlagKind::X87CompareFold => FlagSet::OF,
-        _ => FlagSet::NONE,
     }
 }
 

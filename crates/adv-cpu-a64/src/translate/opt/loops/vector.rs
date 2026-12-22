@@ -1,7 +1,10 @@
-//! Replace an independent integer data path with a vector of guest iterations.
-//! Compute only the low bits observed by stores. The original scalar iteration
+//! Replace the integer or floating-point data path of a loop with a vector of
+//! guest iterations. Compute only the low bits that stores or sums observe.
+//! `sums` has what depends on earlier iterations, and `dot` the loops that only
+//! read. The original scalar iteration
 //! following the batch region establishes the architectural state. A strip
-//! leaves exact only the registers that some iterations do not set.
+//! leaves exact only the registers that some iterations do not set, and those
+//! that add up a value from each.
 
 use super::{
     Access, Address, BatchBody, BatchEmitter, Block, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary,
@@ -14,8 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::encode::*;
 
 mod conditional;
+mod dot;
 mod flow;
 mod guarded;
+mod sums;
 use conditional::Path as ClassPath;
 use flow::{Cost, Paths, Tree};
 
@@ -124,6 +129,16 @@ enum OpCode {
     Load(Memory),
     Store(Memory),
     Broadcast(Value),
+    /// What a register that changes holds before the strip.
+    Current(Value),
+    /// The bytes of a vector.
+    Lanes(u128),
+    /// This many bytes over and over, where the read of this iteration is.
+    Before(Stream, u32, u32),
+    /// The bytes of one vector that another selects.
+    Select,
+    /// The last bytes of one vector, then the first of another.
+    Slide(u32),
     BroadcastExactF32(Value),
     ScalarInvariant(Value, bool),
     ScalarConstant(u64),
@@ -171,6 +186,16 @@ enum OpCode {
     /// The low bits of a register from the last lane of ones in a mask, or
     /// of zeros.
     RetainLast(Value, u32, bool),
+    /// Combines all lanes with the low bits of a register.
+    Reduce {
+        param: Value,
+        bits: u32,
+        xor: bool,
+        negated: bool,
+        turn: sums::Turn,
+    },
+    /// Sets the low bits of a register to the lane of the last iteration.
+    Last(Value, u32),
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -227,6 +252,16 @@ enum Step {
     BailNonZeroX(Reg),
     Imm(u64),
     LaneStore(Stream, u32, VReg),
+    Reduce {
+        param: Value,
+        bits: u32,
+        xor: bool,
+        negated: bool,
+        turn: sums::Turn,
+        from: VReg,
+    },
+    Last(Value, u32, VReg),
+    Lanes(VReg, u128),
     RetainLast {
         value: Value,
         bits: u32,
@@ -421,6 +456,31 @@ impl Program {
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
+                Step::Reduce {
+                    param,
+                    bits,
+                    xor,
+                    negated,
+                    turn,
+                    from,
+                } => {
+                    let arr = self.shape.arr();
+                    turn.emit(emitter, param, bits);
+                    if xor {
+                        emitter.reduce_xor(param, bits, from, arr);
+                    } else {
+                        emitter.reduce_sum(param, bits, from, arr, negated);
+                    }
+                }
+                Step::Lanes(dst, all) => emitter.vector_constant(dst, all),
+                Step::Last(param, bits, from) => {
+                    let last = if self.backwards {
+                        0
+                    } else {
+                        u32::from(self.shape.lanes()) - 1
+                    };
+                    emitter.retain(param, bits, (from, self.shape.arr().log2(), last));
+                }
                 Step::RetainLast {
                     value,
                     bits,
@@ -438,8 +498,13 @@ impl Program {
 
 impl BatchBody for Program {
     fn priced(&self) -> bool {
-        let retains = |step: &Step| matches!(step, Step::RetainLast { .. });
-        self.code.iter().any(retains)
+        let writes = |step: &Step| {
+            matches!(
+                step,
+                Step::RetainLast { .. } | Step::Reduce { .. } | Step::Last(..)
+            )
+        };
+        self.code.iter().any(writes)
     }
 
     fn is_float(&self) -> bool {
@@ -486,25 +551,32 @@ impl LoopKernel for Vector {
         {
             return Some(plan);
         }
-        for group in &groups {
-            let s = group[0].1;
+        let fits = |group: &[(usize, Stream)]| {
             // Full vectors use the twelve allocator slots directly. Narrower
             // columns need an interleaved transfer, which takes at most four.
-            let limit = if s.width == 16 { 12 } else { 4 };
-            if group.len() > limit
-                || s.stride != 0
-                    && s.stride.unsigned_abs() != group.len() as u32 * u32::from(s.width)
-            {
-                return None;
-            }
+            let limit = if group[0].1.width == 16 { 12 } else { 4 };
+            group.len() <= limit
+        };
+        let whole = |group: &[(usize, Stream)]| {
+            let s = group[0].1;
+            s.stride == 0 || s.stride.unsigned_abs() == group.len() as u32 * u32::from(s.width)
+        };
+        if !groups
+            .iter()
+            .all(|group| whole(group) && (!has_write || fits(group)))
+        {
+            return None;
         }
-
         let paths = Paths::new(func, loop_)?;
         if paths.guard.is_some() && !func.resident {
             return None;
         }
-        let values = Values::new(func, loop_, &defs, &paths)?;
-        if !has_write && values.reduction.is_none() {
+        let values = Values::new(func, loop_, &defs, &paths, &groups)?;
+        if !has_write
+            && values.reduction.is_none()
+            && values.sums.is_empty()
+            && values.retained.is_empty()
+        {
             return None;
         }
         let has_fp = values.reduction.is_some()
@@ -514,6 +586,12 @@ impl LoopKernel for Vector {
                         || matches!(op, Op::X87Store { .. } | Op::X87Load { .. })
                 })
             });
+        if !has_fp && let Some(plan) = dot::recognize(&values, &paths, &groups) {
+            return Some(plan);
+        }
+        if !groups.iter().all(|group| fits(group)) {
+            return None;
+        }
         let width = loop_.streams.iter().map(|s| s.width).max()?;
         let shapes = if has_fp {
             if paths.branches
@@ -550,6 +628,9 @@ impl LoopKernel for Vector {
             if matches!(shape, Shape::Scalar(w) if w < width) {
                 continue;
             }
+            if !values.echoes.is_empty() && shape != Shape::Scalar(width) {
+                break;
+            }
             let mut builder = Builder::new(&values, shape);
             if let Some(allocated) = builder.build(&groups) {
                 let mut inputs: Vec<Value> = builder
@@ -557,6 +638,7 @@ impl LoopKernel for Vector {
                     .iter()
                     .filter_map(|i| match i.op {
                         OpCode::Broadcast(v)
+                        | OpCode::Current(v)
                         | OpCode::BroadcastExactF32(v)
                         | OpCode::ScalarInvariant(v, _) => Some(v),
                         _ => None,
@@ -567,13 +649,14 @@ impl LoopKernel for Vector {
                 }
                 let program = Program {
                     shape,
-                    backwards: loop_.streams.iter().any(|s| s.stride < 0),
+                    backwards: values.backwards(),
                     preheader: allocated.preheader,
                     code: allocated.body,
                     unroll2: allocated.unroll2,
                     epilogue: allocated.epilogue,
                 };
                 let exclusive = paths.guard.as_ref().map(|guard| guard.stream);
+                let echoes = values.echoes.values().map(|echo| echo.groups).collect();
                 let body: Box<dyn BatchBody> = match (allocated.stored, paths.guard) {
                     (Some(stored), Some(guard)) => Box::new(guarded::Body {
                         program,
@@ -588,6 +671,7 @@ impl LoopKernel for Vector {
                     inputs,
                     arm_pairs: false,
                     exclusive,
+                    echoes,
                     body,
                 });
             }
@@ -618,9 +702,18 @@ struct Values<'a> {
     /// Registers that some iterations leave alone, with what each iteration
     /// leaves in them. A strip leaves them exact.
     retained: BTreeMap<Value, Tree<Value>>,
+    /// Registers that add up a value from each iteration, left exact too.
+    sums: BTreeMap<Value, sums::Sum>,
+    /// What an iteration makes of such a register, with the register.
+    totals: BTreeMap<Value, Value>,
+    /// Reads of what earlier iterations of the strip store.
+    echoes: BTreeMap<Value, sums::Echo>,
     reduction: Option<FpReduction>,
     known: Known,
 }
+
+/// How many pairs of a value and a mask a loop may take to vectorize.
+const MASKED: usize = 1024;
 
 /// What `Values` has found. Definitions share operands, so a walk without
 /// this could visit one many times.
@@ -645,7 +738,13 @@ fn remember<K: Ord + Copy, T: Copy>(
 }
 
 impl<'a> Values<'a> {
-    fn new(func: &'a Func, loop_: &'a Loop, defs: &'a Defs, paths: &'a Paths) -> Option<Self> {
+    fn new(
+        func: &'a Func,
+        loop_: &'a Loop,
+        defs: &'a Defs,
+        paths: &'a Paths,
+        groups: &[Vec<(usize, Stream)>],
+    ) -> Option<Self> {
         let mut values = Self {
             func,
             defs,
@@ -653,6 +752,9 @@ impl<'a> Values<'a> {
             paths,
             stable: BTreeMap::new(),
             retained: BTreeMap::new(),
+            sums: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            echoes: BTreeMap::new(),
             reduction: None,
             known: Known::default(),
         };
@@ -716,7 +818,10 @@ impl<'a> Values<'a> {
                 continue;
             } else {
                 let mask = values.unchanged(p, a);
-                if mask != u32::MAX && func.ty(p) == Type::I32 && values.passes(p, a) {
+                if let Some(sum) = values.sum(p, a).filter(|_| func.resident) {
+                    values.totals.extend(sum.totals.iter().map(|&v| (v, p)));
+                    values.sums.insert(p, sum);
+                } else if mask != u32::MAX && func.ty(p) == Type::I32 && values.passes(p, a) {
                     if !func.resident {
                         return None;
                     }
@@ -735,7 +840,7 @@ impl<'a> Values<'a> {
             }
             for &(_, op) in &data.insts {
                 let allowed = match op {
-                    Op::Int(IntOp::Shl | IntOp::Shr | IntOp::Sar, _, b) => {
+                    Op::Int(IntOp::Shl | IntOp::Shr | IntOp::Sar | IntOp::Ror, _, b) => {
                         defs.constant(b).is_some()
                     }
                     Op::Int(
@@ -753,13 +858,17 @@ impl<'a> Values<'a> {
                     | Op::Flags {
                         kind:
                             FlagKind::Add
+                            | FlagKind::AddCarry
                             | FlagKind::Sub
+                            | FlagKind::SubBorrow
                             | FlagKind::Increment
                             | FlagKind::Decrement
                             | FlagKind::Logic
                             | FlagKind::Shl
                             | FlagKind::Shr
                             | FlagKind::Sar
+                            | FlagKind::Rol
+                            | FlagKind::Ror
                             | FlagKind::MulSigned,
                         ..
                     }
@@ -847,6 +956,9 @@ impl<'a> Values<'a> {
                 return None;
             }
         }
+        if loop_.streams.iter().any(|s| s.write()) {
+            values.find_echoes(groups);
+        }
         Some(values)
     }
 
@@ -874,7 +986,7 @@ impl<'a> Values<'a> {
         if v == p || !self.passes(p, v) {
             return Some(Tree::Leaf(v));
         }
-        self.paths.selects[&v].map(&|&v| self.expand(p, v, budget))
+        self.paths.selects[&v].graft(&|&v| self.expand(p, v, budget))
     }
 
     /// The bits of `p` that `a` always has.
@@ -945,12 +1057,18 @@ impl<'a> Values<'a> {
     }
 
     fn independent(&self, v: Value, bits: u32) -> bool {
+        if self.known.independent.borrow().len() > MASKED {
+            return false;
+        }
         let find = || self.find_independent(v, bits);
         remember(&self.known.independent, (v, bits), find)
     }
 
     fn find_independent(&self, v: Value, bits: u32) -> bool {
-        if bits == 0 || self.defs.invariant(&self.loop_.blocks, v) || self.retained.contains_key(&v)
+        if bits == 0
+            || self.defs.invariant(&self.loop_.blocks, v)
+            || self.retained.contains_key(&v)
+            || self.sums.contains_key(&v)
         {
             return true;
         }
@@ -1057,6 +1175,9 @@ struct Builder<'a> {
     bindings: BTreeMap<Value, Value>,
     conditions: BTreeMap<Value, Mask>,
     masks: BTreeMap<(u32, usize, usize), usize>,
+    /// What each iteration adds to a register, and the register after it.
+    /// Nothing while that is being found.
+    totals: BTreeMap<Value, Option<sums::Running>>,
 }
 
 impl<'a> Builder<'a> {
@@ -1071,6 +1192,7 @@ impl<'a> Builder<'a> {
             bindings: BTreeMap::new(),
             conditions: BTreeMap::new(),
             masks: BTreeMap::new(),
+            totals: BTreeMap::new(),
         }
     }
 
@@ -1089,6 +1211,7 @@ impl<'a> Builder<'a> {
         for group in groups {
             let stream = group[0].1;
             if stream.write()
+                || self.values.echoes(group)
                 || self.shape == Shape::Packed(8)
                     && group
                         .iter()
@@ -1230,6 +1353,9 @@ impl<'a> Builder<'a> {
         {
             self.charge(&values.paths.cost)?;
         }
+        for (&param, sum) in &values.sums {
+            self.sum(param, sum)?;
+        }
         let mut with_store = Vec::new();
         for (&param, left) in &values.retained {
             let lanes = left.map(&|&v| Some(Tree::Leaf(v != param)))?;
@@ -1258,7 +1384,10 @@ impl<'a> Builder<'a> {
             }
             self.defer_loads(at);
         }
-        self.allocate()
+        // Before the strip changes them.
+        self.insts
+            .sort_by_key(|inst| !matches!(inst.op, OpCode::Current(_) | OpCode::Before(..)));
+        self.live_code()
     }
 
     /// Moves the loads that nothing before `at` uses after it, unless they
@@ -1386,6 +1515,10 @@ impl<'a> Builder<'a> {
         if let Some(&id) = self.mapped.get(&(v, mask)) {
             return Some(id);
         }
+        // Shared operands may be wanted under very many masks.
+        if self.mapped.len() > MASKED {
+            return None;
+        }
         let id = self.scalar_op(v, mask)?;
         self.mapped.insert((v, mask), id);
         Some(id)
@@ -1416,6 +1549,9 @@ impl<'a> Builder<'a> {
         {
             return Some(self.emit(OpCode::Broadcast(v), vec![]));
         }
+        if let Some(id) = self.running(v, mask)? {
+            return Some(id);
+        }
         if let Some(tree) = self.values.paths.selects.get(&v) {
             return self.choose(tree, mask);
         }
@@ -1445,14 +1581,25 @@ impl<'a> Builder<'a> {
                 }
             }
             Op::Bits { value, .. } if self.shape == Shape::Packed(8) => self.packed(value)?,
+            Op::Test { .. } => {
+                let (lanes, ones) = self.condition(v)?.register()?;
+                let one = self.constant(1);
+                let op = if ones { Logic::And } else { Logic::Bic };
+                self.binary(Binary::Logic(op), one, lanes)
+            }
             Op::Int(op, a, b) => match op {
                 IntOp::And | IntOp::Or | IntOp::Xor => {
                     let (a, b, kind) = match op {
-                        IntOp::And => (
-                            self.scalar(a, mask & self.values.may_set(b))?,
-                            self.scalar(b, mask & self.values.may_set(a))?,
-                            Logic::And,
-                        ),
+                        IntOp::And => {
+                            // Lanes hold anything where they are not asked, so
+                            // one side must be right where the other is not.
+                            let (sa, sb) = (self.values.may_set(a), self.values.may_set(b));
+                            (
+                                self.scalar(a, mask & sb)?,
+                                self.scalar(b, mask & (sa | !sb))?,
+                                Logic::And,
+                            )
+                        }
                         IntOp::Or => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Orr),
                         _ => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Eor),
                     };
@@ -1559,6 +1706,21 @@ impl<'a> Builder<'a> {
             return None;
         }
         let whole = low_mask(width);
+        if kind == FlagKind::Add {
+            // An addition carries if one side exceeds the room over the other.
+            let arr = self.shape.integers();
+            if !matches!(cond, Cc::b | Cc::ae) || arr.bits() != u32::from(width) * 8 {
+                return None;
+            }
+            let a = self.scalar(a, whole)?;
+            return Some(Comparison {
+                operands: None,
+                op: Binary::UnsignedGt(arr),
+                left: self.scalar(b, whole)?,
+                right: self.emit(OpCode::Unary(Unary::Not), vec![a]),
+                inverted: cond == Cc::ae,
+            });
+        }
         // A result of zero has these bits of `a` clear. A shift by zero keeps
         // older flags.
         let count = self.values.defs.constant(b).map(|n| n as u32 & 31);
@@ -1737,19 +1899,8 @@ impl<'a> Builder<'a> {
                     }));
                 }
             }
-            let mut masked = |lanes, side| {
-                let (mask, op) = match side {
-                    Mask::Ones(mask) => (mask, Logic::And),
-                    Mask::Zeros(mask) => (mask, Logic::Bic),
-                    Mask::All | Mask::None => unreachable!("a comparison has a register"),
-                };
-                self.binary(Binary::Logic(op), lanes, mask)
-            };
-            let lanes = match beyond {
-                [None, None] => continue,
-                [Some(yes), None] => masked(yes, cond),
-                [None, Some(no)] => masked(no, !cond),
-                [Some(yes), Some(no)] => self.blend(cond, yes, no),
+            let Some(lanes) = self.either(cond, beyond) else {
+                continue;
             };
             total = Some(total.map_or(lanes, |total| {
                 self.binary(Binary::Same(Same::Add, arr), total, lanes)
@@ -2306,6 +2457,7 @@ impl<'a> Builder<'a> {
             op,
             OpCode::Constant(_)
                 | OpCode::Broadcast(_)
+                | OpCode::Lanes(_)
                 | OpCode::BroadcastExactF32(_)
                 | OpCode::ScalarInvariant(_, _)
                 | OpCode::ScalarConstant(_)
@@ -2374,6 +2526,24 @@ impl<'a> Builder<'a> {
                     };
                     code.push(Step::Word(fmov_to_v(size, target(), SCALAR)));
                 }
+            }
+            OpCode::Current(value) => code.push(Step::Gp(value, target(), self.shape.arr())),
+            OpCode::Before(stream, iteration, bytes) => {
+                let arr = match bytes {
+                    1 => Arr::B16,
+                    2 => Arr::H8,
+                    4 => Arr::S4,
+                    _ => Arr::D2,
+                };
+                let load = Transfer::Host(vld1r(arr, target(), ADDRESS));
+                code.push(Step::AddressShift(stream, iteration, load));
+            }
+            OpCode::Select => {
+                code.push(Step::Word(vtbl(true, 1, target(), read(0), read(1))));
+            }
+            OpCode::Lanes(all) => code.push(Step::Lanes(target(), all)),
+            OpCode::Slide(bytes) => {
+                code.push(Step::Word(vext(target(), read(0), read(1), bytes)));
             }
             OpCode::Constant(bits) => {
                 if bits == 0 {
@@ -2638,6 +2808,21 @@ impl<'a> Builder<'a> {
             OpCode::AnyStores { .. } | OpCode::Guarded | OpCode::Retain(..) => {
                 unreachable!("`guarded::Stored` holds these")
             }
+            OpCode::Reduce {
+                param,
+                bits,
+                xor,
+                negated,
+                turn,
+            } => code.push(Step::Reduce {
+                param,
+                bits,
+                xor,
+                negated,
+                turn,
+                from: read(0),
+            }),
+            OpCode::Last(param, bits) => code.push(Step::Last(param, bits, read(0))),
             OpCode::RetainLast(value, bits, ones) => code.push(Step::RetainLast {
                 value,
                 bits,
@@ -2927,6 +3112,8 @@ impl<'a> Builder<'a> {
                         | OpCode::Guarded
                         | OpCode::Retain(..)
                         | OpCode::RetainLast(..)
+                        | OpCode::Reduce { .. }
+                        | OpCode::Last(..)
                         | OpCode::ChargeLanes
                 )
             })
