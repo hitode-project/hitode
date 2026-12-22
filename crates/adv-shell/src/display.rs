@@ -408,7 +408,11 @@ pub(crate) fn channel_with_cache(
         },
     ))
 }
-#[cfg(any(target_os = "macos", all(test, feature = "media")))]
+#[cfg(any(
+    target_os = "macos",
+    target_os = "android",
+    all(test, feature = "media")
+))]
 pub(crate) fn headless(
     software: bool,
     view: (u32, u32),

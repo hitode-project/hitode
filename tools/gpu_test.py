@@ -15,6 +15,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from env import android_api, ndk_toolchain
+
 # (package, features, test targets): the GPU suites of the native display path.
 SUITES = [
     ("adv-gpu", [], ["--lib", "--test", "conformance"]),
@@ -28,10 +30,13 @@ REMOTE = "/data/local/tmp/gpu-test"
 
 def android_env(env, ndk):
     """Plain cargo with the NDK toolchain, since cargo-ndk drops the JSON messages."""
-    clang = next((ndk / "toolchains/llvm/prebuilt").iterdir()) / "bin/aarch64-linux-android29-clang"
+    tools = ndk_toolchain(ndk) / "bin"
+    compiler = f"aarch64-linux-android{android_api()}-clang"
+    suffix = ".cmd" if sys.platform == "win32" else ""
+    clang = tools / (compiler + suffix)
     return dict(env, CC_aarch64_linux_android=str(clang),
-                CXX_aarch64_linux_android=f"{clang}++",
-                AR_aarch64_linux_android=str(clang.with_name("llvm-ar")),
+                CXX_aarch64_linux_android=str(tools / (compiler + "++" + suffix)),
+                AR_aarch64_linux_android=str(tools / ("llvm-ar.exe" if sys.platform == "win32" else "llvm-ar")),
                 CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=str(clang))
 
 

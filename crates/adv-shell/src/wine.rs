@@ -498,7 +498,7 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
     crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;

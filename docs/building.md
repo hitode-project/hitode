@@ -156,6 +156,25 @@ font selection and reports without Wine or FFmpeg. The Windows shell has no
 game execution, disc installation, save sets or sync. Use the browser preview
 for the simulated overlay and Android for a live game.
 
+To keep builds on the checkout drive, set these in PowerShell before installing
+dependencies. The paths apply to child processes of this shell.
+
+```powershell
+$cache = Join-Path (Get-Location) 'target/dev/cache'
+New-Item -ItemType Directory -Force "$cache/tmp" | Out-Null
+$env:TEMP = $env:TMP = "$cache/tmp"
+$env:CARGO_TARGET_DIR = "$cache/target"
+$env:npm_config_store_dir = "$cache/pnpm"
+$env:npm_config_cache = "$cache/npm"
+$env:GRADLE_USER_HOME = "$cache/gradle"
+$env:ANDROID_USER_HOME = "$cache/android"
+$env:SCCACHE_DIR = "$cache/sccache"
+```
+
+Keep the Android debug key in a persistent location if you want to update an
+installed development build across cache cleanups. Use JDK 21 for Android and
+leave the legacy `ANDROID_SDK_HOME` unset when using `ANDROID_USER_HOME`.
+
 Native game builds use `media` and need FFmpeg. On Apple silicon:
 
 ```sh
@@ -222,6 +241,14 @@ target/macos/ADV.app/Contents/MacOS/adv-run --wine <distribution> --audio \
 ```
 
 ## Android launcher
+
+For development on Windows x64 or Apple silicon, install the launcher
+dependencies above, Rust with the Android target, cargo-ndk and the SDK,
+NDK and JDK listed below. Put the SDK platform tools on PATH. On Windows,
+set `LIBCLANG_PATH` to the LLVM bin directory containing `libclang.dll` and
+`FFMPEG_DIR` to the extracted `android-ffmpeg` artifact from the corresponding
+Android release workflow run. It contains `include/`, `lib/` and `build.json`.
+On macOS, leave `FFMPEG_DIR` unset to build the pinned Android libraries locally.
 
 The Android app is the launcher built for Android. It needs Android SDK platform and build tools 36, NDK r28c or newer, JDK 21 and the `aarch64-linux-android` Rust target, with `JAVA_HOME`, `ANDROID_HOME` and `NDK_HOME` set. Like the iOS app, it links a decode-only static FFmpeg built from `ffmpeg.json`.
 
