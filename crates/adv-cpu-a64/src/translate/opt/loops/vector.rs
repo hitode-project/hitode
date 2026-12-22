@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::encode::*;
 
 mod conditional;
+mod dot;
 mod flow;
 mod guarded;
 mod sums;
@@ -546,19 +547,6 @@ impl LoopKernel for Vector {
         {
             return Some(plan);
         }
-        for group in &groups {
-            let s = group[0].1;
-            // Full vectors use the twelve allocator slots directly. Narrower
-            // columns need an interleaved transfer, which takes at most four.
-            let limit = if s.width == 16 { 12 } else { 4 };
-            if group.len() > limit
-                || s.stride != 0
-                    && s.stride.unsigned_abs() != group.len() as u32 * u32::from(s.width)
-            {
-                return None;
-            }
-        }
-
         let paths = Paths::new(func, loop_)?;
         if paths.guard.is_some() && !func.resident {
             return None;
@@ -578,6 +566,21 @@ impl LoopKernel for Vector {
                         || matches!(op, Op::X87Store { .. } | Op::X87Load { .. })
                 })
             });
+        if !has_fp && let Some(plan) = dot::recognize(&values, &paths, &groups) {
+            return Some(plan);
+        }
+        for group in &groups {
+            let s = group[0].1;
+            // Full vectors use the twelve allocator slots directly. Narrower
+            // columns need an interleaved transfer, which takes at most four.
+            let limit = if s.width == 16 { 12 } else { 4 };
+            if group.len() > limit
+                || s.stride != 0
+                    && s.stride.unsigned_abs() != group.len() as u32 * u32::from(s.width)
+            {
+                return None;
+            }
+        }
         let width = loop_.streams.iter().map(|s| s.width).max()?;
         let shapes = if has_fp {
             if paths.branches
@@ -835,7 +838,9 @@ impl<'a> Values<'a> {
                     | Op::Flags {
                         kind:
                             FlagKind::Add
+                            | FlagKind::AddCarry
                             | FlagKind::Sub
+                            | FlagKind::SubBorrow
                             | FlagKind::Increment
                             | FlagKind::Decrement
                             | FlagKind::Logic
@@ -1547,6 +1552,12 @@ impl<'a> Builder<'a> {
                 }
             }
             Op::Bits { value, .. } if self.shape == Shape::Packed(8) => self.packed(value)?,
+            Op::Test { .. } => {
+                let (lanes, ones) = self.condition(v)?.register()?;
+                let one = self.constant(1);
+                let op = if ones { Logic::And } else { Logic::Bic };
+                self.binary(Binary::Logic(op), one, lanes)
+            }
             Op::Int(op, a, b) => match op {
                 IntOp::And | IntOp::Or | IntOp::Xor => {
                     let (a, b, kind) = match op {
@@ -1661,6 +1672,21 @@ impl<'a> Builder<'a> {
             return None;
         }
         let whole = low_mask(width);
+        if kind == FlagKind::Add {
+            // An addition carries if one side exceeds the room over the other.
+            let arr = self.shape.integers();
+            if !matches!(cond, Cc::b | Cc::ae) || arr.bits() != u32::from(width) * 8 {
+                return None;
+            }
+            let a = self.scalar(a, whole)?;
+            return Some(Comparison {
+                operands: None,
+                op: Binary::UnsignedGt(arr),
+                left: self.scalar(b, whole)?,
+                right: self.emit(OpCode::Unary(Unary::Not), vec![a]),
+                inverted: cond == Cc::ae,
+            });
+        }
         // A result of zero has these bits of `a` clear. A shift by zero keeps
         // older flags.
         let count = self.values.defs.constant(b).map(|n| n as u32 & 31);

@@ -11,8 +11,8 @@ use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
 use crate::encode::{
-    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, orr, rbit, rorv, shiftv,
-    uaddlv, ubfx, vext, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, fmov_to_v, orr, rbit, rorv,
+    shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
 };
 use loops::vector::Work;
 
@@ -192,6 +192,32 @@ impl BatchEmitter<'_, '_> {
     pub fn scale(&mut self, value: Value, bits: u32, by: u32) {
         self.emitter.imm(U, u64::from(by));
         self.combine(value, bits, |size, rd, rn, rm, _, _| mul(size, rd, rn, rm));
+    }
+
+    pub fn add_constant(&mut self, value: Value, n: u32) {
+        self.emitter.imm(U, u64::from(n));
+        self.combine(value, 32, add);
+    }
+
+    /// Adds another register this many times.
+    pub fn add_multiple(&mut self, value: Value, other: Value, times: u32) {
+        let loc = self.emitter.locations[other.0 as usize];
+        let from = self.emitter.gp_at(loc, U);
+        if times.is_power_of_two() {
+            let shift = times.trailing_zeros();
+            self.asm().emit(lsl_imm(W, U, from, shift));
+        } else {
+            self.emitter.imm(X0, u64::from(times));
+            self.asm().emit(mul(W, U, from, X0));
+        }
+        self.combine(value, 32, add);
+    }
+
+    pub fn vector_constant(&mut self, dst: VReg, all: u128) {
+        self.emitter.imm(U, all as u64);
+        self.asm().emit(fmov_to_v(X, dst, U));
+        self.emitter.imm(U, (all >> 64) as u64);
+        self.asm().emit(vins_general(3, dst, 1, U));
     }
 
     /// Rotates a register to the right.
