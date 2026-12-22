@@ -150,6 +150,8 @@ enum OpCode {
     Guarded {
         ones: bool,
     },
+    /// The low bits of a register from the last lane that stores.
+    Retain(Value, u32),
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -207,11 +209,13 @@ enum Step {
     Imm(u64),
     Charge(i32),
     LaneStore(Stream, u32, VReg),
+    /// The steps up to the next `Retain` store the whole vector.
     Guarded {
         value: VReg,
         mask: VReg,
         ones: bool,
     },
+    Retain(Value, u32, VReg),
     Publish(Value, u32, Type, VReg),
     Update(Value, u32, u32),
     Debit(i32),
@@ -397,7 +401,9 @@ impl Program {
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
-                Step::Guarded { .. } => unreachable!("`guarded::Body` lowers its store"),
+                Step::Guarded { .. } | Step::Retain(..) => {
+                    unreachable!("`guarded::Body` lowers its store")
+                }
             }
         }
     }
@@ -581,6 +587,9 @@ struct Values<'a> {
     loop_: &'a Loop,
     paths: &'a Paths,
     stable: BTreeMap<Value, u32>,
+    /// Registers that only an iteration that stores sets, with the value it
+    /// sets. A strip leaves them exact.
+    retained: BTreeMap<Value, Value>,
     reduction: Option<FpReduction>,
 }
 
@@ -592,6 +601,7 @@ impl<'a> Values<'a> {
             loop_,
             paths,
             stable: BTreeMap::new(),
+            retained: BTreeMap::new(),
             reduction: None,
         };
         let mut exact_int_facts: Option<Vec<Option<(u128, bool)>>> = None;
@@ -652,8 +662,11 @@ impl<'a> Values<'a> {
                 continue;
             } else if loop_.ivs.iter().any(|iv| iv.base == p) {
                 continue;
+            } else if let Some(set) = paths.set_by_store(p, a) {
+                values.retained.insert(p, set);
+                values.unchanged(p, set)
             } else {
-                values.retained(p, a)
+                values.unchanged(p, a)
             };
             values.stable.insert(p, mask);
         }
@@ -780,7 +793,8 @@ impl<'a> Values<'a> {
         Some(values)
     }
 
-    fn retained(&self, p: Value, a: Value) -> u32 {
+    /// The bits of `p` that `a` always has.
+    fn unchanged(&self, p: Value, a: Value) -> u32 {
         if p == a {
             return u32::MAX;
         }
@@ -791,7 +805,7 @@ impl<'a> Values<'a> {
             if let Some(Op::Int(IntOp::And, x, mask)) = self.defs.op(old)
                 && let Some(mask) = self.defs.constant(mask)
             {
-                let retained = self.retained(p, x) & mask as u32 & !self.may_set(fresh);
+                let retained = self.unchanged(p, x) & mask as u32 & !self.may_set(fresh);
                 if retained != 0 {
                     return retained;
                 }
@@ -799,7 +813,7 @@ impl<'a> Values<'a> {
         }
         self.defs
             .constant(r)
-            .map_or(0, |set| self.retained(p, l) & !(set as u32))
+            .map_or(0, |set| self.unchanged(p, l) & !(set as u32))
     }
 
     fn may_set(&self, v: Value) -> u32 {
@@ -809,6 +823,15 @@ impl<'a> Values<'a> {
             Some(Op::Load { width: 2, .. } | Op::IntUnary(IntUnary::ZeroExtend16, _)) => 65535,
             Some(Op::Int(IntOp::And, a, b)) => self.may_set(a) & self.may_set(b),
             Some(Op::Int(IntOp::Or | IntOp::Xor, a, b)) => self.may_set(a) | self.may_set(b),
+            Some(Op::Int(op @ (IntOp::Add | IntOp::Mul), a, b)) => {
+                let (a, b) = (self.may_set(a), self.may_set(b));
+                let most = if op == IntOp::Add {
+                    a.checked_add(b)
+                } else {
+                    a.checked_mul(b)
+                };
+                most.map_or(u32::MAX, |n| u32::MAX.unbounded_shr(n.leading_zeros()))
+            }
             Some(Op::Int(op @ (IntOp::Shl | IntOp::Shr), a, b)) => {
                 self.defs.constant(b).map_or(u32::MAX, |n| {
                     if op == IntOp::Shl {
@@ -823,7 +846,8 @@ impl<'a> Values<'a> {
     }
 
     fn independent(&self, v: Value, bits: u32) -> bool {
-        if bits == 0 || self.defs.invariant(&self.loop_.blocks, v) {
+        if bits == 0 || self.defs.invariant(&self.loop_.blocks, v) || self.retained.contains_key(&v)
+        {
             return true;
         }
         if let Some(&stable) = self.stable.get(&v) {
@@ -964,6 +988,18 @@ impl Paths {
         }
         Some(paths)
     }
+
+    /// What an iteration that stores sets `param` to, if any other keeps it.
+    fn set_by_store(&self, param: Value, returned: Value) -> Option<Value> {
+        let guard = self.guard.as_ref()?;
+        let &(_, taken, fall) = self.selects.get(&returned)?;
+        let (set, kept) = if guard.when {
+            (taken, fall)
+        } else {
+            (fall, taken)
+        };
+        (kept == param).then_some(set)
+    }
 }
 
 struct Comparison {
@@ -1035,9 +1071,10 @@ impl Builder<'_> {
             if let Some(guard) = &self.values.paths.guard
                 && group.iter().any(|&(_, s)| s == guard.stream)
             {
-                if group.len() != 1 || self.shape != Shape::Scalar(stream.width) {
+                if group.len() != 1 {
                     return None;
                 }
+                self.memory_shape(stream, 1)?;
                 continue;
             }
             self.memory_shape(stream, group.len())?;
@@ -1144,7 +1181,22 @@ impl Builder<'_> {
             let cmp = self.compare(guard.cond)?;
             let mask = self.binary(cmp.op, cmp.left, cmp.right);
             let ones = guard.when != cmp.inverted;
+            let lane = low_mask((self.shape.arr().bits() / 8) as u8);
+            let mut retained = Vec::new();
+            for (&param, &set) in &self.values.retained {
+                let bits = match self.values.stable[&param] {
+                    0 if self.values.may_set(set) & !lane == 0 => 32,
+                    0xffff_0000 if lane >= 0xffff => 16,
+                    0xffff_ff00 => 8,
+                    _ => return None,
+                };
+                let mask = if bits == 32 { lane } else { (1 << bits) - 1 };
+                retained.push((param, bits, self.scalar(set, mask)?));
+            }
             self.effect(OpCode::Guarded { ones }, vec![value, mask]);
+            for (param, bits, value) in retained {
+                self.effect(OpCode::Retain(param, bits), vec![value]);
+            }
         }
         self.allocate()
     }
@@ -2307,11 +2359,16 @@ impl Builder<'_> {
             OpCode::Publish(v, lane, ty) => code.push(Step::Publish(v, lane, ty, read(0))),
             OpCode::Update(v, keep, set) => code.push(Step::Update(v, keep, set)),
             OpCode::Debit(cost) => code.push(Step::Debit(cost)),
-            OpCode::Guarded { ones } => code.push(Step::Guarded {
-                value: read(0),
-                mask: read(1),
-                ones,
-            }),
+            OpCode::Guarded { ones } => {
+                code.push(Step::Guarded {
+                    value: read(0),
+                    mask: read(1),
+                    ones,
+                });
+                let stream = self.values.paths.guard.as_ref().unwrap().stream;
+                self.memory(code, Memory { stream, count: 1 }, &[read(0)], 0);
+            }
+            OpCode::Retain(value, bits) => code.push(Step::Retain(value, bits, read(0))),
             OpCode::Charge(cost) => {
                 if inst.inputs.is_empty() {
                     let lanes = if self.shape.repeat() {
@@ -2576,6 +2633,7 @@ impl Builder<'_> {
                         | OpCode::Update(..)
                         | OpCode::Debit(_)
                         | OpCode::Guarded { .. }
+                        | OpCode::Retain(..)
                 )
             })
         {

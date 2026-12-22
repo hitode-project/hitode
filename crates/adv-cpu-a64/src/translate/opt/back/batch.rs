@@ -10,7 +10,7 @@ use crate::translate::front::tags::ConditionCode as Cc;
 use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, VMem, and, orr, vldr_reg, vstr_reg, vumov};
+use crate::encode::{Shift, VMem, and, bfi, orr, vldr_reg, vstr_reg, vumov};
 use loops::vector::ClassPath;
 
 pub(super) struct ClassPrice {
@@ -134,11 +134,29 @@ impl BatchEmitter<'_, '_> {
         }
     }
 
+    /// Puts the low `bits` of a lane of `1 << log2` bytes in a register.
+    pub fn retain(&mut self, value: Value, bits: u32, (from, log2, lane): (VReg, u32, u32)) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(vumov(log2, out, from, lane));
+        } else {
+            self.emitter.gp_at(loc, out);
+            self.asm()
+                .emit_all(&[vumov(log2, U, from, lane), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+    }
+
     pub fn address(&mut self, addr: Address) -> Reg {
+        self.address_in(T, addr);
+        T
+    }
+
+    pub fn address_in(&mut self, dst: Reg, addr: Address) {
         let at = self.guest_address(addr);
         let view = self.emitter.data_view();
-        self.asm().emit(add_ext(X, T, view, at, Extend::Uxtw, 0));
-        T
+        self.asm().emit(add_ext(X, dst, view, at, Extend::Uxtw, 0));
     }
 
     /// Moves one register to or from `addr`.

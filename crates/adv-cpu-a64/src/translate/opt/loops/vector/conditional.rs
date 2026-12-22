@@ -362,6 +362,7 @@ pub(super) fn recognize(
         loop_: lp,
         paths: &paths,
         stable,
+        retained: BTreeMap::new(),
         reduction: None,
     };
     let shape = Shape::Packed(8);

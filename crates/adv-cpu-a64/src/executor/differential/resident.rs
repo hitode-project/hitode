@@ -4430,42 +4430,43 @@ fn vector_conditional_stores_match_every_ordered_arm_pair() {
     }
 }
 
-/// A pixel of `width` bytes copied unless its key test skips it.
-type Keyed = (&'static str, u32, fn(&mut CodeAssembler, CodeLabel));
+/// A pixel of so many bytes that a strip of so many lanes copies unless its
+/// key test skips it.
+type Keyed = (&'static str, u32, u8, fn(&mut CodeAssembler, CodeLabel));
 
-const KEYED: [Keyed; 10] = [
-    ("dword key", 4, |a, skip| {
+const KEYED: [Keyed; 17] = [
+    ("dword key", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.cmp(eax, 0x00ff_00ff).unwrap();
         a.je(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("dword key in a register", 4, |a, skip| {
+    ("dword key in a register", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.cmp(eax, ebx).unwrap();
         a.je(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("zero dword", 4, |a, skip| {
+    ("zero dword", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.xor(eax, ebx).unwrap();
         a.test(eax, eax).unwrap();
         a.jz(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("stores the key only", 4, |a, skip| {
+    ("stores the key only", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.cmp(eax, ebx).unwrap();
         a.jne(skip).unwrap();
         a.mov(dword_ptr(edi), edx).unwrap();
     }),
-    ("unsigned threshold", 4, |a, skip| {
+    ("unsigned threshold", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.cmp(eax, 0x0100_0000).unwrap();
         a.jb(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("half of both", 4, |a, skip| {
+    ("half of both", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.mov(edx, dword_ptr(edi)).unwrap();
         a.cmp(eax, ebx).unwrap();
@@ -4476,34 +4477,99 @@ const KEYED: [Keyed; 10] = [
         a.shr(eax, 1).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("a copy of every pixel as well", 4, |a, skip| {
+    ("a copy of every pixel as well", 4, 4, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
         a.mov(dword_ptr(edi + 2048), eax).unwrap();
         a.cmp(eax, ebx).unwrap();
         a.je(skip).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
     }),
-    ("word key", 2, |a, skip| {
+    ("word key", 2, 8, |a, skip| {
         a.movzx(eax, word_ptr(esi)).unwrap();
         a.cmp(ax, bx).unwrap();
         a.je(skip).unwrap();
         a.mov(word_ptr(edi), ax).unwrap();
     }),
-    ("byte key", 1, |a, skip| {
+    ("byte key", 1, 16, |a, skip| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
         a.cmp(al, bl).unwrap();
         a.je(skip).unwrap();
         a.mov(byte_ptr(edi), al).unwrap();
     }),
-    ("zero byte", 1, |a, skip| {
+    ("zero byte", 1, 16, |a, skip| {
         a.mov(al, byte_ptr(esi)).unwrap();
         a.test(al, al).unwrap();
         a.jz(skip).unwrap();
         a.mov(byte_ptr(edi), al).unwrap();
     }),
+    ("half of a target read late", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.and(eax, 0x00fe_fefe).unwrap();
+        a.and(edx, 0x00fe_fefe).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two registers of the last stored pixel", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.lea(ebp, dword_ptr(eax + edx)).unwrap();
+        a.mov(dword_ptr(edi), ebp).unwrap();
+    }),
+    ("half of a 16-bit target", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, word_ptr(edi)).unwrap();
+        a.and(eax, 0xf7de).unwrap();
+        a.and(edx, 0xf7de).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.shr(edx, 1).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("low word of a register", 2, 8, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dx, word_ptr(edi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.and(eax, 0xffff).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("low byte of a register", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dl, byte_ptr(edi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a register wider than a pixel", 1, 8, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.shl(edx, 8).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("weighted bytes", 1, 8, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.movzx(edx, byte_ptr(edi)).unwrap();
+        a.lea(edx, dword_ptr(edx + edx * 2)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 2).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
 ];
 
-fn keyed_image((_, width, pixel): Keyed, down: bool) -> Image {
+fn keyed_image((_, width, _, pixel): Keyed, down: bool) -> Image {
     Image::loop_body(|a, head, _| {
         let mut skip = a.create_label();
         pixel(a, skip);
@@ -4516,7 +4582,7 @@ fn keyed_image((_, width, pixel): Keyed, down: bool) -> Image {
 }
 
 /// Pixels in runs that skip, runs that store, and strips that mix both.
-fn keyed_data((name, width, _): Keyed) -> Vec<u8> {
+fn keyed_data((name, width, ..): Keyed) -> Vec<u8> {
     let mut rng = Rng(0xc010);
     let key = if name.starts_with("zero byte") {
         0
@@ -4552,8 +4618,11 @@ fn keyed_state(count: u32) -> CpuState {
 #[test]
 fn vector_keyed_copies_store_only_the_lanes_that_store() {
     for keyed in KEYED {
-        let (name, width, _) = keyed;
-        let data = keyed_data(keyed);
+        let (name, width, lanes, _) = keyed;
+        let mut data = keyed_data(keyed);
+        // The scalar tail skips its pixels, so it sets no register anew.
+        let key = data[..32].to_vec();
+        data[968..1000].copy_from_slice(&key);
         for down in [false, true] {
             let image = keyed_image(keyed, down);
             for (count, in_place, fuel) in [
@@ -4575,7 +4644,7 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
                     m.write(DATA, &data).unwrap();
                 });
                 trial.live.native.as_mut().unwrap().count_resident_entries = true;
-                vector_install(&mut trial, cpu, 16 / width as u8);
+                vector_install(&mut trial, cpu, lanes);
                 if let Some(fuel) = fuel {
                     trial.compare(fuel);
                 }
@@ -4596,14 +4665,14 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
 #[test]
 fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
     let declined: [Keyed; 2] = [
-        ("a register that only a store sets", 4, |a, skip| {
+        ("a count of the stored pixels", 4, 0, |a, skip| {
             a.mov(eax, dword_ptr(esi)).unwrap();
             a.cmp(eax, ebx).unwrap();
             a.je(skip).unwrap();
-            a.mov(edx, eax).unwrap();
-            a.mov(dword_ptr(edi), edx).unwrap();
+            a.inc(edx).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
         }),
-        ("one cell for every pixel", 4, |a, skip| {
+        ("one cell for every pixel", 4, 0, |a, skip| {
             a.mov(eax, dword_ptr(esi)).unwrap();
             a.cmp(eax, ebx).unwrap();
             a.je(skip).unwrap();
@@ -4630,7 +4699,7 @@ fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
 fn vector_keyed_copies_take_only_the_faults_of_their_stores() {
     let boundary = SPECIAL + HOST_PAGE as u32;
     for keyed in KEYED.into_iter().filter(|keyed| keyed.0.ends_with("key")) {
-        let (name, width, _) = keyed;
+        let (name, width, ..) = keyed;
         let image = keyed_image(keyed, false);
         let count = 640 / width;
         for ahead in [0, 16, 256, 600] {
