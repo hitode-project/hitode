@@ -4894,7 +4894,7 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
 }
 
 /// Loops that may stay scalar, but must not batch into something else.
-const HAZARDS: [Keyed; 7] = [
+const HAZARDS: [Keyed; 8] = [
     ("a read between stores of every pixel", 4, 0, |a, skip| {
         a.mov(dword_ptr(edi), ebx).unwrap();
         a.mov(eax, dword_ptr(esi)).unwrap();
@@ -4910,6 +4910,21 @@ const HAZARDS: [Keyed; 7] = [
         a.cmp(eax, ebx).unwrap();
         a.je(skip).unwrap();
         a.mov(dword_ptr(edi + 2048), ebp).unwrap();
+    }),
+    ("a register exchanged many times", 1, 0, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(ebx, eax).unwrap();
+        for bit in 0..10 {
+            let mut next = a.create_label();
+            a.cmp(eax, bit * 25 + 3).unwrap();
+            a.jb(next).unwrap();
+            a.mov(ebx, ebp).unwrap();
+            a.mov(ebp, edx).unwrap();
+            a.mov(edx, ebx).unwrap();
+            a.set_label(&mut next).unwrap();
+        }
+        a.mov(byte_ptr(edi), al).unwrap();
     }),
     ("a wide register that only a store sets", 4, 0, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
@@ -4981,7 +4996,7 @@ fn vector_keyed_hazards_match_the_interpreter() {
                     m.write(DATA, &data).unwrap();
                 });
                 assert!(trial.try_install_at(cpu), "{}", trial.context);
-                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                assert_eq!(trial.compare(100_000).0, RunOutcome::ReachedStop);
                 trial.same_state();
             }
         }

@@ -874,7 +874,7 @@ impl<'a> Values<'a> {
         if v == p || !self.passes(p, v) {
             return Some(Tree::Leaf(v));
         }
-        self.paths.selects[&v].map(&|&v| self.expand(p, v, budget))
+        self.paths.selects[&v].graft(&|&v| self.expand(p, v, budget))
     }
 
     /// The bits of `p` that `a` always has.
