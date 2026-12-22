@@ -1392,6 +1392,7 @@ pub fn error_summary(error: &str, elapsed: Duration) -> adv_report::RunSummary {
             exit_code: None,
             processes: 0,
             failed_is_child: false,
+            crash: None,
             dialogs_shown: 0,
             present_size: None,
         }),

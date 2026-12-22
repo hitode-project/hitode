@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { failedRun, buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import { gameCrashed, buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -112,10 +112,18 @@ test("issue URL keeps reports through 8000 encoded characters, compacts when nee
 });
 
 // spec: REPORT-FAIL-3, REPORT-SAVE-4
-test("a Wine exit with a terminal failure opens recovery unless the player stopped it", () => {
-  const summary = { failure: input.failure, run: { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xc0000005" } };
-  assert.equal(failedRun(summary, false), true);
-  assert.equal(failedRun(summary, true), false);
-  assert.equal(failedRun({ ...summary, failure: null }, false), false);
-  assert.equal(failedRun({ ...summary, run: { ...summary.run, stop: "user_force_close" } }, false), false);
+test("archive only guest crashes, including before the first frame", () => {
+  const run = { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xc0000005", crash: "main" as const };
+  const failure = { kind: "cpu" as const, after: "1m_10m" as const };
+  assert.equal(gameCrashed({ run, failure }, false), true);
+  assert.equal(gameCrashed({ run, failure }, true), false);
+  assert.equal(gameCrashed({ run: { ...run, failed_is_child: true }, failure }, false), false);
+  assert.equal(gameCrashed({ run: { ...run, failed_is_child: true, crash: "winedbg" }, failure }, false), true);
+  for (const stop of ["user_close", "user_force_close", "host_error", "panic", "live_snapshot"] as const) {
+    assert.equal(gameCrashed({ run: { ...run, stop }, failure }, false), false);
+  }
+  const exit = { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xffffffff" };
+  assert.equal(gameCrashed({ run: exit, failure }, false), false);
+  assert.equal(gameCrashed({ run: exit, failure: { ...failure, kind: "missing_dll" } }, false), false);
+  assert.equal(gameCrashed({ run: null, failure: null }, false), false);
 });

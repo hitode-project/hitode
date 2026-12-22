@@ -91,7 +91,11 @@ pub struct Record {
 #[derive(Default)]
 struct DispatchFrames(std::collections::HashMap<u32, (u32, Record)>);
 
+/// Wine attempted to start its automatic debugger for this process.
+pub struct Postmortem;
+
 pub(crate) fn postmortem(env: &mut Env<'_>) {
+    env.ext.insert(Postmortem);
     let Some((stack, record)) = env
         .ext
         .get_or_default::<DispatchFrames>()

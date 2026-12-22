@@ -22,7 +22,7 @@ pub use adv_cpu::backend::GuestExt;
 pub use adv_drv::user::WindowPlane;
 pub use adv_machine::exception::Checkpoint;
 pub use adv_nt::exception::{
-    DispatchFailure, ExceptionCounts, LastUnsupported, Record, StubGaps, WINE_STUB,
+    DispatchFailure, ExceptionCounts, LastUnsupported, Postmortem, Record, StubGaps, WINE_STUB,
 };
 pub use adv_nt::identity::Images;
 pub use debug::{
@@ -173,6 +173,8 @@ pub struct ControlMetrics {
 
 pub struct Session {
     pub machine: Machine<Cpu>,
+    /// The original guest PID, independent of which window is in front.
+    pub main_process: u32,
     pub failed_process: Option<u32>,
     pub processes_spawned: u32,
     pub stub_gaps: Rc<RefCell<adv_nt::exception::StubGaps>>,
@@ -962,6 +964,7 @@ impl Session {
             (None, None)
         };
         Ok(Session {
+            main_process: machine.sys.pid,
             machine,
             failed_process: None,
             processes_spawned: 1,

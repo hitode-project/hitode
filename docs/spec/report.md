@@ -129,10 +129,10 @@ Symptoms are `no_start`, `freeze`, `crash`, `stutter`, `graphics`, `sound_video`
 
 ### REPORT-SAVE-4 Game failures
 
-**Rule**: A terminal game failure MUST offer a local report and an editable issue draft without relaunching the game. A user-requested stop MUST NOT trigger failure recovery.
+**Rule**: The launcher MUST archive only a main executable crash or an automatic Wine debugger request, including before the first frame. User stops and host termination MUST NOT trigger recovery.
 **Verification**: Test
 
-The launcher keeps up to ten validated, title-free failure reports in local storage. A later successful run does not replace them. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
+The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
 ### REPORT-SAVE-1 Saved file
 

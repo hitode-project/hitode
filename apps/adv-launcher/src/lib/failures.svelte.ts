@@ -58,7 +58,7 @@ export async function captureFailure(game: Game, summary: RunSummary) {
     });
     const json = await call<string>("report_json", { report }, JSON.stringify(report));
     if (failures.pending.get(id) !== ended) return;
-    failures.entries = [{ id, ended, report: JSON.parse(json) }, ...failures.entries].slice(0, 10);
+    failures.entries = [{ id, ended, report: JSON.parse(json) }, ...failures.entries.filter((entry) => entry.id !== id)];
     failures.unavailable.delete(id);
     persist();
   } catch {

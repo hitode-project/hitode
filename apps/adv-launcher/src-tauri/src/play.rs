@@ -483,6 +483,7 @@ pub async fn live_summary_wait(
                     exit_code: None,
                     processes: 1,
                     failed_is_child: false,
+                    crash: None,
                     dialogs_shown: 0,
                     present_size: None,
                 }),

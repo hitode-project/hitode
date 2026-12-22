@@ -747,6 +747,14 @@ pub enum StopReason {
     UserForceClose,
 }
 
+/// Positive evidence of a guest crash, independent of the process exit code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CrashOrigin {
+    Main,
+    Winedbg,
+}
+
 /// Execution mode and termination metadata for a single run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -758,6 +766,8 @@ pub struct RunInfo {
     pub processes: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub failed_is_child: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crash: Option<CrashOrigin>,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub dialogs_shown: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1599,6 +1609,7 @@ mod tests {
                 exit_code: None,
                 processes: 1,
                 failed_is_child: false,
+                crash: None,
                 dialogs_shown: 0,
                 present_size: None,
             }),

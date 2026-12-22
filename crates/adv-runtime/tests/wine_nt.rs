@@ -453,6 +453,13 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
                 session
                     .machine
                     .ext
+                    .try_get::<adv_runtime::wine::session::Postmortem>()
+                    .is_some()
+            );
+            assert!(
+                session
+                    .machine
+                    .ext
                     .try_get::<adv_runtime::wine::session::Checkpoint>()
                     .is_some()
             );

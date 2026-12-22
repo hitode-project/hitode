@@ -96,6 +96,7 @@ export interface ReportRun {
   exit_code?: string;
   processes: number;
   failed_is_child?: boolean;
+  crash?: "main" | "winedbg";
   dialogs_shown?: number;
   present_size?: [number, number];
 }
@@ -211,10 +212,10 @@ export interface ReportInput {
   apiGaps: ReportApiGaps | null;
   timeline: ReportTimeline | null;
 }
-/** A completed run can carry a failure even when Wine returned an exit status. */
-export function failedRun(summary: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
-  const stop = summary.run?.stop;
-  return !stopped && stop !== "user_close" && stop !== "user_force_close" && stop !== "live_snapshot" && !!summary.failure;
+/** Only the runtime can distinguish a terminal exception from an ordinary exit. */
+export function gameCrashed({ run, failure }: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
+  if (stopped || !failure || !run || (run.stop !== "guest_exit" && run.stop !== "guest_failure")) return false;
+  return run.crash === "winedbg" || (run.crash === "main" && !run.failed_is_child);
 }
 
 export function situationOutcome(situation: Situation): Outcome {

@@ -3,7 +3,7 @@ import { tick, untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
-import { failedRun } from "./report";
+import { gameCrashed } from "./report";
 import { device } from "./device.svelte";
 import {
   importRuntimeComponent,
@@ -270,12 +270,10 @@ class Runs {
       if (!script.shown) return;
     }
     const game = library.get(id);
-    if (game && !script && !game.setup && failedRun(event.summary, stopped)) {
+    if (game && !script && !game.setup && gameCrashed(event.summary, stopped)) {
       void captureFailure(game, event.summary);
-      if (event.summary.failure?.kind !== "missing_dll") {
-        if (showing) nav.replace({ name: "failure", gameId: id });
-        return;
-      }
+      if (showing) nav.replace({ name: "failure", gameId: id });
+      return;
     }
     if ("error" in event && !stopped) {
       this.errors[id] = event.error;
