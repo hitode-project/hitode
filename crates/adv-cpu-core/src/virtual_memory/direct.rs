@@ -292,6 +292,9 @@ pub(super) struct SharedAlias {
     /// Guest view ranges showing another owner's shared pages instead, as
     /// offset to (source, length); see `Reservation::overlay_direct`.
     overlays: std::cell::RefCell<std::collections::BTreeMap<usize, (NonNull<u8>, usize)>>,
+    /// In a tight window translated code can reach the alias, so only host
+    /// pages with committed guest pages open there (IOS-MEM-1).
+    open: Option<std::cell::RefCell<Vec<bool>>>,
     #[cfg(test)]
     fail_after: std::cell::Cell<Option<usize>>,
 }
@@ -332,18 +335,54 @@ impl SharedAlias {
         }) == 0
     }
 
+    fn alias_protection(open: bool) -> libc::c_int {
+        if open {
+            libc::PROT_READ | libc::PROT_WRITE
+        } else {
+            libc::PROT_NONE
+        }
+    }
+
+    /// Opens or closes the alias of whole host pages `span`; always open
+    /// outside a tight window.
+    fn set_open(&self, span: &Range<usize>, host: usize, open: bool) -> bool {
+        let Some(states) = &self.open else {
+            return true;
+        };
+        let mut states = states.borrow_mut();
+        let states = &mut states[span.start / host..span.end / host];
+        if states.iter().all(|&state| state == open) {
+            return true;
+        }
+        // SAFETY: the span is this reservation's alias.
+        let changed = unsafe {
+            libc::mprotect(
+                self.pointer.as_ptr().add(span.start).cast(),
+                span.len(),
+                Self::alias_protection(open),
+            ) == 0
+        };
+        if changed {
+            states.fill(open);
+        }
+        changed
+    }
+
     /// Maps the window view at `place` and the alias at `alias_place` when
-    /// given, replacing what is there.
+    /// given, replacing what is there. `sparse` keeps the alias of `host`
+    /// pages closed until they are committed.
     fn new(
         len: usize,
         place: Option<NonNull<u8>>,
         alias_place: Option<NonNull<u8>>,
+        sparse: Option<usize>,
     ) -> Result<(NonNull<u8>, Self), String> {
         let backing = crate::dual_view::Backing::new(c"adv-cpu-direct", len)?;
         // SAFETY: place belongs to this reservation, or asks for a new view.
         let window = unsafe { backing.map(place, libc::PROT_NONE)? };
         // SAFETY: as for place.
-        let alias = match unsafe { backing.map(alias_place, libc::PROT_READ | libc::PROT_WRITE) } {
+        let protection = Self::alias_protection(sparse.is_none());
+        let alias = match unsafe { backing.map(alias_place, protection) } {
             Ok(alias) => alias,
             Err(error) => {
                 // SAFETY: restore the reservation before returning an alias failure.
@@ -369,6 +408,7 @@ impl SharedAlias {
                 placed: alias_place.is_some(),
                 backing,
                 overlays: Default::default(),
+                open: sparse.map(|host| vec![false; len / host].into()),
                 #[cfg(test)]
                 fail_after: std::cell::Cell::new(None),
             },
@@ -659,7 +699,7 @@ impl Reservation {
     /// Explicit opt-in; existing Reservation::new and Memory constructors keep
     /// software permissions and their existing RW mapping behavior unchanged.
     pub fn new_direct(len: usize) -> Result<Self, String> {
-        Self::new_direct_at_host_size(len, super::os::page_size()?, None, None)
+        Self::new_direct_at_host_size(len, super::os::page_size()?, None, None, false)
     }
 
     /// A direct reservation whose guest view replaces `len` bytes at
@@ -689,7 +729,8 @@ impl Reservation {
             ));
         }
         let place = window.place(offset, len.next_multiple_of(host_size))?;
-        Self::new_direct_at_host_size(len, host_size, Some(place), window.alias_place(offset))
+        let alias_place = window.alias_place(offset);
+        Self::new_direct_at_host_size(len, host_size, Some(place), alias_place, window.tight())
     }
 
     fn new_direct_at_host_size(
@@ -697,13 +738,19 @@ impl Reservation {
         host_size: usize,
         place: Option<NonNull<u8>>,
         alias_place: Option<NonNull<u8>>,
+        sparse: bool,
     ) -> Result<Self, String> {
         if len == 0 || !len.is_multiple_of(GUEST_PAGE_SIZE) {
             return Err("reservation must be page aligned and nonempty".into());
         }
         let mut pages = UnixPages::new(len, host_size)?;
         pages.enable_direct();
-        let (ptr, alias) = SharedAlias::new(pages.mapped_len, place, alias_place)?;
+        let (ptr, alias) = SharedAlias::new(
+            pages.mapped_len,
+            place,
+            alias_place,
+            sparse.then_some(host_size),
+        )?;
         Ok(Self {
             ptr,
             len,
@@ -727,9 +774,23 @@ impl Reservation {
         // caller has stopped every user of the memory mapped there before.
         unsafe {
             alias.backing.map(Some(self.ptr), libc::PROT_NONE)?;
-            alias
-                .backing
-                .map(Some(alias.pointer), libc::PROT_READ | libc::PROT_WRITE)?;
+            let protection = SharedAlias::alias_protection(alias.open.is_none());
+            alias.backing.map(Some(alias.pointer), protection)?;
+            if let Some(open) = &alias.open {
+                let states = open.replace_with(|states| vec![false; states.len()]);
+                let host = pages.host_page_size;
+                let mut start = 0;
+                for run in states.chunk_by(|a, b| a == b) {
+                    let end = start + run.len();
+                    if run[0] && !alias.set_open(&(start * host..end * host), host, true) {
+                        return Err(format!(
+                            "restore guest window alias: {}",
+                            std::io::Error::last_os_error()
+                        ));
+                    }
+                    start = end;
+                }
+            }
             for (&offset, &(source, len)) in alias.overlays.borrow().iter() {
                 if !place(source, self.ptr.as_ptr().add(offset), len) {
                     return Err(format!(
@@ -898,7 +959,7 @@ impl Reservation {
         if host_size == 0 || !host_size.is_multiple_of(super::os::page_size()?) {
             return Err("simulated host size must be a native-page multiple".into());
         }
-        Self::new_direct_at_host_size(len, host_size, None, None)
+        Self::new_direct_at_host_size(len, host_size, None, None, false)
     }
 
     /// Acquire only outside asynchronous handlers. The returned lease blocks
@@ -966,6 +1027,15 @@ impl Reservation {
         let plan = pages.plan_direct(offset, end, mutation)?;
         let host = pages.host_page_size;
         let backing = &mut pages.direct.as_mut().unwrap().backing;
+        if matches!(mutation, Mutation::Commit(_)) {
+            let span = offset / host * host..end.next_multiple_of(host);
+            if !alias.set_open(&span, host, true) {
+                return Err(format!(
+                    "open direct guest memory: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if clear && matches!(mutation, Mutation::Commit(_)) {
             // Take backing out of the reclaimable state before any subpage
@@ -1029,6 +1099,9 @@ impl Reservation {
             }
             for span in &plan.host_spans {
                 backing[span.start / host..span.end / host].fill(alias.discard(span));
+                // Closing can only fail for want of kernel memory; the page
+                // then stays open, as every page of a roomy layout's alias.
+                alias.set_open(span, host, false);
             }
         }
         pages.apply_direct(&plan, mutation);

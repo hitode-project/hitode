@@ -3214,6 +3214,10 @@ fn repeats_stop_at_the_budget_and_wrap_at_the_end_of_the_space() {
                 assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
                 trial.same_state();
             }
+            // A compact window ends at 2 GiB instead.
+            if adv_cpu_core::virtual_memory::GuestWindow::compact() {
+                continue;
+            }
             // A wider element across the end would fault.
             for before in [32, 64, 64 + width, 100] {
                 let edge = 0u32.wrapping_sub(before);
@@ -3362,6 +3366,85 @@ fn repeated_compares_read_no_page_their_elements_do_not() {
                     let native = trial.live.native.as_ref().unwrap();
                     assert_eq!(native.unchecked_faults != 0, missing, "{}", trial.context);
                 }
+            }
+        }
+    }
+}
+
+/// The upper 2 GiB fault as in the interpreter. A window that holds its
+/// alias there still opens the pages whose lower counterpart is committed.
+// spec: IOS-MEM-1, A64-MEM-5
+#[cfg(native)]
+#[test]
+fn a_compact_window_faults_above_the_guest_space() {
+    use adv_cpu_core::virtual_memory::GuestWindow;
+    use std::sync::Arc;
+    let forms: [fn(&mut CodeAssembler); 7] = [
+        |a| a.mov(eax, dword_ptr(edi)).unwrap(),
+        |a| a.mov(byte_ptr(edi + 9), al).unwrap(),
+        |a| a.movups(xmm1, xmmword_ptr(edi)).unwrap(),
+        |a| a.fstp(qword_ptr(edi)).unwrap(),
+        |a| a.rep().stosb().unwrap(),
+        |a| a.repne().scasb().unwrap(),
+        |a| {
+            a.mov(esp, edi).unwrap();
+            a.push(eax).unwrap();
+        },
+    ];
+    let window = |tight| {
+        if tight {
+            GuestWindow::new_tight()
+        } else {
+            GuestWindow::with_layout(true)
+        }
+        .unwrap()
+    };
+    // The whole suite may run in the tight layout.
+    let apart = !window(false).tight();
+    for tight in [false, true] {
+        for high in [
+            0xffff_ff00,
+            0x8000_0100,
+            0x8000_0000 + SPECIAL,
+            0x8000_0000 + DATA + 64,
+        ] {
+            if (tight || !apart) && high == 0x8000_0000 + DATA + 64 {
+                continue;
+            }
+            for (n, form) in forms.iter().enumerate() {
+                let image = Image::loop_body(|a, _, _| form(a));
+                let make = |translated| {
+                    let window = Arc::new(window(tight));
+                    let mut memory = Memory::window_in(window, 0, 1 << 31, HOST_PAGE).unwrap();
+                    for at in [CODE, DATA] {
+                        memory.map(at, HOST_PAGE, READ | WRITE).unwrap();
+                    }
+                    memory.write(CODE, &image.code).unwrap();
+                    memory.protect(CODE, HOST_PAGE, READ | EXEC).unwrap();
+                    let mut cpu = Executor::create(memory, translated).unwrap();
+                    cpu.state = repeat_state(100, DATA, high);
+                    if let Some(native) = &mut cpu.native {
+                        native.first_visits = false;
+                    }
+                    cpu
+                };
+                let (mut live, mut reference) = (make(true), make(false));
+                let context = format!("tight {tight} form {n} at {high:#x}");
+                let outcome = live.run(image.stop, 1000).unwrap();
+                assert_eq!(
+                    outcome,
+                    reference.run(image.stop, 1000).unwrap(),
+                    "{context}"
+                );
+                assert!(
+                    matches!(
+                        outcome,
+                        RunOutcome::ReadFault { .. } | RunOutcome::WriteFault { .. }
+                    ),
+                    "{context}: {outcome:?}"
+                );
+                assert_eq!(live.state.regs, reference.state.regs, "{context}");
+                assert!(live.stats.native_entries > 0, "{context}");
             }
         }
     }
