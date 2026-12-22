@@ -372,6 +372,36 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
+## Network games
+
+A network game is a folder of sparse files with a server's names, sizes and times. `adv_nt::file::network` fetches what the guest reads, in blocks of 64 KiB.
+
+### HOST-NET-1 Reads on demand
+
+**Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read that waits for the server MUST suspend only its own guest thread.
+**Verification**: Test
+
+Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. A fault in a mapped view blocks the machine until its block arrives.
+
+### HOST-NET-2 Storage limit
+
+**Rule**: Blocks MUST return their space to the file system, least recently used first, when they exceed the player's limit. Files the host reads itself, files the player downloaded and blocks a read waits for MUST stay. The manifest MUST NOT name a block that the file does not hold, even after a crash.
+**Verification**: Test
+
+Transfers in flight can exceed the limit by one run of blocks for each worker.
+
+### HOST-NET-3 Local changes
+
+**Rule**: Before the guest changes a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, moved or deleted here. The server's files MUST NOT be written.
+**Verification**: Test
+
+> Warning: a block that is evicted from, or fetched into, a changed file loses a save.
+
+### HOST-NET-4 Unreachable and changed servers
+
+**Rule**: A read whose bytes cannot be fetched MUST wait and retry, and MUST NOT fail or return other bytes. A server file that differs from the listed version MUST NOT supply bytes until the listing is refreshed. Closing the store MUST end every wait.
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

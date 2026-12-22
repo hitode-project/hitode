@@ -250,7 +250,7 @@ The machine owns the virtual clock. Holding Ctrl to skip may advance time to the
 
 Wine provides the Windows personality. Hitode serves the device fronts DirectDraw, Direct3D 8 and 9, DirectSound, DirectMusic synthesis, DirectShow, Windows Media and XAudio2 natively, as host-module images whose exports follow the native contracts; every other module is Wine's own code. The rules are in [docs/spec/wine.md](docs/spec/wine.md), [docs/spec/graphics.md](docs/spec/graphics.md) and [docs/spec/media.md](docs/spec/media.md).
 
-Games share one Wine prefix, whose registry keeps their settings, and run in place from their own folders. Read-only ISO 9660, Joliet and UDF images can be attached as CD drives through `adv-nt`'s read-only volume interface.
+Games share one Wine prefix, whose registry keeps their settings, and run in place from their own folders. Read-only ISO 9660, Joliet and UDF images can be attached as CD drives through `adv-nt`'s read-only volume interface. A network game's folder holds sparse files; [`Store`](crates/adv-nt/src/file/network.rs) fetches the blocks the guest reads from a server the shell supplies and evicts them past a limit (HOST-NET-1, HOST-NET-2, HOST-NET-3).
 Sparse identity files retain wineserver handle and section ownership; data and lazy
 mapping pages come directly from the shared ISO reader. Installation directories are
 NT path redirects, so the prefix's original Program Files directory remains intact.

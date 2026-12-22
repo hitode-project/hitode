@@ -456,6 +456,15 @@ pub fn set(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[handle, io, buffer, length, class] = args else {
         unreachable!()
     };
+    // Cutting a file to nothing needs none of its bytes; any other size does.
+    if class == FILE_END_OF_FILE_INFORMATION
+        && length >= 8
+        && read_i64(env, buffer).is_ok_and(|size| size != 0)
+        && let Ok(fd) = server::handle_fd(env, handle)
+        && let Some(outcome) = network::guest::before_change(env, fd.fd, args, set)
+    {
+        return outcome;
+    }
     status::finish((|| {
         let result = set_in(env, handle, buffer, length, class);
         let status = match &result {
@@ -539,6 +548,11 @@ fn set_in(
             }
         }
         FILE_END_OF_FILE_INFORMATION => {
+            let mounts = volume::mounts(env);
+            let file = match mounts.network() {
+                Some(store) => store.of_fd(server::handle_fd(env, handle)?.fd),
+                None => None,
+            };
             let mut request = SetFdEofInfoRequest {
                 handle,
                 eof: read_i64(env, buffer)? as u64,
@@ -546,6 +560,9 @@ fn set_in(
             };
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
             status::check(reply.header.error)?;
+            if let Some(file) = file {
+                network::guest::cut(&mounts, &file)?;
+            }
             crate::journal::on_write(env, handle);
         }
         FILE_DISPOSITION_INFORMATION | FILE_DISPOSITION_INFORMATION_EX => {
@@ -561,6 +578,9 @@ fn set_in(
             let host = unix_name(env, handle).ok();
             if let Some(host) = &host {
                 path::invalidate(host);
+                if flags & 1 != 0 {
+                    network::guest::before_replace(&volume::mounts(env), host)?;
+                }
             }
             let mut request = SetFdDispInfoRequest {
                 handle,
@@ -655,6 +675,8 @@ fn set_in(
                 path::invalidate(source);
             }
             path::invalidate(&host);
+            let mounts = volume::mounts(env);
+            network::guest::before_replace(&mounts, &host)?;
             let mut request = SetFdNameInfoRequest {
                 handle,
                 rootdir,
@@ -670,6 +692,9 @@ fn set_in(
                 &mut [],
             )?;
             status::check(reply.header.error)?;
+            if let Some(source) = &source {
+                network::guest::renamed(&mounts, source, &host)?;
+            }
             crate::journal::on_rename(env, handle, source, host);
         }
         _ => unreachable!(),

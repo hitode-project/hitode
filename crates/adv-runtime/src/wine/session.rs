@@ -113,6 +113,8 @@ pub struct SessionOptions {
     /// Host files the guest reads with these contents instead; the files
     /// themselves stay unchanged.
     pub replacements: Vec<(PathBuf, Vec<u8>)>,
+    /// Supplies the bytes of a game folder whose files are on a server.
+    pub network: Option<std::sync::Arc<adv_nt::file::network::Store>>,
 }
 
 /// A program a session starts in place of its game: a tool in the program
