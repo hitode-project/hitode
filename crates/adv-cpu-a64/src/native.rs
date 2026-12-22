@@ -819,12 +819,12 @@ impl Native {
         self.code.value_counts.get(&pc).copied().unwrap_or_default()
     }
 
-    /// How many entry guards the first form at `head` has.
+    /// Whether the first form at `head` keeps accesses off its frame for a
+    /// slice, and whether it keeps stores off what loads read each time.
     #[cfg(test)]
-    pub(crate) fn domain_guards(&self, head: u32) -> usize {
-        self.code.resident(head).unwrap().versions[0]
-            .domain_guards
-            .len()
+    pub(crate) fn slice_guards(&self, head: u32) -> [bool; 2] {
+        let guards = &self.code.resident(head).unwrap().versions[0].domain_guards;
+        crate::translate::opt::front::slice_guards(head).map(|id| guards.contains(&id))
     }
 
     #[cfg(test)]
@@ -2542,9 +2542,9 @@ mod tests {
         }
         native.install_optimized(true);
         let resident = native.plans.resident(HEAD).unwrap();
-        let guard = crate::translate::opt::front::off_frame_guard(HEAD);
+        let [guard, _] = crate::translate::opt::front::slice_guards(HEAD);
         assert!(resident.refused_domains.contains(&guard));
-        assert_eq!(native.domain_guards(HEAD), 0);
+        assert!(!native.slice_guards(HEAD)[0]);
         for _ in 0..2 {
             enter(&mut native, &mut memory, stop, &mut state.clone());
         }
@@ -2559,6 +2559,13 @@ mod tests {
                 .plain_sites
                 .contains(&u32::MAX)
         );
+        // The frame's cell is now a load that the store reaches as well.
+        assert_eq!(native.slice_guards(HEAD), [false, true]);
+        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+            enter(&mut native, &mut memory, stop, &mut state.clone());
+        }
+        native.install_optimized(true);
+        assert_eq!(native.slice_guards(HEAD), [false; 2]);
 
         let before = native.diagnostics.resident_entries;
         let cold = native.diagnostics.resident_cold_exits;

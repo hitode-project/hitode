@@ -7,8 +7,8 @@ pub(in crate::translate::opt) mod slp;
 
 use super::{
     BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Source, Target, Type, Value, VecOp, VecUnary, affine,
-    disjoint_ranges, facts,
+    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
+    affine, disjoint_ranges, facts,
 };
 use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
@@ -22,8 +22,12 @@ pub(super) struct Resident<'a> {
     pub regions: &'a BTreeMap<RecordId, RecordId>,
     pub frame_guards: &'a std::collections::BTreeSet<RecordId>,
     pub frame_range: Option<(i32, i32)>,
+    /// Whether the form is to gain from guards that hold for one slice.
+    pub sliced: bool,
     /// The entry guard that must keep all other accesses off the frame.
     pub off_frame: Option<u32>,
+    /// The entry guard that may keep stores off what loads read each time.
+    pub off_reads: Option<u32>,
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -36,7 +40,7 @@ pub(super) fn run(
     written_frame: &std::collections::BTreeSet<i32>,
     frame_hoist_safe: bool,
     mut resident: Option<&mut Resident<'_>>,
-) -> bool {
+) -> Result<(), Reject> {
     if let Some(i) = func.entry.iter().position(|s| *s == Source::Eflags) {
         let base = func.blocks[0].params[i];
         for block in &mut func.blocks {
@@ -84,9 +88,12 @@ pub(super) fn run(
             .zip(r.frame_range)
             .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
     {
-        return false;
+        return Err(Reject::Frame);
     }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
+    if resident.as_ref().is_some_and(|r| r.sliced) && !func.bounded {
+        return Err(Reject::Unbounded);
+    }
     settle(func);
     if let Some(r) = &resident {
         store_guards(func, loads, r);
@@ -126,8 +133,9 @@ pub(super) fn run(
     } else {
         None
     };
-    if let Some(id) = resident.as_ref().and_then(|r| r.off_frame) {
-        reach::number_last(func, id);
+    if let Some(r) = &resident {
+        let ids: Vec<_> = r.off_frame.into_iter().chain(r.off_reads).collect();
+        reach::number_last(func, &ids);
     }
     group_stores(func, facts, loads, stores, resident.is_some());
     sse_inputs(func);
@@ -139,7 +147,7 @@ pub(super) fn run(
         dead(func);
     }
     validations(func);
-    true
+    Ok(())
 }
 
 /// The parameter that holds a guest register at entry.
@@ -1642,7 +1650,13 @@ fn hoist(
     stores: &BTreeMap<RecordId, usize>,
     mut resident: Option<&mut Resident<'_>>,
 ) {
-    let every = per_iteration(func, resident.is_some());
+    let off_reads = resident.as_ref().and_then(|r| r.off_reads);
+    let early = per_iteration(func, resident.is_some(), true);
+    // Where no store can write what a load reads, it may come after one.
+    let every = match off_reads {
+        Some(_) => per_iteration(func, true, false),
+        None => early.clone(),
+    };
     let mut available = vec![false; func.types.len()];
     for (&p, source) in func.blocks[0].params.iter().zip(&func.entry) {
         available[p.0 as usize] = resident.is_none() || matches!(source, Source::Reg(_));
@@ -1670,7 +1684,16 @@ fn hoist(
         b.insts
             .iter()
             .any(|(_, op)| matches!(op, Op::FrameStore { .. }))
-    });
+    }) && resident.as_ref().is_none_or(|r| r.off_frame.is_none());
+    // The stores that may write what a load reads.
+    let conflicts = |i: usize, addr: Value, width: u8| {
+        let defs = &defs;
+        let apart = move |&(store, bytes, site): &(Value, u8, usize)| {
+            relation(defs, store, bytes, addr, width) == Some(true)
+                || facts.disjoint_effects(site, i)
+        };
+        writes.iter().filter(move |w| !apart(w))
+    };
     let invariant = |r: Value, op: Op| {
         let Op::Load {
             addr,
@@ -1686,10 +1709,7 @@ fn hoist(
             facts.invariant_read(i)
                 || resident.is_some()
                     && !frame_commits
-                    && writes.iter().all(|&(store, bytes, site)| {
-                        relation(&defs, store, bytes, addr, width) == Some(true)
-                            || facts.disjoint_effects(site, i)
-                    })
+                    && conflicts(i, addr, width).next().is_none()
         })
     };
     // What could move, then what hoisted loads need.
@@ -1715,11 +1735,48 @@ fn hoist(
             break;
         }
     }
+    let mut kept = std::collections::BTreeSet::new();
+    if let (Some(id), Some(resident)) = (off_reads.filter(|_| !frame_commits), &resident) {
+        let mut repeated = Vec::new();
+        for (b, block) in func.blocks.iter().enumerate().skip(1) {
+            let mut before_effect = early[b];
+            for &(r, op) in &block.insts {
+                if let (
+                    Some(load),
+                    Op::Load {
+                        addr,
+                        width,
+                        pc,
+                        clock: false,
+                        scope: None,
+                        ..
+                    },
+                ) = (r, op)
+                    && every[b]
+                    && !(before_effect && invariant(load, op))
+                    && movable[addr.0 as usize]
+                    && !(resident.refused)(pc)
+                    && let Some(&i) = loads.get(&load)
+                {
+                    let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
+                    repeated.push(reach::Repeated {
+                        load,
+                        addr,
+                        width,
+                        stores: stores.collect(),
+                    });
+                }
+                before_effect &= !hoist_effect(op);
+            }
+        }
+        kept = reach::keep_off_reads(func, &repeated, id);
+        available.resize(func.types.len(), false);
+    }
     let mut spans = Vec::<PlainRead>::new();
     if let Some(resident) = &resident {
         let mut remaining = MAX_PLAIN_FACTS - resident.plain_sites.len();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
-            let mut before_effect = every[b];
+            let mut before_effect = early[b];
             for &(r, op) in &block.insts {
                 if let (
                     Some(r),
@@ -1727,8 +1784,7 @@ fn hoist(
                         addr, width, pc, ..
                     },
                 ) = (r, op)
-                    && before_effect
-                    && invariant(r, op)
+                    && (before_effect && invariant(r, op) || kept.contains(&r))
                     && movable[addr.0 as usize]
                 {
                     let (base, start) = address(&defs, addr);
@@ -2172,7 +2228,9 @@ fn hoist_frame_loads(
 
 /// Blocks that run on every iteration of a loop that encloses them: the
 /// loop head dominates them and they dominate one of its backedges.
-fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
+/// The blocks that every iteration runs, and in a resident form with `early`,
+/// before any effect.
+fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
     let count = func.blocks.len();
     let dom = dominators(func);
     if resident {
@@ -2184,7 +2242,7 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
                 .targets()
                 .any(|t| dominates(&dom, t.block.0 as usize, b));
             has_backedge |= backedge;
-            if backedge || block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
+            if backedge || early && block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }

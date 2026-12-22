@@ -7923,7 +7923,7 @@ fn deferred_frame_writes_are_exact_at_every_stop() {
         });
         assert!(trial.try_install_at(cpu), "{name}");
         let native = trial.live.native.as_ref().unwrap();
-        assert_eq!(native.domain_guards(image.head), 1, "{name}");
+        assert!(native.slice_guards(image.head)[0], "{name}");
         for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
             trial.compare(fuel);
             trial.same_state();
@@ -8031,4 +8031,155 @@ fn an_array_in_the_frame_reaches_a_cell_after_a_slice() {
     assert!(trial.try_install_at(cpu));
     assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
     trial.same_state();
+}
+
+/// Loops that read an object through ESI, and some another through EBX, each
+/// time around although they store through EDI.
+const REREAD: [Framed; 6] = [
+    ("a bound read after the store", |a, head| {
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.add(eax, 3).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a term read before the store", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.add(edx, ecx).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), edx).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("two objects", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.xor(edx, dword_ptr(ebx + 12)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edi, 4).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store to another field", |a, head| {
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.mov(dword_ptr(esi + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store on one path", |a, head| {
+        let mut skip = a.create_label();
+        a.test(ecx, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("stores that run down", |a, head| {
+        a.mov(dl, byte_ptr(esi + 4)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+        a.dec(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+];
+
+/// The registers of a loop in `REREAD`, whose object is at `object`.
+fn reread(object: u32, to: u32) -> CpuState {
+    let mut cpu = initial(0);
+    cpu.regs[0] = 0x0102_0304;
+    cpu.regs[1] = 0;
+    cpu.regs[3] = DATA + 0x40;
+    cpu.regs[6] = object;
+    cpu.regs[7] = to;
+    cpu
+}
+
+fn reread_memory(m: &mut Memory, object: u32, count: u32) {
+    m.write(DATA, &vector_data(0x35)).unwrap();
+    for (offset, value) in [(4, 0x1020_3041), (8, count), (12, 7)] {
+        m.write(object + offset, &u32::to_le_bytes(value)).unwrap();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_stores_miss_leave_the_loop() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        // The object lies past what one slice can store.
+        let (object, to) = (STACK + 0x40, DATA + 0x1000);
+        let cpu = reread(object, to);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            reread_memory(m, object, 300);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[1], "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_a_store_reaches_see_what_it_writes() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let object = DATA + 0x800;
+        for distance in [-400i32, -64, -9, -4, 0, 4, 5, 8, 11, 12, 16, 100] {
+            let cpu = reread(object, object.wrapping_add_signed(distance));
+            let context = format!("{name}, stores from {distance}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, object, 120);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            for fuel in [9, 50, 700] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-5, A64-OPT-6
+#[test]
+fn a_load_that_left_the_loop_keeps_faults_in_order() {
+    // The store faults on a protected page, or the object is not there.
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for missing in [false, true] {
+            let present = STACK + 0x40;
+            let object = if missing { SPECIAL + 0x40 } else { present };
+            let to = OUTPUT + HOST_PAGE as u32 - 0x1000 - 32;
+            let cpu = reread(object, to);
+            let context = format!("{name}, object missing: {missing}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, present, 300);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(
+                outcome,
+                trial.reference.run(trial.stop, 30_000).unwrap(),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
 }

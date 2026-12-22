@@ -2,7 +2,7 @@
 //! to its entry each slice retires a bounded number of instructions, so a
 //! pointer that advances by constants stays within a range known when the form
 //! is compiled. One comparison at entry then keeps all accesses of a loop
-//! apart from the frame.
+//! apart from the frame, or its stores apart from what it reads every time.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -152,9 +152,12 @@ impl<'a> Reaches<'a> {
         Some(())
     }
 
-    fn reach(&mut self, v: Value) -> Option<Reach> {
-        let linear = self.linear(v)?;
-        self.resolve(&linear)
+    /// What accesses of `width` bytes at `addr` can touch.
+    fn bytes(&mut self, addr: Value, width: u8) -> Option<Span> {
+        let linear = self.linear(addr)?;
+        let mut reach = self.resolve(&linear)?;
+        reach.hi = reach.hi.saturating_add(i64::from(width));
+        Some(reach)
     }
 
     /// Replaces parameters by what is known of them.
@@ -286,116 +289,210 @@ impl<'a> Reaches<'a> {
     }
 }
 
-/// The bytes from `lo` to `hi` past `terms`.
-struct Span(Reach);
+/// Bytes from `lo` to `hi` past `terms`.
+type Span = Reach;
 
-impl Span {
-    fn merge(&mut self, other: &Reach) -> bool {
-        let near = other.lo <= self.0.hi + NEAR && self.0.lo <= other.hi + NEAR;
-        if self.0.terms != other.terms || other.terms.is_empty() && !near {
-            return false;
+/// Adds the bytes to a span of the same values, or as a span of their own.
+fn include(spans: &mut Vec<Span>, bytes: &Span) {
+    let near = |span: &&mut Span| {
+        span.terms == bytes.terms
+            && (!span.terms.is_empty() || bytes.lo <= span.hi + NEAR && span.lo <= bytes.hi + NEAR)
+    };
+    match spans.iter_mut().find(near) {
+        Some(span) => {
+            span.lo = span.lo.min(bytes.lo);
+            span.hi = span.hi.max(bytes.hi);
         }
-        self.0.lo = self.0.lo.min(other.lo);
-        self.0.hi = self.0.hi.max(other.hi);
-        true
+        None => spans.push(bytes.clone()),
     }
 }
 
-/// Numbers the guard of `keep_off_frame` after those of floating-point ranges.
-pub(super) fn number_last(func: &mut Func, id: u32) {
-    if func.domain_guards.first() != Some(&id) {
-        return;
-    }
-    func.domain_guards.rotate_left(1);
-    func.domain_saved_per_iter.rotate_left(1);
-    let last = func.domain_guards.len() as u8 - 1;
-    for (_, op) in &mut func.blocks[0].insts {
-        if let Op::DomainGuard { ordinal, .. } = op {
-            *ordinal = ordinal.checked_sub(1).unwrap_or(last);
-        }
-    }
+/// `terms` plus `offset` is at most `max` where two spans are apart.
+struct Check {
+    terms: Terms,
+    offset: u32,
+    max: u32,
 }
 
-/// Guards the entry so that no access of the form can touch the frame, from
-/// `lo` to `hi` past `esp`, and no longer lets it start a slice elsewhere.
-/// Fails if an access may move too far to tell.
-pub(super) fn keep_off_frame(func: &mut Func, esp: Value, (lo, hi): (i32, i32), id: u32) -> bool {
-    let mut spans = Vec::<Span>::new();
-    let mut reaches = Reaches::new(func);
-    for block in &func.blocks[1..] {
-        for &(_, op) in &block.insts {
-            let (Op::Load { addr, width, .. } | Op::Store { addr, width, .. }) = op else {
-                continue;
-            };
-            let Some(mut reach) = reaches.reach(addr) else {
-                return false;
-            };
-            reach.hi = reach.hi.saturating_add(i64::from(width));
-            if !spans.iter_mut().any(|span| span.merge(&reach)) {
-                spans.push(Span(reach));
-            }
-        }
-    }
-    let frame = i64::from(hi) - i64::from(lo);
-    let mut guards = Vec::new();
-    for Span(Reach {
-        mut terms,
-        lo: from,
-        hi: to,
-    }) in spans
-    {
-        // The distance from the end of the frame to the first byte.
-        let sum = terms.entry(esp).or_default();
-        *sum = sum.wrapping_sub(1);
-        if *sum == 0 {
-            terms.remove(&esp);
-        }
-        let covered = to.saturating_sub(from).saturating_add(frame);
-        let Ok(max) = u32::try_from((1i64 << 32) - covered.max(0)) else {
-            return false;
+/// The checks at entry that keep all of `spans` off `fixed`. Nothing if some
+/// span meets it, or may be so long that no check can tell.
+fn checks(fixed: &Span, spans: &[Span]) -> Option<Vec<Check>> {
+    let mut checks = Vec::new();
+    for span in spans {
+        // From the end of `fixed` to the first byte of the span.
+        let mut distance = span.clone();
+        distance.add(fixed, u32::MAX);
+        let covered = (span.hi.saturating_sub(span.lo)).saturating_add(fixed.hi - fixed.lo);
+        let check = Check {
+            terms: distance.terms,
+            offset: span.lo.wrapping_sub(fixed.hi) as u32,
+            max: u32::try_from((1i64 << 32) - covered.min(1 << 32)).ok()?,
         };
-        if covered >= 1 << 31 {
-            return false;
+        if covered >= 1 << 31 || check.terms.is_empty() && check.offset > check.max {
+            return None;
         }
-        let offset = (from - i64::from(hi)) as u32;
-        if !terms.is_empty() {
-            guards.push((terms, offset, max));
-        } else if offset > max {
-            return false;
+        if !check.terms.is_empty() {
+            checks.push(check);
         }
     }
-    // What holds without a guard holds only for one slice too.
+    Some(checks)
+}
+
+/// Makes `checks` the entry guard `id`, and the form leave when the slice they
+/// hold for ends.
+fn guard(func: &mut Func, checks: Vec<Check>, id: u32) {
+    // What holds without a check holds only for one slice too.
     func.bounded = true;
-    if guards.is_empty() {
-        return true;
-    }
-    if guards.len() > MAX_DOMAIN_GUARDS || func.domain_guards.len() == MAX_DOMAIN_GUARDS {
-        return false;
+    if checks.is_empty() {
+        return;
     }
     let ordinal = func.domain_guards.len() as u8;
     func.domain_guards.push(id);
     // Known once both forms are finished.
     func.domain_saved_per_iter.push(0);
-    for (terms, offset, max) in guards {
-        let mut sum = func
-            .push(Block(0), Op::Constant(Type::I32, u128::from(offset)))
-            .unwrap();
+    let constant = |func: &mut Func, n: u32| {
+        func.push(Block(0), Op::Constant(Type::I32, u128::from(n)))
+            .unwrap()
+    };
+    for Check { terms, offset, max } in checks {
+        let mut sum = constant(func, offset);
         for (v, times) in terms {
-            let op = if times == u32::MAX {
-                sum = func.push(Block(0), Op::Int(IntOp::Sub, sum, v)).unwrap();
-                continue;
-            } else if times == 1 {
-                v
-            } else {
-                let times = func
-                    .push(Block(0), Op::Constant(Type::I32, u128::from(times)))
-                    .unwrap();
-                func.push(Block(0), Op::Int(IntOp::Mul, v, times)).unwrap()
+            let (op, term) = match times {
+                u32::MAX => (IntOp::Sub, v),
+                1 => (IntOp::Add, v),
+                _ => {
+                    let times = constant(func, times);
+                    let product = func.push(Block(0), Op::Int(IntOp::Mul, v, times)).unwrap();
+                    (IntOp::Add, product)
+                }
             };
-            sum = func.push(Block(0), Op::Int(IntOp::Add, sum, op)).unwrap();
+            sum = func.push(Block(0), Op::Int(op, sum, term)).unwrap();
         }
         let kind = DomainGuardKind::U32Le { value: sum, max };
         func.push(Block(0), Op::DomainGuard { kind, ordinal });
     }
-    true
+}
+
+/// Numbers the guards of this module after those of floating-point ranges.
+pub(super) fn number_last(func: &mut Func, ids: &[u32]) {
+    let first = func.domain_guards.iter().take_while(|id| ids.contains(id));
+    let (first, all) = (first.count(), func.domain_guards.len());
+    if first == 0 || first == all {
+        return;
+    }
+    func.domain_guards.rotate_left(first);
+    func.domain_saved_per_iter.rotate_left(first);
+    for (_, op) in &mut func.blocks[0].insts {
+        if let Op::DomainGuard { ordinal, .. } = op {
+            *ordinal = ((usize::from(*ordinal) + all - first) % all) as u8;
+        }
+    }
+}
+
+/// Guards the entry so that no access of the form can touch the frame, from
+/// `lo` to `hi` past `esp`. Fails if an access may move too far to tell.
+pub(super) fn keep_off_frame(func: &mut Func, esp: Value, (lo, hi): (i32, i32), id: u32) -> bool {
+    let mut spans = Vec::new();
+    let mut reaches = Reaches::new(func);
+    for block in &func.blocks[1..] {
+        for &(_, op) in &block.insts {
+            if let Op::Load { addr, width, .. } | Op::Store { addr, width, .. } = op {
+                let Some(bytes) = reaches.bytes(addr, width) else {
+                    return false;
+                };
+                include(&mut spans, &bytes);
+            }
+        }
+    }
+    let frame = Span {
+        terms: Terms::from([(esp, 1)]),
+        lo: lo.into(),
+        hi: hi.into(),
+    };
+    match checks(&frame, &spans) {
+        Some(checks) if checks.len() <= MAX_DOMAIN_GUARDS => {
+            guard(func, checks, id);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// A load that every iteration makes from the same address, with the address
+/// and width of each store that may write what it reads.
+pub(super) struct Repeated {
+    pub load: Value,
+    pub addr: Value,
+    pub width: u8,
+    pub stores: Vec<(Value, u8)>,
+}
+
+/// Loads from one object and the stores to keep off it.
+struct Object {
+    bytes: Span,
+    stores: Vec<Span>,
+}
+
+/// Guards the entry so that no store of the form can write what the loads it
+/// returns read.
+pub(super) fn keep_off_reads(
+    func: &mut Func,
+    repeated: &[Repeated],
+    id: u32,
+) -> std::collections::BTreeSet<Value> {
+    let mut kept = std::collections::BTreeSet::new();
+    let mut objects = Vec::<Object>::new();
+    let mut reaches = Reaches::new(func);
+    for read in repeated {
+        let Some(bytes) = reaches.bytes(read.addr, read.width) else {
+            continue;
+        };
+        let stores = read.stores.iter();
+        let Some(stores) = stores
+            .map(|&(addr, width)| reaches.bytes(addr, width))
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let known = objects.iter().position(|o| o.bytes.terms == bytes.terms);
+        let mut object = match known {
+            Some(i) => Object {
+                bytes: objects[i].bytes.clone(),
+                stores: objects[i].stores.clone(),
+            },
+            None => Object {
+                bytes: bytes.clone(),
+                stores: Vec::new(),
+            },
+        };
+        object.bytes.lo = object.bytes.lo.min(bytes.lo);
+        object.bytes.hi = object.bytes.hi.max(bytes.hi);
+        for store in &stores {
+            include(&mut object.stores, store);
+        }
+        let others = objects
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != known);
+        let others: usize = others
+            .map(|(_, o)| checks(&o.bytes, &o.stores).map_or(0, |checks| checks.len()))
+            .sum();
+        let fits = checks(&object.bytes, &object.stores)
+            .is_some_and(|checks| others + checks.len() <= MAX_DOMAIN_GUARDS);
+        if fits {
+            kept.insert(read.load);
+            match known {
+                Some(i) => objects[i] = object,
+                None => objects.push(object),
+            }
+        }
+    }
+    if !kept.is_empty() {
+        let checks = objects
+            .iter()
+            .flat_map(|o| checks(&o.bytes, &o.stores).unwrap())
+            .collect();
+        guard(func, checks, id);
+    }
+    kept
 }

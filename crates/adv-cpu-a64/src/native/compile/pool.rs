@@ -311,9 +311,9 @@ fn compile(
                     ResidentForm { built, lowered }
                 };
                 let form = lower(built);
-                // Which cells a loop holds changes much else, so only the
-                // finished code tells whether waiting pays.
-                let waits = front::build_off_frame(
+                // What a loop holds in registers changes much else, so only the
+                // finished code tells whether the guards pay.
+                let sliced = front::build_sliced(
                     unit,
                     proof.as_ref(),
                     &at,
@@ -321,20 +321,26 @@ fn compile(
                     &|pc| refused.contains(&pc),
                     &|id| refused_domains.contains(&id),
                 );
-                let Ok(mut waits) = waits.map(lower) else {
+                let Ok(mut sliced) = sliced.map(lower) else {
                     return form;
                 };
                 let saved =
-                    (form.lowered.iteration_words).saturating_sub(waits.lowered.iteration_words);
-                if saved == 0 || waits.built.cuts != form.built.cuts {
+                    (form.lowered.iteration_words).saturating_sub(sliced.lowered.iteration_words);
+                if saved == 0 || sliced.built.cuts != form.built.cuts {
                     return form;
                 }
-                let func = &mut waits.built.func;
-                let guard = front::off_frame_guard(unit.trace.insts[0].pc);
-                if let Some(i) = func.domain_guards.iter().position(|&id| id == guard) {
-                    func.domain_saved_per_iter[i] = saved;
+                let func = &mut sliced.built.func;
+                let guards = front::slice_guards(unit.trace.insts[0].pc);
+                for (id, saves) in func
+                    .domain_guards
+                    .iter()
+                    .zip(&mut func.domain_saved_per_iter)
+                {
+                    if guards.contains(id) {
+                        *saves = saved;
+                    }
                 }
-                waits
+                sliced
             }),
         };
         match &result {

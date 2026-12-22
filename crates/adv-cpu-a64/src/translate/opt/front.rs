@@ -51,14 +51,16 @@ pub(crate) enum Reject {
     /// A head where observed flags differ between arrivals (A64-FLAG-3).
     Flags(usize),
     /// An access outside the frame that no entry guard keeps off it.
-    Reach,
+    Frame,
+    /// Nothing gained from guards that hold for one slice.
+    Unbounded,
 }
 
 impl Reject {
     /// The trace position of the instruction refused, when there is one.
     pub(crate) fn index(&self) -> Option<usize> {
         match *self {
-            Reject::Empty | Reject::Reach => None,
+            Reject::Empty | Reject::Frame | Reject::Unbounded => None,
             Reject::Interpret(i)
             | Reject::Helper(i)
             | Reject::Mmx(i)
@@ -102,9 +104,11 @@ struct State {
 
 type Offsets = [Option<i32>; 8];
 
-/// The entry guard that keeps accesses off the frame of the form at `head`.
-pub(crate) fn off_frame_guard(head: u32) -> u32 {
-    head ^ 0x4652_414d
+/// The entry guards that hold for one slice of the form at `head`: the one that
+/// keeps accesses off the frame, and the one that keeps stores off what loads
+/// read each time.
+pub(crate) fn slice_guards(head: u32) -> [u32; 2] {
+    [head ^ 0x4652_414d, head ^ 0x5245_4144]
 }
 
 /// Where a record's region starts, which decides the components it holds.
@@ -161,8 +165,11 @@ struct Resident<'a> {
     checked: &'a dyn Fn(u32) -> bool,
     refused: &'a dyn Fn(u32) -> bool,
     refused_domain: &'a dyn Fn(u32) -> bool,
-    /// Whether frame writes wait for an exit although other accesses exist.
-    off_frame: bool,
+    /// Whether guards that hold for one slice may let frame writes wait for an
+    /// exit, and loads move out of loops.
+    sliced: bool,
+    /// Whether the former may still work.
+    waits: bool,
 }
 
 /// Builds a resident form of `unit` (A64-OPT-9).
@@ -191,15 +198,16 @@ pub(crate) fn build_with_domains(
         checked,
         refused,
         refused_domain,
-        off_frame: false,
+        sliced: false,
+        waits: false,
     };
     build_resident(unit, at, resident)
 }
 
-/// As `build_with_domains`, with frame writes that wait for an exit. An entry
-/// guard keeps the other accesses off the frame. Fails with `Reject::Reach`
-/// where that gains nothing or cannot be told.
-pub(crate) fn build_off_frame(
+/// As `build_with_domains`, with entry guards that hold for one slice. They let
+/// frame writes wait for an exit and loads move past stores out of loops.
+/// Fails with `Reject::Unbounded` where neither applies.
+pub(crate) fn build_sliced(
     unit: &Unit,
     proof: Option<&Proof>,
     at: &CpuState,
@@ -212,7 +220,8 @@ pub(crate) fn build_off_frame(
         checked,
         refused,
         refused_domain,
-        off_frame: true,
+        sliced: true,
+        waits: true,
     };
     build_resident(unit, at, resident)
 }
@@ -239,7 +248,7 @@ fn build_form(
     unit: &Unit,
     facts: &dyn Facts,
     at: &CpuState,
-    resident: Option<Resident<'_>>,
+    mut resident: Option<Resident<'_>>,
     scope: Option<&Proof>,
     split: bool,
 ) -> Result<Built, Reject> {
@@ -280,6 +289,11 @@ fn build_form(
                     cuts,
                     plain_sites,
                 });
+            }
+            // The frame's writes go through after all.
+            Err(Reject::Frame) => {
+                resident = resident.map(|r| Resident { waits: false, ..r });
+                continue;
             }
             Err(reject) => reject,
         };
@@ -624,16 +638,12 @@ fn build_trace(
     let shared = !cells.is_empty() && (escaped || !layout_facts.frame_private());
     // Where an entry guard keeps the other accesses off the frame, its writes
     // can wait for an exit.
-    let off_frame = match resident.filter(|r| r.off_frame) {
-        Some(r) => {
-            let id = off_frame_guard(insts[0].pc);
-            if !shared || (r.refused_domain)(id) {
-                return Err(Reject::Reach);
-            }
-            Some(id)
-        }
-        None => None,
-    };
+    let [off_frame, off_reads] = slice_guards(insts[0].pc).map(|id| {
+        resident
+            .filter(|r| r.sliced && !(r.refused_domain)(id))
+            .map(|_| id)
+    });
+    let off_frame = off_frame.filter(|_| shared && resident.is_some_and(|r| r.waits));
     let write_through = shared && off_frame.is_none();
     let arrivals = arrivals(unit);
     let mut complete = Vec::new();
@@ -893,11 +903,13 @@ fn build_trace(
         frame_reads: &frame_reads,
         frame_guards: &regions.frame_guards,
         frame_range: frame.last().map(|&last| (bias, last + 1)),
+        sliced: resident.is_some_and(|r| r.sliced),
         off_frame,
+        off_reads,
         plain_sites: &mut plain_sites,
     });
     let frame_hoist_safe = !write_through || (resident.is_some() && frame.last().is_some());
-    if !passes::run(
+    passes::run(
         &mut f.func,
         pass_facts,
         &f.loads,
@@ -905,9 +917,7 @@ fn build_trace(
         &f.written_frame,
         frame_hoist_safe,
         resident.as_mut(),
-    ) {
-        return Err(Reject::Reach);
-    }
+    )?;
     if let Some(b) = (1..f.func.blocks.len()).find(|&b| {
         f.func.blocks[b]
             .params
