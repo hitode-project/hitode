@@ -625,6 +625,7 @@ fn build_trace(
                 uses.iter()
                     .any(|access| frame_offset(access.mem, &offsets[i]).is_none())
             });
+            let may_fault = may_fault || insts[i].expects.is_some();
             complete.push(i == 0 || may_fault || from.iter().any(|&p| unit.trace.net(p, i) > 0));
         }
     } else if split && unit.trace.returns_at_head() {

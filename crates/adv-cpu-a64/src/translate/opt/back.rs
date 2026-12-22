@@ -1108,7 +1108,7 @@ fn emit<'a>(
             }
             e.cur_block_idx = b;
             e.cur_inst_idx = i;
-            e.guest_eip = if let Op::Aligned { pc, .. } = op {
+            e.guest_eip = if let Op::Aligned { pc, .. } | Op::Expect { pc, .. } = op {
                 pc
             } else if op.region_guard().is_some() {
                 data.insts[i + 1..]
@@ -2650,6 +2650,13 @@ impl<'a> Emitter<'a> {
                 let address = self.gp(addr, T);
                 // NZCV may hold a flags value.
                 self.asm.emit(and_imm(W, T, address, 15));
+                self.asm.cbz(W, true, T, fail);
+            }
+            Op::Expect { value, bits, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Target);
+                let value = self.gp(value, T);
+                self.imm(U, bits.into());
+                self.asm.emit(eor(W, T, value, U, Lsl, 0));
                 self.asm.cbz(W, true, T, fail);
             }
             Op::FrameDisjoint {

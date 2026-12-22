@@ -8342,3 +8342,96 @@ fn a_path_around_an_instruction_keeps_the_loop() {
         }
     }
 }
+
+/// How the loop below gets to one of its two paths.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Memory,
+    Register,
+    Switch,
+}
+
+// spec: A64-OPT-8, A64-OPT-9
+#[test]
+fn loops_check_where_an_indirect_transfer_goes() {
+    const OBJECTS: u32 = DATA + 0x1000;
+    const TABLE: u32 = DATA + 0x1800;
+    const MARKS: [u32; 2] = [0x1357_9bdf, 0x2468_ace0];
+    for through in [Through::Memory, Through::Register, Through::Switch] {
+        let image = Image::loop_body(|a, head, stop| {
+            let mut join = a.create_label();
+            let returns = !matches!(through, Through::Switch);
+            a.mov(ebx, dword_ptr(esi)).unwrap();
+            a.mov(eax, dword_ptr(ebx)).unwrap();
+            match through {
+                Through::Memory => a.call(dword_ptr(eax * 4 + TABLE)).unwrap(),
+                Through::Register => {
+                    a.lea(eax, dword_ptr(eax * 4 + TABLE)).unwrap();
+                    a.mov(eax, dword_ptr(eax)).unwrap();
+                    a.cmp(ecx, 7).unwrap();
+                    a.call(eax).unwrap();
+                }
+                Through::Switch => a.jmp(dword_ptr(eax * 4 + TABLE)).unwrap(),
+            }
+            a.set_label(&mut join).unwrap();
+            a.setb(byte_ptr(edi + 4)).unwrap();
+            a.mov(dword_ptr(edi), edx).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 8).unwrap();
+            latch(a, head);
+            a.jmp(stop).unwrap();
+            for (i, mark) in MARKS.into_iter().enumerate() {
+                a.mov(edx, mark).unwrap();
+                if i == 0 {
+                    a.add(edx, dword_ptr(ebx + 4)).unwrap();
+                } else {
+                    a.xor(edx, dword_ptr(ebx + 4)).unwrap();
+                }
+                if returns {
+                    a.ret().unwrap();
+                } else {
+                    a.jmp(join).unwrap();
+                }
+            }
+        });
+        let paths = MARKS.map(|mark| {
+            let bytes = mark.to_le_bytes();
+            let at = image.code.windows(4).position(|w| w == bytes).unwrap();
+            CODE + at as u32 - 1
+        });
+        type Order = (&'static str, fn(u32) -> u32);
+        let orders: [Order; 3] = [
+            ("one way", |_| 0),
+            ("a change", |i| u32::from(i >= 40)),
+            ("by turns", |i| u32::from(i % 3 == 1)),
+        ];
+        for (order, path) in orders {
+            let mut cpu = initial(90);
+            cpu.regs[6] = DATA;
+            cpu.regs[7] = DATA + 0x2000;
+            let context = format!("{through:?}, {order}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                for i in 0..90 {
+                    let object = OBJECTS + path(i) * 8;
+                    m.write(DATA + i * 4, &object.to_le_bytes()).unwrap();
+                }
+                for i in 0..2 {
+                    m.write(OBJECTS + i * 8, &i.to_le_bytes()).unwrap();
+                    m.write(OBJECTS + i * 8 + 4, &(0x7000_0001 + i).to_le_bytes())
+                        .unwrap();
+                    m.write(TABLE + i * 4, &paths[i as usize].to_le_bytes())
+                        .unwrap();
+                }
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A loop that keeps changing its way is given up in the end.
+            let native = trial.live.native.as_ref().unwrap();
+            let arrivals = native.resident_arrivals(image.head);
+            assert!(order != "one way" || arrivals.unwrap() > 0);
+        }
+    }
+}

@@ -20,10 +20,11 @@
 //! separately from guest reads. Merges agree on the flags recovery needs.
 
 use adv_cpu_core::floating::fast::Fast;
-use adv_cpu_core::memory::{Memory, WRITE};
+use adv_cpu_core::memory::Memory;
 use adv_cpu_core::probe::Begin;
 
 use super::decode::{Decodes, Effects, Fetcher, Helper, Op, Src};
+use super::foresee::{Foresight, callable};
 use super::forms::X87;
 use crate::translate::front::flags::FlagSet;
 
@@ -68,6 +69,9 @@ pub struct Inst {
     /// The thunk of a recognized host call (A64-CTL-12).
     pub call: Option<u32>,
     pub guarded_slot: Option<super::decode::Mem>,
+    /// What the target of this call or jump was read from. It has to be the
+    /// same again wherever the trace runs.
+    pub expects: Option<Src>,
     pub row_alignment: Option<(u8, u32, bool)>,
     pub locked: Option<(super::decode::Mem, u8, u8)>,
     pub pc: u32,
@@ -799,6 +803,7 @@ impl Trace {
         mut cold: Option<&mut ColdFallback>,
     ) -> bool {
         let start = self.insts.len();
+        let mut foresight = observed.filter(|_| start == 0).map(Foresight::new);
         loop {
             let len = self.insts.len();
             let end = if len > 0 && (stops.contains(pc) || stop == Some((pc, frame))) {
@@ -940,8 +945,7 @@ impl Trace {
                         let mut word = [0; 4];
                         memory.read_into(address, &mut word).ok()?;
                         let target = u32::from_le_bytes(word);
-                        (memory.executable(target, 1) && !memory.accessible(target, 1, WRITE))
-                            .then_some(target)
+                        callable(memory, target).then_some(target)
                     });
                     if let Some(target) = target {
                         guarded_slot = Some(slot);
@@ -952,9 +956,24 @@ impl Trace {
                 }
                 _ => op,
             };
+            let mut expects = guarded_slot.map(Src::Mem);
+            let op = match op {
+                Op::CallIndirect(src) | Op::JmpIndirect(src)
+                    if let Some(foresight) = &foresight
+                        && let Some(target) = foresight.target(memory, src) =>
+                {
+                    expects = Some(src);
+                    if matches!(op, Op::CallIndirect(_)) {
+                        Op::Call(target)
+                    } else {
+                        Op::Jmp(target)
+                    }
+                }
+                _ => op,
+            };
             let op = match op {
                 Op::Call(target)
-                    if guarded_slot.is_none()
+                    if expects.is_none()
                         && probe.is_none()
                         && target != next_pc
                         && self.bodies.len() <= usize::from(u8::MAX) =>
@@ -1010,6 +1029,7 @@ impl Trace {
             }
             let mut inst = Inst {
                 guarded_slot,
+                expects,
                 row_alignment: None,
                 locked: fetcher.locked,
                 call: if matches!(op, Op::Syscall) && size == 2 {
@@ -1029,7 +1049,10 @@ impl Trace {
                 pc,
                 next_pc,
                 op,
-                effects: op.effects(),
+                effects: Effects {
+                    site: op.effects().site || expects.is_some(),
+                    ..op.effects()
+                },
                 mode: Mode::Plain,
                 next: Next::Fall,
                 taken: None,
@@ -1135,6 +1158,9 @@ impl Trace {
             }
             self.insert(pc, frame, len);
             self.insts.push(inst);
+            if let Some(foresight) = &mut foresight {
+                foresight.follow(memory, decodes, &inst);
+            }
             match then {
                 Some((to, to_frame)) => (pc, frame) = (to, to_frame),
                 None => return false,
@@ -1225,6 +1251,7 @@ impl Trace {
             *inst = Inst {
                 call: None,
                 guarded_slot: None,
+                expects: None,
                 row_alignment: None,
                 locked: None,
                 op: Op::Nop,

@@ -13,6 +13,11 @@ impl Front<'_> {
         if inst.call.is_some() || inst.locked.is_some() {
             return Err(Reject::Helper(self.index));
         }
+        if let (Some(src), D::Call(bits) | D::Jmp(bits)) = (inst.expects, inst.op) {
+            let value = self.src(src)?;
+            let pc = inst.pc;
+            self.func.push(self.block, Op::Expect { value, bits, pc });
+        }
         let eax_before = self.state.regs[0];
         let is_fnstsw_ax = matches!(
             inst.op,

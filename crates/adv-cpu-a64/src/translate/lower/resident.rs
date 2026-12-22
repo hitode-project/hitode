@@ -12,6 +12,8 @@ pub(crate) enum ResidentCold {
     FrameDisjoint,
     Division,
     Alignment,
+    /// An indirect call or jump went elsewhere.
+    Target,
 }
 
 #[cfg(native)]
@@ -25,6 +27,7 @@ impl ResidentCold {
             n if n == ResidentCold::FrameDisjoint as u64 => ResidentCold::FrameDisjoint,
             n if n == ResidentCold::Division as u64 => ResidentCold::Division,
             n if n == ResidentCold::Alignment as u64 => ResidentCold::Alignment,
+            n if n == ResidentCold::Target as u64 => ResidentCold::Target,
             _ => unreachable!("resident cold reason"),
         };
         Some((detail as u32, reason))

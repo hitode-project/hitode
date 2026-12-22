@@ -1091,6 +1091,12 @@ fn step(
         }
         // The host address of guest memory is the guest address itself.
         Op::Host(addr) => get(addr) & 0xffff_ffff,
+        Op::Expect { value, bits, .. } => {
+            if get(value) as u32 != bits {
+                return None;
+            }
+            0
+        }
         Op::Aligned { addr, .. } => {
             if get(addr) & 15 != 0 {
                 return None;

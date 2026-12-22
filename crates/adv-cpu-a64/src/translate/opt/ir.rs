@@ -489,6 +489,13 @@ pub(crate) enum Op {
         hi: i32,
         record: RecordId,
     },
+    /// Fails unless `value` is `bits`, as the target of the indirect call or
+    /// jump at `pc` was when the form was built.
+    Expect {
+        value: Value,
+        bits: u32,
+        pc: u32,
+    },
     /// Recovers to the region start unless the guest address is a
     /// multiple of 16; an aligned SSE access off it faults on the ordinary
     /// path. `pc` is the access's instruction.
@@ -710,6 +717,7 @@ impl Op {
             | Op::PageCross { addr: a, .. }
             | Op::Host(a)
             | Op::Aligned { addr: a, .. }
+            | Op::Expect { value: a, .. }
             | Op::FrameLoad { base: a, .. }
             | Op::X87Load { bits: a, .. }
             | Op::Test { flags: a, .. } => [Some(a), None, None, None],
@@ -819,6 +827,7 @@ impl Op {
                     | Op::PageCross { .. }
                     | Op::FrameDisjoint { .. }
                     | Op::Aligned { .. }
+                    | Op::Expect { .. }
                     | Op::Load { .. }
                     | Op::VecDeintLoad { .. }
                     | Op::VecLoadBcast { .. }
@@ -1140,7 +1149,8 @@ impl Func {
             | Op::DomainGuard { .. }
             | Op::PageCross { .. }
             | Op::FrameDisjoint { .. }
-            | Op::Aligned { .. } => {
+            | Op::Aligned { .. }
+            | Op::Expect { .. } => {
                 return None;
             }
         })
