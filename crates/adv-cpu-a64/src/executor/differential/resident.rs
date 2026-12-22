@@ -3236,6 +3236,137 @@ fn repeats_stop_at_the_budget_and_wrap_at_the_end_of_the_space() {
     }
 }
 
+/// A repeated SCAS or CMPS of one width, then its flags in EDX.
+fn scan_image(pair: bool, width: u32, until_equal: bool, down: bool) -> Image {
+    Image::loop_body(|a, _, _| {
+        a.cmp(ebx, edx).unwrap();
+        if down {
+            a.std().unwrap();
+        }
+        let a = if until_equal { a.repne() } else { a.repe() };
+        match (pair, width) {
+            (true, 1) => a.cmpsb(),
+            (true, 2) => a.cmpsw(),
+            (true, _) => a.cmpsd(),
+            (_, 1) => a.scasb(),
+            (_, 2) => a.scasw(),
+            _ => a.scasd(),
+        }
+        .unwrap();
+        a.lahf().unwrap();
+        a.seto(dl).unwrap();
+        a.cld().unwrap();
+    })
+}
+
+/// Memory in which the repeat goes on for `run` elements and then ends.
+/// The elements beyond alternate, so a scan that overshoots goes astray.
+fn scan_data(pair: bool, width: u32, until_equal: bool, run: u32) -> (Vec<u8>, Vec<u8>) {
+    let left = vector_data(0x5ca9);
+    let left: Vec<u8> = left.iter().map(|&byte| byte & 0x7f).collect();
+    let mut right = left.clone();
+    for (n, element) in right.chunks_exact_mut(width as usize).enumerate() {
+        let equal = (n as u32 >= run && (n as u32 - run).is_multiple_of(2)) == until_equal;
+        if !pair {
+            let wanted = 0xa1b2_c3d4u32.to_le_bytes();
+            element.copy_from_slice(&wanted[..width as usize]);
+        }
+        if !equal {
+            *element.last_mut().unwrap() ^= 0x80;
+        }
+    }
+    (left, right)
+}
+
+// spec: A64-TR-11, A64-MEM-5
+#[test]
+fn repeated_compares_match_at_every_length_position_and_budget() {
+    for (pair, until_equal) in [(false, true), (true, false), (false, false), (true, true)] {
+        for width in [1, 2, 4] {
+            for run in [0, 1, 3, 7, 15, 16, 17, 31, 47, 100, 300] {
+                let (left, right) = scan_data(pair, width, until_equal, run);
+                let near = [run.max(1) - 1, run, run + 1, 16, 32, 33, u32::MAX];
+                for count in near {
+                    for (at, fuel) in [(3, None), (0xff5, None), (3, Some(20)), (3, Some(36))] {
+                        let cpu = repeat_state(count, DATA + 7, OUTPUT + at);
+                        let image = scan_image(pair, width, until_equal, false);
+                        let context = format!(
+                            "pair {pair} width {width} until equal {until_equal} \
+                             run {run} count {count} at {at:#x} fuel {fuel:?}"
+                        );
+                        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                            m.write(DATA + 7, &left[..0xe00]).unwrap();
+                            m.write(OUTPUT + at, &right[..0xe00]).unwrap();
+                        });
+                        if let Some(fuel) = fuel {
+                            trial.compare(fuel);
+                            trial.same_state();
+                        }
+                        assert_eq!(trial.compare(9000).0, RunOutcome::ReachedStop);
+                    }
+                }
+            }
+            let (left, right) = scan_data(pair, width, until_equal, 0);
+            let cpu = repeat_state(60, DATA + 0x400, OUTPUT + 0x400);
+            let image = scan_image(pair, width, until_equal, true);
+            let mut trial = Trial::new(&image, &cpu, "backward", &[], |m| {
+                m.write(DATA, &left[..0x800]).unwrap();
+                m.write(OUTPUT, &right[..0x800]).unwrap();
+            });
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+    }
+}
+
+/// Either pointer may end at an inaccessible page: a repeat that ends
+/// before it takes no fault, and one that does not stops at the exact element.
+// spec: A64-TR-11, A64-MEM-5
+#[cfg(native)]
+#[test]
+fn repeated_compares_read_no_page_their_elements_do_not() {
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    for (pair, until_equal) in [(false, true), (true, false)] {
+        for source in [false, true] {
+            if source && !pair {
+                continue;
+            }
+            for run in [0, 1, 5, 14, 15, 16, 17, 40, 63, 90] {
+                for missing in [false, true] {
+                    let (left, right) = scan_data(pair, 1, until_equal, run);
+                    // With `missing`, the end lies in the next page.
+                    let size = run + u32::from(!missing);
+                    if size == 0 {
+                        continue;
+                    }
+                    let edge = boundary - size;
+                    let (from, to) = if source {
+                        (edge, OUTPUT + 9)
+                    } else {
+                        (DATA + 5, edge)
+                    };
+                    let cpu = repeat_state(u32::MAX, from, to);
+                    let image = scan_image(pair, 1, until_equal, false);
+                    let context = format!("pair {pair} source {source} run {run} {missing}");
+                    let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                        m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+                        let fit = |at: u32| if at == edge { size as usize } else { 0x200 };
+                        m.write(from, &left[..fit(from)]).unwrap();
+                        m.write(to, &right[..fit(to)]).unwrap();
+                    });
+                    let outcome = trial.live.run(trial.stop, 4096).unwrap();
+                    assert_eq!(outcome, trial.reference.run(trial.stop, 4096).unwrap());
+                    let faulted = matches!(outcome, RunOutcome::ReadFault { .. });
+                    assert_eq!(faulted, missing, "{}: {outcome:?}", trial.context);
+                    trial.same_state();
+                    assert_eq!(trial.live.state.fuel, trial.reference.state.fuel);
+                    let native = trial.live.native.as_ref().unwrap();
+                    assert_eq!(native.unchecked_faults != 0, missing, "{}", trial.context);
+                }
+            }
+        }
+    }
+}
+
 // spec: A64-TR-10, A64-MEM-13
 #[cfg(native)]
 #[test]
