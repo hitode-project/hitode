@@ -636,6 +636,10 @@ pub(super) trait BatchBody {
     fn is_float(&self) -> bool {
         false
     }
+    /// Whether it prices each case it emits.
+    fn classed(&self) -> bool {
+        false
+    }
 }
 
 pub(super) struct Plan {
@@ -675,6 +679,7 @@ pub(super) struct Batch {
 impl Batch {
     pub fn priced(&self) -> bool {
         self.plan.conditional
+            || self.plan.body.classed()
             || self.loop_.trip.sign
             || self.loop_.streams.iter().any(|s| s.stride == 0)
     }

@@ -4430,6 +4430,240 @@ fn vector_conditional_stores_match_every_ordered_arm_pair() {
     }
 }
 
+/// A pixel of `width` bytes copied unless its key test skips it.
+type Keyed = (&'static str, u32, fn(&mut CodeAssembler, CodeLabel));
+
+const KEYED: [Keyed; 10] = [
+    ("dword key", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x00ff_00ff).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("dword key in a register", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("zero dword", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, ebx).unwrap();
+        a.test(eax, eax).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("stores the key only", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("unsigned threshold", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, 0x0100_0000).unwrap();
+        a.jb(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("half of both", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, dword_ptr(edi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.and(eax, 0x00fe_fefe).unwrap();
+        a.and(edx, 0x00fe_fefe).unwrap();
+        a.add(eax, edx).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a copy of every pixel as well", 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi + 2048), eax).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("word key", 2, |a, skip| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("byte key", 1, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("zero byte", 1, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.test(al, al).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+];
+
+fn keyed_image((_, width, pixel): Keyed, down: bool) -> Image {
+    Image::loop_body(|a, head, _| {
+        let mut skip = a.create_label();
+        pixel(a, skip);
+        a.set_label(&mut skip).unwrap();
+        let step = if down { -(width as i32) } else { width as i32 };
+        a.add(esi, step).unwrap();
+        a.add(edi, step).unwrap();
+        latch(a, head);
+    })
+}
+
+/// Pixels in runs that skip, runs that store, and strips that mix both.
+fn keyed_data((name, width, _): Keyed) -> Vec<u8> {
+    let mut rng = Rng(0xc010);
+    let key = if name.starts_with("zero byte") {
+        0
+    } else {
+        0x00ff_00ffu32
+    };
+    (0..4096 / width)
+        .flat_map(|n| {
+            let skips = match n / 64 % 4 {
+                0 => true,
+                1 => false,
+                2 => rng.next().is_multiple_of(2),
+                _ => rng.next().is_multiple_of(9),
+            };
+            let pixel = if skips {
+                key
+            } else {
+                rng.next() as u32 | 0x0100_0000
+            };
+            pixel.to_le_bytes().into_iter().take(width as usize)
+        })
+        .collect()
+}
+
+fn keyed_state(count: u32) -> CpuState {
+    let mut cpu = initial(count);
+    cpu.regs[2] = 0x1234_5678;
+    cpu.regs[3] = 0x00ff_00ff;
+    cpu
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_copies_store_only_the_lanes_that_store() {
+    for keyed in KEYED {
+        let (name, width, _) = keyed;
+        let data = keyed_data(keyed);
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for (count, in_place, fuel) in [
+                (1000 / width, false, None),
+                (1000 / width + 3, false, Some(700)),
+                (1000 / width, true, None),
+            ] {
+                let mut cpu = keyed_state(count);
+                if in_place {
+                    cpu.regs[7] = DATA;
+                }
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} in place {in_place} fuel {fuel:?}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(OUTPUT, &vector_data(77)).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, 16 / width as u8);
+                if let Some(fuel) = fuel {
+                    trial.compare(fuel);
+                }
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(
+                    counts[4..7].iter().all(|&n| n > 0),
+                    "{}: {counts:?}",
+                    trial.context
+                );
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
+    let declined: [Keyed; 2] = [
+        ("a register that only a store sets", 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.mov(dword_ptr(edi), edx).unwrap();
+        }),
+        ("one cell for every pixel", 4, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.je(skip).unwrap();
+            a.mov(dword_ptr(ebp), eax).unwrap();
+        }),
+    ];
+    for keyed in declined {
+        let image = keyed_image(keyed, false);
+        let mut cpu = keyed_state(200);
+        cpu.regs[5] = RESULTS;
+        let mut trial = Trial::new(&image, &cpu, keyed.0, &[], |m| {
+            m.write(DATA, &keyed_data(keyed)).unwrap();
+        });
+        let compiled = crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(cpu)));
+        assert!(compiled.is_empty(), "{}: {compiled:?}", trial.context);
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+/// A pixel that skips may lie in a page the loop cannot write.
+// spec: A64-OPT-10, A64-MEM-5
+#[test]
+fn vector_keyed_copies_take_only_the_faults_of_their_stores() {
+    let boundary = SPECIAL + HOST_PAGE as u32;
+    for keyed in KEYED.into_iter().filter(|keyed| keyed.0.ends_with("key")) {
+        let (name, width, _) = keyed;
+        let image = keyed_image(keyed, false);
+        let count = 640 / width;
+        for ahead in [0, 16, 256, 600] {
+            for stores in [false, true] {
+                let mut data = keyed_data(keyed);
+                // Past the boundary only the key, up to a last pixel.
+                for pixel in data[ahead as usize..640].chunks_exact_mut(width as usize) {
+                    pixel.copy_from_slice(&0x00ff_00ffu32.to_le_bytes()[..width as usize]);
+                }
+                if stores {
+                    data[639] ^= 0x55;
+                }
+                let mut cpu = keyed_state(count);
+                cpu.regs[7] = boundary - ahead;
+                let context = format!("{name}, {ahead} bytes ahead, stores {stores}");
+                let extra = [(SPECIAL, HOST_PAGE)];
+                let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                    m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                    m.protect(boundary, HOST_PAGE, READ).unwrap();
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+                assert_eq!(matches!(outcome, RunOutcome::WriteFault { .. }), stores);
+                trial.same_state();
+                assert_eq!(trial.live.state.fuel, trial.reference.state.fuel);
+                trial.same_position_and_memory(0, true);
+            }
+        }
+    }
+}
+
 // spec: A64-OPT-10
 #[test]
 fn vector_signed_bound_in_a_frame_cell() {

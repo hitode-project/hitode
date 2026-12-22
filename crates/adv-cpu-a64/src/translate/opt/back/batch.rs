@@ -126,6 +126,14 @@ impl BatchEmitter<'_, '_> {
         });
     }
 
+    /// `debit` for a few instructions, which needs no scratch register.
+    pub fn charge(&mut self, cost: i32) {
+        let op = if cost < 0 { sub_imm } else { add_imm };
+        if cost != 0 {
+            self.asm().emit(op(X, X5, X5, cost.unsigned_abs(), false));
+        }
+    }
+
     pub fn address(&mut self, addr: Address) -> Reg {
         let at = self.guest_address(addr);
         let view = self.emitter.data_view();

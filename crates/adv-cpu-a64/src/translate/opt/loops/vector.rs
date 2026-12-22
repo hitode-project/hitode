@@ -3,8 +3,8 @@
 //! established by the original scalar iteration following the batch region.
 
 use super::{
-    Access, Address, BatchBody, BatchEmitter, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary, Func,
-    IntOp, IntUnary, Loop, LoopKernel, Op, Plan, SINGLE_A, SINGLE_B, SINGLE_C, SINGLE_EXACT,
+    Access, Address, BatchBody, BatchEmitter, Block, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary,
+    Func, IntOp, IntUnary, Loop, LoopKernel, Op, Plan, SINGLE_A, SINGLE_B, SINGLE_C, SINGLE_EXACT,
     SINGLE_RESULT, Stream, Target, Type, Value, VecOp, VecUnary, invert,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::encode::*;
 
 mod conditional;
+mod guarded;
 pub(in crate::translate::opt) use conditional::Path as ClassPath;
 
 pub(in crate::translate::opt) struct Vector;
@@ -118,16 +119,37 @@ enum OpCode {
     Constant(u128),
     Unary(Unary),
     Binary(Binary),
-    FpMulElem { double: bool },
-    FpFma { sub: bool, double: bool },
-    ReduceAdd { double: bool },
-    CheckNormal { double: bool, strict_min_exp: bool },
-    CheckMulUnderflow { double: bool, div: bool },
-    CheckIntRange { double: bool, rounding: u8 },
+    FpMulElem {
+        double: bool,
+    },
+    FpFma {
+        sub: bool,
+        double: bool,
+    },
+    ReduceAdd {
+        double: bool,
+    },
+    CheckNormal {
+        double: bool,
+        strict_min_exp: bool,
+    },
+    CheckMulUnderflow {
+        double: bool,
+        div: bool,
+    },
+    CheckIntRange {
+        double: bool,
+        rounding: u8,
+    },
     Blend,
     Charge(i32),
     ClassTest(u8),
     LaneStore(Stream, u32),
+    /// The guarded store of a value, in the lanes of ones in a mask or in
+    /// the others.
+    Guarded {
+        ones: bool,
+    },
     Publish(Value, u32, Type),
     Update(Value, u32, u32),
     Debit(i32),
@@ -185,6 +207,11 @@ enum Step {
     Imm(u64),
     Charge(i32),
     LaneStore(Stream, u32, VReg),
+    Guarded {
+        value: VReg,
+        mask: VReg,
+        ones: bool,
+    },
     Publish(Value, u32, Type, VReg),
     Update(Value, u32, u32),
     Debit(i32),
@@ -370,6 +397,7 @@ impl Program {
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
+                Step::Guarded { .. } => unreachable!("`guarded::Body` lowers its store"),
             }
         }
     }
@@ -433,7 +461,10 @@ impl LoopKernel for Vector {
             }
         }
 
-        let paths = Paths::new(func, loop_)?;
+        let paths = Paths::new(func, loop_, &defs)?;
+        if paths.guard.is_some() && !func.resident {
+            return None;
+        }
         let values = Values::new(func, loop_, &defs, &paths)?;
         if !has_write && values.reduction.is_none() {
             return None;
@@ -448,6 +479,7 @@ impl LoopKernel for Vector {
         let width = loop_.streams.iter().map(|s| s.width).max()?;
         let shapes = if has_fp {
             if !paths.selects.is_empty()
+                || paths.guard.is_some()
                 || loop_
                     .streams
                     .iter()
@@ -466,6 +498,7 @@ impl LoopKernel for Vector {
             }
         } else if width >= 8 {
             if !paths.selects.is_empty()
+                || paths.guard.is_some()
                 || !matches!(width, 8 | 16)
                 || groups
                     .iter()
@@ -504,18 +537,24 @@ impl LoopKernel for Vector {
                 if let Some(red) = values.reduction {
                     inputs.push(red.param);
                 }
+                let program = Program {
+                    shape,
+                    preheader: allocated.preheader,
+                    code: allocated.body,
+                    unroll2: allocated.unroll2,
+                    epilogue: allocated.epilogue,
+                };
+                let body: Box<dyn BatchBody> = if paths.guard.is_some() {
+                    Box::new(guarded::Body::new(program, paths))
+                } else {
+                    Box::new(program)
+                };
                 return Some(Plan {
                     name: "V",
                     lanes: shape.lanes(),
                     inputs,
                     conditional: false,
-                    body: Box::new(Program {
-                        shape,
-                        preheader: allocated.preheader,
-                        code: allocated.body,
-                        unroll2: allocated.unroll2,
-                        epilogue: allocated.epilogue,
-                    }),
+                    body,
                 });
             }
         }
@@ -845,16 +884,22 @@ struct Paths {
     selects: BTreeMap<Value, (Value, Value, Value)>,
     fixed: i32,
     choices: Vec<(Value, i32)>,
+    guard: Option<guarded::Guard>,
 }
 
 impl Paths {
-    fn new(func: &Func, loop_: &Loop) -> Option<Self> {
+    fn new(func: &Func, loop_: &Loop, defs: &Defs) -> Option<Self> {
         let mut paths = Self::default();
         let mut block = loop_.head;
+        let mut path: ClassPath = Vec::new();
         while block != loop_.latch {
             match &func.blocks[block.0 as usize].end {
                 End::Jump(t) => {
                     paths.fixed += t.charge;
+                    match &mut paths.guard {
+                        Some(guard) => guard.follow((block, 0)),
+                        None => path.push((block, 0)),
+                    }
                     block = t.block;
                 }
                 End::Branch { cond, taken, fall } => {
@@ -882,15 +927,27 @@ impl Paths {
                             .iter()
                             .any(|(_, op)| !op.pure())
                     }) {
+                        // The price of a guarded store knows one branch.
+                        if !paths.selects.is_empty() || paths.guard.is_some() {
+                            return None;
+                        }
+                        let arms = (&left[..=l], &right[..=r]);
+                        let at = (func, loop_, defs);
+                        paths.guard = Some(guarded::Guard::new(at, *cond, arms, &path, block)?);
+                    } else if paths.guard.is_some() {
                         return None;
                     }
+                    let guarded = paths.guard.is_some();
                     block = left[l].block;
                     let params = &func.blocks[block.0 as usize].params;
-                    if params.is_empty() {
+                    if params.is_empty() && !guarded {
                         return None;
                     }
                     for ((&p, &a), &b) in params.iter().zip(&left[l].args).zip(&right[r].args) {
                         paths.selects.insert(p, (*cond, a, b));
+                    }
+                    if guarded {
+                        continue;
                     }
                     let taken = left[..=l].iter().map(|t| t.charge).sum::<i32>();
                     let fall = right[..=r].iter().map(|t| t.charge).sum::<i32>();
@@ -901,6 +958,9 @@ impl Paths {
                 }
                 _ => return None,
             }
+        }
+        if let Some(guard) = &mut paths.guard {
+            guard.follow((block, usize::from(!loop_.latch_taken)));
         }
         Some(paths)
     }
@@ -970,6 +1030,14 @@ impl Builder<'_> {
         for group in groups {
             let stream = group[0].1;
             if !stream.write() {
+                continue;
+            }
+            if let Some(guard) = &self.values.paths.guard
+                && group.iter().any(|&(_, s)| s == guard.stream)
+            {
+                if group.len() != 1 || self.shape != Shape::Scalar(stream.width) {
+                    return None;
+                }
                 continue;
             }
             self.memory_shape(stream, group.len())?;
@@ -1067,6 +1135,16 @@ impl Builder<'_> {
                 inputs: vec![mask],
                 outputs: vec![],
             });
+        }
+        if let Some(guard) = &self.values.paths.guard {
+            let Access::Store(value) = guard.stream.access else {
+                unreachable!()
+            };
+            let value = self.scalar(value, low_mask(guard.stream.width))?;
+            let cmp = self.compare(guard.cond)?;
+            let mask = self.binary(cmp.op, cmp.left, cmp.right);
+            let ones = guard.when != cmp.inverted;
+            self.effect(OpCode::Guarded { ones }, vec![value, mask]);
         }
         self.allocate()
     }
@@ -1345,9 +1423,7 @@ impl Builder<'_> {
         };
         invert(cond)?;
         let signed = matches!(cond, Cc::l | Cc::le | Cc::g | Cc::ge);
-        if kind == FlagKind::Logic
-            && (self.shape != Shape::Packed(8) || !matches!(cond, Cc::e | Cc::ne))
-        {
+        if kind == FlagKind::Logic && (self.shape.is_float() || !matches!(cond, Cc::e | Cc::ne)) {
             return None;
         }
         let arr = self.shape.integers();
@@ -2231,6 +2307,11 @@ impl Builder<'_> {
             OpCode::Publish(v, lane, ty) => code.push(Step::Publish(v, lane, ty, read(0))),
             OpCode::Update(v, keep, set) => code.push(Step::Update(v, keep, set)),
             OpCode::Debit(cost) => code.push(Step::Debit(cost)),
+            OpCode::Guarded { ones } => code.push(Step::Guarded {
+                value: read(0),
+                mask: read(1),
+                ones,
+            }),
             OpCode::Charge(cost) => {
                 if inst.inputs.is_empty() {
                     let lanes = if self.shape.repeat() {
@@ -2494,6 +2575,7 @@ impl Builder<'_> {
                         | OpCode::Publish(..)
                         | OpCode::Update(..)
                         | OpCode::Debit(_)
+                        | OpCode::Guarded { .. }
                 )
             })
         {
