@@ -430,6 +430,14 @@ An incomplete copy cannot be exported.
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-NET-9 Host reads of network files
+
+**Rule**: A save snapshot MUST contain the server's bytes of a file that is not here yet, or fail. It MUST NOT contain the zeros of a missing block.
+**Applies to**: Launcher
+**Verification**: Test
+
+Restoring a snapshot replaces files as a whole, which makes them local (HOST-NET-3).
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

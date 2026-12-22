@@ -44,6 +44,11 @@ interface Folder {
 let preparedFolder: string | null = null;
 let copyableUri: string | null = null;
 
+/** Hands a folder to the next import screen in place of the system picker. */
+export function setPreparedFolder(folder: string): void {
+  preparedFolder = folder;
+}
+
 /** Consume the permission sheet's folder without opening a second system picker. */
 export function takePreparedFolder(): string | null {
   const folder = preparedFolder;

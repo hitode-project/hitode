@@ -191,6 +191,9 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
+    if let Err(error) = crate::network::finished(window.app_handle()) {
+        log::warn!("network: {error}");
+    }
     let needs_post_save =
         save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
     if needs_post_save {

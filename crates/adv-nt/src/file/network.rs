@@ -342,6 +342,11 @@ fn set_tag(file: &File, id: u64) -> io::Result<()> {
     })
 }
 
+/// Whether `path` may lack bytes that only its server has.
+pub fn is_remote(path: &Path) -> bool {
+    File::open(path).is_ok_and(|file| tag(&file).is_some())
+}
+
 fn tag(file: &File) -> Option<u64> {
     let mut value = [0u8; 8];
     // SAFETY: a live descriptor, a C string and eight writable bytes.
@@ -450,6 +455,7 @@ impl Shared {
         let now = Instant::now();
         let mut queue = lock(&self.queue);
         let queue = &mut *queue;
+        let idle = queue.queued.is_empty();
         let mut fresh = false;
         if !span.is_empty() {
             file.waiting.store(true, Ordering::Relaxed);
@@ -499,6 +505,9 @@ impl Shared {
         }
         if !queue.jobs.is_empty() {
             self.work.notify_all();
+            if idle {
+                self.arrived.notify_all();
+            }
         }
     }
 
@@ -631,6 +640,51 @@ impl Shared {
             };
             if let Err(error) = result {
                 log::warn!("network files: {error}");
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let files: Vec<_> = {
+            let files = self.files.read().unwrap();
+            files.by_id.values().cloned().collect()
+        };
+        let queue = lock(&self.queue);
+        Status {
+            cached: files.iter().map(|file| file.cached()).sum(),
+            total: files.iter().map(|file| file.size()).sum(),
+            waiting: queue
+                .wants
+                .iter()
+                .filter(|want| want.seen.elapsed() < WANT_LIFE)
+                .map(|want| want.since.elapsed())
+                .max(),
+            trouble: queue.trouble.clone(),
+        }
+    }
+
+    fn watch(&self, patience: Duration, report: impl Fn(Option<Status>)) {
+        let mut told: Option<Option<Trouble>> = None;
+        loop {
+            {
+                let queue = lock(&self.queue);
+                if self.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                if queue.queued.is_empty() && told.is_none() {
+                    drop(self.arrived.wait(queue));
+                } else {
+                    drop(self.arrived.wait_timeout(queue, WANT_LIFE / 4));
+                }
+            }
+            let status = self.status();
+            let now = status
+                .waiting
+                .is_some_and(|waited| waited > patience)
+                .then(|| status.trouble.clone());
+            if now != told {
+                report(now.is_some().then_some(status));
+                told = now;
             }
         }
     }
@@ -1092,6 +1146,42 @@ impl Store {
         }
     }
 
+    /// Like [`Store::wait`] for the launcher's own work: stops when `running`
+    /// says so, and fails when the server does not answer for a while.
+    fn wait_patiently<'a>(
+        &self,
+        file: &'a RemoteFile,
+        offset: u64,
+        length: u64,
+        mut running: impl FnMut() -> bool,
+    ) -> io::Result<RwLockReadGuard<'a, ()>> {
+        let started = Instant::now();
+        loop {
+            if let Some(gate) = self.wait_once(file, offset, length)? {
+                return Ok(gate);
+            }
+            if !running() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if started.elapsed() > PATIENCE
+                && let Some(trouble) = lock(&self.shared.queue).trouble.clone()
+            {
+                return Err(io::Error::other(trouble));
+            }
+        }
+    }
+
+    /// The whole of a small file at `path`, for host code outside a session.
+    pub fn contents(&self, path: &Path) -> io::Result<Vec<u8>> {
+        let Some(file) = self.of_path(path) else {
+            return std::fs::read(path);
+        };
+        let gate = self.wait_patiently(&file, 0, file.size(), || true)?;
+        let bytes = std::fs::read(path);
+        drop(gate);
+        bytes
+    }
+
     /// Waits for one change of the store at most.
     fn wait_once<'a>(
         &self,
@@ -1232,17 +1322,7 @@ impl Store {
             let mut offset = 0;
             while offset < file.size() {
                 let length = (file.size() - offset).min(RUN * BLOCK * WORKERS as u64);
-                let started = Instant::now();
-                while self.wait_once(&file, offset, length)?.is_none() {
-                    if !progress(done + offset) {
-                        return Err(io::ErrorKind::Interrupted.into());
-                    }
-                    if started.elapsed() > PATIENCE
-                        && let Some(trouble) = lock(&self.shared.queue).trouble.clone()
-                    {
-                        return Err(io::Error::other(trouble));
-                    }
-                }
+                drop(self.wait_patiently(&file, offset, length, || progress(done + offset))?);
                 offset += length;
                 if !progress(done + offset) {
                     return Err(io::ErrorKind::Interrupted.into());
@@ -1293,22 +1373,22 @@ impl Store {
     }
 
     pub fn status(&self) -> Status {
-        let files: Vec<_> = {
-            let files = self.shared.files.read().unwrap();
-            files.by_id.values().cloned().collect()
-        };
-        let queue = lock(&self.shared.queue);
-        Status {
-            cached: files.iter().map(|file| file.cached()).sum(),
-            total: files.iter().map(|file| file.size()).sum(),
-            waiting: queue
-                .wants
-                .iter()
-                .filter(|want| want.seen.elapsed() < WANT_LIFE)
-                .map(|want| want.since.elapsed())
-                .max(),
-            trouble: queue.trouble.clone(),
-        }
+        self.shared.status()
+    }
+
+    /// Reports when reads start to wait longer than `patience`, why, and when
+    /// they no longer do. The thread sleeps without a timer while nothing is
+    /// being fetched, and ends when the store closes.
+    pub fn watch(
+        &self,
+        patience: Duration,
+        report: impl Fn(Option<Status>) + Send + 'static,
+    ) -> io::Result<()> {
+        let shared = self.shared.clone();
+        std::thread::Builder::new()
+            .name("network-files-watch".into())
+            .spawn(move || shared.watch(patience, report))?;
+        Ok(())
     }
 
     /// Fails every wait, so a game that waits for the server can stop.

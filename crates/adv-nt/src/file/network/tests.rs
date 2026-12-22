@@ -331,3 +331,55 @@ fn unusable_names_are_refused() {
     }
     assert!(relative("データ/音声.xp3").is_ok());
 }
+
+// spec: HOST-NET-4
+#[test]
+fn a_long_wait_is_reported_once_and_its_end_too() {
+    let fixture = Fixture::new("watch");
+    fixture.put("a.dat", 1, pattern(1, 3 * BLOCK as usize));
+    let store = fixture.open(u64::MAX);
+    store.update(&fixture.listing()).unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    store
+        .watch(Duration::from_millis(100), move |status| {
+            tell.send(status.map(|status| status.trouble)).unwrap();
+        })
+        .unwrap();
+    let file = store.of_path(&store.root().join("a.dat")).unwrap();
+    let mut byte = [0];
+    store.read(&file, 0, &mut byte).unwrap();
+    let long = Duration::from_secs(20);
+    std::thread::scope(|scope| {
+        fixture.server.offline.store(true, Ordering::SeqCst);
+        store.free().unwrap();
+        scope.spawn(|| store.read(&file, 0, &mut byte).unwrap());
+        let mut reason = told.recv_timeout(long).unwrap();
+        if reason == Some(None) {
+            reason = told.recv_timeout(long).unwrap();
+        }
+        assert!(matches!(reason, Some(Some(Trouble::Offline(_)))));
+        fixture.server.offline.store(false, Ordering::SeqCst);
+        while told.recv_timeout(long).unwrap().is_some() {}
+    });
+    // The watcher drops its end once the store closes.
+    drop(store);
+    assert_eq!(
+        told.recv_timeout(long),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+// spec: HOST-NET-4
+#[test]
+fn a_download_that_the_player_watches_can_be_cancelled_or_fails() {
+    let fixture = Fixture::new("patience");
+    fixture.put("a.dat", 1, pattern(1, BLOCK as usize));
+    let store = fixture.open(u64::MAX);
+    store.update(&fixture.listing()).unwrap();
+    fixture.server.offline.store(true, Ordering::SeqCst);
+    let cancelled = store.complete(|_| true, |_| false).unwrap_err();
+    assert_eq!(cancelled.kind(), io::ErrorKind::Interrupted);
+    let failed = store.complete(|_| true, |_| true).unwrap_err();
+    let trouble = failed.get_ref().and_then(|error| error.downcast_ref());
+    assert!(matches!(trouble, Some(Trouble::Offline(_))));
+}

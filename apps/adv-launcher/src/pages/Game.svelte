@@ -14,6 +14,7 @@
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import { modal, onOverlayInput, region, shown, type Rect } from "../lib/overlay";
   import { screen, trackScreen, type GameLayout } from "../lib/screen.svelte";
@@ -794,6 +795,16 @@
     </button>
   {:else if fps}
     <div class="fps mono" {@attach shown}>{measuredFps.toFixed(0)} FPS</div>
+  {/if}
+
+  {#if network.waiting && !stopping}
+    {@const { trouble, detail } = network.waiting}
+    <div class="quitting network surface fade" role="status" {@attach region}>
+      <span>{trouble === null ? t("正在从网络读取…")
+        : trouble === "offline" ? `${networkError(detail)} ${t("正在重试…")}`
+        : networkError(trouble === "changed" ? "network_changed" : "network_storage")}</span>
+      <button class="quiet" onclick={leave}>{t("退出游戏")}</button>
+    </div>
   {/if}
 
   {#if gameView && stopping}
@@ -2787,6 +2798,11 @@
     border-radius: 10px;
     font-size: 12px;
     white-space: nowrap;
+  }
+  .network {
+    max-width: calc(100% - 24px);
+    box-sizing: border-box;
+    white-space: normal;
   }
   .quitting span {
     margin-right: 4px;

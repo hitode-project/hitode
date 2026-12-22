@@ -167,7 +167,6 @@ pub fn run() {
     #[cfg(not(windows))]
     let builder = builder
         .manage(overlay::OverlayState::default())
-        .manage(network::Network::default())
         .manage(sync_lan::LanRuntime::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());
@@ -273,7 +272,6 @@ pub fn run() {
                 network::network_free,
                 network::network_download,
                 network::network_set_limit,
-                network::network_waiting,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
                 game_storage::cover_orphans,
@@ -461,7 +459,6 @@ pub fn run() {
         network::network_free,
         network::network_download,
         network::network_set_limit,
-        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -613,7 +610,6 @@ pub fn run() {
         network::network_free,
         network::network_download,
         network::network_set_limit,
-        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -778,7 +774,6 @@ pub fn run() {
         network::network_free,
         network::network_download,
         network::network_set_limit,
-        network::network_waiting,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,

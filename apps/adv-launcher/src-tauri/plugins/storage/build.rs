@@ -7,6 +7,7 @@ fn main() {
         "folder_size",
         "copy_folder",
         "cancel_copy",
+        "find_servers",
     ])
     .android_path("android")
     .ios_path("ios")

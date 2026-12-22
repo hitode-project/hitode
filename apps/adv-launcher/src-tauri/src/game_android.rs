@@ -417,7 +417,7 @@ pub async fn start_game(
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
     if force {
-        crate::network::abandon(window.app_handle());
+        crate::network::abandon();
     }
     on_ui(&window, move || {
         with_session(|_, session| {

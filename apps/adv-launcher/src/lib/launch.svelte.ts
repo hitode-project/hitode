@@ -33,6 +33,7 @@ import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
+import { network, networkError } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import {
   componentForDll,
@@ -213,6 +214,8 @@ class Runs {
     this.stopping[gameId] = true;
     const starting = this.#starting[gameId];
     if (starting) {
+      // It may still be downloading what a network game needs to start.
+      network.cancel();
       try {
         await starting;
       } catch {
@@ -331,7 +334,7 @@ function launchError(message: string): string {
   if (message.includes("no 4 GiB-aligned guest window")) {
     return explainJit(jit.status?.increasedMemoryLimit ? "noGuestWindowExtended" : "noGuestWindow");
   }
-  return message;
+  return networkError(message);
 }
 
 const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。";

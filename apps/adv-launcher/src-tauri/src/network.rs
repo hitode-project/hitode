@@ -15,15 +15,18 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::time::Duration;
 use tauri::ipc::Channel;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use zeroize::Zeroizing;
 
 type Reply<T> = Result<T, String>;
 
 const DEFAULT_LIMIT: u64 = 512 * 1024 * 1024;
 const MIN_LIMIT: u64 = 128 * 1024 * 1024;
+/// A pause that the player notices as a fault rather than as loading.
+const PATIENCE: Duration = Duration::from_secs(3);
 /// More than any game holds; a listing beyond it is a wrong folder.
 const MAX_ENTRIES: usize = 200_000;
 const MAX_DEPTH: usize = 32;
@@ -208,6 +211,9 @@ struct Config {
     servers: Vec<Server>,
     #[serde(default = "default_limit")]
     limit: u64,
+    /// Frees each game once it ends.
+    #[serde(default)]
+    clear_after_play: bool,
 }
 
 fn default_limit() -> u64 {
@@ -219,6 +225,7 @@ impl Default for Config {
         Self {
             servers: Vec::new(),
             limit: DEFAULT_LIMIT,
+            clear_after_play: false,
         }
     }
 }
@@ -337,7 +344,7 @@ impl Source for Gone {
 pub struct Network {
     /// A manifest has one owner at a time.
     stores: Mutex<HashMap<String, Weak<Store>>>,
-    playing: Mutex<Option<Weak<Store>>>,
+    playing: Mutex<Option<(String, Weak<Store>)>>,
     cancelled: Mutex<Option<Arc<AtomicBool>>>,
 }
 
@@ -360,6 +367,13 @@ impl Network {
             Arc::new(Store::open(root, manifest, limit, source).map_err(|e| e.to_string())?);
         stores.insert(id.into(), Arc::downgrade(&store));
         Ok(store)
+    }
+
+    /// The flag that `network_cancel` raises for the work that starts now.
+    fn cancellable(&self) -> Arc<AtomicBool> {
+        let flag = Arc::new(AtomicBool::new(false));
+        *self.cancelled.lock().unwrap() = Some(flag.clone());
+        flag
     }
 
     /// Room for `id` within the limit all games share: at least half of it, for
@@ -386,6 +400,52 @@ impl Network {
     }
 }
 
+/// The one owner of every game's files, which code without an app handle
+/// shares too.
+fn network() -> &'static Network {
+    static NETWORK: LazyLock<Network> = LazyLock::new(Network::default);
+    &NETWORK
+}
+
+/// Reads files of one game folder for save sets. What the server still holds is
+/// fetched, so a snapshot never takes the zeros of a missing block.
+pub(crate) struct Reader<'a> {
+    data_dir: &'a Path,
+    store: Option<Arc<Store>>,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(data_dir: &'a Path) -> Self {
+        Self {
+            data_dir,
+            store: None,
+        }
+    }
+
+    pub(crate) fn read(&mut self, path: &Path) -> io::Result<Vec<u8>> {
+        if !adv_shell::network::is_remote(path) {
+            return fs::read(path);
+        }
+        let store = match &self.store {
+            Some(store) => store,
+            None => {
+                let home = Home(self.data_dir.into());
+                let path = path.canonicalize()?;
+                let Some((id, origin)) = copy_of(&home, &path)? else {
+                    return fs::read(path);
+                };
+                let store = network()
+                    .open(&home, &id, &origin, u64::MAX)
+                    .map_err(io::Error::other)?;
+                self.store.insert(store)
+            }
+        };
+        store
+            .contents(&path.canonicalize()?)
+            .map_err(|error| io::Error::other(code(error)))
+    }
+}
+
 /// The managed copy that holds `path`, when a server backs it.
 fn copy_of(home: &Home, path: &Path) -> io::Result<Option<(String, Origin)>> {
     let imports = match home.imports().canonicalize() {
@@ -409,36 +469,60 @@ pub(crate) fn attach(app: &AppHandle, exe: &Path, discs: &[PathBuf]) -> Reply<Op
     let Some((id, mut origin)) = copy_of(&home, exe).map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    let network = app.state::<Network>();
+    let network = self::network();
+    let cancelled = network.cancellable();
+    let running = || !cancelled.load(Ordering::Acquire);
     let config = home.config().map_err(|e| e.to_string())?;
     let limit = network.make_room(&home, &id, config.limit)?;
     let store = network.open(&home, &id, &origin, limit)?;
     store.set_limit(limit).map_err(|e| e.to_string())?;
     let listing = home
         .connect(&origin.server)
-        .and_then(|remote| walk(&*remote, &origin.path, |_| true).map_err(String::from));
+        .and_then(|remote| walk(&*remote, &origin.path, |_| running()).map_err(String::from));
     let host_reads =
         |path: &Path| Store::host_reads(path) || discs.iter().any(|disc| disc.ends_with(path));
     match listing {
         Ok(listing) => store.update(&listing).map_err(|e| e.to_string())?,
+        _ if !running() => return Err("cancelled".into()),
         // What is here is playable until a read misses.
         Err(_) if store.has(host_reads) => {}
         Err(error) => return Err(error),
     }
-    // From here on a forced stop ends the wait for the server.
-    *network.playing.lock().unwrap() = Some(Arc::downgrade(&store));
-    store.complete(host_reads, |_| true).map_err(code)?;
+    store.complete(host_reads, |_| running()).map_err(code)?;
     origin.last_used = crate::library::now();
     home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
+    let window = app.clone();
+    store
+        .watch(PATIENCE, move |status| {
+            let _ = window.emit("network_waiting", status.map(Waiting::from));
+        })
+        .map_err(|e| e.to_string())?;
+    *network.playing.lock().unwrap() = Some((id, Arc::downgrade(&store)));
     Ok(Some(store))
 }
 
 /// Ends the running game's waits for its server, so a forced stop can finish.
-pub(crate) fn abandon(app: &AppHandle) {
-    let playing = app.state::<Network>().playing.lock().unwrap().take();
-    if let Some(store) = playing.and_then(|store| store.upgrade()) {
+pub(crate) fn abandon() {
+    let network = self::network();
+    let playing = network.playing.lock().unwrap();
+    if let Some(store) = playing.as_ref().and_then(|(_, store)| store.upgrade()) {
         store.close();
     }
+}
+
+/// After a session: frees the game's blocks when the player asked for that.
+pub(crate) fn finished(app: &AppHandle) -> Reply<()> {
+    let network = self::network();
+    let Some((id, _)) = network.playing.lock().unwrap().take() else {
+        return Ok(());
+    };
+    let home = Home::of(app)?;
+    if !home.config().map_err(|e| e.to_string())?.clear_after_play {
+        return Ok(());
+    }
+    let origin = game(&home, &id)?;
+    let store = network.open(&home, &id, &origin, u64::MAX)?;
+    store.set_limit(0).map_err(|e| e.to_string())
 }
 
 /// Whether every file of the managed copy `id` is here.
@@ -447,7 +531,7 @@ pub(crate) fn complete(app: &AppHandle, id: &str) -> Reply<bool> {
     let Some(origin) = home.origin(id).map_err(|e| e.to_string())? else {
         return Ok(true);
     };
-    let store = app.state::<Network>().open(&home, id, &origin, u64::MAX)?;
+    let store = network().open(&home, id, &origin, u64::MAX)?;
     Ok(store.has(|_| true))
 }
 
@@ -472,6 +556,7 @@ pub struct Servers {
     /// Servers with a stored password; the password itself stays here.
     with_password: Vec<String>,
     limit: u64,
+    clear_after_play: bool,
 }
 
 #[tauri::command]
@@ -487,6 +572,7 @@ pub async fn network_servers(app: AppHandle) -> Reply<Servers> {
                 .collect(),
             servers: config.servers,
             limit: config.limit,
+            clear_after_play: config.clear_after_play,
         })
     })
     .await
@@ -550,6 +636,11 @@ pub async fn network_save_server(
 pub async fn network_remove_server(app: AppHandle, id: String) -> Reply<()> {
     let home = Home::of(&app)?;
     blocking(move || {
+        // A server added again would be another one to its games.
+        let games = home.games().map_err(|e| e.to_string())?;
+        if games.iter().any(|(_, origin)| origin.server == id) {
+            return Err("network_in_use".into());
+        }
         let remove = || -> io::Result<()> {
             let mut passwords = home.passwords()?;
             passwords.remove(&id);
@@ -698,8 +789,7 @@ pub async fn network_add(
 ) -> Reply<PathBuf> {
     let files = app.state::<Activity>().acquire()?;
     let home = Home::of(&app)?;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    *app.state::<Network>().cancelled.lock().unwrap() = Some(cancelled.clone());
+    let cancelled = network().cancellable();
     blocking(move || {
         let _files = files;
         let remote = home.connect(&server)?;
@@ -711,8 +801,8 @@ pub async fn network_add(
 }
 
 #[tauri::command]
-pub fn network_cancel(app: AppHandle) {
-    if let Some(cancelled) = app.state::<Network>().cancelled.lock().unwrap().take() {
+pub fn network_cancel() {
+    if let Some(cancelled) = network().cancelled.lock().unwrap().take() {
         cancelled.store(true, Ordering::Release);
     }
 }
@@ -735,7 +825,7 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
     let home = Home::of(&app)?;
     blocking(move || {
         let config = home.config().map_err(|e| e.to_string())?;
-        let network = app.state::<Network>();
+        let network = self::network();
         home.games()
             .map_err(|e| e.to_string())?
             .into_iter()
@@ -777,7 +867,7 @@ pub async fn network_free(app: AppHandle, id: String) -> Reply<()> {
     blocking(move || {
         let _files = files;
         let origin = game(&home, &id)?;
-        let store = app.state::<Network>().open(&home, &id, &origin, u64::MAX)?;
+        let store = network().open(&home, &id, &origin, u64::MAX)?;
         store.free().map_err(|e| e.to_string())
     })
     .await
@@ -792,12 +882,11 @@ pub async fn network_download(
 ) -> Reply<()> {
     let files = app.state::<Activity>().acquire()?;
     let home = Home::of(&app)?;
-    let cancelled = Arc::new(AtomicBool::new(false));
-    *app.state::<Network>().cancelled.lock().unwrap() = Some(cancelled.clone());
+    let cancelled = network().cancellable();
     blocking(move || {
         let _files = files;
         let origin = game(&home, &id)?;
-        let store = app.state::<Network>().open(&home, &id, &origin, u64::MAX)?;
+        let store = network().open(&home, &id, &origin, u64::MAX)?;
         let total = store.status().total;
         store
             .complete(
@@ -817,7 +906,7 @@ pub async fn network_download(
 }
 
 #[tauri::command]
-pub async fn network_set_limit(app: AppHandle, limit: u64) -> Reply<()> {
+pub async fn network_set_limit(app: AppHandle, limit: u64, clear_after_play: bool) -> Reply<()> {
     let files = app.state::<Activity>().acquire()?;
     let home = Home::of(&app)?;
     blocking(move || {
@@ -825,44 +914,33 @@ pub async fn network_set_limit(app: AppHandle, limit: u64) -> Reply<()> {
         let limit = limit.max(MIN_LIMIT);
         let mut config = home.config().map_err(|e| e.to_string())?;
         config.limit = limit;
+        config.clear_after_play = clear_after_play;
         home.save_config(&config).map_err(|e| e.to_string())?;
         // No game is favored, so all of them fit into half the limit.
-        app.state::<Network>().make_room(&home, "", limit).map(drop)
+        network().make_room(&home, "", limit).map(drop)
     })
     .await
 }
 
-#[derive(Serialize)]
+/// Why the running game waits for its server.
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Waiting {
-    millis: u64,
     /// `offline`, `changed` or `storage`, once a request failed.
     trouble: Option<&'static str>,
     detail: Option<String>,
 }
 
-/// What the running game waits for, if it waits for its server.
-#[tauri::command]
-pub fn network_waiting(app: AppHandle) -> Option<Waiting> {
-    let store = app
-        .state::<Network>()
-        .playing
-        .lock()
-        .unwrap()
-        .as_ref()?
-        .upgrade()?;
-    let status = store.status();
-    let (trouble, detail) = match status.trouble {
-        None => (None, None),
-        Some(Trouble::Offline(detail)) => (Some("offline"), Some(detail)),
-        Some(Trouble::Changed(path)) => (Some("changed"), Some(path)),
-        Some(Trouble::Storage(detail)) => (Some("storage"), Some(detail)),
-    };
-    Some(Waiting {
-        millis: status.waiting?.as_millis() as u64,
-        trouble,
-        detail,
-    })
+impl From<adv_shell::network::Status> for Waiting {
+    fn from(status: adv_shell::network::Status) -> Self {
+        let (trouble, detail) = match status.trouble {
+            None => (None, None),
+            Some(Trouble::Offline(detail)) => (Some("offline"), Some(detail)),
+            Some(Trouble::Changed(path)) => (Some("changed"), Some(path)),
+            Some(Trouble::Storage(detail)) => (Some("storage"), Some(detail)),
+        };
+        Self { trouble, detail }
+    }
 }
 
 #[cfg(all(test, desktop))]

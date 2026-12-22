@@ -29,6 +29,7 @@ import app.tauri.annotation.PermissionCallback
 import app.tauri.annotation.TauriPlugin
 import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
+import app.tauri.plugin.JSArray
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
 import java.io.File
@@ -690,6 +691,18 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (error: Exception) {
             invoke.reject(error.message)
         }
+    }
+
+    /** Servers that announce SMB on the local network within three seconds. */
+    @Command
+    fun findServers(invoke: Invoke) {
+        ServerSearch(activity) { found ->
+            val servers = JSArray()
+            for ((name, host) in found) {
+                servers.put(JSObject().put("name", name).put("host", host))
+            }
+            invoke.resolve(JSObject().put("servers", servers))
+        }.start()
     }
 
     override fun onDestroy(activity: AppCompatActivity) {

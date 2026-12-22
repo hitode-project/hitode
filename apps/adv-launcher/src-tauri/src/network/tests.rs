@@ -352,6 +352,43 @@ fn a_changed_server_loses_its_stored_password() {
     fs::remove_dir_all(&home.0).unwrap();
 }
 
+// spec: HOST-NET-9
+#[test]
+fn a_save_snapshot_fetches_what_the_server_still_holds() {
+    let home = home("snapshot");
+    let id = add(&home, "vn/a");
+    let server = serve(|_, path, range, stream| {
+        assert_eq!(path, "/dav/vn/a/data/voice.xp3");
+        let first = "vn/a/data/voice.xp3".len();
+        let data: Vec<u8> = (0..8 * MIB as usize).map(|i| (first + i) as u8).collect();
+        part(stream, &data, range.unwrap());
+    });
+    let config = Config {
+        servers: vec![super::Server {
+            id: "server".into(),
+            kind: Kind::WebDav,
+            name: String::new(),
+            address: server.address,
+            username: String::new(),
+            allow_http: true,
+        }],
+        ..Config::default()
+    };
+    home.save_config(&config).unwrap();
+    let folder = home.imports().join(&id).join("a");
+    let voice = folder.join("data/voice.xp3");
+    fs::write(folder.join("save.dat"), b"mine").unwrap();
+    let mut reader = Reader::new(&home.0);
+    assert_eq!(reader.read(&folder.join("save.dat")).unwrap(), b"mine");
+    assert_eq!(server.seen.lock().unwrap().len(), 0);
+    let bytes = reader.read(&voice).unwrap();
+    assert_eq!(bytes.len() as u64, 8 * MIB);
+    let first = "vn/a/data/voice.xp3".len();
+    assert!((0..bytes.len()).all(|i| bytes[i] == (first + i) as u8));
+    drop(reader);
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
 /// Compares a server folder with a local copy of it:
 /// `HITODE_NETWORK_SERVER='smb|127.0.0.1:4450|user|password|share/folder'` and
 /// `HITODE_NETWORK_COPY=/path/to/folder`.

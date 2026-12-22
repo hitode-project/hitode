@@ -1,6 +1,8 @@
 <script lang="ts">
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
+  import NetworkGame from "../components/NetworkGame.svelte";
+  import NetworkLimit from "../components/NetworkLimit.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { storageSize } from "../lib/storage";
@@ -9,6 +11,7 @@
   import { androidStorage } from "../lib/android-access.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { networkError } from "../lib/network.svelte";
   import {
     gameStorage,
     type GameCopy,
@@ -98,7 +101,7 @@
     try {
       await work();
     } catch (error) {
-      problem = String(error);
+      problem = networkError(error);
     } finally {
       busy = false;
     }
@@ -218,6 +221,7 @@
       {:else if location}
         {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
+        {#if gameFolder}<NetworkGame id={gameFolder.id} onchange={() => void gameStorage.refresh()} />{/if}
       {/if}
     </section>
     {#if attachedFiles.length || location}
@@ -260,6 +264,7 @@
     {/if}
   {:else if !gameId && !loading}
     <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
+    <NetworkLimit onchange={() => void gameStorage.refresh()} />
 
     {#if gameStorage.orphanBytes > 0}
       <section class="orphans">

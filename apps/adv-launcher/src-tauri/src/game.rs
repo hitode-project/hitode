@@ -435,7 +435,7 @@ pub(crate) fn end_game() -> bool {
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
     if force {
-        crate::network::abandon(window.app_handle());
+        crate::network::abandon();
     }
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window

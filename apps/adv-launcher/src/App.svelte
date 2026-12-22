@@ -35,6 +35,7 @@
   import Install from "./pages/Install.svelte";
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
+  import Network from "./pages/Network.svelte";
   import Report from "./pages/Report.svelte";
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
@@ -193,6 +194,8 @@
         {#if phonePage}<PhoneImport />{:else}<Import />{/if}
       {:else if route.name === "scan"}
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
+      {:else if route.name === "network"}
+        <Network />
       {:else if route.name === "settings"}
         <Settings />
       {:else if route.name === "advanced"}

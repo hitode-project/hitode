@@ -1386,6 +1386,7 @@ fn collect_files_for_location(
         return Ok(Vec::new());
     }
 
+    let mut source = crate::network::Reader::new(roots.data_dir);
     let mut out = Vec::new();
     match loc.kind {
         LocationKind::File => {
@@ -1408,7 +1409,9 @@ fn collect_files_for_location(
                     "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                 ));
             }
-            let data = fs::read(&host).map_err(|e| format!("read {}: {e}", host.display()))?;
+            let data = source
+                .read(&host)
+                .map_err(|e| format!("read {}: {e}", host.display()))?;
             let (sha, _) = cas.put_blob(&loc.path, &data)?;
             let size = data.len() as u64;
             *total_bytes = total_bytes.saturating_add(size);
@@ -1463,8 +1466,9 @@ fn collect_files_for_location(
                                 "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                             ));
                         }
-                        let data =
-                            fs::read(entry.path()).map_err(|e| format!("read {rel}: {e}"))?;
+                        let data = source
+                            .read(&entry.path())
+                            .map_err(|e| format!("read {rel}: {e}"))?;
                         let (sha, _) = cas.put_blob(&rel, &data)?;
                         let size = data.len() as u64;
                         *total_bytes = total_bytes.saturating_add(size);

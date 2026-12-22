@@ -567,6 +567,13 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     }
   }
 
+  /// Servers that announce SMB on the local network within three seconds.
+  @objc public func findServers(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      ServerSearch().start { invoke.resolve(FoundServers(servers: $0)) }
+    }
+  }
+
   @objc public func cancelCopy(_ invoke: Invoke) {
     do {
       let id = try invoke.parseArgs(CancelArgs.self).id
@@ -577,6 +584,45 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     } catch {
       invoke.reject(error.localizedDescription)
     }
+  }
+}
+
+struct FoundServer: Encodable {
+  let name: String
+  let host: String
+}
+
+struct FoundServers: Encodable {
+  let servers: [FoundServer]
+}
+
+/// One Bonjour search for `_smb._tcp` on the main run loop.
+private class ServerSearch: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+  private let browser = NetServiceBrowser()
+  private var services: [NetService] = []
+
+  func start(_ done: @escaping ([FoundServer]) -> Void) {
+    browser.delegate = self
+    browser.searchForServices(ofType: "_smb._tcp.", inDomain: "local.")
+    // Keeps the search alive until its result is delivered.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+      self.browser.stop()
+      let found = self.services.compactMap { service -> FoundServer? in
+        guard let host = service.hostName else { return nil }
+        return FoundServer(
+          name: service.name, host: host.hasSuffix(".") ? String(host.dropLast()) : host)
+      }
+      self.services.forEach { $0.stop() }
+      done(found.sorted { $0.name < $1.name })
+    }
+  }
+
+  func netServiceBrowser(
+    _ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool
+  ) {
+    services.append(service)
+    service.delegate = self
+    service.resolve(withTimeout: 3)
   }
 }
 
