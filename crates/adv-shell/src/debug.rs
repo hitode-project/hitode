@@ -1420,6 +1420,10 @@ fn listen(directory: &Path, socket: &Path, shared: Arc<Shared>) -> Result<(), St
             while !shared.stopped.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        #[cfg(target_os = "android")]
+                        if !adb_peer(&stream) {
+                            continue;
+                        }
                         let shared = shared.clone();
                         let _ = stream.set_nonblocking(false);
                         let _ = std::thread::Builder::new()
@@ -1441,6 +1445,25 @@ fn listen(_: &Path, _: &Path, _: Arc<Shared>) -> Result<(), String> {
 
 #[cfg(target_os = "android")]
 const ANDROID_SOCKET: &[u8] = b"hitode-debug";
+
+/// An abstract socket has no filesystem permissions. Only accept adb (shell or root).
+#[cfg(target_os = "android")]
+fn adb_peer(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the buffer can hold a ucred and SO_PEERCRED fills it on success.
+    unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            peer.as_mut_ptr().cast(),
+            &mut len,
+        ) == 0
+            && matches!(peer.assume_init().uid, 0 | 2000)
+    }
+}
 
 #[cfg(unix)]
 fn connection(stream: std::os::unix::net::UnixStream, shared: &Shared) {

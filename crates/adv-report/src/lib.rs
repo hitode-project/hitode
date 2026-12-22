@@ -245,10 +245,40 @@ pub enum GraphicsApi {
     Vulkan,
 }
 
+/// Launcher overrides relative to the normal playback defaults.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tuning {
+    pub interpreter: bool,
+    pub speed: bool,
+    pub no_code_cache: bool,
+    pub no_tiering: bool,
+    pub no_region_linking: bool,
+    pub sync_compilation: bool,
+    pub no_row_batching: bool,
+    pub row_workers: Option<u8>,
+    pub no_time_skip: bool,
+    pub d3d9_sm3: bool,
+    pub no_audio: bool,
+    pub codec: Codec,
+    pub debug: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    #[default]
+    Native,
+    Guest,
+    Verify,
+}
+
 /// Host code-path choices, without file names, font names or paths.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<Tuning>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upscaler: Option<Upscaler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1533,6 +1563,7 @@ mod tests {
                     tier: "metal".into(),
                 },
                 settings: Settings {
+                    tuning: None,
                     upscaler: Some(Upscaler::Off),
                     scaling: Some(Scaling::Fit),
                     fast_forward: Some(FastForward::Hold),

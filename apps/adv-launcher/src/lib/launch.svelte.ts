@@ -421,7 +421,7 @@ export class LaunchFlow {
     this.syncConflict = null;
     this.syncCompat = null;
     this.installError = "";
-    if (jit.active && !jitDeclined) {
+    if (jit.active && !prefs.tuning.interpreter && !jitDeclined) {
       if (!jit.status) await jit.refresh();
       if (jit.busy) {
         this.view = "jit-wait";

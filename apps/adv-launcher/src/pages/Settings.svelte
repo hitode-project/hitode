@@ -172,6 +172,18 @@
       <ClearCacheSetting />
     </section>
 
+    {#if !libraryOnly}
+      <section class="sec" aria-labelledby="g-runtime">
+        <h2 id="g-runtime">{t("游戏运行")}</h2>
+        <button class="look" onclick={() => nav.go({ name: "advanced" })}>
+          <Icon name="sliders" /><span class="t">{t("高级设置")}</span><Icon name="chevron-right" />
+        </button>
+        <button class="look" onclick={() => nav.go({ name: "diagnostics" })}>
+          <Icon name="file" /><span class="t">{t("调试与诊断")}</span><Icon name="chevron-right" />
+        </button>
+      </section>
+    {/if}
+
     <section class="sec" aria-labelledby="g-fb">
       <h2 id="g-fb">{t("反馈与隐私")}</h2>
       {#if preview}

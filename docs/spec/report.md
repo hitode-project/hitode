@@ -114,7 +114,7 @@ Window means a top-level window shown; audio means rendered non-silent audio; vi
 
 Apple model identifiers use `hw.model` on macOS and `hw.machine` on iOS; Android uses `ro.product.model`. iOS reports also record whether the signature carries the memory extension (IOS-MEM-4) and the address space the launch reservation saw (IOS-MEM-5), as `0x` hex addresses. OS versions use `kern.osproductversion` on Apple and `ro.build.version.release` on Android. Metal uses its adapter model as device identity, never its registry ID; Vulkan uses vendor and device IDs. Tiers are `metal`, `bindless`, `push_descriptors` or `descriptor_sets`.
 
-The summary builds its typed settings once from the end-of-run display mailbox, game view and options. It holds upscaler, scaling, fast-forward mode, custom-font file and override counts, font smoothing and disc count. Headless runs omit display and game-view settings. The report uses this snapshot and adds the frontend’s current touch mode. Reports without a run use current launcher settings.
+The summary builds its typed settings once from the end-of-run display mailbox, game view and options. It holds upscaler, scaling, fast-forward mode, custom-font file and override counts, font smoothing and disc count. Headless runs omit display and game-view settings. When the player changes advanced settings, `tuning` records the launch overrides as flags, a codec mode and an optional row worker count. The report uses this snapshot and adds the frontend’s current touch mode. Reports without a run use current launcher settings.
 
 Choices are `off|anime4k|cunny|artcnn|k7` for upscaling, `fit|integer|stretch|custom` for scaling, `hold|toggle` for fast-forward, and `direct|trackpad` for touch mode.
 

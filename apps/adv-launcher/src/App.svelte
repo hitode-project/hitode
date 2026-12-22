@@ -45,6 +45,8 @@
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
   import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
+  import Advanced from "./pages/Advanced.svelte";
+  import Diagnostics from "./pages/Diagnostics.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -193,6 +195,10 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "advanced"}
+        <Advanced />
+      {:else if route.name === "diagnostics"}
+        <Diagnostics />
       {:else if route.name === "covers"}
         <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
       {:else if route.name === "appearance"}

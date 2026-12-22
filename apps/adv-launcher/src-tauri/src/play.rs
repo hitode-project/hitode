@@ -248,6 +248,8 @@ pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playback {
+    #[serde(default)]
+    tuning: adv_report::Tuning,
     scale: String,
     #[serde(default)]
     custom_aspect: Option<u16>,
@@ -393,7 +395,7 @@ impl Playback {
             // tools/dev.py opts in just this launcher process via adb run-as.
             #[cfg(all(target_os = "android", debug_assertions))]
             {
-                options.debug = std::fs::read_to_string(cache_root.join("hitode-debug"))
+                options.debug |= std::fs::read_to_string(cache_root.join("hitode-debug"))
                     .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
             }
             let gpu_root = cache_root.join("gpu");
@@ -435,7 +437,7 @@ impl Playback {
     ) -> Result<adv_shell::Options, String> {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
-        options.audio = true;
+        options.apply_playback(self.tuning)?;
         // Mount up to four discs simultaneously on D:–G:; any additional discs
         // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self

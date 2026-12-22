@@ -113,6 +113,7 @@ export async function loadReportContext(
   const recorded = summary?.settings;
   const settings: ReportSettings = recorded
     ? {
+        ...(recorded.tuning ? { tuning: recorded.tuning } : {}),
         ...(recorded.upscaler === undefined ? {} : { upscaler: recorded.upscaler }),
         ...(recorded.scaling === undefined ? {} : { scaling: recorded.scaling }),
         ...(recorded.fast_forward === undefined ? {} : { fast_forward: recorded.fast_forward }),
@@ -120,6 +121,7 @@ export async function loadReportContext(
         font_smoothing: recorded.font_smoothing, discs: recorded.discs,
       }
     : {
+        ...(played.tuning ? { tuning: played.tuning } : {}),
         upscaler: gameFilter(game.id), scaling: played.scale === "int" ? "integer" : played.scale,
         fast_forward: played.toggle ? "toggle" : "hold", touch_mode: prefs.touchMode,
         font_files: played.fontFiles.length, font_overrides: Object.keys(played.fontFamilies).length,

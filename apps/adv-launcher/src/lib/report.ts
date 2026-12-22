@@ -34,7 +34,22 @@ export type Upscaler = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 export type Scaling = "fit" | "integer" | "stretch" | "custom";
 export type FastForward = "hold" | "toggle";
 export type TouchMode = "direct" | "trackpad";
+export interface Tuning {
+  interpreter?: boolean;
+  speed?: boolean;
+  no_code_cache?: boolean;
+  no_tiering?: boolean;
+  no_region_linking?: boolean;
+  sync_compilation?: boolean;
+  no_row_batching?: boolean;
+  row_workers?: number | null;
+  no_time_skip?: boolean;
+  d3d9_sm3?: boolean;
+  no_audio?: boolean;
+  codec?: "native" | "guest" | "verify";
+}
 export interface ReportSettings {
+  tuning?: Tuning & { debug?: boolean };
   upscaler?: Upscaler;
   scaling?: Scaling;
   fast_forward?: FastForward;
