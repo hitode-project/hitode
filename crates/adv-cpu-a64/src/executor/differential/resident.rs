@@ -8183,3 +8183,59 @@ fn a_load_that_left_the_loop_keeps_faults_in_order() {
         }
     }
 }
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn a_guarded_form_checks_again_before_its_next_slice() {
+    let single: Framed = ("one loop", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    let nested: Framed = ("rows", |a, head| {
+        let mut column = a.create_label();
+        a.mov(esi, dword_ptr(esp + 16)).unwrap();
+        a.mov(edi, dword_ptr(esp + 20)).unwrap();
+        a.mov(ecx, 40).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.inc(dword_ptr(esp + 16)).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    for ((name, body), count) in [(single, 0x3f00), (nested, 700)] {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let mut cpu = initial(count);
+        cpu.regs[7] = SPECIAL;
+        let extra = [(SPECIAL, HOST_PAGE)];
+        let mut trial = Trial::new(&image, &cpu, name, &extra, |m| {
+            m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+            framed_memory(m, count, [DATA, SPECIAL]);
+        });
+        trial.live.native.as_mut().unwrap().count_resident_entries = true;
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[0], "{name}");
+        // Whole slices, and fuel that ends within one.
+        for fuel in [70_000, 1_000, 40_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}

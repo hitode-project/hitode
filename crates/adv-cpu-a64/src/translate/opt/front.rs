@@ -53,14 +53,14 @@ pub(crate) enum Reject {
     /// An access outside the frame that no entry guard keeps off it.
     Frame,
     /// Nothing gained from guards that hold for one slice.
-    Unbounded,
+    Slice,
 }
 
 impl Reject {
     /// The trace position of the instruction refused, when there is one.
     pub(crate) fn index(&self) -> Option<usize> {
         match *self {
-            Reject::Empty | Reject::Frame | Reject::Unbounded => None,
+            Reject::Empty | Reject::Frame | Reject::Slice => None,
             Reject::Interpret(i)
             | Reject::Helper(i)
             | Reject::Mmx(i)
@@ -206,7 +206,7 @@ pub(crate) fn build_with_domains(
 
 /// As `build_with_domains`, with entry guards that hold for one slice. They let
 /// frame writes wait for an exit and loads move past stores out of loops.
-/// Fails with `Reject::Unbounded` where neither applies.
+/// Fails with `Reject::Slice` where neither applies.
 pub(crate) fn build_sliced(
     unit: &Unit,
     proof: Option<&Proof>,

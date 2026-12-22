@@ -1270,7 +1270,7 @@ fn emit<'a>(
             }
             End::Exit(id) => {
                 let exit = if inline.is_some() {
-                    e.normal_exit(*id, false)
+                    e.normal_exit(*id, Leave::Exit)
                 } else {
                     e.cold[id.0 as usize]
                 };
@@ -1296,16 +1296,14 @@ fn emit<'a>(
     if let Some((assumed, _)) = inline {
         let head = func.blocks[0].head.unwrap().record;
         let head = func.records[head.0 as usize].eip;
-        for (i, [normal, checkpoint]) in std::mem::take(&mut e.normal).into_iter().enumerate() {
+        for (i, labels) in std::mem::take(&mut e.normal).into_iter().enumerate() {
             let record = &func.records[i];
-            for (label, arrival, checkpoint) in [
-                (normal, resident && record.eip != head, false),
-                (checkpoint, false, true),
-            ] {
+            for (label, leave) in labels.into_iter().zip(Leave::ALL) {
                 if let Some(label) = label {
                     e.asm.bind(label);
                     e.mark(Part::Body, record.eip);
-                    e.inline_exit(record, assumed, bytes, (arrival, checkpoint));
+                    let arrival = resident && leave == Leave::Exit && record.eip != head;
+                    e.inline_exit(record, assumed, bytes, (arrival, leave));
                 }
             }
         }
@@ -1509,6 +1507,18 @@ struct FpValidateCheck {
     fail: Label,
 }
 
+/// How a form ends with complete guest state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Exit,
+    /// At the end of a slice or for a recall.
+    Checkpoint,
+}
+
+impl Leave {
+    const ALL: [Self; 2] = [Self::Exit, Self::Checkpoint];
+}
+
 struct Emitter<'a> {
     func: &'a Func,
     asm: Asm,
@@ -1607,9 +1617,8 @@ impl<'a> Emitter<'a> {
         if self.resident { WINDOW } else { ALIAS }
     }
 
-    fn normal_exit(&mut self, record: RecordId, checkpoint: bool) -> Label {
-        *self.normal[record.0 as usize][usize::from(checkpoint)]
-            .get_or_insert_with(|| self.asm.label())
+    fn normal_exit(&mut self, record: RecordId, leave: Leave) -> Label {
+        *self.normal[record.0 as usize][leave as usize].get_or_insert_with(|| self.asm.label())
     }
 
     fn words_since(&self, start: usize) -> u32 {
@@ -1641,6 +1650,9 @@ impl<'a> Emitter<'a> {
         let diagnostic_words = self.words_since(start);
         if let Some(probation) = &mut self.probation {
             probation.entry(&mut self.asm);
+        }
+        if self.nested() {
+            self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
         }
         self.charge(
             i64::from(self.func.records[record.0 as usize].refund),
@@ -1950,7 +1962,7 @@ impl<'a> Emitter<'a> {
         self.asm.emit(instruction);
         if head_exit && (!self.resident || self.domain.is_some()) {
             let leave = if self.resident {
-                self.normal_exit(record, true)
+                self.normal_exit(record, Leave::Checkpoint)
             } else {
                 self.cold[record.0 as usize]
             };
@@ -1968,6 +1980,10 @@ impl<'a> Emitter<'a> {
             let checkpoint = self.asm.label();
             let resume = self.asm.label();
             self.asm.tbz(true, COUNT, 63, checkpoint);
+            if self.renews(record) && self.nested() {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, checkpoint);
+            }
             self.asm.bind(resume);
             self.checkpoints.push((checkpoint, record, resume));
         }
@@ -2022,9 +2038,23 @@ impl<'a> Emitter<'a> {
                 self.asm.b(leave);
             }
             self.asm.bind(refill);
-            if self.func.bounded {
+            let renews = self.renews(record);
+            let inner = self.func.slice.is_some() && !self.at_entry(record);
+            if inner && !self.nested() {
                 self.leave_checkpoint(leave, record);
                 continue;
+            }
+            if inner {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, leave);
+            }
+            let spent = if renews { self.asm.label() } else { leave };
+            if renews {
+                self.slice_checks(record, spent);
+                if self.nested() {
+                    self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
+                    self.asm.tbz(false, COUNT, 63, resume);
+                }
             }
             let refund = self.func.records[record.0 as usize].refund;
             self.imm(T, u64::from(runtime::COMPUTATION_SLICE - refund));
@@ -2035,18 +2065,66 @@ impl<'a> Emitter<'a> {
                 ldr(X, U, RT, runtime::COMPLETED_LIMIT),
                 cmp(X, T, U, Lsl, 0),
             ]);
-            self.asm.b_cond(Cond::Hi, leave);
+            self.asm.b_cond(Cond::Hi, spent);
             self.asm.emit(str(X, T, RT, runtime::COMPLETED));
+            if inner {
+                self.asm
+                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::SLICE_RENEWED)]);
+            }
             self.imm(COUNT, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.b(resume);
+            if renews {
+                self.asm.bind(spent);
+                self.asm.tbz(false, COUNT, 63, resume);
+            }
             self.leave_checkpoint(leave, record);
+        }
+    }
+
+    fn at_entry(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        let eip = |id: RecordId| self.func.records[id.0 as usize].eip;
+        eip(record) == eip(entry)
+    }
+
+    /// Whether a new slice at `record` must check what the entry's guards did
+    /// for the last one. One that starts in the entry just goes on.
+    fn renews(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        self.func.slice.is_some() && record != entry && self.at_entry(record)
+    }
+
+    /// Whether inner loops may renew the slice once before the next check.
+    fn nested(&self) -> bool {
+        self.func.slice.as_ref().is_some_and(|slice| slice.nested)
+    }
+
+    /// Branches to `fail` unless the accesses of a slice that starts with the
+    /// state of `record` stay apart.
+    fn slice_checks(&mut self, record: RecordId, fail: Label) {
+        let func = self.func;
+        let record =
+            super::recovery::lower_record(&func.records[record.0 as usize], &self.locations);
+        for check in func.slice.iter().flat_map(|slice| &slice.checks) {
+            self.imm(U, u64::from(check.offset));
+            for &(held, shift, minus) in &check.terms {
+                let Some(value) = self.held(&record, held) else {
+                    self.asm.b(fail);
+                    return;
+                };
+                let op = if minus { sub } else { add };
+                self.asm.emit(op(W, U, U, value, Lsl, shift.into()));
+            }
+            self.imm(T, u64::from(check.max));
+            self.asm.emit(cmp(W, U, T, Lsl, 0));
+            self.asm.b_cond(Cond::Hi, fail);
         }
     }
 
     fn leave_checkpoint(&mut self, leave: Label, record: RecordId) {
         self.asm.bind(leave);
         if self.resident {
-            let exit = self.normal_exit(record, true);
+            let exit = self.normal_exit(record, Leave::Checkpoint);
             self.asm.b(exit);
         } else {
             self.asm

@@ -9,9 +9,10 @@ use std::collections::BinaryHeap;
 use std::collections::btree_map::{BTreeMap, Entry};
 
 use super::super::super::ir::{
-    Block, DomainGuardKind, Func, IntOp, MAX_DOMAIN_GUARDS, Op, Type, Value,
+    Block, DomainGuardKind, Func, Head, Held, IntOp, MAX_DOMAIN_GUARDS, Op, SliceCheck, Source,
+    Type, Value,
 };
-use super::definitions;
+use super::{ESP, definitions, entry_register};
 use crate::policy::worker::COMPUTATION_SLICE;
 
 /// Constant addresses this close share a guard.
@@ -56,6 +57,38 @@ impl Reach {
     }
 }
 
+/// Whether a slice can also end at another head than the form's own.
+fn nested(func: &Func) -> bool {
+    let eip = |head: Head| func.records[head.record.0 as usize].eip;
+    let mut heads = func.blocks.iter().filter_map(|b| b.head).map(eip);
+    let own = heads.next();
+    heads.any(|eip| Some(eip) != own)
+}
+
+/// Where a head finds the current value of what `v` is at entry.
+fn held(func: &Func, v: Value) -> Option<Held> {
+    let entry = &func.blocks[0];
+    let op = |v| {
+        entry
+            .insts
+            .iter()
+            .find(|&&(r, _)| r == Some(v))
+            .map(|i| i.1)
+    };
+    let source = entry.params.iter().position(|&p| p == v);
+    let offset = match (source.map(|i| func.entry[i]), op(v)) {
+        (Some(Source::Reg(r)), _) => return Some(Held::Reg(r)),
+        (Some(Source::Frame { offset, width: 4 }), _) => offset,
+        (_, Some(Op::FrameLoad { base, offset, .. }))
+            if func.ty(v) == Type::I32 && Some(base) == entry_register(func, ESP) =>
+        {
+            offset
+        }
+        _ => return None,
+    };
+    (offset.unsigned_abs() < 4096).then_some(Held::Cell(offset))
+}
+
 /// An edge that gives a parameter its value.
 #[derive(Clone, Copy)]
 struct Arrival {
@@ -97,8 +130,9 @@ impl<'a> Reaches<'a> {
             defs: definitions(func),
             params,
             known: BTreeMap::new(),
-            // The slice ends at the first charged edge past it.
-            retired: i64::from(COMPUTATION_SLICE) + instructions as i64,
+            // A slice ends at the first charged edge past it.
+            retired: (i64::from(COMPUTATION_SLICE) + instructions as i64)
+                * (1 + i64::from(nested(func))),
         }
     }
 
@@ -169,7 +203,7 @@ impl<'a> Reaches<'a> {
         for (&v, &times) in &linear.terms {
             let term = if self.params.contains_key(&v) {
                 self.param(v)?
-            } else if self.at_entry(v) {
+            } else if held(self.func, v).is_some() {
                 Reach {
                     terms: Terms::from([(v, 1)]),
                     lo: 0,
@@ -181,11 +215,6 @@ impl<'a> Reaches<'a> {
             sum.add(&term, times);
         }
         Some(sum)
-    }
-
-    fn at_entry(&self, v: Value) -> bool {
-        let entry = &self.func.blocks[0];
-        entry.params.contains(&v) || entry.insts.iter().any(|&(r, _)| r == Some(v))
     }
 
     /// The parameters that `p` can come from and go to, with `p`.
@@ -309,7 +338,8 @@ fn include(spans: &mut Vec<Span>, bytes: &Span) {
 
 /// `terms` plus `offset` is at most `max` where two spans are apart.
 struct Check {
-    terms: Terms,
+    /// Values at entry, shifted, and whether they are subtracted.
+    terms: Vec<(Value, u8, bool)>,
     offset: u32,
     max: u32,
 }
@@ -323,8 +353,17 @@ fn checks(fixed: &Span, spans: &[Span]) -> Option<Vec<Check>> {
         let mut distance = span.clone();
         distance.add(fixed, u32::MAX);
         let covered = (span.hi.saturating_sub(span.lo)).saturating_add(fixed.hi - fixed.lo);
+        let term = |(v, n): (Value, u32)| {
+            let size = (n as i32).unsigned_abs();
+            let shift = size.trailing_zeros() as u8;
+            size.is_power_of_two().then_some((v, shift, (n as i32) < 0))
+        };
         let check = Check {
-            terms: distance.terms,
+            terms: distance
+                .terms
+                .into_iter()
+                .map(term)
+                .collect::<Option<_>>()?,
             offset: span.lo.wrapping_sub(fixed.hi) as u32,
             max: u32::try_from((1i64 << 32) - covered.min(1 << 32)).ok()?,
         };
@@ -342,7 +381,18 @@ fn checks(fixed: &Span, spans: &[Span]) -> Option<Vec<Check>> {
 /// hold for ends.
 fn guard(func: &mut Func, checks: Vec<Check>, id: u32) {
     // What holds without a check holds only for one slice too.
-    func.bounded = true;
+    let again = checks.iter().map(|check| SliceCheck {
+        terms: (check.terms.iter())
+            .map(|&(v, shift, minus)| (held(func, v).unwrap(), shift, minus))
+            .collect(),
+        offset: check.offset,
+        max: check.max,
+    });
+    let again: Vec<_> = again.collect();
+    let nested = nested(func);
+    let slice = func.slice.get_or_insert_default();
+    slice.checks.extend(again);
+    slice.nested = nested;
     if checks.is_empty() {
         return;
     }
@@ -356,17 +406,13 @@ fn guard(func: &mut Func, checks: Vec<Check>, id: u32) {
     };
     for Check { terms, offset, max } in checks {
         let mut sum = constant(func, offset);
-        for (v, times) in terms {
-            let (op, term) = match times {
-                u32::MAX => (IntOp::Sub, v),
-                1 => (IntOp::Add, v),
-                _ => {
-                    let times = constant(func, times);
-                    let product = func.push(Block(0), Op::Int(IntOp::Mul, v, times)).unwrap();
-                    (IntOp::Add, product)
-                }
-            };
-            sum = func.push(Block(0), Op::Int(op, sum, term)).unwrap();
+        for (mut v, shift, minus) in terms {
+            if shift != 0 {
+                let shift = constant(func, shift.into());
+                v = func.push(Block(0), Op::Int(IntOp::Shl, v, shift)).unwrap();
+            }
+            let op = if minus { IntOp::Sub } else { IntOp::Add };
+            sum = func.push(Block(0), Op::Int(op, sum, v)).unwrap();
         }
         let kind = DomainGuardKind::U32Le { value: sum, max };
         func.push(Block(0), Op::DomainGuard { kind, ordinal });

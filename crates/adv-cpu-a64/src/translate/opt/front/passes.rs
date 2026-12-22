@@ -91,8 +91,8 @@ pub(super) fn run(
         return Err(Reject::Frame);
     }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
-    if resident.as_ref().is_some_and(|r| r.sliced) && !func.bounded {
-        return Err(Reject::Unbounded);
+    if resident.as_ref().is_some_and(|r| r.sliced) && func.slice.is_none() {
+        return Err(Reject::Slice);
     }
     settle(func);
     if let Some(r) = &resident {

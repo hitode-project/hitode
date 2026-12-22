@@ -960,6 +960,32 @@ impl Source {
     }
 }
 
+/// What a head finds in a guest register or in four bytes of the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Held {
+    Reg(u8),
+    /// At an offset from ESP that one immediate can add.
+    Cell(i32),
+}
+
+/// What a form assumes of the instructions between two checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Slice {
+    pub checks: Vec<SliceCheck>,
+    /// Whether loops inside the form's own may use a second slice before the
+    /// form's head checks again.
+    pub nested: bool,
+}
+
+/// A sum of shifted values, some subtracted, that is at most `max` modulo 2^32
+/// where the accesses of one slice stay apart (A64-OPT-3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SliceCheck {
+    pub terms: Vec<(Held, u8, bool)>,
+    pub offset: u32,
+    pub max: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Func {
     pub blocks: Vec<BlockData>,
@@ -988,8 +1014,9 @@ pub(crate) struct Func {
     /// Marginal host instruction words saved per loop iteration, parallel to `domain_guards`.
     pub domain_saved_per_iter: Vec<u32>,
     /// Whether an exhausted slice always leaves, so that the entry guards hold
-    /// for a bounded number of instructions.
-    pub bounded: bool,
+    /// for a bounded number of instructions. A new one starts at the form's
+    /// head where these checks hold of the state there.
+    pub slice: Option<Slice>,
     /// `Op::Fp` results whose runtime validation is decoupled into explicit
     /// `Op::FpValidate` SSA ops before effect points (A64-OPT-4, A64-OPT-5).
     pub deferred_fp: BTreeSet<Value>,
