@@ -84,17 +84,26 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn publish(&mut self, value: Value, lane: u32, ty: Type, from: VReg) {
-        let loc = self.emitter.locations[value.0 as usize];
         if ty == Type::I32 {
-            let out = self.emitter.rd(value);
-            self.asm().emit(vumov(2, out, from, lane * 2));
-            self.emitter.copy(loc, Host::Register(out), ty);
+            self.publish_element(value, 2, lane * 2, from);
         } else {
+            let loc = self.emitter.locations[value.0 as usize];
             let out = self.emitter.vd(value);
             self.asm().emit(vumov(3, T, from, lane));
             self.asm().emit(super::fmov_to_v(X, out, T));
             self.emitter.copy(loc, Host::Vector(out), ty);
         }
+    }
+
+    /// Writes one zero-extended element of `1 << log` bytes.
+    pub fn publish_element(&mut self, value: Value, log: u32, index: u32, from: VReg) {
+        let out = self.emitter.rd(value);
+        self.asm().emit(vumov(log, out, from, index));
+        self.emitter.copy(
+            self.emitter.locations[value.0 as usize],
+            Host::Register(out),
+            Type::I32,
+        );
     }
 
     pub fn update(&mut self, value: Value, keep: u32, set: u32) {

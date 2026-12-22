@@ -118,17 +118,35 @@ enum OpCode {
     Constant(u128),
     Unary(Unary),
     Binary(Binary),
-    FpMulElem { double: bool },
-    FpFma { sub: bool, double: bool },
-    ReduceAdd { double: bool },
-    CheckNormal { double: bool, strict_min_exp: bool },
-    CheckMulUnderflow { double: bool, div: bool },
-    CheckIntRange { double: bool, rounding: u8 },
+    FpMulElem {
+        double: bool,
+    },
+    FpFma {
+        sub: bool,
+        double: bool,
+    },
+    ReduceAdd {
+        double: bool,
+    },
+    CheckNormal {
+        double: bool,
+        strict_min_exp: bool,
+    },
+    CheckMulUnderflow {
+        double: bool,
+        div: bool,
+    },
+    CheckIntRange {
+        double: bool,
+        rounding: u8,
+    },
     Blend,
     Charge(i32),
     ClassTest(u8),
     LaneStore(Stream, u32),
     Publish(Value, u32, Type),
+    /// Writes one element, of a size given by its log, after the last batch.
+    Last(Value, u32, u32),
     Update(Value, u32, u32),
     Debit(i32),
 }
@@ -166,6 +184,7 @@ enum Step {
     Charge(i32),
     LaneStore(Stream, u32, VReg),
     Publish(Value, u32, Type, VReg),
+    Element(Value, u32, u32, VReg),
     Update(Value, u32, u32),
     Debit(i32),
 }
@@ -350,6 +369,9 @@ impl Program {
                     emitter.asm().emit(str(Size::X, data, ADDRESS, 0));
                 }
                 Step::Publish(value, lane, ty, from) => emitter.publish(value, lane, ty, from),
+                Step::Element(value, log, index, from) => {
+                    emitter.publish_element(value, log, index, from);
+                }
                 Step::Update(value, keep, set) => emitter.update(value, keep, set),
                 Step::Debit(cost) => emitter.debit(cost),
             }
@@ -490,6 +512,14 @@ impl LoopKernel for Vector {
                     name: "V",
                     lanes: shape.lanes(),
                     inputs,
+                    published: builder
+                        .insts
+                        .iter()
+                        .filter_map(|i| match i.op {
+                            OpCode::Last(v, ..) => Some(v),
+                            _ => None,
+                        })
+                        .collect(),
                     conditional: false,
                     body: Box::new(Program {
                         shape,
@@ -1011,6 +1041,7 @@ impl Builder<'_> {
                 }
             }
         }
+        let last = self.flag_operands(groups)?;
         for (memory, inputs) in pending_stores {
             self.insts.push(Inst {
                 op: OpCode::Store(memory),
@@ -1044,7 +1075,45 @@ impl Builder<'_> {
                 outputs: vec![],
             });
         }
+        for (op, value) in last {
+            self.effect(op, vec![value]);
+        }
         self.allocate()
+    }
+
+    /// Head flag recipe operands that each iteration computes anew.
+    fn flag_operands(&mut self, groups: &[Vec<(usize, Stream)>]) -> Option<Vec<(OpCode, usize)>> {
+        let Values {
+            func, defs, loop_, ..
+        } = *self.values;
+        let backwards = groups.iter().any(|g| g[0].1.stride < 0);
+        let mut last = Vec::new();
+        for &(param, arg) in &loop_.flag_carried {
+            if param == arg || loop_.passed(defs, arg).is_some() {
+                continue;
+            }
+            let lane = match self.shape {
+                Shape::Scalar(width) | Shape::Packed(width @ 8) => width,
+                _ => return None,
+            };
+            if func.ty(param) != Type::I32 {
+                return None;
+            }
+            // Recipes ignore an operand's bits above their width. Any other
+            // reader needs them all.
+            let mut width = flag_width(func, param);
+            if width > lane {
+                if self.values.may_set(arg) & !low_mask(lane) != 0 {
+                    return None;
+                }
+                width = lane;
+            }
+            let value = self.scalar(arg, low_mask(width))?;
+            let iteration = if backwards { 0 } else { self.shape.lanes() - 1 };
+            let index = u32::from(iteration) * u32::from(lane / width);
+            last.push((OpCode::Last(param, width.trailing_zeros(), index), value));
+        }
+        Some(last)
     }
 
     fn effect(&mut self, op: OpCode, inputs: Vec<usize>) {
@@ -2205,6 +2274,7 @@ impl Builder<'_> {
             }
             OpCode::LaneStore(stream, lane) => code.push(Step::LaneStore(stream, lane, read(0))),
             OpCode::Publish(v, lane, ty) => code.push(Step::Publish(v, lane, ty, read(0))),
+            OpCode::Last(v, log, index) => code.push(Step::Element(v, log, index, read(0))),
             OpCode::Update(v, keep, set) => code.push(Step::Update(v, keep, set)),
             OpCode::Debit(cost) => code.push(Step::Debit(cost)),
             OpCode::Charge(cost) => {
@@ -2384,7 +2454,12 @@ impl Builder<'_> {
             for (&v, slot) in inst.outputs.iter().zip(slots) {
                 locations[v] = VReg::new(16 + slot as u8);
             }
-            self.emit_inst(&mut body, inst, &locations, sign_mask_reg, acc_reg, 0);
+            let code = if matches!(inst.op, OpCode::Last(..)) {
+                &mut epilogue
+            } else {
+                &mut body
+            };
+            self.emit_inst(code, inst, &locations, sign_mask_reg, acc_reg, 0);
         }
 
         // Attempt 2× strip unrolling for eligible FP vector strips without
@@ -2785,6 +2860,34 @@ fn packed_binary(op: VecOp, full: bool) -> Option<Binary> {
         }
         _ => return None,
     })
+}
+
+/// The low bytes of a head's flag parameter that anything reads.
+fn flag_width(func: &Func, param: Value) -> u8 {
+    let whole = func.blocks.iter().any(|block| {
+        let operands = block.insts.iter().flat_map(|(_, op)| op.uses());
+        let args = block
+            .end
+            .targets()
+            .flat_map(|edge| edge.args.iter().copied());
+        operands.chain(args).any(|v| v == param)
+    });
+    if whole {
+        return 4;
+    }
+    let mut width = 1;
+    for record in &func.records {
+        let mut leaves = Vec::new();
+        for (_, expr) in record.flag_groups.iter().flat_map(|group| &group.arms) {
+            expr.leaves(&mut leaves);
+            width = width.max(expr.width_read(param));
+        }
+        let reads = record.uses().filter(|&v| v == param).count();
+        if reads != leaves.iter().filter(|&&v| v == param).count() {
+            return 4;
+        }
+    }
+    width
 }
 
 fn low_mask(width: u8) -> u32 {

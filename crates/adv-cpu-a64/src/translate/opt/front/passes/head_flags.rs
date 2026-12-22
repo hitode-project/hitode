@@ -98,6 +98,10 @@ impl Flow<'_> {
                 b,
                 prior,
             }) => {
+                // A logical operation clears both, whatever its result.
+                if kind == FlagKind::Logic && mask & !(CF | OF) == 0 {
+                    return FlagExpr::Constant(0);
+                }
                 let (kept, read) = dependence(kind, width, constant(self.defs, b));
                 let needed = (kept & mask)
                     | if matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {

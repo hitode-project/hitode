@@ -466,6 +466,7 @@ pub(super) fn recognize(
         name: "conditional",
         lanes: 2,
         inputs,
+        published: Vec::new(),
         conditional: true,
         body: Box::new(Cases {
             tests,

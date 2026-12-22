@@ -2921,6 +2921,150 @@ fn vector_indexed_streams_stop_at_a_protected_page() {
     }
 }
 
+/// Loops whose latch keeps the carry of an operation on the stream.
+fn carry_loop(form: usize) -> (Image, u8, i32) {
+    let (lanes, step) = [
+        (16, 1),
+        (16, 1),
+        (16, -1),
+        (16, 1),
+        (8, 2),
+        (4, 4),
+        (16, 1),
+        (4, 4),
+    ][form];
+    let image = Image::loop_body(|a, head, _| {
+        match form {
+            0 | 2 => {
+                a.mov(al, byte_ptr(esi)).unwrap();
+                a.add(al, 0x5a).unwrap();
+                a.mov(byte_ptr(edi), al).unwrap();
+            }
+            1 => {
+                a.mov(al, byte_ptr(esi)).unwrap();
+                a.sub(al, dl).unwrap();
+                a.mov(byte_ptr(edi), al).unwrap();
+            }
+            3 => {
+                a.movzx(eax, byte_ptr(esi)).unwrap();
+                a.shr(eax, 3).unwrap();
+                a.mov(byte_ptr(edi), al).unwrap();
+            }
+            4 => {
+                a.mov(ax, word_ptr(esi)).unwrap();
+                a.add(ax, dx).unwrap();
+                a.mov(word_ptr(edi), ax).unwrap();
+            }
+            5 => {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.add(eax, edx).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+            }
+            6 => {
+                a.mov(al, byte_ptr(esi)).unwrap();
+                a.xor(al, 0x5a).unwrap();
+                a.mov(byte_ptr(edi), al).unwrap();
+            }
+            // The store precedes the operation that sets the carry.
+            _ => {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.add(eax, edx).unwrap();
+            }
+        }
+        match step {
+            1 => {
+                a.inc(esi).unwrap();
+                a.inc(edi).unwrap();
+            }
+            -1 => {
+                a.dec(esi).unwrap();
+                a.dec(edi).unwrap();
+            }
+            _ => {
+                a.lea(esi, dword_ptr(esi + step)).unwrap();
+                a.lea(edi, dword_ptr(edi + step)).unwrap();
+            }
+        }
+        latch(a, head);
+    });
+    (image, lanes, step)
+}
+
+// spec: A64-OPT-10, A64-OPT-6
+#[test]
+fn vector_streams_keep_the_carry_a_step_preserves() {
+    let data = vector_data(0xca44);
+    for form in 0..8 {
+        let (image, lanes, step) = carry_loop(form);
+        let state = |count: u32| {
+            let mut cpu = initial(count);
+            cpu.regs[2] = 0x8765_43c7;
+            if step < 0 {
+                cpu.regs[6] += 255;
+                cpu.regs[7] += 255;
+            }
+            cpu
+        };
+        let wide = u32::from(lanes);
+        for count in [1, wide, wide + 1, 2 * wide + 1, 131] {
+            let cpu = state(count);
+            let mut trial = Trial::new(&image, &cpu, format!("carry {form} x{count}"), &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            vector_install(&mut trial, cpu, lanes);
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+            trial.compare_epilogue();
+            let regions = trial.live.native.as_ref().unwrap().vector_regions();
+            assert!(
+                (1..=3).contains(&regions),
+                "form {form} x{count}: {regions}"
+            );
+        }
+        // Every position of one iteration, just after whole batches.
+        for fuel in 200..216 {
+            let cpu = state(131);
+            let mut trial = Trial::new(&image, &cpu, format!("carry {form} at {fuel}"), &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            vector_install(&mut trial, cpu, lanes);
+            assert_eq!(trial.compare(fuel).0, RunOutcome::Budget);
+            trial.same_state();
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+        if step < 0 {
+            continue;
+        }
+        let boundary = SPECIAL + HOST_PAGE as u32;
+        for ahead in [2 * wide, 2 * wide + 1, 3 * wide - 1] {
+            for store in [false, true] {
+                let edge = boundary - ahead * step as u32;
+                let mut cpu = state(80);
+                cpu.regs[if store { 7 } else { 6 }] = edge;
+                let context = format!("carry {form}, fault after {ahead}, store {store}");
+                let mut trial = Trial::new(&image, &cpu, context, &[(SPECIAL, HOST_PAGE)], |m| {
+                    m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+                    m.map(boundary, HOST_PAGE, if store { READ } else { 0 })
+                        .unwrap();
+                    m.write(DATA, &data).unwrap();
+                    m.write(edge, &data[..(ahead * step as u32) as usize])
+                        .unwrap();
+                });
+                vector_install(&mut trial, cpu, lanes);
+                let outcome = trial.compare(4096).0;
+                assert!(
+                    matches!(
+                        outcome,
+                        RunOutcome::WriteFault { .. } | RunOutcome::ReadFault { .. }
+                    ),
+                    "{outcome:?}"
+                );
+                trial.same_state();
+            }
+        }
+    }
+}
+
 // spec: A64-OPT-10
 #[test]
 fn vector_indexed_aligned_streams_check_the_whole_sum() {

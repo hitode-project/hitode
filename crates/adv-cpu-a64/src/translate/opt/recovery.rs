@@ -95,6 +95,46 @@ impl<L: Copy> FlagExpr<L> {
         }
     }
 
+    /// The low bytes of the leaf that decide the flags, 0 if none do.
+    pub(crate) fn width_read(&self, leaf: L) -> u8
+    where
+        L: PartialEq,
+    {
+        use super::ir::FlagKind::{
+            Add, Decrement, Increment, Logic, MulSigned, Negate, Sar, Shl, Shr, Sub,
+        };
+        match self {
+            Self::At(v) => 4 * u8::from(*v == leaf),
+            Self::Constant(_) => 0,
+            Self::Produce {
+                kind,
+                width,
+                a,
+                b,
+                prior,
+                adjust,
+            } => {
+                let first = match kind {
+                    Add | Sub | Logic | Increment | Decrement | Negate | Shl | Shr | Sar
+                    | MulSigned
+                        if *adjust == 0 =>
+                    {
+                        *width
+                    }
+                    _ => 4,
+                };
+                let second = match kind {
+                    Add | Sub | MulSigned => *width,
+                    _ => 4,
+                };
+                a.width_read(leaf)
+                    .min(first)
+                    .max(b.width_read(leaf).min(second))
+                    .max(prior.width_read(leaf))
+            }
+        }
+    }
+
     fn evaluate(&self, get: &impl Fn(L) -> u128) -> u128 {
         match self {
             Self::At(v) => get(*v),
