@@ -1,7 +1,7 @@
 //! Tests read lazy producers; only recovery constructs a guest EFLAGS word.
 use super::{
-    A, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Lsl, Lsr, Reg, T, U, W, X, adcs,
-    add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
+    A, Asm, Asr, B, C, Cond, Emitter, FlagKind, FlagRecipe, Host, Label, Lsl, Lsr, Reg, T, U, W, X,
+    adcs, add_imm, add_immediate, adds, adds_imm, and_imm, ands, cmp, cmp_imm, cset, eor, eor_imm,
     fmov_from_v, fmov_to_v, lsl_imm, lsr_imm, movz, mul, mvn, orr, orr_imm, sbcs, sbfx, shiftv,
     sub, sub_imm, subs, subs_imm, ubfx,
 };
@@ -34,6 +34,26 @@ const CONDITIONS: [(u8, [Cond; 8]); 20] = {
         (0x2a, [Eq, Lt, Eq, Le, Eq, Vs, Eq, Eq]), // X87CompareFold
     ]
 };
+
+/// A condition ready to branch on.
+pub(super) enum BranchTest {
+    Flags(Cond),
+    /// Whether the register is nonzero is this.
+    NonZero(Reg, bool),
+    /// Whether the register is negative is this.
+    Sign(Reg, bool),
+}
+
+impl BranchTest {
+    /// Branches to `target` if the condition is `when`.
+    pub(super) fn branch(self, asm: &mut Asm, when: bool, target: Label) {
+        match self {
+            Self::Flags(cond) => asm.b_cond(if when { cond } else { cond.invert() }, target),
+            Self::NonZero(r, is) => asm.cbz(W, is == when, r, target),
+            Self::Sign(r, is) => asm.tbz(is == when, r, 31, target),
+        }
+    }
+}
 
 impl Emitter<'_> {
     fn compare_floats(&mut self, kind: FlagKind, width: u8, a: Host, b: Host) {
@@ -82,6 +102,26 @@ impl Emitter<'_> {
         }
         self.asm.emit(cmp_imm(W, T, 0, false));
         if invert { Cond::Eq } else { Cond::Ne }
+    }
+
+    /// What a branch on `cc` tests: a register itself where that decides it.
+    pub(super) fn branch_test(&mut self, flags: Host, cc: CC) -> BranchTest {
+        if let Host::Flags(n) = flags
+            && let FlagRecipe {
+                kind: FlagKind::Logic,
+                width: 4,
+                a,
+                ..
+            } = self.flags[n as usize]
+            && matches!(cc, CC::e | CC::ne | CC::s | CC::ns)
+        {
+            let a = self.gp_at(a, T);
+            return match cc {
+                CC::e | CC::ne => BranchTest::NonZero(a, cc == CC::ne),
+                _ => BranchTest::Sign(a, cc == CC::s),
+            };
+        }
+        BranchTest::Flags(self.condition(flags, cc))
     }
 
     fn native(&mut self, r: FlagRecipe, cc: CC) -> Option<Cond> {

@@ -166,6 +166,7 @@ fn step(
         )?),
         Op::Test { flags, cond } => u128::from(integer::condition_true(cond, get(flags) as u32)),
         Op::Select { cond, a, b } => get(if get(cond) != 0 { a } else { b }),
+        Op::Fused(_) => unreachable!("selection follows evaluation"),
         Op::Bits { to, value } => {
             let bits = get(value);
             match to {

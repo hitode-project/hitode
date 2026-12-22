@@ -3,8 +3,8 @@
 //! established by the original scalar iteration following the batch region.
 
 use super::{
-    Access, BatchBody, BatchEmitter, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary, Func, IntOp,
-    IntUnary, Loop, LoopKernel, Op, Plan, SINGLE_A, SINGLE_B, SINGLE_C, SINGLE_EXACT,
+    Access, Address, BatchBody, BatchEmitter, Cc, Defs, End, FlagKind, FmaOp, FpOp, FpUnary, Func,
+    IntOp, IntUnary, Loop, LoopKernel, Op, Plan, SINGLE_A, SINGLE_B, SINGLE_C, SINGLE_EXACT,
     SINGLE_RESULT, Stream, Target, Type, Value, VecOp, VecUnary, invert,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -140,10 +140,30 @@ struct Inst {
 }
 
 #[derive(Clone, Copy)]
+enum Transfer {
+    /// An instruction that takes the host address in `ADDRESS`.
+    Host(u32),
+    /// One register, which can also take a guest address.
+    One(VMem, VReg, bool),
+}
+
+impl Transfer {
+    fn emit(self, emitter: &mut BatchEmitter<'_, '_>, addr: Address) {
+        match self {
+            Self::Host(word) => {
+                emitter.address(addr);
+                emitter.asm().emit(word);
+            }
+            Self::One(size, reg, write) => emitter.transfer(addr, size, reg, write),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum Step {
     Word(u32),
-    Address(Stream, u32),
-    AddressShift(Stream, u32, u32),
+    Address(Stream, Transfer),
+    AddressShift(Stream, u32, Transfer),
     Gp(Value, VReg, Arr),
     Vector(Value, VReg),
     FpBroadcast(Value, VReg, bool, bool),
@@ -193,7 +213,7 @@ impl Program {
         for &step in steps {
             match step {
                 Step::Word(word) => emitter.asm().emit(word),
-                Step::Address(stream, word) => {
+                Step::Address(stream, transfer) => {
                     let extra = if self.shape.repeat() {
                         iteration
                     } else if stream.stride < 0 {
@@ -204,15 +224,13 @@ impl Program {
                     let addr = stream
                         .addr
                         .shifted(extra.wrapping_mul(stream.stride as u32));
-                    emitter.address(addr);
-                    emitter.asm().emit(word);
+                    transfer.emit(emitter, addr);
                 }
-                Step::AddressShift(stream, extra, word) => {
+                Step::AddressShift(stream, extra, transfer) => {
                     let addr = stream
                         .addr
                         .shifted(extra.wrapping_mul(stream.stride as u32));
-                    emitter.address(addr);
-                    emitter.asm().emit(word);
+                    transfer.emit(emitter, addr);
                 }
                 Step::Gp(value, dst, arr) => {
                     let source = emitter.invariant(value, SCALAR);
@@ -674,6 +692,12 @@ impl<'a> Values<'a> {
         };
         let exit = if loop_.latch_taken { fall } else { taken };
         let mut observed = loop_.carried.iter().map(|&(_, a)| a).collect::<Vec<_>>();
+        observed.extend(
+            loop_
+                .flag_carried
+                .iter()
+                .filter_map(|&(p, a)| (p != a).then_some(a)),
+        );
         // The latch's fall path may be a direct record or the remainder of
         // the form. Every edge argument on that path is a scalar result.
         observed.extend(&exit.args);
@@ -1376,7 +1400,7 @@ impl Builder<'_> {
         if inverted {
             std::mem::swap(&mut t, &mut f);
         }
-        let arr = self.shape.arr();
+        let arr = self.shape.integers();
         if let Some((a, b)) = operands
             && ((t, f) == (a, b) || (t, f) == (b, a))
         {
@@ -2235,10 +2259,18 @@ impl Builder<'_> {
                 code.push(Step::Charge(cost));
             }
             OpCode::Blend => {
-                let tmp = VReg::new(28);
-                code.push(Step::Word(vmov(true, tmp, read(0))));
-                code.push(Step::Word(vlogic(Logic::Bsl, true, tmp, read(1), read(2))));
-                code.push(Step::Word(vmov(true, target(), tmp)));
+                let (mask, yes, no, out) = (read(0), read(1), read(2), target());
+                let word = if out == yes {
+                    vlogic(Logic::Bif, true, out, no, mask)
+                } else if out == no {
+                    vlogic(Logic::Bit, true, out, yes, mask)
+                } else {
+                    if out != mask {
+                        code.push(Step::Word(vmov(true, out, mask)));
+                    }
+                    vlogic(Logic::Bsl, true, out, yes, no)
+                };
+                code.push(Step::Word(word));
             }
         }
     }
@@ -2375,12 +2407,22 @@ impl Builder<'_> {
             if hoisted[i] {
                 continue;
             }
+            let mut freed = None;
             for (slot, owner) in body_owners.iter_mut().enumerate() {
                 if !pinned[slot] && owner.is_some_and(|v| last[v] <= i) {
+                    if owner.is_some_and(|v| inst.inputs.contains(&v)) {
+                        freed = Some(slot);
+                    }
                     *owner = None;
                 }
             }
-            let slots = Self::alloc_slots(&mut body_owners, &inst.outputs)?;
+            // A blend that overwrites an input needs no copy.
+            let slots = if let (OpCode::Blend, Some(slot)) = (&inst.op, freed) {
+                body_owners[slot] = Some(inst.outputs[0]);
+                vec![slot]
+            } else {
+                Self::alloc_slots(&mut body_owners, &inst.outputs)?
+            };
             for (&v, slot) in inst.outputs.iter().zip(slots) {
                 locations[v] = VReg::new(16 + slot as u8);
             }
@@ -2526,13 +2568,13 @@ impl Builder<'_> {
                     code.push(Step::AddressShift(
                         s,
                         0,
-                        ldp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0),
+                        Transfer::Host(ldp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0)),
                     ));
                 } else {
                     code.push(Step::AddressShift(
                         s,
                         2 * lanes - 1,
-                        ldp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0),
+                        Transfer::Host(ldp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0)),
                     ));
                 }
                 continue;
@@ -2549,13 +2591,13 @@ impl Builder<'_> {
                     code.push(Step::AddressShift(
                         s,
                         0,
-                        stp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0),
+                        Transfer::Host(stp_v(vsize, Index::Offset, r0, r1, ADDRESS, 0)),
                     ));
                 } else {
                     code.push(Step::AddressShift(
                         s,
                         2 * lanes - 1,
-                        stp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0),
+                        Transfer::Host(stp_v(vsize, Index::Offset, r1, r0, ADDRESS, 0)),
                     ));
                 }
                 continue;
@@ -2603,7 +2645,10 @@ impl Builder<'_> {
             let mut preheader = Vec::new();
             let mut body = Vec::new();
             for (stream, ptr) in [(src.stream, X0), (dst.stream, X1)] {
-                preheader.push(Step::Address(stream, mov(Size::X, ptr, ADDRESS)));
+                preheader.push(Step::Address(
+                    stream,
+                    Transfer::Host(mov(Size::X, ptr, ADDRESS)),
+                ));
                 for i in (0..src.count).step_by(4) {
                     body.push(Step::Word(vtransfer_four_post(
                         stream.write(),
@@ -2636,23 +2681,23 @@ impl Builder<'_> {
         let s = memory.stream;
         let write = s.write();
         let mut log = s.width.trailing_zeros();
-        let emit_addr = |code: &mut Vec<Step>, word: u32| {
+        let emit_addr = |code: &mut Vec<Step>, transfer: Transfer| {
             if extra_shift == 0 {
-                code.push(Step::Address(s, word));
+                code.push(Step::Address(s, transfer));
             } else {
                 let extra = if s.stride < 0 {
                     extra_shift + u32::from(self.shape.lanes() - 1)
                 } else {
                     extra_shift
                 };
-                code.push(Step::AddressShift(s, extra, word));
+                code.push(Step::AddressShift(s, extra, transfer));
             }
         };
         if s.stride == 0 {
             let dst = regs[0];
             let arr = self.shape.arr();
             if memory.count == 1 && u32::from(s.width) == (1u32 << arr.log2()) {
-                emit_addr(code, vld1r(arr, dst, ADDRESS));
+                emit_addr(code, Transfer::Host(vld1r(arr, dst, ADDRESS)));
                 return;
             }
             let size = match s.width {
@@ -2663,7 +2708,7 @@ impl Builder<'_> {
                 16 => VMem::Q,
                 _ => unreachable!(),
             };
-            emit_addr(code, vldr(size, dst, ADDRESS, 0));
+            emit_addr(code, Transfer::One(size, dst, false));
             if s.width < 16 {
                 code.push(Step::Word(vdup_lane(arr, dst, dst, 0)));
             }
@@ -2682,8 +2727,10 @@ impl Builder<'_> {
                 } else {
                     vldr(VMem::Q, chunk[0], ADDRESS, offset as u32)
                 };
-                if i == 0 {
-                    emit_addr(code, word);
+                if regs.len() == 1 {
+                    emit_addr(code, Transfer::One(VMem::Q, chunk[0], write));
+                } else if i == 0 {
+                    emit_addr(code, Transfer::Host(word));
                 } else {
                     code.push(Step::Word(word));
                 }
@@ -2711,18 +2758,15 @@ impl Builder<'_> {
                     16 => VMem::Q,
                     _ => unreachable!(),
                 };
-                if write {
-                    vstr(size, first, ADDRESS, 0)
-                } else {
-                    vldr(size, first, ADDRESS, 0)
-                }
+                Transfer::One(size, first, write)
             } else {
                 let arr = Arr::new(log, bytes == 16);
-                if write {
-                    vst_interleaved_arr(memory.count as u32, arr, first, ADDRESS)
+                let op = if write {
+                    vst_interleaved_arr
                 } else {
-                    vld_interleaved(memory.count as u32, arr, first, ADDRESS)
-                }
+                    vld_interleaved
+                };
+                Transfer::Host(op(memory.count as u32, arr, first, ADDRESS))
             }
         };
         let instruction = transfer(first);

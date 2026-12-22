@@ -1,16 +1,16 @@
 use super::{
     Asm, COUNT, Cond, Emitter, Extend, Host, IntOp, Label, Lsl, Op, RT, Reg, T, Type, U, VReg,
     Value, W, X, X0, X1, X2, X3, add, add_ext, add_imm, add_immediate, and_imm, cmp, csel, eor_imm,
-    int_immediate, ldr, loops, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub, sub_imm,
-    subs, subs_imm, udiv, umulh,
+    int_immediate, ldr, loops, lsl_imm, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub,
+    sub_imm, subs, subs_imm, udiv, umulh,
 };
 use crate::translate::lower::{X4, X5};
 
 use crate::translate::front::tags::ConditionCode as Cc;
-use loops::{Affine, Batch, Span, Trip};
+use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, and, orr, vumov};
+use crate::encode::{Shift, VMem, and, orr, vldr_reg, vstr_reg, vumov};
 use loops::vector::ClassPath;
 
 pub(super) struct ClassPrice {
@@ -40,8 +40,7 @@ impl BatchEmitter<'_, '_> {
     }
 
     /// Lazily allocates a mid-strip bail target (`A64-TR-9` / `A64-OPT-10`):
-    /// charges only completed strips `X3 - X4`, publishes recovery operands
-    /// when at least one strip ran, and falls into `scalar` so the failing
+    /// charges only completed strips `X3 - X4` and falls into `scalar` so the failing
     /// strip executes in exact guest order.
     pub fn bail(&mut self) -> Label {
         if let Some(label) = self.bail {
@@ -127,10 +126,27 @@ impl BatchEmitter<'_, '_> {
         });
     }
 
-    pub fn address(&mut self, addr: Affine) -> Reg {
-        self.emitter.batch_address(addr, T, U);
+    pub fn address(&mut self, addr: Address) -> Reg {
+        let at = self.guest_address(addr);
         let view = self.emitter.data_view();
-        self.asm().emit(add_ext(X, T, view, T, Extend::Uxtw, 0));
+        self.asm().emit(add_ext(X, T, view, at, Extend::Uxtw, 0));
+        T
+    }
+
+    /// Moves one register to or from `addr`.
+    pub fn transfer(&mut self, addr: Address, size: VMem, reg: VReg, write: bool) {
+        let at = self.guest_address(addr);
+        let view = self.emitter.data_view();
+        let op = if write { vstr_reg } else { vldr_reg };
+        self.asm().emit(op(size, reg, view, at));
+    }
+
+    /// The low 32 bits of the returned register hold `addr`.
+    fn guest_address(&mut self, addr: Address) -> Reg {
+        if let (Some(base), None, 0) = (addr.base, addr.index, addr.offset) {
+            return self.emitter.batch_gp(base, T);
+        }
+        self.emitter.batch_address(addr, T, U);
         T
     }
 
@@ -219,7 +235,7 @@ impl Emitter<'_> {
         for frame in &batch.frame {
             for &span in batch.spans.iter().filter(|s| s.write) {
                 let frame = Span {
-                    start: frame.start,
+                    start: frame.start.into(),
                     width: frame.bytes,
                     step: 0,
                     write: false,
@@ -317,7 +333,9 @@ impl Emitter<'_> {
         }
         self.asm.emit(sub_imm(X, X4, X4, 1, false));
         self.asm.cbz(X, true, X4, inner);
+        let words = self.words_since(inner_start);
         self.asm.bind(strips_done);
+        let epilogue_start = self.asm.offset();
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
@@ -327,7 +345,7 @@ impl Emitter<'_> {
             batch.plan.body.lower_epilogue(&mut emitter);
             bail = emitter.bail;
         }
-        let words = self.words_since(inner_start);
+        let epilogue = self.words_since(epilogue_start);
         let is_float = batch.plan.body.is_float();
         if is_float {
             // Count completed FP strips once per batch outside the inner loop
@@ -345,18 +363,6 @@ impl Emitter<'_> {
                 T,
             );
         }
-        let recovery_start = self.asm.offset();
-        // Publish the last logical latch's recovery operands once per strip.
-        for &(param, value) in &batch.recovery {
-            let dst = self.rd(param);
-            self.batch_address(value, dst, U);
-            self.copy(
-                self.locations[param.0 as usize],
-                Host::Register(dst),
-                Type::I32,
-            );
-        }
-        let words = words + self.words_since(recovery_start);
         self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
         self.asm.b(entry);
 
@@ -403,15 +409,6 @@ impl Emitter<'_> {
             }
             self.imm(T, charge);
             self.asm.emit(mul(X, X5, X3, T));
-            for &(param, value) in &batch.recovery {
-                let dst = self.rd(param);
-                self.batch_address(value, dst, U);
-                self.copy(
-                    self.locations[param.0 as usize],
-                    Host::Register(dst),
-                    Type::I32,
-                );
-            }
             self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
             self.asm.b(scalar);
         }
@@ -429,7 +426,7 @@ impl Emitter<'_> {
         self.reciprocal_division = false;
         // Include the bounded long-range search and the scalar tail transfer,
         // without charging the 2x unrolled body as preheader admission overhead.
-        let prefix = ((preheader_end - admission) / 4) as u32 + 3;
+        let prefix = ((preheader_end - admission) / 4) as u32 + 3 + epilogue;
         let words = unroll2_words.unwrap_or(words);
         let pages = pages.map_or(0, |_| {
             crate::policy::proved::SPAN_SEARCH_WORDS * batch.spans.len() as u32
@@ -484,8 +481,21 @@ impl Emitter<'_> {
         }
     }
 
-    fn batch_address(&mut self, addr: Affine, dst: Reg, scratch: Reg) {
-        let src = self.batch_gp(addr.base, dst);
+    fn batch_address(&mut self, addr: impl Into<Address>, dst: Reg, scratch: Reg) {
+        let addr = addr.into();
+        let base = addr.base.map(|v| self.batch_gp(v, dst));
+        let src = match (base, addr.index) {
+            (Some(base), None) => base,
+            (base, index) => {
+                let (index, shift) = index.expect("an address has a value");
+                let index = self.batch_gp(index, scratch);
+                self.asm.emit(match base {
+                    Some(base) => add(W, dst, base, index, Lsl, shift),
+                    None => lsl_imm(W, dst, index, shift),
+                });
+                dst
+            }
+        };
         self.batch_add(dst, src, addr.offset, scratch);
     }
 

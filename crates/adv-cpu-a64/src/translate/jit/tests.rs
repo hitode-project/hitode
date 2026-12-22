@@ -97,37 +97,36 @@ fn translation_words_match_baseline() {
                 "91001d29 54000041 17ffffa2 52800100 52800001 72a00021 17ffff8a ",
             ),
             "worker" => concat!(
-                "f940cfb1 b9400226 b9401227 b9402228 b940322a b940422b d1001d29 b7f80be9 ",
-                "f94077b0 91000610 f90077b0 b94193b0 35000890 aa0903e3 b7f80843 d2800391 ",
-                "9ad10863 510004f0 4b1f0210 d342fe10 eb10007f 9a909063 b4000743 2a0803e0 ",
-                "d2c00030 cb000202 f1001042 540006ab d344fc42 eb02007f 9a829063 b4000623 ",
-                "2a0a03e0 d2c00030 cb000202 f1001042 5400058b d344fc42 eb02007f 9a829063 ",
-                "b4000503 2a0803e0 2a0a03e1 6b01001f 540001a0 4b000022 f1001042 5400042b ",
-                "d344fc42 eb02007f 9a829063 4b010002 f1001042 5400036b d344fc42 eb02007f ",
-                "9a829063 b40002e3 d2800390 9b107c65 aa0303e4 d2800030 4e040e10 2a0803f0 ",
-                "8b304390 3dc00211 4eb08631 2a0a03f0 8b304390 3d800211 510010e7 11004108 ",
-                "1100414a d1000484 b5fffea4 cb050129 17ffffbc 510004a5 35000065 17ffffb9 ",
-                "52800085 b8684b8c 1100058c 1100110d 1100114e 510004ef b82a4b8c 710004ff ",
-                "540001a0 d1001d29 b94193b0 34000090 51000610 b90193b0 34000a50 b7f804c9 ",
-                "2a0c03e6 2a0f03e7 2a0d03e8 2a0e03ea 17ffffe9 14000048 f940b3b0 b9400210 ",
-                "b9416bb1 0a110210 350000f0 f940bbb0 b9400210 b9417bb1 0a110210 35000050 ",
-                "14000008 52800030 b90193b0 b94197b0 11000610 b90197b0 121d0210 35000170 ",
-                "d29fff30 cb090210 f940c3b1 8b110210 f940c7b1 eb11021f 54000088 f900c3b0 ",
-                "d29fff29 17ffff87 52800030 b901b7b0 14000020 f940b3b0 b9400210 b9416bb1 ",
-                "0a110210 350000f0 f940bbb0 b9400210 b9417bb1 0a110210 35000050 14000008 ",
-                "52800030 b90193b0 b94197b0 11000610 b90197b0 121d0210 35000170 d29fff30 ",
-                "cb090210 f940c3b1 8b110210 f940c7b1 eb11021f 54000088 f900c3b0 d29fff29 ",
-                "17ffffc0 52800030 b901b7b0 1400000d d2800010 b901b3b0 1400000d d2800030 ",
-                "b901b3b0 1400000a d2800050 b901b3b0 14000007 d2800070 b901b3b0 14000004 ",
-                "d2800090 b901b3b0 14000001 00000000 ",
+                "f940cfb1 b9400226 b9401227 b9402228 b940322a b940422b d1001d29 b7f80b49 ",
+                "f94077b0 91000610 f90077b0 b94193b0 35000810 aa0903e3 b7f807c3 d2800391 ",
+                "9ad10863 510004f0 4b1f0210 d342fe10 eb10007f 9a909063 b40006c3 2a0803e0 ",
+                "d2c00030 cb000202 f1001042 5400062b d344fc42 eb02007f 9a829063 b40005a3 ",
+                "2a0a03e0 d2c00030 cb000202 f1001042 5400050b d344fc42 eb02007f 9a829063 ",
+                "b4000483 2a0803e0 2a0a03e1 6b01001f 540001a0 4b000022 f1001042 540003ab ",
+                "d344fc42 eb02007f 9a829063 4b010002 f1001042 540002eb d344fc42 eb02007f ",
+                "9a829063 b4000263 d2800390 9b107c65 aa0303e4 d2800030 4e040e10 3ce84b91 ",
+                "4eb08631 3caa4b91 510010e7 11004108 1100414a d1000484 b5ffff24 cb050129 ",
+                "17ffffc0 510004a5 35000065 17ffffbd 52800085 b8684b8c 1100058c 1100110d ",
+                "1100114e 510004ef b82a4b8c 340001af d1001d29 b94193b0 34000090 51000610 ",
+                "b90193b0 34000a50 b7f804c9 2a0c03e6 2a0f03e7 2a0d03e8 2a0e03ea 17ffffea ",
+                "14000048 f940b3b0 b9400210 b9416bb1 0a110210 350000f0 f940bbb0 b9400210 ",
+                "b9417bb1 0a110210 35000050 14000008 52800030 b90193b0 b94197b0 11000610 ",
+                "b90197b0 121d0210 35000170 d29fff30 cb090210 f940c3b1 8b110210 f940c7b1 ",
+                "eb11021f 54000088 f900c3b0 d29fff29 17ffff8c 52800030 b901b7b0 14000020 ",
+                "f940b3b0 b9400210 b9416bb1 0a110210 350000f0 f940bbb0 b9400210 b9417bb1 ",
+                "0a110210 35000050 14000008 52800030 b90193b0 b94197b0 11000610 b90197b0 ",
+                "121d0210 35000170 d29fff30 cb090210 f940c3b1 8b110210 f940c7b1 eb11021f ",
+                "54000088 f900c3b0 d29fff29 17ffffc0 52800030 b901b7b0 1400000d d2800010 ",
+                "b901b3b0 1400000d d2800030 b901b3b0 1400000a d2800050 b901b3b0 14000007 ",
+                "d2800070 b901b3b0 14000004 d2800090 b901b3b0 14000001 00000000 ",
             ),
             "resident" => concat!(
                 "2a0a03f0 d2800211 1b037e31 0b110210 11000e04 4a100084 376002e4 d2800390 ",
-                "9b107c65 aa0303e4 d2800030 4e040e10 2a0803f0 8b304370 3dc00211 4eb08631 ",
-                "2a0a03f0 8b304370 3d800211 510010e7 11004108 1100414a d1000484 b5fffea4 ",
-                "cb050129 17ffffa5 510004a5 35000065 17ffffa2 52800085 b8684b6c 1100058c ",
-                "11000d44 4a0a0084 376018e4 b82a4b6c 11001106 1100114d 510004ee 710004ff ",
-                "54000100 d1001d29 b7f80389 2a0e03e7 2a0603e8 2a0c03e6 2a0d03ea 17ffffeb ",
+                "9b107c65 aa0303e4 d2800030 4e040e10 3ce84b71 4eb08631 3caa4b71 510010e7 ",
+                "11004108 1100414a d1000484 b5fffea4 cb050129 17ffffa5 510004a5 35000065 ",
+                "17ffffa2 52800085 b8684b6c 1100058c 11000d44 4a0a0084 376018e4 b82a4b6c ",
+                "11001106 1100114d 510004ee 3400010e d1001d29 b7f80389 2a0e03e7 2a0603e8 ",
+                "2a0c03e6 2a0d03ea 17ffffeb ",
             ),
             _ => unreachable!(),
         };
@@ -219,8 +218,8 @@ fn whole_unit_emission_matches_baseline() {
             "checked" => (104, 0x20f24b50de03f256),
             "switch" => (48, 0x1b76e4b83d612bcd),
             "loop" => (119, 0x648442f8babf1b84),
-            "worker" => (180, 0x39997dede511de73),
-            "resident" => (620, 0xaf5b1bb47b612f38),
+            "worker" => (175, 0x1942ef657b4607c9),
+            "resident" => (615, 0xc077c8b17aaac2d9),
             _ => unreachable!(),
         };
         assert_eq!((words.len(), digest), baseline, "{name}");
@@ -6201,6 +6200,134 @@ pub(in crate::translate) mod opt_back {
         assert_eq!(lower.words[start - 2], sub_imm(X, X9, X9, 3, false));
         assert_eq!(lower.words[start - 1] & 0xfff8_001f, tbz(true, X9, 63, 0));
         assert_eq!(body(&lower, 0).len(), 1, "Validate emits no code");
+    }
+
+    // spec: A64-OPT-4, A64-OPT-7
+    #[test]
+    fn opt_back_selects_one_instruction_for_integer_groups() {
+        type Build = fn(&mut Func, Block, &[Value]) -> Value;
+        fn k(f: &mut Func, b: Block, n: u32) -> Value {
+            f.push(b, Op::Constant(Type::I32, n.into())).unwrap()
+        }
+        fn int(f: &mut Func, b: Block, op: IntOp, x: Value, y: Value) -> Value {
+            f.push(b, Op::Int(op, x, y)).unwrap()
+        }
+        fn by(f: &mut Func, b: Block, op: IntOp, x: Value, n: u32) -> Value {
+            let n = k(f, b, n);
+            int(f, b, op, x, n)
+        }
+        fn select(f: &mut Func, b: Block, flags: Op, cond: Cc, x: Value, y: Value) -> Value {
+            let flags = f.push(b, flags).unwrap();
+            let cond = f.push(b, Op::Test { flags, cond }).unwrap();
+            f.push(b, Op::Select { cond, a: x, b: y }).unwrap()
+        }
+        fn flags(kind: FlagKind, width: u8, a: Value, b: Value) -> Op {
+            Op::Flags {
+                kind,
+                width,
+                a,
+                b,
+                prior: None,
+            }
+        }
+        use iced_x86::ConditionCode as Cc;
+        let cases: &[(&str, usize, Build)] = &[
+            ("add shifted", 1, |f, b, p| {
+                let v = by(f, b, IntOp::Shl, p[1], 2);
+                int(f, b, IntOp::Add, v, p[0])
+            }),
+            ("add scaled", 1, |f, b, p| {
+                let v = by(f, b, IntOp::Mul, p[1], 8);
+                int(f, b, IntOp::Add, p[0], v)
+            }),
+            ("subtract shifted", 1, |f, b, p| {
+                let v = by(f, b, IntOp::Sar, p[1], 3);
+                int(f, b, IntOp::Sub, p[0], v)
+            }),
+            ("subtract from shifted", 2, |f, b, p| {
+                let v = by(f, b, IntOp::Shr, p[1], 3);
+                int(f, b, IntOp::Sub, v, p[0])
+            }),
+            ("shared shift", 3, |f, b, p| {
+                let v = by(f, b, IntOp::Shl, p[1], 2);
+                let sum = int(f, b, IntOp::Add, v, p[0]);
+                int(f, b, IntOp::Xor, sum, v)
+            }),
+            ("field", 1, |f, b, p| {
+                let v = by(f, b, IntOp::Shr, p[1], 5);
+                by(f, b, IntOp::And, v, 0x7f)
+            }),
+            ("masked holes", 2, |f, b, p| {
+                let v = by(f, b, IntOp::Shr, p[1], 5);
+                by(f, b, IntOp::And, v, 0x7e)
+            }),
+            ("signed field", 1, |f, b, p| {
+                let v = by(f, b, IntOp::Shr, p[1], 16);
+                f.push(b, Op::IntUnary(IntUnary::SignExtend8, v)).unwrap()
+            }),
+            ("product", 1, |f, b, p| {
+                let v = int(f, b, IntOp::Mul, p[0], p[1]);
+                int(f, b, IntOp::Add, v, p[0])
+            }),
+            ("negative product", 1, |f, b, p| {
+                let v = int(f, b, IntOp::Mul, p[0], p[1]);
+                int(f, b, IntOp::Sub, p[1], v)
+            }),
+            ("choose", 2, |f, b, p| {
+                select(f, b, flags(FlagKind::Sub, 4, p[0], p[1]), Cc::l, p[0], p[1])
+            }),
+            ("choose by a result", 3, |f, b, p| {
+                let one = k(f, b, 1);
+                let v = int(f, b, IntOp::Sub, p[0], one);
+                select(
+                    f,
+                    b,
+                    flags(FlagKind::Decrement, 4, p[0], one),
+                    Cc::s,
+                    v,
+                    p[1],
+                )
+            }),
+            ("choose by whole bytes", 3, |f, b, p| {
+                let v = by(f, b, IntOp::And, p[0], 0xff);
+                let n = k(f, b, 0x80);
+                select(f, b, flags(FlagKind::Sub, 1, v, n), Cc::ae, p[1], v)
+            }),
+        ];
+        let stubs = stubs::stubs();
+        let mut h = harness();
+        for &(name, words, build) in cases {
+            let (mut f, b, p, _) = start(&[Type::I32, Type::I32]);
+            let v = build(&mut f, b, &p);
+            finish(&mut f, b, v);
+            let mut lower = checked_lower(&f);
+            lower.place(0, stubs.opt_exit);
+            // The exit's own branch follows.
+            assert_eq!(body(&lower, 0).len(), words + 1, "{name}");
+            for x in [
+                0,
+                1,
+                2,
+                0x7f,
+                0x80,
+                0xff,
+                0x7fff_ffff,
+                0x8000_0000,
+                0xffff_ffff,
+            ] {
+                for y in [0, 1, 0x80, 0x1234_5678, 0x80ff_80ff, 0xffff_ffff] {
+                    compare(&f, &[x, y], &mut h);
+                }
+            }
+        }
+
+        // A 64-bit factor whose low half is a power of two is no shift.
+        let (mut f, b, p, _) = start(&[Type::I64]);
+        let n = f.push(b, Op::Constant(Type::I64, (1 << 40) + 4)).unwrap();
+        let v = f.push(b, Op::Int(IntOp::Mul, p[0], n)).unwrap();
+        let v = f.push(b, Op::Int(IntOp::Add, v, p[0])).unwrap();
+        finish(&mut f, b, v);
+        compare(&f, &[0x1_0000_0003], &mut h);
     }
 
     // spec: A64-OPT-4, A64-OPT-7

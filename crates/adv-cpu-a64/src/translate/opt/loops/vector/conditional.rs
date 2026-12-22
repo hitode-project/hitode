@@ -42,28 +42,56 @@ enum Dispatch {
 }
 
 impl Dispatch {
+    /// Branches to the case of the arm `lane` takes, or falls through to
+    /// the one of `last`.
     fn emit(&self, emitter: &mut BatchEmitter<'_, '_>, lane: u32, cases: &[Label]) {
-        match self {
-            Self::Arm(arm) => emitter.asm().b(cases[*arm]),
-            Self::Test(test, taken, fall) => {
+        let Self::Test(test, taken, fall) = self else {
+            return;
+        };
+        let test = Reg::new(*test as u8);
+        match (&**taken, &**fall) {
+            (Self::Arm(arm), rest) => {
+                emitter.asm().tbz(true, test, 32 * lane, cases[*arm]);
+                rest.emit(emitter, lane, cases);
+            }
+            (rest, Self::Arm(arm)) => {
+                emitter.asm().tbz(false, test, 32 * lane, cases[*arm]);
+                rest.emit(emitter, lane, cases);
+            }
+            (taken, fall) => {
                 let no = emitter.asm().label();
-                emitter
-                    .asm()
-                    .tbz(false, Reg::new(*test as u8), 32 * lane, no);
+                emitter.asm().tbz(false, test, 32 * lane, no);
                 taken.emit(emitter, lane, cases);
+                emitter.asm().b(cases[taken.last()]);
                 emitter.asm().bind(no);
                 fall.emit(emitter, lane, cases);
             }
         }
     }
 
-    fn depth(&self, child: usize) -> Option<u32> {
+    /// The arm that `emit` falls through to.
+    fn last(&self) -> usize {
         match self {
-            Self::Arm(arm) => (*arm == child).then_some(1),
-            Self::Test(_, taken, fall) => taken
-                .depth(child)
-                .or_else(|| fall.depth(child))
-                .map(|n| n + 1),
+            Self::Arm(arm) => *arm,
+            Self::Test(_, taken, fall) => match &**fall {
+                Self::Arm(_) if !matches!(**taken, Self::Arm(_)) => taken.last(),
+                fall => fall.last(),
+            },
+        }
+    }
+
+    /// The instructions `emit` runs to reach an arm's case.
+    fn words(&self, child: usize) -> Option<u32> {
+        match self {
+            Self::Arm(arm) => (*arm == child).then_some(0),
+            Self::Test(_, taken, fall) => {
+                let jump = !matches!(**fall, Self::Arm(_)) && !matches!(**taken, Self::Arm(_));
+                taken
+                    .words(child)
+                    .map(|n| n + u32::from(jump && taken.last() == child))
+                    .or_else(|| fall.words(child))
+                    .map(|n| n + 1)
+            }
         }
     }
 }
@@ -92,7 +120,7 @@ impl Walk<'_> {
                         width: 8,
                         ..
                     } if arm.store.is_none() => {
-                        let addr = self.defs.affine(addr);
+                        let addr = self.defs.address(&self.lp.blocks, addr);
                         arm.store = self
                             .lp
                             .streams
@@ -199,14 +227,18 @@ impl BatchBody for Cases {
             .collect::<Vec<_>>();
         let exit = emitter.asm().label();
         let lane = u32::from(self.backwards);
+        // The case each dispatch falls through to follows it.
+        let last = self.dispatch.last();
+        let order = || std::iter::once(last).chain((0..count).filter(move |&arm| arm != last));
         self.dispatch.emit(emitter, lane, &first);
-        for (left, row) in self.cases.iter().enumerate() {
+        for left in order() {
             emitter.asm().bind(first[left]);
             let choices = (0..count)
                 .map(|_| emitter.asm().label())
                 .collect::<Vec<_>>();
             self.dispatch.emit(emitter, lane ^ 1, &choices);
-            for (right, program) in row.iter().enumerate() {
+            for right in order() {
+                let program = &self.cases[left][right];
                 emitter.asm().bind(choices[right]);
                 emitter.count_class((left * count + right) as u8);
                 let body_start = emitter.asm().offset();
@@ -215,7 +247,7 @@ impl BatchBody for Cases {
                 emitter.asm().b(exit);
                 let body = ((emitter.asm().offset() - body_start) / 4) as u32;
                 let tests =
-                    self.dispatch.depth(left).unwrap() + self.dispatch.depth(right).unwrap();
+                    self.dispatch.words(left).unwrap() + self.dispatch.words(right).unwrap();
                 emitter.price_class(
                     self.paths[left].clone(),
                     self.paths[right].clone(),
@@ -276,6 +308,31 @@ pub(super) fn recognize(
     };
     let dispatch = walk.walk(lp.head, Arm::default())?;
     if walk.tests.is_empty() {
+        return None;
+    }
+    // Every arm publishes the registers. The next iteration computes the
+    // flag recipes again, unless an arm hands on what it received.
+    if lp.flag_carried.iter().any(|&(param, returned)| {
+        walk.arms.iter().any(|arm| {
+            let value = arm.value(returned);
+            value != param && lp.flag_carried.iter().any(|&(p, _)| p == value)
+                || value == param && returned != param
+        })
+    }) {
+        return None;
+    }
+    // Two iterations of a stream fill one vector, or each qword of up to
+    // four has a vector of its own.
+    if groups.iter().any(|group| {
+        let s = group[0].1;
+        let covered = |&(_, s): &(usize, Stream)| lp.covering_read(s).is_some();
+        !s.write()
+            && s.stride != 0
+            && !group.iter().all(covered)
+            && (s.width != 8
+                || group.len() > 4
+                || s.stride.unsigned_abs() != 8 * group.len() as u32)
+    }) {
         return None;
     }
     let first = walk.arms.iter().find_map(|arm| arm.store)?;

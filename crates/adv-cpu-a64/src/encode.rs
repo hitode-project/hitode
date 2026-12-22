@@ -259,6 +259,11 @@ pub const fn mul(size: Size, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x1B00_7C00 | size.sf() | rm.number() << 16 | rn.number() << 5 | rd.number()
 }
 
+/// `madd rd, rn, rm, ra`: `ra + rn * rm`.
+pub const fn madd(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
+    0x1B00_0000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
+}
+
 /// `msub rd, rn, rm, ra`: `ra - rn * rm`.
 pub const fn msub(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
     0x1B00_8000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
@@ -980,6 +985,10 @@ pub enum Logic {
     Orr = 2,
     Eor = 4,
     Bsl = 5,
+    /// Inserts vn where vm is set.
+    Bit = 6,
+    /// Inserts vn where vm is clear.
+    Bif = 7,
 }
 
 /// `<op> vd, vn, vm` over 8 or 16 bytes.
@@ -2152,6 +2161,14 @@ mod tests {
             (
                 vlogic(Logic::Bsl, true, v(0), v(1), v(2)),
                 "bsl v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bit, true, v(0), v(1), v(2)),
+                "bit v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bif, true, v(0), v(1), v(2)),
+                "bif v0.16b, v1.16b, v2.16b",
             ),
             (vmov(false, v(9), v(8)), "mov v9.8b, v8.8b"),
             (
