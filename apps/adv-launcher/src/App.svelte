@@ -104,7 +104,7 @@
   });
 
   $effect(() => {
-    void call("set_menu_language", { language: locale() }, null).catch(console.error);
+    if (device.platform === "macos") void call("set_menu_language", { language: locale() }, null).catch(console.error);
   });
 
   $effect(() => {

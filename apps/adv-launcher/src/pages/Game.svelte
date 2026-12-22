@@ -546,8 +546,8 @@
   const titleBar = $derived(gameView && !phone);
 
   onMount(() => {
-    void call("set_pause_available", { available: true }, null).catch(() => {});
     if (titleBar) {
+      void call("set_pause_available", { available: true }, null).catch(() => {});
       const title = untrack(() => game?.title) ?? null;
       void call("set_title_bar", { title }, null).catch(() => {});
     }
@@ -583,8 +583,10 @@
     });
     return () => {
       stopBackspace(true);
-      void call("set_pause_available", { available: false }, null).catch(() => {});
-      if (titleBar) void call("set_title_bar", { title: null }, null).catch(() => {});
+      if (titleBar) {
+        void call("set_pause_available", { available: false }, null).catch(() => {});
+        void call("set_title_bar", { title: null }, null).catch(() => {});
+      }
       stopPause();
       stopGamepadSys();
       stopGamepadLost();
