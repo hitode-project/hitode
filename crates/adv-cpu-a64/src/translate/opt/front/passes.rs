@@ -77,7 +77,7 @@ pub(super) fn run(
     hoist(func, facts, loads, stores, resident.as_deref_mut());
     settle(func);
     if let Some(r) = &resident {
-        store_guards(func, facts, loads, stores, r);
+        store_guards(func, loads, r);
         for block in &func.blocks {
             if let Some(&pc) = block.pcs.first() {
                 func.cold_pcs
@@ -2411,10 +2411,11 @@ fn group_stores(
                         else {
                             unreachable!()
                         };
-                        (!resident || !checked && !store_checked)
-                            && (facts.disjoint_effects(stores[&after], load)
-                                || resident
-                                    && relation(&defs, store, bytes, addr, width) == Some(true))
+                        if resident {
+                            !checked && !store_checked && apart(&defs, store, bytes, addr, width)
+                        } else {
+                            facts.disjoint_effects(stores[&after], load)
+                        }
                     })
                 }),
                 (
@@ -2464,14 +2465,15 @@ fn relation(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> Option<b
     (ab == bb).then(|| facts::disjoint(a, aw, b, bw))
 }
 
+/// Whether two accesses cannot meet even through two views of one file.
+fn apart(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> bool {
+    let (ab, a) = address(defs, a);
+    let (bb, b) = address(defs, b);
+    ab == bb && disjoint_mod_page(a, aw, b, bw)
+}
+
 /// A partial store must not change a load that replay from the region would read.
-fn store_guards(
-    func: &mut Func,
-    facts: &dyn Facts,
-    loads: &BTreeMap<Value, usize>,
-    stores: &BTreeMap<RecordId, usize>,
-    resident: &Resident<'_>,
-) {
+fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resident<'_>) {
     let defs = definitions(func);
     let esp = func
         .entry
@@ -2552,8 +2554,7 @@ fn store_guards(
                         if guarded_frame && site.is_none() {
                             return false;
                         }
-                        !(source == base && facts::disjoint(offset, width, at, size)
-                            || site.is_some_and(|i| facts.disjoint_effects(stores[&after], i)))
+                        source != base || !disjoint_mod_page(offset, width, at, size)
                     })
                 {
                     block.insts.push((

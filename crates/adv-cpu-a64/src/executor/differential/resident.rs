@@ -2921,6 +2921,76 @@ fn vector_indexed_streams_stop_at_a_protected_page() {
     }
 }
 
+// spec: A64-OPT-5, A64-MEM-13
+#[cfg(native)]
+#[test]
+fn a_load_never_passes_a_store_through_another_view_of_its_file() {
+    use adv_cpu_core::shared_memory::SharedAllocation;
+    use std::os::fd::AsFd;
+    let second = SPECIAL + HOST_PAGE as u32 * 6;
+    let view = |form: usize| {
+        Image::loop_body(|a, head, _| {
+            match form {
+                // The distance is a displacement, or found by the optimizer.
+                0 => {
+                    a.mov(dword_ptr(esi), ecx).unwrap();
+                    a.mov(eax, dword_ptr(esi - (second - SPECIAL) as i32))
+                        .unwrap();
+                }
+                1 => {
+                    a.xor(esi, edx).unwrap();
+                    a.mov(dword_ptr(esi), ecx).unwrap();
+                    a.mov(ebx, esi).unwrap();
+                    a.sub(ebx, (second - SPECIAL) as i32).unwrap();
+                    a.mov(eax, dword_ptr(ebx)).unwrap();
+                }
+                // A copy onto its own source through the other view.
+                _ => {
+                    a.mov(eax, dword_ptr(esi - (second - SPECIAL) as i32))
+                        .unwrap();
+                    a.add(eax, ecx).unwrap();
+                    a.mov(dword_ptr(esi + 4), eax).unwrap();
+                }
+            }
+            a.add(esi, 4).unwrap();
+            latch(a, head);
+        })
+    };
+    for form in 0..3 {
+        let image = view(form);
+        let mut cpu = initial(40);
+        cpu.regs[6] = second;
+        let mut trial = Trial::new(
+            &image,
+            &cpu,
+            format!("shared view {form}"),
+            &[(SPECIAL, HOST_PAGE)],
+            |m| {
+                static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let path =
+                    std::env::temp_dir().join(format!("adv-two-views-{}-{id}", std::process::id()));
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .unwrap();
+                std::fs::remove_file(path).unwrap();
+                file.set_len(HOST_PAGE as u64).unwrap();
+                for at in [SPECIAL, second] {
+                    let storage =
+                        SharedAllocation::map_file(file.as_fd(), 0, HOST_PAGE, true).unwrap();
+                    m.map_shared_file(at, HOST_PAGE, storage, READ | WRITE, true)
+                        .unwrap();
+                }
+            },
+        );
+        assert!(trial.try_install_at(cpu));
+        assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+    }
+}
+
 /// Loops whose latch keeps the carry of an operation on the stream.
 fn carry_loop(form: usize) -> (Image, u8, i32) {
     let (lanes, step) = [
