@@ -144,6 +144,7 @@ export const messages: Record<string, [string, string]> = {
   "：尚未实现": [": unavailable", "：未対応"],
   "强调色": ["Accent color", "アクセントカラー"],
   "光盘与字体设置在下次启动时生效。": ["Disc and font settings apply on the next launch.", "ディスクとフォントの設定は次回起動時に適用されます。"],
+  "在文件资源管理器中显示": ["Show in File Explorer", "エクスプローラーで表示"],
   "在访达中显示": ["Show in Finder", "Finder で表示"],
   "在“文件”中显示": ["Show in Files", "「ファイル」で表示"],
   "完成": ["Done", "完了"],
