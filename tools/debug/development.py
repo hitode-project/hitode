@@ -133,10 +133,14 @@ def devices():
     return {'mac': env.apple(), 'adb': present, 'android': rows, 'selected': context()}
 
 
-def select_device(serial):
+def select_device(serial, *, single=False):
     serial = serial or os.environ.get('ANDROID_SERIAL')
     rows = devices()['android']
-    matches = [r['serial'] for r in rows if r['state'] == 'device' and (not serial or r['serial'] == serial)]
+    connected = [r['serial'] for r in rows if r['state'] == 'device']
+    if single and len(connected) > 1:
+        raise Failure('device_selection', 'Tauri Android development needs one connected device',
+                      action='Disconnect other Android devices and emulators, then retry ui android', devices=rows)
+    matches = [device for device in connected if not serial or device == serial]
     if len(matches) != 1:
         raise Failure('device_selection', 'Select one authorized Android device',
                       action='Run devices, then use android --serial SERIAL', devices=rows)

@@ -283,8 +283,11 @@ python tools/dev.py ui android
 
 `build android` builds a debug-signed APK and checks its alignment and assets.
 `ui android` starts Tauri and Vite with a single connected Android arm64 device
-and forwards its port 5173 over USB. Both use the application ID
-`org.hitode.launcher.dev` and set Cargo's dev optimization level to 2 unless
+and forwards its port 5173 over USB. Disconnect other devices and emulators
+first. `--serial` verifies the connected device for this command.
+
+Both commands use the application ID `org.hitode.launcher.dev` and set
+Cargo's dev optimization level to 2 unless
 `CARGO_PROFILE_DEV_OPT_LEVEL` is already set. Svelte and CSS edits go through
 Vite. Native edits require a rebuild and restart.
 

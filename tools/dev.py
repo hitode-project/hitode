@@ -152,14 +152,15 @@ def launcher(command, target, serial=None):
                   cwd=LAUNCHER, tools=tools)
         check = run([sys.executable, 'tools/android/check-apk.py', APK], stage='check_apk')
         return {'apk': str(APK), 'logs': [log, check]}
-    tools['ANDROID_SERIAL'] = dev.select_device(serial)
+    # Tauri matches its positional argument against display names, not adb serials.
+    tools['ANDROID_SERIAL'] = dev.select_device(serial, single=True)
     port = 'tcp:5173'
     mappings = subprocess.check_output(['adb', 'reverse', '--list'], env=tools, text=True)
     existing = any(line.split()[-2:] == [port, port] for line in mappings.splitlines())
     if not existing:
         subprocess.run(['adb', 'reverse', '--no-rebind', port, port], env=tools, check=True, stdout=sys.stderr)
     try:
-        run([pnpm, 'tauri', 'android', 'dev', '--host', '127.0.0.1', tools['ANDROID_SERIAL']],
+        run([pnpm, 'tauri', 'android', 'dev', '--host', '127.0.0.1'],
             cwd=LAUNCHER, tools=tools, interactive=True)
     finally:
         if not existing:

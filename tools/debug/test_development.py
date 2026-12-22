@@ -83,6 +83,8 @@ class Development(unittest.TestCase):
             with self.assertRaises(sessions.Failure):
                 sessions.select_device(None)
             self.assertEqual(sessions.select_device('two'), 'two')
+            with self.assertRaisesRegex(sessions.Failure, 'one connected device'):
+                sessions.select_device('two', single=True)
             with self.assertRaises(sessions.Failure):
                 sessions.select_device('three')
 
