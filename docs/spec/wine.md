@@ -862,6 +862,11 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 **Rule**: Wine sessions MUST settle recorded guest writes into portable NFC-normalized anchor paths, prioritizing `GameDir` over prefix roots. Short-lived temporaries, untouched writable mappings and system noise MUST be excluded. Directories containing executables or large unwritten assets MUST remain individual file entries rather than directory rules.
 **Verification**: Test
 
+### WINE-SES-17 Automatic postmortem debugger
+
+**Rule**: Wine's automatic postmortem request for the current process MUST NOT launch winedbg. A terminal exception MUST retain its status and available dispatch context for reporting. The WINE-SRC-6 restart MUST still run.
+**Verification**: Test
+
 ## Conformance
 
 ### WINE-TEST-1 Wine's own tests

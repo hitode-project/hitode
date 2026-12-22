@@ -391,7 +391,7 @@ fn m_system() {
     );
 }
 
-// spec: WINE-SRC-6
+// spec: WINE-SRC-6, WINE-SES-17
 #[test]
 fn crashes_from_refused_slack_rerun_with_nop_slack() {
     const TEST: &str = "crashes_from_refused_slack_rerun_with_nop_slack";
@@ -442,6 +442,21 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
         let wake = adv_sync::WakeEvent::new().unwrap();
         let mut session = host.start(&config, wake, &options, |_| Ok(())).unwrap();
         let stop = session.run(Instant::now() + Duration::from_secs(seconds));
+        if arguments != "strict" {
+            let record = session
+                .machine
+                .ext
+                .try_get::<adv_runtime::wine::session::Record>()
+                .expect("terminal exception");
+            assert_eq!(record.code, 0xc0000005);
+            assert!(
+                session
+                    .machine
+                    .ext
+                    .try_get::<adv_runtime::wine::session::Checkpoint>()
+                    .is_some()
+            );
+        }
         (stop, session.processes_spawned)
     };
     let chosen = || std::fs::read_to_string(prefix.join(".hitode-hotpatch")).unwrap_or_default();
@@ -460,12 +475,15 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
     let (stop, processes) = run("strict", 60);
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}");
     assert_eq!(processes, 1);
-    // A crash that read no slack, or only slack its hook patched, goes on
-    // to the AeDebug debugger as before, and chooses nothing.
+    // Other crashes exit with their original status and no debugger process.
     let before = chosen();
     for arguments in ["plain", "accepting"] {
-        let (stop, _) = run(arguments, 10);
-        assert!(!matches!(stop, Stop::Exited(0)), "{arguments}: {stop:?}");
+        let (stop, processes) = run(arguments, 10);
+        assert!(
+            matches!(stop, Stop::Exited(0xc0000005)),
+            "{arguments}: {stop:?}"
+        );
+        assert_eq!(processes, 1);
         assert_eq!(chosen(), before, "{arguments}");
     }
     std::fs::remove_dir_all(&root).unwrap();

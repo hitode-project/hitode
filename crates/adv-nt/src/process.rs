@@ -881,14 +881,17 @@ pub fn create_user_process(env: &mut Env<'_>, args: &[u32]) -> adv_machine::Outc
     if desktop && let Some(&Desktop(start)) = env.ext.try_get::<Desktop>() {
         return start(env, Box::new(refuse));
     }
-    // The unhandled exception filter starts the AeDebug debugger. When the
-    // crash restarts the process (WINE-SRC-6), the filter finds none and the
-    // process ends with its exception code instead.
-    let debugger = text(PARAMS_IMAGE)
+    // Decline Wine's automatic postmortem debugger. Its filter then exits
+    // with the original exception status, including the WINE-SRC-6 retry path.
+    if text(PARAMS_IMAGE)
         .to_ascii_lowercase()
         .ends_with("\\winedbg.exe")
-        && text(PARAMS_COMMAND_LINE).contains(" --auto ");
-    if debugger && crate::hotpatch::would_respawn(env) {
+        && let Some((_, args)) = text(PARAMS_COMMAND_LINE).rsplit_once(" --auto ")
+        && let [pid, event] = args.split_ascii_whitespace().collect::<Vec<_>>().as_slice()
+        && pid.parse::<u32>() == Ok(env.sys.pid)
+        && event.parse::<i32>().is_ok()
+    {
+        crate::exception::postmortem(env);
         return refuse(env);
     }
     creation::create(env, args)

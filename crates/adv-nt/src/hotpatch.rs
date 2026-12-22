@@ -218,11 +218,6 @@ fn refused(env: &mut Env<'_>) -> Vec<String> {
         .collect()
 }
 
-/// Whether a crash of the process now would start a copy of it.
-pub fn would_respawn(env: &mut Env<'_>) -> bool {
-    !refused(env).is_empty()
-}
-
 /// The process is crashing. When slack it read is still untouched, gives
 /// that slack NOP and starts a copy of the process, which runs once the
 /// caller's host request returns. Returns whether it started one.
