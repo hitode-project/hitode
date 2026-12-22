@@ -2,6 +2,7 @@
 //! read by execution or recovery. Floating operations remain until validation.
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
+mod reach;
 pub(in crate::translate::opt) mod slp;
 
 use super::{
@@ -21,6 +22,8 @@ pub(super) struct Resident<'a> {
     pub regions: &'a BTreeMap<RecordId, RecordId>,
     pub frame_guards: &'a std::collections::BTreeSet<RecordId>,
     pub frame_range: Option<(i32, i32)>,
+    /// The entry guard that must keep all other accesses off the frame.
+    pub off_frame: Option<u32>,
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -33,7 +36,7 @@ pub(super) fn run(
     written_frame: &std::collections::BTreeSet<i32>,
     frame_hoist_safe: bool,
     mut resident: Option<&mut Resident<'_>>,
-) {
+) -> bool {
     if let Some(i) = func.entry.iter().position(|s| *s == Source::Eflags) {
         let base = func.blocks[0].params[i];
         for block in &mut func.blocks {
@@ -73,6 +76,15 @@ pub(super) fn run(
     // replaces with the entry's flags.
     while entry_flags(func, demand.as_deref()) {
         settle(func);
+    }
+    // Before hoisting, which relies on it: deferred writes are not in the IR.
+    if let Some(r) = &resident
+        && let Some(guard) = r.off_frame
+        && !entry_register(func, ESP)
+            .zip(r.frame_range)
+            .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
+    {
+        return false;
     }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
     settle(func);
@@ -114,6 +126,9 @@ pub(super) fn run(
     } else {
         None
     };
+    if let Some(id) = resident.as_ref().and_then(|r| r.off_frame) {
+        reach::number_last(func, id);
+    }
     group_stores(func, facts, loads, stores, resident.is_some());
     sse_inputs(func);
     dead(func);
@@ -124,6 +139,14 @@ pub(super) fn run(
         dead(func);
     }
     validations(func);
+    true
+}
+
+/// The parameter that holds a guest register at entry.
+fn entry_register(func: &Func, register: u8) -> Option<Value> {
+    let at = |&s: &Source| s == Source::Reg(register);
+    let i = func.entry.iter().position(at)?;
+    Some(func.blocks[0].params[i])
 }
 
 fn map_op(op: &mut Op, aliases: &[Value]) {
@@ -2461,11 +2484,7 @@ fn apart(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> bool {
 /// A partial store must not change a load that replay from the region would read.
 fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resident<'_>) {
     let defs = definitions(func);
-    let esp = func
-        .entry
-        .iter()
-        .position(|&s| s == Source::Reg(ESP))
-        .map(|i| func.blocks[0].params[i]);
+    let esp = entry_register(func, ESP);
     let mut incoming = vec![std::collections::BTreeSet::new(); func.blocks.len()];
     let mut work: Vec<_> = (1..func.blocks.len()).rev().collect();
     let load = |r: Option<Value>, op: Op| match (r, op) {

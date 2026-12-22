@@ -304,13 +304,37 @@ fn compile(
                 Err(front::Reject::Unsupported(index))
             }
             (None, None) => build(unit, proof.as_ref()).map(|built| {
-                let lowered = back::lower_resident(
-                    &built.func,
-                    &built.assumed,
-                    &built.func.entry,
-                    count_entries,
+                let lower = |built: front::Built| {
+                    let entry = &built.func.entry;
+                    let lowered =
+                        back::lower_resident(&built.func, &built.assumed, entry, count_entries);
+                    ResidentForm { built, lowered }
+                };
+                let form = lower(built);
+                // Which cells a loop holds changes much else, so only the
+                // finished code tells whether waiting pays.
+                let waits = front::build_off_frame(
+                    unit,
+                    proof.as_ref(),
+                    &at,
+                    &|pc| all_checked || checked.contains(&pc),
+                    &|pc| refused.contains(&pc),
+                    &|id| refused_domains.contains(&id),
                 );
-                ResidentForm { built, lowered }
+                let Ok(mut waits) = waits.map(lower) else {
+                    return form;
+                };
+                let saved =
+                    (form.lowered.iteration_words).saturating_sub(waits.lowered.iteration_words);
+                if saved == 0 || waits.built.cuts != form.built.cuts {
+                    return form;
+                }
+                let func = &mut waits.built.func;
+                let guard = front::off_frame_guard(unit.trace.insts[0].pc);
+                if let Some(i) = func.domain_guards.iter().position(|&id| id == guard) {
+                    func.domain_saved_per_iter[i] = saved;
+                }
+                waits
             }),
         };
         match &result {

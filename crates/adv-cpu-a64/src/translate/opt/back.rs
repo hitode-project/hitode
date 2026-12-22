@@ -2022,6 +2022,10 @@ impl<'a> Emitter<'a> {
                 self.asm.b(leave);
             }
             self.asm.bind(refill);
+            if self.func.bounded {
+                self.leave_checkpoint(leave, record);
+                continue;
+            }
             let refund = self.func.records[record.0 as usize].refund;
             self.imm(T, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.emit_all(&[
@@ -2035,15 +2039,19 @@ impl<'a> Emitter<'a> {
             self.asm.emit(str(X, T, RT, runtime::COMPLETED));
             self.imm(COUNT, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.b(resume);
-            self.asm.bind(leave);
-            if self.resident {
-                let exit = self.normal_exit(record, true);
-                self.asm.b(exit);
-            } else {
-                self.asm
-                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
-                self.asm.b(self.cold[record.0 as usize]);
-            }
+            self.leave_checkpoint(leave, record);
+        }
+    }
+
+    fn leave_checkpoint(&mut self, leave: Label, record: RecordId) {
+        self.asm.bind(leave);
+        if self.resident {
+            let exit = self.normal_exit(record, true);
+            self.asm.b(exit);
+        } else {
+            self.asm
+                .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
+            self.asm.b(self.cold[record.0 as usize]);
         }
     }
 

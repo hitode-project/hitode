@@ -50,13 +50,15 @@ pub(crate) enum Reject {
     StaticX87(usize),
     /// A head where observed flags differ between arrivals (A64-FLAG-3).
     Flags(usize),
+    /// An access outside the frame that no entry guard keeps off it.
+    Reach,
 }
 
 impl Reject {
     /// The trace position of the instruction refused, when there is one.
     pub(crate) fn index(&self) -> Option<usize> {
         match *self {
-            Reject::Empty => None,
+            Reject::Empty | Reject::Reach => None,
             Reject::Interpret(i)
             | Reject::Helper(i)
             | Reject::Mmx(i)
@@ -99,6 +101,11 @@ struct State {
 }
 
 type Offsets = [Option<i32>; 8];
+
+/// The entry guard that keeps accesses off the frame of the form at `head`.
+pub(crate) fn off_frame_guard(head: u32) -> u32 {
+    head ^ 0x4652_414d
+}
 
 /// Where a record's region starts, which decides the components it holds.
 #[derive(Clone, Copy)]
@@ -154,6 +161,8 @@ struct Resident<'a> {
     checked: &'a dyn Fn(u32) -> bool,
     refused: &'a dyn Fn(u32) -> bool,
     refused_domain: &'a dyn Fn(u32) -> bool,
+    /// Whether frame writes wait for an exit although other accesses exist.
+    off_frame: bool,
 }
 
 /// Builds a resident form of `unit` (A64-OPT-9).
@@ -177,24 +186,44 @@ pub(crate) fn build_with_domains(
     refused: &dyn Fn(u32) -> bool,
     refused_domain: &dyn Fn(u32) -> bool,
 ) -> Result<Built, Reject> {
+    let resident = Resident {
+        proof,
+        checked,
+        refused,
+        refused_domain,
+        off_frame: false,
+    };
+    build_resident(unit, at, resident)
+}
+
+/// As `build_with_domains`, with frame writes that wait for an exit. An entry
+/// guard keeps the other accesses off the frame. Fails with `Reject::Reach`
+/// where that gains nothing or cannot be told.
+pub(crate) fn build_off_frame(
+    unit: &Unit,
+    proof: Option<&Proof>,
+    at: &CpuState,
+    checked: &dyn Fn(u32) -> bool,
+    refused: &dyn Fn(u32) -> bool,
+    refused_domain: &dyn Fn(u32) -> bool,
+) -> Result<Built, Reject> {
+    let resident = Resident {
+        proof,
+        checked,
+        refused,
+        refused_domain,
+        off_frame: true,
+    };
+    build_resident(unit, at, resident)
+}
+
+fn build_resident(unit: &Unit, at: &CpuState, resident: Resident<'_>) -> Result<Built, Reject> {
     if let Some(i) = unit.trace.insts.iter().position(|inst| inst.spin) {
         return Err(Reject::Unsupported(i));
     }
     let local = Local::default();
-    let facts = proof.map_or(&local as &dyn Facts, |proof| proof);
-    build_form(
-        unit,
-        facts,
-        at,
-        Some(Resident {
-            proof,
-            checked,
-            refused,
-            refused_domain,
-        }),
-        None,
-        false,
-    )
+    let facts = resident.proof.map_or(&local as &dyn Facts, |proof| proof);
+    build_form(unit, facts, at, Some(resident), None, false)
 }
 
 /// Builds the admitted job form.
@@ -592,7 +621,20 @@ fn build_trace(
     } else {
         facts
     };
-    let write_through = !cells.is_empty() && (escaped || !layout_facts.frame_private());
+    let shared = !cells.is_empty() && (escaped || !layout_facts.frame_private());
+    // Where an entry guard keeps the other accesses off the frame, its writes
+    // can wait for an exit.
+    let off_frame = match resident.filter(|r| r.off_frame) {
+        Some(r) => {
+            let id = off_frame_guard(insts[0].pc);
+            if !shared || (r.refused_domain)(id) {
+                return Err(Reject::Reach);
+            }
+            Some(id)
+        }
+        None => None,
+    };
+    let write_through = shared && off_frame.is_none();
     let arrivals = arrivals(unit);
     let mut complete = Vec::new();
     if let Some(accesses) = &accesses {
@@ -851,10 +893,11 @@ fn build_trace(
         frame_reads: &frame_reads,
         frame_guards: &regions.frame_guards,
         frame_range: frame.last().map(|&last| (bias, last + 1)),
+        off_frame,
         plain_sites: &mut plain_sites,
     });
     let frame_hoist_safe = !write_through || (resident.is_some() && frame.last().is_some());
-    passes::run(
+    if !passes::run(
         &mut f.func,
         pass_facts,
         &f.loads,
@@ -862,7 +905,9 @@ fn build_trace(
         &f.written_frame,
         frame_hoist_safe,
         resident.as_mut(),
-    );
+    ) {
+        return Err(Reject::Reach);
+    }
     if let Some(b) = (1..f.func.blocks.len()).find(|&b| {
         f.func.blocks[b]
             .params

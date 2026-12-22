@@ -987,6 +987,9 @@ pub(crate) struct Func {
     pub domain_guards: Vec<u32>,
     /// Marginal host instruction words saved per loop iteration, parallel to `domain_guards`.
     pub domain_saved_per_iter: Vec<u32>,
+    /// Whether an exhausted slice always leaves, so that the entry guards hold
+    /// for a bounded number of instructions.
+    pub bounded: bool,
     /// `Op::Fp` results whose runtime validation is decoupled into explicit
     /// `Op::FpValidate` SSA ops before effect points (A64-OPT-4, A64-OPT-5).
     pub deferred_fp: BTreeSet<Value>,

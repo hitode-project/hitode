@@ -7808,3 +7808,227 @@ fn cortex_fpsr_mask_validation_lowers_and_matches_interpreter() {
         });
     }
 }
+
+/// Loops with frame cells and other accesses that move by constants.
+type Framed = (&'static str, fn(&mut CodeAssembler, CodeLabel));
+const FRAMED: [Framed; 8] = [
+    ("counter in the frame", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("sum in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("pointers in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esp + 16)).unwrap();
+        a.mov(edx, dword_ptr(eax)).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(eax, dword_ptr(esp + 20)).unwrap();
+        a.not(edx).unwrap();
+        a.mov(dword_ptr(eax), edx).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 20), eax).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("an index that runs down", |a, head| {
+        a.mov(ecx, dword_ptr(esp + 8)).unwrap();
+        a.mov(eax, dword_ptr(esi + ecx * 4 - 4)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4 - 4), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.mov(dword_ptr(esp + 8), ecx).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("bytes of a cell", |a, head| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(byte_ptr(esp + 13), al).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.inc(esi).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("rows of four", |a, head| {
+        let mut column = a.create_label();
+        a.mov(ecx, 4).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.add(edi, 3).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("a fixed address read each time", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("two ways to store", |a, head| {
+        let mut other = a.create_label();
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, 1).unwrap();
+        a.jz(other).unwrap();
+        a.inc(dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.add(dword_ptr(esp + 16), eax).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+];
+
+fn framed_memory(m: &mut Memory, count: u32, [from, to]: [u32; 2]) {
+    m.write(DATA, &vector_data(0x4f)).unwrap();
+    for (offset, value) in [(8, count), (12, 0x0102_0304), (16, from), (20, to)] {
+        m.write(FRAME + offset, &value.to_le_bytes()).unwrap();
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn deferred_frame_writes_are_exact_at_every_stop() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let count = 200;
+        let cpu = initial(count);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            framed_memory(m, count, [DATA, OUTPUT]);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert_eq!(native.domain_guards(image.head), 1, "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn deferred_frame_writes_reach_memory_at_a_fault() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for before in [1, 6, 40, 41] {
+            let count = 200;
+            let mut cpu = initial(count);
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            let to = boundary - 4 * before;
+            cpu.regs[7] = to;
+            if name == "an index that runs down" {
+                continue;
+            }
+            let extra = [(SPECIAL, HOST_PAGE)];
+            let context = format!("{name}, {before} before");
+            let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                m.protect(boundary, HOST_PAGE, READ).unwrap();
+                framed_memory(m, count, [DATA, to]);
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+            assert!(
+                matches!(outcome, RunOutcome::WriteFault { .. }),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn accesses_that_meet_the_frame_keep_its_writes_in_order() {
+    // Either pointer starts in the frame or runs into it.
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for distance in [-900i32, -256, -64, -8, 0, 8, 12, 16, 24, 64] {
+            for written in [false, true] {
+                let count = 24;
+                let mut cpu = initial(count);
+                let near = FRAME.wrapping_add_signed(distance);
+                let at = if written {
+                    [DATA, near]
+                } else {
+                    [near, OUTPUT]
+                };
+                [cpu.regs[6], cpu.regs[7]] = at;
+                let context = format!("{name}, {distance} from the frame, written {written}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    framed_memory(m, count, at);
+                });
+                if !trial.try_install_at(cpu) {
+                    continue;
+                }
+                for fuel in [9, 50, 3_000] {
+                    trial.compare(fuel);
+                    trial.same_state();
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn an_array_in_the_frame_reaches_a_cell_after_a_slice() {
+    // One slice cannot bring EDI down to the cell at ESP + 12. The next can.
+    const TOP: u32 = 0x5ff0;
+    let image = Image::loop_body(|a, head, _| {
+        let mut fill = a.create_label();
+        a.lea(edi, dword_ptr(esp + TOP)).unwrap();
+        a.mov(ecx, ebx).unwrap();
+        a.set_label(&mut fill).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.dec(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(fill).unwrap();
+        a.add(dword_ptr(esp + 12), 5).unwrap();
+        a.dec(edx).unwrap();
+        a.jne(head).unwrap();
+    });
+    let mut cpu = initial(1);
+    cpu.regs[0] = 0x5a;
+    cpu.regs[2] = 2;
+    cpu.regs[3] = TOP - 9;
+    let extra = [(STACK + HOST_PAGE as u32, HOST_PAGE)];
+    let mut trial = Trial::new(&image, &cpu, "array in the frame", &extra, |m| {
+        m.map(STACK + HOST_PAGE as u32, HOST_PAGE, READ | WRITE)
+            .unwrap();
+        framed_memory(m, 1, [DATA, OUTPUT]);
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+    trial.same_state();
+}
