@@ -126,6 +126,16 @@ enum OpCode {
     Load(Memory),
     Store(Memory),
     Broadcast(Value),
+    /// What a register that changes holds before the strip.
+    Current(Value),
+    /// The bytes of a vector.
+    Lanes(u128),
+    /// This many bytes over and over, where the read of this iteration is.
+    Before(Stream, u32, u32),
+    /// The bytes of one vector that another selects.
+    Select,
+    /// The last bytes of one vector, then the first of another.
+    Slide(u32),
     BroadcastExactF32(Value),
     ScalarInvariant(Value, bool),
     ScalarConstant(u64),
@@ -584,6 +594,9 @@ impl LoopKernel for Vector {
             if matches!(shape, Shape::Scalar(w) if w < width) {
                 continue;
             }
+            if !values.echoes.is_empty() && shape != Shape::Scalar(width) {
+                break;
+            }
             let mut builder = Builder::new(&values, shape);
             if let Some(allocated) = builder.build(&groups) {
                 let mut inputs: Vec<Value> = builder
@@ -591,6 +604,7 @@ impl LoopKernel for Vector {
                     .iter()
                     .filter_map(|i| match i.op {
                         OpCode::Broadcast(v)
+                        | OpCode::Current(v)
                         | OpCode::BroadcastExactF32(v)
                         | OpCode::ScalarInvariant(v, _) => Some(v),
                         _ => None,
@@ -601,13 +615,14 @@ impl LoopKernel for Vector {
                 }
                 let program = Program {
                     shape,
-                    backwards: loop_.streams.iter().any(|s| s.stride < 0),
+                    backwards: values.backwards(),
                     preheader: allocated.preheader,
                     code: allocated.body,
                     unroll2: allocated.unroll2,
                     epilogue: allocated.epilogue,
                 };
                 let exclusive = paths.guard.as_ref().map(|guard| guard.stream);
+                let echoes = values.echoes.keys().copied().collect();
                 let body: Box<dyn BatchBody> = match (allocated.stored, paths.guard) {
                     (Some(stored), Some(guard)) => Box::new(guarded::Body {
                         program,
@@ -622,6 +637,7 @@ impl LoopKernel for Vector {
                     inputs,
                     arm_pairs: false,
                     exclusive,
+                    echoes,
                     body,
                 });
             }
@@ -654,6 +670,10 @@ struct Values<'a> {
     retained: BTreeMap<Value, Tree<Value>>,
     /// Registers that add up a value from each iteration, left exact too.
     sums: BTreeMap<Value, sums::Sum>,
+    /// What an iteration makes of such a register, with the register.
+    totals: BTreeMap<Value, Value>,
+    /// Reads of what earlier iterations of the strip store.
+    echoes: BTreeMap<Value, sums::Echo>,
     reduction: Option<FpReduction>,
     known: Known,
 }
@@ -690,6 +710,8 @@ impl<'a> Values<'a> {
             stable: BTreeMap::new(),
             retained: BTreeMap::new(),
             sums: BTreeMap::new(),
+            totals: BTreeMap::new(),
+            echoes: BTreeMap::new(),
             reduction: None,
             known: Known::default(),
         };
@@ -754,6 +776,7 @@ impl<'a> Values<'a> {
             } else {
                 let mask = values.unchanged(p, a);
                 if let Some(sum) = values.sum(p, a).filter(|_| func.resident) {
+                    values.totals.extend(sum.totals.iter().map(|&v| (v, p)));
                     values.sums.insert(p, sum);
                 } else if mask != u32::MAX && func.ty(p) == Type::I32 && values.passes(p, a) {
                     if !func.resident {
@@ -886,6 +909,7 @@ impl<'a> Values<'a> {
                 return None;
             }
         }
+        values.find_echoes();
         Some(values)
     }
 
@@ -1099,6 +1123,9 @@ struct Builder<'a> {
     bindings: BTreeMap<Value, Value>,
     conditions: BTreeMap<Value, Mask>,
     masks: BTreeMap<(u32, usize, usize), usize>,
+    /// What each iteration adds to a register, and the register after it.
+    /// Nothing while that is being found.
+    totals: BTreeMap<Value, Option<sums::Running>>,
 }
 
 impl<'a> Builder<'a> {
@@ -1113,6 +1140,7 @@ impl<'a> Builder<'a> {
             bindings: BTreeMap::new(),
             conditions: BTreeMap::new(),
             masks: BTreeMap::new(),
+            totals: BTreeMap::new(),
         }
     }
 
@@ -1131,6 +1159,7 @@ impl<'a> Builder<'a> {
         for group in groups {
             let stream = group[0].1;
             if stream.write()
+                || self.values.echoes(group)
                 || self.shape == Shape::Packed(8)
                     && group
                         .iter()
@@ -1303,7 +1332,10 @@ impl<'a> Builder<'a> {
             }
             self.defer_loads(at);
         }
-        self.allocate()
+        // Before the strip changes them.
+        self.insts
+            .sort_by_key(|inst| !matches!(inst.op, OpCode::Current(_) | OpCode::Before(..)));
+        self.live_code()
     }
 
     /// Moves the loads that nothing before `at` uses after it, unless they
@@ -1460,6 +1492,9 @@ impl<'a> Builder<'a> {
             || self.values.stable.get(&v).is_some_and(|m| mask & !m == 0)
         {
             return Some(self.emit(OpCode::Broadcast(v), vec![]));
+        }
+        if let Some(id) = self.running(v, mask)? {
+            return Some(id);
         }
         if let Some(tree) = self.values.paths.selects.get(&v) {
             return self.choose(tree, mask);
@@ -2340,6 +2375,7 @@ impl<'a> Builder<'a> {
             op,
             OpCode::Constant(_)
                 | OpCode::Broadcast(_)
+                | OpCode::Lanes(_)
                 | OpCode::BroadcastExactF32(_)
                 | OpCode::ScalarInvariant(_, _)
                 | OpCode::ScalarConstant(_)
@@ -2408,6 +2444,29 @@ impl<'a> Builder<'a> {
                     };
                     code.push(Step::Word(fmov_to_v(size, target(), SCALAR)));
                 }
+            }
+            OpCode::Current(value) => code.push(Step::Gp(value, target(), self.shape.arr())),
+            OpCode::Before(stream, iteration, bytes) => {
+                let arr = match bytes {
+                    1 => Arr::B16,
+                    2 => Arr::H8,
+                    4 => Arr::S4,
+                    _ => Arr::D2,
+                };
+                let load = Transfer::Host(vld1r(arr, target(), ADDRESS));
+                code.push(Step::AddressShift(stream, iteration, load));
+            }
+            OpCode::Select => {
+                code.push(Step::Word(vtbl(true, 1, target(), read(0), read(1))));
+            }
+            OpCode::Lanes(all) => {
+                code.push(Step::Imm(all as u64));
+                code.push(Step::Word(fmov_to_v(Size::X, target(), SCALAR)));
+                code.push(Step::Imm((all >> 64) as u64));
+                code.push(Step::Word(vins_general(3, target(), 1, SCALAR)));
+            }
+            OpCode::Slide(bytes) => {
+                code.push(Step::Word(vext(target(), read(0), read(1), bytes)));
             }
             OpCode::Constant(bits) => {
                 if bits == 0 {

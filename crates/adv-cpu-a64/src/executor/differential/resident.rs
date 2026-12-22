@@ -4894,7 +4894,7 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
 }
 
 /// Registers that add up something of each pixel.
-const SUMS: [Keyed; 18] = [
+const SUMS: [Keyed; 26] = [
     ("sum of bytes", 1, 16, |a, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
         a.add(edx, eax).unwrap();
@@ -4974,6 +4974,41 @@ const SUMS: [Keyed; 18] = [
         a.set_label(&mut other).unwrap();
         a.sub(edx, 5).unwrap();
     }),
+    ("stored byte totals", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored word totals", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+        a.mov(word_ptr(edi), dx).unwrap();
+    }),
+    ("stored dword totals", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("stored byte differences", 1, 16, |a, _| {
+        a.sub(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored chain of exclusive or", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("total stored before the addition", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("stored counter", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.add(edx, 7).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("sum of sums", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
     ("sum and last of the stored pixels", 1, 16, |a, skip| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
         a.cmp(al, bl).unwrap();
@@ -5015,6 +5050,171 @@ fn vector_sums_leave_every_bit_exact() {
                 trial.same_state();
                 let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
                 assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Pixels that add to one stored earlier: the bytes from one iteration to the
+/// next, and an iteration that moves up or down.
+type Echoed = (&'static str, u32, fn(&mut CodeAssembler, i32));
+const ECHOES: [Echoed; 15] = [
+    ("bytes one apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes two apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes three apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 3 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes four apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 4 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes eight apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 8 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("exclusive or of bytes", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("words", 2, |a, sign| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.movzx(edx, word_ptr(edi - 2 * sign)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("words three apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(ax, word_ptr(edi - 6 * sign)).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("dwords", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.sub(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("dwords two apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a counter in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two counters in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("in place", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(byte_ptr(edi), al).unwrap();
+    }),
+    ("three columns", 3, |a, sign| {
+        for at in 0..3 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 3 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("four columns", 4, |a, sign| {
+        for at in 0..4 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+];
+
+/// The same with what a strip cannot add up. These stay exact in any form.
+const NOT_SUMS: [Echoed; 5] = [
+    ("average", 1, |a, sign| {
+        a.movzx(eax, byte_ptr(edi - sign)).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("sum of the last two", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two columns of two pixels", 2, |a, sign| {
+        for at in 0..2 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("only some stores", 1, |a, sign| {
+        let mut skip = a.create_label();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.test(al, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.nop().unwrap();
+    }),
+    ("bytes of a dword", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (at, (name, step, body)) in ECHOES.into_iter().chain(NOT_SUMS).enumerate() {
+        let sums = at < ECHOES.len();
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign * step as i32).unwrap();
+                latch(a, head);
+            });
+            let whole = 960 / step;
+            for (count, fuel) in [(whole, 0), (whole + 1, 333), (whole - 5, 77), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[7] += 64;
+                if sign < 0 {
+                    cpu.regs[6] += (count - 1) * step;
+                    cpu.regs[7] += (count - 1) * step;
+                }
+                let context = format!("{name}, sign {sign} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                let compiled =
+                    crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(cpu)));
+                assert!(!sums || !compiled.is_empty(), "{}", trial.context);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(
+                    !sums || count == 3 || counts[3] > 0,
+                    "{}: {counts:?}",
+                    trial.context
+                );
             }
         }
     }
@@ -5430,6 +5630,7 @@ fn vector_signed_bound_in_a_frame_cell() {
 fn vector_declines_a_loop_carried_reduction() {
     let image = Image::loop_body(|a, head, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(ebx, 5).unwrap();
         a.add(ebx, eax).unwrap();
         a.mov(byte_ptr(edi), bl).unwrap();
         a.inc(esi).unwrap();

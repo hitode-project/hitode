@@ -193,6 +193,24 @@ impl Loop {
         })
     }
 
+    /// How many iterations before each of these loads its place is stored to,
+    /// if one group of stores does that for all of them.
+    fn lag(&self, reads: &[(usize, Stream)], writes: &[(usize, Stream)]) -> Option<u32> {
+        let (read, write) = (reads[0].1, writes[0].1);
+        if read.write()
+            || !write.write()
+            || read.stride == 0
+            || reads.len() != writes.len()
+            || (read.stride, read.width, read.addr.origin())
+                != (write.stride, write.width, write.addr.origin())
+        {
+            return None;
+        }
+        let distance = write.addr.offset.wrapping_sub(read.addr.offset) as i32;
+        let lag = distance.checked_div(read.stride)?;
+        (lag > 0 && distance % read.stride == 0).then_some(lag as u32)
+    }
+
     fn groups(&self) -> Vec<Vec<(usize, Stream)>> {
         type BucketKey = (Address, i32, u8, bool);
         type IndexedStream = (usize, Stream);
@@ -662,6 +680,9 @@ pub(super) struct Plan {
     /// Every store to this one's place is on a path that excludes the others
     /// and does not read the place later.
     pub exclusive: Option<Stream>,
+    /// Loads whose place earlier iterations store to, which the body accounts
+    /// for.
+    pub echoes: Vec<Value>,
     pub body: Box<dyn BatchBody>,
 }
 
@@ -694,6 +715,7 @@ pub(super) struct Batch {
 impl Batch {
     pub fn priced(&self) -> bool {
         self.plan.arm_pairs
+            || !self.plan.echoes.is_empty()
             || self.plan.body.priced()
             || self.loop_.trip.sign
             || self.loop_.streams.iter().any(|s| s.stride == 0)
@@ -759,6 +781,11 @@ impl Batch {
                 } else {
                     (group, other)
                 };
+                // One store each, a whole number of iterations away.
+                let echo = |&(_, s): &(usize, Stream)| matches!(s.access, Access::Load(v) if plan.echoes.contains(&v));
+                if reads.iter().all(echo) && loop_.lag(reads, writes).is_some() {
+                    continue;
+                }
                 let in_place = plan.arm_pairs
                     && !reads[0].1.write()
                     && reads[0].1.stride != 0

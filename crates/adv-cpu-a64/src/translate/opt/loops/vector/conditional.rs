@@ -362,6 +362,8 @@ pub(super) fn recognize(
         stable,
         retained: BTreeMap::new(),
         sums: BTreeMap::new(),
+        totals: BTreeMap::new(),
+        echoes: BTreeMap::new(),
         reduction: None,
     };
     let shape = Shape::Packed(8);
@@ -484,6 +486,7 @@ pub(super) fn recognize(
         inputs,
         arm_pairs: true,
         exclusive: Some(first),
+        echoes: Vec::new(),
         body: Box::new(Cases {
             tests,
             dispatch,
