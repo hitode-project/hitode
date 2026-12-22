@@ -136,7 +136,7 @@ The launcher keeps up to ten validated, title-free failure reports in local stor
 
 ### REPORT-SAVE-1 Saved file
 
-**Rule**: The launcher MUST save a report to the user's download folder as `adv-report-YYYY-MM-DD.json`, adding `-N` when that name exists. Saving MUST NOT overwrite an existing file.
+**Rule**: The launcher MUST save reports in the user's download folder or, on iOS, in `Documents/Reports` visible in Files. It MUST use `adv-report-YYYY-MM-DD.json`, adding `-N` when that name exists. Saving MUST NOT overwrite an existing file.
 **Applies to**: Launcher
 **Verification**: Review — `save_report` opens files with `create_new`, and no test covers the download folder.
 
@@ -151,7 +151,7 @@ On Android and iOS, the launcher MUST open the issue URL in a browser rather tha
 
 ### REPORT-SAVE-3 Mobile sharing
 
-**Rule**: The launcher MUST let the user open the system share sheet for a saved report. Only a validated report file in the download directory MUST be passed to the sheet.
+**Rule**: The launcher MUST let the user open the system share sheet for a saved report. Only a validated report file in the directory specified by REPORT-SAVE-1 MUST be passed to the sheet.
 **Applies to**: Android, iOS
 **Verification**: Review — the platform share sheet requires the mobile app.
 

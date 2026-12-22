@@ -172,6 +172,9 @@ export abstract class ReportDelivery {
   deliveryError = $state("");
   attachReport = $state(false);
   savedPath = $state("");
+  get savedLocation(): string {
+    return device.platform === "ios" ? `Hitode/Reports/${this.savedPath.split("/").pop()}` : this.savedPath;
+  }
   savedJson = $state("");
   copied = $state(false);
   sharing = $state(false);

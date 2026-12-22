@@ -11,8 +11,8 @@
 
   let { gameId }: { gameId: string } = $props();
   const game = $derived(library.get(gameId));
-  const summary = $derived(runs.summaryOf(gameId));
   const entry = $derived(failures.entries.find((item) => item.id === gameId));
+  const summary = $derived(runs.summaryOf(gameId) ?? entry?.report);
 </script>
 
 <div class="failure">

@@ -118,11 +118,20 @@ fn date(days: i64) -> (i64, u32, u32) {
     (yoe + era * 400 + i64::from(month <= 2), month, day)
 }
 
-/// Writes the report to the downloads folder as `adv-report-DATE[-N].json`.
+fn report_directory<R: Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    #[cfg(target_os = "ios")]
+    let dir = app.path().document_dir().map(|dir| dir.join("Reports"));
+    #[cfg(not(target_os = "ios"))]
+    let dir = app.path().download_dir();
+    dir.map_err(|e| e.to_string())
+}
+
+/// Writes the report as `adv-report-DATE[-N].json`.
 #[tauri::command]
 pub fn save_report<R: Runtime>(app: AppHandle<R>, report: Report) -> Result<PathBuf, String> {
     let json = adv_report::to_json(&report)?;
-    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let dir = report_directory(&app)?;
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -158,7 +167,7 @@ pub fn save_report<R: Runtime>(app: AppHandle<R>, report: Report) -> Result<Path
 pub async fn share_report(app: AppHandle, path: PathBuf) -> Result<(), String> {
     use tauri_plugin_storage::StorageExt;
 
-    let directory = app.path().download_dir().map_err(|e| e.to_string())?;
+    let directory = report_directory(&app)?;
     let name = path
         .file_name()
         .and_then(|name| name.to_str())

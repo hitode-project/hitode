@@ -34,11 +34,11 @@
     <button class="quiet" onclick={() => void delivery.copy()}>{t(delivery.copied ? "已复制" : "复制报告")}</button>
   </details>
   <div class="links">
-    <button class="quiet" disabled={busy} onclick={() => void deliver(false)}><Icon name="file" />{t(device.touch ? "分享报告" : "导出报告")}</button>
-    <button class="quiet" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />{t("打开问题页")}</button>
+    <button class="secondary" disabled={busy} onclick={() => void deliver(false)}><Icon name="file" />{t("导出报告")}</button>
+    <button class="secondary" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />{t("打开问题页")}</button>
   </div>
   <div role="status">
-    {#if delivery.savedPath}<p>{delivery.savedPath}</p>{/if}
+    {#if delivery.savedPath}<p>{delivery.savedLocation}</p>{/if}
     {#if delivery.attachReport}<p>{t(delivery.copied ? "已复制报告内容，可直接粘贴到问题中或附上此文件" : "把文件附到问题中")}</p>{/if}
     {#if delivery.deliveryError}<p>{delivery.deliveryError}</p>{/if}
     {#if delivery.shareError}<p>{t("未能分享报告，请重试。")}</p>{/if}
@@ -51,6 +51,6 @@
   summary { cursor: pointer; padding: 15px 0; }
   pre { background: var(--field); padding: 12px; font-size: 12px; line-height: 1.5; max-height: 34vh; overflow: auto; border-radius: 10px; user-select: text; }
   p { margin: 6px 0; font-size: 12px; color: var(--fg2); line-height: 1.6; user-select: text; }
-  .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; }
-  .links button { display: flex; align-items: center; justify-content: center; gap: 7px; min-height: 44px; flex: 1; color: var(--accent); }
+  .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 16px; }
+  .links button { min-height: 44px; flex: 1 0 auto; padding: 0 10px; border: 1px solid var(--line); }
 </style>
