@@ -8,8 +8,8 @@ export function playback(gameId: string, exe?: string) {
   const audio = resolveGameAudio(setup, { volume: prefs.volume, muted: prefs.muted });
   const fontFamilies = fontReplacements(values, setup.fontMap);
   return {
-    tuning: debugging.enabled || Object.keys(prefs.tuning).length
-      ? { ...prefs.tuning, debug: debugging.enabled } : undefined,
+    tuning: debugging.enabled || debugging.damage || Object.keys(prefs.tuning).length
+      ? { ...prefs.tuning, debug: debugging.enabled, damage_overlay: debugging.damage } : undefined,
     scale: values.scale, customAspect: values.customAspect, customZoom: values.customZoom,
     volume: audio.volume, muted: audio.muted,
     toggle: values.ff === "toggle", pauseInBackground: prefs.pauseInBackground,

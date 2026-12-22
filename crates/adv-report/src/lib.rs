@@ -262,6 +262,7 @@ pub struct Tuning {
     pub no_audio: bool,
     pub codec: Codec,
     pub debug: bool,
+    pub damage_overlay: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

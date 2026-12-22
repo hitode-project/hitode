@@ -141,7 +141,7 @@ function load(): Prefs {
 }
 
 // A local debugger grants control of the game. Do not persist the opt-in.
-export const debugging = $state({ enabled: false });
+export const debugging = $state({ enabled: false, damage: false });
 export const prefs = $state<Prefs>(load());
 
 export const appearance = {

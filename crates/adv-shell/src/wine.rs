@@ -592,6 +592,9 @@ pub(super) fn run_execution(
         .display
         .take()
         .map(|mut startup| {
+            if options.tuning.is_some_and(|t| t.damage_overlay) {
+                startup.debug_settings().damage(true);
+            }
             if display_timings_requested(options) {
                 startup.set_timings(true);
             }

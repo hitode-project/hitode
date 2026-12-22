@@ -49,7 +49,7 @@ export interface Tuning {
   codec?: "native" | "guest" | "verify";
 }
 export interface ReportSettings {
-  tuning?: Tuning & { debug?: boolean };
+  tuning?: Tuning & { debug?: boolean; damage_overlay?: boolean };
   upscaler?: Upscaler;
   scaling?: Scaling;
   fast_forward?: FastForward;
