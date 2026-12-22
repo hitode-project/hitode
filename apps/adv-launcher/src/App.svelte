@@ -43,6 +43,7 @@
   import GalleryLibrary from "./pages/GalleryLibrary.svelte";
   import CoverManager from "./components/CoverManager.svelte";
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
+  import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
@@ -79,7 +80,7 @@
 
   const route = $derived(nav.route);
   /** Screens drawn without the library sidebar. */
-  const fullscreen = $derived(route.name === "launch" || route.name === "report");
+  const fullscreen = $derived(route.name === "failure" || route.name === "launch" || route.name === "report");
   /**
    * Flows that keep the phone screens on touch at any width, so resizing the
    * window mid-flow restyles them instead of starting them over.
@@ -218,6 +219,8 @@
         {#if phonePage}<PhoneGameSettings gameId={route.gameId} />{:else}<GameSettings gameId={route.gameId} />{/if}
       {:else if route.name === "launch"}
         {#if phonePage}<PhoneLaunch gameId={route.gameId} />{:else}<Launch gameId={route.gameId} />{/if}
+      {:else if route.name === "failure"}
+        <Failure gameId={route.gameId} />
       {:else if route.name === "report"}
         {#if phonePage}<PhoneReport gameId={route.gameId} />{:else}<Report gameId={route.gameId} />{/if}
       {/if}

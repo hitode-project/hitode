@@ -61,7 +61,7 @@ export interface ReportContext {
 const OS_NAMES: Record<string, string> = { windows: "Windows", macos: "macOS", linux: "Linux", android: "Android", ios: "iOS" };
 const NOT_RUN = "未运行过";
 
-function failureLabel(summary: RunSummary | null | undefined): string {
+export function failureLabel(summary: { failure?: ReportFailure | null } | null | undefined): string {
   if (!summary) return t(NOT_RUN);
   const f = summary.failure;
   if (!f) return t("没有记录到失败");
@@ -127,7 +127,7 @@ export async function loadReportContext(
       };
   const base = await call<ReportBase>(
     "report_base",
-    { exe: `${game.path}/${game.exe}`, codepage: game.codepage, settings, graphics: summary?.graphics ?? null },
+    { exe: `${game.path}/${game.exe}`, codepage: game.codepage, settings, graphics: summary?.graphics ?? null, failed: !!summary?.failure },
     fakeReportBase(game, phone),
   );
   base.platform.settings = settings;
@@ -166,122 +166,19 @@ export interface ReportRow {
   removed: boolean;
 }
 
-export class ReportForm {
+export abstract class ReportDelivery {
+  abstract readonly report: Report | null;
   view = $state<ReportView>("form");
-  situation = $state<Situation>("no_start");
-  edition = $state("");
   deliveryError = $state("");
   attachReport = $state(false);
-  issues = $state<Partial<Record<PerfIssue, boolean>>>({});
-  note = $state("");
-  off = $state<Record<Optional, boolean>>({ title: false, failure: false, perf: false, gaps: false, note: false });
-  rawOpen = $state(false);
   savedPath = $state("");
   savedJson = $state("");
   copied = $state(false);
   sharing = $state(false);
   shareError = $state(false);
-  /** Null while loading. */
-  context = $state<ReportContext | null>(null);
-  /** Why the context could not be loaded (e.g. the main program is gone). */
-  loadError = $state("");
-
-  #ctx = (): ReportContext | null => this.context;
-
-  /** Create during component initialisation: loads the context of the game `game()` returns. */
-  constructor(
-    game: () => Game | undefined,
-    summary: () => RunSummary | null | undefined,
-    phone: boolean,
-    isRunning: () => boolean = () => false,
-  ) {
-    $effect(() => {
-      const g = game();
-      const s = summary();
-      const running = isRunning();
-      this.context = null;
-      this.loadError = "";
-      if (!g) return;
-      let live = true;
-      loadReportContext(g, s, phone, running).then(
-        (ctx) => {
-          if (live) {
-            this.context = ctx;
-            this.edition = ctx.title?.edition ?? "";
-            const frames = ctx.timeline?.frames ?? 0;
-            if (ctx.failure) this.situation = frames === 0 ? "no_start" : "crash";
-            else if (ctx.run?.stop === "user_force_close" || ctx.hang?.exec_thread_responsive === false)
-              this.situation = "freeze";
-          }
-        },
-        (error: unknown) => {
-          if (live) this.loadError = String(error);
-        },
-      );
-      return () => {
-        live = false;
-      };
-    });
-  }
-
-  readonly isPerf = $derived(this.situation === "stutter");
-  readonly hasFail = $derived(["no_start", "freeze", "crash"].includes(this.situation));
-  readonly trimmed = $derived(this.note.trim());
   readonly sending = $derived(this.view === "sending");
-
-  readonly rows = $derived.by((): ReportRow[] => {
-    const ctx = this.#ctx();
-    if (!ctx) return [];
-    const list: Omit<ReportRow, "removed">[] = [
-      { id: "exe", label: t("程序指纹"), value: ctx.exeLabel, locked: true },
-      { id: "ver", label: t("版本"), value: ctx.versionLabel, locked: true },
-      { id: "plat", label: t("平台"), value: ctx.platformLabel, locked: true },
-      { id: "cp", label: t("编码"), value: ctx.codepageLabel, locked: true },
-    ];
-    if (ctx.title) list.push({ id: "title", label: t("作品与版本"), value: ctx.title.name, txt: true, locked: false, optional: "title" });
-    // Keep observed failures and performance regardless of which symptom tile the player picks.
-    if (ctx.failure || this.hasFail)
-      list.push({ id: "fail", label: t("失败信息"), value: ctx.failureLabel, locked: this.situation === "no_start", optional: "failure" });
-    if (ctx.perf || this.isPerf) list.push({ id: "perf", label: t("性能"), value: ctx.perfLabel, locked: false, optional: "perf" });
-    // Gaps the game survived matter in every situation.
-    if (ctx.apiGaps) list.push({ id: "gaps", label: t("未实现接口"), value: gapsLabel(ctx.apiGaps), locked: false, optional: "gaps" });
-    if (this.trimmed) list.push({ id: "note", label: t("备注"), value: this.trimmed, txt: true, locked: false, optional: "note" });
-    return list.map((r) => ({ ...r, removed: !r.locked && r.optional !== undefined && this.off[r.optional] }));
-  });
-
-  readonly report = $derived.by((): Report | null => {
-    const ctx = this.#ctx();
-    if (!ctx) return null;
-    const { situation, trimmed, off } = this;
-    const keepFailure = situation === "no_start" || !off.failure;
-    return buildReport(ctx.base, {
-      situation,
-      title: ctx.title ? { ...ctx.title, edition: this.edition.trim() } : null,
-      keepTitle: !off.title,
-      run: ctx.run,
-      timeline: ctx.timeline,
-      perfIssues: PERF_ISSUES.filter((k) => this.issues[k]),
-      note: trimmed && !off.note ? trimmed : null,
-      failure: keepFailure ? ctx.failure : null,
-      hang: ctx.hang,
-      diagnostics: ctx.diagnostics,
-      perf: !off.perf ? ctx.perf : null,
-      apiGaps: off.gaps ? null : ctx.apiGaps,
-    });
-  });
-
-  readonly raw = $derived(this.report ? JSON.stringify(this.report, null, 2) : "");
-
-  toggleIssue(key: PerfIssue): void {
-    this.issues[key] = !this.issues[key];
-  }
-
-  async submit(): Promise<void> {
-    const report = this.report;
-    if (!report || this.sending) return;
-    this.view = "sending";
-    // There is no report service yet: only the browser preview offers sending.
-    this.view = await fakeSubmit(report);
+  get raw(): string {
+    return this.report ? JSON.stringify(this.report, null, 2) : "";
   }
 
   async openIssue(): Promise<void> {
@@ -319,6 +216,7 @@ export class ReportForm {
       this.view = "saved";
       return true;
     } catch (error) {
+      this.deliveryError = t("未能保存报告");
       console.error("save_report failed", error);
       return false;
     }
@@ -365,4 +263,115 @@ export class ReportForm {
       this.sharing = false;
     }
   }
+}
+
+export class ReportForm extends ReportDelivery {
+  situation = $state<Situation>("no_start");
+  edition = $state("");
+  issues = $state<Partial<Record<PerfIssue, boolean>>>({});
+  note = $state("");
+  off = $state<Record<Optional, boolean>>({ title: false, failure: false, perf: false, gaps: false, note: false });
+  rawOpen = $state(false);
+  /** Null while loading. */
+  context = $state<ReportContext | null>(null);
+  /** Why the context could not be loaded (e.g. the main program is gone). */
+  loadError = $state("");
+
+  #ctx = (): ReportContext | null => this.context;
+
+  /** Create during component initialisation: loads the context of the game `game()` returns. */
+  constructor(
+    game: () => Game | undefined,
+    summary: () => RunSummary | null | undefined,
+    phone: boolean,
+    isRunning: () => boolean = () => false,
+  ) {
+    super();
+    $effect(() => {
+      const g = game();
+      const s = summary();
+      const running = isRunning();
+      this.context = null;
+      this.loadError = "";
+      if (!g) return;
+      let live = true;
+      loadReportContext(g, s, phone, running).then(
+        (ctx) => {
+          if (live) {
+            this.context = ctx;
+            this.edition = ctx.title?.edition ?? "";
+            const frames = ctx.timeline?.frames ?? 0;
+            if (ctx.failure) this.situation = frames === 0 ? "no_start" : "crash";
+            else if (ctx.run?.stop === "user_force_close" || ctx.hang?.exec_thread_responsive === false)
+              this.situation = "freeze";
+          }
+        },
+        (error: unknown) => {
+          if (live) this.loadError = String(error);
+        },
+      );
+      return () => {
+        live = false;
+      };
+    });
+  }
+
+  readonly isPerf = $derived(this.situation === "stutter");
+  readonly hasFail = $derived(["no_start", "freeze", "crash"].includes(this.situation));
+  readonly trimmed = $derived(this.note.trim());
+
+  readonly rows = $derived.by((): ReportRow[] => {
+    const ctx = this.#ctx();
+    if (!ctx) return [];
+    const list: Omit<ReportRow, "removed">[] = [
+      { id: "exe", label: t("程序指纹"), value: ctx.exeLabel, locked: true },
+      { id: "ver", label: t("版本"), value: ctx.versionLabel, locked: true },
+      { id: "plat", label: t("平台"), value: ctx.platformLabel, locked: true },
+      { id: "cp", label: t("编码"), value: ctx.codepageLabel, locked: true },
+    ];
+    if (ctx.title) list.push({ id: "title", label: t("作品与版本"), value: ctx.title.name, txt: true, locked: false, optional: "title" });
+    // Keep observed failures and performance regardless of which symptom tile the player picks.
+    if (ctx.failure || this.hasFail)
+      list.push({ id: "fail", label: t("失败信息"), value: ctx.failureLabel, locked: this.situation === "no_start", optional: "failure" });
+    if (ctx.perf || this.isPerf) list.push({ id: "perf", label: t("性能"), value: ctx.perfLabel, locked: false, optional: "perf" });
+    // Gaps the game survived matter in every situation.
+    if (ctx.apiGaps) list.push({ id: "gaps", label: t("未实现接口"), value: gapsLabel(ctx.apiGaps), locked: false, optional: "gaps" });
+    if (this.trimmed) list.push({ id: "note", label: t("备注"), value: this.trimmed, txt: true, locked: false, optional: "note" });
+    return list.map((r) => ({ ...r, removed: !r.locked && r.optional !== undefined && this.off[r.optional] }));
+  });
+
+  readonly report = $derived.by((): Report | null => {
+    const ctx = this.#ctx();
+    if (!ctx) return null;
+    const { situation, trimmed, off } = this;
+    const keepFailure = situation === "no_start" || !off.failure;
+    return buildReport(ctx.base, {
+      situation,
+      title: ctx.title ? { ...ctx.title, edition: this.edition.trim() } : null,
+      keepTitle: !off.title,
+      run: ctx.run,
+      timeline: ctx.timeline,
+      perfIssues: PERF_ISSUES.filter((k) => this.issues[k]),
+      note: trimmed && !off.note ? trimmed : null,
+      failure: keepFailure ? ctx.failure : null,
+      hang: ctx.hang,
+      diagnostics: ctx.diagnostics,
+      perf: !off.perf ? ctx.perf : null,
+      apiGaps: off.gaps ? null : ctx.apiGaps,
+    });
+  });
+
+
+  toggleIssue(key: PerfIssue): void {
+    this.issues[key] = !this.issues[key];
+  }
+
+  async submit(): Promise<void> {
+    const report = this.report;
+    if (!report || this.sending) return;
+    this.view = "sending";
+    // There is no report service yet: only the browser preview offers sending.
+    this.view = await fakeSubmit(report);
+  }
+
 }

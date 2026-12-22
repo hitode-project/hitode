@@ -2,6 +2,8 @@ import { t } from "./i18n.svelte";
 import { tick, untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
+import { captureFailure } from "./failures.svelte";
+import { failedRun } from "./report";
 import { device } from "./device.svelte";
 import {
   importRuntimeComponent,
@@ -191,6 +193,7 @@ class Runs {
     const exe = this.#pendingExe[gameId];
     delete this.#pendingExe[gameId];
     const started = startGame(gameId, exe).then(() => {
+      if (this.#starting[gameId] !== started) return;
       this.running = gameId;
       pauser.reset();
     });
@@ -248,6 +251,7 @@ class Runs {
 
   #finished(event: GameFinished): void {
     const id = event.gameId;
+    delete this.#starting[id];
     if ("missingFonts" in event) saveMissingFonts(id, event.missingFonts ?? []);
     const here = nav.route.name === "game" || nav.route.name === "launch";
     const showing = here && "gameId" in nav.route && nav.route.gameId === id;
@@ -266,6 +270,13 @@ class Runs {
       if (!script.shown) return;
     }
     const game = library.get(id);
+    if (game && !script && !game.setup && failedRun(event.summary, stopped)) {
+      void captureFailure(game, event.summary);
+      if (event.summary.failure?.kind !== "missing_dll") {
+        if (showing) nav.replace({ name: "failure", gameId: id });
+        return;
+      }
+    }
     if ("error" in event && !stopped) {
       this.errors[id] = event.error;
       if (showing) nav.replace({ name: "launch", gameId: id });
@@ -532,7 +543,7 @@ export class LaunchFlow {
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
-        if (this.#alive && this.view === "prepare" && !runs.stopping[id]) nav.replace({ name: "game", gameId: id });
+        if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) nav.replace({ name: "game", gameId: id });
       },
       (error: unknown) => {
         if (!this.#alive || this.view !== "prepare") return;

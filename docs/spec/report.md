@@ -91,7 +91,7 @@ Performance data may also include long-frame counts (`>= 50 ms`, `>= 250 ms`), C
 **Rule**: Reports MAY include bounded path-free `hang` and `diagnostics` blocks without message bodies or guest text. Reports opened during play MUST capture a live snapshot from the running session. If the execution thread misses its timeout, the snapshot MUST record `exec_thread_responsive: false`.
 **Verification**: Test
 
-The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, force-closes, and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
+The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, terminal failures, force-closes and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
 
 ### REPORT-SITE-1 Crash sites
 
@@ -126,6 +126,13 @@ Choices are `off|anime4k|cunny|artcnn|k7` for upscaling, `fit|integer|stretch|cu
 Symptoms are `no_start`, `freeze`, `crash`, `stutter`, `graphics`, `sound_video`, `input`, `save`, `heat`, and `other`.
 
 ## Saving
+
+### REPORT-SAVE-4 Game failures
+
+**Rule**: A terminal game failure MUST offer a local report and an editable issue draft without relaunching the game. A user-requested stop MUST NOT trigger failure recovery.
+**Verification**: Test
+
+The launcher keeps up to ten validated, title-free failure reports in local storage. A later successful run does not replace them. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
 ### REPORT-SAVE-1 Saved file
 

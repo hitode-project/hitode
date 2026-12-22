@@ -196,6 +196,12 @@ export interface ReportInput {
   apiGaps: ReportApiGaps | null;
   timeline: ReportTimeline | null;
 }
+/** A completed run can carry a failure even when Wine returned an exit status. */
+export function failedRun(summary: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
+  const stop = summary.run?.stop;
+  return !stopped && stop !== "user_close" && stop !== "user_force_close" && stop !== "live_snapshot" && !!summary.failure;
+}
+
 export function situationOutcome(situation: Situation): Outcome {
   if (situation === "ok") return "ok";
   return ["no_start", "freeze", "crash"].includes(situation) ? "failed" : "issues";

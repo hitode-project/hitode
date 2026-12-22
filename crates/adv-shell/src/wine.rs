@@ -1811,6 +1811,7 @@ fn build_run_summary(
         .map(|at| at.duration_since(session.milestones.started).as_millis() as u64);
     let frames = metrics.performance.run_frames;
     let should_capture_hang = is_live_snapshot
+        || failure.is_some()
         || user_force_closed
         || (frames == 0 && ended >= 5_000)
         || last_frame.is_some_and(|lf| ended.saturating_sub(lf) >= 5_000);

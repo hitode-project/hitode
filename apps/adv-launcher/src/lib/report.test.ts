@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import { failedRun, buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -109,4 +109,13 @@ test("issue URL keeps reports through 8000 encoded characters, compacts when nee
   const preview = new URL(shortened.url).searchParams.get("body")!;
   assert.ok(preview.includes("𠮷…"));
   assert.ok(!preview.includes("�"));
+});
+
+// spec: REPORT-FAIL-3, REPORT-SAVE-4
+test("a Wine exit with a terminal failure opens recovery unless the player stopped it", () => {
+  const summary = { failure: input.failure, run: { jit: true, stop: "guest_exit" as const, processes: 1, exit_code: "0xc0000005" } };
+  assert.equal(failedRun(summary, false), true);
+  assert.equal(failedRun(summary, true), false);
+  assert.equal(failedRun({ ...summary, failure: null }, false), false);
+  assert.equal(failedRun({ ...summary, run: { ...summary.run, stop: "user_force_close" } }, false), false);
 });

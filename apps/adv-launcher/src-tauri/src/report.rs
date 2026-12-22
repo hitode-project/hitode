@@ -37,12 +37,26 @@ pub async fn report_base<R: Runtime>(
     codepage: u32,
     settings: Settings,
     graphics: Option<Graphics>,
+    failed: Option<bool>,
 ) -> Result<ReportBase, String> {
     let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let game = Game::identify(&exe, codepage).map_err(|e| format!("{}: {e}", exe.display()))?;
         let graphics = match graphics {
             Some(graphics) => graphics,
+            // Do not reopen the GPU that may have just failed to initialize.
+            None if failed == Some(true) => Graphics {
+                api: if cfg!(target_vendor = "apple") {
+                    GraphicsApi::Metal
+                } else {
+                    GraphicsApi::Vulkan
+                },
+                name: "unknown".into(),
+                vendor: "unknown".into(),
+                device: "unknown".into(),
+                driver: "unknown".into(),
+                tier: "unknown".into(),
+            },
             None => {
                 let (device, _queue) =
                     adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions::default())
