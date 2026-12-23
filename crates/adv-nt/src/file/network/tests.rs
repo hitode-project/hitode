@@ -285,6 +285,48 @@ fn local_deletes_replacements_and_renames_outlive_a_refresh() {
     );
 }
 
+// spec: HOST-NET-10
+#[test]
+fn a_local_file_remembers_the_version_it_was_made_from() {
+    let f = Fixture::new("taken");
+    for path in ["cut", "replaced", "streamed", "deleted"] {
+        f.put(path, 5, pattern(1, 100));
+    }
+    std::fs::create_dir_all(f.dir.join("game")).unwrap();
+    f.put("own", 5, pattern(1, 100));
+    std::fs::write(f.path("own"), b"mine").unwrap();
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    store.cut(&store.of_path(&f.path("cut")).unwrap()).unwrap();
+    std::fs::write(f.path("new"), b"local").unwrap();
+    std::fs::rename(f.path("new"), f.path("replaced")).unwrap();
+    std::fs::remove_file(f.path("deleted")).unwrap();
+    let version = |modified| {
+        Some(Version {
+            size: 100,
+            modified,
+            tag: String::new(),
+        })
+    };
+    let expected = |streamed| {
+        Taken::from([
+            ("cut".into(), version(5)),
+            ("deleted".into(), version(5)),
+            ("own".into(), None),
+            ("replaced".into(), version(5)),
+            ("streamed".into(), version(streamed)),
+        ])
+    };
+    assert_eq!(store.taken(), expected(5));
+    for path in ["cut", "replaced", "streamed", "deleted", "own"] {
+        f.put(path, 9, pattern(2, 100));
+    }
+    store.update(&f.listing()).unwrap();
+    assert_eq!(store.taken(), expected(9));
+    drop(store);
+    assert_eq!(f.open(u64::MAX).taken(), expected(9));
+}
+
 // spec: HOST-NET-4
 #[test]
 fn an_unreachable_server_delays_a_read_and_a_changed_one_never_mixes() {
@@ -656,7 +698,7 @@ fn a_damaged_manifest_and_lost_blocks_are_fetched_again() {
     let store = f.open(u64::MAX);
     assert_eq!(f.read(&store, "a.pak", 0, MB), data);
     drop(store);
-    std::fs::write(f.dir.join("manifest"), b"HTNETF02\0\x01").unwrap();
+    std::fs::write(f.dir.join("manifest"), b"HTNETF03\0\x01").unwrap();
     let store = f.open(u64::MAX);
     assert!(store.is_empty());
     store.update(&f.listing()).unwrap();

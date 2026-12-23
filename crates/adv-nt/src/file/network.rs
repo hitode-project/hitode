@@ -27,7 +27,7 @@
 //! read.
 pub(crate) mod guest;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -61,7 +61,7 @@ const OPEN_FILES: usize = 64;
 const OPEN_DELETED: usize = 512;
 /// What file systems allocate at least.
 const PAGE: u64 = 4096;
-const MAGIC: &[u8; 8] = b"HTNETF02";
+const MAGIC: &[u8; 8] = b"HTNETF03";
 const TAG: &CStr = c"user.hitode.network";
 
 /// What identifies one state of a file on the server.
@@ -73,6 +73,9 @@ pub struct Version {
     /// The server's entity tag, or empty.
     pub tag: String,
 }
+
+/// Server paths with the version last taken from there, if known.
+pub type Taken = BTreeMap<String, Option<Version>>;
 
 /// One entry of a server listing; `path` is relative, with `/` separators.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,7 +413,7 @@ struct Shared {
     unsaved: AtomicU64,
     clock: AtomicU32,
     /// Server paths that this device no longer takes from the server.
-    detached: Mutex<BTreeSet<String>>,
+    detached: Mutex<Taken>,
     files: RwLock<Files>,
     queue: Mutex<Queue>,
     /// Signals workers that jobs arrived.
@@ -1131,7 +1134,7 @@ impl Shared {
                     return Ok(false);
                 }
                 None => {
-                    lock(&self.detached).insert(file.remote.clone());
+                    lock(&self.detached).insert(file.remote.clone(), None);
                     return Ok(false);
                 }
             }
@@ -1164,7 +1167,7 @@ impl Shared {
                 untag(&found)?;
             }
         }
-        lock(&self.detached).insert(file.remote.clone());
+        lock(&self.detached).insert(file.remote.clone(), Some(file.version.clone()));
         Ok(None)
     }
 
@@ -1226,12 +1229,21 @@ impl Shared {
             bytes.extend((text.len() as u32).to_le_bytes());
             bytes.extend(text.as_bytes());
         };
+        let version = |bytes: &mut Vec<u8>, version: &Version| {
+            bytes.extend(version.size.to_le_bytes());
+            bytes.extend(version.modified.to_le_bytes());
+            text(bytes, &version.tag);
+        };
         let updating = u8::from(self.updating.load(Ordering::Acquire));
         bytes.push(updating | u8::from(self.keep.load(Ordering::Acquire)) << 1);
         let detached = lock(&self.detached).clone();
         bytes.extend((detached.len() as u32).to_le_bytes());
-        for path in &detached {
+        for (path, taken) in &detached {
             text(&mut bytes, path);
+            bytes.push(u8::from(taken.is_some()));
+            if let Some(taken) = taken {
+                version(&mut bytes, taken);
+            }
         }
         bytes.extend((files.len() as u32).to_le_bytes());
         for file in files {
@@ -1249,9 +1261,7 @@ impl Shared {
             text(&mut bytes, &file.remote);
             let path = lock(&file.path).clone();
             text(&mut bytes, path.to_str().ok_or(io::ErrorKind::InvalidData)?);
-            bytes.extend(file.version.size.to_le_bytes());
-            bytes.extend(file.version.modified.to_le_bytes());
-            text(&mut bytes, &file.version.tag);
+            version(&mut bytes, &file.version);
             for word in present {
                 bytes.extend(word.to_le_bytes());
             }
@@ -1364,13 +1374,20 @@ impl Reader<'_> {
         self.0 = rest;
         String::from_utf8(text.to_vec()).map_err(|_| io::ErrorKind::InvalidData.into())
     }
+    fn version(&mut self) -> io::Result<Version> {
+        Ok(Version {
+            size: self.long()?,
+            modified: self.long()?,
+            tag: self.text()?,
+        })
+    }
 }
 
 #[derive(Default)]
 struct Manifest {
     updating: bool,
     keep: bool,
-    detached: BTreeSet<String>,
+    detached: Taken,
     files: Vec<RemoteFile>,
 }
 
@@ -1380,9 +1397,12 @@ fn parse_manifest(bytes: &[u8]) -> io::Result<Manifest> {
         return Err(io::ErrorKind::InvalidData.into());
     }
     let [flags] = reader.bytes()?;
-    let mut detached = BTreeSet::new();
+    let mut detached = Taken::new();
     for _ in 0..reader.int()? {
-        detached.insert(reader.text()?);
+        let path = reader.text()?;
+        let [known] = reader.bytes()?;
+        let taken = (known != 0).then(|| reader.version()).transpose()?;
+        detached.insert(path, taken);
     }
     let count = reader.int()?;
     let mut files = Vec::new();
@@ -1391,11 +1411,7 @@ fn parse_manifest(bytes: &[u8]) -> io::Result<Manifest> {
         let pinned = reader.bytes::<1>()?[0] != 0;
         let remote = reader.text()?;
         let path = relative(&reader.text()?)?;
-        let version = Version {
-            size: reader.long()?,
-            modified: reader.long()?,
-            tag: reader.text()?,
-        };
+        let version = reader.version()?;
         // A damaged size must not reserve memory the manifest cannot fill.
         if version.size.div_ceil(BLOCK).div_ceil(64) > reader.0.len() as u64 / 8 {
             return Err(io::ErrorKind::InvalidData.into());
@@ -1533,12 +1549,12 @@ impl Store {
                     outdated.push(old);
                     (path, pinned)
                 }
-                None if lock(&shared.detached).contains(&entry.path) => continue,
+                None if lock(&shared.detached).contains_key(&entry.path) => continue,
                 // An untagged file is the player's own.
                 None if look(&shared.root.join(&path))?
                     .is_some_and(|found| tag(found.as_raw_fd()).is_none()) =>
                 {
-                    lock(&shared.detached).insert(entry.path.clone());
+                    lock(&shared.detached).insert(entry.path.clone(), None);
                     continue;
                 }
                 None => (path, host_reads(Path::new(&entry.path))),
@@ -1622,6 +1638,26 @@ impl Store {
             .cloned()?;
         // The inode may name another file by now.
         (tag(fd) == Some(file.id)).then_some(file)
+    }
+
+    /// The version of each server file that this device took, by server path. A
+    /// file changed, replaced or deleted here keeps the last one.
+    pub fn taken(&self) -> Taken {
+        let mut taken = lock(&self.shared.detached).clone();
+        let files = self.shared.files.read().unwrap();
+        let versions = files.by_id.values();
+        taken.extend(versions.map(|file| (file.remote.clone(), Some(file.version.clone()))));
+        taken
+    }
+
+    /// Records files that this device put on the server, so that they are its own
+    /// like those it changed.
+    pub fn sent(&self, files: impl IntoIterator<Item = (String, Version)>) -> io::Result<()> {
+        let sent = files
+            .into_iter()
+            .map(|(path, version)| (path, Some(version)));
+        lock(&self.shared.detached).extend(sent);
+        self.shared.save()
     }
 
     pub fn of_path(&self, path: &Path) -> Option<Arc<RemoteFile>> {
@@ -1789,7 +1825,7 @@ impl Store {
             files.by_id.remove(&file.id);
             files.by_inode.retain(|_, other| other.id != file.id);
         }
-        lock(&shared.detached).insert(file.remote.clone());
+        lock(&shared.detached).insert(file.remote.clone(), Some(file.version.clone()));
         shared.recount();
         shared.write_manifest()
     }
