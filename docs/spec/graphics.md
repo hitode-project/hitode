@@ -846,7 +846,7 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 **Rule**: Pixels in formats stored by the GPU MUST be copied once from guest memory into GPU staging memory, reaching textures by GPU copy. Replayable snapshots MUST own their buffers independently of command chunks and upload-ring capacity. Buffers MUST be reused only after GPU completion.
 **Verification**: Test
 
-- The staging pool MUST choose the smallest free buffer that fits.
+- The staging pool MUST choose the smallest free buffer that fits and has the required memory class.
 - The pool MUST retain at most 64 MiB of free buffers. Optional shader copies MUST leave the ordinary storage descriptor budget available.
 
 ### GFX-SAMPLER-5 Luminance textures
