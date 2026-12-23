@@ -16,15 +16,29 @@ const CONVERSION: [f32; 10] = [
     1e-9,
 ];
 
+// Concurrent raster tests on separate Android Vulkan devices in this
+// process interfere with the hardware clipping counter. Only the test
+// comparing counts across draws needs the device to itself.
+static RASTER_PROBES: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 struct Raster {
     machine: Machine<JitCpu>,
     device: u32,
     context: u32,
     constants: u32,
+    _shared: Option<std::sync::RwLockReadGuard<'static, ()>>,
 }
 
 impl Raster {
     fn new() -> Self {
+        Self::open(cfg!(target_os = "android").then(|| {
+            RASTER_PROBES
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }))
+    }
+
+    fn open(shared: Option<std::sync::RwLockReadGuard<'static, ()>>) -> Self {
         let mut machine = machine();
         let gpu = Gpu::request(SOFTWARE_ADAPTER).unwrap();
         let level = FeatureLevel::L11_0;
@@ -39,6 +53,7 @@ impl Raster {
             device,
             context,
             constants,
+            _shared: shared,
         };
         raster.shader(
             12,
@@ -786,7 +801,8 @@ fn multisample_pixel_uav_invocations_and_pipeline_count() {
 
     const COLOR: &[u8] = include_bytes!("../../../../../tests/fixtures/d3d11/guest_color.dxbc");
 
-    let mut r = Raster::new();
+    let _exclusive = cfg!(target_os = "android").then(|| RASTER_PROBES.write());
+    let mut r = Raster::open(None);
     let vs = include_bytes!("../../../../../tests/fixtures/shader-core/vs_5_0.dxbc");
     r.shader(12, 11, vs);
     r.machine.cpu.write(ARRAY, b"POSITION\0TEXCOORD\0").unwrap();

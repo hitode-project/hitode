@@ -163,7 +163,10 @@ def main():
             subprocess.run(["adb", "shell", f"rm -rf {REMOTE}/fixtures && mkdir {REMOTE}/fixtures"], check=True)
             if fixtures.is_dir():
                 subprocess.run(["adb", "push", "-q", f"{fixtures}/.", f"{REMOTE}/fixtures/"], check=True)
-            results.append(run(name, ["adb", "shell", f"cd {REMOTE} && ADV_GPU_REQUIRE_BACKEND=1 "
+            # Trace fixtures need a writable target on the device, independent
+            # of the build host's embedded Cargo manifest directory.
+            results.append(run(name, ["adb", "shell", f"cd {REMOTE} && CARGO_TARGET_DIR={REMOTE}/target "
+                                      "ADV_GPU_REQUIRE_BACKEND=1 "
                                       f"ADV_TEST_FIXTURES={REMOTE}/fixtures "
                                       f"./{path.name} {shlex.join(options)}"]))
     if not results:

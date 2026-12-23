@@ -552,6 +552,12 @@ fn run_case(case: &str) {
 fn inactive_sme_records_preserve_fpsimd_capture() {
     unsafe extern "C" {
         fn adv_posix_fault_test_context_layout(layout: *mut usize);
+        fn adv_posix_fault_fp(
+            context: *const c_void,
+            control: *mut u32,
+            status: *mut u32,
+            vectors: *mut u8,
+        ) -> i32;
     }
     let mut layout = [0; 3];
     unsafe { adv_posix_fault_test_context_layout(layout.as_mut_ptr()) };
