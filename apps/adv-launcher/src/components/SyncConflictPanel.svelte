@@ -33,20 +33,33 @@
   } = $props();
 
   let choosingKeepBoth = $state(false);
-  let selectedRemoteId = $state<string | null>(null);
+  /** The revision that the player picked, or `null` for the save of this device. */
+  let picked = $state<string | null>(null);
 
   $effect(() => {
-    void conflict;
     void compat;
     choosingKeepBoth = false;
-    selectedRemoteId = conflict?.remoteBranches[0]?.revId ?? null;
+    picked = conflict?.local ? null : (conflict?.remoteBranches[0]?.revId ?? null);
   });
 
-  const primaryRemote = $derived(
-    conflict?.remoteBranches.find((b) => b.revId === selectedRemoteId) ??
-      conflict?.remoteBranches[0] ??
-      null,
-  );
+  /** With more than two saves the rows are the choice, however many devices there are. */
+  const many = $derived((conflict?.remoteBranches.length ?? 0) > 1);
+  const primaryRemote = $derived(conflict?.remoteBranches[0] ?? null);
+
+  const usePicked = () =>
+    onResolveConflict?.(picked === null ? { choice: "keepLocal" } : { choice: "useRemote", revId: picked });
+
+  function keepAll() {
+    if (conflict?.kind === "remoteDivergence") {
+      if (picked !== null) void onResolveConflict?.({ choice: "keepAllRemote", launchRevId: picked });
+    } else {
+      void onResolveConflict?.({
+        choice: "keepBoth",
+        launchSide: picked === null ? "local" : "remote",
+        remoteRevId: picked,
+      });
+    }
+  }
 </script>
 
 {#if conflict}
@@ -60,24 +73,45 @@
     </div>
     <p class="desc">
       {#if conflict.kind === "localVsRemote"}
-        {t(oneOnly ? "被覆盖的存档会先自动备份。" : "被覆盖的存档会先自动备份，你可以选择任一方或保留两份。")}
+        {t(
+          oneOnly
+            ? "被覆盖的存档会先自动备份。"
+            : many
+              ? "被覆盖的存档会先自动备份，你可以选择一份，或全部保留为独立存档集。"
+              : "被覆盖的存档会先自动备份，你可以选择任一方或保留两份。",
+        )}
       {:else}
         {t("本机存档已落后，请从以下远端设备的存档中选择一份，或全部保留为独立存档集。")}
       {/if}
     </p>
 
-    <div class="branches">
-      {#if conflict.kind === "localVsRemote" && conflict.local}
+    {#snippet row(revId: string | null, name: string, updatedAt: number)}
+      {#if many}
+        <button
+          class="branch pick"
+          role="radio"
+          aria-checked={picked === revId}
+          disabled={busy}
+          onclick={() => (picked = revId)}
+        >
+          <span class="dot"></span>
+          <span class="b-name">{name}</span>
+          <span class="b-time">{formatSaveTime(updatedAt)}</span>
+        </button>
+      {:else}
         <div class="branch">
-          <span class="b-name">{t("本机存档")}</span>
-          <span class="b-time">{formatSaveTime(conflict.local.updatedAt)}</span>
+          <span class="b-name">{name}</span>
+          <span class="b-time">{formatSaveTime(updatedAt)}</span>
         </div>
       {/if}
+    {/snippet}
+
+    <div class="branches" role={many ? "radiogroup" : undefined} aria-label={many ? t("存档") : undefined}>
+      {#if conflict.local}
+        {@render row(null, t("本机存档"), conflict.local.updatedAt)}
+      {/if}
       {#each conflict.remoteBranches as branch (branch.revId)}
-        <div class="branch">
-          <span class="b-name">{t("{0} 的存档", branch.deviceName)}</span>
-          <span class="b-time">{formatSaveTime(branch.updatedAt)}</span>
-        </div>
+        {@render row(branch.revId, t("{0} 的存档", branch.deviceName), branch.updatedAt)}
       {/each}
     </div>
 
@@ -85,8 +119,18 @@
       <div class="err">{error}</div>
     {/if}
 
-    {#if conflict.kind === "localVsRemote"}
-      {#if choosingKeepBoth && primaryRemote}
+    {#if many}
+      <div class="acts">
+        <button class="btn primary" disabled={busy} onclick={usePicked}>
+          {forLaunch ? t("使用所选存档启动") : t("使用所选存档")}
+        </button>
+        <button class="btn quiet" disabled={busy} onclick={keepAll}>{t("全部保留")}</button>
+        {#if onCancel}
+          <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
+        {/if}
+      </div>
+    {:else if primaryRemote}
+      {#if choosingKeepBoth}
         <div class="sub-ask">
           <div class="sub-label">
             {t("两份存档都会保留（另一份将另存为独立存档集）。接下来要使用哪份存档？")}
@@ -136,19 +180,17 @@
           >
             {forLaunch ? t("使用本机存档启动") : t("使用本机存档")}
           </button>
-          {#each conflict.remoteBranches as branch (branch.revId)}
-            <button
-              class="btn quiet"
-              disabled={busy}
-              onclick={() =>
-                onResolveConflict?.({ choice: "useRemote", revId: branch.revId })}
-            >
-              {forLaunch
-                ? t("使用 {0} 的存档启动", branch.deviceName)
-                : t("使用 {0} 的存档", branch.deviceName)}
-            </button>
-          {/each}
-          {#if primaryRemote && !oneOnly}
+          <button
+            class="btn quiet"
+            disabled={busy}
+            onclick={() =>
+              onResolveConflict?.({ choice: "useRemote", revId: primaryRemote.revId })}
+          >
+            {forLaunch
+              ? t("使用 {0} 的存档启动", primaryRemote.deviceName)
+              : t("使用 {0} 的存档", primaryRemote.deviceName)}
+          </button>
+          {#if !oneOnly}
             <button
               class="btn quiet"
               disabled={busy}
@@ -162,42 +204,6 @@
           {/if}
         </div>
       {/if}
-    {:else}
-      <!-- RemoteDivergence: NEVER offer KeepLocal (would roll back peers). -->
-      <div class="acts">
-        {#each conflict.remoteBranches as branch, i (branch.revId)}
-          <button
-            class="btn"
-            class:primary={i === 0}
-            class:quiet={i > 0}
-            disabled={busy}
-            onclick={() =>
-              onResolveConflict?.({ choice: "useRemote", revId: branch.revId })}
-          >
-            {forLaunch
-              ? t("使用 {0} 的存档启动", branch.deviceName)
-              : t("使用 {0} 的存档", branch.deviceName)}
-          </button>
-        {/each}
-        {#if primaryRemote}
-          <button
-            class="btn quiet"
-            disabled={busy}
-            onclick={() =>
-              onResolveConflict?.({
-                choice: "keepAllRemote",
-                launchRevId: primaryRemote.revId,
-              })}
-          >
-            {forLaunch
-              ? t("全部保留并使用 {0} 的存档启动", primaryRemote.deviceName)
-              : t("全部保留为独立存档集")}
-          </button>
-        {/if}
-        {#if onCancel}
-          <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
-        {/if}
-      </div>
     {/if}
   </div>
 {:else if compat}
@@ -263,8 +269,11 @@
     display: flex;
     flex-direction: column;
     border-top: 1px solid var(--line);
+    max-height: 40vh;
+    overflow-y: auto;
   }
   .branch {
+    flex: none;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -272,6 +281,35 @@
     padding: 8px 0;
     border-bottom: 1px solid var(--line);
     font-size: 13px;
+  }
+  .pick {
+    width: 100%;
+    border-width: 0 0 1px;
+    background: none;
+    color: inherit;
+    font-family: inherit;
+    text-align: left;
+  }
+  .pick .b-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .dot {
+    flex: none;
+    box-sizing: border-box;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    border: 1.5px solid var(--fg3);
+  }
+  .pick[aria-checked="true"] .dot {
+    border: 5px solid var(--accent);
+  }
+  :global(:root[data-device="phone"]) .pick {
+    min-height: 44px;
   }
   .b-name {
     font-weight: 500;
