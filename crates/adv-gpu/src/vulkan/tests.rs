@@ -1542,6 +1542,87 @@ fn bindless_128_sampled_images_use_cached_sets_with_128_push_constant_bytes() {
 
 // spec: GFX-CAP-4
 #[test]
+fn storage_aggregates_and_lanes_load_through_the_heap() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let source = "
+        struct Item { a: vec4<u32>, b: vec2<u32>, c: u32, d: array<u32, 5> }
+        @group(3) @binding(0) var<storage, read> items: array<Item>;
+        @group(3) @binding(1) var<storage, read_write> results: array<u32>;
+        fn whole(item: Item) -> u32 {
+            var sum = item.a.w + item.b.y + item.c;
+            for (var i = 0u; i < 5u; i++) { sum += item.d[i]; }
+            return sum;
+        }
+        @compute @workgroup_size(2) fn main(@builtin(local_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            results[i * 4u] = whole(items[i]);
+            results[i * 4u + 1u] = items[i].a.z;
+            results[i * 4u + 2u] = items[i].b[i];
+            let item = items[i];
+            results[i * 4u + 3u] = item.c;
+        }";
+    let shader = device
+        .create_shader(ShaderDesc {
+            source: Source::CompactIr(Box::new(naga::front::wgsl::parse_str(source).unwrap())),
+            identity: 117,
+            label: "storage loads",
+        })
+        .unwrap();
+    let pipeline = device
+        .create_compute_pipeline(
+            &ComputePipelineDesc {
+                entry: shader.entry("main", Stage::Compute).unwrap(),
+                bindings: [false, true]
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(writable, slot)| Binding {
+                        slot,
+                        kind: BindingKind::StorageBuffer { writable },
+                        stages: Stages::COMPUTE,
+                    })
+                    .collect(),
+                label: "storage loads",
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!device.caps().modern.contains(Modern::BINDLESS) || !pipeline.inner.compiled.classic);
+    let buffer = |usage, memory| {
+        device
+            .create_buffer(&BufferDesc {
+                size: 96,
+                usage,
+                memory,
+                label: "storage loads",
+            })
+            .unwrap()
+    };
+    // Each item spans twelve words, numbered in order.
+    let items = buffer(BufferUsage::STORAGE, Memory::Upload);
+    let words: Vec<u8> = (0..24u32).flat_map(u32::to_ne_bytes).collect();
+    // No submission reads the buffer yet.
+    let mapped = unsafe { &mut *items.mapped().unwrap().as_ptr() };
+    mapped[..96].copy_from_slice(&words);
+    let results = buffer(BufferUsage::STORAGE | BufferUsage::COPY_SRC, Memory::Device);
+    let output = readback(&device, 32);
+    let mut encoder = queue.encoder("storage loads");
+    let mut pass = encoder.compute_pass(&ComputePassDesc {
+        timestamps: None,
+        label: "storage loads",
+    });
+    pass.set_pipeline(&pipeline);
+    pass.bind(0, Bind::StorageBuffer(items.slice(0..96)));
+    pass.bind(1, Bind::StorageBuffer(results.slice(0..32)));
+    pass.dispatch(1, 1, 1);
+    drop(pass);
+    encoder.copy_buffer(results.slice(0..32), &output, 0);
+    finish(&mut queue, encoder);
+    let expected = [59u32, 2, 4, 6, 155, 14, 17, 18];
+    assert_eq!(bytes(&output), expected.map(u32::to_ne_bytes).concat());
+}
+
+// spec: GFX-CAP-4
+#[test]
 fn compact_storage_length_tracks_the_bound_slice() {
     for (disable, component) in [
         (Modern::empty(), false),

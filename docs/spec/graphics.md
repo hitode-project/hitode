@@ -580,13 +580,7 @@ Vulkan uses cached sets when the heap indices exceed the push budget or a push
 layout exceeds `maxPushDescriptors`. Descriptor indexing provides the larger
 descriptor limits, and read-only storage buffers
 can share a packed window on devices without descriptor indexing.
-For compact shaders outside the bindless heap, Vulkan numbers descriptors
-consecutively after packing. Both stages, descriptor writes and dynamic offsets
-use the same pipeline-wide order. For compact shaders on the Vulkan heap,
-a runtime array length query uses the bound slice's element count, including
-when several slices share a descriptor. Storage atomics and component pointers
-into writable storage vectors select classic descriptor sets for the pipeline.
-Whole-vector stores remain eligible for heap binding.
+For compact shaders outside the bindless heap, Vulkan numbers descriptors consecutively after packing. Both stages, descriptor writes and dynamic offsets use the same pipeline-wide order. For compact shaders on the Vulkan heap, a runtime array length query uses the bound slice's element count, including when several slices share a descriptor. Storage atomics and component pointers into writable storage vectors select classic descriptor sets for the pipeline. Whole-vector stores remain eligible for heap binding. Vulkan loads storage structures and arrays member by member, and a vector lane through its whole vector, so every load remains eligible. Constant vector lanes become scalar constants, and clip distances are written in a built-in block. Adreno's compiler requires these forms.
 
 ### GFX-CAP-5 Direct3D 11 format capabilities
 
