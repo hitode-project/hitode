@@ -1,7 +1,7 @@
 //! Constants proven on every arrival, independently of SSA identities.
 use super::{
-    BTreeMap, Cc, CpuState, EBP, ESP, Edge, FpOp, M, Mem, Next, Part, Reject, Src, Unit, decode,
-    facts::Use, frame_offset,
+    BTreeMap, Cc, CpuState, EBP, ESP, Edge, FpOp, M, Mem, Mode, Next, Part, Reject, Src, Unit,
+    decode, facts::Use, frame_offset,
 };
 use adv_cpu_core::floating::fast::{Fast, Op as Arithmetic};
 use std::collections::BTreeSet;
@@ -219,6 +219,21 @@ fn merge_c1(a: C1, b: C1) -> C1 {
 }
 
 impl Model {
+    /// Whether an inlined `ret` is known to go where its call came from.
+    pub(super) fn returns(&self, mode: Mode, offsets: &[Option<i32>; 8]) -> bool {
+        let Mode::Inline(expected) = mode else {
+            return false;
+        };
+        let top = Mem {
+            base: Some(ESP),
+            index: None,
+            scale: 1,
+            address_bits: 32,
+            disp: 0,
+            fs: false,
+        };
+        self.load(top, 4, offsets) == Some(expected.into())
+    }
     pub(super) fn load(&self, mem: Mem, width: u8, offsets: &[Option<i32>; 8]) -> Option<u64> {
         let offset = frame_offset(mem, offsets)?;
         (0..i32::from(width)).try_fold(0, |bits, i| {

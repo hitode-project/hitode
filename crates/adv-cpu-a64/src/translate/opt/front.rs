@@ -307,13 +307,17 @@ fn build_form(
         let left = unit.cut(&cut);
         // The ordinary form of a job runs the whole primary path. A resident
         // form may leave it at one instruction that iterations can go around.
-        // A long trace, or more to leave at, seldom repays the build.
+        // A long trace, or more to leave at, seldom repays the build. The
+        // path leaves the loop by itself where its successor is unknown.
         let primary = unit.trace.primary;
-        if reject.index() < Some(primary)
+        let leaves = |i: usize| unit.trace.insts[i].next == Next::Dynamic;
+        let around = (0..primary).filter(|&i| cut[i] && !leaves(i)).count();
+        if let Some(i) = reject.index().filter(|&i| i < primary)
             && (resident.is_none()
-                || unit.trace.len() > crate::policy::resident::PRIMARY_CUT_TRACE
                 || !matches!(reject, Reject::Unsupported(_) | Reject::Helper(_))
-                || cut[..primary].iter().filter(|&&cut| cut).count() > 1
+                || !leaves(i)
+                    && (around > 1
+                        || unit.trace.len() > crate::policy::resident::PRIMARY_CUT_TRACE)
                 || !left.trace.reaches_latch_without(&|_| false))
         {
             return Err(reject);
@@ -622,6 +626,7 @@ fn build_trace(
     let off_frame = off_frame.filter(|_| shared && resident.is_some_and(|r| r.waits));
     let write_through = shared && off_frame.is_none();
     let arrivals = arrivals(unit);
+    let first = model::analyze(unit, &uses, at, &offsets, &[], write_through)?;
     let mut complete = Vec::new();
     if let Some(accesses) = &accesses {
         for (i, from) in arrivals.iter().enumerate() {
@@ -631,7 +636,10 @@ fn build_trace(
                 uses.iter()
                     .any(|access| frame_offset(access.mem, &offsets[i]).is_none())
             });
-            let may_fault = may_fault || insts[i].expects.is_some();
+            let checked = insts[i].expects.is_some()
+                || matches!(insts[i].mode, Mode::Inline(_))
+                    && !first.models[i].returns(insts[i].mode, &offsets[i]);
+            let may_fault = may_fault || checked;
             complete.push(i == 0 || may_fault || from.iter().any(|&p| unit.trace.net(p, i) > 0));
         }
     } else if split && unit.trace.returns_at_head() {
@@ -639,7 +647,6 @@ fn build_trace(
         // values the next iteration will overwrite belong to that checkpoint.
         complete.push(true);
     }
-    let first = model::analyze(unit, &uses, at, &offsets, &[], write_through)?;
     let live = live::analyze(unit, facts, &offsets, &frame, &first.models, &complete);
     let plan = cells::Cells {
         cells: &cells,

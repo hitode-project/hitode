@@ -8435,3 +8435,78 @@ fn loops_check_where_an_indirect_transfer_goes() {
         }
     }
 }
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn loops_check_returns_they_cannot_prove() {
+    // The callee moves the stack where its layout cannot be followed, and
+    // sometimes returns past an instruction.
+    let image = Image::loop_body(|a, head, stop| {
+        let mut callee = a.create_label();
+        let mut plain = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.call(callee).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+        a.jmp(stop).unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.mov(ebx, esp).unwrap();
+        a.sub(esp, dword_ptr(ebp)).unwrap();
+        a.push(eax).unwrap();
+        a.imul_3(eax, dword_ptr(esp), 5).unwrap();
+        a.mov(esp, ebx).unwrap();
+        a.test(eax, 0x1f).unwrap();
+        a.jne(plain).unwrap();
+        a.inc(dword_ptr(esp)).unwrap();
+        a.set_label(&mut plain).unwrap();
+        a.ret().unwrap();
+    });
+    for (often, step) in [(false, 0x20), (true, 1)] {
+        let mut cpu = initial(90);
+        cpu.regs[5] = DATA + 0x800;
+        let context = format!("returns elsewhere: {often}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            for i in 0..90u32 {
+                m.write(DATA + i * 4, &(i * step + 1).to_le_bytes())
+                    .unwrap();
+            }
+            m.write(DATA + 0x800, &0x20u32.to_le_bytes()).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_have_the_return_of_its_function_on_its_way() {
+    let image = Image::loop_body(|a, head, _| {
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(eax, dword_ptr(eax + eax * 4 + 3)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(next).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "a return on the way", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
+    }
+}

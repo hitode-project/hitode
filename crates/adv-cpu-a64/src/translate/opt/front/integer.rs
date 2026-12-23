@@ -201,26 +201,18 @@ impl Front<'_> {
                 self.push(ret)?;
             }
             D::Ret(release) if matches!(inst.mode, Mode::Inline(_)) => {
-                let mem = Mem {
-                    base: Some(ESP),
-                    index: None,
-                    scale: 1,
-                    address_bits: 32,
-                    disp: 0,
-                    fs: false,
-                };
-                let Mode::Inline(expected) = inst.mode else {
-                    unreachable!()
-                };
-                if self
+                let known = self
                     .scope_access
-                    .is_none_or(|access| access[self.index].is_none())
-                    && self.models[self.index].load(mem, 4, &self.offsets[self.index])
-                        != Some(u64::from(expected))
-                {
+                    .is_some_and(|access| access[self.index].is_some())
+                    || self.models[self.index].returns(inst.mode, &self.offsets[self.index]);
+                if !known && self.checked.is_none() {
                     return Err(Reject::Dynamic(self.index));
                 }
-                self.pop()?;
+                let value = self.pop()?;
+                if let (false, Mode::Inline(bits)) = (known, inst.mode) {
+                    let pc = inst.pc;
+                    self.func.push(self.block, Op::Expect { value, bits, pc });
+                }
                 if release != 0 {
                     let release = self.imm(u32::from(release));
                     self.state.regs[ESP as usize] =

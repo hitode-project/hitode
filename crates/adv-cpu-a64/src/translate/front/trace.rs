@@ -326,6 +326,17 @@ fn forwarded_body<'r>(
     None
 }
 
+/// What a trace holds before a path is added.
+struct Mark {
+    insts: usize,
+    code: usize,
+    last_code: Option<(u32, u32)>,
+    bodies: usize,
+    helpers: usize,
+    frames: usize,
+    weight: usize,
+}
+
 type RowObservation<'a> = Option<&'a [u32; 8]>;
 type Callbacks<'a, 'r> = (
     &'a dyn Fn(u32, u32) -> Option<u32>,
@@ -419,7 +430,10 @@ impl Trace {
                     None,
                 );
             }
-            None if loops && self.last_backedge(&Stops::new(stops)).is_none() => {
+            None if loops
+                && self.last_backedge(&Stops::new(stops)).is_none()
+                && !self.returns_after_primary() =>
+            {
                 if cold.diverged {
                     self.build_paths(
                         memory,
@@ -733,14 +747,23 @@ impl Trace {
             cold,
         );
         self.primary = self.insts.len();
-        if limit == LOOP_LIMIT
-            && let Some(latch) = self.last_backedge(&stops)
-        {
-            if latch + 1 < self.primary && end.is_none() {
+        let latch = self.last_backedge(&stops);
+        // A path that returns from its function may have passed the branch
+        // that goes around the loop.
+        let left = self
+            .insts
+            .last()
+            .is_some_and(|inst| inst.next == Next::Dynamic);
+        if limit == LOOP_LIMIT && (latch.is_some() || left) {
+            if let Some(latch) = latch
+                && latch + 1 < self.primary
+                && end.is_none()
+            {
                 let inst = self.insts[latch];
                 self.helpers = fetcher.helpers.take().unwrap_or_default();
                 return Some((inst.next_pc, inst.frame));
             }
+            let primary = latch.is_none().then(|| self.mark(&fetcher, weight));
             let mut index = 0;
             while weight < limit && index < self.insts.len() {
                 let inst = self.insts[index];
@@ -749,13 +772,7 @@ impl Trace {
                     && end != Some((target, inst.frame))
                     && self.find(target, inst.frame).is_none()
                 {
-                    let start = self.insts.len();
-                    let code = self.code.len();
-                    let last_code = self.code.last().copied();
-                    let bodies = self.bodies.len();
-                    let helpers = fetcher.helpers.as_ref().unwrap().len();
-                    let frames = self.frames.len();
-                    let initial_weight = weight;
+                    let mark = self.mark(&fetcher, weight);
                     fetcher.locked = None;
                     if !self.path(
                         (target, inst.frame),
@@ -765,31 +782,60 @@ impl Trace {
                         callbacks,
                         None,
                     ) {
-                        // Reverse insertion order preserves the slot probe chains.
-                        while self.insts.len() > start {
-                            let id = self.insts.len() as u16;
-                            let inst = self.insts.pop().unwrap();
-                            let mut at = slot(inst.pc, inst.frame);
-                            while self.slots[at] != id {
-                                at = (at + 1) & (SLOTS - 1);
-                            }
-                            self.slots[at] = 0;
-                        }
-                        self.code.truncate(code);
-                        if let Some(last) = last_code {
-                            self.code[code - 1] = last;
-                        }
-                        self.bodies.truncate(bodies);
-                        fetcher.helpers.as_mut().unwrap().truncate(helpers);
-                        self.frames.truncate(frames);
-                        weight = initial_weight;
+                        weight = self.rewind(mark, &mut fetcher);
                     }
                 }
                 index += 1;
             }
+            if let Some(mark) = primary
+                && !self.returns_after_primary()
+            {
+                self.rewind(mark, &mut fetcher);
+            }
         }
         self.helpers = fetcher.helpers.take().unwrap_or_default();
         None
+    }
+
+    /// Whether an appended path goes back to the first instruction.
+    fn returns_after_primary(&self) -> bool {
+        self.insts[self.primary..]
+            .iter()
+            .any(|inst| inst.next == Next::Edge(Edge::Internal(0)))
+    }
+
+    fn mark(&self, fetcher: &Fetcher, weight: usize) -> Mark {
+        Mark {
+            insts: self.insts.len(),
+            code: self.code.len(),
+            last_code: self.code.last().copied(),
+            bodies: self.bodies.len(),
+            helpers: fetcher.helpers.as_ref().unwrap().len(),
+            frames: self.frames.len(),
+            weight,
+        }
+    }
+
+    /// Drops what was added since the mark. Returns the weight at it.
+    fn rewind(&mut self, mark: Mark, fetcher: &mut Fetcher) -> usize {
+        // Reverse insertion order preserves the slot probe chains.
+        while self.insts.len() > mark.insts {
+            let id = self.insts.len() as u16;
+            let inst = self.insts.pop().unwrap();
+            let mut at = slot(inst.pc, inst.frame);
+            while self.slots[at] != id {
+                at = (at + 1) & (SLOTS - 1);
+            }
+            self.slots[at] = 0;
+        }
+        self.code.truncate(mark.code);
+        if let Some(last) = mark.last_code {
+            self.code[mark.code - 1] = last;
+        }
+        self.bodies.truncate(mark.bodies);
+        fetcher.helpers.as_mut().unwrap().truncate(mark.helpers);
+        self.frames.truncate(mark.frames);
+        mark.weight
     }
 
     /// Walks one fall-through path, reporting a join to an earlier path.
