@@ -854,7 +854,16 @@ fn a8_bytes_mip_aliases_identity_sampling_and_managed_restoration_match_native()
             &[factory, 0, 1, 22, usage, 3, 28],
         ));
     }
-    for (usage, kind) in [(1, 3), (0, 1), (0, 4), (0x400, 3), (0x100000, 3)] {
+    // A8 has no mipmap generation: D3DOK_NOAUTOGEN.
+    assert!(matches!(
+        call(
+            &mut m,
+            "IDirect3D9::CheckDeviceFormat",
+            &[factory, 0, 1, 22, 0x400, 3, 28],
+        ),
+        Outcome::Return(0x0876_086f)
+    ));
+    for (usage, kind) in [(1, 3), (0, 1), (0, 4), (0x100000, 3)] {
         assert!(matches!(
             call(
                 &mut m,

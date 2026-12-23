@@ -94,6 +94,8 @@ Comparing against the last publication keeps every slot's damage history complet
 **Rule**: UpdateTexture MUST validate and snapshot matching mip levels before submission. Busy or failed updates MUST retain reservations and restore dirty marks for retry. Completion MUST update guest shadows.
 **Verification**: Test
 
+An AUTOGENMIPMAP destination takes only the source level that matches its level zero. The transaction completes after its sublevels are derived.
+
 ### DEV-UPDATE-2 Snapshot semantics
 
 **Rule**: BGRA8 and A8 upload and shadow writeback MUST share an immutable snapshot; A8 texels MUST expand to black BGRA on the GPU. X8R8G8B8 MUST preserve original X bytes in the shadow while normalizing GPU alpha separately.

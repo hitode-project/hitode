@@ -472,6 +472,8 @@ enum Operation {
         region: adv_device::surface::Rect,
         filter: adv_device::gpu::Filter,
         resources: [Id; 2],
+        /// The content level each image holds within its resource.
+        levels: [u32; 2],
     },
     Draw(fixed::Draw),
     Flush {

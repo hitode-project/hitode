@@ -639,8 +639,8 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Private data | GUID keys own copied bytes or a `D3DSPD_IUNKNOWN` interface; insufficient buffers return `D3DERR_MOREDATA` and the required size; null outputs query size successfully. |
 | Priority | SetPriority returns the previous value; default-pool resources always return zero. PreLoad is a no-op. |
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
-| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
-| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
+| Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP, whose sublevels have no interface, lock or description. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
+| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP for sampled textures in the default and managed pools with zero or one level, and builds a full chain. Formats that do not store BGRA8 texels keep one level, and CheckDeviceFormat reports them as `D3DOK_NOAUTOGEN`. Updating level zero derives the sublevels. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
 | Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |

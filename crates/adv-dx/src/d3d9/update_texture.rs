@@ -169,13 +169,22 @@ fn prepare(
         || resources::locked(env, dst)
         || src.levels.is_empty()
         || dst.levels.is_empty()
-        || src.levels.len() < dst.levels.len()
         || src.storage == 0
     {
         return Err(INVALID);
     }
-    let offset = src.levels.len() - dst.levels.len();
-    for (s, d) in src.levels[offset..].iter().zip(&dst.levels) {
+    // Only level zero of an AUTOGENMIPMAP destination takes source pixels, so
+    // the source chain may be shorter or longer than the generated one.
+    let levels = dst.public_levels();
+    let offset = if dst.desc.Usage & resources::AUTOGEN != 0 {
+        src.levels
+            .iter()
+            .position(|s| (s.desc.Width, s.desc.Height) == (dst.desc.Width, dst.desc.Height))
+    } else {
+        src.levels.len().checked_sub(levels.len())
+    }
+    .ok_or(INVALID)?;
+    for (s, d) in src.levels[offset..].iter().zip(levels) {
         if s.desc.Width != d.desc.Width
             || s.desc.Height != d.desc.Height
             || s.desc.Format != d.desc.Format
@@ -191,10 +200,10 @@ fn prepare(
     if state.gpu.is_none() {
         return Err(UNAVAILABLE);
     }
-    let mut remaining = VecDeque::with_capacity(dst.levels.len());
+    let mut remaining = VecDeque::with_capacity(levels.len());
     // Snapshot and validate every matched level before any guest/GPU mutation.
     // A later unreadable mip must not cause an avoidable partial first upload.
-    for (index, (s, d)) in src.levels[offset..].iter().zip(&dst.levels).enumerate() {
+    for (index, (s, d)) in src.levels[offset..].iter().zip(levels).enumerate() {
         let Some(rectangle) = s.dirty else {
             continue;
         };
@@ -280,8 +289,8 @@ fn next(env: &mut Env<'_>, destination: Id) -> Outcome {
     let index = index(env, destination);
     let transfer = &mut env.ext.get_mut::<Transfers>().active[index];
     let Some(upload) = transfer.remaining.pop_front() else {
-        retire(env, destination, true);
-        return Outcome::Return(0);
+        let outcome = resources::level_zero_written(env, destination);
+        return generated(env, destination, outcome);
     };
     let device = transfer.device;
     transfer.current = Some(upload.commit);
@@ -307,6 +316,27 @@ fn next(env: &mut Env<'_>, destination: Id) -> Outcome {
         },
     );
     uploaded(env, destination, outcome)
+}
+/// The transaction holds both textures until the sublevels are derived.
+fn generated(env: &mut Env<'_>, destination: Id, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                generated(env, destination, outcome)
+            }),
+        },
+        other => {
+            retire(env, destination, matches!(other, Outcome::Return(0)));
+            other
+        }
+    }
 }
 fn uploaded(env: &mut Env<'_>, destination: Id, outcome: Outcome) -> Outcome {
     match outcome {

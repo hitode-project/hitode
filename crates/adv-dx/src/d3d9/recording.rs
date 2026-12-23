@@ -357,6 +357,7 @@ fn restore_operation(env: &Env<'_>, owner: Id) -> Option<Operation> {
         region: rectangle,
         filter: adv_device::gpu::Filter::Nearest,
         resources: [d.back_buffer?; 2],
+        levels: [0; 2],
     })
 }
 pub(super) fn follow(

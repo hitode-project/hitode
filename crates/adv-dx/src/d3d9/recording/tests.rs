@@ -118,6 +118,7 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
                         region: rectangle,
                         filter: Filter::Nearest,
                         resources: [source, destination],
+                        levels: [0; 2],
                     },
                 );
                 assert_eq!(f.finish(result), 0);
