@@ -1,6 +1,8 @@
 // The light a cover throws on the ground around it, painted on a small canvas
-// that the page stretches. It only draws and never reads a pixel, so it also
-// works where the web view denies access to the pixels of a cover.
+// that the page stretches. It never reads a pixel of the cover, so it also
+// works where the web view denies access to those.
+
+import { glowPixels, resolveColors, type Glow, type Rgb } from "./smooth-field.ts";
 
 export interface Box { x: number; y: number; width: number; height: number }
 
@@ -56,6 +58,13 @@ function blur(target: Surface, steps: number[]): void {
   spare.canvas.width = 0;
 }
 
+function shine({ canvas, ctx }: Surface, tones: readonly Rgb[], area: Omit<Glow, "width" | "height">): void {
+  const { width, height } = canvas;
+  const image = ctx.createImageData(width, height);
+  image.data.set(glowPixels(tones, { width, height, ...area }));
+  ctx.putImageData(image, 0, 0);
+}
+
 export interface Light {
   stage: { width: number; height: number };
   box: Box & { melts: boolean };
@@ -74,12 +83,8 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, imag
 
   // Each ninth of the cover lights its own side.
   const grow = 5;
-  const cw = (w + 2 * grow) / 3, ch = (h + 2 * grow) / 3;
-  colors.forEach((color, i) => {
-    out.ctx.fillStyle = color;
-    out.ctx.fillRect(x - grow + (i % 3) * cw, y - grow + Math.floor(i / 3) * ch, cw + .5, ch + .5);
-  });
-  blur(out, [1, 2, 3, 5, 6, 5, 3, 1]);
+  const tones = resolveColors(colors);
+  if (tones) shine(out, tones, { x: x - grow, y: y - grow, w: w + 2 * grow, h: h + 2 * grow, sigma: 10.5 });
   if (!box.melts || !image?.naturalWidth) return;
 
   // Wide art goes on past its edges as its own mirror image, ever softer.
@@ -92,8 +97,7 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, imag
   }
   spill.ctx.resetTransform();
   blur(spill, [.6, 1.2, 1.8, 2.4]);
-  mask.ctx.fillRect(x + 1, -60, w + 80, y + h + 60 + rows * .14);
-  blur(mask, [1, 2, 3, 4, 5, 4, 3, 1]);
+  shine(mask, Array<Rgb>(9).fill([0, 0, 0]), { x: x + 1, y: -60, w: w + 80, h: y + h + 60 + rows * .14, sigma: 9 });
   spill.ctx.globalCompositeOperation = "destination-in";
   spill.ctx.drawImage(mask.canvas, 0, 0);
   out.ctx.drawImage(spill.canvas, 0, 0);

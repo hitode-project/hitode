@@ -109,13 +109,9 @@ test("paletteFieldSurface falls back to SVG without DOM and caches rendered PNG 
     get fillStyle() { return fillStyle; },
     set fillStyle(value: string) { fillStyle = value; },
     fillRect() {},
-    save() {},
-    restore() {},
-    translate() {},
-    scale() {},
-    createRadialGradient() {
-      return { addColorStop() {} };
-    },
+    getImageData: () => ({ data: new Uint8ClampedArray(9 * 4) }),
+    createImageData: (w: number, h: number) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+    putImageData() {},
   };
   const canvas = {
     width: 0,

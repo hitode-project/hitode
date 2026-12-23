@@ -1,3 +1,5 @@
+import { FIELD_AT, FIELD_ORDER, FIELD_RADIUS, fieldPixels, resolveColors } from "./smooth-field.ts";
+
 // Exact 8-bit sRGB transfer curve, shared by all cover samples.
 const linear = Float64Array.from({ length: 256 }, (_, x) =>
   x <= 10 ? x / 3294.6 : ((x / 255 + 0.055) / 1.055) ** 2.4,
@@ -190,15 +192,13 @@ export function imagePalette(image: HTMLImageElement, key = image.currentSrc || 
 // A single scalable image lets the renderer cache the composite while
 // different covers fade over one another. The viewBox is in percentages.
 export function paletteField(colors: string[]): string {
-  const at = [6, 50, 96];
-  const layers = [0, 2, 8, 6, 5, 3, 1, 7];
   let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" preserveAspectRatio="none">';
   svg += `<rect width="100" height="100" fill="${colors[4]}"/>`;
   // SVG paints back to front. Each ellipse has the original 52% and 70%
   // radii, with the same hue at both stops so only opacity changes.
-  for (let n = layers.length - 1; n >= 0; n--) {
-    const i = layers[n]!, color = colors[i]!;
-    const x = at[i % 3]! - 52, y = at[Math.floor(i / 3)]! - 70;
+  for (let n = FIELD_ORDER.length - 1; n >= 0; n--) {
+    const i = FIELD_ORDER[n]!, color = colors[i]!;
+    const x = FIELD_AT[i % 3]! - FIELD_RADIUS[0], y = FIELD_AT[Math.floor(i / 3)]! - FIELD_RADIUS[1];
     svg += `<radialGradient id="g${i}"><stop stop-color="${color}"/>` +
       `<stop offset="1" stop-color="${color}" stop-opacity="0"/></radialGradient>` +
       `<rect x="${x}" y="${y}" width="104" height="140" fill="url(#g${i})"/>`;
@@ -223,55 +223,23 @@ export function releaseCoverHueMemory(): void {
   ctx = undefined;
 }
 
-function transparentStop(color: string): string {
-  if (color.endsWith(")") && !color.includes("/")) {
-    return `${color.slice(0, -1)} / 0)`;
-  }
-  return "transparent";
-}
-
 function renderPaletteSurface(colors: string[]): string | null {
   if (typeof document === "undefined" || colors.length < 9) return null;
   try {
+    const tones = resolveColors(colors);
+    if (!tones) return null;
     if (!surfaceCanvas || !surfaceCtx) {
       const canvas = document.createElement("canvas");
       canvas.width = SURFACE_SIZE;
       canvas.height = SURFACE_SIZE;
       const context = canvas.getContext("2d");
-      if (
-        !context ||
-        typeof canvas.toDataURL !== "function" ||
-        typeof context.createRadialGradient !== "function"
-      ) {
-        return null;
-      }
+      if (!context) return null;
       surfaceCanvas = canvas;
       surfaceCtx = context;
     }
-    const base = colors[4]!;
-    // Verify the canvas parser accepts the color format (e.g. oklch).
-    surfaceCtx.fillStyle = "#010203";
-    surfaceCtx.fillStyle = base;
-    if (base !== "#010203" && surfaceCtx.fillStyle === "#010203") return null;
-    surfaceCtx.fillRect(0, 0, SURFACE_SIZE, SURFACE_SIZE);
-    const at = [6, 50, 96];
-    const layers = [0, 2, 8, 6, 5, 3, 1, 7];
-    const scale = SURFACE_SIZE / 100;
-    for (let n = layers.length - 1; n >= 0; n--) {
-      const i = layers[n]!;
-      const color = colors[i]!;
-      const cx = at[i % 3]! * scale;
-      const cy = at[Math.floor(i / 3)]! * scale;
-      surfaceCtx.save();
-      surfaceCtx.translate(cx, cy);
-      surfaceCtx.scale(52 * scale, 70 * scale);
-      const grad = surfaceCtx.createRadialGradient(0, 0, 0, 0, 0, 1);
-      grad.addColorStop(0, color);
-      grad.addColorStop(1, transparentStop(color));
-      surfaceCtx.fillStyle = grad;
-      surfaceCtx.fillRect(-1, -1, 2, 2);
-      surfaceCtx.restore();
-    }
+    const image = surfaceCtx.createImageData(SURFACE_SIZE, SURFACE_SIZE);
+    image.data.set(fieldPixels(tones, SURFACE_SIZE));
+    surfaceCtx.putImageData(image, 0, 0);
     const url = surfaceCanvas.toDataURL("image/png");
     if (!url.startsWith("data:image/png;base64,")) return null;
     return `url("${url}") 0 0 / 100% 100% no-repeat`;
@@ -282,7 +250,7 @@ function renderPaletteSurface(colors: string[]): string | null {
   }
 }
 
-/** Rasterizes the nine-cell radial gradient field to a cached 96x96 PNG surface, falling back to SVG. */
+/** Rasterizes the nine-cell radial gradient field to a cached 64x64 PNG surface, falling back to SVG. */
 export function paletteFieldSurface(colors: string[]): string {
   const key = colors.join("|");
   const cached = fieldSurfaces.get(key);
