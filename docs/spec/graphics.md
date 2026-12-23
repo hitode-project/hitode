@@ -847,7 +847,7 @@ A clipped primitive can execute whole or in pieces. Each invocation sees the cov
 **Verification**: Test
 
 - The staging pool MUST choose the smallest free buffer that fits.
-- The pool MUST retain at most 64 MiB of free buffers.
+- The pool MUST retain at most 64 MiB of free buffers. Optional shader copies MUST leave the ordinary storage descriptor budget available.
 
 ### GFX-SAMPLER-5 Luminance textures
 

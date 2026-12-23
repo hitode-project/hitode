@@ -51,9 +51,14 @@ impl Texels {
         })?;
         let binding = |slot, kind, stages| Binding { slot, kind, stages };
         let uniform = BindingKind::UniformBuffer;
+        // Region parameters never use a storage descriptor.
+        let (regions, _) =
+            device
+                .inner
+                .ring_with_usage(64 * 1024, 64 * 1024, BufferUsage::UNIFORM)?;
         Ok(Self {
             // One aligned uniform per rectangle, retired with its command buffer.
-            regions: Mutex::new(device.ring(64 * 1024)?),
+            regions: Mutex::new(regions),
             write: device.create_render_pipeline(
                 &RenderPipelineDesc {
                     vertex: shader.entry("vs", Stage::Vertex)?,
@@ -258,6 +263,9 @@ impl Encoder {
         {
             return None;
         }
+        // A copy-only buffer can still use the native transfer when the
+        // optional shader path has no free descriptor.
+        buffer.buffer.inner.0.try_storage_index(true)?;
         let device = crate::Device {
             inner: Device(self.shared.context.clone()),
         };
@@ -266,9 +274,6 @@ impl Encoder {
             .texels
             .get_or_init(|| Texels::new(&device).ok().map(Arc::new))
             .clone()?;
-        // A copy-only buffer can still use the native transfer when the
-        // optional shader path has no free descriptor.
-        buffer.buffer.inner.0.storage_index().ok()?;
         let view = image
             .image
             .create_view(&ViewDesc {

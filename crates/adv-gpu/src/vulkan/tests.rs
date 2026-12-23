@@ -2597,6 +2597,47 @@ fn oom_reaps_completed_work_ahead_of_the_waiter() {
 
 // spec: GFX-SAMPLER-4 GFX-REC-10
 #[test]
+fn optional_copy_descriptors_leave_room_for_required_storage() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let Some(heap) = &device.inner.0.heap else {
+        return;
+    };
+    let _first = device.ring(65536).unwrap();
+    let before = heap.used(3);
+    let extra = heap.counts[3].saturating_sub(1024) as usize;
+    let mut held = Vec::new();
+    for _ in 0..=extra {
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: 8192,
+                usage: BufferUsage::COPY_SRC,
+                memory: Memory::Shared,
+                label: "optional upload",
+            })
+            .unwrap();
+        if !buffer.desc().usage.contains(BufferUsage::STORAGE)
+            || buffer.inner.0.try_storage_index(true).is_none()
+        {
+            break;
+        }
+        held.push(buffer);
+    }
+    assert_eq!(held.len(), extra);
+    assert_eq!(heap.used(3), before + extra);
+    let _ring = device.ring(65536).unwrap();
+    assert_eq!(heap.used(3), before + extra + 1);
+    drop(held);
+    queue.trim().unwrap();
+    assert_eq!(heap.used(3), before + 1);
+    let result = readback(&device, 8192);
+    assert_eq!(result.mapped_prefix(64).unwrap().len(), 64);
+    if extra > 0 {
+        assert!(result.inner.0.try_storage_index(true).is_some());
+    }
+}
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
 fn shader_copies_move_the_same_bytes_as_native_ones() {
     for disable in [Modern::empty(), Modern::all()] {
         let (device, mut queue) = gpu!(disable);

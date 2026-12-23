@@ -1242,8 +1242,9 @@ impl Device {
             })
             .map_err(|e| Error::Unavailable(format!("Vulkan allocator: {e}")))?;
 
+            let shader_copies = adapter.props.vendor_id == QUALCOMM;
             let heap = if use_indexing {
-                match binding::Heap::new(instance, physical, device) {
+                match binding::Heap::new(instance, physical, device, shader_copies) {
                     Ok(heap) => Some(heap),
                     Err(error) => {
                         drop(allocator);
@@ -1308,7 +1309,7 @@ impl Device {
                 #[cfg(feature = "counters")]
                 promoted_stores: AtomicU64::new(0),
                 eds,
-                shader_copies: adapter.props.vendor_id == QUALCOMM,
+                shader_copies,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
                 spirv_cache: Mutex::new(shader::SpirvCache::default()),
                 heap,

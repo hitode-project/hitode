@@ -22,13 +22,17 @@ pub(super) struct BufferCore {
 impl BufferCore {
     // COPY buffers only need a heap entry if a shader performs the copy.
     pub(super) fn storage_index(&self) -> Result<u32> {
+        self.try_storage_index(false)
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))
+    }
+    pub(super) fn try_storage_index(&self, optional: bool) -> Option<u32> {
         if let Some(&index) = self.storage.get() {
-            return Ok(index);
+            return Some(index);
         }
         let Some(heap) = &self.context.heap else {
-            return Ok(0);
+            return Some(0);
         };
-        let index = heap.insert(
+        let index = heap.try_insert(
             &self.context,
             3,
             Some(
@@ -37,11 +41,12 @@ impl BufferCore {
                     .range(self.desc.size),
             ),
             None,
+            optional,
         )?;
         if self.storage.set(index).is_err() {
             heap.free(3, index);
         }
-        Ok(*self.storage.get().unwrap())
+        Some(*self.storage.get().unwrap())
     }
 }
 impl Drop for BufferCore {
