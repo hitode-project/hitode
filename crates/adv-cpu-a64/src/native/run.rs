@@ -1368,12 +1368,26 @@ impl Native {
         }
     }
 
-    fn restore_resident_retry(&mut self, eip: u32) {
-        let head = self.plans.resident_mut(eip).unwrap();
-        head.reject_append();
-        let period = head.retry_period();
-        self.code.publish_resident(eip, period);
-        self.code.sync();
+    fn reject_append(&mut self, eip: u32) {
+        // An unprofitable target still needs a pass-through entry. Existing
+        // targets keep their installed code and scoped jobs.
+        if let Some(row) = &self.code.resident(eip).unwrap().row_entry {
+            self.publish_row_router(eip, row.slot);
+        } else {
+            let head = self.plans.resident_mut(eip).unwrap();
+            head.reject_append();
+            self.code.publish_resident(eip, head.retry_period());
+            self.code.sync();
+        }
+    }
+
+    fn publish_row_router(&mut self, eip: u32, slot: (u8, u32)) {
+        let head = self.plans.resident(eip).unwrap();
+        if self.code.publish_row_targets(eip, slot, &head.row_targets) {
+            self.repoint_resident_edges(eip, self.code.resident(eip).unwrap().entry());
+        } else {
+            self.decline_resident(eip, Decline::CacheFull);
+        }
     }
 
     pub(super) fn sample_resident_link(&mut self, cpu: &CpuState, eip: u32, point: usize) {
@@ -1646,45 +1660,25 @@ impl Native {
                                     self.publish_scope(eip);
                                 }
                                 Err(Decline::Unprofitable)
-                                    if done.task == compile::Task::Append
-                                        && self.code.resident(eip).unwrap().row_entry.is_none() =>
+                                    if done.task == compile::Task::Append =>
                                 {
-                                    self.restore_resident_retry(eip);
+                                    self.reject_append(eip);
                                 }
                                 Err(reason) => self.decline_resident(eip, reason),
                             }
                         }
-                        (Some(Err(reject)), target) => {
-                            let head = self.plans.resident_mut(eip).unwrap();
-                            let slot = match (done.task, target) {
-                                (compile::Task::Discover, Some(target)) => {
-                                    head.row_targets.push(target.value);
-                                    Some((target.base, target.offset))
-                                }
-                                (compile::Task::Append, _) => self
-                                    .code
-                                    .resident(eip)
+                        (Some(Err(reject)), target) => match (done.task, target) {
+                            (compile::Task::Discover, Some(target)) => {
+                                self.plans
+                                    .resident_mut(eip)
                                     .unwrap()
-                                    .row_entry
-                                    .as_ref()
-                                    .map(|row| row.slot),
-                                _ => None,
-                            };
-                            if let Some(slot) = slot {
-                                if self.code.publish_row_targets(eip, slot, &head.row_targets) {
-                                    self.repoint_resident_edges(
-                                        eip,
-                                        self.code.resident(eip).unwrap().entry(),
-                                    );
-                                } else {
-                                    self.decline_resident(eip, Decline::CacheFull);
-                                }
-                            } else if done.task != compile::Task::Append {
-                                self.decline_resident(eip, Decline::Compile(reject));
-                            } else {
-                                self.restore_resident_retry(eip);
+                                    .row_targets
+                                    .push(target.value);
+                                self.publish_row_router(eip, (target.base, target.offset));
                             }
-                        }
+                            (compile::Task::Append, _) => self.reject_append(eip),
+                            _ => self.decline_resident(eip, Decline::Compile(reject)),
+                        },
                         _ => {}
                     }
                 }

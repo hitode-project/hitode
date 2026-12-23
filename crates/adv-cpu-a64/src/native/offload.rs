@@ -1643,8 +1643,11 @@ impl<'a, U, R> Session<'a, U, R> {
                 .merge(done.speculation);
         }
         if let Some(version) = version {
-            self.code.resident(eip).unwrap().versions[usize::from(version)]
-                .account_rows(done.rows, row_work);
+            self.code.resident(eip).unwrap().versions[usize::from(version)].account_rows(
+                done.rows,
+                row_work,
+                done.completion.retired,
+            );
         }
         let (_, policy) = self.job(key).unwrap();
         policy.observe(
@@ -2492,7 +2495,7 @@ mod tests {
         assert_eq!(snapshot(memory), offered_memory);
     }
 
-    // spec: A64-OPT-9
+    // spec: A64-OPT-8 A64-OPT-9
     #[test]
     fn split_heavy_row_ledger_keeps_the_driver() {
         row_ledger(16);
@@ -2534,6 +2537,7 @@ mod tests {
         let costs = native.code.resident(CODE).unwrap().versions[0]
             .row_price
             .unwrap();
+        let mut retired = 0;
         let rows = (0..splits)
             .map(|_| {
                 let policy = &native.scoped_jobs[&(CODE, 0)].policy;
@@ -2556,7 +2560,7 @@ mod tests {
                 });
                 native.with_computation(
                     memory,
-                    &mut 0,
+                    &mut retired,
                     (Arc::new(AtomicU32::new(0)), 0),
                     None,
                     &mut |session| assert!(session.run_local(1, &context).is_some()),
@@ -2588,6 +2592,13 @@ mod tests {
             "{splits} admissions, {rows} rows, {failures} failures, guard and savings costs {costs:?}"
         );
         assert_eq!(native.plans.resident(CODE).unwrap().declined(), splits == 0);
+        if let Some(version) = site.versions.first() {
+            let expected = (
+                version.slot.entries.get() + splits,
+                version.slot.countdown[1].get() + retired,
+            );
+            assert_eq!(native.code.finish_probation(CODE, 0), expected);
+        }
     }
 
     fn scoped_split(frame: bool, conditional_mmx: bool, raw: bool, shuffle: Option<u8>) {

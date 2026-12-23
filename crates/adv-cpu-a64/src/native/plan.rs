@@ -769,9 +769,13 @@ impl Probation {
     }
 
     pub fn profitable(&self, entries: u64, retired: u64) -> bool {
-        let entries = entries + self.cold_entries;
-        let retired = retired + self.cold_retired;
-        retired / entries / self.iteration_retired * self.saved_words >= self.entry_exit_words
+        let entries = u128::from(entries + self.cold_entries);
+        if entries == 0 {
+            return false;
+        }
+        let retired = u128::from(retired + self.cold_retired);
+        retired * u128::from(self.saved_words)
+            >= entries * u128::from(self.iteration_retired) * u128::from(self.entry_exit_words)
     }
 }
 
@@ -1263,5 +1267,18 @@ mod tests {
         assert!(!arbiter.sample(0x2000, 3));
         assert!(!arbiter.sample(0x2000, 3));
         assert!(arbiter.sample(0x2000, 3));
+    }
+
+    // spec: A64-OPT-8
+    #[test]
+    fn probation_preserves_fractional_iterations() {
+        let prob = Probation::price(Some(2400), 1400, 100, 300)
+            .unwrap()
+            .unwrap();
+        // 127 full-trace equivalents across 256 arrivals (~0.496 trace/entry)
+        // saves 127 * 1000 = 127_000 words >= 256 * 300 = 76_800 entry/exit words.
+        assert!(prob.profitable(256, 127 * 100));
+        assert!(!prob.profitable(256, 70 * 100));
+        assert!(!prob.profitable(0, 127 * 100));
     }
 }
