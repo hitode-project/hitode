@@ -1015,9 +1015,9 @@ fn multisample_pixel_uav_invocations_and_pipeline_count() {
                     } else {
                         pieces
                     };
-                    // Adreno runs a clipped primitive whole, so its pieces
-                    // share one invocation.
-                    let whole = cfg!(target_os = "android") && pieces > 1;
+                    // A driver that reports a full helper quad for this single
+                    // pixel can rasterize clipped pieces in one invocation.
+                    let whole = !metal && pieces > 1 && color_only[7] == 4;
                     assert!(
                         count == expected || whole && !sample_frequency && !early && count == 1,
                         "{row}: {count}, expected {expected}"
@@ -1028,15 +1028,24 @@ fn multisample_pixel_uav_invocations_and_pipeline_count() {
                     } else if sample_frequency {
                         expected_stats[7] = covered.into();
                     }
-                    if cfg!(target_os = "android") {
-                        // Vulkan leaves the clipper's output count to the driver
-                        // and may count helper invocations.
-                        for counter in [6, 7] {
-                            assert!(query_stats[counter] >= expected_stats[counter], "{row}");
-                            expected_stats[counter] = query_stats[counter];
-                        }
+                    if !metal && color_only[7] == 4 {
+                        // Vulkan can count clipped pieces in sample groups.
+                        // Sample shading can run a helper quad per covered sample.
+                        assert_eq!(&query_stats[..6], &expected_stats[..6], "{row}");
+                        assert_eq!(&query_stats[8..], &expected_stats[8..], "{row}");
+                        let clip_counts = color_only[6]..=color_only[6] * u64::from(samples);
+                        assert!(
+                            clip_counts.contains(&query_stats[6]),
+                            "{row}: {query_stats:?} vs {expected_stats:?}"
+                        );
+                        assert!(
+                            query_stats[7] == expected_stats[7]
+                                || sample_frequency && query_stats[7] == 4 * expected_stats[7],
+                            "{row}: {query_stats:?} vs {expected_stats:?}"
+                        );
+                    } else {
+                        assert_eq!(query_stats, expected_stats, "{row}");
                     }
-                    assert_eq!(query_stats, expected_stats, "{row}");
 
                     let centroid = interpolation == Some(D3D10_SB_INTERPOLATION_LINEAR_CENTROID);
                     let expected_color = if early {
