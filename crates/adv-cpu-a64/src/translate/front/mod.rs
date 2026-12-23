@@ -7,6 +7,7 @@
 
 pub(crate) mod decode;
 pub(crate) mod flags;
+mod foresee;
 pub(crate) mod forms;
 pub(super) mod plans;
 mod quick_form;

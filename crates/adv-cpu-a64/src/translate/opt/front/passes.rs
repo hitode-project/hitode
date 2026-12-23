@@ -2,12 +2,13 @@
 //! read by execution or recovery. Floating operations remain until validation.
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
+mod reach;
 pub(in crate::translate::opt) mod slp;
 
 use super::{
     BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Source, Target, Type, Value, VecOp, VecUnary, affine,
-    disjoint_ranges, facts,
+    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
+    affine, disjoint_ranges, facts,
 };
 use crate::translate::front::flags::FlagSet;
 use crate::translate::opt::verify::{dominates, dominators};
@@ -21,6 +22,12 @@ pub(super) struct Resident<'a> {
     pub regions: &'a BTreeMap<RecordId, RecordId>,
     pub frame_guards: &'a std::collections::BTreeSet<RecordId>,
     pub frame_range: Option<(i32, i32)>,
+    /// Whether the form is to gain from guards that hold for one slice.
+    pub sliced: bool,
+    /// The entry guard that must keep all other accesses off the frame.
+    pub off_frame: Option<u32>,
+    /// The entry guard that may keep stores off what loads read each time.
+    pub off_reads: Option<u32>,
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -33,7 +40,7 @@ pub(super) fn run(
     written_frame: &std::collections::BTreeSet<i32>,
     frame_hoist_safe: bool,
     mut resident: Option<&mut Resident<'_>>,
-) {
+) -> Result<(), Reject> {
     if let Some(i) = func.entry.iter().position(|s| *s == Source::Eflags) {
         let base = func.blocks[0].params[i];
         for block in &mut func.blocks {
@@ -74,7 +81,19 @@ pub(super) fn run(
     while entry_flags(func, demand.as_deref()) {
         settle(func);
     }
+    // Before hoisting, which relies on it: deferred writes are not in the IR.
+    if let Some(r) = &resident
+        && let Some(guard) = r.off_frame
+        && !entry_register(func, ESP)
+            .zip(r.frame_range)
+            .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
+    {
+        return Err(Reject::Frame);
+    }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
+    if resident.as_ref().is_some_and(|r| r.sliced) && func.slice.is_none() {
+        return Err(Reject::Slice);
+    }
     settle(func);
     if let Some(r) = &resident {
         store_guards(func, loads, r);
@@ -114,6 +133,10 @@ pub(super) fn run(
     } else {
         None
     };
+    if let Some(r) = &resident {
+        let ids: Vec<_> = r.off_frame.into_iter().chain(r.off_reads).collect();
+        reach::number_last(func, &ids);
+    }
     group_stores(func, facts, loads, stores, resident.is_some());
     sse_inputs(func);
     dead(func);
@@ -124,6 +147,14 @@ pub(super) fn run(
         dead(func);
     }
     validations(func);
+    Ok(())
+}
+
+/// The parameter that holds a guest register at entry.
+fn entry_register(func: &Func, register: u8) -> Option<Value> {
+    let at = |&s: &Source| s == Source::Reg(register);
+    let i = func.entry.iter().position(at)?;
+    Some(func.blocks[0].params[i])
 }
 
 fn map_op(op: &mut Op, aliases: &[Value]) {
@@ -176,6 +207,8 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::PageCross { addr: a, .. }
         | Op::Host(a)
         | Op::Aligned { addr: a, .. }
+        | Op::Expect { value: a, .. }
+        | Op::Private { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
         | Op::Test { flags: a, .. } => f(a),
@@ -531,22 +564,19 @@ fn propagate(func: &mut Func) -> bool {
         }
     }
     let mut changed = false;
-    for b in 1..func.blocks.len() {
-        for (p, &param) in func.blocks[b].params.iter().enumerate() {
-            let arrivals: Vec<Value> = func
-                .blocks
-                .iter()
-                .flat_map(|b| b.end.targets())
-                .filter(|t| t.block.0 as usize == b)
-                .map(|t| resolve(t.args[p], &alias))
-                .filter(|&v| v != param)
-                .collect();
-            if let Some(&first) = arrivals.first() {
-                let same = arrivals.iter().all(|&v| v == first);
-                if same {
-                    alias[param.0 as usize] = first;
-                    changed = true;
-                }
+    let mut arrivals = vec![Vec::new(); func.blocks.len()];
+    for target in func.blocks.iter().flat_map(|b| b.end.targets()) {
+        arrivals[target.block.0 as usize].push(target.args.as_slice());
+    }
+    for (block, arrivals) in func.blocks.iter().zip(&arrivals).skip(1) {
+        for (p, &param) in block.params.iter().enumerate() {
+            let arrivals = arrivals.iter().map(|args| resolve(args[p], &alias));
+            let mut others = arrivals.filter(|&v| v != param);
+            if let Some(first) = others.next()
+                && others.all(|v| v == first)
+            {
+                alias[param.0 as usize] = first;
+                changed = true;
             }
         }
     }
@@ -855,6 +885,8 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
                     IntUnary::High32 => x >> 32,
                     IntUnary::Widen => x & u128::from(u32::MAX),
                     IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
+                    IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
+                    IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
                     IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
                 },
                 if matches!(op, IntUnary::Low32 | IntUnary::High32) {
@@ -1619,7 +1651,13 @@ fn hoist(
     stores: &BTreeMap<RecordId, usize>,
     mut resident: Option<&mut Resident<'_>>,
 ) {
-    let every = per_iteration(func, resident.is_some());
+    let off_reads = resident.as_ref().and_then(|r| r.off_reads);
+    let early = per_iteration(func, resident.is_some(), true);
+    // Where no store can write what a load reads, it may come after one.
+    let every = match off_reads {
+        Some(_) => per_iteration(func, true, false),
+        None => early.clone(),
+    };
     let mut available = vec![false; func.types.len()];
     for (&p, source) in func.blocks[0].params.iter().zip(&func.entry) {
         available[p.0 as usize] = resident.is_none() || matches!(source, Source::Reg(_));
@@ -1647,7 +1685,16 @@ fn hoist(
         b.insts
             .iter()
             .any(|(_, op)| matches!(op, Op::FrameStore { .. }))
-    });
+    }) && resident.as_ref().is_none_or(|r| r.off_frame.is_none());
+    // The stores that may write what a load reads.
+    let conflicts = |i: usize, addr: Value, width: u8| {
+        let defs = &defs;
+        let apart = move |&(store, bytes, site): &(Value, u8, usize)| {
+            relation(defs, store, bytes, addr, width) == Some(true)
+                || facts.disjoint_effects(site, i)
+        };
+        writes.iter().filter(move |w| !apart(w))
+    };
     let invariant = |r: Value, op: Op| {
         let Op::Load {
             addr,
@@ -1663,10 +1710,7 @@ fn hoist(
             facts.invariant_read(i)
                 || resident.is_some()
                     && !frame_commits
-                    && writes.iter().all(|&(store, bytes, site)| {
-                        relation(&defs, store, bytes, addr, width) == Some(true)
-                            || facts.disjoint_effects(site, i)
-                    })
+                    && conflicts(i, addr, width).next().is_none()
         })
     };
     // What could move, then what hoisted loads need.
@@ -1692,11 +1736,48 @@ fn hoist(
             break;
         }
     }
+    let mut kept = std::collections::BTreeSet::new();
+    if let (Some(id), Some(resident)) = (off_reads.filter(|_| !frame_commits), &resident) {
+        let mut repeated = Vec::new();
+        for (b, block) in func.blocks.iter().enumerate().skip(1) {
+            let mut before_effect = early[b];
+            for &(r, op) in &block.insts {
+                if let (
+                    Some(load),
+                    Op::Load {
+                        addr,
+                        width,
+                        pc,
+                        clock: false,
+                        scope: None,
+                        ..
+                    },
+                ) = (r, op)
+                    && every[b]
+                    && !(before_effect && invariant(load, op))
+                    && movable[addr.0 as usize]
+                    && !(resident.refused)(pc)
+                    && let Some(&i) = loads.get(&load)
+                {
+                    let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
+                    repeated.push(reach::Repeated {
+                        load,
+                        addr,
+                        width,
+                        stores: stores.collect(),
+                    });
+                }
+                before_effect &= !hoist_effect(op);
+            }
+        }
+        kept = reach::keep_off_reads(func, &repeated, id);
+        available.resize(func.types.len(), false);
+    }
     let mut spans = Vec::<PlainRead>::new();
     if let Some(resident) = &resident {
         let mut remaining = MAX_PLAIN_FACTS - resident.plain_sites.len();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
-            let mut before_effect = every[b];
+            let mut before_effect = early[b];
             for &(r, op) in &block.insts {
                 if let (
                     Some(r),
@@ -1704,8 +1785,7 @@ fn hoist(
                         addr, width, pc, ..
                     },
                 ) = (r, op)
-                    && before_effect
-                    && invariant(r, op)
+                    && (before_effect && invariant(r, op) || kept.contains(&r))
                     && movable[addr.0 as usize]
                 {
                     let (base, start) = address(&defs, addr);
@@ -2149,7 +2229,9 @@ fn hoist_frame_loads(
 
 /// Blocks that run on every iteration of a loop that encloses them: the
 /// loop head dominates them and they dominate one of its backedges.
-fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
+/// The blocks that every iteration runs, and in a resident form with `early`,
+/// before any effect.
+fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
     let count = func.blocks.len();
     let dom = dominators(func);
     if resident {
@@ -2161,7 +2243,7 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
                 .targets()
                 .any(|t| dominates(&dom, t.block.0 as usize, b));
             has_backedge |= backedge;
-            if backedge || block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
+            if backedge || early && block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }
@@ -2461,11 +2543,7 @@ fn apart(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> bool {
 /// A partial store must not change a load that replay from the region would read.
 fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resident<'_>) {
     let defs = definitions(func);
-    let esp = func
-        .entry
-        .iter()
-        .position(|&s| s == Source::Reg(ESP))
-        .map(|i| func.blocks[0].params[i]);
+    let esp = entry_register(func, ESP);
     let mut incoming = vec![std::collections::BTreeSet::new(); func.blocks.len()];
     let mut work: Vec<_> = (1..func.blocks.len()).rev().collect();
     let load = |r: Option<Value>, op: Op| match (r, op) {

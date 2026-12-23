@@ -3425,11 +3425,7 @@ pub(super) fn infer_domain_guards(
     func: &mut Func,
     refused_domain: &dyn Fn(u32) -> bool,
 ) -> Option<DomainSeeds> {
-    if !func.resident
-        || func.blocks.len() <= 1
-        || func.domain_guards.len() >= MAX_DOMAIN_GUARDS
-        || !func.domain_guards.is_empty()
-    {
+    if !func.resident || func.blocks.len() <= 1 || func.domain_guards.len() >= MAX_DOMAIN_GUARDS {
         return None;
     }
     // Block(0) must be a one-shot entry prologue (never a loop head).

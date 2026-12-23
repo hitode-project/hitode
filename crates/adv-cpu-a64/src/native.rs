@@ -819,6 +819,14 @@ impl Native {
         self.code.value_counts.get(&pc).copied().unwrap_or_default()
     }
 
+    /// Whether the first form at `head` keeps accesses off its frame for a
+    /// slice, and whether it keeps stores off what loads read each time.
+    #[cfg(test)]
+    pub(crate) fn slice_guards(&self, head: u32) -> [bool; 2] {
+        let guards = &self.code.resident(head).unwrap().versions[0].domain_guards;
+        crate::translate::opt::front::slice_guards(head).map(|id| guards.contains(&id))
+    }
+
     #[cfg(test)]
     pub(crate) fn span_counts(
         &self,
@@ -2528,6 +2536,15 @@ mod tests {
         state.eip = OUTSIDE;
         native.compiler = compile::Compiler::background();
 
+        // The entry guard goes first, then the check at the store.
+        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+            enter(&mut native, &mut memory, stop, &mut state.clone());
+        }
+        native.install_optimized(true);
+        let resident = native.plans.resident(HEAD).unwrap();
+        let [guard, _] = crate::translate::opt::front::slice_guards(HEAD);
+        assert!(resident.refused_domains.contains(&guard));
+        assert!(!native.slice_guards(HEAD)[0]);
         for _ in 0..2 {
             enter(&mut native, &mut memory, stop, &mut state.clone());
         }
@@ -2542,6 +2559,13 @@ mod tests {
                 .plain_sites
                 .contains(&u32::MAX)
         );
+        // The frame's cell is now a load that the store reaches as well.
+        assert_eq!(native.slice_guards(HEAD), [false, true]);
+        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+            enter(&mut native, &mut memory, stop, &mut state.clone());
+        }
+        native.install_optimized(true);
+        assert_eq!(native.slice_guards(HEAD), [false; 2]);
 
         let before = native.diagnostics.resident_entries;
         let cold = native.diagnostics.resident_cold_exits;
@@ -3655,8 +3679,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx = 0
             state.regs[3] = cols; // ebx = cols
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -3664,12 +3688,12 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, slope: f64, base: f32| {
-            memory.write(OUTPUT + 0x1020, &slope.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &base.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &slope.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &base.to_le_bytes()).unwrap();
         };
         let read_i32s = |memory: &Memory, cols: u32| -> Vec<i32> {
             memory
-                .read(OUTPUT, cols as usize * 4)
+                .read(OUTPUT + 0x1000, cols as usize * 4)
                 .unwrap()
                 .as_chunks::<4>()
                 .0
@@ -3707,7 +3731,8 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 1);
+            // The range guard, then the one for the frame.
+            assert_eq!(version.domain_guards.len(), 2);
             assert!(!version.plain_sites.is_empty());
             assert!(
                 native.plans.resident(HEAD).unwrap().probation[0].is_some(),
@@ -3811,7 +3836,7 @@ mod tests {
                 .iter()
                 .find(|v| v.enabled)
                 .expect("rebuilt enabled general resident version");
-            assert!(rebuilt.domain_guards.is_empty());
+            assert!(!rebuilt.domain_guards.contains(&guard_id));
             assert_eq!(rebuilt.plain_sites, initial_plain);
 
             // Both out-of-domain and in-domain calls run cleanly on the rebuilt form.
@@ -4080,8 +4105,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4091,12 +4116,8 @@ mod tests {
         let run = |cols: u32| {
             let (mut memory, mut native, stop) = resident_loop(body);
             native.count_resident_entries = true;
-            memory
-                .write(OUTPUT + 0x1020, &4.0f64.to_le_bytes())
-                .unwrap();
-            memory
-                .write(OUTPUT + 0x1030, &10.0f32.to_le_bytes())
-                .unwrap();
+            memory.write(OUTPUT + 0x20, &4.0f64.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &10.0f32.to_le_bytes()).unwrap();
             let at = make_cpu(HEAD, cols);
             native
                 .translate(
@@ -4108,7 +4129,7 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 2);
+            assert_eq!(version.domain_guards.len(), 3);
             assert_eq!(version.domain_saved_per_iter[1], 1);
             let fma_guard = version.domain_guards[1];
             for _ in 0..plan::PROBATION + 4 {
@@ -4123,7 +4144,7 @@ mod tests {
                     assert!(steps <= 8, "stuck at eip={:#x}", state.eip);
                 }
                 let got: Vec<i32> = memory
-                    .read(OUTPUT, cols as usize * 4)
+                    .read(OUTPUT + 0x1000, cols as usize * 4)
                     .unwrap()
                     .as_chunks::<4>()
                     .0
@@ -4191,8 +4212,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4200,10 +4221,10 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, s0: f64, s1: f64, b0: f32, b1: f32| {
-            memory.write(OUTPUT + 0x1020, &s0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &s1.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1030, &b0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1034, &b1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &s0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &s1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &b0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x34, &b1.to_le_bytes()).unwrap();
         };
 
         let (mut memory, mut native, stop) = resident_loop(body);
@@ -4212,11 +4233,11 @@ mod tests {
         assert!(native.force_resident_at(&mut memory, make_cpu(HEAD, 8)));
 
         let version = &native.code.resident(HEAD).unwrap().versions[0];
-        assert_eq!(version.domain_guards.len(), 2);
+        assert_eq!(version.domain_guards.len(), 3);
         let range_guard = version.domain_guards[0];
         let fma_guard = version.domain_guards[1];
-        assert_eq!(version.domain_guard_words.len(), 2);
-        assert_eq!(version.domain_saved_per_iter.len(), 2);
+        assert_eq!(version.domain_guard_words.len(), 3);
+        assert_eq!(version.domain_saved_per_iter.len(), 3);
         assert!(version.domain_saved_per_iter[0] >= 12);
         assert_eq!(version.domain_saved_per_iter[1], 2);
 
