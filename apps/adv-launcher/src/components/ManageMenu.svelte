@@ -6,6 +6,7 @@
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
+  import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
@@ -143,6 +144,7 @@
   aria-label={t("更多操作")}
   tabindex="-1"
   bind:this={menu}
+  {@attach returnFocus}
   {onkeydown}
   transition:fly={{ y: -4, duration: motionMs("fast") }}
 >

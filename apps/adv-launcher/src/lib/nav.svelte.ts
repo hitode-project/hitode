@@ -189,7 +189,8 @@ class Navigator {
       if (flying) this.#markCover(gameId);
     });
     this.#transition = transition;
-    if (flying && flight) void transition.ready.then(() => resumeFlight(flight), () => {});
+    // `ready` rejects when a newer change skips this one; the old screen is gone then.
+    void transition?.ready.then(() => { if (flying && flight) resumeFlight(flight); }, () => {});
     const release = flying ? pressThrough(transition) : null;
     const turn = ++this.#turn;
     const done = () => {

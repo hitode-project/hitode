@@ -968,4 +968,12 @@
     padding: 7px 10px;
     font-size: 13px;
   }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .map-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
 </style>

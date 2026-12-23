@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import { t } from "./i18n.svelte";
 import { call, inTauri, invokeHost } from "./bridge";
 import { device } from "./device.svelte";
@@ -270,6 +271,9 @@ export abstract class ReportDelivery {
   }
 }
 
+/** What was written about a game and not sent yet, kept until the launcher closes. */
+const drafts = new Map<string, string>();
+
 export class ReportForm extends ReportDelivery {
   situation = $state<Situation>("no_start");
   edition = $state("");
@@ -292,6 +296,14 @@ export class ReportForm extends ReportDelivery {
     isRunning: () => boolean = () => false,
   ) {
     super();
+    const id = untrack(game)?.id;
+    if (id) {
+      this.note = drafts.get(id) ?? "";
+      $effect(() => {
+        if (this.trimmed && this.view !== "sent" && this.view !== "saved") drafts.set(id, this.note);
+        else drafts.delete(id);
+      });
+    }
     $effect(() => {
       const g = game();
       const s = summary();

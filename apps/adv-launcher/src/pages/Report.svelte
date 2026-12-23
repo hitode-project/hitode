@@ -37,7 +37,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.isComposing) return;
     if (form.view === "error") form.view = "form";
     else close();
   }}

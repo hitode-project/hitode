@@ -295,6 +295,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
     if (event.key === "Escape") {
       if (contextMenu) {
         event.preventDefault();
@@ -588,6 +589,9 @@
     height: 36px;
     border-radius: 99px;
     padding-inline: 14px;
+  }
+  input::-webkit-search-cancel-button {
+    display: none;
   }
   .clear-search {
     all: unset;

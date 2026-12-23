@@ -193,4 +193,9 @@
     margin: 4px 12px;
     background: var(--line);
   }
+  .nav:focus-visible,
+  .item:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
 </style>

@@ -22,6 +22,7 @@
   import SettingsAccent from "../components/SettingsAccent.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { device } from "../lib/device.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
@@ -165,6 +166,7 @@
       return true;
     });
   });
+  const takeFocus = (node: HTMLElement) => node.focus({ preventScroll: true });
   function keys(e: KeyboardEvent) {
     if (e.defaultPrevented || e.isComposing || manage || sorting || document.querySelector(".add-game .options"))
       return;
@@ -361,6 +363,9 @@
       role="dialog"
       aria-modal="true"
       aria-label={t("强调色")}
+      tabindex="-1"
+      {@attach dialogFocus}
+      {@attach takeFocus}
     >
       <SettingsAccent preview={(accent) => shelf?.scenePreview(accent)} />
       <SettingsSeg
@@ -404,6 +409,9 @@
     role="dialog"
     aria-modal="true"
     aria-label={t("游戏详情")}
+    tabindex="-1"
+    {@attach dialogFocus}
+    {@attach takeFocus}
     inert={!!manage}
   >
     <div class="inspector-body">
@@ -556,6 +564,9 @@
     min-width: 0;
     width: 100%;
     outline: none;
+  }
+  .search:has(button) input::-webkit-search-cancel-button {
+    display: none;
   }
   .search:focus-within {
     outline: 2px solid var(--accent);

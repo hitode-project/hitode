@@ -20,10 +20,11 @@
       set(key, value);
       return;
     }
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       set(key, value);
       flushSync();
     });
+    void transition?.ready.catch(() => {});
   }
 </script>
 

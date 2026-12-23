@@ -387,4 +387,12 @@
     color: var(--fg3);
     text-align: center;
   }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pen-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
 </style>

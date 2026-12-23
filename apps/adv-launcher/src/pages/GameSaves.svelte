@@ -461,7 +461,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       if (importing) importing = false;
       else nav.back();
@@ -1168,6 +1168,12 @@
   }
   .link-btn:hover {
     color: var(--fg);
+  }
+  .link-btn:focus-visible,
+  .chip:focus-visible,
+  .fold-head:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .inline-form {
     padding: 10px 0 12px;

@@ -164,7 +164,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented && !device.phone) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !device.phone) {
       e.preventDefault();
       nav.back();
     }

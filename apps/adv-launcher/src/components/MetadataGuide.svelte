@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from "svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { locale, t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { SENT, SOURCES, SOURCE_PREF, sourceOrder, type Source } from "../lib/metadata";
@@ -58,6 +59,7 @@
     aria-modal="true"
     aria-labelledby="metadata-guide-title"
     tabindex="-1"
+    {@attach dialogFocus}
     onkeydown={(event) => {
       if (event.key === "Escape") {
         event.preventDefault();

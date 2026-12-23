@@ -2,6 +2,7 @@
   import { popStar } from "../lib/star";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   let cover = $state(false);
@@ -143,7 +144,7 @@
 
 {#if !subdialog}
 <div class="pm">
-  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade={{ duration: motionMs("base") }}></button>
+  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade|global={{ duration: motionMs("base") }}></button>
     <div
       class="sheet"
       class:dragging
@@ -151,9 +152,10 @@
       aria-modal="true"
       aria-label={t("更多操作")}
       tabindex="-1"
+      {@attach dialogFocus}
       bind:this={sheet}
       style:translate={offset ? `0 ${offset}px` : undefined}
-      transition:fly={{ y: centered.current ? 14 : 260, duration: motionMs(centered.current ? "base" : "medium") }}
+      transition:fly|global={{ y: centered.current ? 14 : 260, duration: motionMs(centered.current ? "base" : "medium") }}
     >
       <div class="grab-area" class:draggable={!centered.current} aria-hidden="true"
         onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd} onlostpointercapture={dragEnd}>

@@ -716,6 +716,10 @@
         <div
           class="grid stickers"
           data-stickers
+          onfocusin={(e) => {
+            // Tabbing scrolls the shelf too, but it is not browsing.
+            if (e.target instanceof Element && e.target.matches(":focus-visible")) reveal();
+          }}
           class:zoomable={pinching || fitting}
           class:compact={compactLayout}
           style:width={fitting ? width + "px" : undefined}

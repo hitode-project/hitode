@@ -4,6 +4,7 @@
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
   import { workKey } from "../lib/metadata";
   import { prefs } from "../lib/prefs.svelte";
+  import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { Novel } from "../lib/host";
@@ -63,6 +64,7 @@
     if (!saving) onclose();
   }
   onMount(() => {
+    const release = returnFocus(dialog);
     dialog.showModal();
     const off = nav.onBack(() => {
       dismiss();
@@ -72,6 +74,7 @@
     return () => {
       off();
       dialog?.close();
+      release();
       if (blob) URL.revokeObjectURL(blob);
     };
   });

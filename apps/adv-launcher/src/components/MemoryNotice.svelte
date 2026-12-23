@@ -4,6 +4,7 @@
   import { inTauri } from "../lib/bridge";
   import { jit } from "../lib/jit.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import Portal from "./Portal.svelte";
   import { pop, veil } from "../lib/transitions";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
@@ -38,6 +39,7 @@
     aria-modal="true"
     aria-labelledby="memory-notice-title"
     tabindex="-1"
+    {@attach dialogFocus}
     onkeydown={(event) => {
       if (event.key === "Escape") {
         event.preventDefault();

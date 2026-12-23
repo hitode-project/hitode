@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
@@ -44,7 +45,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !dialog?.inert) {
+    if (e.key === "Escape" && !e.isComposing && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -55,7 +56,7 @@
 <Portal>
   <div class="backdrop">
   <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="edit-title-heading" {@attach dialogFocus}>
     <form onsubmit={save}>
       <header class="head">
         <h2 id="edit-title-heading">{t("编辑标题")}</h2>

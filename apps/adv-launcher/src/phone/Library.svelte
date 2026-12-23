@@ -378,6 +378,9 @@
   @keyframes pill-in {
     from { opacity: 0.72; transform: translateX(-8px); }
   }
+  input::-webkit-search-cancel-button {
+    display: none;
+  }
   .clear-search {
     all: unset;
     flex: none;

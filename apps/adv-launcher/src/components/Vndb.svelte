@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { locale, t } from "../lib/i18n.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import { prepareCover, type Candidates, type CoverDraft } from "../lib/cover-art";
@@ -172,7 +173,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (!editing && e.key === "Escape" && !dialog?.inert) {
+    if (!editing && e.key === "Escape" && !e.isComposing && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -186,7 +187,7 @@
 <Portal>
   <div class="backdrop">
   <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="vndb-heading" {@attach dialogFocus}>
     <header class="head">
       <h2 id="vndb-heading">{t("作品资料")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}>

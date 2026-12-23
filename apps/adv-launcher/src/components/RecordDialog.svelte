@@ -8,6 +8,7 @@
   import { library } from "../lib/library.svelte";
   import { SOURCES, workKey } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import Portal from "./Portal.svelte";
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
@@ -86,7 +87,7 @@
 <Portal>
   <div class="backdrop">
   <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:veil></button>
-  <div class="dialog" bind:this={dialog} role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:pop>
+  <div class="dialog" bind:this={dialog} role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" {@attach dialogFocus} transition:pop>
     <header class="head">
       <h2 id="record-dialog-heading">{t("游玩记录")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} disabled={busy || reimporting} onclick={dismiss}>

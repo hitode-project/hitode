@@ -38,7 +38,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       nav.back();
     }

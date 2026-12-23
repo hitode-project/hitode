@@ -291,6 +291,7 @@
     color: var(--on-accent);
   }
   .quality button:focus-visible { outline: 2px solid var(--accent); }
+  .bar .field:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
   .quality button:disabled { cursor: default; opacity: .65; }
   .bar {
     margin: 16px 0 12px;

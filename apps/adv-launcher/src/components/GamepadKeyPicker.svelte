@@ -428,4 +428,8 @@
     padding: 0 10px;
     font-size: 12.5px;
   }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
 </style>

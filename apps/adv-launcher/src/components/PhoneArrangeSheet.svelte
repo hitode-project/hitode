@@ -1,6 +1,7 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -93,6 +94,7 @@
     aria-modal="true"
     aria-label={t("排列")}
     tabindex="-1"
+    {@attach dialogFocus}
     bind:this={sheet}
     style:translate={offset ? `0 ${offset}px` : undefined}
     transition:fly={landscape.current ? { x: 280, duration: motionMs("medium") } : { y: 260, duration: motionMs("medium") }}

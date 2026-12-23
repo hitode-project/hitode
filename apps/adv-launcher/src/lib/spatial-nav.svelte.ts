@@ -259,14 +259,17 @@ class SpatialNav {
 
   /** Captures a lightweight key for the currently focused element before a route change. */
   captureFocusKey(): string | null {
-    if (!this.active) return null;
     const el = document.activeElement;
+    if (!this.active && !el?.matches(":focus-visible")) return null;
     return el instanceof HTMLElement ? focusKeyOf(el) : null;
   }
 
   /** Restores focus after a route change finishes mounting. */
   onRouteCommitted(restoredKey: string | null): void {
-    if (!this.active) return;
+    if (!this.active) {
+      if (restoredKey) void tick().then(() => this.#returnKeyboardFocus(restoredKey));
+      return;
+    }
     this.#layerStack = [];
     this.#lastLayer = null;
     this.#scrollTarget = null;
@@ -283,6 +286,12 @@ class SpatialNav {
       this.#focus(target, false);
       this.#refreshHints(layer);
     });
+  }
+
+  /** Back by keyboard lands on the control that led away, unless the page chose one. */
+  #returnKeyboardFocus(key: string): void {
+    if (document.activeElement && document.activeElement !== document.body) return;
+    findByFocusKey(getFocusables(findActiveLayer()), key)?.focus({ preventScroll: true });
   }
 
   /** Installs global host and pointer listeners; call once from App.svelte. */

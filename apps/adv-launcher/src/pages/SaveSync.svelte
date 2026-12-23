@@ -544,6 +544,7 @@
               placeholder={t("设备名称")}
               bind:value={nameDraft}
               onkeydown={(e) => {
+                if (e.isComposing) return;
                 if (e.key === "Enter") void saveName();
                 if (e.key === "Escape") editingName = false;
               }}
