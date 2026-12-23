@@ -165,11 +165,10 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
     if (setOrigin) cover.style.transformOrigin = "0 0";
-    // Compose additively so lifted selected cards keep their resting transform with zero end snap.
-    cover.animate(
-      [{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "scale(1, 1)" }],
-      { ...options, composite: "add" },
-    );
+    // `scale` leaves the resting transform of a lifted card alone. An additive
+    // transform would too, but it runs off the compositor in Chromium: the cover
+    // then lags behind its caption.
+    cover.animate([{ scale: `${scaleX} ${scaleY}` }, { scale: "1 1" }], options);
     if (radius > 0) {
       cover.animate(
         [
