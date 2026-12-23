@@ -513,7 +513,7 @@
     margin: 4px 0 0 -12px;
   }
   .rawbtn .chev {
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .rawbtn.open .chev {
     transform: rotate(180deg);
@@ -608,7 +608,7 @@
     outline-offset: 2px;
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

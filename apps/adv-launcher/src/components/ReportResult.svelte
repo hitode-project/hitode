@@ -84,7 +84,7 @@
     font-weight: 600;
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

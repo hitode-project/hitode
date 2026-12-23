@@ -37,6 +37,7 @@
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { fadeOnFilter } from "../lib/reflow";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { motionMs, reduced } from "../lib/reduced-motion";
   import Cover from "./Cover.svelte";
   import GameActions from "./GameActions.svelte";
   import Icon from "./Icon.svelte";
@@ -69,7 +70,6 @@
     onoverlap?: (value: number) => void;
   } = $props();
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const systemDark = new MediaQuery("(prefers-color-scheme: dark)");
   const dark = $derived(prefs.theme === "dark" || (prefs.theme === "system" && systemDark.current));
   const snow = $derived(prefs.accent === "blue" && dark);
@@ -704,7 +704,7 @@
       ></div>
     {/if}
     {#if cats.length}
-      <div class="cats" aria-hidden="true" in:fade={{ duration: reduced.current ? 0 : 220 }} out:fade={{ duration: reduced.current ? 0 : 260 }}>
+      <div class="cats" aria-hidden="true" in:fade={{ duration: motionMs(220) }} out:fade={{ duration: motionMs(260) }}>
         {#each cats as cat}<i style={cat.s}></i>{/each}
       </div>
     {/if}
@@ -787,7 +787,7 @@
 </main>
 <div class="burst" bind:this={burst} aria-hidden="true"></div>
 {#if snow && draw && !reduced.current}
-  <div class="snowfall" class:paused out:fade={{ duration: reduced.current ? 0 : 300 }}>
+  <div class="snowfall" class:paused out:fade={{ duration: motionMs(300) }}>
     {#each layers as [id, count, min, max, alpha, time, sway]}
       <div
         aria-hidden="true"
@@ -807,7 +807,7 @@
       class="player"
       class:tidy
       style:--flower={flower}
-      transition:fly={{ duration: reduced.current ? 0 : 270, y: 155 }}
+      transition:fly={{ duration: motionMs(270), y: 155 }}
     >
       {#if snow && draw}<span class="cap" style:background-image={draw.cap("bar", Math.max(width, 240), 6)}
         ></span>{/if}
@@ -1000,7 +1000,7 @@
       0 3px 3px #17264628,
       0 9px 15px -5px #1e213950;
     transition:
-      transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
+      transform 0.3s var(--ease-bounce),
       box-shadow 0.2s;
   }
   .paper :global(.cv.tile) {
@@ -1312,7 +1312,7 @@
     }
     .player :global(.collage > button) {
       transition:
-        transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
+        transform 0.3s var(--ease-bounce),
         color 0.36s ease 0.26s,
         background-color 0.36s ease 0.26s;
     }
@@ -1320,7 +1320,7 @@
       transform: rotate(12deg) scale(1.05);
     }
     .summary :global(.cv.hero) {
-      animation: stick 0.46s cubic-bezier(0.2, 1.5, 0.4, 1);
+      animation: stick 0.46s var(--ease-pop);
     }
     .info {
       animation: caption-in 0.26s ease-out;
@@ -1330,7 +1330,7 @@
     }
     .paper {
       transition:
-        transform 0.36s cubic-bezier(0.2, 1.9, 0.4, 1),
+        transform 0.36s var(--ease-bounce),
         box-shadow 0.22s,
         background-color 0.38s;
     }

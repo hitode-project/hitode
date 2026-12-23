@@ -1,11 +1,11 @@
 import { tick } from "svelte";
+import { EASE } from "./motion";
 import type { LibraryFilter } from "./types";
 
 // FLIP for the library grid: measure the cards, change the layout, then play
 // each card from where it was. Measurements include running animations, so a
 // change in the middle of one continues from what is on screen.
 
-const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 /** The id of the animations played here. */
 export const REFLOW = "reflow";
 
@@ -61,7 +61,7 @@ export function fadeOnFilter(node: HTMLElement, param: LibraryFilter | FilterTra
               { opacity: 0, transform: shift },
               { opacity: 1, transform: "translate3d(0, 0, 0)" },
             ],
-            { duration: 240, easing: EASE },
+            { duration: 240, easing: EASE.glide },
           );
         }
       }
@@ -114,7 +114,7 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   }
   for (const animation of cancel) animation.cancel();
   if (!motion) return;
-  const options = { duration, easing: EASE, id: REFLOW };
+  const options = { duration, easing: EASE.glide, id: REFLOW };
   // Read phase: measure all visible cards and origins before any style or animation writes.
   let coverRadius = -1;
   const moves: {

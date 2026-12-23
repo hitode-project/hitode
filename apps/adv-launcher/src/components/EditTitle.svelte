@@ -93,7 +93,7 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -104,7 +104,7 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     display: flex;

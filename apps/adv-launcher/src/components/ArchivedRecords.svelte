@@ -125,7 +125,7 @@
     display: grid;
     color: var(--fg3);
     opacity: 0.45;
-    transition: opacity 0.14s ease, transform 0.14s ease;
+    transition: opacity var(--motion-fast) ease, transform var(--motion-fast) ease;
   }
   .row-btn:hover .chev {
     opacity: 0.9;

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
@@ -9,6 +8,7 @@
   import { nav } from "../lib/nav.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The "更多操作" menu of the manage screen's detail panel, also used as the
   // desktop card context menu when `position` is given.
@@ -41,7 +41,6 @@
     onsettings,
   }: Props = $props();
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -144,7 +143,7 @@
   tabindex="-1"
   bind:this={menu}
   {onkeydown}
-  transition:fly={{ y: -4, duration: reduced.current ? 0 : 140 }}
+  transition:fly={{ y: -4, duration: motionMs("fast") }}
 >
   {#if !confirming}
     {#if onlaunch}
@@ -318,7 +317,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;

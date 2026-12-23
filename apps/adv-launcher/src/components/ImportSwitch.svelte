@@ -23,7 +23,7 @@
     border-radius: 13px;
     background: var(--off);
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   :global(:root[data-theme="dark"]) .sw {
     --off: rgba(255, 255, 255, 0.2);
@@ -39,7 +39,7 @@
     border-radius: 10px;
     background: var(--knob);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .sw.on {
     background: var(--accent-fill);

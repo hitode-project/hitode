@@ -1173,7 +1173,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--pop);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
   }
   .inline-field:focus-within {
     border-color: var(--accent);
@@ -1199,7 +1199,7 @@
     white-space: nowrap;
     cursor: pointer;
     box-sizing: border-box;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color var(--motion-fast) ease, background-color var(--motion-fast) ease;
   }
   .select-box :global(svg) {
     color: var(--fg3);

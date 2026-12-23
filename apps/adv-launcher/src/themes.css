@@ -3,6 +3,19 @@
   --font-ui: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-ja: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic UI", "Meiryo UI", var(--font-ui);
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  /* Motion. lib/motion.ts mirrors these for scripted animation. Covers, stickers
+     and grid reflow keep their own tuned lengths and share only the curves. */
+  --motion-press: 80ms;
+  --motion-fast: 140ms;
+  --motion-base: 180ms;
+  --motion-medium: 220ms;
+  --motion-slow: 260ms;
+  --motion-panel: 320ms;
+  --motion-page: 360ms;
+  --ease-glide: cubic-bezier(.22, 1, .36, 1);
+  --ease-enter: cubic-bezier(.2, .8, .2, 1);
+  --ease-pop: cubic-bezier(.2, 1.5, .4, 1);
+  --ease-bounce: cubic-bezier(.2, 1.9, .4, 1);
   --chart: var(--accent);
   color-scheme: light;
   --bg: #fafafa;

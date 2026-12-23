@@ -80,7 +80,7 @@
   .sliding:not(.vertical) .nav { white-space: nowrap; }
   :global(:root) .sliding .nav.on { background: transparent; box-shadow: none; }
   @media (prefers-reduced-motion: no-preference) {
-    .indicator { transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
+    .indicator { transition: transform var(--motion-medium) var(--ease-glide); }
     .sliding .nav.on { transition-delay: .04s; }
   }
   @container (max-width: 292px) {
@@ -94,7 +94,7 @@
     all: unset; cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
     gap: 6px; padding-inline: clamp(10px,1.6vw,24px); height: var(--tool-height, 46px);
     border-radius: 99px; font-size: 15px; font-weight: 600; white-space: nowrap;
-    transition: background-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease, transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color var(--motion-medium) ease, color var(--motion-medium) ease, box-shadow var(--motion-medium) ease, transform var(--motion-base) var(--ease-glide);
   }
   .gallery .nav.on { color: var(--on-accent); background: var(--accent-fill); }
   @media (prefers-reduced-motion: reduce) {

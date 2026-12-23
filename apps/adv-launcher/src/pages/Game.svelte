@@ -1647,7 +1647,7 @@
     border-radius: 12px;
     background: var(--off);
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .sw::after {
     content: "";
@@ -1659,7 +1659,7 @@
     border-radius: 9px;
     background: var(--knob);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .sw.on {
     background: var(--accent-fill);
@@ -1806,7 +1806,7 @@
     color: var(--fg2);
     font-size: 12px;
     cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .disc-chip:hover:not(:disabled) {
     background: var(--sel);
@@ -2079,7 +2079,7 @@
     outline-offset: 2px;
   }
   .pop {
-    animation: pop 0.18s ease;
+    animation: pop var(--motion-base) ease;
   }
   @keyframes pop {
     from {
@@ -2092,7 +2092,7 @@
     }
   }
   .fade {
-    animation: fade 0.18s ease;
+    animation: fade var(--motion-base) ease;
   }
   @keyframes fade {
     from {
@@ -2229,7 +2229,7 @@
     text-overflow: ellipsis;
     cursor: pointer;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.15s ease, color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease;
   }
   .tchip:active {
     background: var(--sel);
@@ -2845,7 +2845,7 @@
     place-items: center;
     padding-right: 4px;
     box-sizing: border-box;
-    animation: back 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back 0.5s var(--ease-enter);
   }
   .back.right {
     left: auto;
@@ -2853,7 +2853,7 @@
     border-radius: 38px 0 0 38px;
     padding-right: 0;
     padding-left: 4px;
-    animation: back-right 0.5s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: back-right 0.5s var(--ease-enter);
   }
   .back.right :global(svg) {
     transform: rotate(180deg);
@@ -2875,10 +2875,10 @@
     }
   }
   .slide {
-    animation: slide 0.2s ease;
+    animation: slide var(--motion-base) ease;
   }
   .slide.left {
-    animation: slide-left 0.2s ease;
+    animation: slide-left var(--motion-base) ease;
   }
   @keyframes slide {
     from {

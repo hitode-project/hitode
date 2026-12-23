@@ -97,7 +97,7 @@
     gap: 2px;
   }
   .usage span {
-    transition: width 0.3s ease;
+    transition: width var(--motion-panel) ease;
   }
   .files {
     background: var(--accent);

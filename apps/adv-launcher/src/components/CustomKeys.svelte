@@ -1197,7 +1197,7 @@
     position: absolute;
     inset: 0;
     pointer-events: none;
-    transition: opacity 0.28s ease;
+    transition: opacity var(--motion-slow) ease;
   }
 
   .edit-layer {
@@ -1257,7 +1257,7 @@
     user-select: none;
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.1s ease, border-color 0.1s ease, transform 0.08s ease;
+    transition: background-color var(--motion-press) ease, border-color var(--motion-press) ease, transform var(--motion-press) ease;
   }
   .vkey.round {
     border-radius: 999px;
@@ -1328,16 +1328,16 @@
     pointer-events: none;
     will-change: transform;
     transition:
-      transform 0.14s cubic-bezier(0.22, 1, 0.36, 1),
-      background-color 0.1s ease,
-      border-color 0.1s ease;
+      transform var(--motion-fast) var(--ease-glide),
+      background-color var(--motion-press) ease,
+      border-color var(--motion-press) ease;
   }
   .dp-puck.active {
     background: rgba(255, 255, 255, 0.34);
     border-color: rgba(255, 255, 255, 0.82);
     transition:
-      background-color 0.08s ease,
-      border-color 0.08s ease;
+      background-color var(--motion-press) ease,
+      border-color var(--motion-press) ease;
   }
   .dp-diag {
     stroke: rgba(255, 255, 255, 0.16);
@@ -1596,7 +1596,7 @@
     border-radius: 10px;
     background: var(--off, var(--sel));
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .mini-sw::after {
     content: "";
@@ -1608,7 +1608,7 @@
     border-radius: 8px;
     background: var(--knob, #ffffff);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .mini-sw.on {
     background: var(--accent-fill);
@@ -1720,7 +1720,7 @@
     white-space: nowrap;
     touch-action: pan-y;
     -webkit-tap-highlight-color: transparent;
-    transition: background-color 0.08s ease, transform 0.08s ease;
+    transition: background-color var(--motion-press) ease, transform var(--motion-press) ease;
   }
   .kchip:hover {
     background: var(--sel);
@@ -1793,7 +1793,7 @@
   }
 
   .fade {
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   @keyframes fade {
     from {

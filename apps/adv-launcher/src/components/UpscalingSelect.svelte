@@ -48,7 +48,7 @@
     color: var(--fg);
     font-size: 13px;
     cursor: pointer;
-    transition: background-color 0.15s ease;
+    transition: background-color var(--motion-fast) ease;
   }
   :global([data-panels="cards"]) .selw {
     background: var(--control-fill);

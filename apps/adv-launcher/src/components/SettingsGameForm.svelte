@@ -401,7 +401,7 @@
     border-radius: 3px;
     background: var(--mark);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .row.ov .dot {
     opacity: 1;
@@ -457,7 +457,7 @@
     color: var(--fg);
     font-size: 13px;
     cursor: pointer;
-    transition: background-color 0.15s ease;
+    transition: background-color var(--motion-fast) ease;
   }
   .selw.exe {
     font-family: var(--font-mono);

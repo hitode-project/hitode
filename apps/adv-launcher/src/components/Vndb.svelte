@@ -12,6 +12,7 @@
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
 
   let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
   const candidates = untrack(() => initial);
@@ -221,7 +222,7 @@
             <button
               type="button"
               class="result"
-              transition:slide={{ duration: 180 }}
+              transition:slide={{ duration: motionMs("base") }}
               class:on={selected?.id === vn.id}
               disabled={busy}
               onclick={() => {
@@ -339,7 +340,7 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.44);
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -353,7 +354,7 @@
     border: 1px solid var(--line);
     box-shadow: 0 28px 76px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     flex: 0 0 auto;
@@ -470,7 +471,7 @@
     background: var(--field);
     color: var(--fg);
     cursor: pointer;
-    transition: background-color 0.14s ease, box-shadow 0.14s ease;
+    transition: background-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
   }
   .result:hover:not(:disabled) {
     background: var(--sel);

@@ -365,7 +365,7 @@
     border-radius: 3px;
     background: var(--mark);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .row.ov .dot {
     opacity: 1;

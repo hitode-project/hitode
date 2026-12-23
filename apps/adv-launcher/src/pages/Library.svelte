@@ -37,6 +37,8 @@
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { device } from "../lib/device.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { EASE, MOTION } from "../lib/motion";
+  import { motionMs, reduced } from "../lib/reduced-motion";
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
@@ -74,7 +76,6 @@
   const items = $derived(library.visible(filter, query, preview));
 
   const floating = $derived(appearance.floatingLibrary);
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const narrow = new MediaQuery("(max-width: 1100px)");
   const size = new CardSize("cardWide", 96, 260);
   const compactGame = $derived((view.compactId && library.get(view.compactId)) || lastPlayedGame(library.games));
@@ -139,14 +140,14 @@
       flushSync(apply);
       size.width = grid.clientWidth;
       if (headerBefore.length) {
-        const duration = floating ? 320 : 220;
+        const duration = floating ? MOTION.panel : MOTION.medium;
         const after = headerItems.map((el) => el.getBoundingClientRect().left);
         headerItems.forEach((el, i) => {
           const dx = headerBefore[i]! - after[i]!;
           if (Math.abs(dx) > 0.5) {
             el.animate(
               [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "none" }],
-              { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+              { duration, easing: EASE.glide },
             );
           }
         });
@@ -430,7 +431,7 @@
     </div>
 
     {#if narrow.current && detail}
-      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")} transition:fade={{ duration: reduced.current ? 0 : 200 }}></button>
+      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")} transition:fade={{ duration: motionMs("base") }}></button>
     {/if}
     {#if floating && compactGame}
       {@const game = compactGame}
@@ -440,7 +441,7 @@
     {#if detail}
       {@const game = detail}
       <aside class="detail open" class:cover-wash={!floating} aria-label={t("游戏详情")} style:--cover-hue={tint}
-        transition:fly={{ x: "100%", duration: reduced.current ? 0 : floating && !narrow.current ? 320 : 220 }}>
+        transition:fly={{ x: "100%", duration: motionMs(floating && !narrow.current ? "panel" : "medium") }}>
         <button class="icon-btn d-close" bind:this={closeButton} class:over-art={closeOverArt} onclick={closeSheet} aria-label={floating && !narrow.current ? t("收起详情") : t("关闭详情")}>
           {#if floating}
             <Icon name="chevron-right" stroke={1.5} />
@@ -535,7 +536,7 @@
     class="undo-toast"
     role="status"
     aria-live="polite"
-    transition:fly={{ y: 12, duration: reduced.current ? 0 : 200 }}
+    transition:fly={{ y: 12, duration: motionMs("base") }}
     onmouseenter={() => (undoHover = true)}
     onmouseleave={() => (undoHover = false)}
   >
@@ -718,7 +719,7 @@
     backdrop-filter: blur(12px);
     color: var(--fg2);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--line);
-    transition: background-color 0.16s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-glide);
   }
   .d-close:hover span {
     background: var(--panel);
@@ -776,7 +777,7 @@
   @media (min-width: 1101px) {
     .floating {
       --travel: calc(var(--detail-width) - 12px);
-      --slide: .3s cubic-bezier(.22, 1, .36, 1);
+      --slide: .3s var(--ease-glide);
     }
     .floating header {
       padding-right: 34px;
@@ -793,7 +794,7 @@
     backdrop-filter: var(--glass-blur);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button), .floating .d-close {
-    transition: background-color .18s ease, transform .18s cubic-bezier(.22, 1, .36, 1);
+    transition: background-color var(--motion-base) ease, transform var(--motion-base) var(--ease-glide);
   }
   .floating header.over-art .search, .floating header.over-art .tools,
   .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
@@ -848,7 +849,7 @@
   .floating.minimized .grid-wrap { padding-bottom: 120px; }
   .floating .detail {
     --hero-height: clamp(170px, 35vh, 302px);
-    --cover-motion: .3s cubic-bezier(.22, 1, .36, 1);
+    --cover-motion: .3s var(--ease-glide);
     background: transparent;
   }
   .floating .detail-stage {
@@ -875,7 +876,7 @@
       transition: width var(--cover-motion), height var(--cover-motion), margin-top var(--cover-motion), box-shadow var(--cover-motion);
     }
     .floating .info { transition: background-color var(--cover-motion); }
-    .floating .info h2, .floating .byline { animation: caption-in .22s ease-out; }
+    .floating .info h2, .floating .byline { animation: caption-in var(--motion-medium) ease-out; }
   }
   @keyframes caption-in {
     from { opacity: 0; transform: translateY(4px); }
@@ -927,7 +928,7 @@
     }
     .floating .collection[inert] { opacity: .52; }
     @media (prefers-reduced-motion: no-preference) {
-      .floating .collection { transition: opacity .22s ease; }
+      .floating .collection { transition: opacity var(--motion-medium) ease; }
     }
     @media (prefers-reduced-transparency: reduce) {
       .floating .shade {

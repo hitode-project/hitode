@@ -1,17 +1,16 @@
 <script lang="ts">
-  import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { nav } from "../lib/nav.svelte";
   import { selectSheet } from "../lib/select-sheet.svelte";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The app's custom picker for every `<select>` on Android (see select-sheet.svelte.ts).
   // Uses a bottom sheet in portrait and an anchored popover in landscape / wide viewports.
 
   $effect(() => selectSheet.install());
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const open = $derived(selectSheet.open);
   let vw = $state(typeof window === "undefined" ? 0 : window.innerWidth);
   let vh = $state(typeof window === "undefined" ? 0 : window.innerHeight);
@@ -78,7 +77,7 @@
 
 {#if open}
   <div class="ss" class:pop={popover}>
-    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()} transition:fade={{ duration: reduced.current ? 0 : 150 }}></button>
+    <button class="scrim" aria-label={t("关闭")} onclick={() => selectSheet.close()} transition:fade={{ duration: motionMs("fast") }}></button>
     <div
       class="sheet"
       class:popover
@@ -89,7 +88,7 @@
       tabindex="-1"
       bind:this={sheet}
       {onkeydown}
-      transition:fly={{ y: popover ? -6 : 240, duration: reduced.current ? 0 : popover ? 140 : 220 }}
+      transition:fly={{ y: popover ? -6 : 240, duration: motionMs(popover ? "fast" : "medium") }}
     >
       {#if open.title}<div class="name">{open.title}</div>{/if}
       <div role="listbox" aria-label={open.title || t("选择")} class="items">

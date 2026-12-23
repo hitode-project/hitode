@@ -34,9 +34,9 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { motionMs, reduced } from "../lib/reduced-motion";
 
   let { view, filter }: { view: LibraryView; filter: LibraryFilter } = $props();
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const inlineSearch = new MediaQuery("(min-width: 1280px)");
   const phone = $derived(device.phone);
   const collage = $derived(appearance.skin.layout === "collage");
@@ -296,7 +296,7 @@
     {@render toolbar(false)}
     <EmptyLibrary />
   {:else if feature}
-    <div class="showcase" transition:scale={{ start: 0.955, duration: reduced.current ? 0 : 310 }}>
+    <div class="showcase" transition:scale={{ start: 0.955, duration: motionMs("panel") }}>
       {@render toolbar(true)}
       <ImmersiveLibrary game={feature} {items} {pick} {browse} {more} inspect={() => (inspector = true)} {paused} />
     </div>
@@ -318,7 +318,7 @@
       onoverlap={setOverlap}
     />
   {:else}
-    <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>
+    <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: motionMs("page") }}>
       {@render toolbar(false)}
       <div class="overview-stage">
         <main
@@ -351,13 +351,13 @@
   {#if palette}
     <button
       class="scrim palette-shade"
-      transition:fade={{ duration: reduced.current ? 0 : 180 }}
+      transition:fade={{ duration: motionMs("base") }}
       aria-label={t("关闭")}
       onclick={() => (palette = false)}
     ></button>
     <div
       class="palette"
-      transition:scale={{ duration: reduced.current ? 0 : 210, start: 0.9 }}
+      transition:scale={{ duration: motionMs("medium"), start: 0.9 }}
       role="dialog"
       aria-modal="true"
       aria-label={t("强调色")}
@@ -377,7 +377,7 @@
     </div>
   {/if}
   {#if undo}
-    <div class="undo" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
+    <div class="undo" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
       {t("已从游戏库移除")}
       <button
         class="quiet"
@@ -394,13 +394,13 @@
   {@const game = current}
   <button
     class="scrim"
-    transition:fade={{ duration: reduced.current ? 0 : 180 }}
+    transition:fade={{ duration: motionMs("base") }}
     onclick={() => (inspector = false)}
     aria-label={t("关闭")}
   ></button>
   <div
     class="inspector theme-panel"
-    transition:fly={{ duration: reduced.current ? 0 : 240, y: 32 }}
+    transition:fly={{ duration: motionMs("medium"), y: 32 }}
     role="dialog"
     aria-modal="true"
     aria-label={t("游戏详情")}
@@ -680,7 +680,7 @@
   @media (prefers-reduced-motion: no-preference) {
     .collage header::before,
     .collage header::after {
-      transition: background-color 0.34s ease;
+      transition: background-color var(--motion-panel) ease;
     }
   }
   .scrim {
@@ -715,10 +715,10 @@
     .tool,
     .tools :global(.add-game > .icon-btn) {
       transition:
-        transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
-        background-color 0.24s,
-        color 0.2s,
-        box-shadow 0.25s;
+        transform var(--motion-panel) var(--ease-bounce),
+        background-color var(--motion-medium),
+        color var(--motion-base),
+        box-shadow var(--motion-slow);
     }
     @media (hover: hover) {
       .tool:hover,
@@ -803,14 +803,14 @@
   }
   @media (prefers-reduced-motion: no-preference) {
     .collage .commands {
-      transition: opacity 0.18s ease;
+      transition: opacity var(--motion-base) ease;
     }
     .search.overlay input,
     .search.overlay button {
-      animation: field-in 0.25s ease-out;
+      animation: field-in var(--motion-slow) ease-out;
     }
     .drawer .search {
-      animation: field-in 0.28s ease-out 0.08s both;
+      animation: field-in var(--motion-slow) ease-out 0.08s both;
     }
     @keyframes field-in {
       from {

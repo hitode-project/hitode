@@ -1,7 +1,6 @@
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
   import { onMount } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { fade, scale } from "svelte/transition";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
@@ -13,10 +12,10 @@
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let busy = $state(false);
   let confirmDelete = $state(false);
   let error = $state("");
@@ -84,8 +83,8 @@
 
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: reduced.current ? 0 : 160 }}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: reduced.current ? 0 : 180 }}>
+  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: motionMs("fast") }}></button>
+  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: motionMs("base") }}>
     <header class="head">
       <h2 id="record-dialog-heading">{t("游玩记录")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} disabled={busy || reimporting} onclick={dismiss}>
@@ -167,7 +166,7 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -178,7 +177,7 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     display: flex;

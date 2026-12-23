@@ -261,7 +261,7 @@
     height: 38px;
     border-radius: 20px;
     color: var(--fg2);
-    transition: background-color 0.18s ease, color 0.16s ease;
+    transition: background-color var(--motion-base) ease, color var(--motion-fast) ease;
   }
   .quality button[aria-pressed="true"] {
     background: var(--accent-fill);

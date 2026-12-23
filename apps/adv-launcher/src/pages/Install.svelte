@@ -329,7 +329,7 @@
     --ok: rgba(91, 134, 232, 0.16);
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

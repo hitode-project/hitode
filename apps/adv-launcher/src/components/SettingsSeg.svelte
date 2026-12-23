@@ -59,7 +59,7 @@
     color: var(--fg2);
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 0.18s ease, color 0.16s ease, box-shadow 0.18s ease;
+    transition: background-color var(--motion-base) ease, color var(--motion-fast) ease, box-shadow var(--motion-base) ease;
   }
   .sheet button {
     height: 28px;

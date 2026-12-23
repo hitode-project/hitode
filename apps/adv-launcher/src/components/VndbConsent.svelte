@@ -53,7 +53,7 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade 0.16s ease;
+    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -66,7 +66,7 @@
     width: min(420px, calc(100vw - 32px));
     box-sizing: border-box;
     outline: none;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: pop var(--motion-base) var(--ease-enter);
   }
   h2 {
     margin: 0 0 10px;

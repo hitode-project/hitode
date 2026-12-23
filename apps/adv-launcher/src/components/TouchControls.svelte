@@ -361,7 +361,7 @@
     user-select: none;
     -webkit-user-select: none;
     touch-action: none;
-    transition: background-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) ease;
   }
   button:focus-visible {
     outline: 2px solid #8fb0f5;
@@ -548,7 +548,7 @@
     pointer-events: auto;
   }
   .fade {
-    animation: fade 0.18s ease;
+    animation: fade var(--motion-base) ease;
   }
   @keyframes fade {
     from {

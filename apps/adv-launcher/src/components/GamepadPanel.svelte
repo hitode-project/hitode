@@ -869,7 +869,7 @@
     min-height: 42px;
     padding: 8px 12px;
     cursor: pointer;
-    transition: background-color 140ms ease;
+    transition: background-color var(--motion-fast) ease;
   }
   .map-row + .map-row {
     border-top: 1px solid var(--line);

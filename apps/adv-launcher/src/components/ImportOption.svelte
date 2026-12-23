@@ -62,7 +62,7 @@
     border-radius: 12px;
     cursor: pointer;
     box-sizing: border-box;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast) ease;
   }
   .opt:hover {
     background: var(--hover);

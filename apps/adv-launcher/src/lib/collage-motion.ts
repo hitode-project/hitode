@@ -6,6 +6,7 @@ import {
   variation,
   type stickers,
 } from "./collage.ts";
+import { EASE } from "./motion.ts";
 
 export type Point = { x: number; y: number };
 
@@ -87,7 +88,7 @@ export function settleZoom(
     // A card wrapping across the entire window needs more time than one
     // moving only a few pixels. All cards finish within the same short beat.
     const duration = windowResize ? 300 + Math.min(140, Math.hypot(dx, dy) * 0.13) : 220;
-    const easing = windowResize ? "cubic-bezier(.36,.04,.24,1)" : "cubic-bezier(.2,.8,.2,1)";
+    const easing = windowResize ? "cubic-bezier(.36,.04,.24,1)" : EASE.enter;
     const animation = tile.animate(
       { transform: [`translate3d(${dx}px, ${dy}px, 0) scale(${sx}, ${sy})`, "none"] },
       { id: REFLOW, duration, easing },
@@ -690,7 +691,7 @@ export function spread(
           delay: 420 + Math.min(9, i) * 70,
           fill: "backwards",
           composite: "add",
-          easing: "cubic-bezier(.2,1.5,.4,1)",
+          easing: EASE.pop,
         },
       ),
     );

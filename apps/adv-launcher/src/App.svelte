@@ -1,6 +1,5 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
   import { call, onHostEvent } from "./lib/bridge";
@@ -24,6 +23,7 @@
   import { appearance, prefs } from "./lib/prefs.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
+  import { motionMs } from "./lib/reduced-motion";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
   import QuickControls from "./pages/QuickControls.svelte";
@@ -59,7 +59,6 @@
   import PhoneScan from "./phone/Scan.svelte";
 
   let backupError = $state("");
-  const reducedMotion = new MediaQuery("(prefers-reduced-motion: reduce)");
   $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
@@ -146,7 +145,7 @@
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
 {#if backupError}
-  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: reducedMotion.current ? 0 : 200 }}>
+  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
     <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
     <span class="backup-msg">{backupError}</span>
     <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>

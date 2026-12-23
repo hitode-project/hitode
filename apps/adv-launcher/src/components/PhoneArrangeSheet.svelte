@@ -8,6 +8,7 @@
   import type { LibrarySort } from "../lib/arrange";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The phone "排列" sheet: library order and covers per row. The grid stays
   // visible above it, so a change animates in place.
@@ -37,7 +38,6 @@
     sheet?.focus();
   });
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const landscape = new MediaQuery("(max-height: 540px) and (min-width: 540px)");
 
   let drag: { id: number; x: number; y: number } | null = null;
@@ -85,7 +85,7 @@
 <svelte:window {onkeydown} />
 
 <div class="pa">
-  <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+  <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: motionMs("base") }}></button>
   <div
     class="sheet"
     class:dragging
@@ -95,7 +95,7 @@
     tabindex="-1"
     bind:this={sheet}
     style:translate={offset ? `0 ${offset}px` : undefined}
-    transition:fly={landscape.current ? { x: 280, duration: reduced.current ? 0 : 220 } : { y: 260, duration: reduced.current ? 0 : 240 }}
+    transition:fly={landscape.current ? { x: 280, duration: motionMs("medium") } : { y: 260, duration: motionMs("medium") }}
   >
     <div
       class="grab-area"
@@ -185,7 +185,7 @@
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
     scrollbar-width: none;
-    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate var(--motion-medium) var(--ease-enter);
   }
   .sheet.dragging {
     transition: none;
@@ -228,7 +228,7 @@
     display: flex;
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.16s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;

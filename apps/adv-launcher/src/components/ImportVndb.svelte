@@ -9,6 +9,7 @@
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
+  import { motionMs } from "../lib/reduced-motion";
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
@@ -95,7 +96,7 @@
   {/if}
   <div class="stack" aria-busy={busy}>
     {#if !collapsed || pick.vndb === null}
-      <div class="item" transition:slide={{ duration: 180 }}>
+      <div class="item" transition:slide={{ duration: motionMs("base") }}>
         <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
           <span class="name">{t("不关联")}</span>
         </ImportOption>
@@ -103,7 +104,7 @@
     {/if}
     {#each shown as vn (vn.id)}
       {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
-      <div class="item" transition:slide={{ duration: 180 }}>
+      <div class="item" transition:slide={{ duration: motionMs("base") }}>
       <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
         <span class="thumb">
           {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}

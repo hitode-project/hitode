@@ -13,6 +13,7 @@
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav, type Route } from "../lib/nav.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The phone "更多操作" sheet over the game detail page.
   interface Props {
@@ -45,7 +46,6 @@
     return () => { active = false; };
   });
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const centered = new MediaQuery("(max-height: 540px) and (min-width: 540px), (min-width: 700px)");
   const subdialog = $derived(cover || metadata || editing);
 
@@ -142,7 +142,7 @@
 
 {#if !subdialog}
 <div class="pm">
-  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade={{ duration: motionMs("base") }}></button>
     <div
       class="sheet"
       class:dragging
@@ -152,7 +152,7 @@
       tabindex="-1"
       bind:this={sheet}
       style:translate={offset ? `0 ${offset}px` : undefined}
-      transition:fly={{ y: centered.current ? 14 : 260, duration: reduced.current ? 0 : centered.current ? 170 : 240 }}
+      transition:fly={{ y: centered.current ? 14 : 260, duration: motionMs(centered.current ? "base" : "medium") }}
     >
       <div class="grab-area" class:draggable={!centered.current} aria-hidden="true"
         onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd} onlostpointercapture={dragEnd}>
@@ -265,7 +265,7 @@
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
     outline: none;
     scrollbar-width: none;
-    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate var(--motion-medium) var(--ease-enter);
   }
   .sheet.dragging {
     transition: none;
@@ -373,7 +373,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.16s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;

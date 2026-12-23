@@ -251,7 +251,7 @@
     }
   }
   .fade {
-    animation: fade 0.24s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

@@ -368,7 +368,7 @@
     color: var(--fg2);
     cursor: pointer;
     box-sizing: border-box;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast) ease;
   }
   .tile:hover {
     background: var(--hover);
@@ -537,7 +537,7 @@
     color: var(--fg);
   }
   .rawbtn .chev {
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .rawbtn.open .chev {
     transform: rotate(180deg);
@@ -647,7 +647,7 @@
     outline-offset: 2px;
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

@@ -154,7 +154,7 @@
     inset: 0;
     background: var(--scrim);
     cursor: pointer;
-    animation: fade 0.2s ease;
+    animation: fade var(--motion-base) ease;
   }
   .sheet {
     position: absolute;
@@ -171,7 +171,7 @@
     align-items: center;
     text-align: center;
     outline: none;
-    animation: up 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: up var(--motion-panel) var(--ease-enter);
   }
   .grab {
     width: 36px;
@@ -185,7 +185,7 @@
     flex-direction: column;
     align-items: center;
     align-self: stretch;
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   .badge {
     width: 56px;
@@ -253,7 +253,7 @@
     padding: 32px 28px 20px;
     border-radius: 24px;
     box-shadow: 0 20px 60px rgba(0, 0, 0, 0.22);
-    animation: rise 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: rise var(--motion-medium) var(--ease-enter);
   }
   :global(.column) .grab {
     display: none;

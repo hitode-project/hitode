@@ -71,7 +71,7 @@
     cursor: pointer;
     min-width: 0;
     contain: layout style;
-    transition: scale 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+    transition: scale 0.2s var(--ease-glide), opacity 0.2s ease;
   }
   .card > :global(.cv) {
     transform-origin: 0 0;
@@ -203,7 +203,7 @@
     white-space: nowrap;
   }
 
-  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
+  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s var(--ease-glide); }
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv) {
     transform: translate3d(0, -7px, 0) scale(1.04);
     box-shadow: 0 0 0 3.5px var(--panel), 0 20px 28px -10px var(--art-shadow);

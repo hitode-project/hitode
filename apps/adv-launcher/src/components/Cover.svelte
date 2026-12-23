@@ -217,7 +217,7 @@
     isolation: isolate;
     contain: layout style paint;
     box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.06);
-    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform 0.2s var(--ease-glide);
   }
   .tile {
     height: var(--cover-height);

@@ -163,7 +163,7 @@
     display: grid;
     color: var(--fg3);
     opacity: 0.45;
-    transition: opacity 0.14s ease, transform 0.14s ease;
+    transition: opacity var(--motion-fast) ease, transform var(--motion-fast) ease;
   }
   .row-btn:hover .chev {
     opacity: 0.9;
@@ -177,7 +177,7 @@
     border-radius: 50%;
     color: var(--fg2);
     background: var(--field);
-    transition: transform .18s ease;
+    transition: transform var(--motion-base) ease;
   }
   [aria-expanded="true"] .cvx {
     color: var(--accent);

@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { cubicInOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
@@ -13,6 +12,7 @@
   import { prefs } from "../lib/prefs.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs, reduced } from "../lib/reduced-motion";
   import Cover from "./Cover.svelte";
   import DetailCover from "./DetailCover.svelte";
   import GameActions from "./GameActions.svelte";
@@ -35,7 +35,6 @@
     inspect: () => void;
     paused: boolean;
   } = $props();
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const background = $derived(prefs.immersiveBackground);
   const index = $derived(items.findIndex((item) => item.id === game.id));
   let strip = $state<HTMLElement>();
@@ -282,8 +281,8 @@
           style:width={coverWidth + "px"}
           onclick={(e) => clickCover(e, currentGame)}
           ondblclick={libraryOnly ? undefined : (e) => launchCover(e, currentGame)}
-          in:fly={{ x: direction * 90, duration: reduced.current ? 0 : 380 }}
-          out:fly={{ x: -direction * 46, duration: reduced.current ? 0 : 360 }}
+          in:fly={{ x: direction * 90, duration: motionMs(380) }}
+          out:fly={{ x: -direction * 46, duration: motionMs(360) }}
         >
           <DetailCover {game} onart={(image) => loaded(image, id)} />
         </div>

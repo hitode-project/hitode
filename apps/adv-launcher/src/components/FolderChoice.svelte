@@ -146,7 +146,7 @@
     padding: 10px calc(var(--safe-right) + 24px) max(20px, var(--safe-bottom)) calc(var(--safe-left) + 24px);
     border-radius: 24px 24px 0 0;
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
-    animation: up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
+    animation: up var(--motion-slow) var(--ease-enter);
   }
   .grab {
     width: 36px;
