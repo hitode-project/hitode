@@ -1345,7 +1345,13 @@ impl Sys {
                 && let Some(reason) = self.poll_wait(i, now)
             {
                 if self.scheduling.missed_signal_wakes == 0 {
-                    log::warn!("context {i}: a wait object changed without a signal");
+                    let wait = match &self.contexts[i].state {
+                        State::Blocked { wait, .. } => format!("{wait:?}"),
+                        _ => unreachable!(),
+                    };
+                    log::warn!(
+                        "context {i}: wait became ready without a signal; wait={wait}, reason={reason:?}, now_us={now}"
+                    );
                 }
                 self.scheduling.missed_signal_wakes += 1;
                 self.release_waiter(i, reason, now, None);

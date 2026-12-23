@@ -22,6 +22,7 @@ use crate::graphics::{Snapshot, Surfaces};
 use crate::graphics::{guest_memory, install_store};
 
 pub use adv_drv::codec::vorbisfile;
+pub use video::media_diagnostics;
 
 mod class;
 mod dmsynth;

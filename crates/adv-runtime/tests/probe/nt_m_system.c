@@ -42,6 +42,55 @@ static int displaced_image_base(const WCHAR *path, HMODULE module)
     return ok;
 }
 
+/* ProcessHandleCount is stubbed. Count occupied slots in this small probe instead. */
+static unsigned occupied_handles(void)
+{
+    DWORD flags;
+    unsigned count = 0;
+    for (ULONG_PTR slot = 4; slot <= 4096; slot += 4)
+        if (GetHandleInformation((HANDLE)slot, &flags)) ++count;
+    return count;
+}
+
+/* spec: WINE-SYS-3 */
+static int shared_image_views(map3_fn map3)
+{
+    HANDLE file = CreateFileW(L"views.dll", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY | SEC_IMAGE, 0, 0, NULL);
+    CloseHandle(file);
+    if (!mapping) return 0;
+    unsigned before = occupied_handles();
+    int ok = before != 0;
+    for (unsigned i = 0; ok && i < 16; ++i) {
+        /* MapViewOfFile3 expects the preferred base and rejects IMAGE_NOT_AT_BASE. */
+        BYTE *first = map3(mapping, GetCurrentProcess(), NULL, 0, 0, 0, PAGE_READONLY, NULL, 0);
+        BYTE *other = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        if (!first || !other) {
+            if (first) UnmapViewOfFile(first);
+            if (other) UnmapViewOfFile(other);
+            ok = 0;
+            break;
+        }
+        MEMORY_BASIC_INFORMATION info;
+        for (unsigned offset = 0x1000; offset <= 0x2000; offset += 0x1000) {
+            if (!VirtualQuery(other + offset, &info, sizeof(info)) || info.Protect != PAGE_READWRITE)
+                ok = 0;
+        }
+        if (!i && (first[0x1000] != 1 || first[0x2000] != 2)) ok = 0;
+        first[0x1000] = 10 + i;
+        other[0x2000] = 50 + i;
+        first[0x3000] = 99;
+        if (other[0x1000] != 10 + i || first[0x2000] != 50 + i || other[0x3000] != 3)
+            ok = 0;
+        if (!UnmapViewOfFile(other)) ok = 0;
+        if (!UnmapViewOfFile(first)) ok = 0;
+    }
+    if (occupied_handles() != before) ok = 0;
+    CloseHandle(mapping);
+    return ok;
+}
+
 static int legacy_image_base(void)
 {
     HMODULE module = GetModuleHandleW(NULL);
@@ -149,6 +198,7 @@ int main(void)
         && displaced_image_base(version_path, version));
     if (version) FreeLibrary(version);
     check("legacy-image-base", legacy_image_base());
+    check("shared-image-views", map3 && shared_image_views(map3));
     check("restore-unprotected-thunk", restore_unprotected_thunk());
     check("nx-processor-feature", IsProcessorFeaturePresent(PF_NX_ENABLED) != 0);
     check("hook-five-bytes", hook_five_bytes());

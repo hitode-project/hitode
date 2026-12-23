@@ -233,6 +233,14 @@ fn public_handles_meet_the_thread_contract() {
 }
 
 #[test]
+fn metal_driver_pipeline_archive_is_disabled() {
+    let (device, _) = gpu!();
+    assert!(!device.caps().features.contains(Features::PIPELINE_CACHE));
+    let cache = crate::pipeline::PipelineCache::load(&[0xde, 0xad, 0xbe, 0xef]);
+    assert!(cache.serialize().unwrap().is_empty());
+}
+
+#[test]
 fn visibility_queries_count_internal_draws() {
     let (device, mut queue) = gpu!();
     let image = image(&device, Format::Rgba8Unorm);
@@ -718,9 +726,11 @@ fn ir_compute_uses_workgroup_dimensions_and_runtime_slice_lengths() {
             assert_eq!(u32::from_le_bytes(*word), 13);
         }
     }
-    let data = cache.serialize().unwrap();
+    let data = std::thread::spawn(move || cache.serialize().unwrap())
+        .join()
+        .unwrap();
     let loaded = crate::pipeline::PipelineCache::load(&data);
-    // A fresh backend has no in-memory pipeline object and must consult the archive.
+    // A fresh Metal backend must compile successfully with an empty driver cache.
     let (another, _) = gpu!();
     another
         .create_compute_pipeline(&desc, Some(&loaded))
