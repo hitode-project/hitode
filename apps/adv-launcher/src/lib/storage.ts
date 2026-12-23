@@ -1,6 +1,8 @@
 import { Channel } from "@tauri-apps/api/core";
 import { chooseFolder, setFolderChoiceBytes } from "./folder-choice.svelte";
 import { hostInfo, inTauri, invokeHost } from "./bridge";
+import { t } from "./i18n.svelte";
+import { prefs } from "./prefs.svelte";
 
 export interface StorageStatus {
   granted: boolean;
@@ -103,6 +105,20 @@ async function confirmAndCopy(
   return runCopy(uri, options, sizePromise);
 }
 
+/** Opens the system picker. On iOS it hands over a copy when the user chose that. */
+async function pickFolder(): Promise<Folder> {
+  const copy = (await hostPlatform()) === "ios" && prefs.copyImports;
+  try {
+    return await invokeHost<Folder>("plugin:storage|pick_folder", { copy });
+  } catch (error) {
+    const code = String(error);
+    if (code === "folder_access_denied")
+      throw t("系统未授予此文件夹的读取权限。请在设置的“存储”中打开“导入时复制游戏文件夹”，再重新选择。");
+    if (code === "folder_required") throw t("请进入游戏文件夹，再点“打开”。");
+    throw error;
+  }
+}
+
 /** Pick a mobile game folder, prompting for permission or copy only when needed. */
 export async function prepareFolder(
   copy: boolean,
@@ -112,7 +128,7 @@ export async function prepareFolder(
 ): Promise<boolean> {
   copyableUri = null;
   if (!(await isMobile())) return true;
-  const folder = await invokeHost<Folder>("plugin:storage|pick_folder");
+  const folder = await pickFolder();
   if (!folder.uri || signal.aborted) return false;
   if (!copy && folder.path) {
     preparedFolder = folder.path;

@@ -618,7 +618,9 @@ export class LaunchFlow {
       const recovered = this.recovery === "permission"
         ? await androidStorage.request()
         : await library.relocate(this.#gameId());
-      if (recovered && this.#alive) this.retry();
+      if (!this.#alive) return;
+      if (recovered) this.retry();
+      else if (library.relocateError?.id === this.#gameId()) this.reason = library.relocateError.message;
     } finally {
       this.recovering = false;
     }

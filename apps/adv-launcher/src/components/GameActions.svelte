@@ -23,6 +23,7 @@
         {blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
       </div>
       <div class="mono" style="margin-top: 2px">{game.path}</div>
+      {#if library.relocateError?.id === game.id}<div style="margin-top: 6px">{library.relocateError.message}</div>{/if}
     </div>
   </div>
 {/if}
