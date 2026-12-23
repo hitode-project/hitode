@@ -926,19 +926,25 @@ fn draw_indexed_up(
         return Outcome::Return(0);
     }
     dirty::flush_bound(env, this.addr(), move |env| {
-        let result = (|| {
-            if kind == 1 {
+        let indices = (|| {
+            if kind == 1 || data.is_null() {
                 return Err(INVALID);
             }
             let length = fixed::primitive_length(kind, count)?;
-            let indices =
-                decode_indices(env, indices.addr(), format, length, minimum, vertices, 0)?;
-            fixed::prepare(env, this.addr(), kind, count, data, stride, Some(&indices))
+            decode_indices(env, indices.addr(), format, length, minimum, vertices, 0)
         })();
-        match result {
-            Ok(draw) => submit(env, this.addr(), draw, Some(true)),
-            Err(error) => Outcome::Return(error),
-        }
+        let indices = match indices {
+            Ok(indices) => indices,
+            Err(error) => return Outcome::Return(error),
+        };
+        recording::indexed_up(
+            env,
+            this.addr(),
+            (kind, count, &indices),
+            data.addr(),
+            stride,
+            |env| fixed::prepare(env, this.addr(), kind, count, data, stride, Some(&indices)),
+        )
     })
 }
 pub(super) fn reset_bindings(env: &mut Env<'_>, device: Id) {

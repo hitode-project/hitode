@@ -1105,3 +1105,104 @@ fn fast_path_skips_oversized_triangle_fan_while_caching_small_fans() {
         "only the small triangle fan should hit fast cache: {fast_per_frame:?}"
     );
 }
+
+// spec: GFX-REC-11
+#[test]
+fn draw_indexed_primitive_up_reuses_unchanged_draws_and_clears_bindings() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertices = [
+        [0u32, 0, 0, 1f32.to_bits(), 0xff102030],
+        [
+            1f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            13f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            1f32.to_bits(),
+            9f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+    ];
+    let v_addrs = [f.packet(vertices), f.packet(vertices)];
+    let idx_addr = f.packet([1u16, 2u16, 3u16, 0u16]);
+    let vb_out = f.packet(0u32);
+    let ib_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateVertexBuffer",
+        &[d, 80, 0, 0x44, 1, vb_out, 0],
+    );
+    f.okay(
+        "IDirect3DDevice9::CreateIndexBuffer",
+        &[d, 16, 0, 101, 1, ib_out, 0],
+    );
+    let vb = f.m.cpu.read_u32(vb_out).unwrap();
+    let ib = f.m.cpu.read_u32(ib_out).unwrap();
+
+    let run_frame = |f: &mut Fixture, v_addr: u32| {
+        clear(f, 0xff000000);
+        f.okay("IDirect3DDevice9::SetStreamSource", &[d, 0, vb, 0, 20]);
+        f.okay("IDirect3DDevice9::SetIndices", &[d, ib]);
+        f.okay(
+            "IDirect3DDevice9::DrawIndexedPrimitiveUP",
+            &[d, 4, 1, 3, 1, idx_addr, 101, v_addr, 20],
+        );
+        {
+            let e = env(f);
+            let hot = device(&e, d).unwrap().hot.borrow();
+            assert!(hot.buffers.streams[0].buffer.is_none());
+            assert!(hot.buffers.indices.is_none());
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(f);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    };
+
+    run_frame(&mut f, v_addrs[0]);
+    let first = f.m.ext.get::<State>().frames;
+    assert!(first.draw_key_hashes > 0);
+
+    run_frame(&mut f, v_addrs[1]);
+    let second = f.m.ext.get::<State>().frames;
+    assert_eq!(second.fixed_draws - first.fixed_draws, 1);
+    assert_eq!(second.draw_key_hashes, first.draw_key_hashes);
+    assert_eq!(second.eliminated_frames - first.eliminated_frames, 1);
+
+    // Mutating vertex 1 (inside minimum..minimum+vertices) invalidates the capture.
+    f.m.cpu.write_u32(v_addrs[1] + 20 + 16, 0xffff0000).unwrap();
+    run_frame(&mut f, v_addrs[1]);
+    let third = f.m.ext.get::<State>().frames;
+    assert!(third.draw_key_hashes > second.draw_key_hashes);
+}
+
+// spec: GFX-REC-1, GFX-REC-11
+#[test]
+fn indexed_up_reuse_validates_the_base_before_adding_the_first_index() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    // Both offsets land in the fixture's zero-filled code page. A byte
+    // comparison alone cannot distinguish the invalid base on the second draw.
+    let first = 0x0040_0000u32 / 32;
+    let indices = f.packet([first, first + 1, first + 2]);
+    let draw = |base| [d, 4, first, 3, 1, indices, 102, base, 32];
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(32));
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    clear(&mut f, 0xff000000);
+    let result = f.call("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(0));
+    assert_eq!(f.finish(result), INVALID);
+}

@@ -18,7 +18,7 @@ mod reuse;
 pub mod trace;
 pub(super) use fast::IndexCache;
 pub(super) use key::{hash, outputs, raster as raster_key};
-pub(super) use reuse::{bound, indexed, up};
+pub(super) use reuse::{bound, indexed, indexed_up, up};
 pub(super) type DrawStateIdentity = (u128, Option<Id>, Option<Id>, Option<Id>, u128, u128);
 
 pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) {

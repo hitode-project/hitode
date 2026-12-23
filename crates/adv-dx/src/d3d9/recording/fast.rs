@@ -340,7 +340,7 @@ pub(super) fn input(
                 buffer.len.checked_sub(offset)?,
             )
         }
-        reuse::Mode::Indexed(_) => return None,
+        reuse::Mode::Indexed(_) | reuse::Mode::IndexedUp(_, _) => return None,
     };
     if stride == 0 || stride > 2048 || !stride.is_multiple_of(4) {
         return None;
