@@ -1,5 +1,5 @@
 import { t } from "./i18n.svelte";
-import { tick, untrack } from "svelte";
+import { untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
@@ -452,8 +452,8 @@ export class LaunchFlow {
     if (!inTauri) {
       // Exercise the overlay on the mock scene only in the browser dev server.
       if (import.meta.env.DEV && game) {
-        // Finish mounting Launch before replacing it with the mock scene.
-        await tick();
+        // Stay on Launch about as long as a real start takes.
+        await new Promise((done) => setTimeout(done, 900));
         if (this.#alive && this.view === "prepare") nav.replace({ name: "game", gameId: id });
         return;
       }

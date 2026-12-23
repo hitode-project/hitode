@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
@@ -133,7 +134,7 @@
       <section class="sec" aria-labelledby="g-roots">
         <h2 id="g-roots">{t("游戏库文件夹")}</h2>
         {#each general.roots as f (f.id)}
-          <div class="row">
+          <div class="row" transition:unfold>
             <span class="t two">
               <span class="path">{f.path}</span>
               <span class="meta">{general.rootMeta(f)}</span>

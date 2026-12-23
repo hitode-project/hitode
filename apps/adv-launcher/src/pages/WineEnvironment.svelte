@@ -300,6 +300,7 @@
 </Subpage>
 
 <dialog
+  class="soft"
   bind:this={dialog}
   onclose={() => { dialogOpen = false; }}
   aria-labelledby="wine-dialog-title"

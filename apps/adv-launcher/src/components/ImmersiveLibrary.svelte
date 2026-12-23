@@ -300,7 +300,7 @@
       <button class="title" onclick={inspect} aria-label={t("游戏详情")}>
         {#key game.id}
           <span class="words"
-            ><strong lang="ja">{game.title}</strong>
+            ><strong lang="ja" data-title={game.id}>{game.title}</strong>
             <span>{bylineLabel(game.brand, game.year)}</span>
             <span>{lastPlayedLabel(game.lastPlayed, library.now)} · {playTimeLabel(game.playMinutes)}</span></span
           >
@@ -585,7 +585,9 @@
     font-weight: 850;
     letter-spacing: -0.02em;
     line-height: 1.12;
-    margin-bottom: 12px;
+    /* Room for descenders, which the clamp would cut off. */
+    padding-bottom: 0.14em;
+    margin-bottom: calc(12px - 0.14em);
     display: -webkit-box;
     line-clamp: 3;
     -webkit-line-clamp: 3;

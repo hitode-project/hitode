@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { onMount } from "svelte";
   import Subpage from "../components/Subpage.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
@@ -681,7 +682,7 @@
         <div class="sub-sec">
           <h3>{t("附近未配对设备")}</h3>
           {#each unpairedDiscovered as peer (peer.deviceId)}
-            <div class="row">
+            <div class="row" transition:unfold>
               <span class="t two">
                 <span>{peer.deviceName}</span>
                 <span class="meta">
@@ -708,7 +709,7 @@
         <p class="empty">{t("暂无已配对设备")}</p>
       {:else}
         {#each statusView.peers as peer (peer.deviceId)}
-          <div class="row">
+          <div class="row" transition:unfold>
             <span class="t two">
               <span>{peer.deviceName}</span>
               <span class="meta">

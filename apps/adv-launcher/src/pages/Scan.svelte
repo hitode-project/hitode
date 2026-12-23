@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
   import ImportMini from "../components/ImportMini.svelte";
@@ -7,6 +8,7 @@
   import Icon from "../components/Icon.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
 
   const scan = new ScanPick();
   void scan.begin();
@@ -22,7 +24,7 @@
     <section class="opts">
       <div class="line wrap">
         <span id="lbl-depth" style="flex: 1 1 200px; font-size: 14px">{t("子文件夹层数")}</span>
-        <div class="seg" role="group" aria-labelledby="lbl-depth">
+        <div class="seg" {@attach segGlide} role="group" aria-labelledby="lbl-depth">
           {#each SCAN_DEPTHS as n (n)}
             <button class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
               >{n}</button
@@ -54,7 +56,7 @@
         {#each scan.list as g (g.id)}
           {@const locked = scanLocked(g)}
           {@const on = scan.isOn(g)}
-          <div class="row" class:on class:off={locked && !g.setup}>
+          <div class="row" transition:unfold class:on class:off={locked && !g.setup}>
             <label class="pick">
               <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
               <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
@@ -156,6 +158,7 @@
     letter-spacing: 0.06em;
   }
   .seg {
+    isolation: isolate;
     --seg-on: #ffffff;
     display: inline-flex;
     padding: 2px;
@@ -168,6 +171,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     min-width: 40px;
     height: 30px;
@@ -181,9 +186,16 @@
     font-variant-numeric: tabular-nums;
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
   .seg button:focus-visible,

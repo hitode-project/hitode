@@ -4,6 +4,7 @@
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
+  import { dissolve } from "../lib/cover-flight";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
 
@@ -11,15 +12,22 @@
 
   const game = $derived(library.get(gameId));
   const flow = new LaunchFlow(() => gameId);
+
+  let screen = $state<HTMLElement>();
+  $effect(() => {
+    const node = screen;
+    // While an effect is torn down, state still reads as it was.
+    return () => queueMicrotask(() => { if (node && nav.route.name === "game") dissolve(node); });
+  });
 </script>
 
-<div class="launch">
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} />
+<div class="launch" bind:this={screen}>
+  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
 
   <div class="body scroll">
     {#if game}
-      <div class="cv"><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
-      <h1 lang="ja">{game.title}</h1>
+      <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
+      <h1 lang="ja" data-title={game.id}>{game.title}</h1>
 
       {#if flow.view === "prepare"}
         <div class="state fade">
@@ -253,6 +261,8 @@
   .fade {
     animation: fade var(--motion-medium) ease;
   }
+  /* The words of the old screen are on their way out first. */
+  :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
   @keyframes fade {
     from {
       opacity: 0;

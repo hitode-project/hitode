@@ -9,6 +9,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import Portal from "./Portal.svelte";
+  import { pop, veil } from "../lib/transitions";
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame, Novel } from "../lib/host";
   import type { Game } from "../lib/types";
@@ -50,7 +51,8 @@
     if (!saving) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function search(next = false) {
     if (!query.trim() || busy) return;
@@ -154,7 +156,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (!editing && e.key === "Escape") {
+    if (!editing && e.key === "Escape" && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -167,8 +169,8 @@
 {/if}
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
+  <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="vndb-heading">
     <header class="head">
       <h2 id="vndb-heading">{t("VNDB 资料")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}>
@@ -340,7 +342,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.44);
-    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -354,7 +355,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 28px 76px rgba(0, 0, 0, 0.28), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     flex: 0 0 auto;
@@ -644,19 +644,5 @@
     .body { padding: 14px; }
     .foot { padding: 12px; gap: 4px; }
     .foot .quiet, .foot .primary { padding: 0 10px; }
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.985); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

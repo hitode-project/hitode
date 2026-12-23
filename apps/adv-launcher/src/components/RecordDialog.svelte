@@ -1,7 +1,6 @@
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
   import { onMount } from "svelte";
-  import { fade, scale } from "svelte/transition";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -12,7 +11,7 @@
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
-  import { motionMs } from "../lib/reduced-motion";
+  import { pop, veil } from "../lib/transitions";
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
 
@@ -31,7 +30,8 @@
     if (!busy && !reimporting) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function reimport() {
     if (busy || reimporting) return;
@@ -73,7 +73,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -83,8 +83,8 @@
 
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: motionMs("fast") }}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: motionMs("base") }}>
+  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:veil></button>
+  <div class="dialog" bind:this={dialog} role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:pop>
     <header class="head">
       <h2 id="record-dialog-heading">{t("游玩记录")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} disabled={busy || reimporting} onclick={dismiss}>
@@ -166,7 +166,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -177,7 +176,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     display: flex;
@@ -321,19 +319,5 @@
   }
   :global(:root[data-theme="dark"]) .destructive {
     color: var(--bg);
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.98); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

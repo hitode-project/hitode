@@ -7,6 +7,7 @@
   import { t } from "../lib/i18n.svelte";
   import type { Novel } from "../lib/host";
   import type { Game } from "../lib/types";
+  import { pop } from "../lib/transitions";
   import Icon from "./Icon.svelte";
 
   let {
@@ -63,7 +64,7 @@
     const off = nav.onBack(() => {
       dismiss();
       return true;
-    });
+    }, () => dialog);
     if (vn) void load();
     return () => {
       off();
@@ -230,6 +231,7 @@
 
 <dialog
   bind:this={dialog}
+  transition:pop
   aria-label={game ? t("更换封面") : t("选择封面")}
   oncancel={(e) => {
     e.preventDefault();
@@ -750,17 +752,6 @@
     }
     .ratios button {
       font-size: 12px;
-    }
-  }
-  @media (prefers-reduced-motion: no-preference) {
-    dialog[open] {
-      animation: enter 0.2s ease-out;
-    }
-    @keyframes enter {
-      from {
-        opacity: 0;
-        transform: translateY(8px) scale(0.98);
-      }
     }
   }
 </style>

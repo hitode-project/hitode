@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import Icon from "../components/Icon.svelte";
@@ -579,7 +580,7 @@
 
             <div class="rows">
               {#each setsView.sets as set (set.setId)}
-                <div class="row-block">
+                <div class="row-block" transition:unfold>
                   <div class="row">
                     <div class="row-main">
                       <span class="dot" class:on={set.active} aria-hidden="true"></span>
@@ -727,7 +728,7 @@
             {:else}
               <div class="rows">
                 {#each visibleBackups as rev (rev.revId)}
-                  <div class="row-block">
+                  <div class="row-block" transition:unfold>
                     <div class="row">
                       <div class="row-text">
                         <div class="title ellipsis">
@@ -928,7 +929,7 @@
                   {:else}
                     <div class="rows">
                       {#each profile.locations as loc (`${loc.anchor}:${loc.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis">{formatAnchor(loc.anchor)} / {loc.path}</div>
                             <div class="meta tabular">
@@ -975,7 +976,7 @@
                   {#if profile.candidates.length}
                     <div class="sub-group">
                       {#each profile.candidates as cand (`${cand.anchor}:${cand.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
                             <div class="meta">{formatCandidateReason(cand.reason)}</div>
@@ -1004,7 +1005,7 @@
                   {#if profile.ignored.length}
                     <div class="sub-group">
                       {#each profile.ignored as rule (`${rule.anchor}:${rule.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis muted-path">{formatAnchor(rule.anchor)} / {rule.path}</div>
                             <div class="meta">{t("已忽略")}</div>

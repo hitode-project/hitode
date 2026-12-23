@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import RecordDialog from "./RecordDialog.svelte";
@@ -27,7 +28,7 @@
     <h2 id="stats-archived">{t("已移出游戏库")}</h2>
     <ol>
       {#each records as rec (rec.id)}
-        <li>
+        <li transition:unfold>
           <button
             type="button"
             class="row-btn"

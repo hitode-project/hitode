@@ -1,5 +1,5 @@
 import { tick } from "svelte";
-import { EASE } from "./motion";
+import { EASE, MOTION } from "./motion";
 import type { LibraryFilter } from "./types";
 
 // FLIP for the library grid: measure the cards, change the layout, then play
@@ -181,6 +181,18 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     }
     for (const caption of captions) caption.animate([{ transform: `translate3d(0, ${foot}px, 0)` }, { transform: "none" }], options);
   }
+}
+
+/** Fades in the visible cards that `before` did not have. */
+export function arrive(grid: HTMLElement, before: Snapshot): void {
+  const cards: HTMLElement[] = [];
+  for (const card of grid.children as unknown as HTMLElement[]) {
+    if (before.has(card)) continue;
+    // Cards come in reading order: the first one below the window ends the search.
+    if (card.getBoundingClientRect().top > innerHeight) break;
+    cards.push(card);
+  }
+  for (const card of cards) card.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOTION.medium, easing: "ease-out" });
 }
 
 /** The visible grid starts below any controls floating over the scrollport. */

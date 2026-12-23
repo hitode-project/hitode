@@ -51,6 +51,8 @@
 
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import { MOTION } from "../lib/motion";
+  import { reduced } from "../lib/reduced-motion";
   import { untrack } from "svelte";
   import { fade } from "svelte/transition";
   import { coverHue, peekCoverHue } from "../lib/cover-hue";
@@ -100,6 +102,19 @@
     return blend && game.coverUrl && loaded ? loaded.ratio : 5 / 7;
   });
 
+  /** An image that kept the user waiting fades in over the placeholder; one from the cache is just there. */
+  function develop(img: HTMLImageElement) {
+    if (img.complete || reduced.current) return;
+    const asked = performance.now();
+    img.style.opacity = "0";
+    const show = () => {
+      img.style.opacity = "";
+      if (performance.now() - asked > 60) img.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOTION.slow, easing: "ease-out" });
+    };
+    img.addEventListener("load", show, { once: true });
+    return () => img.removeEventListener("load", show);
+  }
+
   /** Adult covers stay blurred until revealed in the detail panel. */
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 
@@ -148,6 +163,7 @@
 
 {#snippet photo(url: string)}
   <img
+    {@attach develop}
     loading={lazy ? "lazy" : "eager"} decoding="async" src={url} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
@@ -175,6 +191,7 @@
 
 <div
   bind:this={host}
+  data-cover={game.id}
   class="cv"
   class:hero
   class:tile={!!measure}

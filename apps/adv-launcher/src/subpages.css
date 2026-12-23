@@ -119,7 +119,8 @@
 }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .gp-panel .line-row { box-sizing: border-box; min-height: 52px; }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .gp-panel :is(.line-row, .map-row) { border-top: none; }
-:root[data-panels="cards"] :is(.subpage, .gp-body) .seg button.on { color: var(--accent); background: var(--panel); }
+:root[data-panels="cards"] :is(.subpage, .gp-body) .seg button.on { color: var(--accent); }
+:root[data-panels="cards"] :is(.subpage, .gp-body) .seg button.on::before { background: var(--panel); }
 :root[data-panels="cards"] .subpage .item-grid .row { min-width: 0; border-top: none; }
 :root[data-panels="cards"] .subpage .orphans { border-radius: 20px; }
 :root[data-panels="cards"] .subpage .folder-row { border-radius: 14px; }

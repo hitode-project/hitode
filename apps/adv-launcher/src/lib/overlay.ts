@@ -8,7 +8,8 @@ import { call, libraryOnly } from "./bridge";
  *
  * - `regions`: the viewport rectangles of elements marked with
  *   `{@attach region}`, in CSS pixels from the top-left corner;
- * - `modal`: some element marked with `{@attach modal}` is visible, so every
+ * - `modal`: some element marked with `{@attach modal}` is visible and not
+ *   inert, as a layer is while it leaves, so every
  *   press belongs to the overlay;
  * - `wantsKeyboard`: a modal layer is open, or focus is in an overlay dialog or editable control;
  * - `visible`: the overlay draws something over the game: a region, a modal
@@ -131,12 +132,15 @@ export function describe(): OverlayInput {
     if (rect) rects.push(rect);
   }
   rects.sort((a, b) => a.y - b.y || a.x - b.x || a.width - b.width || a.height - b.height);
-  const isModal = [...modals].some(visible);
+  // A layer on its way out is inert: input is the game's again, though the
+  // layer still draws.
+  const layers = [...modals].filter(visible);
+  const isModal = layers.some((layer) => !(layer as HTMLElement).inert);
   return {
     regions: rects,
     modal: isModal,
     wantsKeyboard: isModal || editable(document.activeElement) || !!document.activeElement?.closest("[data-overlay-keyboard]"),
-    visible: rects.length > 0 || isModal || [...shownElements].some(visible),
+    visible: rects.length > 0 || layers.length > 0 || [...shownElements].some(visible),
   };
 }
 
@@ -185,7 +189,7 @@ function listen(): void {
       subtree: true,
       childList: true,
       attributes: true,
-      attributeFilter: ["class", "style", "hidden", "open"],
+      attributeFilter: ["class", "style", "hidden", "open", "inert"],
     });
   }
 }

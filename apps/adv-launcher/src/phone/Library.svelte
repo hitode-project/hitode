@@ -4,7 +4,8 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { fade, fly } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
+  import { fly, type TransitionConfig } from "svelte/transition";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
@@ -98,6 +99,22 @@
   function closeDetail() {
     animateDetail = false;
     view.clearSelection();
+  }
+
+  /**
+   * One transition both ways, so a page closed while it opens turns around
+   * where it is. The floating page moves only its content, by `--away`.
+   */
+  function detailPage(_node: Element) {
+    return ((options?: { direction: "in" | "out" }) => {
+      const leaving = options?.direction === "out";
+      const entrance = animateDetail ? motionMs(floating ? "slow" : "medium") : 0;
+      return {
+        duration: leaving ? motionMs("base") : entrance,
+        easing: cubicOut,
+        css: (t: number, u: number) => `opacity: ${t};` + (floating ? `--away: ${u}` : `transform: translateX(${u * 24}px)`),
+      };
+    }) as () => TransitionConfig;
   }
 
   function removed(deletedFiles = false) {
@@ -275,11 +292,9 @@
     class:floating
     class:cover-wash={!floating}
     style:--cover-hue={tint}
-    class:animate={animateDetail}
     role="dialog"
     aria-label={t("游戏详情")}
-    in:fade={{ duration: animateDetail && floating ? motionMs("base") : 0 }}
-    out:fly={floating ? { y: 28, duration: motionMs("base") } : { x: 24, duration: motionMs("base") }}
+    transition:detailPage
   >
     <div class="page-body">
       <div class="back">
@@ -290,7 +305,7 @@
       <div class="detail-grid" class:cover-wash={floating} class:theme-panel={floating}>
         <div class="hero">
           <DetailCover {game} ontint={(hue) => { tint = hue; }} />
-          <h2 lang="ja">{game.title}</h2>
+          <h2 lang="ja" data-title={game.id}>{game.title}</h2>
           {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
         </div>
 
@@ -584,19 +599,6 @@
     z-index: 5;
     overflow: hidden;
   }
-  .page.animate:not(.floating) {
-    animation: in var(--motion-medium) var(--ease-enter);
-  }
-  @keyframes in {
-    from {
-      transform: translateX(24px);
-      opacity: 0;
-    }
-    to {
-      transform: none;
-      opacity: 1;
-    }
-  }
   .page.floating {
     background-color: var(--bg);
     background-color: var(--glass-fill);
@@ -605,12 +607,7 @@
   }
   /* Keep the full-screen blur stationary. Only composite the detail content
      during entry, without sampling a different slice of the grid every frame. */
-  @media (prefers-reduced-motion: no-preference) {
-    .page.floating.animate .page-body {
-      animation: rise var(--motion-slow) var(--ease-enter);
-    }
-  }
-  @keyframes rise { from { transform: translate3d(0, 36px, 0); opacity: 0; } }
+  .page.floating .page-body { translate: 0 calc(var(--away, 0) * 36px); }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
   .page-body, .grid-wrap.floating { scrollbar-width: none; }
   .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }
@@ -736,7 +733,6 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page.animate:not(.floating),
     .top.floating .search-pill.active-search {
       animation: none;
     }

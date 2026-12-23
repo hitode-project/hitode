@@ -454,7 +454,7 @@
             <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
             <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
               {#key game.id}
-                <h2 lang="ja">{game.title}</h2>
+                <h2 lang="ja" data-title={game.id}>{game.title}</h2>
                 {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
               {/key}
 

@@ -2,6 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { storageSize } from "../lib/storage";
+  import { segGlide } from "../lib/seg-glide";
   import {
     defaultImportSetName,
     executeImport,
@@ -304,7 +305,7 @@
         {:else}
           <div class="row">
             <span class="lbl">{t("写入模式")}</span>
-            <div class="mode-seg">
+            <div class="mode-seg" {@attach segGlide}>
               <button class="seg-btn" class:on={mode === "replace"} onclick={() => (mode = "replace")}>{t("替换目录内存档")}</button>
               <button class="seg-btn" class:on={mode === "merge"} onclick={() => (mode = "merge")}>{t("合并写入")}</button>
             </div>
@@ -519,6 +520,7 @@
     font-size: 11px;
   }
   .mode-seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 8px;
@@ -527,6 +529,8 @@
   }
   .seg-btn {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     padding: 4px 10px;
     border-radius: 6px;
     font-size: 12px;
@@ -534,9 +538,16 @@
     cursor: pointer;
   }
   .seg-btn.on {
-    background: var(--pop);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg-btn.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
   }
   .quiet.sm {
     display: inline-flex;

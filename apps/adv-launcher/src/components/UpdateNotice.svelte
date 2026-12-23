@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { unfold } from "../lib/transitions";
   import { updates } from "../lib/updates.svelte";
 
   const release = $derived(updates.notice);
@@ -20,7 +21,7 @@
 </script>
 
 {#if release}
-  <div class="notice">
+  <div class="notice" transition:unfold>
     <span role="status">
       {#if updates.installing}{progressText}
       {:else if updates.installError}{t("自动更新失败，请重试或手动下载")}

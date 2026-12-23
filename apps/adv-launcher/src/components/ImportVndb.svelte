@@ -69,6 +69,8 @@
   }
 
   function choose(automatic: boolean): void {
+    // Back can reach the prompt once more while it leaves.
+    if (!asking) return;
     asking = false;
     setPref("fetchVndb", automatic);
     if (automatic) void search();

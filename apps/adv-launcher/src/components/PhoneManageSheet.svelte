@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { popStar } from "../lib/star";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
@@ -62,7 +63,7 @@
     return true;
   }
 
-  $effect(() => nav.onBack(back));
+  $effect(() => nav.onBack(back, () => sheet));
 
   let drag: { id: number; x: number; y: number } | null = null;
   let dragging = $state(false);
@@ -104,7 +105,7 @@
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !subdialog) {
+    if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing && !subdialog) {
       e.preventDefault();
       back();
     }
@@ -166,7 +167,8 @@
               <span class="ic"><Icon name="sliders" size={20} stroke={1.3} /></span>
               <span>{t("此游戏的设置…")}</span>
             </button>
-            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite}
+              onclick={(event) => { popStar(event.currentTarget.querySelector("svg"), !game.favorite); void library.toggleFavorite(game.id); }}>
               <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
               <span>{t("收藏")}</span>
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>

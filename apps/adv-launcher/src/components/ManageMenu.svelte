@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { popStar } from "../lib/star";
   import { libraryOnly } from "../lib/bridge";
   import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
@@ -153,7 +154,8 @@
           <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
         </button>
       {/if}
-      <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+      <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite}
+              onclick={(event) => { popStar(event.currentTarget.querySelector("svg"), !game.favorite); void library.toggleFavorite(game.id); }}>
         <span class="ic">
           <svg width="15" height="15" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
         </span>

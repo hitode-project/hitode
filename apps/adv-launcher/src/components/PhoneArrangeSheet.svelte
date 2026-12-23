@@ -31,7 +31,7 @@
     { value: "year", label: t("发行年份") },
   ];
 
-  $effect(() => nav.onBack(() => (onclose(), true)));
+  $effect(() => nav.onBack(() => (onclose(), true), () => sheet));
 
   let sheet = $state<HTMLElement>();
   $effect(() => {
@@ -75,7 +75,7 @@
     savePrefs();
   }
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+    if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       onclose();
     }

@@ -1,4 +1,6 @@
 <script lang="ts" generics="T extends string">
+  import { segGlide } from "../lib/seg-glide";
+
   interface Props {
     options: { value: T; label: string }[];
     value: T;
@@ -12,7 +14,7 @@
 </script>
 
 <!-- Small segmented control used inside list rows. -->
-<div class="mini" role="group" aria-label={label} aria-labelledby={labelledby}>
+<div class="mini" role="group" aria-label={label} aria-labelledby={labelledby} {@attach segGlide}>
   {#each options as o (o.value)}
     <button class:mono class:on={o.value === value} aria-pressed={o.value === value} onclick={() => onpick(o.value)}>{o.label}</button>
   {/each}
@@ -20,6 +22,7 @@
 
 <style>
   .mini {
+    isolation: isolate;
     --seg-on: #ffffff;
     display: inline-flex;
     padding: 2px;
@@ -32,6 +35,8 @@
   }
   .mini button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 26px;
     padding: 0 9px;
@@ -47,9 +52,16 @@
     font-family: var(--font-mono);
   }
   .mini button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .mini button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
   .mini button:focus-visible {

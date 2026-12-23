@@ -820,7 +820,7 @@
         {#key game.id}
           <Cover {game} hero />
           <span class="info"
-            ><b lang="ja">{game.title}</b>
+            ><b lang="ja" data-title={game.id}>{game.title}</b>
             <small>
               {#if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}

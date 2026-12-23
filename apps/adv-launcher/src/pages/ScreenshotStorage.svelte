@@ -1,4 +1,8 @@
 <script lang="ts">
+  import { flip } from "svelte/animate";
+  import { fade } from "svelte/transition";
+  import { motionMs } from "../lib/reduced-motion";
+  import { unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
@@ -147,7 +151,7 @@
           </button>
         </div>
         {#each orphanFolders as folder (folder.gameId)}
-          <div class="row">
+          <div class="row" transition:unfold>
             <div class="info">
               <strong>{t("已移出游戏库的游戏")}</strong>
               <span class="sub">{t("{0} 张", folder.count)}</span>
@@ -175,7 +179,7 @@
     {#if linkedFolders.length > 0}
       <section class="list item-grid">
         {#each linkedFolders as { folder, game } (folder.gameId)}
-          <div class="row">
+          <div class="row" animate:flip={{ duration: motionMs("medium") }} out:fade={{ duration: motionMs("fast") }}>
             <Cover {game} style="width: 44px; flex: none; border-radius: 5px" />
             <div class="info">
               <strong lang="ja">{game.title}</strong>
@@ -206,6 +210,7 @@
 </Subpage>
 
 <dialog
+  class="soft"
   bind:this={dialog}
   onclose={() => { dialogOpen = false; }}
   aria-labelledby="shot-dialog-title"

@@ -22,6 +22,7 @@
   import GamepadKeyPicker from "./GamepadKeyPicker.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import Icon from "./Icon.svelte";
+  import { segGlide } from "../lib/seg-glide";
 
   let {
     gameId = null,
@@ -216,7 +217,7 @@
         </div>
         <div class="line-row wrap">
           <span>{t("键标显示")}</span>
-          <div class="seg" role="radiogroup" aria-label={t("键标显示")}>
+          <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("键标显示")}>
             {#each glyphOptions as opt (opt.id)}
               <button
                 type="button"
@@ -248,7 +249,7 @@
     <div class="card">
       <div class="line-row wrap">
         <span>{t("左摇杆")}</span>
-        <div class="seg" role="radiogroup" aria-label={t("左摇杆")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("左摇杆")}>
           {#each stickRoles as r (r.id)}
             <button
               type="button"
@@ -262,7 +263,7 @@
       </div>
       <div class="line-row wrap">
         <span>{t("右摇杆")}</span>
-        <div class="seg" role="radiogroup" aria-label={t("右摇杆")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("右摇杆")}>
           {#each stickRoles as r (r.id)}
             <button
               type="button"
@@ -295,7 +296,7 @@
       {#if showStickDpadBind}
         <div class="line-row wrap">
           <span>{t("摇杆方向键位")}</span>
-          <div class="seg" role="radiogroup" aria-label={t("摇杆方向键位")}>
+          <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("摇杆方向键位")}>
             {#each dpadOptions as opt (opt.id)}
               <button
                 type="button"
@@ -405,7 +406,7 @@
   <div class="gp-panel" class:compact>
     {#if inPause && gameId}
       <div class="scope-bar">
-        <div class="seg" role="radiogroup" aria-label={t("作用域")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("作用域")}>
           <button type="button" class:on={scope === "game"} onclick={() => (scope = "game")}>
             {t("仅此游戏")}
           </button>
@@ -549,7 +550,7 @@
     {#if compact}
       <!-- Landscape mobile drawer splits buttons vs sticks to keep 390px height effortless -->
       <div class="subtab-bar">
-        <div class="seg" role="tablist" data-pad-tabs>
+        <div class="seg" {@attach segGlide} role="tablist" data-pad-tabs>
           <button
             type="button"
             role="tab"
@@ -767,6 +768,7 @@
     border-radius: 8px;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -776,6 +778,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -787,8 +791,15 @@
     white-space: nowrap;
   }
   .seg button.on {
-    background: var(--pop);
     color: var(--fg);
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   .speed-box {

@@ -7,6 +7,7 @@
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import { prepareFolder, storageSize } from "../lib/storage";
   import { nav } from "../lib/nav.svelte";
+  import { sink, veil } from "../lib/transitions";
 
   interface Props {
     oncancel: () => void;
@@ -93,8 +94,8 @@
 <svelte:window {onkeydown} />
 
 <div class="layer">
-  <button class="scrim" onclick={cancel} aria-label={t("关闭")}></button>
-  <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="perm-t" tabindex="-1" bind:this={sheet}>
+  <button class="scrim" out:veil onclick={cancel} aria-label={t("关闭")}></button>
+  <div class="sheet" out:sink role="dialog" aria-modal="true" aria-labelledby="perm-t" tabindex="-1" bind:this={sheet}>
     <span class="grab" aria-hidden="true"></span>
 
     {#if step === "copy"}

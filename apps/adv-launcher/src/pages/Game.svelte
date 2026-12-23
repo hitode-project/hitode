@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { motionMs } from "../lib/reduced-motion";
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
@@ -36,6 +37,7 @@
   } from "../lib/custom-frame";
   import { gamepad } from "../lib/gamepad.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
   import GuestDialogs, { type GuestDialogSet } from "../components/GuestDialogs.svelte";
   import GuestMenuSheet, { type GuestMenu } from "../components/GuestMenu.svelte";
   import {
@@ -403,6 +405,20 @@
   // each time the menu opens: no platform reports charge changes.
   $effect(() => {
     if (view === "menu") void gamepad.checkBattery();
+  });
+
+  /** The menu comes and goes in one piece; its panel slides or shrinks by `--away`. */
+  function pauseLayer(_node: Element) {
+    return { duration: motionMs("base"), css: (t: number, u: number) => `opacity: ${t}; --away: ${u}` };
+  }
+
+  /** The menu moved on to another of its panels, which then has an entrance of its own. */
+  let switched = $state(false);
+  let lastView: View = "closed";
+  $effect.pre(() => {
+    if (view === lastView) return;
+    switched = view !== "closed" && lastView !== "closed";
+    lastView = view;
   });
 
   function openMenu(side?: DrawerSide) {
@@ -811,14 +827,14 @@
   {/if}
 
   {#if view !== "closed"}
-    <div class="scrim fade" {@attach modal}>
+    <div class="scrim" transition:pauseLayer {@attach modal}>
       {#if view === "menu"}
         <div
           class="panel"
           class:floatingMenu
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -974,7 +990,7 @@
             <div class="rows">
               <div class="prow">
                 <span>{t("画面")}</span>
-                <div class="seg" class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
+                <div class="seg" {@attach segGlide} class:compact={scales.length > 3} role="group" aria-label={t("画面")}>
                   {#each scales as o (o.value)}
                     <button class:on={scale === o.value} aria-pressed={scale === o.value} onclick={() => pickScale(o.value)}>{o.label}</button>
                   {/each}
@@ -982,7 +998,7 @@
               </div>
               <div class="prow">
                 <span>{t("快进键")}</span>
-                <div class="seg" role="group" aria-label={t("快进键")}>
+                <div class="seg" {@attach segGlide} role="group" aria-label={t("快进键")}>
                   {#each fastForwards as o (o.value)}
                     <button class:on={ff === o.value} aria-pressed={ff === o.value} onclick={() => pickFf(o.value)}>{o.label}</button>
                   {/each}
@@ -1106,8 +1122,8 @@
         <div
           class="panel gamepad controller"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1138,8 +1154,8 @@
         <div
           class="panel gamepad radial"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="dialog"
@@ -1167,8 +1183,8 @@
         <div
           class="panel confirm"
           class:drawer={phone && floating}
-          class:pop={!phone}
-          class:slide={phone}
+          class:pop={!phone && switched}
+          class:slide={phone && switched}
           class:left={phone && drawerSide === "left"}
           style={phone ? `--drawer-inset: ${drawerInset}px` : undefined}
           role="alertdialog"
@@ -1503,7 +1519,10 @@
     place-items: center;
     background: rgba(0, 0, 0, 0.55);
   }
+  /* While leaving, stay above the controls that come back. */
+  .scrim:global([inert]) { z-index: 1; }
   .panel {
+    scale: calc(1 - var(--away, 0) * 0.03);
     width: 320px;
     box-sizing: border-box;
     border-radius: 16px;
@@ -1611,6 +1630,7 @@
     outline-offset: 2px;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -1619,6 +1639,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -1632,9 +1654,16 @@
     color: var(--fg);
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   }
   .sw {
@@ -2108,6 +2137,8 @@
   }
   .phone .panel {
     --panel-w: 300px;
+    scale: none;
+    translate: calc(var(--away, 0) * 32px);
     position: absolute;
     top: 0;
     right: 0;
@@ -2122,6 +2153,7 @@
     box-shadow: -16px 0 48px rgba(0, 0, 0, 0.45);
   }
   .phone .panel.left {
+    translate: calc(var(--away, 0) * -32px);
     left: 0;
     right: auto;
     width: min(100%, calc(var(--panel-w) + max(var(--safe-left), var(--drawer-inset, 0px))));

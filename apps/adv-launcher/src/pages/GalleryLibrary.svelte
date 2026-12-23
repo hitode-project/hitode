@@ -408,7 +408,7 @@
   >
     <div class="inspector-body">
       <DetailCover {game} />
-      <h2>{game.title}</h2>
+      <h2 data-title={game.id}>{game.title}</h2>
       <GameActions {game}
         ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
         ></GameActions
@@ -625,6 +625,8 @@
   :global([data-theme="dark"]) .collage nav :global(.nav:not(.on)) {
     color: color-mix(in srgb, var(--tab) 32%, white);
   }
+  /* These labels pop up on their own instead of sharing a thumb. */
+  .collage nav :global(.nav.on::before) { content: none; }
   .collage nav :global(.nav.on) {
     background: var(--tab);
     color: white;

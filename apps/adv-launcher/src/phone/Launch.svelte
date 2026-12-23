@@ -4,6 +4,7 @@
   import { jit } from "../lib/jit.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
+  import { dissolve } from "../lib/cover-flight";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
 
@@ -11,18 +12,25 @@
 
   const game = $derived(library.get(gameId));
   const flow = new LaunchFlow(() => gameId);
+
+  let screen = $state<HTMLElement>();
+  $effect(() => {
+    const node = screen;
+    // While an effect is torn down, state still reads as it was.
+    return () => queueMicrotask(() => { if (node && nav.route.name === "game") dissolve(node); });
+  });
   const blurred = $derived(!!game && game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 </script>
 
-<div class="launch">
+<div class="launch" bind:this={screen}>
   <div class="bd {game?.cover ?? 'cv1'}" aria-hidden="true"></div>
   <div class="scrim" aria-hidden="true"></div>
 
   <div class="body">
     <div class="center">
       {#if game}
-        <div class="cv"><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={blurred}></div></div>
-        <h1 lang="ja">{game.title}</h1>
+        <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={blurred}></div></div>
+        <h1 lang="ja" data-title={game.id}>{game.title}</h1>
 
         {#if flow.view === "prepare"}
           <div class="state fade">
@@ -109,7 +117,7 @@
     {#if !game}
       <div class="acts"><button class="btn primary" onclick={() => nav.home()}>{t("返回")}</button></div>
     {:else if flow.view === "prepare"}
-      <div class="acts"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
+      <div class="acts fade"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
     {:else if flow.view === "jit-wait"}
       <div class="acts fade">
         <button class="btn quiet" onclick={() => flow.withoutJit()}>{t("不等了，直接开始")}</button>
@@ -201,6 +209,10 @@
     height: 620px;
     filter: blur(70px) saturate(1.1);
     opacity: 0.6;
+    animation: bloom 0.9s var(--ease-glide) both;
+  }
+  @keyframes bloom {
+    from { opacity: 0; transform: scale(0.6); }
   }
   .scrim {
     position: absolute;
@@ -342,6 +354,8 @@
   .fade {
     animation: fade var(--motion-medium) ease;
   }
+  /* The words of the old screen are on their way out first. */
+  :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
   @keyframes fade {
     from {
       opacity: 0;
@@ -351,6 +365,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
+    .bd,
     .fade {
       animation: none;
     }

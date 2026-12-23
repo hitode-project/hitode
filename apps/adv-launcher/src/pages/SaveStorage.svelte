@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { onMount } from "svelte";
   import Cover from "../components/Cover.svelte";
   import Subpage from "../components/Subpage.svelte";
@@ -168,7 +169,7 @@
   {#if pendingTxs.length}
     <div class="tx-list">
       {#each pendingTxs as tx (tx.txId)}
-        <div class="notice tx-row" role="alert">
+        <div class="notice tx-row" transition:unfold role="alert">
           <div class="tx-info">
             <strong>{gameTitle(tx.gameId)}</strong>
             <span>{t("上次存档切换未完成")}</span>
@@ -257,7 +258,7 @@
         <div class="rows">
           {#each saveOverview.orphans as orphan (orphan.gameId)}
             {@const record = library.record(orphan.gameId)}
-            <div class="row">
+            <div class="row" transition:unfold>
               <div class="orphan-lead">
                 {#if record}
                   <Cover game={record} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />

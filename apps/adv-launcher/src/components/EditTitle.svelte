@@ -5,6 +5,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import Portal from "./Portal.svelte";
+  import { pop, veil } from "../lib/transitions";
   import type { Game } from "../lib/types";
 
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
@@ -22,7 +23,8 @@
     if (!saving) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
@@ -42,7 +44,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -52,8 +54,8 @@
 
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
+  <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
     <form onsubmit={save}>
       <header class="head">
         <h2 id="edit-title-heading">{t("编辑标题")}</h2>
@@ -93,7 +95,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade var(--motion-fast) ease;
   }
   .dialog {
     position: relative;
@@ -104,7 +105,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop var(--motion-base) var(--ease-enter);
   }
   .head {
     display: flex;
@@ -163,19 +163,5 @@
     height: 36px;
     padding: 0 18px;
     border-radius: 18px;
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.98); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

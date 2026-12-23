@@ -11,6 +11,9 @@
   let denied = $state(false);
   let error = $state("");
   const prompt = $derived(folderChoice.prompt);
+  /** The last prompt, still readable while its dialog leaves. */
+  let held = $state.raw<FolderChoicePrompt | null>(null);
+  $effect.pre(() => { if (prompt) held = prompt; });
 
   $effect(() => {
     void prompt?.mode;
@@ -49,12 +52,14 @@
 
 <dialog
   bind:this={dialog}
+  class="soft"
   class:phone={device.phone}
   aria-labelledby="folder-choice-title"
   oncancel={(e) => { e.preventDefault(); if (!busy) prompt?.resolve(null); }}
   onclick={(e) => { if (e.target === dialog && !busy) prompt?.resolve(null); }}
 >
-  {#if prompt}
+  {#if held}
+    {@const prompt = held}
     <div class="sheet">
       {#if device.phone}<span class="grab" aria-hidden="true"></span>{/if}
       {#if prompt.mode === "permission"}
@@ -130,6 +135,12 @@
     inset: auto 0 0 0;
     margin: 0;
     width: 100%;
+    opacity: 1;
+  }
+  dialog.phone:not([open]) { transform: translateY(100%); }
+  dialog.phone[open] { transition-duration: var(--motion-slow); }
+  @starting-style {
+    dialog.phone[open] { opacity: 1; transform: translateY(100%); }
   }
   .sheet {
     box-sizing: border-box;
@@ -146,7 +157,6 @@
     padding: 10px calc(var(--safe-right) + 24px) max(20px, var(--safe-bottom)) calc(var(--safe-left) + 24px);
     border-radius: 24px 24px 0 0;
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
-    animation: up var(--motion-slow) var(--ease-enter);
   }
   .grab {
     width: 36px;
@@ -201,12 +211,5 @@
     padding: 0 16px;
     border-radius: 22px;
     font-size: 14px;
-  }
-  @keyframes up {
-    from { transform: translateY(100%); }
-    to { transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    dialog.phone .sheet { animation: none; }
   }
 </style>
