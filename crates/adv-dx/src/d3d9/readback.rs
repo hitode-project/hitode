@@ -1,7 +1,7 @@
 //! Explicit guest readback uses the one background worker and Machine waits.
 //! GetRenderTargetData into a plain surface returns early; CPU readers settle it.
-//! Staging holds only damaged regions. The worker maps and converts them before
-//! the owner publishes the checked guest writes and completes the wait.
+//! Staging holds only damaged regions. The owner publishes native BGRA directly
+//! from completed staging. Format conversion runs on the background worker.
 use super::*;
 use adv_abi::types::{D3DLOCKED_RECT, D3DSURFACE_DESC};
 use adv_device::{
@@ -336,7 +336,7 @@ const MAX_OFFSCREEN_UPLOAD_RECTS: usize = 16;
 
 fn diff_dirty_rects(
     current: &[u8],
-    shadow: &[u8],
+    shadow: &mut [u8],
     pitch: usize,
     bytes_per_pixel: usize,
     lock_rect: Rect,
@@ -352,7 +352,11 @@ fn diff_dirty_rects(
     let cols = (tx1 - tx0) as usize;
     let rows = (ty1 - ty0) as usize;
     let total_tiles = cols * rows;
-    let mut dirty = vec![false; total_tiles];
+    // One region cell represents one upload tile. Keep the sparse set
+    // even when its exact decomposition exceeds the command budget.
+    use adv_gpu::region::CELL;
+    let mut dirty = adv_device::surface::Region::empty(((tx1 - tx0) * CELL, (ty1 - ty0) * CELL));
+    let mut tiles = vec![false; cols];
     let mut dirty_count = 0usize;
     let mut min_x = u32::MAX;
     let mut min_y = u32::MAX;
@@ -362,27 +366,36 @@ fn diff_dirty_rects(
     for ty in ty0..ty1 {
         let y0 = (ty * OFFSCREEN_TILE_H).max(ry);
         let y1 = ((ty + 1) * OFFSCREEN_TILE_H).min(ry_end);
-        let row_idx = (ty - ty0) as usize;
-        for tx in tx0..tx1 {
-            let x0 = (tx * OFFSCREEN_TILE_W).max(rx);
-            let x1 = ((tx + 1) * OFFSCREEN_TILE_W).min(rx_end);
-            let byte_x0 = x0 as usize * bytes_per_pixel;
-            let byte_x1 = x1 as usize * bytes_per_pixel;
-            let mut changed = false;
-            for y in y0..y1 {
-                let off = y as usize * pitch;
-                if current[off + byte_x0..off + byte_x1] != shadow[off + byte_x0..off + byte_x1] {
-                    changed = true;
-                    break;
+        // Stream both images in row order. Once a tile differs, copy its
+        // remaining rows directly while the source is still in cache.
+        tiles.fill(false);
+        for y in y0..y1 {
+            let off = y as usize * pitch;
+            for (tx, changed) in (tx0..tx1).zip(&mut *tiles) {
+                let x0 = (tx * OFFSCREEN_TILE_W).max(rx);
+                let x1 = ((tx + 1) * OFFSCREEN_TILE_W).min(rx_end);
+                let range =
+                    off + x0 as usize * bytes_per_pixel..off + x1 as usize * bytes_per_pixel;
+                let src = &current[range.clone()];
+                let dst = &mut shadow[range];
+                if !*changed {
+                    if src == dst {
+                        continue;
+                    }
+                    *changed = true;
+                    dirty.add(adv_gpu::Rect {
+                        x: (tx - tx0) * CELL,
+                        y: (ty - ty0) * CELL,
+                        w: CELL,
+                        h: CELL,
+                    });
+                    dirty_count += 1;
+                    min_x = min_x.min(x0);
+                    min_y = min_y.min(y0);
+                    max_x = max_x.max(x1);
+                    max_y = max_y.max(y1);
                 }
-            }
-            if changed {
-                dirty[row_idx * cols + (tx - tx0) as usize] = true;
-                dirty_count += 1;
-                min_x = min_x.min(x0);
-                min_y = min_y.min(y0);
-                max_x = max_x.max(x1);
-                max_y = max_y.max(y1);
+                dst.copy_from_slice(src);
             }
         }
     }
@@ -400,62 +413,19 @@ fn diff_dirty_rects(
         return vec![bbox];
     }
 
-    let mut merged: Vec<Rect> = Vec::new();
-    for row_idx in 0..rows {
-        let ty = ty0 + row_idx as u32;
-        let y0 = (ty * OFFSCREEN_TILE_H).max(ry);
-        let y1 = ((ty + 1) * OFFSCREEN_TILE_H).min(ry_end);
-        let mut c = 0;
-        while c < cols {
-            if !dirty[row_idx * cols + c] {
-                c += 1;
-                continue;
+    dirty
+        .parts(MAX_OFFSCREEN_UPLOAD_RECTS)
+        .into_iter()
+        .map(|part| {
+            Rect {
+                x: (tx0 + part.x / CELL) * OFFSCREEN_TILE_W,
+                y: (ty0 + part.y / CELL) * OFFSCREEN_TILE_H,
+                w: part.w / CELL * OFFSCREEN_TILE_W,
+                h: part.h / CELL * OFFSCREEN_TILE_H,
             }
-            let start = c;
-            while c < cols && dirty[row_idx * cols + c] {
-                c += 1;
-            }
-            let x0 = ((tx0 + start as u32) * OFFSCREEN_TILE_W).max(rx);
-            let x1 = ((tx0 + c as u32) * OFFSCREEN_TILE_W).min(rx_end);
-            let w = x1 - x0;
-            if let Some(prev) = merged
-                .iter_mut()
-                .rev()
-                .find(|r| r.y + r.h == y0 && r.x == x0 && r.w == w)
-            {
-                prev.h += y1 - y0;
-            } else {
-                merged.push(Rect {
-                    x: x0,
-                    y: y0,
-                    w,
-                    h: y1 - y0,
-                });
-            }
-        }
-    }
-
-    if merged.len() > MAX_OFFSCREEN_UPLOAD_RECTS {
-        vec![bbox]
-    } else {
-        merged
-    }
-}
-
-fn copy_rect_into_shadow(
-    shadow: &mut [u8],
-    current: &[u8],
-    pitch: usize,
-    bytes_per_pixel: usize,
-    rect: Rect,
-) {
-    let byte_x0 = rect.x as usize * bytes_per_pixel;
-    let byte_x1 = (rect.x + rect.w) as usize * bytes_per_pixel;
-    for y in rect.y..rect.y + rect.h {
-        let off = y as usize * pitch;
-        shadow[off + byte_x0..off + byte_x1]
-            .copy_from_slice(&current[off + byte_x0..off + byte_x1]);
-    }
+            .clipped(bbox)
+        })
+        .collect()
 }
 
 fn dispatch_uploads(
@@ -463,7 +433,7 @@ fn dispatch_uploads(
     id: Id,
     lock: Lock,
     mut operations: Vec<Operation>,
-    mut pending_shadow: Option<Vec<u8>>,
+    mut pending_shadow: Option<adv_device::gpu::UploadShadow>,
 ) -> Outcome {
     while !operations.is_empty() {
         let first = operations.remove(0);
@@ -689,7 +659,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
             };
             let dirty_rects = diff_dirty_rects(
                 current,
-                &shadow,
+                shadow.edit(),
                 pitch as usize,
                 bytes_per_pixel as usize,
                 lock.rectangle,
@@ -702,15 +672,6 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                 }
                 set_lock(env, id, None);
                 return Outcome::Return(0);
-            }
-            for &rect in &dirty_rects {
-                copy_rect_into_shadow(
-                    &mut shadow,
-                    current,
-                    pitch as usize,
-                    bytes_per_pixel as usize,
-                    rect,
-                );
             }
             drop(owned_current);
             let mut operations = Vec::with_capacity(dirty_rects.len());
@@ -726,18 +687,31 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     return Outcome::Return(UNAVAILABLE);
                 };
                 let guest = format::plane(format, rect_addr, pitch, (rect.w, rect.h));
-                let Some((pixels, upload_pitch)) = format::snapshot_with_hash(
-                    env.cpu,
-                    gpu,
-                    &mut state.upload_admission,
-                    &mut state.upload_scratch,
-                    (format, rect_addr, pitch),
-                    (rect.w, rect.h),
-                    (&target.image, rect),
-                    false,
-                ) else {
-                    return Outcome::Return(INVALID);
-                };
+                let (pixels, upload_pitch) =
+                    if format::texel(format) == Some(target.image.texel_format()) {
+                        let staged = match shadow.stage(gpu, &target.image, rect) {
+                            Ok(staged) => staged,
+                            Err(error) => return gpu_error(error),
+                        };
+                        state.upload_admission += 1;
+                        (
+                            Pixels::Staged(staged, UploadKey::Admission(state.upload_admission)),
+                            pitch,
+                        )
+                    } else if let Some(snapshot) = format::snapshot_with_hash(
+                        env.cpu,
+                        gpu,
+                        &mut state.upload_admission,
+                        &mut state.upload_scratch,
+                        (format, rect_addr, pitch),
+                        (rect.w, rect.h),
+                        (&target.image, rect),
+                        false,
+                    ) {
+                        snapshot
+                    } else {
+                        return Outcome::Return(INVALID);
+                    };
                 operations.push(Operation::Upload {
                     resource: id,
                     level: None,
@@ -755,7 +729,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
         {
             let mut shadow = vec![0u8; full_len];
             if env.cpu.read(storage_base, &mut shadow).is_ok() {
-                pending_shadow = Some(shadow);
+                pending_shadow = Some(shadow.into());
             }
         }
     }
@@ -1218,18 +1192,33 @@ fn advance(env: &mut Env<'_>, transfer: &mut PendingTransfer) -> bool {
                     .map(|r| u64::from(r.w) * u64::from(r.h) * 4)
                     .sum::<u64>();
                 let format = transfer.format;
-                let job = ticket
-                    .take_completion_job_with(move |pixels| {
-                        format::readback(format, pixels)
-                            .ok_or_else(|| Error::Invalid("invalid readback pixels".into()))
-                    })
-                    .unwrap();
-                transfer.job = Some(Task::new(job).finish_on_shutdown().without_wake());
+                if !ticket.native_bgra()
+                    || !matches!(
+                        format::texel(format),
+                        Some(
+                            adv_device::gpu::TexelFormat::Bgra8
+                                | adv_device::gpu::TexelFormat::Bgrx8
+                        )
+                    )
+                {
+                    let job = ticket
+                        .take_completion_job_with(move |pixels| {
+                            format::readback(format, pixels)
+                                .ok_or_else(|| Error::Invalid("invalid readback pixels".into()))
+                        })
+                        .unwrap();
+                    transfer.job = Some(Task::new(job).finish_on_shutdown().without_wake());
+                }
                 transfer.ticket = Some(ticket);
             }
             Err(Error::Busy) => {}
             Err(_) => transfer.result = Some(DEVICE_LOST),
         }
+    }
+    // Transfer::finish wakes the owner after publishing the mapping. Leave
+    // the shared worker available to other tasks until that notification.
+    if transfer.ticket.as_ref().is_some_and(|t| !t.copy_finished()) {
+        return false;
     }
     if let Some(job) = transfer.job.take() {
         let sender = env.ext.get::<State>().sender.clone().unwrap();
@@ -1243,18 +1232,19 @@ fn advance(env: &mut Env<'_>, transfer: &mut PendingTransfer) -> bool {
         }
     }
     if transfer.result.is_none()
-        && let Some(ticket) = &mut transfer.ticket
-        && let Some(result) = ticket.poll()
+        && let Some(ticket) = &transfer.ticket
+        && let Some(result) = ticket.poll_with(|pixels| publish_pixels(env, transfer, pixels))
     {
-        transfer.result = Some(match result {
-            Ok(pixels) => publish_pixels(env, transfer, &pixels),
-            Err(_) => DEVICE_LOST,
-        });
+        transfer.result = Some(result.unwrap_or(DEVICE_LOST));
     }
     transfer.result.is_some()
 }
 
-fn publish_pixels(env: &mut Env<'_>, transfer: &PendingTransfer, pixels: &[u8]) -> u32 {
+fn publish_pixels(
+    env: &mut Env<'_>,
+    transfer: &PendingTransfer,
+    pixels: std::borrow::Cow<'_, [u8]>,
+) -> u32 {
     let bytes = format::bytes(transfer.format).unwrap();
     let pitch = transfer.image.width() * bytes;
     let expected: u32 = transfer.regions.iter().map(|r| r.w * r.h * bytes).sum();
@@ -1266,20 +1256,38 @@ fn publish_pixels(env: &mut Env<'_>, transfer: &PendingTransfer, pixels: &[u8]) 
     {
         return INVALID;
     }
-    let mut input = pixels;
-    for r in &transfer.regions {
+    // Keep the checked destination borrowed across all the packed regions.
+    // Shared or watched storage still needs the backend's individual writes.
+    let mut input = pixels.as_ref();
+    let rows = transfer.regions.iter().flat_map(|r| {
         let (region, rest) = input.split_at((r.w * r.h * bytes) as usize);
         input = rest;
-        let start = transfer.storage + r.y * pitch + r.x * bytes;
-        if r.w * bytes == pitch {
-            if env.cpu.write(start, region).is_err() {
-                return INVALID;
-            }
+        let start = (r.y * pitch + r.x * bytes) as usize;
+        let row_bytes = if r.w * bytes == pitch {
+            region.len()
         } else {
-            for (row, pixels) in region.chunks_exact((r.w * bytes) as usize).enumerate() {
-                if env.cpu.write(start + row as u32 * pitch, pixels).is_err() {
-                    return INVALID;
-                }
+            (r.w * bytes) as usize
+        };
+        region
+            .chunks_exact(row_bytes)
+            .enumerate()
+            .map(move |(y, row)| (start + y * pitch as usize, row))
+    });
+    if let Some(dst) = env
+        .cpu
+        .writable_bytes(transfer.storage, transfer.length as usize)
+    {
+        for (offset, row) in rows {
+            dst[offset..offset + row.len()].copy_from_slice(row);
+        }
+    } else {
+        for (offset, row) in rows {
+            if env
+                .cpu
+                .write(transfer.storage + offset as u32, row)
+                .is_err()
+            {
+                return INVALID;
             }
         }
     }
@@ -1290,7 +1298,7 @@ fn publish_pixels(env: &mut Env<'_>, transfer: &PendingTransfer, pixels: &[u8]) 
             com(env).get_identity_mut(&mut env.sys.objects, transfer.destination)
         && default_offscreen(r)
     {
-        r.offscreen_shadow = Some(pixels.to_vec());
+        r.offscreen_shadow = Some(pixels.into_owned().into());
     }
     if let Some((noter, source)) = transfer.text {
         let plane = adv_machine::text_records::Plane {

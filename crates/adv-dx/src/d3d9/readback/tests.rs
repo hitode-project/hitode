@@ -158,15 +158,46 @@ fn readback_transfers_only_damaged_rows_and_columns() {
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
 
+    // Rebuilding on the same background must erase the old footprint,
+    // include the new one, and leave the gap out of the transfer.
+    for (x, color, expected) in [
+        (0, 0xff0000ff, width * height),
+        (24, 0xff0000ff, 2 * 8 * 8),
+        (24, 0xffff0000, width * height),
+    ] {
+        let before = f.m.ext.get::<State>().frames.readback_bytes;
+        f.okay("IDirect3DDevice9::Clear", &[device, 0, 0, 1, color, 0, 0]);
+        let rect = f.packet([x, 8, x + 8, 16]);
+        f.okay(
+            "IDirect3DDevice9::ColorFill",
+            &[device, source, rect, 0xff00ff00],
+        );
+        let locked = readback(&mut f);
+        let row = locked.pBits + 8 * width * 4;
+        for col in 0..width {
+            let pixel = if (x..x + 8).contains(&col) {
+                0xff00ff00
+            } else {
+                color
+            };
+            assert_eq!(f.m.cpu.read_u32(row + col * 4).unwrap(), pixel);
+        }
+        assert_eq!(
+            f.m.ext.get::<State>().frames.readback_bytes - before,
+            u64::from(expected * 4)
+        );
+        f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
+    }
+    let bytes = f.m.ext.get::<State>().frames.readback_bytes;
     // Exposing writable CPU pixels invalidates the destination baseline.
     let locked = f.lock(destination, 0, 0);
-    f.m.cpu.write_u32(locked.pBits, 0xffff0000).unwrap();
+    f.m.cpu.write_u32(locked.pBits, 0xff0000ff).unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
     let locked = readback(&mut f);
-    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff0000ff);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xffff0000);
     assert_eq!(
         f.m.ext.get::<State>().frames.readback_bytes,
-        bytes + transferred + u64::from(width * height * 4)
+        bytes + u64::from(width * height * 4)
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
 }
@@ -795,16 +826,16 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     let bpp = 4usize;
     let pitch = w as usize * bpp;
     let full = Rect { x: 0, y: 0, w, h };
-    let shadow = vec![0u8; h as usize * pitch];
+    let mut shadow = vec![0u8; h as usize * pitch];
     let mut current = shadow.clone();
 
     // Identical buffers produce no upload rectangles.
-    assert!(diff_dirty_rects(&current, &shadow, pitch, bpp, full).is_empty());
+    assert!(diff_dirty_rects(&current, &mut shadow, pitch, bpp, full).is_empty());
 
     // Two disjoint local changes produce two tight tile rectangles.
     current[4 * pitch + 8 * bpp] = 0xff; // tile (0, 0) -> (0..64, 0..32)
     current[100 * pitch + 200 * bpp] = 0xaa; // tile (3, 3) -> (192..256, 96..128)
-    let sparse = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
+    let sparse = diff_dirty_rects(&current, &mut shadow, pitch, bpp, full);
     assert_eq!(
         sparse,
         vec![
@@ -823,11 +854,14 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
         ]
     );
 
+    assert_eq!(shadow, current);
+    shadow.fill(0);
+
     // Adjacent tiles horizontally and vertically merge into one rectangle.
     current[4 * pitch + 70 * bpp] = 0xff; // tile (1, 0)
     current[40 * pitch + 8 * bpp] = 0xff; // tile (0, 1)
     current[40 * pitch + 70 * bpp] = 0xff; // tile (1, 1)
-    let merged = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
+    let merged = diff_dirty_rects(&current, &mut shadow, pitch, bpp, full);
     assert_eq!(
         merged,
         vec![
@@ -849,9 +883,44 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     // Dense (>= 60%) changes coalesce into a single bounding rectangle.
     current.fill(0x55);
     assert_eq!(
-        diff_dirty_rects(&current, &shadow, pitch, bpp, full),
+        diff_dirty_rects(&current, &mut shadow, pitch, bpp, full),
         vec![full]
     );
+}
+
+// spec: GFX-REC-1
+#[test]
+fn fragmented_uploads_preserve_gaps_and_lock_edges_within_the_budget() {
+    let pitch = 1024 * 4;
+    let mut shadow = vec![0u8; 512 * pitch];
+    let mut current = shadow.clone();
+    let lock = Rect {
+        x: 3,
+        y: 5,
+        w: 1018,
+        h: 500,
+    };
+    let mut changes = Vec::new();
+    for y in (5..505).step_by(64) {
+        for x in [3, 132, 900] {
+            current[y * pitch + x * 4] = 1;
+            changes.push((x as u32, y as u32));
+        }
+    }
+    current[0] = 7;
+    let parts = diff_dirty_rects(&current, &mut shadow, pitch, 4, lock);
+    assert!(parts.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    assert!(parts.iter().all(|r| r.clipped(lock) == *r));
+    assert!(parts.iter().map(|r| r.w * r.h).sum::<u32>() < lock.w * lock.h / 2);
+    for (x, y) in changes {
+        assert!(
+            parts
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        );
+    }
+    current[0] = 0;
+    assert_eq!(shadow, current);
 }
 
 #[test]
@@ -888,9 +957,9 @@ fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
         after_initial_readback
     );
     assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff102030);
-    // Modify a single pixel in tile (0, 0) and verify partial upload updates GPU.
+    // A nonzero source offset and full pitch must survive a partial upload.
     f.m.cpu
-        .write_u32(locked.pBits + (5 * w + 7) * 4, 0xffaabbcc)
+        .write_u32(locked.pBits + (45 * w + 103) * 4, 0xffaabbcc)
         .unwrap();
     let cmds_before_partial = f.m.ext.get::<State>().frames.recorded_commands;
     f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
@@ -910,11 +979,11 @@ fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
     );
     let check = f.lock(sysmem, 0, 0x10);
     assert_eq!(
-        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
+        f.m.cpu.read_u32(check.pBits + (45 * w + 103) * 4).unwrap(),
         0xffaabbcc
     );
     assert_eq!(
-        f.m.cpu.read_u32(check.pBits + (40 * w + 90) * 4).unwrap(),
+        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
         0xff102030
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);

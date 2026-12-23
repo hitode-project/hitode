@@ -42,7 +42,7 @@ fn layout(format: u32) -> Option<Layout> {
     })
 }
 
-fn texel(format: u32) -> Option<TexelFormat> {
+pub(super) fn texel(format: u32) -> Option<TexelFormat> {
     match layout(format)? {
         Layout::Texel(t) => Some(t),
         _ => None,

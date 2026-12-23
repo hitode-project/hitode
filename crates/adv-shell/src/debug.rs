@@ -545,6 +545,7 @@ impl Debugger {
         format!(
             "executions: clipped {clipped}, full {full}, mean area {area:.3}; repeated frames {}\n\
              per frame: commands {:.1}, GPU draws {:.1}, uncoalesced draws {:.1}, fast path {:.1}, general path {:.1}\n\
+             readback: {} bytes, {:.0} bytes per frame\n\
              per present: submissions {:.1}, pixels {:.0}, vertices {:.0}, repeated vertices {:.0}\n\
              backbuffer per present: delta {:.0} px, E {:.0} px, E\\delta {:.0} px\n\
              chains run whole: intermediate read {}, late demand {}\n\
@@ -556,6 +557,8 @@ impl Debugger {
             (now.uncoalesced_gpu_draws - base.uncoalesced_gpu_draws) as f64 / frames,
             (now.fast_path_draws - base.fast_path_draws) as f64 / frames,
             (now.general_path_draws - base.general_path_draws) as f64 / frames,
+            now.readback_bytes - base.readback_bytes,
+            (now.readback_bytes - base.readback_bytes) as f64 / frames,
             (now.submissions - base.submissions) as f64 / presents as f64,
             (now.submitted_pixels - base.submitted_pixels) as f64 / presents as f64,
             (now.submitted_vertices - base.submitted_vertices) as f64 / presents as f64,

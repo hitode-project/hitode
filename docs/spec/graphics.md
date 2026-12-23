@@ -424,7 +424,7 @@ Damage clipping remains a conservative region optimization under GFX-REC-4/5.
 Blocking readbacks MUST preserve the source pixels before another guest context can write them.
 **Verification**: Test
 
-Readbacks into an unchanged destination baseline MUST transfer only the source damage since that baseline. Unknown damage MUST transfer the whole target. The background worker MUST copy and convert mapped staging pixels before the owner publishes them to guest memory. Execution reports MUST include GPU readback bytes and bytes per completed frame.
+Readbacks into an unchanged destination baseline MUST transfer only the source damage since that baseline. Unknown damage MUST transfer the whole target. After a complete color clear to the same background as the destination baseline, damage MUST cover both the previous and new writes over that background. Partial clears accumulate with other writes. A different or unknown background requires a whole transfer on a changed version. For native BGRA, the owner may publish directly from completed staging and MUST retain the mapping until the last checked guest write. The owner can borrow ordinary writable destination bytes once for all packed regions. Shared or watched destinations retain individual backend writes. When conversion is required, GPU completion wakes the owner to dispatch conversion. The background worker MUST copy and convert mapped staging pixels before the owner publishes them to guest memory. It MUST NOT wait for the GPU copy. Execution reports MUST include GPU readback bytes and bytes per completed frame.
 
 ### GFX-REC-11 Versioned frame recording
 
@@ -969,6 +969,8 @@ A disabled color operation or an unbound texture selected by the first color arg
 **Rule**: DEFAULT offscreen plain surfaces MUST accept every format CheckDeviceFormat advertises for plain surfaces. ColorFill MUST store the D3DCOLOR truncated to the surface format, as a locked write of that texel would. Lock readback MUST return exactly those packed texels.
 **Verification**: Test
 **Basis**: Wine d3d9 `colorfill_test`, which passes on Windows.
+
+Plain surfaces with native texels may upload dirty regions directly from their mapped CPU baseline. Each region retains the original pitch and byte offset. Pending uploads MUST retain immutable pixels through GPU completion.
 
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
 

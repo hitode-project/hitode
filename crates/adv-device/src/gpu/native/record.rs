@@ -859,6 +859,7 @@ struct WorkerState {
     pending_bytes: usize,
     last_vs_uniform: Option<CachedVsUniform>,
     last_ps_uniform: Option<CachedPsUniform>,
+    spare_readback: Arc<Mutex<Option<adv_gpu::Buffer>>>,
 }
 
 fn worker_loop(
@@ -879,6 +880,7 @@ fn worker_loop(
         pending_bytes: 0,
         last_vs_uniform: None,
         last_ps_uniform: None,
+        spare_readback: Arc::default(),
     };
     loop {
         let batch = {
@@ -1228,7 +1230,10 @@ impl WorkerState {
                     let bytes = self.stream.bytes(staged.len() as u32, 256, |out| {
                         // The producer filled the mapping before it was staged.
                         let mapping = staged.buffer().mapped().expect("staged mapping");
-                        out.copy_from_slice(&unsafe { mapping.as_ref() }[..staged.len()]);
+                        let start = staged.offset as usize;
+                        out.copy_from_slice(
+                            &unsafe { mapping.as_ref() }[start..start + staged.len()],
+                        );
                         guest_order_to_storage(&image, out);
                     });
                     super::stream::UploadSource::Ring(
@@ -2055,12 +2060,18 @@ impl WorkerState {
             .iter()
             .map(|r| u64::from(r.w) * u64::from(r.h) * 4)
             .sum();
-        let buffer = match self.device.create_buffer(&BufferDesc {
-            size,
-            usage: BufferUsage::COPY_DST,
-            memory: Memory::Readback,
-            label: "guest readback",
-        }) {
+        let spare = self.spare_readback.lock().unwrap().take();
+        let buffer = match spare.filter(|b| b.desc().size == size).map_or_else(
+            || {
+                self.device.create_buffer(&BufferDesc {
+                    size,
+                    usage: BufferUsage::COPY_DST,
+                    memory: Memory::Readback,
+                    label: "guest readback",
+                })
+            },
+            Ok,
+        ) {
             Ok(buffer) => buffer,
             Err(error) => {
                 transfer.finish(Err(gpu_error(error)));
@@ -2068,6 +2079,7 @@ impl WorkerState {
             }
         };
         let mut mapping = MappedPixels {
+            spare: self.spare_readback.clone(),
             buffer: buffer.clone(),
             format: color_format(image),
             opaque: image.alpha_mode() == gpu::AlphaMode::Opaque,
@@ -2134,27 +2146,39 @@ enum ReadPixels {
     Mapping(MappedPixels),
 }
 struct MappedPixels {
+    spare: Arc<Mutex<Option<adv_gpu::Buffer>>>,
     buffer: adv_gpu::Buffer,
     format: adv_gpu::Format,
     opaque: bool,
     reservation: Option<Reservation>,
 }
 impl MappedPixels {
-    fn copy(self) -> Vec<u8> {
-        // The driver-owned mapping is read only after its copy completed.
+    fn consume<T>(self, read: impl FnOnce(&[u8]) -> T) -> T {
+        // SAFETY: only a completed GPU copy exposes a mapping. The borrowed
+        // bytes cannot escape the consumer or overlap the next submission.
         let mapping = self.buffer.mapped().expect("readback mapping");
-        let mut pixels = unsafe { mapping.as_ref() }.to_vec();
-        if self.format == adv_gpu::Format::Rgba8Unorm {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel.swap(0, 2);
+        let result = read(unsafe { mapping.as_ref() });
+        *self.spare.lock().unwrap() = Some(self.buffer);
+        result
+    }
+
+    fn copy(self) -> Vec<u8> {
+        let swap = self.format == adv_gpu::Format::Rgba8Unorm;
+        let opaque = self.opaque;
+        self.consume(|src| {
+            if !swap && !opaque {
+                return src.to_vec();
             }
-        }
-        if self.opaque {
-            for pixel in pixels.as_chunks_mut::<4>().0 {
-                pixel[3] = 255;
-            }
-        }
-        pixels
+            src.as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[b, g, r, a]| {
+                    let a = if opaque { 255 } else { a };
+                    if swap { [r, g, b, a] } else { [b, g, r, a] }
+                })
+                .collect::<Vec<_>>()
+                .into_flattened()
+        })
     }
 }
 /// An explicitly requested image transfer. Completion owns the mapped buffer
@@ -2164,23 +2188,45 @@ pub struct Readback {
     pub height: u32,
     completion: Arc<Completion>,
     job_taken: bool,
+    native_bgra: bool,
     worker_wake: Option<Arc<adv_sync::WakeEvent>>,
 }
 impl Readback {
     pub fn cancel(&self) {
         self.completion.cancelled.store(true, Ordering::Release);
     }
-    pub fn poll(&mut self) -> Option<Result<Vec<u8>, Error>> {
+    /// A BGRA consumer can borrow the completed mapping directly. Taking a
+    /// conversion job transfers ownership to the worker instead.
+    pub fn native_bgra(&self) -> bool {
+        self.native_bgra && !self.job_taken
+    }
+
+    /// The GPU has released the staging buffer. A conversion can now run
+    /// without parking a worker on the submission token.
+    pub fn copy_finished(&self) -> bool {
+        self.completion.finished.load(Ordering::Acquire)
+    }
+
+    pub fn poll_with<T>(
+        &self,
+        consume: impl FnOnce(std::borrow::Cow<'_, [u8]>) -> T,
+    ) -> Option<Result<T, Error>> {
         let mut result = self.completion.result.lock().unwrap();
-        if matches!(*result, Some(Ok(ReadPixels::Mapping(_)))) {
+        if matches!(*result, Some(Ok(ReadPixels::Mapping(_)))) && !self.native_bgra() {
             return None;
         }
-        result.take().map(|r| {
-            r.map(|pixels| match pixels {
-                ReadPixels::Bytes(bytes) => bytes,
-                ReadPixels::Mapping(_) => unreachable!(),
-            })
-        })
+        let ready = result.take()?;
+        drop(result);
+        Some(ready.map(|pixels| match pixels {
+            ReadPixels::Bytes(bytes) => consume(std::borrow::Cow::Owned(bytes)),
+            ReadPixels::Mapping(mapping) => {
+                mapping.consume(|bytes| consume(std::borrow::Cow::Borrowed(bytes)))
+            }
+        }))
+    }
+
+    pub fn poll(&mut self) -> Option<Result<Vec<u8>, Error>> {
+        self.poll_with(|bytes| bytes.into_owned())
     }
     pub fn take_completion_job(&mut self) -> Option<Box<dyn FnOnce() + Send + 'static>> {
         self.take_completion_job_with(Ok)
@@ -2887,6 +2933,9 @@ impl Gpu {
             height: image.height(),
             completion,
             job_taken: false,
+            native_bgra: worker
+                && color_format(image) == adv_gpu::Format::Bgra8Unorm
+                && image.alpha_mode() == gpu::AlphaMode::Stored,
             worker_wake: wake.filter(|_| worker),
         })
     }
@@ -2966,11 +3015,11 @@ impl Transfer {
         let mut output = self.completion.result.lock().unwrap();
         *output = Some(result);
         self.reservation.take();
+        self.completion.finished.store(true, Ordering::Release);
+        drop(output);
         if let Some(wake) = &self.wake {
             wake.signal();
         }
-        self.completion.finished.store(true, Ordering::Release);
-        drop(output);
         self.completion.ready.notify_all();
     }
 }
@@ -3644,6 +3693,33 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         );
         assert!(transfer.poll().is_none());
         assert!(wake.wait(Some(std::time::Duration::ZERO)).unwrap());
+
+        // spec: GFX-REC-10
+        // An unconverted transfer can publish and retire the mapping in one
+        // visit, with no conversion job or owned pixel buffer.
+        let native_wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
+        let native = gpu
+            .readback_regions(
+                &destination,
+                &[whole(&destination)],
+                Some(native_wake.clone()),
+            )
+            .unwrap();
+        assert!(native.native_bgra());
+        assert!(
+            native_wake
+                .wait(Some(std::time::Duration::from_secs(10)))
+                .unwrap()
+        );
+        native
+            .poll_with(|bytes| {
+                assert!(matches!(bytes, std::borrow::Cow::Borrowed(_)));
+                assert_eq!(&*bytes, pixels.as_slice());
+            })
+            .unwrap()
+            .unwrap();
+        assert!(native.poll_with(|_| ()).is_none());
+
         let image = make_image(&gpu);
         let target = Target {
             image: image.clone(),

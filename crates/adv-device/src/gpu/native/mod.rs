@@ -68,7 +68,7 @@ pub use modern::{
     Slots, StorageBinding, TimestampDisjoint, TransferBuffer,
 };
 pub use record::{BlitMapping, Readback};
-pub use resources::{Depth, Image, ImageId, Staged, Target};
+pub use resources::{Depth, Image, ImageId, Staged, Target, UploadShadow};
 pub use uniform::{BufferWindow, CapturedWindow, UniformWindow};
 
 use super::{Error, Rect, Stats};

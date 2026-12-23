@@ -115,6 +115,10 @@ struct ReadbackTarget {
     destination: u32,
     storage: u32,
     version: Option<u128>,
+    /// Last readback's uniform background and the pixels drawn over it.
+    background: Option<([u64; 4], adv_device::surface::Region)>,
+    /// Last complete color clear since that readback. Damage starts there.
+    clear: Option<[u64; 4]>,
     damage: adv_device::surface::Region,
     in_flight: Option<u32>,
 }
@@ -178,37 +182,51 @@ pub(super) fn readback_regions(
     let f = frame(env, owner);
     let version = f.core.contents.get(&source).copied();
     let size = (image.width(), image.height());
-    let regions = if let Some(r) = f.readback_targets.get(&image.id()).filter(|r| {
-        r.source == source
-            && r.destination == destination
-            && r.storage == storage
-            && r.in_flight.is_none()
-    }) {
-        if r.version.is_some() && r.version == version {
-            Vec::new()
-        } else {
-            rects(&r.damage)
-        }
-    } else {
-        vec![adv_device::surface::Rect {
-            x: 0,
-            y: 0,
-            w: size.0,
-            h: size.1,
-        }]
-    };
-    invalidate_readback_destination(env, owner, storage);
-    frame(env, owner).readback_targets.insert(
-        image.id(),
-        ReadbackTarget {
+    let mut r = f
+        .readback_targets
+        .remove(&image.id())
+        .filter(|r| {
+            r.source == source
+                && r.destination == destination
+                && r.storage == storage
+                && r.in_flight.is_none()
+        })
+        .unwrap_or_else(|| ReadbackTarget {
             source,
             destination,
             storage,
-            version,
-            damage: Region::empty(size),
-            in_flight: Some(event),
-        },
-    );
+            version: None,
+            background: None,
+            clear: None,
+            damage: Region::whole(size),
+            in_flight: None,
+        });
+    if let Some(color) = r.clear.take() {
+        // A repeated clear also erases the old drawing. Swap the bitmaps
+        // so the new footprint survives independently of the union.
+        let (old, prior) = r
+            .background
+            .get_or_insert_with(|| (color, Region::whole(size)));
+        std::mem::swap(prior, &mut r.damage);
+        if *old == color {
+            r.damage.union(prior);
+        } else {
+            r.damage.reset(size, true);
+            *old = color;
+        }
+    } else if let Some((_, prior)) = &mut r.background {
+        prior.union(&r.damage);
+    }
+    let regions = if r.version.is_some() && r.version == version {
+        Vec::new()
+    } else {
+        rects(&r.damage)
+    };
+    r.damage.clear();
+    r.version = version;
+    r.in_flight = Some(event);
+    invalidate_readback_destination(env, owner, storage);
+    frame(env, owner).readback_targets.insert(image.id(), r);
     regions
 }
 
@@ -1058,7 +1076,7 @@ fn submitted(
     match operation {
         Operation::Clear {
             target,
-            color: Some(_),
+            color: Some(color),
             ..
         } => {
             let f = frame(env, owner);
@@ -1067,7 +1085,12 @@ fn submitted(
                 .map_or(area, |r| area.clipped(r));
             for img in target.colors() {
                 if let Some(readback) = f.readback_targets.get_mut(&img.id()) {
-                    readback.damage.add(damage_area.into());
+                    if damage_area == damage::full(img) {
+                        readback.clear = Some(color.map(f64::to_bits));
+                        readback.damage.clear();
+                    } else {
+                        readback.damage.add(damage_area.into());
+                    }
                 }
             }
         }
