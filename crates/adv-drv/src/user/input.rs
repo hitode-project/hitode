@@ -220,7 +220,7 @@ pub(super) fn front_window(ext: &Ext, source: Option<u32>) -> Option<u32> {
 }
 
 /// `hwnd`'s top-level ancestor.
-pub(super) fn top_level(ext: &Ext, mut hwnd: u32) -> u32 {
+pub fn top_level(ext: &Ext, mut hwnd: u32) -> u32 {
     while let Some(parent) = window(ext, hwnd).map(|w| w.parent).filter(|&p| p != 0) {
         hwnd = parent;
     }
