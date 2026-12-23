@@ -258,11 +258,25 @@ pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
     }
 }
 
+/// The Windows a game sees, as the advanced settings store it.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct System {
+    region: Option<adv_report::Region>,
+    time_zone: Option<String>,
+    windows: Option<adv_report::Windows>,
+    date_offset_days: i32,
+    variables: Vec<(String, String)>,
+    sound_bank: Option<PathBuf>,
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playback {
     #[serde(default)]
     tuning: adv_report::Tuning,
+    #[serde(default)]
+    system: System,
     scale: String,
     #[serde(default)]
     custom_aspect: Option<u16>,
@@ -463,6 +477,15 @@ impl Playback {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
         options.apply_playback(self.tuning)?;
+        let system = self.system.clone();
+        options.apply_system(adv_shell::System {
+            region: system.region,
+            time_zone: system.time_zone,
+            windows: system.windows,
+            date_offset_days: system.date_offset_days,
+            variables: system.variables,
+            sound_bank: system.sound_bank,
+        })?;
         // Mount up to four discs simultaneously on D:–G:; any additional discs
         // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self

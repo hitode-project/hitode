@@ -55,7 +55,7 @@
       ? linked.map((item) => item.title).join("、")
       : folder.name;
   const displayFile = (file: ImportedFile) => preview ? file.path : `Hitode/files/${file.id}/${file.name}`;
-  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : t("文件");
+  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : file.kind === "sound_bank" ? t("MIDI 音色库") : t("文件");
 
   $effect(() => {
     const id = gameId;

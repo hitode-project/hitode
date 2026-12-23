@@ -201,6 +201,8 @@
         <Settings />
       {:else if route.name === "advanced"}
         <Advanced />
+      {:else if route.name === "game-advanced"}
+        {#key route.gameId}<Advanced gameId={route.gameId} />{/key}
       {:else if route.name === "diagnostics"}
         <Diagnostics />
       {:else if route.name === "covers"}

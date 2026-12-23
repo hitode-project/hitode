@@ -588,6 +588,7 @@ fn imported_file_kind(path: &Path) -> &'static str {
     {
         Some("iso" | "bin" | "img" | "mdf" | "nrg" | "cue" | "ccd" | "mds") => "disc",
         Some("ttf" | "ttc" | "otf" | "otc") => "font",
+        Some("sf2" | "sf3") => "sound_bank",
         _ => "other",
     }
 }
