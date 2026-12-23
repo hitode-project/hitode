@@ -159,6 +159,35 @@ static int report(const char *tag)
     return 0;
 }
 
+/* What a chosen Windows version, date and environment look like to a program. */
+static void report_system(const char *tag)
+{
+    OSVERSIONINFOA info;
+    wchar_t version[32], product[64], csd[64], number[64];
+    char own[64], expanded[128];
+    SYSTEMTIME now;
+    DWORD major = 0;
+    int modern;
+
+    memset(&info, 0, sizeof(info));
+    info.dwOSVersionInfoSize = sizeof(info);
+    GetVersionExA(&info);
+    read_reg_str(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentVersion", version, 32);
+    read_reg_str(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"ProductName", product, 64);
+    read_reg_str(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"CSDVersion", csd, 64);
+    read_reg_str(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows\\CurrentVersion", L"VersionNumber", number, 64);
+    modern = read_reg_dword(HKEY_LOCAL_MACHINE, L"Software\\Microsoft\\Windows NT\\CurrentVersion", L"CurrentMajorVersionNumber", &major);
+    printf("%s:win=%lu.%lu.%lu/%lu [%s] reg=%ls/%ls/%ls/%ls/%d/%lu kuser=%lu.%lu/%lu\n", tag,
+           info.dwMajorVersion, info.dwMinorVersion, info.dwBuildNumber & 0xffff, info.dwPlatformId, info.szCSDVersion,
+           version, product, csd, number, modern, major,
+           *(volatile DWORD *)0x7ffe026c, *(volatile DWORD *)0x7ffe0270, *(volatile DWORD *)0x7ffe0260);
+    if (!GetEnvironmentVariableA("HITODE_OWN", own, sizeof(own))) strcpy(own, "(none)");
+    if (!GetEnvironmentVariableA("HITODE_EXPANDED", expanded, sizeof(expanded))) strcpy(expanded, "(none)");
+    GetSystemTime(&now);
+    printf("%s:env=%s/%s date=%04u-%02u-%02u\n", tag, own, expanded, now.wYear, now.wMonth, now.wDay);
+    fflush(stdout);
+}
+
 int main(int argc, char **argv)
 {
     int is_child = 0;
@@ -166,6 +195,7 @@ int main(int argc, char **argv)
     int drift_geo = 0;
     int drift_locale = 0;
     int terminate_thread = 0;
+    int system = 0;
     int i, rc;
 
     for (i = 1; i < argc; i++) {
@@ -174,11 +204,14 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--drift-geo")) drift_geo = 1;
         else if (!strcmp(argv[i], "--drift-locale")) drift_locale = 1;
         else if (!strcmp(argv[i], "--terminate-thread")) terminate_thread = 1;
+        else if (!strcmp(argv[i], "--system")) system = 1;
     }
 
     rc = report(is_child ? "child" : "main");
     if (rc != 0)
         return rc;
+    if (system)
+        report_system(is_child ? "child" : "main");
 
     if (spawn_child) {
         wchar_t path[MAX_PATH];
@@ -189,7 +222,7 @@ int main(int argc, char **argv)
 
         if (!GetModuleFileNameW(NULL, path, MAX_PATH))
             return 40;
-        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --child", path);
+        swprintf(cmd, MAX_PATH + 32, L"\"%ls\" --child%ls", path, system ? L" --system" : L"");
         memset(&si, 0, sizeof(si));
         si.cb = sizeof(si);
         memset(&pi, 0, sizeof(pi));

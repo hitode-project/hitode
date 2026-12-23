@@ -1307,7 +1307,7 @@ mod tests {
         let info = 0x20_0000;
         let length = info + 48;
         machine.cpu.map(info, PAGE, Prot::RW).unwrap();
-        crate::kuser::map(&mut machine.cpu, 0, 0).unwrap();
+        crate::kuser::map(&mut machine.cpu, 0, 0, Default::default()).unwrap();
 
         machine
             .visit_context(Some(main), |env| {

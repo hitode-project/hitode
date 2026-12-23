@@ -12,6 +12,7 @@ use adv_cpu::backend::{Guest, MemFault, Prot};
 use adv_machine::Env;
 use adv_machine::layout::PAGE;
 
+use crate::profile::Windows;
 use crate::timezone;
 
 pub const ADDRESS: u32 = 0x7ffe_0000;
@@ -29,6 +30,7 @@ const NT_PRODUCT_TYPE: u32 = 0x264;
 const PRODUCT_TYPE_IS_VALID: u32 = 0x268;
 const NATIVE_PROCESSOR_ARCHITECTURE: u32 = 0x26a;
 const NT_MAJOR_VERSION: u32 = 0x26c;
+const NT_MINOR_VERSION: u32 = 0x270;
 const PROCESSOR_FEATURES: u32 = 0x274;
 const SUITE_MASK: u32 = 0x2d0;
 const NX_SUPPORT_POLICY: u32 = 0x2d5;
@@ -40,7 +42,6 @@ const ACTIVE_GROUP_COUNT: u32 = 0x3c4;
 
 /// Windows 10 22H2, as the PEB reports it.
 pub const BUILD_NUMBER: u32 = 19045;
-const MAJOR_VERSION: u32 = 10;
 const VER_NT_WORKSTATION: u32 = 1;
 const VER_SUITE_SINGLEUSERTS: u32 = 0x100;
 const PROCESSOR_ARCHITECTURE_INTEL: u16 = 0;
@@ -62,7 +63,13 @@ const PF_FASTFAIL_AVAILABLE: u32 = 23;
 
 /// Maps the page with its fixed fields; `features` is the guest CPU's
 /// CPUID leaf 1 EDX.
-pub fn map(cpu: &mut dyn Guest, features: u32, physical_pages: u32) -> Result<(), MemFault> {
+pub fn map(
+    cpu: &mut dyn Guest,
+    features: u32,
+    physical_pages: u32,
+    windows: Windows,
+) -> Result<(), MemFault> {
+    let (major, minor, build) = windows.version();
     cpu.map(ADDRESS, PAGE, Prot::READ)?;
     let mut page = vec![0u8; PAGE as usize];
     let mut put = |offset: u32, bytes: &[u8]| {
@@ -80,14 +87,18 @@ pub fn map(cpu: &mut dyn Guest, features: u32, physical_pages: u32) -> Result<()
         .collect();
     put(NT_SYSTEM_ROOT, &root);
     put(LARGE_PAGE_MINIMUM, &(2u32 << 20).to_le_bytes());
-    put(NT_BUILD_NUMBER, &BUILD_NUMBER.to_le_bytes());
+    // The field was reserved before Windows 10.
+    if major >= 10 {
+        put(NT_BUILD_NUMBER, &build.to_le_bytes());
+    }
     put(NT_PRODUCT_TYPE, &VER_NT_WORKSTATION.to_le_bytes());
     put(PRODUCT_TYPE_IS_VALID, &[1]);
     put(
         NATIVE_PROCESSOR_ARCHITECTURE,
         &PROCESSOR_ARCHITECTURE_INTEL.to_le_bytes(),
     );
-    put(NT_MAJOR_VERSION, &MAJOR_VERSION.to_le_bytes());
+    put(NT_MAJOR_VERSION, &major.to_le_bytes());
+    put(NT_MINOR_VERSION, &minor.to_le_bytes());
     put(SUITE_MASK, &VER_SUITE_SINGLEUSERTS.to_le_bytes());
     put(NX_SUPPORT_POLICY, &[NX_SUPPORT_POLICY_OPTIN]);
     put(NUMBER_OF_PHYSICAL_PAGES, &physical_pages.to_le_bytes());
@@ -189,7 +200,7 @@ mod tests {
         .unwrap();
         let main = machine.spawn("main", PARK_ADDR, &[], 0).unwrap();
         let features = machine.cpu.cpuid_features();
-        map(&mut machine.cpu, features, 0x10_0000).unwrap();
+        map(&mut machine.cpu, features, 0x10_0000, Windows::Win10).unwrap();
 
         let mut policy = [0u8];
         machine
@@ -226,7 +237,7 @@ mod tests {
             )
             .unwrap();
             let main = machine.spawn("main", PARK_ADDR, &[], 0).unwrap();
-            map(&mut machine.cpu, 0, 0x10_0000).unwrap();
+            map(&mut machine.cpu, 0, 0x10_0000, Windows::Win10).unwrap();
             machine.ext.insert(crate::nls::Locale(lcid));
 
             machine

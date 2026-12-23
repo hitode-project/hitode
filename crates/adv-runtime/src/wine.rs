@@ -33,6 +33,7 @@ pub mod session;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub use adv_drv::codec;
 pub use adv_machine::text_records;
+pub use adv_nt::profile;
 mod sound;
 mod version;
 mod video;

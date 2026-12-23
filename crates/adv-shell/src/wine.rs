@@ -443,6 +443,8 @@ fn session_options(options: &Options) -> SessionOptions {
             })
         }),
         replacements: Vec::new(),
+        profile: options.system.profile(),
+        sound_bank: options.system.sound_bank.clone(),
     }
 }
 
