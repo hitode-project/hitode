@@ -29,6 +29,7 @@
   let path = $state<string[]>([]);
   let children = $state<ServerChild[]>([]);
   let adding = $state<NetworkProgress | null>(null);
+  let syncSaves = $state(true);
   /** Counts pieces of work; one that was left or overtaken shows nothing more. */
   let visit = 0;
 
@@ -130,7 +131,7 @@
     adding = { files: 0, bytes: 0, total: 0 };
     void run(async () => {
       try {
-        const folder = await network.add(target.id, path.join("/"), (step) => { if (adding) adding = step; });
+        const folder = await network.add(target.id, path.join("/"), syncSaves, (step) => { if (adding) adding = step; });
         setNetworkFolder(folder);
         adding = null;
         nav.replace({ name: "import" });
@@ -144,7 +145,7 @@
 <Subpage {title}>
   {#if problem && view !== "form"}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if view === "servers"}
-    <p class="sub">{t("流式读取，存档仅保存在本机")}</p>
+    <p class="sub">{t("流式读取，无需完整下载")}</p>
     {#each network.servers as item (item.id)}
       <div class="row">
         <button class="open" onclick={() => enter(item)}>
@@ -231,7 +232,16 @@
         <p class="sub">{t("这个文件夹是空的")}</p>
       {/each}
     {/if}
-    <div class="acts pinned">
+    <div class="pinned">
+      {#if canAdd}
+        <div class="choice">
+          <span class="names">
+            <span>{t("与服务器同步存档")}</span>
+            <span class="sub">{t("仅同步游戏文件夹内的存档")}</span>
+          </span>
+          <SettingsSwitch touch={device.touch} label={t("与服务器同步存档")} checked={syncSaves} onchange={(on) => (syncSaves = on)} />
+        </div>
+      {/if}
       <button class="primary" disabled={!canAdd} onclick={add}>{t("添加这个文件夹")}</button>
     </div>
   {/if}
@@ -273,6 +283,7 @@
   .names { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 14px; overflow-wrap: anywhere; }
   .sub { font-size: 12.5px; color: var(--fg3); overflow-wrap: anywhere; }
   .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 18px; }
-  .pinned { position: sticky; bottom: 0; padding: 12px 0; background: var(--bg); }
+  .choice { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .pinned { position: sticky; bottom: 0; margin-top: 18px; padding: 12px 0; background: var(--bg); }
   :global([data-panels="cards"]) .pinned { background: var(--panel); }
 </style>

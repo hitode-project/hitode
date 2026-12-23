@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
-  import { isCancelled, network, networkError, type NetworkProgress } from "../lib/network.svelte";
+  import { device } from "../lib/device.svelte";
+  import { isCancelled, network, networkError, SAVES_WAIT, type NetworkProgress } from "../lib/network.svelte";
   import { storageSize } from "../lib/storage";
+  import SettingsSwitch from "./SettingsSwitch.svelte";
 
   /** `onchange` runs after the copy's size changed. */
   let { id, onchange }: { id: string; onchange: () => void } = $props();
@@ -56,6 +58,20 @@
         <span class="sub">{t("不影响存档")}</span>
       </div>
     {/if}
+    <div class="row">
+      <span class="names">
+        <span>{t("与服务器同步存档")}</span>
+        <span class="sub">{t(game.saves.elsewhere ? "存档位于 C 盘，无法同步" : "仅同步游戏文件夹内的存档")}</span>
+      </span>
+      <SettingsSwitch touch={device.touch} label={t("与服务器同步存档")} checked={game.saves.sync}
+        onchange={(on) => { if (!busy) void run(() => network.syncSaves(id, on)); }} />
+    </div>
+    {#if game.saves.trouble}
+      <p role="status" class="sub">{t("存档未同步：{0}", networkError(game.saves.trouble))}</p>
+      {#if !SAVES_WAIT.includes(game.saves.trouble)}
+        <button class="secondary" disabled={busy} onclick={() => void run(() => network.sendSaves(id))}>{t("重试")}</button>
+      {/if}
+    {/if}
   </section>
 {/if}
 
@@ -66,6 +82,8 @@
   p { margin: 6px 0; }
   .sub { font-size: 12.5px; color: var(--fg3); }
   .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
+  .row { display: flex; align-items: center; gap: 10px; min-height: 52px; }
+  .names { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 14px; }
   .path { overflow-wrap: anywhere; }
   .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
 </style>

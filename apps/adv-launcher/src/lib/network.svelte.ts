@@ -36,7 +36,26 @@ export interface NetworkGame {
   kept: boolean;
   /** Kept and complete. */
   offline: boolean;
+  saves: {
+    sync: boolean;
+    /** A code for {@link networkError}: why both sides do not hold the same. */
+    trouble: string | null;
+    /** All known saves lie outside the game's folder. */
+    elsewhere: boolean;
+  };
 }
+
+/** A game whose saves changed here and on its server. Times are in milliseconds. */
+export interface SaveSides {
+  setName: string;
+  server: string;
+  here: number;
+  there: number;
+}
+
+export const SAVES_CONFLICT = "network_saves_conflict";
+/** Troubles that only another start or another save set ends. */
+export const SAVES_WAIT = [SAVES_CONFLICT, "network_saves_other_set"];
 
 export interface Waiting {
   trouble: "offline" | "changed" | "storage" | null;
@@ -65,6 +84,11 @@ const WORDS: Record<string, string> = {
   network_no_server: "这个游戏的服务器已被移除，请重新添加服务器。",
   network_in_use: "还有游戏在用这个服务器，请先删除这些游戏的本地副本。",
   network_incomplete: "请先全部下载，再复制到其他位置。",
+  network_saves_pending: "尚未完成。",
+  network_saves_read_only: "服务器上的文件夹为只读。",
+  network_saves_in_use: "存档正被其他程序使用。",
+  network_saves_conflict: "本机和服务器都有更改，启动游戏时可选择。",
+  network_saves_other_set: "当前使用的是另一个存档集。",
 };
 
 /** Words a host error about a server for the player. */
@@ -93,7 +117,8 @@ class Network {
   limit = $state(512 * MB);
   clearAfterPlay = $state(false);
   games = $state<NetworkGame[]>(preview ? [
-    { id: "star-island", server: "NAS", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, kept: false, offline: false },
+    { id: "star-island", server: "NAS", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, kept: false, offline: false,
+      saves: { sync: true, trouble: null, elsewhere: false } },
   ] : []);
   /** Set while the running game waits noticeably for its server. */
   waiting = $state<Waiting | null>(null);
@@ -101,6 +126,7 @@ class Network {
   constructor() {
     onHostEvent<Waiting | null>("network_waiting", (waiting) => (this.waiting = waiting));
     onHostEvent("game_finished", () => (this.waiting = null));
+    onHostEvent("network_saves_sent", () => void this.loadGames().catch(() => {}));
   }
 
   async load(): Promise<void> {
@@ -141,11 +167,11 @@ class Network {
   }
 
   /** Returns the new local folder. */
-  add(server: string, path: string, onProgress: (step: NetworkProgress) => void): Promise<string> {
+  add(server: string, path: string, syncSaves: boolean, onProgress: (step: NetworkProgress) => void): Promise<string> {
     if (preview) return Promise.resolve("/preview");
     const progress = new Channel<NetworkProgress>();
     progress.onmessage = onProgress;
-    return invokeHost("network_add", { server, path, progress });
+    return invokeHost("network_add", { server, path, syncSaves, progress });
   }
 
   /** Cancelling pauses the download; what arrived stays. */
@@ -170,6 +196,27 @@ class Network {
   async free(id: string): Promise<void> {
     await call("network_free", { id }, undefined);
     await this.loadGames();
+  }
+
+  async syncSaves(id: string, on: boolean): Promise<void> {
+    await call("network_sync_saves", { id, on }, undefined);
+    const game = preview && this.games.find((item) => item.id === id);
+    if (game) game.saves.sync = on;
+    await this.loadGames();
+  }
+
+  async sendSaves(id: string): Promise<void> {
+    await call("network_send_saves", { id }, undefined);
+    await this.loadGames();
+  }
+
+  saveSides(gameId: string): Promise<SaveSides | null> {
+    return call("network_saves_conflict", { gameId }, null);
+  }
+
+  /** Keeps this device's saves or the server's; the others are backed up. */
+  resolveSaves(gameId: string, here: boolean): Promise<void> {
+    return call("network_resolve_saves", { gameId, here }, undefined);
   }
 
   async setLimit(limit: number, clearAfterPlay: boolean): Promise<void> {

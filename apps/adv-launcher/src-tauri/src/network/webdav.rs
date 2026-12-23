@@ -1,6 +1,6 @@
 //! WebDAV as a source of game files. Reads are ranged GET requests; a server
 //! may redirect them to where the bytes are, such as a cloud drive's CDN.
-use super::{Failure, Listed, Remote};
+use super::{Failure, Listed, Remote, staged};
 use adv_shell::network::Version;
 use quick_xml::events::Event;
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -9,6 +9,8 @@ use reqwest::{Method, StatusCode, Url};
 use std::io::Read;
 use std::time::Duration;
 
+/// An upload of the largest save on a slow connection.
+const UPLOAD: Duration = Duration::from_secs(300);
 const LISTING_LIMIT: u64 = 32 * 1024 * 1024;
 const PROPERTIES: &str = concat!(
     r#"<?xml version="1.0" encoding="utf-8"?><propfind xmlns="DAV:"><prop>"#,
@@ -83,6 +85,30 @@ impl WebDav {
         url
     }
 
+    /// The entry of `path` in the listing of its folder.
+    fn entry(&self, path: &str) -> Result<Option<Listed>, Failure> {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let mut entries = self.list(folder)?.into_iter();
+        Ok(entries.find(|entry| entry.name == name && !entry.directory))
+    }
+
+    fn method(&self, name: &str, path: &str) -> RequestBuilder {
+        let method = Method::from_bytes(name.as_bytes()).expect("a method name");
+        self.client.request(method, self.url(path))
+    }
+
+    /// Sends a request that writes. A server without that method is read-only.
+    fn change(&self, request: RequestBuilder) -> Result<(), Failure> {
+        match self.send(request) {
+            Err(Failure::Refused(StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED)) => {
+                Err(Failure::Denied("the server takes no files".into()))
+            }
+            Err(Failure::Refused(StatusCode::LOCKED)) => Err(Failure::InUse),
+            Err(Failure::Refused(StatusCode::PRECONDITION_FAILED)) => Err(Failure::Changed),
+            result => result.map(drop),
+        }
+    }
+
     fn send(&self, request: RequestBuilder) -> Result<Response, Failure> {
         let request = if self.username.is_empty() && self.password.is_empty() {
             request
@@ -100,7 +126,7 @@ impl WebDav {
             StatusCode::NOT_FOUND | StatusCode::GONE => Err(Failure::Missing),
             StatusCode::RANGE_NOT_SATISFIABLE => Err(Failure::Changed),
             StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => Err(Failure::Busy),
-            status => Err(Failure::Unreachable(status.to_string())),
+            status => Err(Failure::Refused(status)),
         }
     }
 }
@@ -194,6 +220,43 @@ impl Remote for WebDav {
             return Err(Failure::Changed);
         }
         Ok(())
+    }
+
+    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
+        let request = self.method("PUT", &staged(path)).timeout(UPLOAD);
+        self.change(request.body(bytes.to_vec()))
+    }
+
+    fn commit(
+        &self,
+        path: &str,
+        size: u64,
+        expected: Option<&Version>,
+    ) -> Result<Version, Failure> {
+        let sent = self.entry(&staged(path))?;
+        // A redirect can lose the body.
+        if sent.is_none_or(|entry| entry.unsized_file || entry.version.size != size) {
+            return Err(Failure::Changed);
+        }
+        let current = self.entry(path)?.map(|entry| entry.version);
+        if current.as_ref() != expected {
+            return Err(Failure::Changed);
+        }
+        self.change(
+            self.method("MOVE", &staged(path))
+                .header("Destination", self.url(path).as_str())
+                .header("Overwrite", if expected.is_some() { "T" } else { "F" }),
+        )?;
+        let entry = self.entry(path)?.ok_or(Failure::Missing)?;
+        Ok(entry.version)
+    }
+
+    fn discard(&self, path: &str) -> Result<(), Failure> {
+        self.change(self.method("DELETE", &staged(path)))
+    }
+
+    fn create_folder(&self, path: &str) -> Result<(), Failure> {
+        self.change(self.method("MKCOL", path))
     }
 }
 

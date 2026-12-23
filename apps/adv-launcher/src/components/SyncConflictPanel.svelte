@@ -12,6 +12,7 @@
     conflict = null,
     compat = null,
     forLaunch = false,
+    oneOnly = false,
     busy = false,
     error = "",
     onResolveConflict,
@@ -22,6 +23,8 @@
     compat?: CompatMismatch | null;
     /** When true, action buttons explicitly say "启动" (e.g. "使用本机存档启动"). */
     forLaunch?: boolean;
+    /** The other side holds one save set, so both cannot be kept. */
+    oneOnly?: boolean;
     busy?: boolean;
     error?: string;
     onResolveConflict?: (resolution: ConflictResolution) => void | Promise<void>;
@@ -57,7 +60,7 @@
     </div>
     <p class="desc">
       {#if conflict.kind === "localVsRemote"}
-        {t("被覆盖的存档会先自动备份，你可以选择任一方或保留两份。")}
+        {t(oneOnly ? "被覆盖的存档会先自动备份。" : "被覆盖的存档会先自动备份，你可以选择任一方或保留两份。")}
       {:else}
         {t("本机存档已落后，请从以下远端设备的存档中选择一份，或全部保留为独立存档集。")}
       {/if}
@@ -145,7 +148,7 @@
                 : t("使用 {0} 的存档", branch.deviceName)}
             </button>
           {/each}
-          {#if primaryRemote}
+          {#if primaryRemote && !oneOnly}
             <button
               class="btn quiet"
               disabled={busy}

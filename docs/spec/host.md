@@ -392,7 +392,7 @@ A block counts with the space the file system allocates for it. Transfers in fli
 
 ### HOST-NET-3 Local changes
 
-**Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written.
+**Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written, except saves (HOST-NET-11).
 **Verification**: Test
 
 Setting the time or the read-only attribute is a change. Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only. Of two server names that differ only in case, a case-insensitive file system holds the first.
@@ -441,6 +441,22 @@ A listing without files or without the started program counts as no answer: the 
 **Verification**: Test
 
 Restoring a snapshot replaces files as a whole, which makes them local (HOST-NET-3).
+
+### HOST-NET-10 Saves shared with the server's folder
+
+**Rule**: A start MUST take saves that changed only on the server, and the end of play MUST send saves that changed only here. All saves of a game MUST go one way together. When both sides changed, the start MUST stop until the player chooses a side, and the replaced side MUST be backed up first.
+**Applies to**: Launcher
+**Verification**: Test
+
+This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last. A file with other times but the same bytes did not change. A server that does not answer never holds up a start. The launcher sends unsent saves when it starts, on request, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
+
+### HOST-NET-11 What reaches the server
+
+**Rule**: Only tracked saves inside the game's folder MUST be written to the server, and never programs, game assets or files above 32 MB. A file MUST be complete beside its target, and the target unchanged, before it takes the target's place in one step. Deletions MUST NOT be sent.
+**Applies to**: Launcher
+**Verification**: Test
+
+The player can turn this off for each game, when adding it and later. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
 
 ## Menus and dialogs
 

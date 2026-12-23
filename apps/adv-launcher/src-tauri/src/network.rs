@@ -1,9 +1,10 @@
-//! Games that stay on a NAS or a cloud drive (HOST-NET-1 to HOST-NET-7).
+//! Games that stay on a NAS or a cloud drive (HOST-NET-1 to HOST-NET-11).
 //!
 //! `network/config.json` holds the servers and the storage limit,
 //! `network/secrets.json` their passwords, and `network/<id>/` what
 //! `imports/<id>` takes from which server. Such a copy is a managed copy whose
 //! files are sparse.
+pub(crate) mod saves;
 mod smb;
 mod webdav;
 
@@ -65,6 +66,10 @@ pub enum Failure {
     Unsupported,
     /// The server asks for fewer requests.
     Busy,
+    /// Another program holds the file open.
+    InUse,
+    /// Any other HTTP status.
+    Refused(reqwest::StatusCode),
     Unreachable(String),
 }
 
@@ -79,7 +84,8 @@ impl Failure {
             Self::Changed => "network_changed",
             Self::Unsupported => "network_unsupported",
             Self::Busy => "network_busy",
-            Self::Unreachable(_) => "network_unreachable",
+            Self::InUse => "network_saves_in_use",
+            Self::Refused(_) | Self::Unreachable(_) => "network_unreachable",
         }
     }
 }
@@ -102,6 +108,30 @@ pub trait Remote: Send + Sync {
         offset: u64,
         bytes: &mut [u8],
     ) -> Result<(), Failure>;
+    /// Writes `bytes` to a file beside `path`, for [`Remote::commit`].
+    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure>;
+    /// Puts the staged file of `size` bytes in the place of `path` in one step,
+    /// if `path` is still `expected`. Returns the new version.
+    fn commit(&self, path: &str, size: u64, expected: Option<&Version>)
+    -> Result<Version, Failure>;
+    /// Deletes the staged file.
+    fn discard(&self, path: &str) -> Result<(), Failure>;
+    fn create_folder(&self, path: &str) -> Result<(), Failure>;
+}
+
+const STAGED: &str = ".hitode";
+
+/// The name of the staged file for `path`.
+fn staged(path: &str) -> String {
+    match path.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/.{name}{STAGED}"),
+        None => format!(".{path}{STAGED}"),
+    }
+}
+
+/// Whether a listed file is none of the game's.
+fn litter(name: &str) -> bool {
+    LITTER.contains(&name) || (name.starts_with('.') && name.ends_with(STAGED))
 }
 
 /// Words a failed download for the launcher's pages.
@@ -162,7 +192,7 @@ fn walk(
     let mut folders = vec![(String::new(), 0)];
     while let Some((folder, depth)) = folders.pop() {
         for child in remote.list(&join(path, &folder))? {
-            if LITTER.contains(&child.name.as_str()) {
+            if litter(&child.name) {
                 continue;
             }
             if child.unsized_file {
@@ -294,6 +324,13 @@ struct Origin {
     folder: String,
     #[serde(default)]
     last_used: u64,
+    /// Whether saves go to the server's folder and come from it.
+    #[serde(default = "yes")]
+    sync_saves: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
@@ -388,10 +425,26 @@ impl Home {
 pub struct Network {
     /// A manifest has one owner at a time.
     stores: Mutex<HashMap<String, Weak<Store>>>,
-    playing: Mutex<Option<(String, Weak<Store>)>>,
+    playing: Mutex<Option<Playing>>,
+    /// Held while saves go between this device and a server.
+    exchanging: Mutex<()>,
     cancelled: Mutex<Option<Arc<AtomicBool>>>,
     /// Held while servers and settings are read, changed and written.
     settings: Mutex<()>,
+}
+
+struct Playing {
+    id: String,
+    store: Weak<Store>,
+    /// The server answered when the game started.
+    online: bool,
+}
+
+/// A network game that is ready to start.
+struct Ready {
+    id: String,
+    store: Arc<Store>,
+    online: bool,
 }
 
 impl Network {
@@ -426,6 +479,10 @@ impl Network {
         self.open(home, id, origin, limit)
     }
 
+    fn exchanging(&self) -> MutexGuard<'_, ()> {
+        self.exchanging.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn settings(&self) -> MutexGuard<'_, ()> {
         self.settings.lock().unwrap()
     }
@@ -444,7 +501,7 @@ impl Network {
         exe: &Path,
         discs: &[PathBuf],
         running: impl Fn() -> bool,
-    ) -> Reply<Option<(String, Arc<Store>)>> {
+    ) -> Reply<Option<Ready>> {
         let Some((id, mut origin)) = copy_of(home, exe).map_err(|e| e.to_string())? else {
             return Ok(None);
         };
@@ -466,6 +523,7 @@ impl Network {
         });
         let host_reads =
             |path: &Path| Store::host_reads(path) || discs.iter().any(|disc| disc.ends_with(path));
+        let online = listing.is_ok();
         match listing {
             Ok(listing) => store.update(&listing).map_err(|e| e.to_string())?,
             _ if !running() => return Err("cancelled".into()),
@@ -476,7 +534,7 @@ impl Network {
         store.complete(host_reads, |_| running()).map_err(code)?;
         origin.last_used = crate::library::now();
         home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
-        Ok(Some((id, store)))
+        Ok(Some(Ready { id, store, online }))
     }
 
     /// Room for `id` within the limit all games share: at least half of it, for
@@ -581,16 +639,21 @@ pub(crate) fn attach(app: &AppHandle, exe: &Path, discs: &[PathBuf]) -> Reply<Op
     let network = self::network();
     let cancelled = network.cancellable();
     let running = || !cancelled.load(Ordering::Acquire);
-    let Some((id, store)) = network.refresh(&Home::of(app)?, exe, discs, running)? else {
+    let Some(ready) = network.refresh(&Home::of(app)?, exe, discs, running)? else {
         return Ok(None);
     };
     let window = app.clone();
+    let store = ready.store;
     store
         .watch(PATIENCE, move |status| {
             let _ = window.emit("network_waiting", status.map(Waiting::from));
         })
         .map_err(|e| e.to_string())?;
-    *network.playing.lock().unwrap() = Some((id, Arc::downgrade(&store)));
+    *network.playing.lock().unwrap() = Some(Playing {
+        id: ready.id,
+        store: Arc::downgrade(&store),
+        online: ready.online,
+    });
     Ok(Some(store))
 }
 
@@ -598,7 +661,7 @@ pub(crate) fn attach(app: &AppHandle, exe: &Path, discs: &[PathBuf]) -> Reply<Op
 pub(crate) fn abandon() {
     let network = self::network();
     let playing = network.playing.lock().unwrap();
-    if let Some(store) = playing.as_ref().and_then(|(_, store)| store.upgrade()) {
+    if let Some(store) = playing.as_ref().and_then(|played| played.store.upgrade()) {
         store.close();
     }
 }
@@ -606,7 +669,7 @@ pub(crate) fn abandon() {
 /// The game that was played, once its session has ended.
 pub(crate) fn ended() -> Option<String> {
     let played = network().playing.lock().unwrap().take();
-    played.map(|(id, _)| id)
+    played.map(|played| played.id)
 }
 
 /// Frees a game's blocks after play when the player asked for that.
@@ -632,6 +695,7 @@ pub(crate) fn complete(data_dir: &Path, id: &str) -> Reply<bool> {
 
 /// After the managed copy `id` was deleted.
 pub(crate) fn forget(data_dir: &Path, id: &str) -> io::Result<()> {
+    let _exchanging = network().exchanging();
     match fs::remove_dir_all(Home(data_dir.into()).dir().join(id)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
@@ -769,7 +833,7 @@ pub async fn network_browse(app: AppHandle, server: String, path: String) -> Rep
             .connect(&server)?
             .list(&path)?
             .into_iter()
-            .filter(|child| !LITTER.contains(&child.name.as_str()))
+            .filter(|child| !litter(&child.name))
             .map(|child| Child {
                 name: child.name,
                 directory: child.directory,
@@ -803,6 +867,7 @@ fn create(
     server: &str,
     path: &str,
     remote: Arc<dyn Remote>,
+    sync_saves: bool,
     cancelled: &AtomicBool,
     report: impl Fn(Progress),
 ) -> Reply<PathBuf> {
@@ -871,6 +936,7 @@ fn create(
             path: path.into(),
             folder: folder.clone(),
             last_used: crate::library::now(),
+            sync_saves,
         };
         home.save_origin(&id, &origin).map_err(text)?;
         fs::rename(&staging, home.imports().join(&id)).map_err(text)
@@ -893,6 +959,7 @@ pub async fn network_add(
     app: AppHandle,
     server: String,
     path: String,
+    sync_saves: bool,
     progress: Channel<Progress>,
 ) -> Reply<PathBuf> {
     let files = app.state::<Activity>().acquire()?;
@@ -901,9 +968,17 @@ pub async fn network_add(
     blocking(move || {
         let _files = files;
         let remote = home.connect(&server)?;
-        create(&home, &server, &path, remote, &cancelled, |step| {
-            let _ = progress.send(step);
-        })
+        create(
+            &home,
+            &server,
+            &path,
+            remote,
+            sync_saves,
+            &cancelled,
+            |step| {
+                let _ = progress.send(step);
+            },
+        )
     })
     .await
 }
@@ -928,11 +1003,13 @@ pub struct NetworkGame {
     kept: bool,
     /// The whole game is here to stay and plays without the server.
     offline: bool,
+    saves: saves::View,
 }
 
 #[tauri::command]
 pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
     let home = Home::of(&app)?;
+    let library = saves::library(&app);
     blocking(move || {
         let config = home.config().map_err(|e| e.to_string())?;
         let network = self::network();
@@ -947,6 +1024,7 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
             };
             let status = store.status();
             Some(NetworkGame {
+                saves: saves::View::of(&home, &id, &origin, &library),
                 server: config
                     .servers
                     .iter()

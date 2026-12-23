@@ -33,7 +33,7 @@ import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
-import { network, networkError } from "./network.svelte";
+import { network, networkError, SAVES_CONFLICT } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import {
   componentForDll,
@@ -376,11 +376,16 @@ export class LaunchFlow {
   registryFiles = $state<string[]>([]);
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
-  #syncSource: SyncSource = "lan";
+  #syncSource = $state<SyncSource | "network">("lan");
   installError = $state("");
   recovering = $state(false);
   #gameId: () => string;
   #alive = true;
+
+  /** The conflict is with the server that the game's files come from. */
+  get networkSaves(): boolean {
+    return this.#syncSource === "network";
+  }
 
   get registryFile(): string | null {
     return this.registryFiles[0] ?? null;
@@ -554,6 +559,8 @@ export class LaunchFlow {
         else if (message === "save_tx_pending") {
           this.recovery = "save-tx";
           this.#fail("failed", t("上次存档切换未完成"));
+        } else if (message === SAVES_CONFLICT) {
+          void this.#chooseSaves(id);
         } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
             this.recovery = "permission";
@@ -566,6 +573,28 @@ export class LaunchFlow {
         } else this.#failFromMessage(message);
       },
     );
+  }
+
+  /** Shows the saves here and on the game's server to choose from. */
+  async #chooseSaves(id: string): Promise<void> {
+    const sides = await network.saveSides(id).catch(() => null);
+    if (!this.#alive || this.view !== "prepare") return;
+    if (!sides) {
+      this.#fail("failed", networkError(SAVES_CONFLICT));
+      return;
+    }
+    this.#syncSource = "network";
+    this.syncConflict = {
+      kind: "localVsRemote",
+      workKey: "",
+      gameId: id,
+      syncSetId: "",
+      setName: sides.setName,
+      local: { revId: "", updatedAt: sides.here, contentDigest: "" },
+      remoteBranches: [{ revId: "server", deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
+    };
+    this.recovery = "sync-conflict";
+    this.#fail("failed", t("检测到存档同步冲突"));
   }
 
   #failFromMessage(message: string): void {
@@ -708,14 +737,16 @@ export class LaunchFlow {
     this.recovering = true;
     this.installError = "";
     try {
-      if (this.#syncSource === "cloud") {
+      if (this.#syncSource === "network") {
+        await network.resolveSaves(this.#gameId(), resolution.choice === "keepLocal");
+      } else if (this.#syncSource === "cloud") {
         await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
       }
       if (this.#alive) this.retry();
     } catch (error) {
-      if (this.#alive) this.installError = String(error);
+      if (this.#alive) this.installError = networkError(error);
     } finally {
       this.recovering = false;
     }

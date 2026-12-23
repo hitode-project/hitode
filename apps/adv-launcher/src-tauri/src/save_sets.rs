@@ -1347,7 +1347,7 @@ fn system_time_ms(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn is_ignored_in(ignored: &[IgnoredRule], anchor: Anchor, rel_path: &str) -> bool {
+pub(crate) fn is_ignored_in(ignored: &[IgnoredRule], anchor: Anchor, rel_path: &str) -> bool {
     let rel_l = rel_path.to_ascii_lowercase();
     ignored.iter().any(|rule| {
         if rule.anchor != anchor {
@@ -5544,13 +5544,17 @@ pub(crate) async fn prepare_for_launch(
     let game = lookup_game(app, game_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = saves::lock_profiles();
+        let guard = saves::lock_profiles();
         let roots = build_roots(&data_dir, &drive_c, &game);
         let prepared = with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             prepare_launch_save_set(&game, &exe_path, &roots, reg_io)
         });
         match prepared {
-            Ok((set_id, revert_to)) => Ok((Some(set_id), revert_to)),
+            Ok((set_id, revert_to)) => {
+                drop(guard);
+                crate::network::saves::before_start(&app_clone, &game.id)?;
+                Ok((Some(set_id), revert_to))
+            }
             // Only an interrupted transaction blocks the launch; the frontend
             // maps this code to its recovery screen.
             Err(error) if load_pending_tx(&data_dir, &game.id).is_some() => {

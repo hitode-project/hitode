@@ -1,9 +1,9 @@
 //! SMB 2 and 3 as a source of game files.
-use super::{Failure, Listed, Remote};
+use super::{Failure, Listed, Remote, staged};
 use adv_shell::network::Version;
 use smb2::client::stream::FileReader;
 use smb2::client::tree::Tree;
-use smb2::{ClientConfig, ErrorKind, SmbClient};
+use smb2::{ClientConfig, ErrorKind, RenameOptions, SmbClient};
 use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
@@ -194,19 +194,31 @@ impl Smb {
         Ok(reader)
     }
 
-    /// The version that `path` names now.
-    async fn current(&self, path: &str) -> Result<Version, Failure> {
+    /// Runs `work` on the share of `path`, with the path in it.
+    async fn on_share<T>(
+        &self,
+        path: &str,
+        work: impl AsyncFnOnce(&mut SmbClient, &mut Tree, &str) -> Result<T, Failure>,
+    ) -> Result<T, Failure> {
         let mut session = self.session.lock().await;
-        let stat = async {
+        let result = async {
             let open = self.connected(&mut session).await?;
             let (share, file) = split(path);
             open.enter(share).await?;
             let (_, tree) = open.share.as_mut().expect("entered above");
-            let info = open.client.stat(tree, file).await.map_err(failure)?;
-            Ok(version(info.size, info.modified))
+            work(&mut open.client, tree, file).await
         };
-        let result = stat.await;
+        let result = result.await;
         reset(&mut session, result)
+    }
+
+    /// The version that `path` names now.
+    async fn current(&self, path: &str) -> Result<Version, Failure> {
+        self.on_share(path, async |client, tree, file| {
+            let info = client.stat(tree, file).await.map_err(failure)?;
+            Ok(version(info.size, info.modified))
+        })
+        .await
     }
 
     async fn children(
@@ -304,5 +316,61 @@ impl Remote for Smb {
                 }
             }
         })
+    }
+
+    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
+        let write = self.on_share(path, async |client, tree, file| {
+            let written = client.write_file(tree, &staged(file), bytes).await;
+            written.map(drop).map_err(failure)
+        });
+        self.runtime.block_on(write)
+    }
+
+    fn commit(
+        &self,
+        path: &str,
+        size: u64,
+        expected: Option<&Version>,
+    ) -> Result<Version, Failure> {
+        self.runtime.block_on(async {
+            if self.current(&staged(path)).await?.size != size {
+                return Err(Failure::Changed);
+            }
+            let current = match self.current(path).await {
+                Err(Failure::Missing) => None,
+                current => Some(current?),
+            };
+            if current.as_ref() != expected {
+                return Err(Failure::Changed);
+            }
+            self.on_share(path, async |client, tree, file| {
+                let options = RenameOptions::new().replace_if_exists(expected.is_some());
+                let renamed = client.rename_with(tree, &staged(file), file, options).await;
+                renamed.map_err(|error| match error.kind() {
+                    // Windows refuses to replace a file that a program holds open.
+                    ErrorKind::AccessDenied | ErrorKind::SharingViolation => Failure::InUse,
+                    ErrorKind::AlreadyExists => Failure::Changed,
+                    _ => failure(error),
+                })
+            })
+            .await?;
+            self.current(path).await
+        })
+    }
+
+    fn discard(&self, path: &str) -> Result<(), Failure> {
+        self.runtime
+            .block_on(self.on_share(path, async |client, tree, file| {
+                let deleted = client.delete_file(tree, &staged(file)).await;
+                deleted.map_err(failure)
+            }))
+    }
+
+    fn create_folder(&self, path: &str) -> Result<(), Failure> {
+        self.runtime
+            .block_on(self.on_share(path, async |client, tree, folder| {
+                let created = client.create_directory(tree, folder).await;
+                created.map_err(failure)
+            }))
     }
 }

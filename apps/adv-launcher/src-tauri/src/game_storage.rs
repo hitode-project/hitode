@@ -281,7 +281,6 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     let current_runtime_id: Option<&str> = None;
     tauri::async_runtime::spawn_blocking(move || {
-        let _files = files;
         let known_games = {
             let state = app.state::<Mutex<Library>>();
             let library = state.lock().unwrap();
@@ -289,6 +288,10 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
             library.game_ids()
         };
         run_startup_maintenance(&data_dir, &cache_dir, &known_games, current_runtime_id);
+        #[cfg(not(windows))]
+        crate::network::saves::resume(&app, files);
+        #[cfg(windows)]
+        drop(files);
     });
 }
 

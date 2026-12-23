@@ -302,7 +302,7 @@ fn a_start_follows_the_server_but_not_a_missing_drive() {
     let start = || {
         network
             .refresh(&home, &exe, &[], || true)
-            .map(|started| started.map(|(id, _)| id))
+            .map(|started| started.map(|ready| ready.id))
     };
     assert_eq!(start(), Ok(Some(id.clone())));
     let patch = fs::read(folder.join("patch.dll")).unwrap();
@@ -371,6 +371,18 @@ impl Remote for Fake {
         }
         Ok(())
     }
+    fn stage(&self, _: &str, _: &[u8]) -> Result<(), Failure> {
+        unreachable!("a server that nothing writes to")
+    }
+    fn commit(&self, _: &str, _: u64, _: Option<&Version>) -> Result<Version, Failure> {
+        unreachable!("a server that nothing writes to")
+    }
+    fn discard(&self, _: &str) -> Result<(), Failure> {
+        unreachable!("a server that nothing writes to")
+    }
+    fn create_folder(&self, _: &str) -> Result<(), Failure> {
+        unreachable!("a server that nothing writes to")
+    }
 }
 
 fn home(name: &str) -> Home {
@@ -396,6 +408,7 @@ fn add(home: &Home, game: &'static str) -> String {
         "server",
         game,
         Arc::new(Fake(files)),
+        true,
         &AtomicBool::new(false),
         |_| {},
     )
@@ -427,7 +440,7 @@ fn adding_a_game_takes_only_what_the_host_reads() {
 
     let cancelled = AtomicBool::new(true);
     let fake = Arc::new(Fake(vec![("vn/a/game.exe", 3000)]));
-    let stopped = create(&home, "server", "vn/a", fake, &cancelled, |_| {});
+    let stopped = create(&home, "server", "vn/a", fake, true, &cancelled, |_| {});
     assert_eq!(stopped, Err("cancelled".into()));
     assert_eq!(fs::read_dir(home.imports()).unwrap().count(), 1);
     assert_eq!(home.games().unwrap().len(), 1);
@@ -615,6 +628,102 @@ fn a_real_server_gives_the_same_bytes() {
         assert_eq!(changed, Err(Failure::Changed));
     }
     assert!(files > 0);
+    write_to(&*remote, path);
+}
+
+/// Saves on a real server as the launcher does, in the folder of
+/// `HITODE_NETWORK_SERVER`.
+fn write_to(remote: &dyn Remote, folder: &str) {
+    let folder = join(folder, "書き込み");
+    remote.create_folder(&folder).unwrap();
+    let path = join(&folder, "セーブ 1.dat");
+    let read = |version: &Version| {
+        let mut bytes = vec![0; version.size as usize];
+        remote.read(&path, version, 0, &mut bytes).map(|()| bytes)
+    };
+    let large = vec![9; 5 << 20];
+    remote.stage(&path, &large).unwrap();
+    assert!(
+        remote
+            .list(&folder)
+            .unwrap()
+            .iter()
+            .all(|f| litter(&f.name))
+    );
+    let first = remote.commit(&path, large.len() as u64, None).unwrap();
+    assert!(read(&first).unwrap() == large);
+    assert_eq!(remote.list(&folder).unwrap()[0].version, first);
+
+    remote.stage(&path, b"second").unwrap();
+    // Cut short, already there, and changed by someone else.
+    let refused = |size, expected| remote.commit(&path, size, expected).unwrap_err();
+    assert_eq!(refused(7, Some(&first)), Failure::Changed);
+    assert_eq!(refused(6, None), Failure::Changed);
+    assert_eq!(refused(6, Some(&version(1, "x"))), Failure::Changed);
+    let second = remote.commit(&path, 6, Some(&first)).unwrap();
+    assert_eq!(read(&second).unwrap(), b"second");
+    remote.stage(&path, b"third").unwrap();
+    remote.discard(&path).unwrap();
+    let left = remote.list(&folder).unwrap();
+    assert_eq!((left.len(), &left[0].version), (1, &second));
+}
+
+// spec: HOST-NET-11
+#[test]
+fn webdav_replaces_a_file_only_as_expected() {
+    let listing = |files: &[(&str, u64)]| {
+        let files = files.iter().map(|(name, size)| {
+            format!(
+                "<response><href>/dav/{name}</href>\
+                 <getcontentlength>{size}</getcontentlength></response>"
+            )
+        });
+        let files: String = files.collect();
+        format!(
+            "<multistatus xmlns=\"DAV:\"><response><href>/dav/</href></response>{files}</multistatus>"
+        )
+    };
+    let staged = ".1.sav.hitode";
+    // The size that arrived, what the server answers to a write, and the result.
+    let cases = [
+        (4, "201 Created", Ok(version(4, ""))),
+        (3, "201 Created", Err(Failure::Changed)),
+        (4, "423 Locked", Err(Failure::InUse)),
+        (4, "412 Precondition Failed", Err(Failure::Changed)),
+        (
+            4,
+            "405 Method Not Allowed",
+            Err(Failure::Denied(String::new())),
+        ),
+    ];
+    for (arrived, status, expected) in cases {
+        let moved = AtomicBool::new(false);
+        let server = serve(move |method, path, _, stream| match method {
+            "PROPFIND" if moved.load(Ordering::SeqCst) => {
+                reply(
+                    stream,
+                    "207 Multi-Status",
+                    "",
+                    listing(&[("1.sav", 4)]).as_bytes(),
+                );
+            }
+            "PROPFIND" => {
+                let files = listing(&[("1.sav", 9), (staged, arrived)]);
+                reply(stream, "207 Multi-Status", "", files.as_bytes());
+            }
+            _ => {
+                assert_eq!((method, path), ("MOVE", "/dav/.1.sav.hitode"));
+                moved.store(true, Ordering::SeqCst);
+                reply(stream, status, "", b"");
+            }
+        });
+        let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
+        match (dav.commit("1.sav", 4, Some(&version(9, ""))), expected) {
+            (Err(Failure::Denied(_)), Err(Failure::Denied(_))) => {}
+            (result, expected) => assert_eq!(result, expected),
+        }
+        assert_eq!(dav.commit("1.sav", 4, None).unwrap_err(), Failure::Changed);
+    }
 }
 
 // spec: HOST-NET-5
@@ -687,12 +796,12 @@ fn a_whole_server_can_be_one_game() {
     save_server(&home, server.clone(), None).unwrap();
     let files = || Arc::new(Fake(vec![("game.exe", 3000), ("data/voice.xp3", MIB)]));
     let go = AtomicBool::new(false);
-    let folder = create(&home, "server", "", files(), &go, |_| {}).unwrap();
+    let folder = create(&home, "server", "", files(), true, &go, |_| {}).unwrap();
     assert_eq!(folder.file_name().unwrap(), "Star Island");
     assert!(folder.join("game.exe").exists() && folder.join("data/voice.xp3").exists());
     server.name = "NAS: home".into();
     save_server(&home, server, None).unwrap();
-    let folder = create(&home, "server", "", files(), &go, |_| {}).unwrap();
+    let folder = create(&home, "server", "", files(), true, &go, |_| {}).unwrap();
     assert_eq!(folder.file_name().unwrap(), "NAS_ home");
     fs::remove_dir_all(&home.0).unwrap();
 }

@@ -59,6 +59,7 @@
               conflict={flow.syncConflict}
               compat={flow.syncCompat}
               forLaunch
+              oneOnly={flow.networkSaves}
               busy={flow.recovering}
               error={flow.installError}
               onResolveConflict={(res) => flow.resolveSyncConflict(res)}

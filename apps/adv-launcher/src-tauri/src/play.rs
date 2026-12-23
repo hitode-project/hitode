@@ -215,13 +215,19 @@ pub(crate) fn finished(
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
             }
-            if let Some(game) = network_game
-                && let Err(error) = crate::network::clear_after_play(&app, &game)
+            if let Some(game) = &network_game
+                && let Err(error) = crate::network::clear_after_play(&app, game)
             {
                 log::warn!("network: {error}");
             }
             // Hold the Activity lease across local save settlement and temporary-set
             // revert so a fast relaunch cannot race them, then release before sync.
+            if let Some(copy) = &network_game
+                && save_mode != crate::saves::MergeMode::Disabled
+            {
+                let quitting = exit_code.is_some();
+                crate::network::saves::after_play(&app, copy, &save_id, lease.take(), quitting);
+            }
             drop(lease.take());
             if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
                 crate::sync_lan::push_after_game_exit(&app, &save_id);
