@@ -249,6 +249,7 @@
 
 <style>
   .form { display: grid; gap: 14px; }
+  .form :global(.seg) { justify-self: start; }
   label { display: grid; gap: 6px; }
   input {
     width: 100%;
