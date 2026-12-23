@@ -306,9 +306,15 @@ fn build_form(
         }
         let left = unit.cut(&cut);
         // The ordinary form of a job runs the whole primary path. A resident
-        // form may leave it where iterations can go around.
-        if reject.index() < Some(unit.trace.primary)
-            && (resident.is_none() || !left.trace.reaches_latch_without(&|_| false))
+        // form may leave it at one instruction that iterations can go around.
+        // A long trace, or more to leave at, seldom repays the build.
+        let primary = unit.trace.primary;
+        if reject.index() < Some(primary)
+            && (resident.is_none()
+                || unit.trace.len() > crate::policy::resident::PRIMARY_CUT_TRACE
+                || !matches!(reject, Reject::Unsupported(_) | Reject::Helper(_))
+                || cut[..primary].iter().filter(|&&cut| cut).count() > 1
+                || !left.trace.reaches_latch_without(&|_| false))
         {
             return Err(reject);
         }
