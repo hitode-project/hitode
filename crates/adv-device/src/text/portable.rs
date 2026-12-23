@@ -685,7 +685,7 @@ impl Backend {
             false,
             false,
         )?;
-        font.outline_metrics()
+        font.outline_metrics(self.language)
     }
     pub(super) fn add_resource(
         &mut self,
@@ -777,14 +777,14 @@ impl Backend {
                     .map_or(INSTALLED_TIER + 3, |layer| INSTALLED_TIER + layer)
             })
         };
+        let name = normalized_name(&request.face);
+        let exact = discovery.matching_faces(&self.store, &name);
         if let Some(profile) = &profile {
             let mut guests = Vec::new();
             if !resources.is_empty() && request.default.is_none() {
-                let name = normalized_name(&request.face);
-                let matches = discovery.matching_faces(&self.store, &name);
                 guests.extend(
                     db.faces().filter(|face| {
-                        resources.contains_key(&face.id) && matches.contains(&face.id)
+                        resources.contains_key(&face.id) && exact.contains(&face.id)
                     }),
                 );
             }
@@ -805,7 +805,7 @@ impl Backend {
                 request.face, request.default
             )))?;
             let face = load_face(&db, &self.store, primary, Some(profile))?;
-            return Font::new(
+            let mut font = Font::new(
                 self,
                 request,
                 db,
@@ -815,22 +815,27 @@ impl Backend {
                 None,
                 false,
                 false,
-            );
+            )?;
+            font.keeps_requested_name = request.default.is_none()
+                && !exact.contains(&primary)
+                && keeps_requested_name(&name);
+            return Ok(font);
         }
-        let name = normalized_name(&request.face);
         let replacement = self
             .replacements
             .get(&name)
             .filter(|_| request.default.is_none());
-        let exact = discovery.matching_faces(&self.store, &name);
         let mut regular;
         let request = if request.default.is_none()
-            && matches!(name.as_str(), "simhei" | "黑体")
-            && exact.is_empty()
             && normalized_weight(request) < 400
+            && exact.is_empty()
+            && WINDOWS_FAMILIES
+                .iter()
+                .any(|family| family.names().any(|known| normalized_name(known) == name))
         {
-            // SimHei has one regular face. A thin LOGFONT request still
-            // selects that face, so its substitute should do the same.
+            // The standard families have no face lighter than regular: GDI
+            // lists the light ones as families of their own. A thin LOGFONT
+            // request still selects regular, so a substitute does the same.
             regular = request.clone();
             regular.weight = 400;
             &regular
@@ -926,6 +931,7 @@ impl Backend {
         )?;
         font.unresolved =
             substitute && replacement.is_none() && !name.is_empty() && !is_bitmap_family(&name);
+        font.keeps_requested_name = substitute && keeps_requested_name(&name);
         Ok(font)
     }
     pub(super) fn resource_font(
@@ -1085,7 +1091,6 @@ impl Backend {
                 )
                 .collect(),
         };
-        let requested_name = named.map(str::to_lowercase);
         for (info, forced) in faces
             .into_iter()
             .filter(|(info, _)| !hidden.contains(&info.id))
@@ -1103,26 +1108,9 @@ impl Backend {
                 .map(|data| -> Result<_, TextError> {
                     let (bytes, index) = (data.as_ref().as_ref(), info.index);
                     let font = FontRef::from_index(bytes, index).map_err(font_error)?;
-                    // Report the legacy family GDI uses: the requested spelling
-                    // when it names one, else the guest UI language, else English.
-                    let requested = forced.clone().or_else(|| {
-                        let name = requested_name.as_deref()?;
-                        legacy_families(&font).find(|family| family.to_lowercase() == name)
-                    });
-                    let localized = self.language.and_then(|tag| {
-                        font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
-                            .find(|name| name.language() == Some(tag))
-                            .map(|name| name.to_string())
-                    });
-                    let name = requested
-                        .or(localized)
-                        .or_else(|| {
-                            font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
-                                .english_or_first()
-                                .map(|name| name.to_string())
-                        })
-                        .or_else(|| info.families.first().map(|family| family.0.clone()))
-                        .unwrap_or_default();
+                    let name = forced
+                        .clone()
+                        .unwrap_or_else(|| reported_family(&font, info, named, self.language));
                     let mut request = enumeration_request(info, name);
                     let signature = matches!(mode, FontEnumeration::FamiliesEx(_)).then(|| {
                         font.os2()
@@ -1937,6 +1925,38 @@ fn legacy_matches(db: &Database, store: &Mutex<FaceStore>, face: &FaceInfo, name
     }
     matched
 }
+/// The family name GDI reports for a face: the requested spelling when it
+/// names the face, else the legacy family in the guest UI language, else in
+/// English. A vertical request keeps its `@`.
+fn reported_family(
+    font: &FontRef<'_>,
+    info: &FaceInfo,
+    requested: Option<&str>,
+    language: Option<&str>,
+) -> String {
+    let vertical = requested.is_some_and(|name| name.starts_with('@'));
+    let strings = || font.localized_strings(skrifa::string::StringId::FAMILY_NAME);
+    let family = requested
+        .and_then(|name| {
+            let name = normalized_name(name);
+            legacy_families(font)
+                .chain(info.families.iter().map(|family| family.0.clone()))
+                .find(|family| family.to_lowercase() == name)
+        })
+        .or_else(|| {
+            strings()
+                .find(|name| language.is_some() && name.language() == language)
+                .or_else(|| strings().english_or_first())
+                .map(|name| name.to_string())
+        })
+        .or_else(|| info.families.first().map(|family| family.0.clone()))
+        .unwrap_or_default();
+    if vertical {
+        format!("@{family}")
+    } else {
+        family
+    }
+}
 /// The name ID 1 family in every language the font provides.
 fn legacy_families<'a>(font: &FontRef<'a>) -> impl Iterator<Item = String> + 'a {
     font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
@@ -1968,6 +1988,21 @@ fn is_bitmap_family(name: &str) -> bool {
             | "roman"
             | "script"
     )
+}
+/// Whether the outline metrics of a missing family's substitute name the
+/// requested family. The aliases every Windows registers under
+/// `FontSubstitutes` name no font of their own, so GDI reports the real family.
+fn keeps_requested_name(name: &str) -> bool {
+    let regional = ["arial ", "courier new ", "times new roman "]
+        .iter()
+        .find_map(|family| name.strip_prefix(family))
+        .is_some_and(|region| matches!(region, "baltic" | "ce" | "cyr" | "greek" | "tur"));
+    !(name.is_empty()
+        || regional
+        || matches!(
+            name,
+            "ms shell dlg" | "ms shell dlg 2" | "helv" | "helvetica" | "times" | "tms rmn"
+        ))
 }
 /// Standard Windows CJK families with a strict 1:2 halfwidth-to-fullwidth grid.
 fn is_fixed_cjk_family(name: &str) -> bool {
@@ -2527,6 +2562,9 @@ pub(super) struct Font {
     metrics: TextMetrics,
     /// No face and no catalog replacement provides the requested family.
     unresolved: bool,
+    /// The primary face stands in for a missing family that enumeration
+    /// lists under the requested name.
+    keeps_requested_name: bool,
 }
 impl Font {
     #[expect(
@@ -2580,6 +2618,7 @@ impl Font {
             full_database_candidates,
             metrics,
             unresolved: false,
+            keeps_requested_name: false,
         })
     }
     pub(super) fn unresolved(&self) -> bool {
@@ -2619,8 +2658,11 @@ impl Font {
     /// Mac values from hhea, the box and minimum size from head and
     /// the underline and italic angle from post, scaled to this font's em
     /// as GDI scales them. Names are family, full (ID 4), subfamily (ID 2)
-    /// and unique (ID 3).
-    pub(super) fn outline_metrics(&self) -> Result<OutlineMetrics, TextError> {
+    /// and unique (ID 3); the family is the one enumeration reports.
+    pub(super) fn outline_metrics(
+        &self,
+        language: Option<&str>,
+    ) -> Result<OutlineMetrics, TextError> {
         let font = self.primary.font()?;
         let (hhea, head) = (
             font.hhea().map_err(font_error)?,
@@ -2676,13 +2718,17 @@ impl Font {
                 .map(|name| name.to_string())
                 .unwrap_or_default()
         };
-        let family = self
-            .primary
-            .info
-            .families
-            .first()
-            .map(|name| name.0.clone())
-            .unwrap_or_else(|| name(skrifa::string::StringId::FAMILY_NAME));
+        // A presence check compares this name with the one enumeration listed.
+        let family = if self.keeps_requested_name {
+            self.request.face.clone()
+        } else {
+            let requested = self
+                .request
+                .default
+                .is_none()
+                .then_some(&*self.request.face);
+            reported_family(&font, &self.primary.info, requested, language)
+        };
         let point = |px: i16, py: i16| Point { x: x(px), y: y(py) };
         let mac_ascent = y(hhea.ascender().to_i16());
         let mac_descent = y(hhea.descender().to_i16());

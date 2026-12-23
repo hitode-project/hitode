@@ -2848,6 +2848,92 @@ fn automatic_replacements_preserve_requested_logical_face_name() {
     );
 }
 
+// spec: DEV-FONT-4
+#[test]
+fn thin_requests_for_missing_windows_families_select_the_regular_substitute() {
+    let host = FixtureDirectory::new();
+    for weight in [100, 400] {
+        std::fs::write(
+            host.0.join(format!("weight-{weight}.ttf")),
+            weighted(SINGLE, weight),
+        )
+        .unwrap();
+    }
+    let mut text = Text::with_font_directories(std::slice::from_ref(&host.0));
+    let mut selected = |face: &str, weight| {
+        let request = FontRequest {
+            weight,
+            ..font(face)
+        };
+        text.metrics(&request).unwrap().weight
+    };
+    for face in ["Microsoft YaHei", "微软雅黑", "@SimHei", "ＭＳ ゴシック"] {
+        assert_eq!(selected(face, 100), 400, "{face}");
+    }
+    // Families the host has, and families Windows lacks, keep the request.
+    assert_eq!(selected("ADV Resource Fixture", 100), 100);
+    assert_eq!(selected("Absent Family", 100), 100);
+}
+
+// spec: DEV-FONT-4
+#[test]
+fn outline_metrics_name_the_family_enumeration_listed() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(SINGLE, true).unwrap();
+    text.set_font_replacements(&FontReplacements {
+        files: Vec::new(),
+        families: vec![(vec!["Segoe UI".into()], vec!["ADV Resource Fixture".into()])],
+    });
+    // A catalog substitute, a generic one and an installed family.
+    for requested in ["Segoe UI", "Absent Family", "ADV Resource Fixture"] {
+        let listed = text
+            .enumerate(
+                Some(requested),
+                FontEnumeration::FamiliesEx(Encoding::Automatic),
+            )
+            .unwrap();
+        assert_eq!(listed[0].font.face, requested);
+        let names = text.outline_metrics(&font(requested)).unwrap().names;
+        assert_eq!(names[0], requested);
+        assert_eq!(names[1], listed[0].full_name);
+    }
+    let vertical = text.outline_metrics(&font("@Segoe UI")).unwrap();
+    assert_eq!(vertical.names[0], "@Segoe UI");
+    for alias in ["MS Shell Dlg", "Helv", "Arial CYR"] {
+        assert_eq!(
+            text.outline_metrics(&font(alias)).unwrap().names[0],
+            "ADV Resource Fixture"
+        );
+    }
+}
+
+// spec: DEV-FONT-3, DEV-FONT-4
+#[test]
+fn outline_metrics_name_an_installed_family_as_enumeration_does() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(LEGACY, true).unwrap();
+    for language in ["ja-JP", "zh-Hans"] {
+        text.set_language(language);
+        // Either language's legacy name, the typographic one and a vertical face.
+        for requested in [
+            "ADV Resource Fixture Medium",
+            "测试字体 Medium",
+            "ADV Resource Fixture",
+            "@测试字体 Medium",
+        ] {
+            let listed = text
+                .enumerate(Some(requested), FontEnumeration::Families)
+                .unwrap();
+            assert_eq!(listed[0].font.face, requested);
+            let names = text.outline_metrics(&font(requested)).unwrap().names;
+            assert_eq!(names[0], requested);
+        }
+    }
+    // An alias reports the real family in the guest UI language.
+    let alias = text.outline_metrics(&font("MS Shell Dlg")).unwrap();
+    assert_eq!(alias.names[0], "测试字体 Medium");
+}
+
 // spec: DEV-FONT-13
 #[test]
 fn families_nothing_provides_are_reported_without_bitmap_or_catalog_families() {
