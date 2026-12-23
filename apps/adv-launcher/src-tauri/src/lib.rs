@@ -77,6 +77,7 @@ struct HostInfo {
     pen_air_actions: bool,
     /// An iPad, where Apple Pencil can double tap and squeeze.
     pencil_shortcuts: bool,
+    signed_for_another_app: bool,
 }
 
 #[tauri::command]
@@ -97,6 +98,10 @@ fn host_info() -> HostInfo {
         pencil_shortcuts: game::is_ipad(),
         #[cfg(not(target_os = "ios"))]
         pencil_shortcuts: false,
+        #[cfg(target_os = "ios")]
+        signed_for_another_app: jit_ios::signed_for_another_app(),
+        #[cfg(not(target_os = "ios"))]
+        signed_for_another_app: false,
     }
 }
 

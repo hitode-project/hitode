@@ -93,6 +93,14 @@ The launcher holds selected directories' security scopes while it runs. Game fol
 
 > Note: some signatures, such as shared development certificates, get no security scope for picked folders. A copying picker limited to folders fails a UIKit assertion. One that allows other types offers the open folder only with multiple selection.
 
+### IOS-APP-7 Advice to copy on import
+
+**Rule**: Until a folder was read in place, the launcher MUST offer copying before the picker opens when the signed `application-identifier` names another bundle. It MUST also offer copying when access to a picked folder is denied. The first pick that returns nothing MUST offer it too, unless the launcher already did.
+**Applies to**: iOS
+**Verification**: Review — signed entitlements and denied picks need a sideloaded device.
+
+> Note: Files may ignore Open without telling the app when the identifiers differ, so an error message alone never reaches those users.
+
 ### IOS-APP-2 Native view
 
 **Rule**: The game view MUST present through the Core Animation compositor above a black base and leave scaling to Core Animation under HOST-VIEW-9. It MUST report its pixel size from layout. A display link MUST publish the vsync grid for guest refresh pacing and remain paused without pending frames under HOST-SES-10.

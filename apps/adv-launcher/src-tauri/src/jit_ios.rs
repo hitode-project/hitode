@@ -87,29 +87,50 @@ unsafe extern "C" {
     fn CFRelease(value: *const c_void);
 }
 
-/// Whether the running host's signature grants `key`, including inside
-/// LiveContainer, where the host process carries LiveContainer's signature.
-fn entitled(key: &str) -> bool {
+/// Reads `key` from the running host's signature, which inside LiveContainer
+/// is LiveContainer's own; `read` gets null when the signature lacks it.
+fn entitlement<T>(key: &str, read: impl FnOnce(*const c_void) -> T) -> T {
     let key = NSString::from_str(key);
     // SAFETY: NSString bridges to CFString; both Copy/Create results are
     // released after use. This is the Security SPI used by StikJIT's preflight.
     unsafe {
         let task = SecTaskCreateFromSelf(std::ptr::null());
         if task.is_null() {
-            return false;
+            return read(std::ptr::null());
         }
         let value = SecTaskCopyValueForEntitlement(
             task,
             Retained::as_ptr(&key).cast(),
             std::ptr::null_mut(),
         );
-        let allowed = value == kCFBooleanTrue;
+        let result = read(value);
         if !value.is_null() {
             CFRelease(value);
         }
         CFRelease(task);
-        allowed
+        result
     }
+}
+
+fn entitled(key: &str) -> bool {
+    // SAFETY: CoreFoundation defines the constant for the life of the process.
+    entitlement(key, |value| value == unsafe { kCFBooleanTrue })
+}
+
+/// Whether the app is signed for another bundle identifier than its own, as
+/// some resigning tools leave it. Files may then ignore its folder picks.
+pub fn signed_for_another_app() -> bool {
+    entitlement("application-identifier", |value| {
+        // SAFETY: the value is null or a CF object that outlives this call.
+        let signed = unsafe { value.cast::<AnyObject>().as_ref() }
+            .and_then(|value| value.downcast_ref::<NSString>())
+            .map(|value| value.to_string());
+        let own = NSBundle::mainBundle()
+            .bundleIdentifier()
+            .map(|id| id.to_string());
+        // The value is the team's prefix, a dot and the bundle identifier.
+        signed.is_some_and(|signed| signed.split_once('.').map(|(_, id)| id) != own.as_deref())
+    })
 }
 
 fn signing_allows_debugging() -> bool {
