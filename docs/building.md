@@ -96,6 +96,21 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 
 ## Tests
 
+`python3 tools/check.py --affected` compares the working tree with the merge
+base of HEAD and `origin/master` (or `--base REF`). It includes untracked files.
+Use `--dry-run` to inspect the plan. A source change selects its Cargo package
+and downstream packages. A change under `tests/`, `examples/` or `benches/`
+selects its own package. Add `-p PACKAGE` for consumers of shared files and
+other dependencies outside Cargo's graph. You can repeat this option.
+
+The command runs repository checks, Python tests in changed tool directories
+and the launcher frontend checks when the launcher changes. For selected
+crates it checks default builds where CI does, runs strict Clippy and executes
+unit and integration tests. GPU tests require a backend. On Apple silicon,
+Wine suites need `ADV_WINE_DIST` or the pinned installation in `target/wine`.
+The command checks the current host. Other platforms and the full workspace
+remain covered by CI.
+
 ```sh
 cargo nextest run -p <crate>
 python3 -m unittest discover -s tools/<folder>

@@ -9,6 +9,7 @@ You need Rust stable, Python 3, and CMake for the differential tests. [docs/buil
 ```sh
 python3 tools/check.py --install-hook   # checks formatting, privacy, layering and specs before each commit
 python3 tools/check.py --fix            # applies formatting and regenerates generated tables
+python3 tools/check.py --affected       # local checks for the branch before pushing
 python3 tools/check.py --ci             # optional local workspace checks, including Clippy
 python3 tools/lint.py ios android       # Clippy for the mobile targets, which CI does not build
 python3 tools/smoke.py                  # headless smoke of your games, listed in $ADV_SAMPLES/smoke.json
@@ -29,7 +30,7 @@ Bring your own games and keep them anywhere outside the repository. Tools find t
 
 ## Verifying a change
 
-Before pushing, compare the entire branch with its target branch to identify the affected crates and code paths.
+Before pushing, use `python3 tools/check.py --affected --dry-run` to review the [local checks](docs/building.md#tests) for the entire branch. Drop `--dry-run` to run them. The default target is `origin/master`. Use `--base REF` for another target and `-p PACKAGE` to include additional crates.
 
 - Run Clippy on each affected Rust crate with the relevant targets and features, for example `cargo clippy -p adv-cpu --all-targets --locked -- -D warnings`.
 - Run the affected unit and integration tests, including every test you added or changed. For cross-platform changes, test each affected backend available locally.
