@@ -3,13 +3,15 @@
   import { cubicInOut } from "svelte/easing";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
-  import { call, inTauri, libraryOnly } from "../lib/bridge";
-  import { imagePalette, paletteFieldSurface } from "../lib/cover-hue";
+  import { libraryOnly } from "../lib/bridge";
+  import { imagePalette, nightColor, paletteFieldSurface } from "../lib/cover-hue";
+  import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
+  import { theme } from "../lib/theme.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game } from "../lib/types";
   import { motionMs, reduced } from "../lib/reduced-motion";
@@ -55,14 +57,16 @@
   });
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
   const hue = $derived(palette?.hue ?? "var(--hue)");
-  const dark = $derived(!!palette?.dark);
+  // The theme sets light or dark, the cover the colors.
+  const dark = $derived(theme.dark);
   const gradient = $derived.by(() => {
     if (background === "solid" || !palette) {
-      const top = dark ? ".32" : ".79",
-        base = dark ? ".24" : ".92";
-      return `linear-gradient(oklch(${top} .09 ${hue}), oklch(${base} .045 ${hue}))`;
+      const night = dark && palette ? palette.hue : null;
+      return night !== null
+        ? `linear-gradient(${nightColor(0.32, 0.09, night)}, ${nightColor(0.24, 0.045, night)})`
+        : `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
     }
-    return paletteFieldSurface(palette.colors);
+    return paletteFieldSurface(palette.paint(dark));
   });
   const beams = [
     [
@@ -99,29 +103,16 @@
     }
     const serial = ++request;
     let next = image && imagePalette(image);
-    // Custom-protocol covers display normally but may taint the canvas.
-    // Read only the selected, revealed cover through the existing native API.
-    if (image && !next && inTauri) {
+    if (image && !next) {
       const url = game.coverUrl;
-      const stale = () => serial !== request || game.id !== id || game.coverUrl !== url;
-      const local = new Image();
-      try {
-        local.src = await call<string>("cover_current", { id }, "");
-        if (stale()) return;
-        await local.decode();
-        if (stale()) return;
-        next = imagePalette(local, image.currentSrc || image.src);
-      } catch {
-        // Missing or unreadable art uses the theme fallback.
-      } finally {
-        local.src = "";
-      }
-      if (stale()) return;
+      const current = () => serial === request && game.id === id && game.coverUrl === url;
+      next = await readPalette(image, id, current);
+      if (!current()) return;
     }
     const prev = untrack(() => palette);
     const angle = Math.abs((next?.hue ?? 0) - (prev?.hue ?? 0));
     duration =
-      !prev || reduced.current ? 0 : 560 + (prev.dark !== next?.dark ? 400 : Math.min(angle, 360 - angle) * 2);
+      !prev || reduced.current ? 0 : 560 + Math.min(angle, 360 - angle) * 2;
     painted = { id, title: game.title };
     palette = next;
   }
@@ -254,7 +245,8 @@
           <div
             class="beams"
             class:reverse={palette?.fromLeft}
-            style:opacity={dark ? 0.13 : palette?.gray ? 0.62 : 0.46}
+            style:opacity={dark ? 0.17 : palette?.gray ? 0.62 : 0.46}
+            style:--beam={dark && palette && !palette.gray ? nightColor(0.8, 0.11, palette.hue) : undefined}
           >
             {#each rays as ray, i}<i
                 style:left={ray[0] + "%"}
@@ -341,9 +333,13 @@
     --ink: oklch(0.29 0.052 var(--ink-hue));
     --accent-fill: oklch(0.46 0.145 var(--ink-hue));
     --on-accent: white;
+    --float: #ffffff82;
+    --float-hover: #ffffffbe;
+    --float-ink: #1c283e;
     --accent: var(--accent-fill);
     --fg: var(--ink);
     --fg2: var(--ink);
+    --fg3: color-mix(in oklab, var(--ink) 80%, transparent);
     color: var(--ink);
     transition: color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3);
   }
@@ -351,6 +347,9 @@
     --ink: white;
     --accent-fill: oklch(0.87 0.085 var(--ink-hue));
     --on-accent: #152337;
+    --float: #ffffff24;
+    --float-hover: #ffffff3d;
+    --float-ink: white;
   }
   .sky,
   .wash,
@@ -398,7 +397,7 @@
     height: 100%;
     transform-origin: top;
     transform: skewX(-32deg);
-    background: linear-gradient(white, #fff4);
+    background: linear-gradient(var(--beam, white), color-mix(in srgb, var(--beam, white) 27%, transparent));
   }
   .type {
     position: absolute;
@@ -456,11 +455,11 @@
       }
       .prev:hover {
         transform: translateX(-3px);
-        background: #ffffffbe;
+        background: var(--float-hover);
       }
       .next:hover {
         transform: translateX(3px);
-        background: #ffffffbe;
+        background: var(--float-hover);
       }
       .strip button:not([aria-pressed="true"]):hover {
         transform: translateY(-4%);
@@ -555,8 +554,8 @@
     border-radius: 50%;
     display: grid;
     place-items: center;
-    background: #ffffff82;
-    color: #1c283e;
+    background: var(--float);
+    color: var(--float-ink);
   }
   .prev {
     left: -14%;
@@ -640,7 +639,7 @@
   }
   .copy :global(.ghost:hover),
   .copy :global(.ghost:focus-visible) {
-    background: #ffffff42;
+    background: color-mix(in srgb, var(--float) 50%, transparent);
   }
   .strip {
     z-index: 1;
@@ -699,8 +698,8 @@
       width: 44px;
       justify-content: center;
       padding: 0;
-      background: #ffffff72;
-      color: #203040;
+      background: var(--float);
+      color: var(--float-ink);
     }
     .copy :global(.immersive .primary) {
       height: 48px;

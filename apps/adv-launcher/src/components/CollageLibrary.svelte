@@ -34,6 +34,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs, type Accent } from "../lib/prefs.svelte";
+  import { theme } from "../lib/theme.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { fadeOnFilter } from "../lib/reflow";
   import type { Game, LibraryFilter } from "../lib/types";
@@ -70,8 +71,7 @@
     onoverlap?: (value: number) => void;
   } = $props();
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
-  const systemDark = new MediaQuery("(prefers-color-scheme: dark)");
-  const dark = $derived(prefs.theme === "dark" || (prefs.theme === "system" && systemDark.current));
+  const dark = $derived(theme.dark);
   const snow = $derived(prefs.accent === "blue" && dark);
   const ratios = new SvelteMap<string, number>();
   let board = $state<HTMLElement>();

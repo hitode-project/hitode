@@ -1,17 +1,19 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
+  import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { dissolve } from "../lib/cover-flight";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
 
   let { gameId }: { gameId: string } = $props();
 
   const game = $derived(library.get(gameId));
   const flow = new LaunchFlow(() => gameId);
+  const tinted = $derived(appearance.skin.layout !== "split");
 
   let screen = $state<HTMLElement>();
   $effect(() => {
@@ -21,8 +23,12 @@
   });
 </script>
 
-<div class="launch" bind:this={screen}>
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
+<div class="launch" class:tinted bind:this={screen}>
+  {#if tinted && game}
+    <LaunchBackdrop {game} />
+  {:else}
+    <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
+  {/if}
 
   <div class="body scroll">
     {#if game}
@@ -263,6 +269,9 @@
   }
   /* The words of the old screen are on their way out first. */
   :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
+  /* Classic keeps its neutral ground. */
+  .launch.tinted { --fg2: color-mix(in oklab, var(--fg) 84%, transparent); --fg3: color-mix(in oklab, var(--fg) 76%, transparent); --field: color-mix(in srgb, var(--fg) 13%, transparent); }
+  .tinted .fill { background: var(--accent); }
   @keyframes fade {
     from {
       opacity: 0;

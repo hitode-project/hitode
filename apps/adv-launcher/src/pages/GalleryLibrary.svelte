@@ -489,6 +489,10 @@
     --surface: #ffffffa8;
     --surface-fg: #192b40;
   }
+  :global(:root[data-theme="dark"]) .showcase {
+    --surface: #ffffff24;
+    --surface-fg: #f1f4fa;
+  }
   .tool,
   .search,
   .tools :global(.add-game > .icon-btn) {

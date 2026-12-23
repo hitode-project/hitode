@@ -120,6 +120,17 @@ export function coverHue(image: HTMLImageElement, owner?: object): number | unde
   return hue;
 }
 
+/**
+ * A ground color of the night theme. Orange and yellow turn brown and olive
+ * when they get dark, so their hues move on to rose and plum, as at dusk, and
+ * the yellow greens to a clear green. The color stays as vivid as it was: a
+ * duller one looks just as muddy.
+ */
+export function nightColor(lightness: number, chroma: number, hue: number): string {
+  const turned = hue >= 150 ? hue : hue < 100 ? hue * -.35 : 150 - (150 - hue) * .3;
+  return `oklch(${lightness.toFixed(3)} ${chroma.toFixed(3)} ${Math.round((turned + 360) % 360)})`;
+}
+
 /** Average opaque pixels in each ninth of a 24 by 24 thumbnail in OKLab. */
 export function coverPalette(pixels: Uint8ClampedArray) {
   const totals = Array.from({ length: 9 }, () => ({ l: 0, a: 0, b: 0, n: 0 }));
@@ -133,14 +144,23 @@ export function coverPalette(pixels: Uint8ClampedArray) {
   });
   const side = (k: number) => (cells[k]!.light + cells[k + 3]!.light + cells[k + 6]!.light) / 3;
   const left = side(0), right = side(2);
-  const dark = (left + right) / 2 < .55;
+  // 0 for a bright cover, 1 for a somber one.
+  const deep = Math.min(1, Math.max(0, (.68 - (left + right) / 2) / .3));
   const gray = cells.filter(c => c.chroma > .03).length < 2;
-  const colors = cells.map(c => {
-    const l = dark ? .2 + .22 * c.light : gray ? .87 + .09 * c.light : .79 + .15 * Math.max(0, (c.light - .3) / .7);
-    const cap = (gray ? .012 : dark ? .125 : .118) * (c.hue > 75 && c.hue < 135 ? .62 : 1);
-    return `oklch(${l.toFixed(3)} ${Math.min(cap, c.chroma * 1.75 + .025).toFixed(3)} ${Math.round(c.hue)})`;
+  /**
+   * The nine colors for the night or the day theme. The theme alone decides
+   * between a dark and a light ground, so the ink never flips from one cover
+   * to the next; the mood of the cover only shades the ground within it.
+   */
+  const paint = (night: boolean) => cells.map(c => {
+    const l = night
+      ? (gray ? .2 + .1 * c.light : .2 + .22 * c.light - .03 * deep)
+      : (gray ? .87 + .09 * c.light : .79 + .15 * Math.max(0, (c.light - .3) / .7)) - .04 * deep;
+    const cap = (gray ? .012 : night ? .125 : .118 + .02 * deep) * (c.hue > 75 && c.hue < 135 ? .62 : 1);
+    const chroma = Math.min(cap, c.chroma * 1.75 + .025 + (gray ? 0 : .02 * deep));
+    return night && !gray ? nightColor(l, Math.max(.08, chroma), c.hue) : `oklch(${l.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(c.hue)})`;
   });
-  return { hue, colors, dark, gray, fromLeft: left > right };
+  return { hue, paint, deep, gray, fromLeft: left > right };
 }
 
 const MAX_PALETTES = 48;

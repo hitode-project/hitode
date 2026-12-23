@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverPalette, dominantHue, paletteField, paletteFieldSurface, coverHue, releaseCoverHueMemory } from "./cover-hue.ts";
+import { coverPalette, nightColor, dominantHue, paletteField, paletteFieldSurface, coverHue, releaseCoverHueMemory } from "./cover-hue.ts";
 
 test("neutral and transparent cover pixels leave the accent as fallback", () => {
   assert.equal(dominantHue(new Uint8ClampedArray([255, 255, 255, 255, 255, 0, 0, 0])), undefined);
@@ -15,18 +15,43 @@ test("immersive colors follow the cover's light side and distinguish gray from c
   const pixels = new Uint8ClampedArray(24 * 24 * 4);
   for (let i = 0; i < pixels.length; i += 4) pixels[i + 3] = 255;
   const black = coverPalette(pixels);
-  assert.ok(black.dark && black.gray);
+  assert.ok(black.deep === 1 && black.gray);
   for (let y = 0; y < 24; y++) {
     for (let x = 0; x < 8; x++) pixels.set([255, 45, 20, 255], (24 * y + x) * 4);
   }
   const palette = coverPalette(pixels);
-  assert.equal(palette.colors.length, 9);
+  const colors = palette.paint(false);
+  assert.equal(colors.length, 9);
   assert.equal(palette.gray, false);
   assert.equal(palette.fromLeft, true);
-  assert.equal(palette.colors[0], palette.colors[6]);
-  assert.notEqual(palette.colors[0], palette.colors[2]);
+  assert.equal(colors[0], colors[6]);
+  assert.notEqual(colors[0], colors[2]);
   pixels.fill(255);
-  assert.equal(coverPalette(pixels).dark, false);
+  assert.equal(coverPalette(pixels).deep, 0);
+});
+
+test("the theme decides how light the ground is, for every cover", () => {
+  const lightness = (color: string) => Number(color.match(/oklch\(([\d.]+)/)![1]);
+  const cover = (rgb: number[]) => {
+    const pixels = new Uint8ClampedArray(24 * 24 * 4);
+    for (let i = 0; i < pixels.length; i += 4) pixels.set([...rgb, 255], i);
+    return coverPalette(pixels);
+  };
+  const somber = cover([40, 10, 60]), bright = cover([255, 210, 225]);
+  for (const palette of [somber, bright, cover([0, 0, 0]), cover([255, 255, 255])]) {
+    for (const color of palette.paint(false)) assert.ok(lightness(color) >= .72, color);
+    for (const color of palette.paint(true)) assert.ok(lightness(color) <= .43, color);
+  }
+  // Within a theme a somber cover still gives the deeper ground.
+  for (const night of [false, true]) assert.ok(lightness(somber.paint(night)[4]!) < lightness(bright.paint(night)[4]!));
+});
+
+test("no cover turns the night brown or olive", () => {
+  for (let hue = 0; hue < 360; hue++) {
+    const turned = Number(nightColor(.3, .1, hue).match(/ (\d+)\)$/)![1]);
+    assert.ok(turned === 0 || turned >= 135, `${hue} became ${turned}`);
+  }
+  assert.equal(nightColor(.3, .1, 256), "oklch(0.300 0.100 256)");
 });
 
 test("a local copy can supply the palette for an unreadable protocol cover", async () => {

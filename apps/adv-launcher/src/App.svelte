@@ -21,6 +21,7 @@
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs } from "./lib/prefs.svelte";
+  import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
   import { motionMs } from "./lib/reduced-motion";
@@ -71,14 +72,6 @@
     }
   });
 
-  let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
-  $effect(() => {
-    const query = matchMedia("(prefers-color-scheme: dark)");
-    const update = () => (systemDark = query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
-  });
-
   const route = $derived(nav.route);
   /** Screens drawn without the library sidebar. */
   const fullscreen = $derived(route.name === "failure" || route.name === "launch" || route.name === "report");
@@ -94,7 +87,7 @@
   $effect(() => {
     const root = document.documentElement;
     root.lang = locale() === "zh" ? "zh-CN" : locale();
-    root.dataset.theme = prefs.theme === "system" ? (systemDark ? "dark" : "light") : prefs.theme;
+    root.dataset.theme = theme.dark ? "dark" : "light";
     Object.assign(root.dataset, skinAttributes(appearance.skin, prefs.backdrop));
     root.dataset.accent = prefs.accent;
     root.dataset.screen = route.name;
