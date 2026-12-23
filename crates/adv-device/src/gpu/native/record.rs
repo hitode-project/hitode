@@ -2601,7 +2601,11 @@ impl Gpu {
         self.stream.0.borrow().admit()?;
         rectangle_in(source, rectangle)?;
         rectangle_in(destination, region)?;
-        if source.shares_storage(destination) {
+        if source.shares_storage(destination)
+            && (source.mip_levels() != 1
+                || destination.mip_levels() != 1
+                || source.base_mip() == destination.base_mip())
+        {
             return Err(invalid("image cannot blit onto itself"));
         }
         if (rectangle.w, rectangle.h) == (region.w, region.h) {

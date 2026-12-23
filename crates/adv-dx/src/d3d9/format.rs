@@ -139,12 +139,25 @@ pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
     })
 }
 impl Storage {
-    /// Sublevels are scaled in a BGRA8 color image and copied into place, so
-    /// the texture has to store the same texels.
+    /// Each generated mip is a color attachment sampled by the next level.
     pub(super) fn generates_mips(&self) -> bool {
         matches!(self.usage, Usage::Sampled)
             && matches!(self.texel, TexelFormat::Bgra8 | TexelFormat::Bgrx8)
     }
+    pub(super) fn allocate_texture(
+        self,
+        gpu: &Gpu,
+        desc: adv_abi::types::D3DSURFACE_DESC,
+        levels: u32,
+    ) -> Result<Target, Error> {
+        if desc.Usage & super::resources::AUTOGEN != 0 && levels > 1 {
+            return gpu
+                .color_target_levels(desc.Width, desc.Height, levels, self.texel)
+                .map(|target| target.with_alpha_mode(self.alpha));
+        }
+        self.allocate(gpu, desc.Width, desc.Height, levels)
+    }
+
     pub(super) fn allocate(
         self,
         gpu: &Gpu,

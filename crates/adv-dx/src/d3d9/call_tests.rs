@@ -358,7 +358,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         let tex_out = f.packet(0u32);
         f.okay(
             "IDirect3DDevice9::CreateTexture",
-            &[this, 4, 4, 1, 0, 21, 0, tex_out, 0],
+            &[this, 4, 4, 1, resources::AUTOGEN, 21, 0, tex_out, 0],
         );
         let tex = f.m.cpu.read_u32(tex_out).unwrap();
         let elements = f.packet([[0u8, 0, 0, 0, 2, 0, 0, 0], [0xff, 0, 0, 0, 17, 0, 0, 0]]);
@@ -657,7 +657,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             ),
             (
                 "IDirect3DTexture9::GetLevelDesc",
-                vec![tex, 9, out_buf + 220],
+                vec![tex, 1, out_buf + 220],
             ),
             ("IDirect3DTexture9::GetLevelDesc", vec![tex, 0, 0]),
             (

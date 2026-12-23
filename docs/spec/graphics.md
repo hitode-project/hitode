@@ -213,7 +213,7 @@ their own handlers.
 ### GFX-D3D8-1 Factory, identity and slots
 
 **Rule**: `Direct3DCreate8` MUST accept SDK versions 120 and 220, and its objects MUST answer only the Direct3D 8 interface IDs. Every Direct3D 8 slot MUST have a handler, and a slot with the Direct3D 9 method's stack words and meaning MUST use that handler. Device caps MUST be the Direct3D 9 caps prefix, capped at vs.1.1, ps.1.4 and 96 vertex shader constants.
-A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
+Neither Caps2 nor CheckDeviceFormat may advertise automatic mipmap generation. A compressed texture's top level MUST hold whole blocks. A level's reported Size MUST be its rows at a pitch aligned to four bytes.
 **Verification**: Test
 **Basis**: d3d8.h (mingw-w64); Windows 11 d3d8.dll dialect probe
 
@@ -644,7 +644,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Priority | SetPriority returns the previous value; default-pool resources always return zero. PreLoad is a no-op. |
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
 | Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP, whose sublevels have no interface, lock or description. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
-| Mipmap generation | The default filter is LINEAR; POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP for sampled textures in the default and managed pools with zero or one level, and builds a full chain. Formats that do not store BGRA8 texels keep one level, and CheckDeviceFormat reports them as `D3DOK_NOAUTOGEN`. Updating level zero derives the sublevels. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
+| Mipmap generation | Caps2 advertises automatic mipmap generation. The default filter is LINEAR and both POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP for sampled textures in the default and managed pools with zero or one level, and builds a full chain. Formats that do not store BGRA8 texels keep one level, and CheckDeviceFormat reports them as `D3DOK_NOAUTOGEN`. Updating level zero derives the sublevels. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
 | Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |

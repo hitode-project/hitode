@@ -250,6 +250,14 @@ fn check_format(
     // QUERY_FILTER asks for filtering beyond point sampling, which every
     // sampled 2D format here has. QUERY_POSTPIXELSHADER_BLENDING asks whether
     // post-pixel-shader blending works on render-target color formats.
+    if usage & resources::AUTOGEN != 0
+        && matches!(
+            com(env).get::<Payload>(&env.sys.objects, this.addr()),
+            Some(Payload::Factory(Dialect::D3D8))
+        )
+    {
+        return UNAVAILABLE;
+    }
     let raw_usage = usage;
     let (filter, usage) = (usage & 0x20000 != 0, usage & !0x20000);
     let (post_ps_blend, usage) = (usage & 0x80000 != 0, usage & !0x80000);
@@ -362,6 +370,7 @@ fn check_conversion(
     }
 }
 // D3DPMISCCAPS_MRTINDEPENDENTBITDEPTHS and D3DPMISCCAPS_MRTPOSTPIXELSHADERBLENDING.
+pub(super) const CAN_AUTOGEN_MIPMAP: u32 = 0x4000_0000;
 pub(super) const MRT_CAPS: u32 = 0x40000 | 0x80000;
 
 pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
@@ -383,8 +392,8 @@ pub(super) fn caps(env: &Env<'_>) -> Result<D3DCAPS9, u32> {
     Ok(D3DCAPS9 {
         DeviceType: 1,
         NumberOfAdaptersInGroup: 1,
-        Caps2: 0x20000000,                 // dynamic textures
-        PresentationIntervals: 0x80000001, // IMMEDIATE and ONE (DEFAULT also paces).
+        Caps2: 0x20000000 | CAN_AUTOGEN_MIPMAP, // dynamic textures and automatic mipmaps
+        PresentationIntervals: 0x80000001,      // IMMEDIATE and ONE (DEFAULT also paces).
         DevCaps: 0x40 | 0x200 | 0x400 | 0x800,
         PrimitiveMiscCaps: 0x10 | 0x20 | 0x40 | 0x80 | 0x800 | 0x20000 | MRT_CAPS,
         RasterCaps: 0x01000010,

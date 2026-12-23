@@ -21,9 +21,6 @@ pub(super) enum Kind {
 }
 /// D3DUSAGE_AUTOGENMIPMAP: the runtime derives every sublevel from level zero.
 pub(super) const AUTOGEN: u32 = 0x400;
-/// Recording level of the scaled image that produces a generated sublevel. It
-/// lies past every mip index, so the image never aliases texture contents.
-const GENERATED: u32 = 1 << 16;
 pub(super) struct Resource {
     pub pointer: u32,
     pub device: Id,
@@ -493,7 +490,7 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
         if interface == "IDirect3DTexture9" {
-            texture_descs = Some(r.levels.iter().map(|l| l.desc).collect());
+            texture_descs = Some(r.public_levels().iter().map(|l| l.desc).collect());
         }
     }
     assert!(register_base(env, id, IID_RESOURCE, pointer));
@@ -733,7 +730,7 @@ pub(super) fn create_texture(
     // default and managed pools retain one texture with shared mip views.
     let mut initial_targets = Vec::new();
     if let Some((gpu, storage)) = backing {
-        let target = match storage.allocate(gpu, width, height, levels.len() as u32) {
+        let target = match storage.allocate_texture(gpu, desc, levels.len() as u32) {
             Ok(t) => t,
             Err(e) => {
                 adv_abi::warn_unavailable(
@@ -839,7 +836,10 @@ fn level_layout(desc: D3DSURFACE_DESC, count: u32) -> Option<(Vec<Level>, u32)> 
         level_desc.Height = (desc.Height >> index).max(1);
         let bytes = format::length(level_desc.Format, level_desc.Width, level_desc.Height)?;
         let offset = length;
-        length = length.checked_add(bytes).filter(|&n| n <= CHAIN_BYTES)?;
+        let stored = index == 0 || desc.Usage & AUTOGEN == 0;
+        if stored {
+            length = length.checked_add(bytes).filter(|&n| n <= CHAIN_BYTES)?;
+        }
         levels.push(Level {
             desc: level_desc,
             offset,
@@ -847,7 +847,7 @@ fn level_layout(desc: D3DSURFACE_DESC, count: u32) -> Option<(Vec<Level>, u32)> 
             interface: None,
             lock: None,
             // Generated sublevels hold no CPU pixels to upload.
-            dirty: (index == 0 || desc.Usage & AUTOGEN == 0).then_some(Rect {
+            dirty: stored.then_some(Rect {
                 x: 0,
                 y: 0,
                 w: level_desc.Width,
@@ -1722,83 +1722,33 @@ fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
         return Outcome::Return(INVALID);
     };
     let owner = r.device;
-    let temporary = match env.ext.get::<State>().gpu.as_ref().unwrap().target(
-        level.desc.Width,
-        level.desc.Height,
-        false,
-    ) {
-        Ok(target) => target.with_alpha_mode(source.image.alpha_mode()),
+    // Level zero normally exposes the whole chain to samplers. Narrow it
+    // before drawing into another mip of the same allocation.
+    let source = match source.image.mip_level(0) {
+        Ok(image) => image,
         Err(error) => return gpu_error(error),
     };
-    // The copy service excludes sampling and writing one allocation. Scale to
-    // a temporary image, then copy its pixels into the destination mip view.
     let operation = Operation::Copy {
-        source: source.image.clone(),
         rectangle: Rect {
             x: 0,
             y: 0,
-            w: source.image.width(),
-            h: source.image.height(),
+            w: source.width(),
+            h: source.height(),
         },
+        source,
         region: level.whole(),
-        destination: temporary.clone(),
+        destination,
         filter: if r.auto_filter == 2 {
             adv_device::gpu::Filter::Linear
         } else {
             adv_device::gpu::Filter::Nearest
         },
         resources: [id, id],
-        levels: [index as u32 - 1, GENERATED + index as u32],
+        levels: [index as u32 - 1, index as u32],
     };
     let outcome = dispatch(env, owner, operation);
-    copy_generated(env, id, index, temporary, destination, outcome)
+    generated(env, id, index, outcome)
 }
-fn copy_generated(
-    env: &mut Env<'_>,
-    id: Id,
-    index: usize,
-    temporary: Target,
-    destination: Target,
-    outcome: Outcome,
-) -> Outcome {
-    match outcome {
-        Outcome::Return(0) => {
-            let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
-                return Outcome::Return(INVALID);
-            };
-            let owner = r.device;
-            let region = r.levels[index].whole();
-            let outcome = dispatch(
-                env,
-                owner,
-                Operation::Copy {
-                    source: temporary.image,
-                    rectangle: region,
-                    destination,
-                    region,
-                    filter: adv_device::gpu::Filter::Nearest,
-                    resources: [id, id],
-                    levels: [GENERATED + index as u32, index as u32],
-                },
-            );
-            generated(env, id, index, outcome)
-        }
-        Outcome::Block {
-            wait,
-            then,
-            allow_time_skip,
-        } => Outcome::Block {
-            wait,
-            allow_time_skip,
-            then: Box::new(move |env, resume| {
-                let outcome = then(env, resume);
-                copy_generated(env, id, index, temporary, destination, outcome)
-            }),
-        },
-        other => other,
-    }
-}
-
 fn generated(env: &mut Env<'_>, id: Id, index: usize, outcome: Outcome) -> Outcome {
     match outcome {
         Outcome::Return(0) => generate_next(env, id, index + 1),

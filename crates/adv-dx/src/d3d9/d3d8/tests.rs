@@ -203,7 +203,11 @@ fn direct3d8_caps_are_the_direct3d9_prefix_within_direct3d8_shader_models() {
     assert_eq!(caps.DeviceType, nine.DeviceType);
     assert_eq!(caps.DevCaps, nine.DevCaps);
     assert_eq!(caps.RasterCaps, nine.RasterCaps | 0x4000);
-    assert_eq!(caps.Caps2, nine.Caps2 | 0x8_0000);
+    assert_ne!(nine.Caps2 & capabilities::CAN_AUTOGEN_MIPMAP, 0);
+    assert_eq!(
+        caps.Caps2,
+        (nine.Caps2 & !capabilities::CAN_AUTOGEN_MIPMAP) | 0x8_0000
+    );
     assert_eq!(
         (
             caps.VertexShaderVersion,
