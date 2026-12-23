@@ -63,7 +63,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             .collect()
     };
     let recording = d.recording.is_some();
-    let identities: Vec<_> = d.children.values().copied().collect();
+    let identities: Vec<_> = d.hot.borrow().children.values().copied().collect();
     let mut textures = Vec::new();
     // Admission covers the entire device before removing a single GPU view.
     for id in identities {

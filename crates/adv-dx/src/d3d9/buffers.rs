@@ -936,7 +936,7 @@ pub(super) fn has_outstanding_default(env: &Env<'_>, device: Id) -> bool {
     let Some(Payload::Device(d)) = com.get_identity(&env.sys.objects, device) else {
         return false;
     };
-    d.children.values().any(|&id| {
+    d.hot.borrow().children.values().any(|&id| {
         matches!(com.get_identity(&env.sys.objects, id),
             Some(Payload::Buffer(buffer)) if buffer.pool == 0
                 && com.references(&env.sys.objects, id).is_some_and(|n| n != 0))

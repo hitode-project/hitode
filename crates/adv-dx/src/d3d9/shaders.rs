@@ -501,6 +501,7 @@ fn create_shader(
     if let Some(Payload::Shader(s)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         s.pointer = pointer;
     }
+    direct::register_binding(env, device, id, pointer, direct::BindingKind::Shader(stage));
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return INVALID;
@@ -647,20 +648,7 @@ fn set_shader(env: &mut Env<'_>, this: GuestPtr<()>, pointer: GuestPtr<()>, stag
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
         return INVALID;
     };
-    {
-        let mut hot = d.hot.borrow_mut();
-        match stage {
-            Stage::Vertex => {
-                hot.shaders.vertex = new;
-                hot.vertex_shader_ptr = new_ptr;
-            }
-            Stage::Pixel => {
-                hot.shaders.pixel = new;
-                hot.pixel_shader_ptr = new_ptr;
-            }
-        }
-        hot.touch(8 + usize::from(stage == Stage::Pixel));
-    }
+    d.hot.borrow_mut().bind_shader(stage, new, new_ptr);
     if new != old {
         release_binding(env, old);
     }

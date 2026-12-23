@@ -163,7 +163,6 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             extended: false,
             present_count: 0,
             max_latency: ex::DEFAULT_LATENCY,
-            children: BTreeMap::new(),
             pointer: 0,
             factory,
             surface: 0,

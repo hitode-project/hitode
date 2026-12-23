@@ -499,6 +499,9 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
         assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
+        if resource(env, pointer).is_some_and(|r| r.kind == Kind::Texture && r.desc.Pool <= 1) {
+            direct::register_binding(env, parent, id, pointer, direct::BindingKind::Texture);
+        }
         if let Some(descs) = texture_descs {
             env.ext
                 .get::<State>()
@@ -1299,14 +1302,7 @@ fn set_texture_binding(
     }
     let clean = new_ptr != 0 && is_texture_clean(env, new_ptr);
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
-        let mut hot = d.hot.borrow_mut();
-        if slot == 0 {
-            hot.texture = new;
-        } else {
-            hot.shaders.textures[slot] = new;
-        }
-        hot.set_texture_slot(slot, new_ptr, clean);
-        hot.touch(12);
+        d.hot.borrow_mut().bind_texture(slot, new, new_ptr, clean);
     }
     if let Some(id) = old
         && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)

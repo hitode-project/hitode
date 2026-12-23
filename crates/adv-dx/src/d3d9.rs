@@ -1,7 +1,7 @@
 //! D3D9 interface semantics over common COM identities and neutral GPU commands.
 //! Assembly supplies private guest allocation, memory DCs and window/display operations. Native frames
 //! use the same store and mailbox as GDI/DirectDraw, without a CPU round trip.
-//! Hot COM state setters, getters, scene boundaries, and unchanged bindings run as direct bodies over
+//! Hot COM state setters, getters, scene boundaries, and binding transfers run as direct bodies over
 //! shared device and state-block storage (`direct::body_services`), falling back via `Stop::Guest`.
 // Typed SDK signatures determine the parameter count, including COM `this`.
 #![allow(clippy::too_many_arguments)]
@@ -152,7 +152,6 @@ struct Device {
     dialect: Dialect,
     /// Direct3D 8 shader and state block handles.
     handles: d3d8::Handles,
-    children: BTreeMap<u32, Id>,
     pointer: u32,
     factory: Id,
     surface: u32,
@@ -206,90 +205,6 @@ impl Device {
 impl Device {
     fn refresh_all(&self) {
         self.hot.borrow_mut().refresh_all();
-    }
-}
-
-pub(in crate::d3d9) fn sync_hot_bindings(env: &Env<'_>, device_id: Id, dirty: u32) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device_id) else {
-        return;
-    };
-    let (decl, vs, ps, streams, indices, textures) = {
-        let hot = d.hot.borrow();
-        (
-            (dirty & (1 << 7) != 0).then_some(hot.buffers.declaration),
-            (dirty & (1 << 8) != 0).then_some(hot.shaders.vertex),
-            (dirty & (1 << 9) != 0).then_some(hot.shaders.pixel),
-            (dirty & (1 << 10) != 0).then_some(hot.buffers.streams),
-            (dirty & (1 << 11) != 0).then_some(hot.buffers.indices),
-            (dirty & (1 << 12) != 0).then(|| (hot.texture, hot.shaders.textures)),
-        )
-    };
-    let decl_ptr = decl.map(|id| {
-        id.and_then(|id| match com(env).get_identity(&env.sys.objects, id) {
-            Some(Payload::Declaration(decl)) => Some(decl.pointer),
-            _ => None,
-        })
-        .unwrap_or(0)
-    });
-    let shader_ptr = |id: Option<Id>| {
-        id.and_then(|id| shaders::bound(env, id))
-            .map_or(0, |s| s.pointer)
-    };
-    let vs_ptr = vs.map(shader_ptr);
-    let ps_ptr = ps.map(shader_ptr);
-    let stream_info = streams.map(|streams| {
-        streams.map(|s| {
-            s.buffer
-                .and_then(|id| match com(env).get_identity(&env.sys.objects, id) {
-                    Some(Payload::Buffer(b)) => Some((b.pointer, b.len)),
-                    _ => None,
-                })
-                .unwrap_or((0, 0))
-        })
-    });
-    let idx_ptr = indices.map(|id| {
-        id.and_then(|id| match com(env).get_identity(&env.sys.objects, id) {
-            Some(Payload::Buffer(b)) => Some(b.pointer),
-            _ => None,
-        })
-        .unwrap_or(0)
-    });
-    let tex_info = textures.map(|(slot0, slots)| {
-        std::array::from_fn::<_, 20, _>(|slot| {
-            let id = if slot == 0 { slot0 } else { slots[slot] };
-            let ptr = id
-                .and_then(|id| match com(env).get_identity(&env.sys.objects, id) {
-                    Some(Payload::Resource(r)) => Some(r.pointer),
-                    _ => None,
-                })
-                .unwrap_or(0);
-            let clean = ptr != 0 && resources::is_texture_clean(env, ptr);
-            (ptr, clean)
-        })
-    });
-    let mut hot = d.hot.borrow_mut();
-    if let Some(ptr) = decl_ptr {
-        hot.declaration_ptr = ptr;
-    }
-    if let Some(ptr) = vs_ptr {
-        hot.vertex_shader_ptr = ptr;
-    }
-    if let Some(ptr) = ps_ptr {
-        hot.pixel_shader_ptr = ptr;
-    }
-    if let Some(info) = stream_info {
-        for (i, (ptr, len)) in info.into_iter().enumerate() {
-            hot.stream_ptrs[i] = ptr;
-            hot.stream_lens[i] = len;
-        }
-    }
-    if let Some(ptr) = idx_ptr {
-        hot.indices_ptr = ptr;
-    }
-    if let Some(info) = tex_info {
-        for (slot, (ptr, clean)) in info.into_iter().enumerate() {
-            hot.set_texture_slot(slot, ptr, clean);
-        }
     }
 }
 
@@ -775,7 +690,7 @@ fn object(
         .and_then(child_owner)
         && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
     {
-        d.children.insert(pointer, id);
+        d.hot.borrow_mut().children.insert(pointer, id);
     }
     let container = match com(env).get_identity(&env.sys.objects, id) {
         Some(Payload::Resource(r)) => r.container,
@@ -803,7 +718,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
     {
         for pointer in &destroyed.interfaces {
-            let id = d.children.remove(pointer);
+            let id = d.hot.borrow_mut().remove_child(*pointer);
             if matches!(&destroyed.value, Payload::Resource(r) if r.pointer == *pointer) {
                 resource_id = id;
             }
@@ -1431,7 +1346,6 @@ fn create_device_from(
         max_latency: ex::DEFAULT_LATENCY,
         dialect,
         handles: d3d8::Handles::default(),
-        children: BTreeMap::new(),
         pointer: 0,
         factory,
         surface,
@@ -1645,7 +1559,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         .unwrap();
     let com = com(env);
     if !extended {
-        let outstanding_default = d.children.values().any(|&id| {
+        let outstanding_default = d.hot.borrow().children.values().any(|&id| {
             com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
                 && matches!(com.get_identity(&env.sys.objects, id),
                 Some(Payload::Resource(r)) if r.desc.Pool == 0)

@@ -5,6 +5,7 @@
 //! An unchanged captured subset retains its snapshot, including exact float bits.
 use super::*;
 use crate::fixed::{Block, Members, Setting, slots::Slots};
+use smallvec::SmallVec;
 use std::rc::Rc;
 
 const IID_BLOCK: Iid = [
@@ -98,39 +99,37 @@ pub(in crate::d3d9) struct Snapshot {
     mask: Mask,
 }
 pub(in crate::d3d9) struct HotStateBlock {
+    snapshot: Rc<Snapshot>,
     pub(in crate::d3d9) device: Rc<std::cell::RefCell<super::super::HotDevice>>,
     pub(in crate::d3d9) classes: u16,
     pub(in crate::d3d9) fingerprints: [u128; 15],
-}
-impl HotStateBlock {
-    pub(in crate::d3d9) fn current(&self, d: &super::super::HotDevice) -> bool {
-        (0..15).all(|c| self.classes & (1 << c) == 0 || self.fingerprints[c] == d.fingerprint(c))
-    }
 }
 pub(in crate::d3d9) struct StateBlock {
     pointer: u32,
     pub(in crate::d3d9) device: Id,
     /// Whether the block holds a device reference; Direct3D 8 tokens do not.
     holds_device: bool,
-    snapshot: Option<Rc<Snapshot>>,
     pub(in crate::d3d9) hot: Rc<std::cell::RefCell<HotStateBlock>>,
 }
-impl StateBlock {
-    /// Whether every class holding a member still matches the device, so
-    /// Capture and Apply change nothing.
-    fn current(&self, d: &super::super::HotDevice) -> bool {
-        self.hot.borrow().current(d)
+impl HotStateBlock {
+    fn dirty(&self, d: &HotDevice) -> u16 {
+        let mut classes = self.classes;
+        let mut dirty = 0;
+        while classes != 0 {
+            let class = classes.trailing_zeros() as usize;
+            classes &= classes - 1;
+            if self.fingerprints[class] != d.fingerprint(class) {
+                dirty |= 1 << class;
+            }
+        }
+        dirty
     }
-    fn members(&self, d: &super::super::HotDevice) -> (Mask, Members) {
-        let snapshot = self.snapshot.as_ref().unwrap();
-        let mut m = snapshot.mask.clone();
-        let mut fixed = snapshot.fixed.members.clone();
-        let fingerprints = self.hot.borrow().fingerprints;
-        let classes = self.hot.borrow().classes;
-        let changed =
-            |class| classes & (1u16 << class) != 0 && fingerprints[class] != d.fingerprint(class);
-        // Classes without members never transfer, so they stay clean.
-        m.dirty = (0..15).fold(0, |bits, c| bits | (u16::from(changed(c)) << c));
+
+    fn members(&self, dirty: u16) -> (Mask, Members) {
+        let mut m = self.snapshot.mask.clone();
+        let mut fixed = self.snapshot.fixed.members.clone();
+        m.dirty = dirty;
+        let changed = |class: usize| dirty & (1u16 << class) != 0;
         fixed.retain_classes(m.dirty);
         m.declaration &= changed(7);
         m.vertex &= changed(8);
@@ -213,7 +212,7 @@ pub(in crate::d3d9) fn unchanged(env: &mut Env<'_>, pointer: u32, _capture: bool
     let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, b.device) else {
         return false;
     };
-    let unchanged = d.recording.is_none() && b.current(&d.hot.borrow());
+    let unchanged = d.recording.is_none() && b.hot.borrow().dirty(&d.hot.borrow()) == 0;
     #[cfg(feature = "d3d9-counters")]
     if unchanged && !_capture {
         count_apply(env, 0);
@@ -268,65 +267,109 @@ fn retain_snapshot(env: &mut Env<'_>, snapshot: &Snapshot) -> bool {
     }
     true
 }
-fn changes(
-    shaders: &Bindings,
-    buffers: &buffers::Bindings,
-    texture: Option<Id>,
-    next: (&Bindings, &buffers::Bindings, Option<Id>),
-    mask: &Mask,
-) -> Vec<(Option<Id>, Option<Id>)> {
-    let (new_shaders, new_buffers, new_texture) = next;
-    let mut pairs = Vec::new();
-    for (captured, old, new) in [
-        (mask.vertex, shaders.vertex, new_shaders.vertex),
-        (mask.pixel, shaders.pixel, new_shaders.pixel),
-        (
-            mask.declaration,
-            buffers.declaration,
-            new_buffers.declaration,
-        ),
-        (mask.indices, buffers.indices, new_buffers.indices),
-        (mask.texture, texture, new_texture),
-    ] {
-        if captured && old != new {
-            pairs.push((old, new));
+struct Change {
+    slot: Slot,
+    old: Option<Id>,
+    new: Option<Id>,
+}
+impl Change {
+    /// Sync only the pointers whose identities changed. The direct path has
+    /// already resolved every changed object before committing the transfer.
+    fn publish(&self, hot: &mut HotDevice, env: Option<&Env<'_>>) {
+        let (pointer, len, clean) = match (self.new, env) {
+            (None, _) => (0, 0, false),
+            (Some(id), None) => {
+                let (pointer, clean) = hot.binding_info(id);
+                (pointer, 0, clean)
+            }
+            (Some(id), Some(env)) => match com(env).get_identity(&env.sys.objects, id) {
+                Some(Payload::Buffer(b)) => (b.pointer, b.len, false),
+                Some(Payload::Declaration(d)) => (d.pointer, 0, false),
+                Some(Payload::Shader(s)) => (s.pointer, 0, false),
+                Some(Payload::Resource(r)) => {
+                    (r.pointer, 0, resources::is_texture_clean(env, r.pointer))
+                }
+                _ => unreachable!(),
+            },
+        };
+        match self.slot {
+            Slot::Vertex => hot.vertex_shader_ptr = pointer,
+            Slot::Pixel => hot.pixel_shader_ptr = pointer,
+            Slot::Declaration => hot.declaration_ptr = pointer,
+            Slot::Indices => hot.indices_ptr = pointer,
+            Slot::Stream(i) => {
+                hot.stream_ptrs[i] = pointer;
+                hot.stream_lens[i] = len;
+            }
+            Slot::Texture => hot.set_texture_slot(0, pointer, clean),
+            Slot::TextureAt(i) => hot.set_texture_slot(i, pointer, clean),
         }
+    }
+}
+fn changes(
+    hot: &HotDevice,
+    snapshot: &Snapshot,
+    mask: &Mask,
+    apply: bool,
+) -> SmallVec<[Change; 4]> {
+    let mut pairs = SmallVec::new();
+    let mut push = |slot, current, captured| {
+        if current != captured {
+            let (old, new) = if apply {
+                (current, captured)
+            } else {
+                (captured, current)
+            };
+            pairs.push(Change { slot, old, new });
+        }
+    };
+    if mask.vertex {
+        push(Slot::Vertex, hot.shaders.vertex, snapshot.shaders.vertex);
+    }
+    if mask.pixel {
+        push(Slot::Pixel, hot.shaders.pixel, snapshot.shaders.pixel);
+    }
+    if mask.declaration {
+        push(
+            Slot::Declaration,
+            hot.buffers.declaration,
+            snapshot.buffers.declaration,
+        );
+    }
+    if mask.indices {
+        push(Slot::Indices, hot.buffers.indices, snapshot.buffers.indices);
+    }
+    if mask.texture {
+        push(Slot::Texture, hot.texture, snapshot.texture);
     }
     for i in &mask.streams {
-        let old = buffers.streams[i].buffer;
-        let new = new_buffers.streams[i].buffer;
-        if old != new {
-            pairs.push((old, new));
-        }
+        push(
+            Slot::Stream(i),
+            hot.buffers.streams[i].buffer,
+            snapshot.buffers.streams[i].buffer,
+        );
     }
     for i in &mask.textures {
-        let old = shaders.textures[i];
-        let new = new_shaders.textures[i];
-        if old != new {
-            pairs.push((old, new));
-        }
+        push(
+            Slot::TextureAt(i),
+            hot.shaders.textures[i],
+            snapshot.shaders.textures[i],
+        );
     }
     pairs
 }
-fn retain_changes(env: &mut Env<'_>, changes: &[(Option<Id>, Option<Id>)]) -> bool {
-    let mut retained = Vec::new();
-    for &(_, new) in changes {
-        if let Some(id) = new {
-            if !com(env).retain_internal(&mut env.sys.objects, id) {
-                for id in retained {
-                    release_binding(env, Some(id));
-                }
-                return false;
+fn retain_changes(env: &mut Env<'_>, changes: &[Change]) -> bool {
+    for (i, change) in changes.iter().enumerate() {
+        if let Some(id) = change.new
+            && !com(env).retain_internal(&mut env.sys.objects, id)
+        {
+            for retained in &changes[..i] {
+                release_binding(env, retained.new);
             }
-            retained.push(id);
+            return false;
         }
     }
     true
-}
-fn release_changes(env: &mut Env<'_>, changes: &[(Option<Id>, Option<Id>)]) {
-    for &(old, _) in changes {
-        release_binding(env, old);
-    }
 }
 pub(in crate::d3d9) fn release_snapshot(env: &mut Env<'_>, snapshot: Snapshot) {
     for id in snapshot.identities() {
@@ -334,7 +377,7 @@ pub(in crate::d3d9) fn release_snapshot(env: &mut Env<'_>, snapshot: Snapshot) {
     }
 }
 pub(in crate::d3d9) fn destroy(env: &mut Env<'_>, block: StateBlock) {
-    for id in block.snapshot.unwrap().identities() {
+    for id in block.hot.borrow().snapshot.identities() {
         release_binding(env, Some(id));
     }
     if block.holds_device
@@ -362,7 +405,7 @@ pub(in crate::d3d9) fn has_outstanding(env: &Env<'_>, device: Id) -> bool {
     let Some(Payload::Device(d)) = com.get_identity(&env.sys.objects, device) else {
         return false;
     };
-    d.children.values().any(|&id| {
+    d.hot.borrow().children.values().any(|&id| {
         matches!(
             com.get_identity(&env.sys.objects, id),
             Some(Payload::StateBlock(_))
@@ -524,6 +567,7 @@ fn make(
     let hot = Rc::new(std::cell::RefCell::new(HotStateBlock {
         device: hot_device,
         classes: snapshot.mask.classes() | snapshot.fixed.members.classes(),
+        snapshot: Rc::new(snapshot),
         fingerprints,
     }));
     let Some((pointer, id)) = object(
@@ -534,7 +578,6 @@ fn make(
             pointer: 0,
             device,
             holds_device: true,
-            snapshot: Some(Rc::new(snapshot)),
             hot: Rc::clone(&hot),
         })),
     ) else {
@@ -644,80 +687,18 @@ fn block_device(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) ->
 }
 #[win32(d3d9,name="IDirect3DStateBlock9::Capture",level=state)]
 pub(in crate::d3d9) fn capture(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    let Some(b) = block(env, this.addr()) else {
-        return INVALID;
-    };
-    let id = b.device;
-    let old = b.snapshot.as_ref().unwrap();
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
-    };
-    if d.recording.is_some() {
-        return INVALID;
-    }
-    let (unchanged, (mask, fixed), fingerprints) = {
-        let hot = d.hot.borrow();
-        if b.current(&hot) {
-            (true, (Mask::default(), Members::default()), [0; 15])
-        } else {
-            (false, b.members(&hot), hot.fingerprints())
-        }
-    };
-    if unchanged {
-        return 0;
-    }
-    if mask.dirty == 0 {
-        let Some(Payload::StateBlock(b)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
-        else {
-            unreachable!()
-        };
-        b.hot.borrow_mut().fingerprints = fingerprints;
-        return 0;
-    }
-    let changes = {
-        let hot = d.hot.borrow();
-        changes(
-            &old.shaders,
-            &old.buffers,
-            old.texture,
-            (&hot.shaders, &hot.buffers, hot.texture),
-            &mask,
-        )
-    };
-    if !retain_changes(env, &changes) {
-        return OUT_OF_MEMORY;
-    }
-    let Some(Payload::StateBlock(b)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
-    else {
-        unreachable!();
-    };
-    let mut snapshot = b.snapshot.take().unwrap();
-    let old = Rc::get_mut(&mut snapshot).expect("capture has exclusive snapshot ownership");
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
-        unreachable!();
-    };
-    {
-        let hot = d.hot.borrow();
-        old.fixed.capture(&hot.fixed, &fixed);
-        transfer(
-            (&mut old.shaders, &mut old.buffers, &mut old.texture),
-            (&hot.shaders, &hot.buffers, hot.texture),
-            &mask,
-        );
-    }
-    let Some(Payload::StateBlock(b)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
-    else {
-        unreachable!();
-    };
-    b.snapshot = Some(snapshot);
-    b.hot.borrow_mut().fingerprints = fingerprints;
-    release_changes(env, &changes);
-    0
+    update(env, this.addr(), false)
 }
-fn copy_constants(target: &mut Constants, source: &Constants, mask: &ConstantMask) {
+fn copy_constants(stage: Stage, target: &mut Constants, source: &Constants, mask: &ConstantMask) {
+    // A complete stage owns an immutable register file until its next write.
+    // Partial state blocks must still preserve every unselected register.
+    if mask.floats.len() == constant_limit(stage, ConstantKind::Float) as usize
+        && mask.integers.len() == 16
+        && mask.booleans.len() == 16
+    {
+        target.clone_from(source);
+        return;
+    }
     for i in &mask.floats {
         target.write_register(i, source.register_bits(i));
     }
@@ -730,89 +711,94 @@ fn copy_constants(target: &mut Constants, source: &Constants, mask: &ConstantMas
 }
 #[win32(d3d9,name="IDirect3DStateBlock9::Apply",level=state)]
 pub(in crate::d3d9) fn apply(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
-    let Some(b) = block(env, this.addr()) else {
+    update(env, this.addr(), true)
+}
+
+fn update(env: &mut Env<'_>, pointer: u32, apply: bool) -> u32 {
+    let Some(b) = block(env, pointer) else {
         return INVALID;
     };
-    let id = b.device;
-    let snapshot = b.snapshot.as_ref().unwrap();
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
-        return INVALID;
-    };
-    if d.recording.is_some() {
-        return INVALID;
-    }
-    let (unchanged, (mask, fixed), fingerprints) = {
-        let hot = d.hot.borrow();
-        if b.current(&hot) {
-            (true, (Mask::default(), Members::default()), [0; 15])
-        } else {
-            (false, b.members(&hot), hot.fingerprints())
+    let block = Rc::clone(&b.hot);
+    block
+        .borrow_mut()
+        .update(apply, Some(env))
+        .map_or_else(|code| code, |_| 0)
+}
+
+impl HotStateBlock {
+    /// The ABI and direct body use one membership plan and commit. With no
+    /// Env only transfers that need no object destruction can be committed.
+    pub(in crate::d3d9) fn update(
+        &mut self,
+        apply: bool,
+        mut env: Option<&mut Env<'_>>,
+    ) -> Result<bool, u32> {
+        let mut device = self.device.borrow_mut();
+        let hot = &mut *device;
+        if hot.recording {
+            return Err(INVALID);
         }
-    };
-    if unchanged {
-        #[cfg(feature = "d3d9-counters")]
-        count_apply(env, 0);
-        return 0;
-    }
-    if mask.dirty == 0 {
-        let Some(Payload::StateBlock(b)) =
-            com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
-        else {
-            unreachable!()
-        };
-        b.hot.borrow_mut().fingerprints = fingerprints;
-        #[cfg(feature = "d3d9-counters")]
-        count_apply(env, 0);
-        return 0;
-    }
-    let snapshot = Rc::clone(snapshot);
-    let changes = {
-        let hot = d.hot.borrow();
-        changes(
-            &hot.shaders,
-            &hot.buffers,
-            hot.texture,
-            (&snapshot.shaders, &snapshot.buffers, snapshot.texture),
-            &mask,
-        )
-    };
-    if !retain_changes(env, &changes) {
-        return OUT_OF_MEMORY;
-    }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
-        return INVALID;
-    };
-    let fingerprints = {
-        let mut hot = d.hot.borrow_mut();
-        let hot = &mut *hot;
-        snapshot.fixed.apply(hot.fixed.state_mut(), &fixed);
-        transfer(
-            (&mut hot.shaders, &mut hot.buffers, &mut hot.texture),
-            (&snapshot.shaders, &snapshot.buffers, snapshot.texture),
-            &mask,
-        );
-        // Other blocks must observe the restored classes; this block now matches.
-        for (class, v) in hot.versions.iter_mut().enumerate() {
-            if mask.dirty & (1 << class) != 0 {
-                *v = v.checked_add(1).expect("state version exhausted");
+        let dirty = self.dirty(hot);
+        if dirty == 0 {
+            #[cfg(feature = "d3d9-counters")]
+            if apply && let Some(env) = env {
+                count_apply(env, 0);
+            }
+            return Ok(false);
+        }
+        let (mask, fixed) = self.members(dirty);
+        let changes = changes(hot, &self.snapshot, &mask, apply);
+        if let Some(env) = env.as_deref_mut() {
+            if !retain_changes(env, &changes) {
+                return Err(OUT_OF_MEMORY);
+            }
+        } else {
+            hot.transfer_bindings(changes.iter().map(|c| (c.old, c.new)))
+                .map_err(|_| INVALID)?;
+        }
+        if apply {
+            let snapshot = &self.snapshot;
+            snapshot.fixed.apply(hot.fixed.state_mut(), &fixed);
+            transfer(
+                (&mut hot.shaders, &mut hot.buffers, &mut hot.texture),
+                (&snapshot.shaders, &snapshot.buffers, snapshot.texture),
+                &mask,
+            );
+            for change in &changes {
+                change.publish(hot, env.as_deref());
+            }
+            for class in 0..15 {
+                if mask.dirty & (1 << class) != 0 {
+                    hot.touch(class);
+                }
+            }
+            #[cfg(feature = "d3d9-counters")]
+            if let Some(env) = env.as_deref_mut() {
+                count_apply(env, mask.items() + fixed.len() as u64);
+            }
+        } else {
+            let snapshot =
+                Rc::get_mut(&mut self.snapshot).expect("capture has exclusive snapshot ownership");
+            snapshot.fixed.capture(&hot.fixed, &fixed);
+            transfer(
+                (
+                    &mut snapshot.shaders,
+                    &mut snapshot.buffers,
+                    &mut snapshot.texture,
+                ),
+                (&hot.shaders, &hot.buffers, hot.texture),
+                &mask,
+            );
+        }
+        self.fingerprints = hot.fingerprints();
+        drop(device);
+        if let Some(env) = env {
+            for change in &changes {
+                release_binding(env, change.old);
             }
         }
-        hot.refresh(u32::from(mask.dirty));
-        hot.fingerprints()
-    };
-    if mask.dirty & ((1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12)) != 0 {
-        super::super::sync_hot_bindings(env, id, u32::from(mask.dirty));
+        Ok(true)
     }
-    let Some(Payload::StateBlock(b)) =
-        com(env).get_mut::<Payload>(&mut env.sys.objects, this.addr())
-    else {
-        unreachable!();
-    };
-    b.hot.borrow_mut().fingerprints = fingerprints;
-    #[cfg(feature = "d3d9-counters")]
-    count_apply(env, mask.items() + fixed.len() as u64);
-    release_changes(env, &changes);
-    0
 }
 #[cfg(feature = "d3d9-counters")]
 fn count_apply(env: &mut Env<'_>, items: u64) {
@@ -834,11 +820,13 @@ fn transfer(
         shaders.pixel = source_shaders.pixel;
     }
     copy_constants(
+        Stage::Vertex,
         &mut shaders.vertex_constants,
         &source_shaders.vertex_constants,
         &mask.vertex_constants,
     );
     copy_constants(
+        Stage::Pixel,
         &mut shaders.pixel_constants,
         &source_shaders.pixel_constants,
         &mask.pixel_constants,
@@ -1050,9 +1038,9 @@ mod tests {
         let render_items = {
             let mask = &block(&env, this.addr())
                 .unwrap()
+                .hot
+                .borrow()
                 .snapshot
-                .as_ref()
-                .unwrap()
                 .fixed
                 .members;
             (mask.render.len()
@@ -1097,16 +1085,16 @@ mod tests {
         let this_block = GuestPtr::new(output.read(env.cpu).unwrap());
         assert_eq!(capture(&mut env, this_block), 0);
         let saved = Rc::as_ptr(
-            block(&env, this_block.addr())
+            &block(&env, this_block.addr())
                 .unwrap()
-                .snapshot
-                .as_ref()
-                .unwrap(),
+                .hot
+                .borrow()
+                .snapshot,
         );
         assert_eq!(fixed::set_render(&mut env, this, 14, 0), 0);
         assert_eq!(capture(&mut env, this_block), 0);
         let b = block(&env, this_block.addr()).unwrap();
-        assert_eq!(Rc::as_ptr(b.snapshot.as_ref().unwrap()), saved);
+        assert_eq!(Rc::as_ptr(&b.hot.borrow().snapshot), saved);
         assert_eq!(
             b.hot.borrow().fingerprints,
             device(&env, pointer).unwrap().hot.borrow().fingerprints()
@@ -1215,7 +1203,7 @@ mod tests {
         assert_eq!(create(&mut env, GuestPtr::new(pointer), 1, output), 0);
         let this = GuestPtr::new(output.read(env.cpu).unwrap());
         assert_eq!(capture(&mut env, this), 0);
-        let saved = Rc::as_ptr(block(&env, this.addr()).unwrap().snapshot.as_ref().unwrap());
+        let saved = Rc::as_ptr(&block(&env, this.addr()).unwrap().hot.borrow().snapshot);
         let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) else {
             panic!()
         };
@@ -1227,12 +1215,13 @@ mod tests {
         }
         let b = block(&env, this.addr()).unwrap();
         let d = device(&env, pointer).unwrap();
-        let (mask, members) = b.members(&d.hot.borrow());
+        let dirty = b.hot.borrow().dirty(&d.hot.borrow());
+        let (mask, members) = b.hot.borrow().members(dirty);
         assert!(members.render.contains(&7));
         assert_eq!(mask.dirty, 1);
         assert_eq!(capture(&mut env, this), 0);
         assert_eq!(
-            Rc::as_ptr(block(&env, this.addr()).unwrap().snapshot.as_ref().unwrap()),
+            Rc::as_ptr(&block(&env, this.addr()).unwrap().hot.borrow().snapshot),
             saved
         );
         let expected = fingerprint(device(&env, pointer).unwrap());
@@ -1288,7 +1277,7 @@ mod tests {
             hot.shaders.vertex_constants.floats[3][0] = -0.;
             hot.touch(13);
         }
-        let snapshot = Rc::clone(block(&env, this.addr()).unwrap().snapshot.as_ref().unwrap());
+        let snapshot = Rc::clone(&block(&env, this.addr()).unwrap().hot.borrow().snapshot);
         let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) else {
             panic!()
         };

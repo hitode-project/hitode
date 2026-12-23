@@ -354,7 +354,7 @@ wake.
 | SetTexture, SetStreamSource, SetIndices, SetVertexShader, SetPixelShader, SetVertexDeclaration, SetFVF | The incoming object identity, and any offset, stride or FVF, equal the bound state. |
 | StateBlock Capture, Apply | Every captured value equals the device state. |
 
-Hot state setters, getters, scene boundaries, and unchanged bindings or state blocks may run as direct bodies over shared state. Recording, invalid objects, binding changes, managed-texture flushes, and the first unavailable rejection of each option fall back to the full handler, which reports it; repeated rejections return directly.
+Hot setters, getters, scene boundaries and state-block transfers may run as direct bodies over shared device state. Shader and clean texture bindings may use the device's live child identities and shared COM counts (PROC-MACH-8). A transfer acquires every incoming reference before releasing any outgoing reference. Destruction, reference exhaustion and objects without shared counts require the full handler, with the original state intact. State blocks update only changed binding slots and may share a complete constant register file until its next write. The full handler reports the first unavailable rejection of each option. Repeated rejections return directly.
 
 ### GFX-REC-7 Shader constant ranges and content hashing
 
