@@ -64,13 +64,13 @@ impl Buffer {
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<std::ptr::NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<std::ptr::NonNull<[u8]>> {
         if self.0.desc.memory == Memory::Device {
             return None;
         }
         let pointer = self.0.allocation.as_ref()?.mapped_ptr()?;
         if self.0.desc.memory == Memory::Readback
-            && let Some(range) = self.noncoherent(0..self.0.desc.size)
+            && let Some(range) = self.noncoherent(0..len)
         {
             // SAFETY: the range lies in this buffer's mapped allocation.
             unsafe {
@@ -83,7 +83,7 @@ impl Buffer {
         }
         Some(std::ptr::NonNull::slice_from_raw_parts(
             pointer.cast(),
-            self.0.desc.size as usize,
+            len as usize,
         ))
     }
     pub(crate) fn flush(&self, ranges: impl IntoIterator<Item = std::ops::Range<u64>>) {

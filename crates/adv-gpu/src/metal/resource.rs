@@ -576,13 +576,13 @@ impl Buffer {
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<NonNull<[u8]>> {
         if self.desc().memory == Memory::Device {
             return None;
         }
         Some(NonNull::slice_from_raw_parts(
             self.0.raw.contents().cast(),
-            self.desc().size as usize,
+            len as usize,
         ))
     }
     /// Shared storage is coherent.

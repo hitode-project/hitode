@@ -2157,8 +2157,11 @@ impl MappedPixels {
     fn consume<T>(self, read: impl FnOnce(&[u8]) -> T) -> T {
         // SAFETY: only a completed GPU copy exposes a mapping. The borrowed
         // bytes cannot escape the consumer or overlap the next submission.
-        let mapping = self.buffer.mapped().expect("readback mapping");
-        let result = read(&unsafe { mapping.as_ref() }[..self.len]);
+        let mapping = self
+            .buffer
+            .mapped_prefix(self.len as u64)
+            .expect("readback mapping");
+        let result = read(unsafe { mapping.as_ref() });
         *self.spare.lock().unwrap() = Some(self.buffer);
         result
     }

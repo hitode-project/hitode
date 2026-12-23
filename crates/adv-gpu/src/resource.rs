@@ -207,7 +207,13 @@ impl Buffer {
     /// On a `Readback` buffer the call also makes completed GPU writes
     /// visible to the CPU, so take the mapping after the completion.
     pub fn mapped(&self) -> Option<std::ptr::NonNull<[u8]>> {
-        self.inner.mapped()
+        self.inner.mapped(self.desc().size)
+    }
+    /// Map a completed prefix with the same ordering as `mapped`. Only this
+    /// prefix needs cache invalidation when a larger readback buffer is reused.
+    pub fn mapped_prefix(&self, len: u64) -> Option<std::ptr::NonNull<[u8]>> {
+        assert!(len <= self.desc().size);
+        self.inner.mapped(len)
     }
     /// Make CPU writes to `ranges` of a `Shared` buffer visible to the GPU,
     /// before the submission that reads them. Free on coherent memory.
