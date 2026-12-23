@@ -492,18 +492,21 @@
       <div class="line-row wrap">
         <span class="label-muted">{hasDevicePin ? t("此手柄方案") : t("按键方案")}</span>
         <div class="profile-select-wrap">
-          <select
-            class="profile-select"
-            aria-label={t("按键方案")}
-            value={activeProfile.id}
-            onchange={(e) => onSelectProfile(e.currentTarget.value)}
-          >
-            {#each gamepad.config.profiles as p (p.id)}
-              <option value={p.id}>
-                {p.builtin ? t(p.name) : p.name}{isBuiltinModified(p) ? ` (${t("已修改")})` : ""}
-              </option>
-            {/each}
-          </select>
+          <span class="select-face">
+            <select
+              class="profile-select"
+              aria-label={t("按键方案")}
+              value={activeProfile.id}
+              onchange={(e) => onSelectProfile(e.currentTarget.value)}
+            >
+              {#each gamepad.config.profiles as p (p.id)}
+                <option value={p.id}>
+                  {p.builtin ? t(p.name) : p.name}{isBuiltinModified(p) ? ` (${t("已修改")})` : ""}
+                </option>
+              {/each}
+            </select>
+            <Icon name="chevron-down" size={12} stroke={1.6} />
+          </span>
           {#if compact}
             {#if modified}
               <button

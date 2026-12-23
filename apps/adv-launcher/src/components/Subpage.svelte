@@ -32,7 +32,7 @@
       <header>
         {#if !device.phone}
           <button
-            class="quiet back"
+            class={floating ? "round-back" : "quiet back"}
             aria-label={backLabel ?? t("返回")}
             onclick={() => { if (!nav.requestBack()) nav.back(); }}
           >
@@ -79,20 +79,6 @@
   .grouped { display: flex; flex-direction: column; gap: 20px; }
   .floating { max-width: var(--page-width); container-type: inline-size; }
   .floating header { display: flex; gap: 16px; }
-  .floating .back {
-    width: 48px;
-    height: 48px;
-    margin: 0;
-    padding: 0;
-    justify-content: center;
-    border-radius: 50%;
-    color: var(--fg);
-    background: var(--glass-fill);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    box-shadow: var(--glass-shadow);
-  }
-  .floating .back:hover { background: var(--panel); }
   .floating .summary { margin-left: auto; color: var(--accent); font-weight: 600; }
   .floating .theme-panel { display: block; padding: var(--section-padding, 24px); }
   .phone {

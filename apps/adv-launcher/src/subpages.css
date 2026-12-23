@@ -65,7 +65,7 @@
   margin: 22px auto 0;
   padding: 8px;
   border: none;
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
   background: var(--glass-fill);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
@@ -76,15 +76,16 @@
   padding: 0 18px;
   color: var(--fg);
 }
-:root[data-panels="cards"] .game-sheet > .foot button { min-height: 44px; border-radius: 99px; }
+:root[data-panels="cards"] .game-sheet > .foot button { min-height: 44px; border-radius: var(--radius-pill); }
 :root[data-panels="cards"] .game-sheet > .foot .primary { padding-inline: 28px; }
 :root[data-panels="cards"] .game-sheet > .foot > div:empty { display: none; }
 :root[data-panels="cards"] .game-sheet .body > nav { flex-wrap: wrap; }
 :root[data-panels="cards"] .game-sheet .body > nav button,
-:root[data-panels="cards"] .section-grid .secondary:not(.destructive-button) {
+:root[data-panels="cards"] .section-grid .secondary:not(.destructive-button),
+:root[data-panels="cards"] .subpage .actions > .secondary:not(dialog *) {
   background: var(--control-fill);
   color: var(--accent);
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
 }
 :root[data-panels="cards"] .game-sheet .body > nav button { background: var(--panel); }
 :root[data-panels="cards"][data-device="phone"] :is(.phone-h1, .phone-title h1) { display: none; }
@@ -102,28 +103,26 @@
 
 /* Form controls and list rows live on the same surfaces at every depth. */
 :root[data-panels="cards"] :is(.subpage, .gp-body, .game-sheet, .settings-groups) :is(.field, .selw, .profile-select) {
-  border-radius: 14px;
+  border-radius: var(--radius-control);
   max-width: 100%;
   box-sizing: border-box;
 }
 :root[data-panels="cards"] .settings-groups .sec details { border-bottom: none; }
-:root[data-panels="cards"] :is(.subpage, .gp-body) :is(.primary, .secondary, .seg, .seg button, .dev-chip) {
-  border-radius: 99px;
+:root[data-panels="cards"] :is(.subpage, .gp-body) :is(.primary, .secondary, .dev-chip) {
+  border-radius: var(--radius-pill);
 }
 :root[data-panels="cards"] :is(.subpage, .gp-body) :is(.summary strong, .group-head) { color: var(--accent); }
-:root[data-panels="cards"] :is(.subpage, .gp-body) .group-head { font-size: 14px; font-weight: 600; }
+:root[data-panels="cards"] :is(.subpage, .gp-body) .group-head { font-size: var(--text-lead); font-weight: 600; }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .gp-panel .card {
-  border-radius: 18px;
+  border-radius: var(--radius-inset);
   background: color-mix(in srgb, var(--field) 66%, transparent);
   border: none;
 }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .gp-panel .line-row { box-sizing: border-box; min-height: 52px; }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .gp-panel :is(.line-row, .map-row) { border-top: none; }
-:root[data-panels="cards"] :is(.subpage, .gp-body) .seg button.on { color: var(--accent); }
-:root[data-panels="cards"] :is(.subpage, .gp-body) .seg button.on::before { background: var(--panel); }
 :root[data-panels="cards"] .subpage .item-grid .row { min-width: 0; border-top: none; }
 :root[data-panels="cards"] .subpage .orphans { border-radius: 20px; }
-:root[data-panels="cards"] .subpage .folder-row { border-radius: 14px; }
+:root[data-panels="cards"] .subpage .folder-row { border-radius: var(--radius-control); }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .radial-editor .wedge:not(:active) { fill: var(--control-fill); }
 :root[data-panels="cards"] :is(.subpage, .gp-body) .radial-editor .wedge.empty:not(:active) { fill: var(--field); }
 @container (min-width: 800px) {
@@ -176,7 +175,7 @@
   box-shadow: var(--shadow);
 }
 :root[data-panels="cards"] .game :is(.editor .pill, .editor .done, .edit-layer .tbtn) {
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
 }
 :root[data-panels="cards"] .game .editor .pill:not(.on) { background: var(--control-fill); border-color: transparent; }
 
@@ -187,13 +186,13 @@
   border-radius: 28px;
 }
 :root[data-panels="cards"] :is(.inline-picker, .picker-dialog) :is(.tab, .head-btn, .back-btn) {
-  border-radius: 99px;
+  border-radius: var(--radius-pill);
 }
 :root[data-panels="cards"] :is(.inline-picker, .picker-dialog) .tab.on {
   background: var(--control-fill);
   color: var(--accent);
 }
-:root[data-panels="cards"] :is(.inline-picker, .picker-dialog) .kbtn { border-radius: 14px; }
+:root[data-panels="cards"] :is(.inline-picker, .picker-dialog) .kbtn { border-radius: var(--radius-control); }
 
 /* Dialogs may be portalled outside the page. Leave guest windows alone. */
 :root[data-panels="cards"]:not([data-screen="game"]) :is(
@@ -211,8 +210,8 @@
   background-color: var(--panel);
 }
 :root[data-panels="cards"] :is(.backdrop > .dialog, .shell dialog, .report, .import-sheet, .launch)
-  :is(.primary, .secondary, .quiet, .icon-btn, .x, .btn, .head-btn, .seg, .seg button) {
-  border-radius: 99px;
+  :is(.primary, .secondary, .quiet, .icon-btn, .x, .btn, .head-btn) {
+  border-radius: var(--radius-pill);
 }
 :root[data-panels="cards"] :is(.backdrop > .dialog, .shell dialog, .report, .import-sheet, .launch)
   .primary:not(:disabled, [aria-disabled="true"], .destructive-button) {
@@ -223,11 +222,11 @@
   padding-bottom: 4px;
 }
 :root[data-panels="cards"] :is(.backdrop > .dialog, .import-sheet) :is(.field, .result, .kbtn) {
-  border-radius: 14px;
+  border-radius: var(--radius-control);
 }
 :root[data-panels="cards"] .dialog :is(footer.foot, footer.actions) { border-top: none; }
 :root[data-panels="cards"] .picker-dialog .dialog-inner { background: var(--panel); }
-:root[data-panels="cards"] .picker-dialog :is(.kbtn, .tab) { border-radius: 14px; }
+:root[data-panels="cards"] .picker-dialog :is(.kbtn, .tab) { border-radius: var(--radius-control); }
 
 /* Shared desktop and phone surfaces for install, launch and report flows. */
 :root[data-panels="cards"] .launch .cv {

@@ -1,0 +1,131 @@
+/* Controls shared by every page of the card styles. Classic keeps the ones its
+   components draw. A row's own action is a soft pill, an action in a section's
+   heading is accent text, and plain gray text is left to "cancel". */
+
+/* Neutral gray looks dirty on a tinted page. Where a cover colors the scene
+   (library, launch) or the game shows through, the fills stay neutral. */
+:root[data-panels="cards"]:not([data-screen="library"], [data-screen="launch"], [data-screen="game"]),
+:root[data-panels="cards"]:not([data-screen="game"]) :is(.backdrop > .dialog, .shell dialog) {
+  --field: color-mix(in srgb, var(--accent) 9%, transparent);
+  --hover: color-mix(in srgb, var(--accent) 7%, transparent);
+  --sel: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+/* Segmented choices: a tinted track, a raised thumb, accent ink. `.mini` is
+   the small one inside list rows, whose own tint shows through the track. */
+:root[data-panels="cards"] .seg {
+  padding: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--seg-track);
+}
+:root[data-panels="cards"] .mini {
+  padding: 3px;
+  border-radius: var(--radius-pill);
+  background: var(--field);
+}
+:root[data-panels="cards"] :is(.seg, .mini) button { border-radius: var(--radius-pill); }
+:root[data-panels="cards"] :is(.seg, .mini) button.on { color: color-mix(in srgb, var(--accent) 88%, var(--fg)); font-weight: 600; }
+:root[data-panels="cards"] :is(.seg, .mini) button.on::before {
+  background: var(--seg-thumb);
+  box-shadow: 0 2px 6px var(--line);
+}
+
+/* Row actions. Text buttons elsewhere hang out by their padding to line up
+   with the text above; a pill lines up by its edge (`--outdent`). */
+:root[data-panels="cards"] {
+  --outdent: 0px;
+}
+:root[data-panels="cards"] .quiet {
+  /* Leaning on the text color keeps small labels readable on their own tint. */
+  --act-ink: color-mix(in srgb, var(--accent) 88%, var(--fg));
+  --act-fill: 10%;
+}
+:root[data-panels="cards"] .quiet:is(.destructive, .danger, .danger-text) { --act-ink: color-mix(in srgb, var(--danger) 84%, var(--fg)); }
+:root[data-panels="cards"] .quiet:disabled { --act-ink: var(--fg3); cursor: default; }
+@media (hover: hover) {
+  :root[data-panels="cards"] .quiet:hover:not(:disabled) { --act-fill: 18%; }
+}
+:root[data-panels="cards"] :is(.subpage, .game-sheet, .settings-groups, section.list) :is(
+  .row, .row-acts, .toolbar, .batch-acts, .tx-acts, .tx-actions, .file-row, .shot-row, .cache-row, .summary, .item,
+  .fill, .fonts, .rw, .profile-actions, .profile-select-wrap, .actions
+) > .quiet {
+  box-sizing: border-box;
+  margin-inline: 0;
+  padding-inline: 13px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in srgb, var(--act-ink) var(--act-fill), transparent);
+  color: var(--act-ink);
+  font-weight: 500;
+}
+/* Beside a full-sized button. */
+:root[data-panels="cards"] .subpage .actions > .quiet {
+  display: flex;
+  align-items: center;
+  height: 38px;
+  padding-inline: 18px;
+}
+:root[data-panels="cards"] :is(.head-acts, .sec-head) > .quiet { color: var(--act-ink); font-weight: 500; }
+:root[data-panels="cards"][data-screen="scan"] .link { color: var(--accent); font-weight: 500; text-decoration: none; }
+:root[data-panels="cards"] .section-grid .secondary:disabled { background: var(--field); color: var(--fg3); cursor: default; }
+
+/* Pickers drawn with the platform's menu but our own face. */
+.select-face { display: contents; }
+.select-face > svg { display: none; }
+:root[data-panels="cards"] .select-face {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+:root[data-panels="cards"] .select-face > select {
+  appearance: none;
+  -webkit-appearance: none;
+  box-sizing: border-box;
+  min-width: 0;
+  max-width: 100%;
+  height: 36px;
+  padding: 0 34px 0 14px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--control-fill);
+  color: var(--fg);
+  font-size: var(--text-body);
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+:root[data-panels="cards"] .select-face > select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:root[data-panels="cards"] .select-face > svg {
+  position: absolute;
+  right: 13px;
+  display: block;
+  pointer-events: none;
+  color: var(--accent);
+}
+
+:root[data-panels="cards"] :is(.select-box, .exe > select) {
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--field);
+}
+
+/* The way back stands at the top left on every page. */
+:root[data-panels="cards"] .round-back {
+  all: unset;
+  box-sizing: border-box;
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  color: var(--fg);
+  background: var(--glass-fill);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  box-shadow: var(--glass-shadow);
+  cursor: pointer;
+  transition: background-color var(--motion-fast) ease, opacity var(--motion-fast) ease;
+}
+:root[data-panels="cards"] .round-back:hover { background: var(--panel); }
+:root[data-panels="cards"] .round-back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

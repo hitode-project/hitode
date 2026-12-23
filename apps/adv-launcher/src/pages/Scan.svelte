@@ -116,7 +116,6 @@
     gap: 26px;
     background-image: linear-gradient(var(--control-fill), transparent 36%);
   }
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
   :global([data-panels="cards"]) .row { border-radius: 16px; }
   :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .col {

@@ -16,6 +16,12 @@
   --ease-enter: cubic-bezier(.2, .8, .2, 1);
   --ease-pop: cubic-bezier(.2, 1.5, .4, 1);
   --ease-bounce: cubic-bezier(.2, 1.9, .4, 1);
+  /* Shape and type of the shared controls. */
+  --radius-pill: 99px;
+  --radius-control: 14px;
+  --radius-inset: 18px;
+  --text-body: 13px;
+  --text-lead: 14px;
   --chart: var(--accent);
   color-scheme: light;
   --bg: #fafafa;
@@ -77,6 +83,8 @@
   --overview-width: 1152px;
   --section-gap: 22px;
   --control-fill: color-mix(in srgb, var(--accent) 10%, var(--panel));
+  --seg-track: var(--control-fill);
+  --seg-thumb: var(--panel);
   --glass-fill: color-mix(in srgb, var(--panel) 78%, transparent);
   --glass-blur: blur(12px) saturate(1.12);
   --toast-blur: blur(20px);
@@ -100,6 +108,7 @@
 }
 :root[data-material="raised"][data-theme="dark"] {
   --panel: #25262c;
+  --seg-thumb: color-mix(in srgb, var(--accent) 21%, var(--panel));
   --glass-fill: color-mix(in srgb, var(--panel) 74%, transparent);
   --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .1), 0 0 0 1px var(--line), 0 10px 24px -8px rgb(0 0 0 / .42);
 }

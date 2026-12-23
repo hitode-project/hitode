@@ -49,11 +49,11 @@
           <div class="rw">
             <span class="k">{t("安装位置")}</span>
             <span class="v mono" style="flex: 1 1 auto; min-width: 0; text-align: right">{flow.target ?? t("Hitode 的游戏文件夹")}</span>
-            {#if !device.touch}<button class="quiet sm" style="margin-right: -12px" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
+            {#if !device.touch}<button class="quiet sm" style="margin-right: var(--outdent, -12px)" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
           </div>
           <div class="rw discs-head">
             <span class="k">{t("光盘")}</span>
-            <button class="quiet sm" style="margin-right: -12px" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+            <button class="quiet sm" style="margin-right: var(--outdent, -12px)" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
               {flow.addingDisc ? t("正在读取光盘镜像…") : t("添加光盘…")}
             </button>
           </div>
@@ -66,7 +66,7 @@
                   <span class="disc-sub">{flow.discSummary(item)}</span>
                 </div>
                 {#if i > 0}
-                  <button class="quiet sm" style="margin-right: -12px" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                  <button class="quiet sm" style="margin-right: var(--outdent, -12px)" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
                 {/if}
               </div>
             {/each}

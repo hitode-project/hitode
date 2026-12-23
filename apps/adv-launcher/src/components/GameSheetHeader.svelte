@@ -2,6 +2,7 @@
   import type { Game } from "../lib/types";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { appearance } from "../lib/prefs.svelte";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -9,12 +10,17 @@
 </script>
 
 <header>
+  {#if appearance.cardPanels}
+    <button class="round-back" aria-label={t("返回")} onclick={() => nav.back()}><Icon name="chevron-left" size={20} /></button>
+  {/if}
   <div class="thumb"><Cover {game} style="width: 100%; border-radius: inherit" /></div>
   <div class="titles">
     <h1 id="{prefix}-title">{title}</h1>
     <div id="{prefix}-game" class="name" lang="ja">{game.title}</div>
   </div>
-  <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>
+  {#if !appearance.cardPanels}
+    <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>
+  {/if}
 </header>
 
 <style>
@@ -47,13 +53,4 @@
     border-radius: 14px;
     box-shadow: 0 0 0 3px var(--panel), var(--shadow);
   }
-  :global([data-panels="cards"]) .icon-btn {
-    flex: none;
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    background: var(--glass-fill);
-    box-shadow: var(--glass-shadow);
-  }
-  :global([data-panels="cards"]) .icon-btn:hover { background: var(--sel); }
 </style>

@@ -2,6 +2,7 @@ import { mount } from "svelte";
 import "./themes.css";
 import "./app.css";
 import "./subpages.css";
+import "./controls.css";
 import "./covers.css";
 import App from "./App.svelte";
 import { preview } from "./lib/bridge";

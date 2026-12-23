@@ -104,18 +104,18 @@
           <div class="row sm">
             <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
             <span class="disc ellipsis">{disc}</span>
-            <button class="quiet" style="margin-right: -12px" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
+            <button class="quiet" style="margin-right: var(--outdent, -12px)" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
           </div>
         {/each}
         <div class="row sm">
-          <button class="quiet" style="margin-left: -12px" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
         </div>
         <div class="row">
           <span class="t">{t("运行其他文件")}</span>
           {#if form.otherRunHint}
             <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
           {/if}
-          <button class="quiet" style="margin-right: -12px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+          <button class="quiet" style="margin-right: var(--outdent, -12px)" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
             {t("打开…")}
           </button>
         </div>

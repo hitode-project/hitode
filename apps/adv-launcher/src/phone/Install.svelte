@@ -15,11 +15,11 @@
 </script>
 
 <PhoneImportPage>
-  <PhoneImportHeader label={t("取消安装")} onclose={() => nav.back()} />
+  <PhoneImportHeader label={t("取消安装")} title={t("从光盘安装")} onclose={() => nav.back()} />
   <main class="scroll body fade">
     {#if flow.step === "识别"}
       <div>
-        <h1>{t("从光盘安装")}</h1>
+        <h1 class="phone-h1">{t("从光盘安装")}</h1>
         <div class="mono ell" style="margin-top: 6px">{flow.disc}</div>
       </div>
       <section class="card" aria-label={t("识别结果")}>
@@ -47,7 +47,7 @@
         </div>
         <div class="rw discs-head">
           <span class="k">{t("光盘")}</span>
-          <button class="quiet" style="margin-right: -12px; flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+          <button class="quiet" style="margin-right: var(--outdent, -12px); flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
             {flow.addingDisc ? t("正在读取…") : t("添加…")}
           </button>
         </div>
@@ -60,7 +60,7 @@
                 <span class="ell disc-sub">{flow.discSummary(item)}</span>
               </div>
               {#if i > 0}
-                <button class="quiet" style="margin-right: -12px; flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                <button class="quiet" style="margin-right: var(--outdent, -12px); flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
               {/if}
             </div>
           {/each}

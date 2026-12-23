@@ -31,15 +31,12 @@
 </div>
 
 <style>
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
+  /* controls.css draws the card styles. */
   :global([data-panels="cards"]) .seg {
-    padding: 4px;
-    background: var(--control-fill);
     max-width: 100%;
     box-sizing: border-box;
     flex-wrap: wrap;
   }
-  :global([data-panels="cards"]) button.on::before { box-shadow: 0 2px 6px var(--line); }
   :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
     --seg-on: #ffffff;

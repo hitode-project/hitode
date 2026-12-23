@@ -68,10 +68,13 @@
       {#if !tuning.no_row_batching}
         <label class="row">
           {t("辅助线程数")}
-          <select value={tuning.row_workers ?? ""} onchange={(e) => change("row_workers", e.currentTarget.value === "" ? null : Number(e.currentTarget.value))}>
-            <option value="">{t("自动")}</option>
-            {#each Array(65) as _, n}<option value={n}>{n}</option>{/each}
-          </select>
+          <span class="select-face">
+            <select value={tuning.row_workers ?? ""} onchange={(e) => change("row_workers", e.currentTarget.value === "" ? null : Number(e.currentTarget.value))}>
+              <option value="">{t("自动")}</option>
+              {#each Array(65) as _, n}<option value={n}>{n}</option>{/each}
+            </select>
+            <Icon name="chevron-down" size={12} stroke={1.6} />
+          </span>
         </label>
       {/if}
     </section>

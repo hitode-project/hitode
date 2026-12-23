@@ -15,6 +15,7 @@
   import CoverEditor from "./CoverEditor.svelte";
   import Vndb from "./Vndb.svelte";
   import Icon from "./Icon.svelte";
+  import { segGlide } from "../lib/seg-glide";
 
   const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
   let query = $state(""),
@@ -138,9 +139,9 @@
   </div>
   <div class="quality">
     <strong>{t("封面质量")}</strong>
-    <div role="group" aria-label={t("封面质量")}>
+    <div class="seg" role="group" aria-label={t("封面质量")} {@attach segGlide}>
       {#each qualities as [value, label]}
-        <button aria-pressed={prefs.coverQuality === value} disabled={running}
+        <button class:on={prefs.coverQuality === value} aria-pressed={prefs.coverQuality === value} disabled={running}
           onclick={() => setPref("coverQuality", value)}>{t(label)}</button>
       {/each}
     </div>
@@ -289,6 +290,17 @@
   .quality button[aria-pressed="true"] {
     background: var(--accent-fill);
     color: var(--on-accent);
+  }
+  /* controls.css slides a thumb under the choice instead. */
+  :global([data-panels="cards"]) .seg { isolation: isolate; gap: 2px; }
+  :global([data-panels="cards"]) .seg button { position: relative; box-sizing: border-box; flex: none; padding: 0 12px; height: 32px; white-space: nowrap; }
+  :global([data-panels="cards"]) .quality .seg button.on { background: none; }
+  :global([data-panels="cards"]) .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
   }
   .quality button:focus-visible { outline: 2px solid var(--accent); }
   .bar .field:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }

@@ -305,7 +305,7 @@
         {:else}
           <div class="row">
             <span class="lbl">{t("写入模式")}</span>
-            <div class="mode-seg" {@attach segGlide}>
+            <div class="seg mode-seg" {@attach segGlide}>
               <button class="seg-btn" class:on={mode === "replace"} onclick={() => (mode = "replace")}>{t("替换目录内存档")}</button>
               <button class="seg-btn" class:on={mode === "merge"} onclick={() => (mode = "merge")}>{t("合并写入")}</button>
             </div>

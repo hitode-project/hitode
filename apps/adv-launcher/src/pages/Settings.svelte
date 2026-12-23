@@ -145,7 +145,7 @@
           </div>
         {/each}
         <div class="row">
-          <button class="quiet" style="margin-left: -12px" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
         </div>
       </section>
     {/if}

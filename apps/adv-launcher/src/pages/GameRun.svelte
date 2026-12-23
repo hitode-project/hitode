@@ -378,7 +378,7 @@
     background: var(--pop);
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.08);
   }
-  :global(:root[data-theme="dark"]) .sheet {
+  :global(:root[data-theme="dark"][data-panels="plain"]) .sheet {
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }

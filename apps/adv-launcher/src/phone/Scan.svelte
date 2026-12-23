@@ -31,11 +31,11 @@
 
 <PhoneImportPage>
   <div class="base" inert={sheetOpen}>
-    <PhoneImportHeader label={t("取消")} onclose={() => nav.back()} />
+    <PhoneImportHeader label={t("取消")} title={t("添加文件夹")} onclose={() => nav.back()} />
 
     <main class="scroll body">
       <div>
-        <h1>{t("添加文件夹")}</h1>
+        <h1 class="phone-h1">{t("添加文件夹")}</h1>
         {#if !sheetOpen}<div class="mono" style="margin-top: 6px">{scan.root}</div>{/if}
       </div>
 
@@ -146,7 +146,6 @@
     padding: 16px;
   }
   :global([data-panels="cards"]) .body { gap: 18px; }
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
   :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .body {
     flex: 1 1 0;
