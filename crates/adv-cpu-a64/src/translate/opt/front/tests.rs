@@ -1177,6 +1177,20 @@ fn loop_heads_take_unobserved_flags_from_entry() {
     }
     assert!(splits > 0);
 
+    // A shift by a constant writes ZF, so the first test reads nothing old.
+    let shifted = assemble(|a| {
+        let mut skip = a.create_label();
+        row(a, |a| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.shr(edx, 24).unwrap();
+            a.jz(skip).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut skip).unwrap();
+        })
+    });
+    differential(&shifted, &initial(), |_| {});
+
     // ADC reads the carry the previous iteration's ADD wrote.
     let carried = assemble(|a| {
         row(a, |a| {

@@ -116,6 +116,7 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   if (!motion) return;
   const options = { duration, easing: EASE, id: REFLOW };
   // Read phase: measure all visible cards and origins before any style or animation writes.
+  let coverRadius = -1;
   const moves: {
     card: HTMLElement;
     dx: number;
@@ -125,6 +126,7 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     resized: boolean;
     scaleX: number;
     scaleY: number;
+    radius: number;
     foot: number;
     setOrigin: boolean;
   }[] = [];
@@ -143,21 +145,40 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     const resized = Math.abs(scaleX - 1) > 0.002 || Math.abs(scaleY - 1) > 0.002;
     if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5 && !resized) continue;
     let setOrigin = false;
+    let radius = 0;
     if (resized && cover) {
       const inline = cover.style.transformOrigin;
       if (inline !== "0 0" && inline !== "0px 0px") {
-        setOrigin = getComputedStyle(cover).transformOrigin !== "0px 0px";
+        const computed = getComputedStyle(cover);
+        setOrigin = computed.transformOrigin !== "0px 0px";
+        if (coverRadius < 0) coverRadius = parseFloat(computed.borderTopLeftRadius) || 0;
+      } else if (coverRadius < 0) {
+        coverRadius = parseFloat(getComputedStyle(cover).borderTopLeftRadius) || 0;
       }
+      radius = coverRadius;
     }
-    moves.push({ card, dx, dy, cover, captions, resized, scaleX, scaleY, foot: art.height - target.height, setOrigin });
+    moves.push({ card, dx, dy, cover, captions, resized, scaleX, scaleY, radius, foot: art.height - target.height, setOrigin });
   }
   // Write phase: apply transformOrigin and start animations.
-  for (const { card, dx, dy, cover, captions, resized, scaleX, scaleY, foot, setOrigin } of moves) {
+  for (const { card, dx, dy, cover, captions, resized, scaleX, scaleY, radius, foot, setOrigin } of moves) {
     card.animate([{ transform: `translate3d(${dx}px, ${dy}px, 0)` }, { transform: "none" }], options);
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
     if (setOrigin) cover.style.transformOrigin = "0 0";
-    cover.animate([{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "none" }], options);
+    // Compose additively so lifted selected cards keep their resting transform with zero end snap.
+    cover.animate(
+      [{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "scale(1, 1)" }],
+      { ...options, composite: "add" },
+    );
+    if (radius > 0) {
+      cover.animate(
+        [
+          { borderRadius: `${radius / scaleX}px / ${radius / scaleY}px` },
+          { borderRadius: `${radius}px` },
+        ],
+        options,
+      );
+    }
     for (const caption of captions) caption.animate([{ transform: `translate3d(0, ${foot}px, 0)` }, { transform: "none" }], options);
   }
 }

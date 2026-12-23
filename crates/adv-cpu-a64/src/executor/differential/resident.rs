@@ -4495,6 +4495,85 @@ fn vector_dword_projections_keep_their_lanes_and_zero_extension() {
     assert!(counts[4..13].iter().all(|&n| n > 0), "{counts:?}");
 }
 
+/// Loops whose first flags come from an operation that keeps some of the last
+/// iteration's.
+// spec: A64-FLAG-3, A64-OPT-6
+#[test]
+fn loops_that_start_with_a_shift_keep_exact_flags() {
+    type Start = (&'static str, fn(&mut CodeAssembler));
+    const STARTS: [Start; 9] = [
+        ("shr 1", |a| a.shr(eax, 1).unwrap()),
+        ("shr 24", |a| a.shr(eax, 24).unwrap()),
+        ("shl 1", |a| a.shl(eax, 1).unwrap()),
+        ("shl 31", |a| a.shl(eax, 31).unwrap()),
+        ("sar 7", |a| a.sar(eax, 7).unwrap()),
+        ("shr al, 8", |a| a.shr(al, 8).unwrap()),
+        ("shl ax, 20", |a| a.shl(ax, 20).unwrap()),
+        ("shr al, 9", |a| a.shr(al, 9).unwrap()),
+        ("sahf", |a| a.sahf().unwrap()),
+    ];
+    let mut faults = 0;
+    for (name, start) in STARTS {
+        // The latch leaves OF and AF of the last `add`, or writes them.
+        for writes in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                let mut skip = a.create_label();
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                start(a);
+                a.jz(skip).unwrap();
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.set_label(&mut skip).unwrap();
+                if writes {
+                    a.add(esi, 4).unwrap();
+                    a.add(edi, 4).unwrap();
+                    latch(a, head);
+                } else {
+                    a.lea(esi, dword_ptr(esi + 4)).unwrap();
+                    a.lea(edi, dword_ptr(edi + 4)).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.mov(eax, dword_ptr(esi)).unwrap();
+                    a.and(ah, 0xbf).unwrap();
+                    a.add(ebx, dword_ptr(esi)).unwrap();
+                    a.sahf().unwrap();
+                    a.jnz(head).unwrap();
+                }
+            });
+            let cpu = initial(150);
+            let context = format!("{name}, latch writes {writes}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(41)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu.clone()), "{}", trial.context);
+            for fuel in [37, 1, 2, 3, 5, 7, 11, 100, 401] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A store that faults sees what the last iteration left.
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            for stored in 1..12 {
+                let mut cpu = cpu.clone();
+                cpu.regs[7] = boundary - 4 * stored;
+                let context = format!("{name}, latch writes {writes}, fault after {stored}");
+                let extra = [(SPECIAL, HOST_PAGE)];
+                let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                    m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                    m.protect(boundary, HOST_PAGE, READ).unwrap();
+                    m.write(DATA, &vector_data(41)).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+                assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+                // Some of these never store, and a budget may end anywhere.
+                if matches!(outcome, RunOutcome::WriteFault { .. }) {
+                    faults += 1;
+                    trial.same_state();
+                }
+            }
+        }
+    }
+    assert!(faults > 100, "{faults}");
+}
+
 /// A pixel of so many bytes that a strip of so many lanes copies unless its
 /// key test skips it.
 type Keyed = (&'static str, u32, u8, fn(&mut CodeAssembler, CodeLabel));
@@ -4651,10 +4730,9 @@ const TESTED: [Keyed; 14] = [
     ("clear, opaque or blended", 4, 4, |a, skip| {
         let mut blend = a.create_label();
         a.mov(eax, dword_ptr(esi)).unwrap();
-        a.cmp(eax, 0x0100_0000).unwrap();
-        a.jb(skip).unwrap();
         a.mov(edx, eax).unwrap();
         a.shr(edx, 24).unwrap();
+        a.jz(skip).unwrap();
         a.cmp(edx, 255).unwrap();
         a.jne(blend).unwrap();
         a.mov(dword_ptr(edi), eax).unwrap();
@@ -4878,8 +4956,719 @@ fn vector_keyed_copies_store_only_the_lanes_that_store() {
     }
 }
 
+/// Registers that add up something of each pixel.
+const SUMS: [Keyed; 43] = [
+    ("sum of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("sum of dwords", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("byte checksum", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("word checksum", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+    }),
+    ("difference of dwords", 4, 4, |a, _| {
+        a.sub(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("difference of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.sub(edx, eax).unwrap();
+    }),
+    ("exclusive or of dwords", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("exclusive or of words", 2, 8, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("exclusive or of byte registers", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+    }),
+    ("sum past a byte", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.lea(edx, dword_ptr(edx + eax * 2 + 1)).unwrap();
+    }),
+    ("sum and difference", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.sub(edx, ebx).unwrap();
+    }),
+    ("count of keys", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.inc(edx).unwrap();
+    }),
+    ("count down of others", 2, 8, |a, skip| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.cmp(ax, bx).unwrap();
+        a.je(skip).unwrap();
+        a.dec(edx).unwrap();
+    }),
+    ("three less for each key", 1, 16, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.add(edx, -3).unwrap();
+    }),
+    ("count of stored pixels", 4, 4, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(skip).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two sums of a choice", 4, 4, |a, skip| {
+        let mut other = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.je(other).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, 3).unwrap();
+        a.jmp(skip).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("stored byte totals", 1, 16, |a, _| {
+        a.add(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored word totals", 2, 8, |a, _| {
+        a.add(dx, word_ptr(esi)).unwrap();
+        a.mov(word_ptr(edi), dx).unwrap();
+    }),
+    ("stored dword totals", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("stored byte differences", 1, 16, |a, _| {
+        a.sub(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("stored chain of exclusive or", 1, 16, |a, _| {
+        a.xor(dl, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+    }),
+    ("total stored before the addition", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("stored counter", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.add(edx, 7).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("sum of sums", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("hash of bytes", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 31).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash with a shift", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebx, edx).unwrap();
+        a.shl(ebx, 5).unwrap();
+        a.add(edx, ebx).unwrap();
+        a.add(edx, eax).unwrap();
+    }),
+    ("hash that adds first", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(edx, 77).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.sub(edx, 5).unwrap();
+    }),
+    ("hash of words in a word", 2, 8, |a, _| {
+        a.mov(ax, dx).unwrap();
+        a.shl(ax, 4).unwrap();
+        a.sub(ax, dx).unwrap();
+        a.add(ax, word_ptr(esi)).unwrap();
+        a.mov(dx, ax).unwrap();
+    }),
+    ("rotating checksum", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(edx, 5).unwrap();
+        a.xor(edx, eax).unwrap();
+    }),
+    ("checksum that rotates last", 4, 4, |a, _| {
+        a.xor(edx, dword_ptr(esi)).unwrap();
+        a.xor(edx, 0x1234_5678).unwrap();
+        a.ror(edx, 7).unwrap();
+    }),
+    ("congruential key", 1, 4, |a, _| {
+        a.imul_3(edx, edx, 0x343fd).unwrap();
+        a.add(edx, 0x0026_9ec3).unwrap();
+        a.mov(eax, edx).unwrap();
+        a.shr(eax, 16).unwrap();
+        a.xor(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("congruential key used first", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0019_660d).unwrap();
+        a.add(edx, 0x3c6e_f35f).unwrap();
+    }),
+    ("key that only multiplies", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.imul_3(edx, edx, 0x0001_0dcd).unwrap();
+    }),
+    ("rotating key", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.rol(edx, 3).unwrap();
+    }),
+    ("rotating key with a constant", 4, 4, |a, _| {
+        a.ror(edx, 11).unwrap();
+        a.xor(edx, 0x5bd1_e995).unwrap();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("key that takes in the text", 4, 4, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.add(edx, eax).unwrap();
+        a.xor(eax, edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("byte key", 1, 16, |a, _| {
+        a.mov(al, dl).unwrap();
+        a.shl(al, 2).unwrap();
+        a.add(dl, al).unwrap();
+        a.add(dl, 0x35).unwrap();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, dl).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two sums over each other", 1, 16, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("wide sum of dwords", 4, 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.adc(ebp, 0).unwrap();
+    }),
+    ("wide sum of bytes", 1, 4, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.adc(ebp, 7).unwrap();
+    }),
+    ("wide difference of dwords", 4, 4, |a, _| {
+        a.sub(edx, dword_ptr(esi)).unwrap();
+        a.sbb(ebp, 0).unwrap();
+    }),
+    ("sum and last of the stored pixels", 1, 16, |a, skip| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.je(skip).unwrap();
+        a.add(dl, al).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_leave_every_bit_exact() {
+    for keyed in SUMS {
+        let (name, width, lanes, _) = keyed;
+        let data = vector_data(0x5d).into_iter().zip(keyed_data(keyed));
+        // Runs of keys between bytes that reach every bit.
+        let data = data
+            .enumerate()
+            .map(|(n, (any, pixel))| if n / 48 % 3 == 0 { pixel } else { any })
+            .collect::<Vec<_>>();
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for (count, fuel) in [(1000 / width, 0), (1000 / width + 1, 333), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = 0xffff_fff0;
+                if down {
+                    cpu.regs[6] += (count - 1) * width;
+                    cpu.regs[7] += (count - 1) * width;
+                }
+                let context = format!("{name}, down {down} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, lanes);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Pixels that add to one stored earlier: the bytes from one iteration to the
+/// next, and an iteration that moves up or down.
+type Echoed = (&'static str, u32, fn(&mut CodeAssembler, i32));
+const ECHOES: [Echoed; 15] = [
+    ("bytes one apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes two apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes three apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 3 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes four apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 4 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes eight apart", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 8 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("exclusive or of bytes", 1, |a, sign| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.xor(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("words", 2, |a, sign| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.movzx(edx, word_ptr(edi - 2 * sign)).unwrap();
+        a.add(eax, edx).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("words three apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(ax, word_ptr(edi - 6 * sign)).unwrap();
+        a.mov(word_ptr(edi), ax).unwrap();
+    }),
+    ("dwords", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.sub(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("dwords two apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, dword_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("a counter in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("two counters in memory", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 8 * sign)).unwrap();
+        a.add(eax, 5).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("in place", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(byte_ptr(edi), al).unwrap();
+    }),
+    ("three columns", 3, |a, sign| {
+        for at in 0..3 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 3 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("four columns", 4, |a, sign| {
+        for at in 0..4 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+];
+
+/// The same with what a strip cannot add up. These stay exact in any form.
+const NOT_SUMS: [Echoed; 5] = [
+    ("average", 1, |a, sign| {
+        a.movzx(eax, byte_ptr(edi - sign)).unwrap();
+        a.shr(eax, 1).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("sum of the last two", 1, |a, sign| {
+        a.mov(al, byte_ptr(edi - sign)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("two columns of two pixels", 2, |a, sign| {
+        for at in 0..2 {
+            a.mov(al, byte_ptr(esi + at)).unwrap();
+            a.add(al, byte_ptr(edi + at - 4 * sign)).unwrap();
+            a.mov(byte_ptr(edi + at), al).unwrap();
+        }
+    }),
+    ("only some stores", 1, |a, sign| {
+        let mut skip = a.create_label();
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.test(al, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.add(al, byte_ptr(edi - sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.nop().unwrap();
+    }),
+    ("bytes of a dword", 4, |a, sign| {
+        a.mov(eax, dword_ptr(edi - 4 * sign)).unwrap();
+        a.add(al, byte_ptr(esi)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (at, (name, step, body)) in ECHOES.into_iter().chain(NOT_SUMS).enumerate() {
+        let sums = at < ECHOES.len();
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign * step as i32).unwrap();
+                latch(a, head);
+            });
+            let whole = 960 / step;
+            for (count, fuel) in [(whole, 0), (whole + 1, 333), (whole - 5, 77), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                cpu.regs[7] += 64;
+                if sign < 0 {
+                    cpu.regs[6] += (count - 1) * step;
+                    cpu.regs[7] += (count - 1) * step;
+                }
+                let context = format!("{name}, sign {sign} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                let compiled =
+                    crate::jit_map::collect_vectorized(|| assert!(trial.try_install_at(cpu)));
+                assert!(!sums || !compiled.is_empty(), "{}", trial.context);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(
+                    !sums || count == 3 || counts[3] > 0,
+                    "{}: {counts:?}",
+                    trial.context
+                );
+            }
+        }
+    }
+}
+
+/// The same with a source of wider elements, whose size comes first.
+const NARROWED: [Echoed; 3] = [
+    ("bytes of words two apart", 2, |a, sign| {
+        a.mov(ax, word_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 2 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("bytes of dwords six apart", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi - 6 * sign)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+    }),
+    ("a second store in between", 4, |a, sign| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(al, byte_ptr(edi)).unwrap();
+        a.mov(byte_ptr(edi + 8 * sign), al).unwrap();
+        a.mov(byte_ptr(edi + sign), 1).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_through_narrower_memory_match_the_interpreter() {
+    let data = vector_data(0x77);
+    for (name, step, body) in NARROWED {
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                a.add(edi, sign).unwrap();
+                latch(a, head);
+            });
+            let count = 200;
+            let mut cpu = keyed_state(count);
+            cpu.regs[7] += 64;
+            if sign < 0 {
+                cpu.regs[6] += (count - 1) * step;
+                cpu.regs[7] += count - 1;
+            }
+            let context = format!("{name}, sign {sign}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &data).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+            trial.same_state();
+        }
+    }
+}
+
+/// Registers that add multiples of each other and of what a loop only reads.
+const DOTS: [Echoed; 14] = [
+    ("two sums of a byte", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("two sums of sixteen bytes", 16, |a, _| {
+        for at in 0..16 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.add(ebp, edx).unwrap();
+        }
+    }),
+    ("two sums of four bytes", 4, |a, _| {
+        for at in 0..4 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.add(ebp, edx).unwrap();
+        }
+    }),
+    ("two sums of words", 2, |a, _| {
+        a.movzx(eax, word_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.add(ebp, edx).unwrap();
+    }),
+    ("two sums of dwords", 4, |a, _| {
+        a.add(edx, dword_ptr(esi)).unwrap();
+        a.add(ebp, edx).unwrap();
+        a.add(ebp, 9).unwrap();
+    }),
+    ("sum of eight bytes", 8, |a, _| {
+        for at in 0..8 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("difference of eight bytes", 8, |a, _| {
+        for at in 0..8 {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.sub(edx, eax).unwrap();
+        }
+    }),
+    ("hash of a byte", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.imul_3(edx, edx, 31).unwrap();
+        a.lea(edx, dword_ptr(edx + eax + 3)).unwrap();
+    }),
+    ("hash of two words", 4, |a, _| {
+        for at in [0, 2] {
+            a.movzx(eax, word_ptr(esi + at)).unwrap();
+            a.imul_3(edx, edx, 0x0101_0193).unwrap();
+            a.sub(edx, eax).unwrap();
+        }
+    }),
+    ("hash of dwords", 4, |a, _| {
+        a.imul_3(edx, edx, 0x0101_0193).unwrap();
+        a.add(edx, dword_ptr(esi)).unwrap();
+    }),
+    ("large weights", 4, |a, _| {
+        for (at, times) in [(0, 0x80), (1, 0x7f), (2, 0), (3, 1)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("weights too large for a pair", 4, |a, _| {
+        for (at, times) in [(0, 0xff), (1, 0x81), (2, 0xf0), (3, 3)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("weights past a byte", 4, |a, _| {
+        for (at, times) in [(0, 0x81), (1, 0xff), (2, 0x100), (3, 3)] {
+            a.movzx(eax, byte_ptr(esi + at)).unwrap();
+            a.imul_3(eax, eax, times).unwrap();
+            a.add(edx, eax).unwrap();
+        }
+    }),
+    ("three sums", 1, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(edx, eax).unwrap();
+        a.lea(ebp, dword_ptr(ebp + edx * 2)).unwrap();
+        a.sub(ebx, ebp).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_of_products_leave_every_bit_exact() {
+    let mut data = vector_data(0x99);
+    data[64..160].fill(0xff);
+    for (name, step, body) in DOTS {
+        for sign in [1, -1] {
+            let image = Image::loop_body(|a, head, _| {
+                body(a, sign);
+                a.add(esi, sign * step as i32).unwrap();
+                latch(a, head);
+            });
+            let whole = 960 / step;
+            for (count, fuel) in [(whole, 0), (whole + 1, 333), (whole - 5, 77), (3, 0)] {
+                let mut cpu = keyed_state(count);
+                if sign < 0 {
+                    cpu.regs[6] += (count - 1) * step;
+                }
+                let context = format!("{name}, sign {sign} count {count}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                trial.live.native.as_mut().unwrap().count_resident_entries = true;
+                vector_install(&mut trial, cpu, 16 / step as u8);
+                trial.compare(fuel);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+                let counts = trial.live.native.as_ref().unwrap().span_counts(image.head);
+                assert!(count == 3 || counts[3] > 0, "{}: {counts:?}", trial.context);
+            }
+        }
+    }
+}
+
+/// Sums whose parts do not simply add up. These stay exact in any form.
+const INEXACT: [Keyed; 7] = [
+    ("scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.shl(edx, 1).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edx, 0x4000_0001).unwrap();
+    }),
+    ("only scaled between rotations", 4, 0, |a, _| {
+        a.rol(edx, 1).unwrap();
+        a.imul_3(edx, edx, 3).unwrap();
+        a.ror(edx, 1).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+    }),
+    ("a bit set between rotations", 1, 0, |a, skip| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.cmp(al, bl).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 8).unwrap();
+        a.xor(edx, 1).unwrap();
+        a.rol(edx, 8).unwrap();
+    }),
+    ("an addition between rotations", 4, 0, |a, skip| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.cmp(eax, ebx).unwrap();
+        a.jne(skip).unwrap();
+        a.ror(edx, 16).unwrap();
+        a.add(edx, eax).unwrap();
+        a.rol(edx, 16).unwrap();
+    }),
+    ("both of two byte totals", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of two narrow sums", 4, 0, |a, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(ebp, dword_ptr(eax + 0x71)).unwrap();
+        a.add(eax, 0x92).unwrap();
+        a.and(eax, 0xff).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+    ("both of a byte and a narrow total", 4, 0, |a, _| {
+        a.add(dl, 0x71).unwrap();
+        a.add(bl, 0x92).unwrap();
+        a.movzx(eax, dl).unwrap();
+        a.movzx(ebp, bl).unwrap();
+        a.and(ebp, 0x7f).unwrap();
+        a.and(eax, ebp).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+    }),
+];
+
+// spec: A64-OPT-10
+#[test]
+fn vector_sums_of_mixed_steps_match_the_interpreter() {
+    for keyed in INEXACT {
+        let data = keyed_data(keyed);
+        for down in [false, true] {
+            let image = keyed_image(keyed, down);
+            for seed in [0x4000_0000, 0xffff_fff0, 0x1234_56ff] {
+                let count = 1000 / keyed.1;
+                let mut cpu = keyed_state(count);
+                cpu.regs[2] = seed;
+                if down {
+                    cpu.regs[6] += (count - 1) * keyed.1;
+                    cpu.regs[7] += (count - 1) * keyed.1;
+                }
+                let context = format!("{}, down {down} seed {seed:x}", keyed.0);
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    m.write(DATA, &data).unwrap();
+                });
+                assert!(trial.try_install_at(cpu), "{}", trial.context);
+                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
+fn vector_plans_stay_small_for_shared_operands() {
+    // Each step asks for its operand under two masks.
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        for bit in 0..26 {
+            a.mov(ebx, eax).unwrap();
+            a.and(ebx, !(1 << bit)).unwrap();
+            a.xor(eax, ebx).unwrap();
+        }
+        a.add(edx, eax).unwrap();
+        a.add(esi, 4).unwrap();
+        latch(a, head);
+    });
+    let cpu = keyed_state(200);
+    let mut trial = Trial::new(&image, &cpu, "shared operands", &[], |m| {
+        m.write(DATA, &vector_data(0x31)).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+}
+
 /// Loops that may stay scalar, but must not batch into something else.
-const HAZARDS: [Keyed; 7] = [
+const HAZARDS: [Keyed; 8] = [
     ("a read between stores of every pixel", 4, 0, |a, skip| {
         a.mov(dword_ptr(edi), ebx).unwrap();
         a.mov(eax, dword_ptr(esi)).unwrap();
@@ -4895,6 +5684,21 @@ const HAZARDS: [Keyed; 7] = [
         a.cmp(eax, ebx).unwrap();
         a.je(skip).unwrap();
         a.mov(dword_ptr(edi + 2048), ebp).unwrap();
+    }),
+    ("a register exchanged many times", 1, 0, |a, _| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(ebp, eax).unwrap();
+        a.mov(ebx, eax).unwrap();
+        for bit in 0..10 {
+            let mut next = a.create_label();
+            a.cmp(eax, bit * 25 + 3).unwrap();
+            a.jb(next).unwrap();
+            a.mov(ebx, ebp).unwrap();
+            a.mov(ebp, edx).unwrap();
+            a.mov(edx, ebx).unwrap();
+            a.set_label(&mut next).unwrap();
+        }
+        a.mov(byte_ptr(edi), al).unwrap();
     }),
     ("a wide register that only a store sets", 4, 0, |a, skip| {
         a.mov(eax, dword_ptr(esi)).unwrap();
@@ -4966,7 +5770,7 @@ fn vector_keyed_hazards_match_the_interpreter() {
                     m.write(DATA, &data).unwrap();
                 });
                 assert!(trial.try_install_at(cpu), "{}", trial.context);
-                assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+                assert_eq!(trial.compare(100_000).0, RunOutcome::ReachedStop);
                 trial.same_state();
             }
         }
@@ -5127,14 +5931,7 @@ fn vector_recognition_visits_shared_values_once() {
 // spec: A64-OPT-10
 #[test]
 fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
-    let declined: [Keyed; 5] = [
-        ("a count of the stored pixels", 4, 0, |a, skip| {
-            a.mov(eax, dword_ptr(esi)).unwrap();
-            a.cmp(eax, ebx).unwrap();
-            a.je(skip).unwrap();
-            a.inc(edx).unwrap();
-            a.mov(dword_ptr(edi), eax).unwrap();
-        }),
+    let declined: [Keyed; 10] = [
         ("a read of what one of two stores wrote", 4, 0, |a, skip| {
             let mut other = a.create_label();
             let mut read = a.create_label();
@@ -5170,6 +5967,42 @@ fn vector_keyed_copies_decline_what_a_strip_cannot_store() {
             a.mov(dword_ptr(edi), ebx).unwrap();
             a.set_label(&mut over).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
+        }),
+        ("a hash of some pixels", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a hash that adds some pixels", 4, 0, |a, _| {
+            let mut other = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(other).unwrap();
+            a.add(edx, eax).unwrap();
+            a.set_label(&mut other).unwrap();
+            a.imul_3(edx, edx, 31).unwrap();
+        }),
+        ("a sum that turns", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.rol(edx, 1).unwrap();
+        }),
+        ("a sum under exclusive or", 4, 0, |a, _| {
+            a.add(edx, dword_ptr(esi)).unwrap();
+            a.xor(edx, dword_ptr(esi + 4)).unwrap();
+        }),
+        ("a sum of its own value", 4, 0, |a, _| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.and(eax, edx).unwrap();
+            a.add(edx, eax).unwrap();
+        }),
+        ("a sum that starts over", 4, 0, |a, skip| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.add(edx, eax).unwrap();
+            a.cmp(eax, ebx).unwrap();
+            a.jne(skip).unwrap();
+            a.xor(edx, edx).unwrap();
         }),
         ("one cell for every pixel", 4, 0, |a, skip| {
             a.mov(eax, dword_ptr(esi)).unwrap();
@@ -5260,6 +6093,7 @@ fn vector_signed_bound_in_a_frame_cell() {
 fn vector_declines_a_loop_carried_reduction() {
     let image = Image::loop_body(|a, head, _| {
         a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.rol(ebx, 5).unwrap();
         a.add(ebx, eax).unwrap();
         a.mov(byte_ptr(edi), bl).unwrap();
         a.inc(esi).unwrap();

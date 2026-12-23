@@ -1,3 +1,4 @@
+import { flushSync } from "svelte";
 import { SvelteSet } from "svelte/reactivity";
 import { cardFor, columnChoices, columnsFor } from "./arrange";
 import { PinchLayout } from "./pinch-layout";
@@ -60,7 +61,7 @@ export class CardSize {
 
   get height(): string {
     const width = (this.width + this.gap) / this.columns - this.gap;
-    return this.width ? (width * 7) / 5 + "px" : "auto";
+    return this.width ? Math.round((width * 7) / 5) + "px" : "auto";
   }
 
   // Two 13px lines can fit roughly ten CJK characters at this width.
@@ -100,13 +101,16 @@ export class CardSize {
   pinch(scale: number, at: Point): void {
     const { grid, scroller } = this;
     if (!grid || !scroller || !grid.children.length) return;
-    this.#pinch ??= new PinchLayout(grid, scroller, this.columns, this.choices, (columns, point, clear) => {
+    this.#pinch ??= new PinchLayout(grid, scroller, this.columns, this.choices, (columns, anchorIndex, clear) => {
       this.#pinch = null;
-      // The cards already show `columns`: laying it out moves nothing.
-      void resize(grid, scroller, () => {
-        clear();
-        this.#apply(columns);
-      }, point);
+      const anchor = grid.children[anchorIndex] as HTMLElement | undefined;
+      const topBefore = anchor?.getBoundingClientRect().top ?? 0;
+      clear();
+      this.#apply(columns);
+      flushSync();
+      if (anchor) {
+        scroller.scrollTop += anchor.getBoundingClientRect().top - topBefore;
+      }
     });
     this.#pinch.pull(scale, at);
   }

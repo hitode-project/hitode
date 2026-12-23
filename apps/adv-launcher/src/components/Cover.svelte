@@ -214,6 +214,7 @@
     aspect-ratio: 5 / 7;
     border-radius: 6px;
     overflow: hidden;
+    isolation: isolate;
     contain: layout style paint;
     box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgba(0, 0, 0, 0.06);
     transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
@@ -245,6 +246,8 @@
     position: relative;
     width: 100%;
     height: 100%;
+    border-radius: inherit;
+    backface-visibility: hidden;
     object-fit: cover;
     object-position: center;
     pointer-events: none;
@@ -258,7 +261,11 @@
   .art {
     position: absolute;
     inset: 0;
+    backface-visibility: hidden;
     transition: filter 0.25s ease, transform 0.25s ease, opacity 0.2s ease;
+  }
+  .art:not(.blur) {
+    border-radius: inherit;
   }
   .art.placeholder::after {
     content: "";

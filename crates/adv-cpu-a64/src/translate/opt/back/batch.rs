@@ -11,10 +11,14 @@ use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
 use crate::encode::{
-    Arr, Shift, VMem, and, bfi, clz, cmp_imm, dup_high, fmov_d, fmov_from_v, orr, rbit, shiftv,
-    ubfx, vldr_reg, vshrn, vstr_reg, vumov,
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, dup_high, eor, fmov_d, fmov_from_v, fmov_to_v,
+    orr, rbit, rorv, shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg,
+    vumov,
 };
 use loops::vector::Work;
+
+/// An instruction on two registers, the second shifted.
+type Combine = fn(crate::encode::Size, Reg, Reg, Reg, Shift, u32) -> u32;
 
 pub(super) struct ClassPrice {
     pub work: Work,
@@ -198,6 +202,86 @@ impl BatchEmitter<'_, '_> {
         }
         self.emitter.copy(loc, Host::Register(out), Type::I32);
         self.asm().bind(next);
+    }
+
+    /// Multiplies the low `bits` of a register by a constant.
+    pub fn scale(&mut self, value: Value, bits: u32, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, bits, |size, rd, rn, rm, _, _| mul(size, rd, rn, rm));
+    }
+
+    pub fn add_constant(&mut self, value: Value, n: u32) {
+        self.emitter.imm(U, u64::from(n));
+        self.combine(value, 32, add);
+    }
+
+    /// Adds another register this many times.
+    pub fn add_multiple(&mut self, value: Value, other: Value, times: u32) {
+        let loc = self.emitter.locations[other.0 as usize];
+        let from = self.emitter.gp_at(loc, U);
+        if times.is_power_of_two() {
+            let shift = times.trailing_zeros();
+            self.asm().emit(lsl_imm(W, U, from, shift));
+        } else {
+            self.emitter.imm(X0, u64::from(times));
+            self.asm().emit(mul(W, U, from, X0));
+        }
+        self.combine(value, 32, add);
+    }
+
+    pub fn vector_constant(&mut self, dst: VReg, all: u128) {
+        self.emitter.imm(U, all as u64);
+        self.asm().emit(fmov_to_v(X, dst, U));
+        self.emitter.imm(U, (all >> 64) as u64);
+        self.asm().emit(vins_general(3, dst, 1, U));
+    }
+
+    /// Rotates a register to the right.
+    pub fn rotate(&mut self, value: Value, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, 32, |size, rd, rn, rm, _, _| rorv(size, rd, rn, rm));
+    }
+
+    /// Adds the sum of all lanes to the low `bits` of a register, or
+    /// subtracts it.
+    pub fn reduce_sum(&mut self, value: Value, bits: u32, from: VReg, arr: Arr, negated: bool) {
+        let sum = VReg::new(28);
+        self.asm()
+            .emit_all(&[uaddlv(arr, sum, from), fmov_from_v(W, U, sum)]);
+        self.combine(value, bits, if negated { sub } else { add });
+    }
+
+    /// Combines all lanes with the low `bits` of a register by exclusive or.
+    pub fn reduce_xor(&mut self, value: Value, bits: u32, from: VReg, arr: Arr) {
+        let half = VReg::new(28);
+        self.asm().emit_all(&[
+            vext(half, from, from, 8),
+            vlogic(Logic::Eor, false, half, half, from),
+            fmov_from_v(X, U, half),
+        ]);
+        let mut width = 64;
+        while width > arr.bits() {
+            width /= 2;
+            self.asm().emit(eor(X, U, U, U, Shift::Lsr, width));
+        }
+        if width < bits {
+            self.asm().emit(ubfx(W, U, U, 0, width));
+        }
+        self.combine(value, bits, eor);
+    }
+
+    /// Replaces the low `bits` of a register by `op` of them and `U`.
+    fn combine(&mut self, value: Value, bits: u32, op: Combine) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        self.emitter.gp_at(loc, out);
+        if bits == 32 {
+            self.asm().emit(op(W, out, out, U, Shift::Lsl, 0));
+        } else {
+            self.asm()
+                .emit_all(&[op(W, U, out, U, Shift::Lsl, 0), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
     }
 
     pub fn address(&mut self, addr: Address) -> Reg {

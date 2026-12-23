@@ -21,6 +21,20 @@ impl<T: Clone + PartialEq> Tree<T> {
         }
     }
 
+    /// Replaces each leaf, unless that fails for one of them.
+    pub fn graft<U: Clone + PartialEq>(
+        &self,
+        leaf: &impl Fn(&T) -> Option<Tree<U>>,
+    ) -> Option<Tree<U>> {
+        match self {
+            Self::Leaf(value) => leaf(value),
+            Self::Test(cond, sides) => {
+                let sides = [sides[0].graft(leaf)?, sides[1].graft(leaf)?];
+                Tree::test(*cond, sides.map(Some))
+            }
+        }
+    }
+
     /// Replaces each leaf, or drops it if no lane that matters takes it.
     pub fn map<U: Clone + PartialEq>(
         &self,
