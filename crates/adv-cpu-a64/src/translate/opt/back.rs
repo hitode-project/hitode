@@ -1108,22 +1108,24 @@ fn emit<'a>(
             }
             e.cur_block_idx = b;
             e.cur_inst_idx = i;
-            e.guest_eip = if let Op::Aligned { pc, .. } | Op::Expect { pc, .. } = op {
-                pc
-            } else if op.region_guard().is_some() {
-                data.insts[i + 1..]
-                    .iter()
-                    .take(2)
-                    .find_map(|&(_, next)| match next {
-                        Op::Store { pc, .. } => Some(pc),
-                        _ => None,
-                    })
-                    .expect("store guard precedes its store")
-            } else {
-                result
-                    .and_then(|value| func.cold_pcs.get(&value).copied())
-                    .unwrap_or(func.records[e.region.0 as usize].eip)
-            };
+            e.guest_eip =
+                if let Op::Aligned { pc, .. } | Op::Expect { pc, .. } | Op::Private { pc, .. } = op
+                {
+                    pc
+                } else if op.region_guard().is_some() {
+                    data.insts[i + 1..]
+                        .iter()
+                        .take(2)
+                        .find_map(|&(_, next)| match next {
+                            Op::Store { pc, .. } => Some(pc),
+                            _ => None,
+                        })
+                        .expect("store guard precedes its store")
+                } else {
+                    result
+                        .and_then(|value| func.cold_pcs.get(&value).copied())
+                        .unwrap_or(func.records[e.region.0 as usize].eip)
+                };
 
             // Fuse consecutive `Op::VecDeintLoad` for channels 0..channels into one `LD2`/`LD3`/`LD4`.
             if let Op::VecDeintLoad {
@@ -2652,8 +2654,25 @@ impl<'a> Emitter<'a> {
                 self.asm.emit(and_imm(W, T, address, 15));
                 self.asm.cbz(W, true, T, fail);
             }
+            Op::Private { addr, width, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Shared);
+                let address = self.gp(addr, T);
+                // An aligned operand stays in its page. NZCV may hold a flags
+                // value.
+                if width > 1 {
+                    self.asm.emit(and_imm(W, U, address, u64::from(width) - 1));
+                    self.asm.cbz(W, true, U, fail);
+                }
+                self.asm.emit_all(&[
+                    lsr_imm(W, T, address, 12),
+                    ldr(X, U, RT, runtime::ALIAS_CLASSES),
+                    ldr_narrow(Narrow::Byte, T, U, T),
+                ]);
+                let shared = adv_cpu_core::memory::SHARED.trailing_zeros();
+                self.asm.tbz(true, T, shared, fail);
+            }
             Op::Expect { value, bits, .. } => {
-                let fail = self.failure(self.region, ResidentCold::Target);
+                let fail = self.failure(self.region, ResidentCold::Unexpected);
                 let value = self.gp(value, T);
                 self.imm(U, bits.into());
                 self.asm.emit(eor(W, T, value, U, Lsl, 0));

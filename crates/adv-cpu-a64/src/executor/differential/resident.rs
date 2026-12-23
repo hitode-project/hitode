@@ -8242,7 +8242,7 @@ fn a_guarded_form_checks_again_before_its_next_slice() {
 
 /// One instruction each that a loop runs on what it loads.
 type Single = (&'static str, fn(&mut CodeAssembler));
-const SINGLES: [Single; 25] = [
+const SINGLES: [Single; 64] = [
     ("ror m32, imm", |a| a.ror(dword_ptr(ebx + 4), 3).unwrap()),
     ("rol m32, cl", |a| a.rol(dword_ptr(ebx + 4), cl).unwrap()),
     ("shl m32, imm", |a| a.shl(dword_ptr(ebx + 4), 1).unwrap()),
@@ -8268,6 +8268,74 @@ const SINGLES: [Single; 25] = [
     ("shld m32", |a| a.shld(dword_ptr(ebx + 4), eax, 5).unwrap()),
     ("mul r8", |a| a.mul(dl).unwrap()),
     ("imul m8", |a| a.imul(byte_ptr(ebx + 6)).unwrap()),
+    ("mul r16", |a| a.mul(dx).unwrap()),
+    ("imul m16", |a| a.imul(word_ptr(ebx + 6)).unwrap()),
+    ("imul r16, r16", |a| a.imul_2(ax, dx).unwrap()),
+    ("imul r16, m16, imm", |a| {
+        a.imul_3(dx, word_ptr(ebx + 4), -77).unwrap()
+    }),
+    ("rcl r32, 1", |a| a.rcl(eax, 1).unwrap()),
+    ("rcr r32, 1", |a| a.rcr(eax, 1).unwrap()),
+    ("rcl r32, imm", |a| a.rcl(edx, 5).unwrap()),
+    ("rcr r32, imm", |a| a.rcr(edx, 31).unwrap()),
+    ("rcr m32, 1", |a| a.rcr(dword_ptr(ebx + 4), 1).unwrap()),
+    ("rol r8, 1", |a| a.rol(al, 1).unwrap()),
+    ("ror r8, cl", |a| a.ror(ah, cl).unwrap()),
+    ("rol m16, cl", |a| a.rol(word_ptr(ebx + 4), cl).unwrap()),
+    ("ror r16, 8", |a| a.ror(dx, 8).unwrap()),
+    ("bsf r32", |a| a.bsf(edx, eax).unwrap()),
+    ("bsr m32", |a| a.bsr(edx, dword_ptr(ebx + 4)).unwrap()),
+    ("bsf r16", |a| a.bsf(dx, ax).unwrap()),
+    ("bsr r16", |a| a.bsr(ax, dx).unwrap()),
+    ("bsf of zero", |a| {
+        a.and(eax, 0x40).unwrap();
+        a.bsf(edx, eax).unwrap();
+    }),
+    ("bt r32, r32", |a| a.bt(eax, edx).unwrap()),
+    ("bts r32, r32", |a| a.bts(eax, edx).unwrap()),
+    ("btr r16, imm", |a| a.btr(ax, 9).unwrap()),
+    ("btc m32, imm", |a| a.btc(dword_ptr(ebx + 4), 17).unwrap()),
+    ("xadd r32", |a| a.xadd(eax, edx).unwrap()),
+    ("xadd m32", |a| a.xadd(dword_ptr(ebx + 4), edx).unwrap()),
+    ("xadd r8", |a| a.xadd(ah, al).unwrap()),
+    ("xadd itself", |a| a.xadd(edx, edx).unwrap()),
+    ("cmpxchg r32", |a| a.cmpxchg(edx, ebx).unwrap()),
+    ("cmpxchg m32", |a| {
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap()
+    }),
+    ("cmpxchg equal", |a| {
+        a.mov(eax, dword_ptr(ebx + 4)).unwrap();
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap();
+    }),
+    ("cmpxchg m8", |a| a.cmpxchg(byte_ptr(ebx + 4), dl).unwrap()),
+    ("cmpxchg eax", |a| a.cmpxchg(eax, edx).unwrap()),
+    ("clc", |a| a.clc().unwrap()),
+    ("stc", |a| a.stc().unwrap()),
+    ("cmc", |a| a.cmc().unwrap()),
+    ("lea r16", |a| {
+        a.lea(dx, dword_ptr(eax + edx * 2 + 5)).unwrap()
+    }),
+    ("div r8", |a| {
+        a.and(eax, 0x7ff).unwrap();
+        a.or(edx, 0x81).unwrap();
+        a.div(dl).unwrap();
+    }),
+    ("idiv r8", |a| {
+        a.movsx(eax, al).unwrap();
+        a.or(edx, 0x41).unwrap();
+        a.and(edx, 0x7f).unwrap();
+        a.idiv(dl).unwrap();
+    }),
+    ("div m16", |a| {
+        a.mov(edx, 3).unwrap();
+        a.or(word_ptr(ebx + 4), 0x4001).unwrap();
+        a.div(word_ptr(ebx + 4)).unwrap();
+    }),
+    ("idiv r16", |a| {
+        a.mov(ebp, 0x1235).unwrap();
+        a.cwd().unwrap();
+        a.idiv(bp).unwrap();
+    }),
 ];
 
 // spec: A64-OPT-9
@@ -8311,7 +8379,7 @@ fn loops_run_rarer_integer_instructions() {
 // spec: A64-OPT-1, A64-OPT-9
 #[test]
 fn a_path_around_an_instruction_keeps_the_loop() {
-    // `rcl` runs in Tier-1 code only.
+    // `daa` runs in Tier-1 code only.
     let around = |every: bool| {
         Image::loop_body(move |a, head, _| {
             let mut skip = a.create_label();
@@ -8320,7 +8388,7 @@ fn a_path_around_an_instruction_keeps_the_loop() {
             if !every {
                 a.jne(skip).unwrap();
             }
-            a.rcl(eax, 3).unwrap();
+            a.daa().unwrap();
             a.set_label(&mut skip).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
             a.add(esi, 4).unwrap();
@@ -8501,6 +8569,82 @@ fn a_loop_may_have_the_return_of_its_function_on_its_way() {
     });
     let cpu = initial(200);
     let mut trial = Trial::new(&image, &cpu, "a return on the way", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_locked_operations_on_ordinary_memory() {
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, 1).unwrap();
+        a.xchg(dword_ptr(ebx), edx).unwrap();
+        a.lock().add(dword_ptr(ebx + 4), eax).unwrap();
+        a.lock().inc(dword_ptr(ebx + 8)).unwrap();
+        a.lock().xadd(dword_ptr(ebx + 12), eax).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.mov(eax, dword_ptr(ebx + 16)).unwrap();
+        a.lock().cmpxchg(dword_ptr(ebx + 16), edx).unwrap();
+        a.setne(byte_ptr(ebx + 20)).unwrap();
+        a.lock().bts(dword_ptr(ebx + 24), 5).unwrap();
+        a.mov(dword_ptr(ebx), 0).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+    });
+    // Across words, the ordinary path runs them.
+    for (at, aligned) in [(0x800, true), (0x802, false)] {
+        let mut cpu = initial(90);
+        cpu.regs[3] = DATA + at;
+        let context = format!("aligned: {aligned}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            m.write(DATA, &vector_data(0x35)).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_go_around_by_several_branches() {
+    // The way that never branches returns, twice, before any way back.
+    let image = Image::loop_body(|a, head, _| {
+        let mut more = a.create_label();
+        let mut odd = a.create_label();
+        let mut last = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(more).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut more).unwrap();
+        a.test(al, 1).unwrap();
+        a.jne(odd).unwrap();
+        a.cmp(eax, 0x1234_5678).unwrap();
+        a.jne(last).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut odd).unwrap();
+        a.imul_3(eax, eax, 7).unwrap();
+        a.set_label(&mut last).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "several branches", &[], |m| {
         m.write(DATA, &vector_data(0x4d)).unwrap();
         m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
     });

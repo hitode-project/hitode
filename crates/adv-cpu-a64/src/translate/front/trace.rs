@@ -763,9 +763,27 @@ impl Trace {
                 self.helpers = fetcher.helpers.take().unwrap_or_default();
                 return Some((inst.next_pc, inst.frame));
             }
+            // Without a latch, a branch around the loop may pass others. A
+            // first walk keeps every path to find those that reach the head.
             let primary = latch.is_none().then(|| self.mark(&fetcher, weight));
+            let mut around = None;
             let mut index = 0;
-            while weight < limit && index < self.insts.len() {
+            loop {
+                if weight >= limit || index == self.insts.len() {
+                    if let Some(mark) = &primary
+                        && around.is_none()
+                    {
+                        let paths = self.paths_to_head(mark.insts);
+                        weight = self.rewind(mark, &mut fetcher);
+                        if paths.is_empty() {
+                            break;
+                        }
+                        around = Some(paths);
+                        index = 0;
+                        continue;
+                    }
+                    break;
+                }
                 let inst = self.insts[index];
                 if let Op::Jcc(_, target) = inst.op
                     && !stops.contains(target)
@@ -774,34 +792,66 @@ impl Trace {
                 {
                     let mark = self.mark(&fetcher, weight);
                     fetcher.locked = None;
-                    if !self.path(
+                    let joins = self.path(
                         (target, inst.frame),
                         &mut weight,
                         (&mut *memory, &mut fetcher, decodes),
                         bounds,
                         callbacks,
                         None,
-                    ) {
-                        weight = self.rewind(mark, &mut fetcher);
+                    );
+                    let kept = match (&primary, &around) {
+                        (Some(_), None) => true,
+                        (_, Some(around)) => around.contains(&(target, inst.frame)),
+                        _ => joins,
+                    };
+                    if !kept {
+                        weight = self.rewind(&mark, &mut fetcher);
                     }
                 }
                 index += 1;
-            }
-            if let Some(mark) = primary
-                && !self.returns_after_primary()
-            {
-                self.rewind(mark, &mut fetcher);
             }
         }
         self.helpers = fetcher.helpers.take().unwrap_or_default();
         None
     }
 
-    /// Whether an appended path goes back to the first instruction.
+    /// Whether appended paths go back to the first instruction.
     fn returns_after_primary(&self) -> bool {
-        self.insts[self.primary..]
-            .iter()
-            .any(|inst| inst.next == Next::Edge(Edge::Internal(0)))
+        self.insts.len() > self.primary
+    }
+
+    /// Where the paths from `start` on begin that can go back to the first
+    /// instruction.
+    fn paths_to_head(&self, start: usize) -> Vec<(u32, u16)> {
+        let mut reaches = vec![false; self.insts.len()];
+        loop {
+            let mut changed = false;
+            for i in (0..self.insts.len()).rev().filter(|&i| i > 0) {
+                let inst = &self.insts[i];
+                let next = match inst.next {
+                    Next::Fall => Some(i + 1),
+                    Next::Edge(Edge::Internal(to)) => Some(to),
+                    _ => None,
+                };
+                let taken = match inst.op {
+                    Op::Jcc(_, target) => self.find(target, inst.frame),
+                    _ => None,
+                };
+                let back = |to: Option<usize>| to.is_some_and(|to| to == 0 || reaches[to]);
+                if !reaches[i] && (back(next) || back(taken)) {
+                    reaches[i] = true;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        (start..self.insts.len())
+            .filter(|&i| reaches[i])
+            .map(|i| (self.insts[i].pc, self.insts[i].frame))
+            .collect()
     }
 
     fn mark(&self, fetcher: &Fetcher, weight: usize) -> Mark {
@@ -817,7 +867,7 @@ impl Trace {
     }
 
     /// Drops what was added since the mark. Returns the weight at it.
-    fn rewind(&mut self, mark: Mark, fetcher: &mut Fetcher) -> usize {
+    fn rewind(&mut self, mark: &Mark, fetcher: &mut Fetcher) -> usize {
         // Reverse insertion order preserves the slot probe chains.
         while self.insts.len() > mark.insts {
             let id = self.insts.len() as u16;

@@ -208,6 +208,7 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::Host(a)
         | Op::Aligned { addr: a, .. }
         | Op::Expect { value: a, .. }
+        | Op::Private { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
         | Op::Test { flags: a, .. } => f(a),
@@ -884,6 +885,8 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
                     IntUnary::High32 => x >> 32,
                     IntUnary::Widen => x & u128::from(u32::MAX),
                     IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
+                    IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
+                    IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
                     IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
                 },
                 if matches!(op, IntUnary::Low32 | IntUnary::High32) {

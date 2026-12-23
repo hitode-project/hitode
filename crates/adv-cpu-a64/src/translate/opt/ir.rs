@@ -95,6 +95,8 @@ pub(crate) enum IntUnary {
     /// An I32 sign-extended to I64.
     SignWiden,
     ByteSwap,
+    ReverseBits,
+    LeadingZeros,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -205,6 +207,8 @@ pub(crate) enum FlagKind {
     /// `shld`/`shrd` by more than one: `a` is the result, and CF is bit
     /// `width` of `b`, the value shifted.
     DoubleShift,
+    /// `bsf`/`bsr`: only ZF, set if `a` is zero.
+    Zero,
 }
 
 impl FlagKind {
@@ -228,6 +232,7 @@ impl FlagKind {
                 | FlagKind::CarryBit
                 | FlagKind::MulUnsigned
                 | FlagKind::Sahf
+                | FlagKind::Zero
         )
     }
 }
@@ -489,6 +494,14 @@ pub(crate) enum Op {
         hi: i32,
         record: RecordId,
     },
+    /// Fails unless the ordinary bytes at `addr`, which a locked operation at
+    /// `pc` has read and will write, are the guest's alone. Its threads take
+    /// turns, so the operation is then an ordinary one.
+    Private {
+        addr: Value,
+        width: u8,
+        pc: u32,
+    },
     /// Fails unless `value` is `bits`, as the target of the indirect call or
     /// jump at `pc` was when the form was built.
     Expect {
@@ -718,6 +731,7 @@ impl Op {
             | Op::Host(a)
             | Op::Aligned { addr: a, .. }
             | Op::Expect { value: a, .. }
+            | Op::Private { addr: a, .. }
             | Op::FrameLoad { base: a, .. }
             | Op::X87Load { bits: a, .. }
             | Op::Test { flags: a, .. } => [Some(a), None, None, None],
@@ -828,6 +842,7 @@ impl Op {
                     | Op::FrameDisjoint { .. }
                     | Op::Aligned { .. }
                     | Op::Expect { .. }
+                    | Op::Private { .. }
                     | Op::Load { .. }
                     | Op::VecDeintLoad { .. }
                     | Op::VecLoadBcast { .. }
@@ -1150,7 +1165,8 @@ impl Func {
             | Op::PageCross { .. }
             | Op::FrameDisjoint { .. }
             | Op::Aligned { .. }
-            | Op::Expect { .. } => {
+            | Op::Expect { .. }
+            | Op::Private { .. } => {
                 return None;
             }
         })

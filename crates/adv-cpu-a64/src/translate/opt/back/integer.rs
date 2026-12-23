@@ -2,9 +2,10 @@
 
 use super::{
     A, Arr, Asr, B, C, Cond, Emitter, Fused, Host, IntOp, IntUnary, Logic, Lsl, Lsr, Op, Reg,
-    ResidentCold, T, Type, U, VReg, Value, W, X, add, and, cmp, cmp_imm, csel, cset, eor, fcsel,
-    fmov_d, fmov_from_v, fmov_to_v, int_immediate, lsr_imm, madd, mov, msub, mul, mvn, orr, rev,
-    rorv, sbfx, sdiv, shiftv, smulh, smull, sub, ubfx, udiv, umulh, umull, vdup, vlogic, vmov,
+    ResidentCold, T, Type, U, VReg, Value, W, X, add, and, clz, cmp, cmp_imm, csel, cset, eor,
+    fcsel, fmov_d, fmov_from_v, fmov_to_v, int_immediate, lsr_imm, madd, mov, msub, mul, mvn, orr,
+    rbit, rev, rorv, sbfx, sdiv, shiftv, smulh, smull, sub, ubfx, udiv, umulh, umull, vdup, vlogic,
+    vmov,
 };
 
 impl Emitter<'_> {
@@ -64,6 +65,8 @@ impl Emitter<'_> {
                     IntUnary::High32 => lsr_imm(X, d, a, 32),
                     IntUnary::SignWiden => sbfx(X, d, a, 0, 32),
                     IntUnary::ByteSwap => rev(W, d, a),
+                    IntUnary::ReverseBits => rbit(W, d, a),
+                    IntUnary::LeadingZeros => clz(W, d, a),
                     _ => mov(W, d, a),
                 });
             }

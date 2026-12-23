@@ -295,6 +295,7 @@ fn typed(func: &Func, op: &Op) -> bool {
         | Op::Store { addr, .. }
         | Op::Host(addr)
         | Op::Aligned { addr, .. }
+        | Op::Private { addr, .. }
         | Op::Expect { value: addr, .. } => is(addr, Type::I32),
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
