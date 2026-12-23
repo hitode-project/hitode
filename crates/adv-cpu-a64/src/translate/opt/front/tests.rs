@@ -1285,6 +1285,8 @@ fn narrow_integer_forms_and_two_operand_product() {
             a.mov(al, byte_ptr(esi)).unwrap();
             a.add(al, 17).unwrap();
             a.sub(ah, 3).unwrap();
+            a.not(ah).unwrap();
+            a.adc(eax, 0).unwrap();
             a.and(ax, 0x7fff).unwrap();
             a.or(ah, 0x20).unwrap();
             a.xor(al, 0x55).unwrap();
@@ -1292,6 +1294,7 @@ fn narrow_integer_forms_and_two_operand_product() {
             a.movzx(edx, al).unwrap();
             a.imul_2(eax, edx).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
+            a.not(word_ptr(edi)).unwrap();
         })
     });
     differential(&code, &initial(), |m| {

@@ -1384,7 +1384,8 @@ fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<
             | decode::Op::Carry(_, _, Src::Mem(mem))
             | decode::Op::Shift(_, Src::Mem(mem), _)
             | decode::Op::StepMemory(_, mem) => access(mem, 4),
-            decode::Op::NarrowStep(_, width, Part::Mem(mem)) => access(mem, width),
+            decode::Op::NarrowStep(_, width, Part::Mem(mem))
+            | D::Integer(Integer::Complement(Part::Mem(mem), width)) => access(mem, width),
             decode::Op::Lea(..)
             | decode::Op::Jcc(..)
             | decode::Op::Jmp(..)
@@ -1544,6 +1545,10 @@ fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<
                     regs[dst as usize] = None;
                 }
             }
+            D::Integer(Integer::Complement(Part::Reg(dst), width)) => {
+                let dst = if width == 1 { dst % 4 } else { dst };
+                regs[dst as usize] = None;
+            }
             decode::Op::NarrowStep(_, width, Part::Reg(dst)) if resident => {
                 let dst = if width == 1 && dst >= 4 { dst - 4 } else { dst };
                 regs[dst as usize] = None;
@@ -1589,7 +1594,8 @@ fn layout(unit: &Unit, esp_low: u8, ebp: Option<i32>, resident: bool) -> Result<
                 Some((mem, 4))
             }
             decode::Op::StepMemory(_, mem) => Some((mem, 4)),
-            D::NarrowStep(_, width, Part::Mem(mem)) => Some((mem, width)),
+            D::NarrowStep(_, width, Part::Mem(mem))
+            | D::Integer(Integer::Complement(Part::Mem(mem), width)) => Some((mem, width)),
             D::Shift(_, Src::Mem(mem), _) => Some((mem, 4)),
             D::Integer(Integer::Set(_, Part::Mem(mem))) => Some((mem, 1)),
             D::Parts(p)

@@ -1160,6 +1160,10 @@ impl Builder<'_> {
                 let value = (!signed).then(|| self.bounded(if word { 0xffff } else { 0xff }));
                 state.put(dst, value);
             }
+            Op::Integer(Integer::Complement(dst, width)) => {
+                self.part(state, dst, width, record)?;
+                self.put_part(state, dst, width, record)?;
+            }
             Op::Narrow(op, width, dst, src) => {
                 if op.is_some() {
                     self.part(state, dst, width, record)?;

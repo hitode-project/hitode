@@ -786,6 +786,21 @@ fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
         Op::Int(IntOp::And, a, b) if constant(defs, a).is_some_and(|m| keeps(b, m)) => Some(b),
         Op::IntUnary(IntUnary::ZeroExtend8, a) if keeps(a, 0xff) => Some(a),
         Op::IntUnary(IntUnary::ZeroExtend16, a) if keeps(a, 0xffff) => Some(a),
+        // Narrow vector loads already clear all lanes above the access.
+        Op::VecUnary(VecUnary::Low64, a)
+            if matches!(
+                defs[a.0 as usize],
+                Some(
+                    Op::Load {
+                        ty: Type::V128,
+                        width: 1..=8,
+                        ..
+                    } | Op::VecUnary(VecUnary::Low64 | VecUnary::High64, _)
+                )
+            ) =>
+        {
+            Some(a)
+        }
         Op::Int(
             IntOp::Add | IntOp::Sub | IntOp::Or | IntOp::Xor | IntOp::Shl | IntOp::Shr | IntOp::Sar,
             a,

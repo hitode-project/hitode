@@ -54,6 +54,7 @@ impl Front<'_> {
             }
             D::Neg(dst) => self.unary(M::Neg, Part::Reg(dst), 4)?,
             D::Not(dst) => self.unary(M::Not, Part::Reg(dst), 4)?,
+            D::Integer(Integer::Complement(dst, width)) => self.unary(M::Not, dst, width)?,
             D::Narrow(alu, width, dst, src) => {
                 if let Some(alu) = alu {
                     self.alu(alu, dst, src, width)?;

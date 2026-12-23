@@ -593,6 +593,10 @@ impl Model {
             }
             D::Setcc(_, dst) => self.write(Part::Reg(dst), 1, None, offsets),
             D::Integer(Integer::Set(_, dst)) => self.write(dst, 1, None, offsets),
+            D::Integer(Integer::Complement(dst, width)) => {
+                let (bits, known) = self.read_bits(dst, width, offsets);
+                self.write_bits(dst, width, !bits, known, offsets);
+            }
             D::Integer(Integer::Cmov(_, dst, _, width) | Integer::Extend(dst, _, _, width, _)) => {
                 self.write(dst, width, None, offsets)
             }
