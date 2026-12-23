@@ -1114,9 +1114,12 @@ fn exchange(
             .run(when, lease)
         })
     })();
-    if let Err(error) = &result {
-        log::warn!("network saves: {error}");
-        mark(&home, copy, game, error)?;
+    match &result {
+        Ok(()) => drop(network().unsent.lock().unwrap().take_if(|id| id == game)),
+        Err(error) => {
+            log::warn!("network saves: {error}");
+            mark(&home, copy, game, error)?;
+        }
     }
     result
 }
@@ -1136,18 +1139,35 @@ fn mark(home: &Home, copy: &str, game: &str, trouble: &str) -> Reply<()> {
 pub(crate) fn before_start(app: &AppHandle, game: &str) -> Reply<()> {
     let copy = {
         let playing = network().playing.lock().unwrap();
-        // Without an answer to the listing there is none to this either.
-        let online = playing.as_ref().filter(|playing| playing.online);
-        online.map(|playing| playing.id.clone())
+        playing
+            .as_ref()
+            .map(|playing| (playing.id.clone(), playing.online))
     };
-    let Some(copy) = copy else {
+    let Some((copy, online)) = copy else {
         return Ok(());
     };
     let _exchanging = network().exchanging();
-    match exchange(app, &copy, game, When::Starting, None) {
-        Err(error) if error == CONFLICT => Err(error),
-        _ => whole(app, game),
+    // Without an answer to the listing there is none to this either.
+    if online {
+        match exchange(app, &copy, game, When::Starting, None) {
+            Err(error) if error == CONFLICT => return Err(error),
+            _ => whole(app, game)?,
+        }
     }
+    if let Err(error) = Home::of(app).and_then(|home| expect(&home, &copy, game)) {
+        log::warn!("network saves: {error}");
+    }
+    Ok(())
+}
+
+/// Counts the saves of a session as unsent until they have arrived, also if the
+/// system ends the launcher before that. Returns whether they are to be sent.
+fn expect(home: &Home, copy: &str, game: &str) -> Reply<bool> {
+    let sync = state(home, copy, game)?.sync;
+    if sync {
+        mark(home, copy, game, PENDING)?;
+    }
+    Ok(sync)
 }
 
 /// Fails while the files here are partly of one save and partly of another.
@@ -1168,19 +1188,24 @@ pub(crate) fn after_play(
     quitting: bool,
 ) {
     let _exchanging = network().exchanging();
-    // Stays if the launcher ends before the saves have arrived.
-    let marked = Home::of(app).and_then(|home| {
-        let sync = state(&home, copy, game)?.sync;
-        if sync {
-            mark(&home, copy, game, PENDING)?;
-        }
-        Ok(sync)
-    });
-    if marked == Ok(false) || quitting {
+    let expected = Home::of(app).and_then(|home| expect(&home, copy, game));
+    if expected == Ok(false) || quitting {
         return;
     }
     let sent = exchange(app, copy, game, When::Ended, lease);
-    let _ = app.emit("network_saves_sent", sent.err().map(|_| game));
+    tell(app, sent.err().map(|_| game));
+}
+
+/// Tells the player whose saves stayed here.
+fn tell(app: &AppHandle, unsent: Option<&str>) {
+    *network().unsent.lock().unwrap() = unsent.map(str::to_owned);
+    let _ = app.emit("network_saves_sent", unsent);
+}
+
+/// What was told before the page could listen.
+#[tauri::command]
+pub fn network_unsent() -> Option<String> {
+    network().unsent.lock().unwrap().take()
 }
 
 /// Sends what earlier runs of the launcher could not.
@@ -1208,7 +1233,9 @@ pub(crate) fn resume(app: &AppHandle, lease: Lease) {
             let Some(lease) = lease.take().or_else(free) else {
                 return;
             };
-            let _ = exchange(app, &copy, &game.id, When::Ended, Some(lease));
+            if exchange(app, &copy, &game.id, When::Ended, Some(lease)).is_err() {
+                tell(app, Some(&game.id));
+            }
         }
     }
 }

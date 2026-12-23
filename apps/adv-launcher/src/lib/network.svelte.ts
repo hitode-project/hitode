@@ -139,6 +139,8 @@ class Network {
       this.unsent = unsent;
       void this.loadGames().catch(() => {});
     });
+    // The launcher sends unsent saves when it starts, which can fail before this page listens.
+    void call<string | null>("network_unsent", {}, null).then((unsent) => (this.unsent ??= unsent), () => {});
   }
 
   async load(): Promise<void> {

@@ -572,6 +572,24 @@ fn the_storage_page_knows_which_saves_stay_here() {
 
 // spec: HOST-NET-10
 #[test]
+fn a_session_that_the_system_ends_leaves_its_saves_marked() {
+    let phone = Phone::new("cut-off");
+    phone.play(&[("1.sav", b"phone 1")]).unwrap();
+    assert_eq!(phone.trouble(), None);
+    assert_eq!(expect(&phone.home, &phone.copy, "g"), Ok(true));
+    fs::write(phone.folder.join("SaveData/1.sav"), b"cut off").unwrap();
+    // The next start of the launcher looks for this mark.
+    assert_eq!(phone.trouble().as_deref(), Some(PENDING));
+    phone.run(&phone.store(), When::Ended).unwrap();
+    assert_eq!(phone.trouble(), None);
+    assert_eq!(phone.there("1.sav").as_deref(), Some(&b"cut off"[..]));
+
+    set_sync(&phone.home, &phone.copy, "g", false).unwrap();
+    assert_eq!(expect(&phone.home, &phone.copy, "g"), Ok(false));
+}
+
+// spec: HOST-NET-10
+#[test]
 fn turning_syncing_on_sends_what_was_saved_while_it_was_off() {
     let phone = Phone::new("turned-on");
     phone.play(&[("1.sav", b"phone 1")]).unwrap();

@@ -8,6 +8,7 @@
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
+  import UnsentNotice from "./components/UnsentNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
   import GamepadHintBar from "./components/GamepadHintBar.svelte";
@@ -174,7 +175,7 @@
       class:inset={device.touch && !phonePage && !gallery}
     >
       {#if !phonePage}<JitBanner />{/if}
-      {#if !phonePage && route.name === "library"}<UpdateNotice /><AndroidStorageBanner />{/if}
+      {#if !phonePage && route.name === "library"}<UpdateNotice /><UnsentNotice /><AndroidStorageBanner />{/if}
       {#if route.name === "library"}
         {@const view = untrack(() => new LibraryView())}
         {#if gallery}

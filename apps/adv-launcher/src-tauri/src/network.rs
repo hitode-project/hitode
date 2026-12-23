@@ -432,6 +432,8 @@ pub struct Network {
     cancelled: Mutex<Option<Arc<AtomicBool>>>,
     /// Held while servers and settings are read, changed and written.
     settings: Mutex<()>,
+    /// The game whose saves stayed here, until the page asks.
+    unsent: Mutex<Option<String>>,
 }
 
 struct Playing {
