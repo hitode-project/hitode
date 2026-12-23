@@ -1405,7 +1405,7 @@ export const messages: Record<string, [string, string]> = {
   "存档未同步：{0}": ["Saved data not synced: {0}", "セーブデータは同期されていません：{0}"],
   "尚未完成。": ["not finished yet.", "まだ完了していません。"],
   "服务器上的文件夹为只读。": ["the server's folder is read-only.", "サーバーのフォルダーは読み取り専用です。"],
-  "存档正被其他程序使用。": ["another program is using it.", "ほかのプログラムが使用中です。"],
+  "文件正被其他程序使用。": ["another program is using the file.", "ほかのプログラムが使用中です。"],
   "本机和服务器都有更改，启动游戏时可选择。": ["it changed here and on the server. Choose one when you start the game.", "この端末とサーバーの両方で変更されています。ゲームの開始時に選択できます。"],
   "当前使用的是另一个存档集。": ["another save set is in use.", "別のセーブセットを使用中です。"],
   "被覆盖的存档会先自动备份。": ["The replaced saved data is backed up first.", "上書きされるセーブデータは自動でバックアップされます。"],

@@ -86,7 +86,7 @@ const WORDS: Record<string, string> = {
   network_incomplete: "请先全部下载，再复制到其他位置。",
   network_saves_pending: "尚未完成。",
   network_saves_read_only: "服务器上的文件夹为只读。",
-  network_saves_in_use: "存档正被其他程序使用。",
+  network_file_in_use: "文件正被其他程序使用。",
   network_saves_conflict: "本机和服务器都有更改，启动游戏时可选择。",
   network_saves_other_set: "当前使用的是另一个存档集。",
 };

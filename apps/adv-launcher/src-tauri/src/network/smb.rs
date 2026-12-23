@@ -70,6 +70,7 @@ fn failure(error: smb2::Error) -> Failure {
         | ErrorKind::GuestSessionRefused
         | ErrorKind::AccessDenied => Failure::Denied(error.to_string()),
         ErrorKind::NotFound => Failure::Missing,
+        ErrorKind::SharingViolation => Failure::InUse,
         _ => Failure::Unreachable(error.to_string()),
     }
 }
@@ -212,6 +213,24 @@ impl Smb {
         reset(&mut session, result)
     }
 
+    /// Closes the handle that a read of `path` left open.
+    async fn release(&self, path: &str) -> Result<(), Failure> {
+        let mut session = self.session.lock().await;
+        let Some(open) = session.as_mut() else {
+            return Ok(());
+        };
+        let Some(at) = open.readers.iter().position(|(open, _)| open == path) else {
+            return Ok(());
+        };
+        let (_, reader) = open.readers.remove(at);
+        let closed = match Arc::into_inner(reader) {
+            Some(reader) => reader.close().await.map_err(failure),
+            // The read that still uses it closes it.
+            None => Ok(()),
+        };
+        reset(&mut session, closed)
+    }
+
     /// The version that `path` names now.
     async fn current(&self, path: &str) -> Result<Version, Failure> {
         self.on_share(path, async |client, tree, file| {
@@ -343,12 +362,14 @@ impl Remote for Smb {
             if current.as_ref() != expected {
                 return Err(Failure::Changed);
             }
+            // Windows refuses to replace an open file, also for who opened it.
+            self.release(path).await?;
             self.on_share(path, async |client, tree, file| {
                 let options = RenameOptions::new().replace_if_exists(expected.is_some());
                 let renamed = client.rename_with(tree, &staged(file), file, options).await;
                 renamed.map_err(|error| match error.kind() {
-                    // Windows refuses to replace a file that a program holds open.
-                    ErrorKind::AccessDenied | ErrorKind::SharingViolation => Failure::InUse,
+                    // The answer for a file that a program holds open.
+                    ErrorKind::AccessDenied => Failure::InUse,
                     ErrorKind::AlreadyExists => Failure::Changed,
                     _ => failure(error),
                 })

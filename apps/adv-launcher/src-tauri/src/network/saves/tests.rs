@@ -416,7 +416,7 @@ fn a_save_that_could_not_be_sent_leaves_the_pc_whole_and_goes_later() {
     *phone.pc.held.lock().unwrap() = Some("vn/a/SaveData/2.sav".into());
     let store = phone.store();
     let sent = phone.run(&store, When::Ended);
-    assert_eq!(sent, Err("network_saves_in_use".into()));
+    assert_eq!(sent, Err("network_file_in_use".into()));
     assert_eq!(phone.there("2.sav").unwrap(), b"pc slot 2");
     assert_eq!(staged(), 0);
     *phone.pc.held.lock().unwrap() = None;

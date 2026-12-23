@@ -84,7 +84,7 @@ impl Failure {
             Self::Changed => "network_changed",
             Self::Unsupported => "network_unsupported",
             Self::Busy => "network_busy",
-            Self::InUse => "network_saves_in_use",
+            Self::InUse => "network_file_in_use",
             Self::Refused(_) | Self::Unreachable(_) => "network_unreachable",
         }
     }
