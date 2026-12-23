@@ -120,80 +120,80 @@
       {setup ? t("恢复跟随全局") : t("恢复默认")}
     </button>
   </div>
-  <section class="sec">
-    <h2>{t("系统环境")}</h2>
-    <div class="row">
-      <span class="t two">
-        <span>{t("区域与语言")}</span>
-        {#if system.region}<span class="meta">{t("不改变文字编码")}</span>{/if}
-      </span>
-      {@render back({ layer: "system", key: "region" }, t("区域与语言"))}
-      <select aria-label={t("区域与语言")} value={system.region ?? ""}
-        onchange={(e) => shape("region", (e.currentTarget.value || null) as Region | null)}>
-        <option value="">{game ? t("跟随编码（{0}）", regionLabel(encodingRegion(game.codepage))) : t("跟随编码")}</option>
-        {#each REGIONS as region (region.value)}<option value={region.value}>{t(region.label)}</option>{/each}
-      </select>
-    </div>
-    <div class="row">
-      <span class="t">{t("时区")}</span>
-      {@render back({ layer: "system", key: "timeZone" }, t("时区"))}
-      <select aria-label={t("时区")} value={system.timeZone ?? ""} onchange={(e) => shape("timeZone", e.currentTarget.value || null)}>
-        <option value="">{followedZone}</option>
-        <option value="host">{t("跟随本机")}</option>
-        {#each TIME_ZONES as zone (zone.value)}<option value={zone.value}>{zoneLabel(zone)}</option>{/each}
-      </select>
-    </div>
-    <div class="row">
-      <span class="t two">
-        <span>{t("Windows 版本")}</span>
-        {#if system.windows !== "win10"}<span class="meta">{t("较新的游戏可能无法启动")}</span>{/if}
-      </span>
-      {@render back({ layer: "system", key: "windows" }, t("Windows 版本"))}
-      <select aria-label={t("Windows 版本")} value={system.windows} onchange={(e) => shape("windows", e.currentTarget.value as WindowsVersion)}>
-        {#each WINDOWS as version (version.value)}<option value={version.value}>{version.label}</option>{/each}
-      </select>
-    </div>
-    <div class="row">
-      <span class="t two">
-        <span>{t("游戏中的今天")}</span>
-        {#if system.dateOffsetDays !== 0}
-          <span class="meta">
-            {system.dateOffsetDays > 0 ? t("比实际晚 {0} 天", system.dateOffsetDays) : t("比实际早 {0} 天", -system.dateOffsetDays)}
-          </span>
-        {/if}
-      </span>
-      {#if setup}{@render back({ layer: "system", key: "dateOffsetDays" }, t("游戏中的今天"))}
-      {:else if system.dateOffsetDays !== 0}
-        <button class="quiet" onclick={() => shape("dateOffsetDays", 0)}>{t("恢复")}</button>
-      {/if}
-      <input type="date" aria-label={t("游戏中的今天")} value={offsetDate(system.dateOffsetDays, zone?.iana)}
-        min={offsetDate(DATE_OFFSETS.min, zone?.iana)} max={offsetDate(DATE_OFFSETS.max, zone?.iana)}
-        onchange={(e) => setDate(e.currentTarget.value)}
-        onblur={(e) => { e.currentTarget.value = offsetDate(system.dateOffsetDays, zone?.iana); }} />
-    </div>
-    <div class="row">
-      <span class="t two">
-        <span>{t("环境变量")}</span>
-        <span class="meta">{setup && prefs.system.variables?.length ? t("与全局变量合并，同名时以这里为准") : t("仅游戏可见，可用 %NAME% 引用")}</span>
-      </span>
-      <button class="quiet" onclick={() => shape("variables", [...system.variables, ["", ""]])}>{t("添加…")}</button>
-    </div>
-    {#each system.variables as [name, value], i (i)}
-      {@const problem = variableProblem(system.variables, i)}
-      <div class="variable">
-        <input type="text" dir="ltr" placeholder={t("名称")} aria-label={t("变量名称")} aria-invalid={problem !== null} value={name}
-          autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck={false}
-          oninput={(e) => setVariable(i, 0, e.currentTarget.value)} />
-        <input type="text" dir="ltr" placeholder={t("值")} aria-label={t("变量的值")} {value}
-          autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck={false}
-          oninput={(e) => setVariable(i, 1, e.currentTarget.value)} />
-        <button class="quiet" aria-label={t("移除 {0}", name)}
-          onclick={() => shape("variables", system.variables.filter((_, j) => j !== i))}>{t("移除")}</button>
-      </div>
-      {#if problem}<p class="err" role="status">{t(PROBLEMS[problem])}</p>{/if}
-    {/each}
-  </section>
   <div class="section-stack">
+    <section class="sec">
+      <h2>{t("系统环境")}</h2>
+      <div class="row">
+        <span class="t two">
+          <span>{t("区域与语言")}</span>
+          {#if system.region}<span class="meta">{t("不改变文字编码")}</span>{/if}
+        </span>
+        {@render back({ layer: "system", key: "region" }, t("区域与语言"))}
+        <select aria-label={t("区域与语言")} value={system.region ?? ""}
+          onchange={(e) => shape("region", (e.currentTarget.value || null) as Region | null)}>
+          <option value="">{game ? t("跟随编码（{0}）", regionLabel(encodingRegion(game.codepage))) : t("跟随编码")}</option>
+          {#each REGIONS as region (region.value)}<option value={region.value}>{t(region.label)}</option>{/each}
+        </select>
+      </div>
+      <div class="row">
+        <span class="t">{t("时区")}</span>
+        {@render back({ layer: "system", key: "timeZone" }, t("时区"))}
+        <select aria-label={t("时区")} value={system.timeZone ?? ""} onchange={(e) => shape("timeZone", e.currentTarget.value || null)}>
+          <option value="">{followedZone}</option>
+          <option value="host">{t("跟随本机")}</option>
+          {#each TIME_ZONES as zone (zone.value)}<option value={zone.value}>{zoneLabel(zone)}</option>{/each}
+        </select>
+      </div>
+      <div class="row">
+        <span class="t two">
+          <span>{t("Windows 版本")}</span>
+          {#if system.windows !== "win10"}<span class="meta">{t("较新的游戏可能无法启动")}</span>{/if}
+        </span>
+        {@render back({ layer: "system", key: "windows" }, t("Windows 版本"))}
+        <select aria-label={t("Windows 版本")} value={system.windows} onchange={(e) => shape("windows", e.currentTarget.value as WindowsVersion)}>
+          {#each WINDOWS as version (version.value)}<option value={version.value}>{version.label}</option>{/each}
+        </select>
+      </div>
+      <div class="row">
+        <span class="t two">
+          <span>{t("游戏中的今天")}</span>
+          {#if system.dateOffsetDays !== 0}
+            <span class="meta">
+              {system.dateOffsetDays > 0 ? t("比实际晚 {0} 天", system.dateOffsetDays) : t("比实际早 {0} 天", -system.dateOffsetDays)}
+            </span>
+          {/if}
+        </span>
+        {#if setup}{@render back({ layer: "system", key: "dateOffsetDays" }, t("游戏中的今天"))}
+        {:else if system.dateOffsetDays !== 0}
+          <button class="quiet" onclick={() => shape("dateOffsetDays", 0)}>{t("恢复")}</button>
+        {/if}
+        <input type="date" aria-label={t("游戏中的今天")} value={offsetDate(system.dateOffsetDays, zone?.iana)}
+          min={offsetDate(DATE_OFFSETS.min, zone?.iana)} max={offsetDate(DATE_OFFSETS.max, zone?.iana)}
+          onchange={(e) => setDate(e.currentTarget.value)}
+          onblur={(e) => { e.currentTarget.value = offsetDate(system.dateOffsetDays, zone?.iana); }} />
+      </div>
+      <div class="row">
+        <span class="t two">
+          <span>{t("环境变量")}</span>
+          <span class="meta">{setup && prefs.system.variables?.length ? t("与全局变量合并，同名时以这里为准") : t("仅游戏可见，可用 %NAME% 引用")}</span>
+        </span>
+        <button class="quiet" onclick={() => shape("variables", [...system.variables, ["", ""]])}>{t("添加…")}</button>
+      </div>
+      {#each system.variables as [name, value], i (i)}
+        {@const problem = variableProblem(system.variables, i)}
+        <div class="variable">
+          <input type="text" dir="ltr" placeholder={t("名称")} aria-label={t("变量名称")} aria-invalid={problem !== null} value={name}
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck={false}
+            oninput={(e) => setVariable(i, 0, e.currentTarget.value)} />
+          <input type="text" dir="ltr" placeholder={t("值")} aria-label={t("变量的值")} {value}
+            autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck={false}
+            oninput={(e) => setVariable(i, 1, e.currentTarget.value)} />
+          <button class="quiet" aria-label={t("移除 {0}", name)}
+            onclick={() => shape("variables", system.variables.filter((_, j) => j !== i))}>{t("移除")}</button>
+        </div>
+        {#if problem}<p class="err" role="status">{t(PROBLEMS[problem])}</p>{/if}
+      {/each}
+    </section>
     <section class="sec">
       <h2>{t("图形")}</h2>
       {@render toggle("d3d9_sm3", "Direct3D 9 · Shader Model 3", false)}
@@ -210,6 +210,8 @@
         </div>
       {/if}
     </section>
+  </div>
+  <div class="section-stack">
     <section class="sec">
       <h2>{t("声音与视频")}</h2>
       {@render toggle("no_audio", t("音频输出"))}
