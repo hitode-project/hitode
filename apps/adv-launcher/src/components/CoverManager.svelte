@@ -167,15 +167,11 @@
     <label><input type="checkbox" disabled={running} bind:checked={replace} />{t("替换自定义封面")}</label>
     <label><input type="checkbox" disabled={running} bind:checked={includeNames} />{t("搜索未关联游戏")}</label>
   </div>
-  <small
-    >{includeNames
-      ? t("未关联游戏仅发送游戏名，确认作品后才会关联。")
-      : t("仅按 VNDB ID 更新已关联游戏，保留游戏库名称。")}</small
-  >
+  {#if includeNames}<small>{t("确认作品后才会关联")}</small>{/if}
   {#if unfilled || filled !== null}
     <div class="fill">
       <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介 · {0}", unfilled)}</button>
-      <small role="status">{filled === null ? t("只发送 VNDB 编号，不发送游戏名。") : t("已补充 {0} 部作品的资料", filled)}</small>
+      <small role="status">{filled === null ? "" : t("已补充 {0} 部作品的资料", filled)}</small>
     </div>
   {/if}
   {#if total}

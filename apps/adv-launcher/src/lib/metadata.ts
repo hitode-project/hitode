@@ -28,14 +28,11 @@ export interface Candidate extends Omit<Work, "source"> {
 export const SOURCES: Record<Source, { name: string; about: string; page: (id: string) => string }> = {
   vndb: { name: "VNDB", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}` },
   nextmoe: { name: "NextMoe", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}` },
-  bangumi: { name: "Bangumi", about: "中文资料，补充 VNDB 没有收录的作品", page: (id) => `https://bgm.tv/subject/${id}` },
+  bangumi: { name: "Bangumi", about: "中文资料", page: (id) => `https://bgm.tv/subject/${id}` },
 };
 
 /** The setting that allows each source to be asked without a click. */
 export const SOURCE_PREF = { vndb: "fetchVndb", nextmoe: "fetchNextmoe", bangumi: "fetchBangumi" } as const;
-
-/** What automatic lookups send, wherever the player allows them. */
-export const SENT = "游戏名会发送给 VNDB。NextMoe 和 Bangumi 会收到作品编号或作品名；VNDB 没有结果时，也会收到游戏名。不发送文件、路径或游玩记录。";
 
 /** The sources beside VNDB that a player can allow, in lookup order. */
 export const OTHER_SOURCES = ["nextmoe", "bangumi"] as const;

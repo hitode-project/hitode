@@ -3,7 +3,7 @@
   import { dialogFocus } from "../lib/dialog-focus";
   import { locale, t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
-  import { SENT, SOURCES, SOURCE_PREF, sourceOrder, type Source } from "../lib/metadata";
+  import { SOURCES, SOURCE_PREF, sourceOrder, type Source } from "../lib/metadata";
   import { fillFromNextmoe, lacksNextmoe } from "../lib/metadata-link";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
@@ -69,15 +69,13 @@
     }}
   >
     <h2 id="metadata-guide-title">{t("自动获取简介和封面？")}</h2>
-    <p>{t("Hitode 可以从这些网站查找作品资料，添加游戏时列出候选作品供你选择。")}</p>
+    <p>{t("添加游戏时，用游戏名从这些网站查找资料。")}</p>
     <ul>
       {#each order as source (source)}
         <li><label><span>{SOURCES[source].name}<small>{t(SOURCES[source].about)}</small></span><input type="checkbox" bind:checked={chosen[source]} /></label></li>
       {/each}
     </ul>
-    {#if waiting}<p>{t("开启后会为已关联 VNDB 的 {0} 部游戏获取简介，只发送 VNDB 编号。", waiting)}</p>{/if}
-    <p class="hint">{t(SENT)}</p>
-    <p class="hint">{t("你可以随时在设置中更改。")}</p>
+    {#if waiting}<p>{t("同时为已有的 {0} 部游戏补上简介。", waiting)}</p>{/if}
     <div class="actions">
       <button type="button" class="quiet" onclick={later}>{t("暂不开启")}</button>
       <button type="button" class="primary" disabled={!order.some((source) => chosen[source])} onclick={allow}>{t("开启")}</button>
@@ -130,7 +128,6 @@
   label span { flex: 1; min-width: 0; }
   input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
   small { display: block; margin-top: 1px; font-size: 12px; line-height: 1.5; color: var(--fg3); }
-  .hint { font-size: 12.5px; color: var(--fg3); }
   .actions {
     display: flex;
     justify-content: flex-end;

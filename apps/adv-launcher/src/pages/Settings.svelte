@@ -24,7 +24,6 @@
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
   import { reportContents } from "../lib/fake-settings";
-  import { SENT } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
@@ -114,8 +113,7 @@
         {t("封面刮削")}<Icon name="chevron-right" />
       </button>
       <SourceSettings {touch} />
-      <p class="credit">{t(SENT)}</p>
-      <p class="credit">{t("资料来源：VNDB、NextMoe（鲲 Galgame 论坛）、Bangumi；封面和简介的版权属于原权利人。")}</p>
+      <p class="credit">{t("资料来自 VNDB、NextMoe（鲲 Galgame 论坛）和 Bangumi")}</p>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />

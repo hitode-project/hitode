@@ -29,7 +29,7 @@
 
 <div class="sources" role="group" aria-labelledby="source-title">
   <div class="head">
-    <span class="title"><span id="source-title">{t("自动获取资料")}</span><small>{t("同一种语言的简介，优先用排在前面的来源。")}</small></span>
+    <span class="title"><span id="source-title">{t("自动获取资料")}</span><small>{t("靠前的来源优先")}</small></span>
     {#if prefs.sourceOrder}
       <button class="quiet" onclick={() => setPref("sourceOrder", null)}>{t("恢复默认顺序")}</button>
     {/if}
