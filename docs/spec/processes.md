@@ -25,7 +25,8 @@ last frame's and the work so far plus the loop's last cost. Splitting SHOULD sav
 the part past 60% of the frame period that earlier splits in the frame did not.
 The period is 1/60 s, or the median interval of three frames in a row that each
 slept 2 ms to a timeout of the context that completes them and ran a tenth longer
-than that. A game that limits its own frames and the owner's limit on spinning
+than that. Timeout slices of a pure sleep count together even when a peer
+timer divides that sleep. A game that limits its own frames and the owner's limit on spinning
 frames thus both set it, and any other frame restores 1/60 s, as one that waits
 for the GPU while another context's timer expires. A held key or button removes the deadline. A helper
 is worth waking only for four wake latencies of work, and a split wakes the

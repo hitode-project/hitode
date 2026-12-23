@@ -1182,7 +1182,7 @@ impl Sys {
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
         self.load
-            .idle(time, timed_out && self.frame_context_timed_out());
+            .idle(time, timed_out && self.frame_context_pacing());
         self.publish_split();
     }
 
@@ -1190,7 +1190,7 @@ impl Sys {
     /// Another context's timer may end a sleep in which this one waits for
     /// the GPU, which says nothing about the frame rate the game wants. A
     /// context that is ready sleeps only for the limit on spinning frames.
-    fn frame_context_timed_out(&self) -> bool {
+    fn frame_context_pacing(&self) -> bool {
         let Some(context) = self
             .frame_context
             .and_then(|id| self.contexts.get(id as usize))
@@ -1199,6 +1199,9 @@ impl Sys {
         };
         let soon = self.clock.now_us().saturating_add(sched::TICK_US);
         match context.waiting_on() {
+            // A pure sleep has no signal to await. Other timers divide
+            // that same sleep into shorter host waits.
+            Some(Wait::Until(_)) => true,
             Some(wait) => wait.deadline().is_some_and(|at| at <= soon),
             None => context.is_ready(),
         }

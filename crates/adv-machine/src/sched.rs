@@ -944,6 +944,7 @@ mod active_tests {
         // Its own sleep limits the frame rate; another context's timer that
         // ends a wait for the GPU does not.
         assert!(period(|now, _| Wait::Until(now)) >= 20_000_000);
+        assert!(period(|now, _| Wait::Until(now + 20_000)) >= 20_000_000);
         let waiting = |_, handle| Wait::Object {
             handle,
             deadline: None,

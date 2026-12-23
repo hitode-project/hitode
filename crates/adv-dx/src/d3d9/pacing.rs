@@ -666,7 +666,7 @@ mod tests {
                 let mut seed = 0x9e37_79b9_u32;
                 let (mut now, mut previous) = (5_000u64, None);
                 let (start, mut frames) = (now, 0u64);
-                while now < start + 4_000_000 {
+                while now < start + 60_000_000 {
                     let vsync = (rate != 0).then(|| {
                         let period = 1e6 / f64::from(rate);
                         let since = now as f64 % period;
@@ -682,8 +682,10 @@ mod tests {
                     now = wait.unwrap_or(now) + if work == 0 { mixed } else { work };
                 }
                 let elapsed = now - start;
+                // Allow the initial queued frame and the fractional final
+                // slot. The allowance must not grow with elapsed time.
                 assert!(
-                    frames * 1_000_000 <= elapsed * 61 + 2_000_000,
+                    frames * 1_000_000 <= elapsed * 60 + 2_000_000,
                     "{frames} frames of {work} us in {elapsed} us at {rate} Hz"
                 );
                 if work >= 17_000 {
