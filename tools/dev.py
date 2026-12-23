@@ -136,7 +136,7 @@ def build_runner(target, screen=False):
 
 def screen_window():
     """The APK that gives the runner library a window; built again only when its sources change."""
-    tools = env.cargo('android')
+    tools = env.screen_tools()
     return {'window': str(dev.screen_runner.build(tools['ANDROID_HOME'], tools['JAVA_HOME'], dev.WINDOW))}
 
 

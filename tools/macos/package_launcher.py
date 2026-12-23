@@ -105,16 +105,6 @@ def build_tool(env: dict, name: str) -> Path:
                key=lambda p: [int(x) for x in re.findall(r'\d+', p.parent.name)])
 
 
-def debug_keystore(env: dict) -> Path:
-    keystore = Path.home() / '.android/debug.keystore'
-    if not keystore.exists():
-        keystore.parent.mkdir(exist_ok=True)
-        run([Path(env['JAVA_HOME']) / 'bin/keytool', '-genkeypair', '-keystore', keystore,
-             '-storepass', 'android', '-alias', 'androiddebugkey', '-keypass', 'android',
-             '-keyalg', 'RSA', '-validity', '10000', '-dname', 'CN=Android Debug,O=Android,C=US'], env)
-    return keystore
-
-
 def package(platform: str, env: dict, side_by_side: str | None, trollstore: bool) -> Path:
     out = OUTPUT / platform
     out.mkdir(parents=True, exist_ok=True)
@@ -151,7 +141,7 @@ def package(platform: str, env: dict, side_by_side: str | None, trollstore: bool
     with tempfile.TemporaryDirectory(dir=out) as temporary:
         aligned = Path(temporary) / 'aligned.apk'
         run([build_tool(env, 'zipalign'), '-f', '-P', '16', '4', unsigned, aligned], env)
-        run([build_tool(env, 'apksigner'), 'sign', '--ks', debug_keystore(env), '--ks-pass', 'pass:android',
+        run([build_tool(env, 'apksigner'), 'sign', '--ks', toolchain.debug_keystore(Path(env['JAVA_HOME'])), '--ks-pass', 'pass:android',
              '--ks-key-alias', 'androiddebugkey', '--key-pass', 'pass:android',
              '--v4-signing-enabled', 'false', '--out', apk, aligned], env)
     run([sys.executable, ROOT / 'tools/android/check-apk.py', apk], env)

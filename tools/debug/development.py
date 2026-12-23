@@ -185,6 +185,11 @@ def running(session, deadline=None):
             raise
         if pid == session['pid']:
             return True
+        if package(session) == screen_runner.PACKAGE:
+            result = adb(session['serial'], 'shell', 'run-as', screen_runner.PACKAGE, 'cat', 'files/runner-exit',
+                         check=False, timeout=remaining(deadline, 15)).split()
+            if len(result) == 2 and result[0] == session['pid'] and result[1].isdigit():
+                save(ended.parent / 'session.json', {'exit_code': int(result[1])})
         ended.touch()
         return False
     entry = control.read_entry(control.registry_dir() / f"{session['pid']}.json")
@@ -275,7 +280,7 @@ def open_game(session, deadline):
 def start_screen_runner(config, library, run):
     """Run adv-run as a library inside the small app that gives it a window."""
     serial, name = config['serial'], screen_runner.PACKAGE
-    paths = env.cargo('android')
+    paths = env.screen_tools()
     installed = adb(serial, 'shell', f'dumpsys package {name} | grep versionName= || true')
     if f'versionName={screen_runner.version()}' not in installed.split():
         install(serial, screen_runner.build(paths['ANDROID_HOME'], paths['JAVA_HOME'], WINDOW), name)
@@ -288,6 +293,7 @@ def start_screen_runner(config, library, run):
         adb(serial, 'push', str(stripped), remote, timeout=180)
         adb(serial, 'shell', 'chmod', '644', remote)
         adb(serial, 'shell', shlex.join(['run-as', name, 'mkdir', '-p', 'files']))
+        adb(serial, 'shell', 'run-as', name, 'rm', '-f', 'files/runner-exit')
         adb(serial, 'shell', shlex.join(['run-as', name, 'cp', remote, 'files/' + stripped.name]), timeout=60)
     finally:
         adb(serial, 'shell', 'rm', '-f', remote, check=False)

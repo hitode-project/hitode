@@ -144,7 +144,7 @@ class Development(unittest.TestCase):
         with patch.object(sessions, 'adb', side_effect=adb), patch.object(sessions, 'RUNS', self.run_dir / 'runs'), \
                 patch.object(sessions, 'select_device', return_value='test'), \
                 patch.object(sessions, 'wait_ready', return_value={'state': 'running'}), \
-                patch.object(sessions.env, 'cargo', return_value=tools), \
+                patch.object(sessions.env, 'screen_tools', return_value=tools), \
                 patch.object(sessions.subprocess, 'run') as strip, \
                 patch.object(window, 'build', return_value='window.apk'), \
                 patch.object(sessions.webview, 'open_game') as opened:
@@ -158,7 +158,7 @@ class Development(unittest.TestCase):
         reply, calls, strip = self.runner_up()
         self.assertEqual(reply['state'], 'running')
         self.assertIn(('install', '-r', 'window.apk'), calls)
-        self.assertIn(str(self.run_dir / 'library.so'), strip.call_args.args[0])
+        self.assertIn(str((self.run_dir / 'library.so').resolve()), strip.call_args.args[0])
         start = next(words[1] for words in calls if words[1].startswith('am start'))
         self.assertIn(f'{name}/.RunnerActivity', start)
         self.assertIn(r"'/games/a\, b/Game.exe,--wine,/wine,--debug'", start)
@@ -167,9 +167,15 @@ class Development(unittest.TestCase):
         session = sessions.read(sessions.STATE / 'session.json')
         self.assertEqual((session['kind'], session['package'], session['pid']), ('app', name, '43'))
 
-        with patch.object(sessions, 'adb', side_effect=['43', '', '']) as adb:
+        with patch.object(sessions, 'adb', side_effect=['43', '', '', '']) as adb:
             self.assertEqual(self.cli('down')['state'], 'exited')
         self.assertIn(('test', 'shell', 'am', 'force-stop', name), [call.args for call in adb.call_args_list])
+
+    def test_runner_reports_exit_from_the_same_process(self):
+        self.cli('use', 'android', '--exe', '/games/a/Game.exe', '--wine', '/wine')
+        self.runner_up()
+        with patch.object(sessions, 'adb', side_effect=['', '43 17']):
+            self.assertEqual(self.cli('wait', 'exit')['exit_code'], 17)
 
     def test_runner_window_is_installed_once(self):
         self.cli('use', 'android', '--exe', '/games/a/Game.exe', '--wine', '/wine')

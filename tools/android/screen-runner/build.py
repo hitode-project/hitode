@@ -12,6 +12,10 @@ import subprocess
 import sys
 import zipfile
 
+if __name__ == '__main__':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+import env
+
 HERE = Path(__file__).resolve().parent
 # The runner reads its General MIDI bank from the APK, as in the launcher.
 BANK = HERE.parents[2] / 'vendor/fluidr3mono/FluidR3Mono_GM.sf3'
@@ -54,7 +58,7 @@ def build(sdk, java, output):
         apk.write(BANK, 'assets/' + BANK.name)
     subprocess.run([tools / 'zipalign', '-f', '4', unsigned, aligned], check=True)
     jar('apksigner.jar', 'com.android.apksigner.ApkSignerTool', 'sign', '--ks',
-        Path.home() / '.android/debug.keystore', '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
+        env.debug_keystore(java.parent), '--ks-pass', 'pass:android', '--key-pass', 'pass:android',
         '--out', aligned.with_name('signed.apk'), aligned)
     aligned.with_name('signed.apk').replace(signed)
     return signed

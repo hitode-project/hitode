@@ -146,6 +146,9 @@ python3 tools/dev.py down
   frame rate, the mean frame time and the 99th percentile of the last second.
   Use it to repeat builds of native code. The small app installs once; each
   `up` copies the new library into it. `--binary` takes `libadv_run_screen.so`.
+  Recreating the Activity reattaches the window to the same session. A normal
+  exit records the guest exit code for `wait exit` and ends the runner process.
+  A forced stop has no guest exit code.
   Touch, `ctl`, `shot` and `down` work as for the launcher. Guest dialogs are
   only logged. Its saves and Wine prefix stay in the app between runs, apart
   from the launcher's. Close a running launcher first.

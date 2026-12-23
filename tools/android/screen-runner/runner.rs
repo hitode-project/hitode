@@ -115,6 +115,7 @@ fn run(start: &Start, window: Option<NonNull<ANativeWindow>>) -> Result<Game, St
     }));
     // SAFETY: the caller's window is live, and the view acquires a reference.
     unsafe { view.set_window(Some(window), width, height) };
+    let exit_file = start.files.join("runner-exit");
     let execution = Execution::new(wine)?;
     // SAFETY: as above; the session acquires a reference.
     let session = unsafe {
@@ -123,9 +124,17 @@ fn run(start: &Start, window: Option<NonNull<ANativeWindow>>) -> Result<Game, St
             window,
             start.size,
             options,
-            Box::new(|result| {
+            Box::new(move |result| {
                 let ended = match result {
-                    Ok(finished) => format!("exit code {}", finished.exit_code),
+                    Ok(finished) => {
+                        let code = finished.exit_code;
+                        if let Err(error) =
+                            std::fs::write(&exit_file, format!("{} {code}", std::process::id()))
+                        {
+                            log::warn!("recording runner exit: {error}");
+                        }
+                        format!("exit code {code}")
+                    }
                     Err(error) => error.message,
                 };
                 ENDED.set(Some(ended));
@@ -149,7 +158,7 @@ fn text(env: &JNIEnv<'_>, text: Option<String>) -> jstring {
 pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeStart(
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
-    activity: JObject<'_>,
+    application: JObject<'_>,
     words: JObjectArray<'_>,
     files: JString<'_>,
     surface: JObject<'_>,
@@ -168,16 +177,21 @@ pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeStart(
             density: f64::from(density),
         };
         let vm = env.get_java_vm().map_err(|e| e.to_string())?;
-        let context = env.new_global_ref(&activity).map_err(|e| e.to_string())?;
-        // SAFETY: the VM and the leaked reference live as long as the process,
-        // and the activity starts one game in it.
-        unsafe {
-            ndk_context::initialize_android_context(
-                vm.get_java_vm_pointer().cast(),
-                context.as_obj().as_raw().cast(),
-            );
-        }
-        std::mem::forget(context);
+        static APPLICATION: std::sync::OnceLock<jni::objects::GlobalRef> =
+            std::sync::OnceLock::new();
+        let context = env
+            .new_global_ref(&application)
+            .map_err(|e| e.to_string())?;
+        APPLICATION.get_or_init(|| {
+            // SAFETY: the VM and application reference live for the process.
+            unsafe {
+                ndk_context::initialize_android_context(
+                    vm.get_java_vm_pointer().cast(),
+                    context.as_obj().as_raw().cast(),
+                );
+            }
+            context
+        });
         with_window(&env, &surface, |window| run(&start, window))
     };
     match start() {

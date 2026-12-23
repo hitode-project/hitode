@@ -45,7 +45,8 @@ per-run `--data-dir`.
 
 `python tools/dev.py build screen` builds the same runner as a library, with
 the small APK that gives it a window and a frame rate display. It also needs
-the Android SDK and JDK 21 but skips Tauri, the frontend and Gradle. Run it
+the Android SDK and JDK 21. It skips FFmpeg, Tauri, the frontend and Gradle.
+The build creates an Android debug signing key if one is missing. Run it
 with `up --runner`, described in
 [Development sessions](investigation.md#development-sessions).
 

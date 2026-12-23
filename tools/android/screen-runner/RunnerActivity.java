@@ -23,9 +23,11 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
     private static final long HUD_MS = 500;
     private SurfaceView surface;
     private TextView hud;
-    private boolean started;
+    // A configuration change replaces the window, not the running session.
+    private static boolean started;
+    private final Runnable refreshHud = this::refresh;
 
-    private static native String nativeStart(Activity activity, String[] arguments, String files,
+    private static native String nativeStart(android.content.Context context, String[] arguments, String files,
             Surface surface, int width, int height, float density);
     private static native void nativeSurface(Surface surface, int width, int height);
     private static native void nativeTouch(int pointer, int action, float x, float y, float radius);
@@ -58,14 +60,27 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN);
         setContentView(root);
-        hud.post(this::refresh);
+        hud.post(refreshHud);
+    }
+
+    private void endSession() {
+        finishAndRemoveTask();
+        // Each deployment loads a different library at the same path. A cached
+        // process would keep both the old library and its debugger socket.
+        android.os.Process.killProcess(android.os.Process.myPid());
+    }
+
+    @Override
+    protected void onDestroy() {
+        hud.removeCallbacks(refreshHud);
+        super.onDestroy();
     }
 
     private void refresh() {
         String ended = started ? nativeEnded() : null;
         if (ended != null) {
             Log.i("adv-run", "ended: " + ended);
-            finishAndRemoveTask();
+            endSession();
             return;
         }
         float[] frames = started ? nativeFrames() : new float[0];
@@ -79,7 +94,7 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
             float p99 = frames[Math.min(frames.length - 1, frames.length * 99 / 100)];
             hud.setText(String.format(Locale.ROOT, "%5.1f fps\n%5.1f ms\n%5.1f p99", 1000 / mean, mean, p99));
         }
-        hud.postDelayed(this::refresh, HUD_MS);
+        hud.postDelayed(refreshHud, HUD_MS);
     }
 
     @Override
@@ -91,11 +106,11 @@ public final class RunnerActivity extends Activity implements SurfaceHolder.Call
             nativeSurface(holder.getSurface(), width, height);
             return;
         }
-        String error = nativeStart(this, getIntent().getStringArrayExtra("arguments"), getFilesDir().getPath(),
+        String error = nativeStart(getApplicationContext(), getIntent().getStringArrayExtra("arguments"), getFilesDir().getPath(),
                 holder.getSurface(), width, height, getResources().getDisplayMetrics().density);
         if (error != null) {
             Log.e("adv-run", error);
-            finishAndRemoveTask();
+            endSession();
             return;
         }
         started = true;
