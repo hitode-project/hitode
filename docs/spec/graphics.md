@@ -971,7 +971,7 @@ A disabled color operation or an unbound texture selected by the first color arg
 **Verification**: Test
 **Basis**: Wine d3d9 `colorfill_test`, which passes on Windows.
 
-Plain surfaces with native texels stage dirty regions in packed rows. An outstanding upload MUST NOT require a copy of the entire CPU baseline to update a smaller region. Pending uploads MUST retain immutable pixels through GPU completion.
+Plain surfaces with native texels stage dirty regions in packed rows. An outstanding upload MUST NOT require a copy of the entire CPU baseline to update a smaller region. Pending uploads MUST retain immutable pixels through GPU completion. Whole tiles may share immutable rows from up to 16 retained uploads per surface for the next CPU comparison. A partial tile update MUST preserve the baseline outside the lock. Retained staging capacity for these comparisons MUST stay within twice the total size of the covered tiles, counting edge tiles at full size.
 
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
 

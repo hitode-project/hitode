@@ -826,16 +826,16 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     let bpp = 4usize;
     let pitch = w as usize * bpp;
     let full = Rect { x: 0, y: 0, w, h };
-    let mut shadow = vec![0u8; h as usize * pitch];
-    let mut current = shadow.clone();
+    let shadow = Shadow::from(vec![0u8; h as usize * pitch]);
+    let mut current = shadow.bytes.clone();
 
     // Identical buffers produce no upload rectangles.
-    assert!(diff_dirty_rects(&current, &mut shadow, pitch, bpp, full).is_empty());
+    assert!(diff_dirty_rects(&current, &shadow, pitch, bpp, full).is_empty());
 
     // Two disjoint local changes produce two tight tile rectangles.
     current[4 * pitch + 8 * bpp] = 0xff; // tile (0, 0) -> (0..64, 0..32)
     current[100 * pitch + 200 * bpp] = 0xaa; // tile (3, 3) -> (192..256, 96..128)
-    let sparse = diff_dirty_rects(&current, &mut shadow, pitch, bpp, full);
+    let sparse = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
     assert_eq!(
         sparse,
         vec![
@@ -854,14 +854,11 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
         ]
     );
 
-    assert_eq!(shadow, current);
-    shadow.fill(0);
-
     // Adjacent tiles horizontally and vertically merge into one rectangle.
     current[4 * pitch + 70 * bpp] = 0xff; // tile (1, 0)
     current[40 * pitch + 8 * bpp] = 0xff; // tile (0, 1)
     current[40 * pitch + 70 * bpp] = 0xff; // tile (1, 1)
-    let merged = diff_dirty_rects(&current, &mut shadow, pitch, bpp, full);
+    let merged = diff_dirty_rects(&current, &shadow, pitch, bpp, full);
     assert_eq!(
         merged,
         vec![
@@ -883,7 +880,7 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     // Dense (>= 60%) changes coalesce into a single bounding rectangle.
     current.fill(0x55);
     assert_eq!(
-        diff_dirty_rects(&current, &mut shadow, pitch, bpp, full),
+        diff_dirty_rects(&current, &shadow, pitch, bpp, full),
         vec![full]
     );
 }
@@ -892,8 +889,8 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
 #[test]
 fn fragmented_uploads_preserve_gaps_and_lock_edges_within_the_budget() {
     let pitch = 1024 * 4;
-    let mut shadow = vec![0u8; 512 * pitch];
-    let mut current = shadow.clone();
+    let shadow = Shadow::from(vec![0u8; 512 * pitch]);
+    let mut current = shadow.bytes.clone();
     let lock = Rect {
         x: 3,
         y: 5,
@@ -908,7 +905,7 @@ fn fragmented_uploads_preserve_gaps_and_lock_edges_within_the_budget() {
         }
     }
     current[0] = 7;
-    let parts = diff_dirty_rects(&current, &mut shadow, pitch, 4, lock);
+    let parts = diff_dirty_rects(&current, &shadow, pitch, 4, lock);
     assert!(parts.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
     assert!(parts.iter().all(|r| r.clipped(lock) == *r));
     assert!(parts.iter().map(|r| r.w * r.h).sum::<u32>() < lock.w * lock.h / 2);
@@ -919,8 +916,120 @@ fn fragmented_uploads_preserve_gaps_and_lock_edges_within_the_budget() {
                 .any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
         );
     }
-    current[0] = 0;
-    assert_eq!(shadow, current);
+    assert_eq!(shadow.bytes[0], 0);
+}
+
+// spec: GFX-COPY-4
+#[test]
+fn partial_readonly_unlock_releases_an_oversized_patch() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let surface = f.surface(256, 32, 21, 0);
+    let pixels = vec![0xff12_3456u32; 256 * 32];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let rect = f.packet([64i32, 0, 256, 32]);
+    let locked = f.lock(surface, rect, 0x10);
+    f.m.cpu.write_u32(locked.pBits, 0).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let e = env(&mut f.m);
+    let shadow = resources::resource(&e, surface)
+        .unwrap()
+        .offscreen_shadow
+        .as_ref()
+        .unwrap();
+    assert!(shadow.tiles.iter().all(Option::is_none));
+    assert_eq!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+}
+
+// spec: GFX-COPY-4, GFX-REC-1
+#[test]
+fn independent_tile_updates_bound_mappings_and_preserve_every_pixel() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let count = MAX_OFFSCREEN_UPLOAD_RECTS * 2;
+    let width = count as u32 * OFFSCREEN_TILE_W;
+    let surface = f.surface(width, OFFSCREEN_TILE_H, 21, 0);
+    let mut pixels = vec![0u32; (width * OFFSCREEN_TILE_H) as usize];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    for col in 0..count {
+        let x = col as u32 * OFFSCREEN_TILE_W;
+        let rect = f.packet([x, 0, x + OFFSCREEN_TILE_W, OFFSCREEN_TILE_H]);
+        let part = f.lock(surface, rect, 0);
+        pixels[x as usize] = 0xff000000 | x;
+        f.m.cpu.write_u32(part.pBits, pixels[x as usize]).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    }
+    let e = env(&mut f.m);
+    let shadow = resources::resource(&e, surface)
+        .unwrap()
+        .offscreen_shadow
+        .as_ref()
+        .unwrap();
+    assert!(shadow.patches.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    let commands = f.m.ext.get::<State>().frames.recorded_commands;
+    let full = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(full.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    assert_eq!(f.m.ext.get::<State>().frames.recorded_commands, commands);
+    let image = f.image(surface);
+    assert_eq!(f.pixels(&image), bytemuck::cast_slice::<_, u8>(&pixels));
+}
+
+// spec: GFX-COPY-4, GFX-REC-1
+#[test]
+fn shared_upload_tiles_survive_partial_locks_and_replacement() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let (w, h) = (193, 95);
+    let surface = f.surface(w, h, 21, 0);
+    let mut pixels = vec![0xff12_3456u32; (w * h) as usize];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    {
+        let env = env(&mut f.m);
+        let shadow = resources::resource(&env, surface)
+            .unwrap()
+            .offscreen_shadow
+            .as_ref()
+            .unwrap();
+        assert!(shadow.tiles.iter().all(Option::is_some) && !shadow.tiles.is_empty());
+        assert_ne!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+    }
+
+    // Replace most of the first allocation, including the short bottom band.
+    let next = f.lock(surface, 0, 0);
+    pixels[w as usize * 32..].fill(0xff99_9988);
+    f.m.cpu
+        .write(next.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+
+    // The partial update straddles two row bands and the last column.
+    let rect = f.packet([191i32, 63, 193, 65]);
+    let part = f.lock(surface, rect, 0);
+    pixels[(63 * w + 191) as usize] = 0xff01_2376;
+    f.m.cpu.write_u32(part.pBits, 0xff01_2376).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let readonly = f.lock(surface, 0, 0x10);
+    f.m.cpu.write_u32(readonly.pBits, 0).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let commands = f.m.ext.get::<State>().frames.recorded_commands;
+    let last = f.lock(surface, 0, 0);
+    assert_eq!(f.m.cpu.read_u32(last.pBits).unwrap(), pixels[0]);
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    assert_eq!(f.m.ext.get::<State>().frames.recorded_commands, commands);
+    let image = f.image(surface);
+    assert_eq!(f.pixels(&image), bytemuck::cast_slice::<_, u8>(&pixels));
 }
 
 #[test]

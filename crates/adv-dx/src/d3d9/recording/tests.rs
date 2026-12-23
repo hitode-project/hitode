@@ -316,6 +316,41 @@ fn readback_prediction_requires_a_repeated_sequence() {
 
 // spec: GFX-REC-1, GFX-REC-2, GFX-REC-5
 #[test]
+fn readback_uploads_do_not_repeatedly_drain_pending_draws() {
+    for intervening in [false, true] {
+        let mut f = fixture();
+        let surface = f.surface(256, 64, 21, 0);
+        let system = f.surface(16, 12, 22, 2);
+        f.lock(surface, 0, 0);
+        f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+        clear(&mut f, 0xff112233);
+        f.okay(
+            "IDirect3DDevice9::GetRenderTargetData",
+            &[f.device, f.back, system],
+        );
+        f.lock(system, 0, 0);
+        f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+        if intervening {
+            let d = draw(&mut f);
+            record_draw(&mut f, d);
+        }
+        let rect = f.packet([0i32, 0, 1, 1]);
+        for n in 1..=8 {
+            let part = f.lock(surface, rect, 0);
+            f.m.cpu.write_u32(part.pBits, n).unwrap();
+            f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+        }
+        assert_eq!(
+            f.m.ext.get::<State>().frames.flushes[Reason::Handoff as usize],
+            u64::from(!intervening)
+        );
+        let image = f.image(surface);
+        assert_eq!(&f.pixels(&image)[..4], &8u32.to_le_bytes());
+    }
+}
+
+// spec: GFX-REC-1, GFX-REC-2, GFX-REC-5
+#[test]
 fn readback_hands_off_the_changed_pass_and_keeps_the_next_target_queued() {
     let mut f = fixture();
     let system = f.surface(16, 12, 22, 2);

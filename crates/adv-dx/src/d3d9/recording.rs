@@ -774,12 +774,16 @@ impl Recording {
     }
 }
 
-/// After a readback has committed this frame, pass the immutable dirty rows
-/// to the graphics worker while the guest records their consumers.
-pub(super) fn hand_off_upload(env: &mut Env<'_>, resource: Id) {
+/// Hand off the first upload batch directly following readback. Later edits
+/// stay batched, and unrelated queued draws never need a dependency scan.
+pub(super) fn hand_off_upload(env: &mut Env<'_>, resource: Id, count: usize) {
     let owner = owner(env, resource);
     let f = frame(env, owner);
-    if f.core.partial && f.first_readback.is_some() && !f.core.commands.is_empty() {
+    if f.core.partial
+        && f.core.commands.len() == count
+        && f.first_readback
+            .is_some_and(|(_, at)| f.core.damage.len() == at + count)
+    {
         let target = key::content(env, resource, None, 0);
         submit_prefix(env, owner, (target, Handoff::Encode));
     }
