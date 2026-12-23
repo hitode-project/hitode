@@ -68,9 +68,13 @@ const MAX_PARENT_REVS: usize = 16;
 const MAX_RECENT_ANCESTORS: usize = 64;
 const MAX_PINNED_REVS: usize = 64;
 const MAX_LINEAGE_HOPS: usize = 256;
-/// Branches that one conflict offers. The merge names each of them, and half of
-/// its lineage stays free for older revisions. Further branches come up next time.
-const MAX_CONFLICT_BRANCHES: usize = MAX_RECENT_ANCESTORS / 2;
+/// What this device remembers of a set's lineage. A manifest names the first of it.
+const MAX_KNOWN_ANCESTORS: usize = 512;
+/// Branches that one conflict offers. The merge names each of them and the save
+/// of this device. Further branches come up next time.
+const MAX_CONFLICT_BRANCHES: usize = MAX_RECENT_ANCESTORS - 1;
+/// How often a sync starts over because another device published first.
+const PUBLISH_ATTEMPTS: usize = 4;
 /// Requests for device documents that run at a time.
 const HEAD_FETCHES: usize = 8;
 /// How long an unnamed cached manifest stays, as it may belong to a sync that is
@@ -676,6 +680,31 @@ pub enum HeadFetchResult {
     },
 }
 
+/// The state of a device's document that a new one was made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Seen<'a> {
+    Absent,
+    Tag(&'a str),
+    /// The remote has no tags.
+    Untagged,
+}
+
+impl<'a> Seen<'a> {
+    fn of(cached: Option<&'a CachedDeviceHeads>) -> Self {
+        match cached {
+            None => Self::Absent,
+            Some(cached) => cached.etag.as_deref().map_or(Self::Untagged, Self::Tag),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeadPut {
+    Written(Option<String>),
+    /// Another device with the same identity published meanwhile.
+    Changed,
+}
+
 /// Transport interface implemented by WebDAV, S3, LAN mTLS peers, encrypted
 /// wrappers and in-memory test backends.
 pub trait SyncTransport: Sync {
@@ -687,7 +716,8 @@ pub trait SyncTransport: Sync {
         device_id: &str,
         if_none_match: Option<&str>,
     ) -> Result<HeadFetchResult, String>;
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String>;
+    /// Replaces the document that was read as `seen`, and nothing newer.
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String>;
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String>;
     fn put_revision(&self, rev: &RemoteRevision) -> Result<(), String>;
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String>;
@@ -1172,6 +1202,7 @@ fn merge_recent_ancestors(
     direct_parents: &[AncestorRef],
     named: &HashSet<String>,
     older: &[&[AncestorRef]],
+    limit: usize,
 ) -> Vec<AncestorRef> {
     let older = || older.iter().copied().flatten();
     let still_named = older().filter(|item| named.contains(&item.rev_id));
@@ -1180,12 +1211,88 @@ fn merge_recent_ancestors(
     for item in direct_parents.iter().chain(still_named).chain(older()) {
         if !item.rev_id.is_empty() && seen.insert(item.rev_id.as_str()) {
             out.push(item.clone());
-            if out.len() >= MAX_RECENT_ANCESTORS {
+            if out.len() >= limit {
                 break;
             }
         }
     }
     out
+}
+
+/// What a device publishes of a set that is deleted. It names the last save that
+/// the deletion covers, as the clocks of two devices prove nothing.
+fn deleted_head(
+    state: &SyncLocalState,
+    work_key: &str,
+    ssid: &str,
+    deleted_at: u64,
+) -> RemoteSetHead {
+    let known = state.set_ancestors.get(&scope_key(work_key, ssid));
+    let last = known.and_then(|known| known.first()).cloned();
+    let (head_rev, content_digest) = last
+        .map(|last| (last.rev_id, last.content_digest))
+        .unwrap_or_default();
+    RemoteSetHead {
+        sync_set_id: ssid.to_owned(),
+        set_name: String::new(),
+        name_updated_at: 0,
+        head_rev,
+        content_digest,
+        compat: None,
+        updated_at: deleted_at,
+        pinned_revs: Vec::new(),
+        deleted_at: Some(deleted_at),
+    }
+}
+
+/// A deletion that other devices publish.
+#[derive(Clone, Debug, Default)]
+struct Deletion {
+    at: u64,
+    /// The last saves that it covers.
+    heads: Vec<AncestorRef>,
+}
+
+/// Whether nothing newer than the deletion is among `remotes`. A save counts as
+/// covered if it is one that the deleted set came from, and as newer if it was
+/// made from the deleted one. The clocks decide about others.
+fn stays_deleted(
+    data_dir: &Path,
+    transport: &dyn SyncTransport,
+    work_key: &str,
+    ssid: &str,
+    deleted_at: u64,
+    covered: &[AncestorRef],
+    remotes: &[HeadCandidate],
+) -> bool {
+    let among = |list: &[AncestorRef], rev: &str| list.iter().any(|item| item.rev_id == rev);
+    let mut open: Vec<_> = remotes
+        .iter()
+        .filter(|remote| !among(covered, &remote.rev_id))
+        .collect();
+    if open.is_empty() {
+        return true;
+    }
+    let manifest =
+        |rev: &str| fetch_remote_revision_cached(data_dir, transport, rev, work_key, ssid);
+    // This device may never have had the set, and then knows only its last save.
+    for last in covered.iter().take(MAX_PARENT_REVS) {
+        if let Ok(Some(last)) = manifest(&last.rev_id) {
+            open.retain(|remote| !among(&last.recent_ancestors, &remote.rev_id));
+            break;
+        }
+    }
+    open.iter().all(|remote| match manifest(&remote.rev_id) {
+        Ok(Some(rev))
+            if rev
+                .recent_ancestors
+                .iter()
+                .any(|item| among(covered, &item.rev_id)) =>
+        {
+            false
+        }
+        _ => remote.updated_at <= deleted_at,
+    })
 }
 
 /// Every revision that a known device names as its head of this set.
@@ -1403,6 +1510,37 @@ pub struct GameSyncReport {
     pub work_key: Option<String>,
     pub outcomes: Vec<SetSyncOutcome>,
     pub head_published: bool,
+}
+
+impl GameSyncReport {
+    /// Adds what a later pass brought. A set shows what changed it, even when that
+    /// pass has nothing new.
+    pub(crate) fn add_later(&mut self, later: Self) {
+        fn weight(outcome: &SetSyncOutcome) -> u8 {
+            match outcome {
+                SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_) => 4,
+                SetSyncOutcome::Pulled { .. }
+                | SetSyncOutcome::CreatedLocalSet { .. }
+                | SetSyncOutcome::DeletedLocalSet { .. } => 3,
+                SetSyncOutcome::Skipped { .. } => 2,
+                SetSyncOutcome::Pushed { .. } => 1,
+                SetSyncOutcome::UpToDate { .. } => 0,
+            }
+        }
+        self.work_key = later.work_key.or(self.work_key.take());
+        self.head_published |= later.head_published;
+        for outcome in later.outcomes {
+            match self
+                .outcomes
+                .iter_mut()
+                .find(|known| known.sync_set_id() == outcome.sync_set_id())
+            {
+                Some(known) if weight(&outcome) >= weight(known) => *known = outcome,
+                Some(_) => {}
+                None => self.outcomes.push(outcome),
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1663,7 +1801,16 @@ fn fetch_self_device_heads(
             }
         }
         // On 404 or rollback, preserve local cached self_doc so other games' entries are not wiped.
-        _ => Ok(cached_doc.unwrap_or_else(|| empty_device_heads(identity))),
+        other => {
+            let etag = match other {
+                HeadFetchResult::Fetched { etag, .. } => etag,
+                _ => None,
+            };
+            if let Some(cached) = head_cache.get_mut(&ckey) {
+                cached.etag = etag;
+            }
+            Ok(cached_doc.unwrap_or_else(|| empty_device_heads(identity)))
+        }
     }
 }
 
@@ -1916,11 +2063,13 @@ fn record_lineage_in_state(
     let key = scope_key(work_key, sync_set_id);
     let existing = state.set_ancestors.remove(&key).unwrap_or_default();
     let named = named_heads(state, work_key, sync_set_id);
-    let mut merged = merge_recent_ancestors(direct_parents, &named, &[newer, &existing]);
+    let limit = MAX_KNOWN_ANCESTORS;
+    let mut merged = merge_recent_ancestors(direct_parents, &named, &[newer, &existing], limit);
     merged.retain(|item| item.rev_id != head_ref.rev_id);
     let mut stored = vec![head_ref];
-    stored.extend(merged.iter().take(MAX_RECENT_ANCESTORS - 1).cloned());
+    stored.extend(merged.iter().cloned());
     state.set_ancestors.insert(key, stored);
+    merged.truncate(MAX_RECENT_ANCESTORS);
     merged
 }
 
@@ -1931,8 +2080,7 @@ fn upload_pinned_backups(
     already_published: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
     let mut pinned_ids = Vec::new();
-    // The newest come first. Others refuse a document that lists too many.
-    for rev in pinned_revs.iter().take(MAX_PINNED_REVS) {
+    for rev in listed_backups(pinned_revs) {
         if !already_published.contains(&rev.rev_id) {
             let _ = upload_revision_and_blobs(
                 ctx,
@@ -2277,6 +2425,27 @@ fn conflict_branches(remotes: &[HeadCandidate]) -> Vec<ConflictRemoteBranch> {
     branches
 }
 
+/// The locked backups that a device lists, the newest first. Others refuse a
+/// document that lists too many.
+fn listed_backups(pinned: &[SaveRevision]) -> impl Iterator<Item = &SaveRevision> {
+    pinned.iter().take(MAX_PINNED_REVS)
+}
+
+/// Whether the heads document says all that this device has of a set.
+fn is_published(doc: &DeviceHeadsDoc, work_key: &str, ssid: &str, snap: &LocalSetSnapshot) -> bool {
+    let head = doc.works.get(work_key).and_then(|sets| sets.get(ssid));
+    head.is_some_and(|head| {
+        snap.head_rev
+            .as_ref()
+            .is_some_and(|rev| rev.rev_id == head.head_rev)
+            && head.set_name == snap.meta.name
+            && head.name_updated_at == snap.meta.name_updated_at
+            && listed_backups(&snap.pinned_revs)
+                .map(|rev| &rev.rev_id)
+                .eq(&head.pinned_revs)
+    })
+}
+
 /// Processes ONE save set during Phase 2 (unlocked network & verified CAS I/O).
 #[allow(clippy::too_many_arguments)]
 fn phase2_process_one_set(
@@ -2286,7 +2455,7 @@ fn phase2_process_one_set(
     ssid: &str,
     local_snap: Option<&LocalSetSnapshot>,
     remote_cands: &[HeadCandidate],
-    remote_tombstone: Option<u64>,
+    remote_deletion: Option<&Deletion>,
     has_pending_tx: bool,
     is_temporary_active: bool,
     identity: &DeviceIdentity,
@@ -2316,13 +2485,33 @@ fn phase2_process_one_set(
                         && published.content_digest != local_rev.content_digest
                 })
         });
+    let scope = scope_key(work_key, ssid);
+    let remote_tombstone = remote_deletion.map(|deletion| deletion.at);
+    let covered: Vec<AncestorRef> = {
+        let remote = remote_deletion.into_iter().flat_map(|d| &d.heads);
+        let known = working_state.set_ancestors.get(&scope);
+        remote.chain(known.into_iter().flatten()).cloned().collect()
+    };
+    let deleted_since = |remotes: &[HeadCandidate], del_at: u64| {
+        stays_deleted(
+            data_dir, transport, work_key, ssid, del_at, &covered, remotes,
+        )
+    };
+    let deleted_here = |snap: &LocalSetSnapshot, del_at: u64| {
+        del_at > snap.meta.updated_at
+            || remote_deletion.is_some_and(|deletion| {
+                snap.head_rev
+                    .as_ref()
+                    .is_some_and(|head| deletion.heads.iter().any(|d| d.rev_id == head.rev_id))
+            })
+    };
     if let (Some(snap), Some(del_at)) = (local_snap, remote_tombstone)
         && ssid != DEFAULT_SET_NAME
         && !snap.is_active
         && snap.pinned_revs.is_empty()
         && !has_unpublished_local_progress
-        && del_at > snap.meta.updated_at
-        && remote_cands.iter().all(|r| r.updated_at <= del_at)
+        && deleted_here(snap, del_at)
+        && deleted_since(remote_cands, del_at)
     {
         return Ok(StagedSetCommit::DeleteLocalSet {
             sync_set_id: ssid.to_owned(),
@@ -2341,8 +2530,14 @@ fn phase2_process_one_set(
     if local_snap.is_none()
         && ssid != DEFAULT_SET_NAME
         && let Some(del_at) = local_tombstone.max(remote_tombstone)
-        && remote_cands.iter().all(|r| r.updated_at <= del_at)
+        && deleted_since(remote_cands, del_at)
     {
+        if let Some(deletion) = remote_deletion
+            && !deletion.heads.is_empty()
+        {
+            let known = working_state.set_ancestors.entry(scope);
+            known.or_insert_with(|| deletion.heads.clone());
+        }
         working_state
             .tombstones
             .entry(work_key.to_owned())
@@ -2360,17 +2555,7 @@ fn phase2_process_one_set(
                 .or_default()
                 .insert(
                     ssid.to_owned(),
-                    RemoteSetHead {
-                        sync_set_id: ssid.to_owned(),
-                        set_name: String::new(),
-                        name_updated_at: 0,
-                        head_rev: String::new(),
-                        content_digest: String::new(),
-                        compat: None,
-                        updated_at: del_at,
-                        pinned_revs: Vec::new(),
-                        deleted_at: Some(del_at),
-                    },
+                    deleted_head(working_state, work_key, ssid, del_at),
                 );
             *dirty_self_doc = true;
         }
@@ -2507,16 +2692,9 @@ fn phase2_process_one_set(
                         rev_id: Some(l_cand.rev_id.clone()),
                     });
                 }
-                let already_published = self_doc
-                    .works
-                    .get(work_key)
-                    .and_then(|w| w.get(ssid))
-                    .is_some_and(|h| {
-                        h.head_rev == l_cand.rev_id
-                            && h.set_name == snap.meta.name
-                            && h.name_updated_at == snap.meta.name_updated_at
-                    });
-                if !already_published && let Some(ref head_rev) = snap.head_rev {
+                if !is_published(self_doc, work_key, ssid, snap)
+                    && let Some(ref head_rev) = snap.head_rev
+                {
                     let recent = record_lineage_in_state(
                         working_state,
                         work_key,
@@ -2575,16 +2753,7 @@ fn phase2_process_one_set(
                 .as_ref()
                 .expect("PushLocal requires local head");
             let rename_from_remote = best_remote_rename(&snap.meta, &valid_remote_cands, ssid);
-            let already_published = self_doc
-                .works
-                .get(work_key)
-                .and_then(|w| w.get(ssid))
-                .is_some_and(|h| {
-                    h.head_rev == head_rev.rev_id
-                        && h.set_name == snap.meta.name
-                        && h.name_updated_at == snap.meta.name_updated_at
-                });
-            if already_published {
+            if is_published(self_doc, work_key, ssid, snap) {
                 if let Some((new_name, name_ts)) = rename_from_remote {
                     return Ok(StagedSetCommit::ApplyRenameOnly {
                         sync_set_id: ssid.to_owned(),
@@ -3158,17 +3327,7 @@ fn phase3_commit_one_set(
                 .or_default()
                 .insert(
                     sync_set_id.clone(),
-                    RemoteSetHead {
-                        sync_set_id: sync_set_id.clone(),
-                        set_name: String::new(),
-                        name_updated_at: 0,
-                        head_rev: String::new(),
-                        content_digest: String::new(),
-                        compat: None,
-                        updated_at: deleted_at,
-                        pinned_revs: Vec::new(),
-                        deleted_at: Some(deleted_at),
-                    },
+                    deleted_head(working_state, work_key, &sync_set_id, deleted_at),
                 );
             *dirty_self_doc = true;
             Ok(SetSyncOutcome::DeletedLocalSet {
@@ -3203,16 +3362,44 @@ pub(crate) fn sync_game_core_with_activity(
     activity: Option<&crate::game_storage::Activity>,
 ) -> Result<GameSyncReport, String> {
     let _op_guard = lock_sync_op();
+    let mut all = GameSyncReport {
+        game_id: game.id.clone(),
+        work_key: None,
+        outcomes: Vec::new(),
+        head_published: false,
+    };
+    for _ in 0..PUBLISH_ATTEMPTS {
+        let (report, published) =
+            sync_game_once(game, roots, reg_io, transport, is_game_running, activity)?;
+        all.add_later(report);
+        if published {
+            return Ok(all);
+        }
+    }
+    Err("another device with the same identity keeps publishing; sync again".into())
+}
+
+/// Returns false if another device published first, so that its heads have to be
+/// looked at before this device's can be.
+fn sync_game_once(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    transport: &dyn SyncTransport,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+) -> Result<(GameSyncReport, bool), String> {
     let data_dir = roots.data_dir;
 
     // Phase 1 (locked): capture active snapshot and planning inputs.
     let Some(snap) = phase1_collect_local(game, roots, reg_io, is_game_running)? else {
-        return Ok(GameSyncReport {
+        let nothing = GameSyncReport {
             game_id: game.id.clone(),
             work_key: None,
             outcomes: Vec::new(),
             head_published: false,
-        });
+        };
+        return Ok((nothing, true));
     };
 
     // Phase 2 (unlocked): repo check, head docs, manifest/blob transfers.
@@ -3236,7 +3423,7 @@ pub(crate) fn sync_game_core_with_activity(
     self_doc.platform = snap.identity.platform.clone();
 
     let mut remotes_by_sync_id: BTreeMap<String, Vec<HeadCandidate>> = BTreeMap::new();
-    let mut remote_tombstones: BTreeMap<String, u64> = BTreeMap::new();
+    let mut remote_deletions: BTreeMap<String, Deletion> = BTreeMap::new();
     for doc in &remote_docs {
         if let Some(work_sets) = doc.works.get(&snap.work_key) {
             for (ssid, rhead) in work_sets {
@@ -3245,10 +3432,19 @@ pub(crate) fn sync_game_core_with_activity(
                 }
                 if let Some(del_at) = rhead.deleted_at {
                     if ssid != DEFAULT_SET_NAME {
-                        remote_tombstones
-                            .entry(ssid.clone())
-                            .and_modify(|cur| *cur = (*cur).max(del_at))
-                            .or_insert(del_at);
+                        let deletion = remote_deletions.entry(ssid.clone()).or_default();
+                        deletion.at = deletion.at.max(del_at);
+                        let head = AncestorRef {
+                            rev_id: rhead.head_rev.clone(),
+                            content_digest: rhead.content_digest.clone(),
+                        };
+                        // Older versions name none.
+                        if valid_id(&head.rev_id)
+                            && valid_sha256(&head.content_digest)
+                            && !deletion.heads.contains(&head)
+                        {
+                            deletion.heads.push(head);
+                        }
                     }
                     continue;
                 }
@@ -3277,6 +3473,7 @@ pub(crate) fn sync_game_core_with_activity(
     let mut all_sync_ids: BTreeSet<String> = BTreeSet::new();
     all_sync_ids.extend(snap.local_sets.keys().cloned());
     all_sync_ids.extend(remotes_by_sync_id.keys().cloned());
+    all_sync_ids.extend(remote_deletions.keys().cloned());
     if let Some(local_tombs) = working_state.tombstones.get(&snap.work_key) {
         all_sync_ids.extend(local_tombs.keys().cloned());
     }
@@ -3287,7 +3484,6 @@ pub(crate) fn sync_game_core_with_activity(
     for ssid in all_sync_ids {
         let local_set = snap.local_sets.get(&ssid);
         let remote_cands = remotes_by_sync_id.get(&ssid).cloned().unwrap_or_default();
-        let remote_tomb = remote_tombstones.get(&ssid).copied();
 
         let staged = match phase2_process_one_set(
             data_dir,
@@ -3296,7 +3492,7 @@ pub(crate) fn sync_game_core_with_activity(
             &ssid,
             local_set,
             &remote_cands,
-            remote_tomb,
+            remote_deletions.get(&ssid),
             snap.has_pending_tx,
             snap.is_temporary_active,
             &snap.identity,
@@ -3337,14 +3533,15 @@ pub(crate) fn sync_game_core_with_activity(
     }
 
     // Publish updated self head document (unlocked network), then merge state updates under lock.
-    let mut head_published = false;
-    let mut published_etag: Option<String> = None;
+    let mut put = None;
     if dirty_self_doc {
         self_doc.seq = self_doc.seq.saturating_add(1);
         self_doc.updated_at = library::now();
-        published_etag = transport.put_device_heads(&self_doc)?;
-        head_published = true;
+        let seen = Seen::of(working_state.remote_head_cache.get(&self_ckey));
+        put = Some(transport.put_device_heads(&self_doc, seen)?);
     }
+    let raced = put == Some(HeadPut::Changed);
+    let head_published = matches!(put, Some(HeadPut::Written(_)));
 
     with_sync_state_mut(data_dir, |state| {
         for (k, v) in working_state.set_ancestors {
@@ -3369,23 +3566,27 @@ pub(crate) fn sync_game_core_with_activity(
                 .or_default()
                 .extend(set);
         }
-        if head_published {
-            state.remote_head_cache.insert(
-                self_ckey,
-                CachedDeviceHeads {
-                    etag: published_etag,
-                    doc: self_doc,
-                },
-            );
+        if let Some(put) = put {
+            remember_put(state, self_ckey, put, self_doc);
         }
     })?;
 
-    Ok(GameSyncReport {
+    let report = GameSyncReport {
         game_id: game.id.clone(),
         work_key: Some(snap.work_key),
         outcomes,
         head_published,
-    })
+    };
+    Ok((report, !raced))
+}
+
+/// Without the document that another device replaced, the next sync finds this
+/// device's part missing there and publishes it.
+fn remember_put(state: &mut SyncLocalState, key: String, put: HeadPut, doc: DeviceHeadsDoc) {
+    if let HeadPut::Written(etag) = put {
+        let cached = CachedDeviceHeads { etag, doc };
+        state.remote_head_cache.insert(key, cached);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3412,6 +3613,13 @@ fn format_fork_name(base_set_name: &str, peer_name: &str, explicit: Option<&str>
     }
 }
 
+/// The start of `name` that fits into `limit` bytes.
+fn shortened(name: &str, limit: usize) -> &str {
+    let mut ends = (0..=limit.min(name.len())).rev();
+    let end = ends.find(|&at| name.is_char_boundary(at));
+    name[..end.unwrap_or(0)].trim_end()
+}
+
 /// Creates (or reuses on idempotent retry) an independent forked save set.
 #[allow(clippy::too_many_arguments)]
 fn create_or_reuse_fork_set(
@@ -3436,7 +3644,7 @@ fn create_or_reuse_fork_set(
         .collect();
     // Several devices may have the same name, and then the forks are numbered.
     let base = fork_name;
-    let mut fork_name = base.clone();
+    let mut fork_name = shortened(&base, MAX_NAME_LEN).to_owned();
     let mut number = 2;
     while let Some(taken) = existing.iter().find(|meta| meta.name == fork_name) {
         if let Some(hid) = taken.head_rev.as_deref()
@@ -3447,7 +3655,8 @@ fn create_or_reuse_fork_set(
             let ssid = ensure_sync_set_id(data_dir, &index, &mut taken)?;
             return Ok((taken, ssid, hrev));
         }
-        fork_name = format!("{base} {number}");
+        let ending = format!(" {number}");
+        fork_name = shortened(&base, MAX_NAME_LEN - ending.len()).to_owned() + &ending;
         number += 1;
     }
 
@@ -3909,19 +4118,14 @@ pub fn resolve_conflict_core(
 
     self_doc.seq = self_doc.seq.saturating_add(1);
     self_doc.updated_at = library::now();
-    let etag = transport.put_device_heads(&self_doc)?;
     let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
+    let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
+    let put = transport.put_device_heads(&self_doc, seen)?;
     with_sync_state_mut(data_dir, |state| {
         for (k, v) in state_snap.set_ancestors {
             state.set_ancestors.insert(k, v);
         }
-        state.remote_head_cache.insert(
-            self_ckey,
-            CachedDeviceHeads {
-                etag,
-                doc: self_doc,
-            },
-        );
+        remember_put(state, self_ckey, put, self_doc);
     })?;
 
     Ok(ConflictResolutionResult {
@@ -4043,8 +4247,9 @@ pub fn resolve_compat_mismatch_core(
                 );
             self_doc.seq = self_doc.seq.saturating_add(1);
             self_doc.updated_at = library::now();
-            let etag = transport.put_device_heads(&self_doc)?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
+            let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
+            let put = transport.put_device_heads(&self_doc, seen)?;
             let scope = scope_key(&mismatch.work_key, &mismatch.sync_set_id);
             with_sync_state_mut(data_dir, |state| {
                 state
@@ -4055,13 +4260,7 @@ pub fn resolve_compat_mismatch_core(
                 for (k, v) in state_snap.set_ancestors {
                     state.set_ancestors.insert(k, v);
                 }
-                state.remote_head_cache.insert(
-                    self_ckey,
-                    CachedDeviceHeads {
-                        etag,
-                        doc: self_doc,
-                    },
-                );
+                remember_put(state, self_ckey, put, self_doc);
             })?;
 
             Ok(SetSyncOutcome::CreatedLocalSet {
@@ -4132,19 +4331,14 @@ pub fn resolve_compat_mismatch_core(
                 );
             self_doc.seq = self_doc.seq.saturating_add(1);
             self_doc.updated_at = library::now();
-            let etag = transport.put_device_heads(&self_doc)?;
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
+            let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
+            let put = transport.put_device_heads(&self_doc, seen)?;
             with_sync_state_mut(data_dir, |state| {
                 for (k, v) in state_snap.set_ancestors {
                     state.set_ancestors.insert(k, v);
                 }
-                state.remote_head_cache.insert(
-                    self_ckey,
-                    CachedDeviceHeads {
-                        etag,
-                        doc: self_doc,
-                    },
-                );
+                remember_put(state, self_ckey, put, self_doc);
             })?;
 
             Ok(SetSyncOutcome::Pulled {
@@ -4225,7 +4419,8 @@ pub(crate) fn drop_unnamed_revisions(data_dir: &Path, grace: Duration) {
     let mut named = BTreeSet::new();
     let cached = state.remote_head_cache.into_values().map(|c| c.doc);
     for doc in cached.chain(crate::sync_lan::inbox_docs(data_dir)) {
-        for head in doc.works.into_values().flat_map(BTreeMap::into_values) {
+        let heads = doc.works.into_values().flat_map(BTreeMap::into_values);
+        for head in heads.filter(|head| head.deleted_at.is_none()) {
             named.insert(head.head_rev);
             named.extend(head.pinned_revs);
         }
@@ -4339,20 +4534,7 @@ pub(crate) fn build_local_device_heads_doc(
                 continue;
             }
             latest_updated = latest_updated.max(*del_at);
-            entry.insert(
-                ssid.clone(),
-                RemoteSetHead {
-                    sync_set_id: ssid.clone(),
-                    set_name: String::new(),
-                    name_updated_at: 0,
-                    head_rev: String::new(),
-                    content_digest: String::new(),
-                    compat: None,
-                    updated_at: *del_at,
-                    pinned_revs: Vec::new(),
-                    deleted_at: Some(*del_at),
-                },
-            );
+            entry.insert(ssid.clone(), deleted_head(&state, wk, ssid, *del_at));
         }
     }
 
@@ -4413,7 +4595,7 @@ pub(crate) fn load_local_remote_revision(
                 .unwrap_or_default();
             let named = named_heads(&state, &work_key, &ssid);
             let recent_ancestors: Vec<AncestorRef> =
-                merge_recent_ancestors(&parent_refs, &named, &[&known])
+                merge_recent_ancestors(&parent_refs, &named, &[&known], MAX_RECENT_ANCESTORS)
                     .into_iter()
                     .filter(|a| a.rev_id != rev.rev_id)
                     .collect();
@@ -4602,13 +4784,21 @@ mod tests {
             })
         }
 
-        fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+        fn put_device_heads(
+            &self,
+            doc: &DeviceHeadsDoc,
+            seen: Seen<'_>,
+        ) -> Result<HeadPut, String> {
             let mut g = self.inner.lock().unwrap();
+            let current = g.heads.get(&doc.device_id).map(|(etag, _)| etag.as_str());
+            if seen != Seen::Untagged && seen != current.map_or(Seen::Absent, Seen::Tag) {
+                return Ok(HeadPut::Changed);
+            }
             g.etag_seq += 1;
             let etag = format!("etag-{}", g.etag_seq);
             g.heads
                 .insert(doc.device_id.clone(), (etag.clone(), doc.clone()));
-            Ok(Some(etag))
+            Ok(HeadPut::Written(Some(etag)))
         }
 
         fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -5058,7 +5248,7 @@ mod tests {
                 Vec::new(),
             ),
         );
-        remote.put_device_heads(&b_doc).unwrap();
+        remote.put_device_heads(&b_doc, Seen::Untagged).unwrap();
 
         // Lagging device C (still on X) syncs: MUST report RemoteDivergence, NOT LocalVsRemote!
         let c_rep = dev_c.sync(&remote).unwrap();
@@ -5172,7 +5362,7 @@ mod tests {
                 Vec::new(),
             ),
         );
-        remote2.put_device_heads(&d2_doc).unwrap();
+        remote2.put_device_heads(&d2_doc, Seen::Untagged).unwrap();
 
         let fresh_rep = fresh.sync(&remote2).unwrap();
         assert!(matches!(
@@ -5296,7 +5486,7 @@ mod tests {
                     deleted_at: None,
                 },
             );
-        remote.put_device_heads(&rogue_doc).unwrap();
+        remote.put_device_heads(&rogue_doc, Seen::Untagged).unwrap();
 
         // Phone syncs v330: poisoned set is Skipped, while healthy default set STILL pulls!
         let rep = phone.sync(&remote).unwrap();

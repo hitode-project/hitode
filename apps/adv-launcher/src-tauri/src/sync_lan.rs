@@ -36,8 +36,8 @@ use crate::save_sets::{
 };
 use crate::save_sync::{
     self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
-    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
-    SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
+    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
+    SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
 };
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
@@ -92,8 +92,8 @@ const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
 const MAX_HAS_BLOBS_BATCH: usize = 4096;
 const INBOX_TRANSPORT: &str = "lan:inbox";
 const MAX_CONCURRENT_CONNS: usize = 8;
-/// Addresses that are tried at a time.
-const MAX_PROBES: usize = 32;
+/// Addresses that are tried at a time: more than a household has.
+const MAX_PROBES: usize = 128;
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const DEFAULT_PAIR_TTL_SECS: u64 = 180;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
@@ -414,6 +414,11 @@ fn add_trusted_peer_inner(
     })
 }
 
+/// The name under which the heads of a peer that answers itself are cached.
+fn peer_transport(device_id: &str) -> String {
+    format!("lan:{device_id}")
+}
+
 pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, String> {
     let removed = with_lan_config_mut(data_dir, |cfg| {
         let before = cfg.peers.len();
@@ -423,7 +428,9 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
     if valid_id(device_id) {
         let inbox = lan_inbox_dir(data_dir).join(device_id);
         let _ = fs::remove_dir_all(inbox);
-        save_sync::forget_device_heads(data_dir, INBOX_TRANSPORT, device_id)?;
+        for transport in [INBOX_TRANSPORT, &peer_transport(device_id)] {
+            save_sync::forget_device_heads(data_dir, transport, device_id)?;
+        }
     }
     Ok(removed)
 }
@@ -1523,8 +1530,8 @@ impl SyncTransport for LocalInboxTransport {
         })
     }
 
-    fn put_device_heads(&self, _doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
-        Ok(None)
+    fn put_device_heads(&self, _: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
+        Ok(HeadPut::Written(None))
     }
 
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -1715,7 +1722,7 @@ impl LanPeerTransport {
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
-            transport_id: format!("lan:{server_id}"),
+            transport_id: peer_transport(&server_id),
             peer_device_id: server_id,
             peer_pubkey_b64: peer.pubkey_b64,
             peer_mldsa_pubkey_b64: peer.mldsa_pubkey_b64,
@@ -1798,9 +1805,10 @@ impl SyncTransport for LanPeerTransport {
         }
     }
 
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+    /// Only this connection writes this device's document on the peer.
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
         match self.rpc(&LanRequest::PutHeads { doc: doc.clone() }, &[])?.0 {
-            LanResponse::PutHeadsOk { etag } => Ok(etag),
+            LanResponse::PutHeadsOk { etag } => Ok(HeadPut::Written(etag)),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for PutHeads".into()),
         }
@@ -4268,35 +4276,6 @@ fn report_has_blocker(report: &GameSyncReport) -> bool {
     report.outcomes.iter().any(is_blocker)
 }
 
-/// Adds what one peer brought to what the others brought. A set shows what
-/// changed it, even when a later peer has nothing new.
-fn add_report(all: &mut GameSyncReport, peer: GameSyncReport) {
-    fn weight(outcome: &SetSyncOutcome) -> u8 {
-        match outcome {
-            SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_) => 4,
-            SetSyncOutcome::Pulled { .. }
-            | SetSyncOutcome::CreatedLocalSet { .. }
-            | SetSyncOutcome::DeletedLocalSet { .. } => 3,
-            SetSyncOutcome::Skipped { .. } => 2,
-            SetSyncOutcome::Pushed { .. } => 1,
-            SetSyncOutcome::UpToDate { .. } => 0,
-        }
-    }
-    all.work_key = peer.work_key.or(all.work_key.take());
-    all.head_published |= peer.head_published;
-    for outcome in peer.outcomes {
-        match all
-            .outcomes
-            .iter_mut()
-            .find(|known| known.sync_set_id() == outcome.sync_set_id())
-        {
-            Some(known) if weight(&outcome) >= weight(known) => *known = outcome,
-            Some(_) => {}
-            None => all.outcomes.push(outcome),
-        }
-    }
-}
-
 /// The addresses that accept a connection. All are tried at once, so that many
 /// absent peers cost no more time than one.
 fn reachable_addrs(targets: &[(TrustedPeer, Vec<String>)], timeout: Duration) -> BTreeSet<String> {
@@ -4487,7 +4466,7 @@ fn sync_game_over_lan_with_activity(
             };
             synced_peers.push(transport.peer_device_name().to_owned());
             blocked = report_has_blocker(&report);
-            add_report(&mut final_report, report);
+            final_report.add_later(report);
         }
         if blocked && let Some(work_key) = final_report.work_key.as_deref() {
             collected &= collect_into_inbox(data_dir, &transport, work_key).is_ok();
@@ -4507,7 +4486,7 @@ fn sync_game_over_lan_with_activity(
         if collected {
             final_report.outcomes.retain(|outcome| !is_blocker(outcome));
         }
-        add_report(&mut final_report, everyone);
+        final_report.add_later(everyone);
     }
 
     Ok(LanSyncSummary {
