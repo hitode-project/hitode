@@ -10,6 +10,7 @@
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
+  import EmptyStack from "../components/EmptyStack.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
   import LibraryGrid from "../components/LibraryGrid.svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
@@ -213,11 +214,7 @@
   <AndroidStorageBanner />
   {@render categories()}
   <main class="empty">
-    <div aria-hidden="true" class="stack">
-      <div class="ghost-card" style="transform: rotate(-6deg) translateY(6px); opacity: .6"></div>
-      <div class="ghost-card" style="width: 76px"></div>
-      <div class="ghost-card" style="transform: rotate(6deg) translateY(6px); opacity: .6"></div>
-    </div>
+    <EmptyStack />
     <h2>{t("添加游戏文件夹")}</h2>
     <div class="empty-actions">
       <AddGameButton />
@@ -570,19 +567,6 @@
     justify-content: center;
     text-align: center;
     padding: 0 24px calc(var(--safe-bottom) + 96px);
-  }
-  .stack {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    margin-bottom: 32px;
-  }
-  .ghost-card {
-    width: 64px;
-    aspect-ratio: 5 / 7;
-    border-radius: 7px;
-    background: var(--field);
-    border: 1px solid var(--line);
   }
   .empty h2 {
     margin: 0;

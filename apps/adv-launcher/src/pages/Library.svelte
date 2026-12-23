@@ -422,7 +422,7 @@
         <AddGameButton compact={floating} />
       </header>
 
-      <div class="grid-stage">
+      <div class="grid-stage" style:--glow-hue={detail ? tint : undefined}>
         <main class="scroll grid-wrap" bind:this={size.scroller} onscroll={(event) => (rememberedScroll = event.currentTarget.scrollTop)}
           use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
           <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}

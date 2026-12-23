@@ -206,8 +206,11 @@
   :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s var(--ease-glide); }
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv) {
     transform: translate3d(0, -7px, 0) scale(1.04);
-    box-shadow: 0 0 0 3.5px var(--panel), 0 20px 28px -10px var(--art-shadow);
+    box-shadow: 0 0 0 3.5px var(--panel), 0 14px 38px 2px oklch(var(--glow) var(--glow-hue, var(--hue)) / .6);
+    transition: transform .24s var(--ease-glide), box-shadow .24s ease;
   }
+  :global([data-layout="floating"]) { --glow: .74 .15; }
+  :global([data-layout="floating"][data-theme="dark"]) { --glow: .64 .17; }
   @media (hover: hover) {
     :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
       transform: translate3d(0, -5px, 0);
