@@ -133,11 +133,39 @@ impl Default for Registers {
         }
     }
 }
+type SnapshotCache = std::rc::Rc<
+    std::cell::RefCell<
+        rustc_hash::FxHashMap<
+            (adv_device::constants::ConstantUsage, u128),
+            adv_device::gpu::ConstantSnapshot,
+        >,
+    >,
+>;
+
+#[inline(always)]
+fn register_hash(n: usize, [x, y, z, w]: [u32; 4]) -> u128 {
+    #[inline(always)]
+    fn mix(mut v: u64) -> u64 {
+        v = (v ^ (v >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        v = (v ^ (v >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        v ^ (v >> 31)
+    }
+    let idx = (n as u64).wrapping_add(1);
+    let p0 = u64::from(x) | (u64::from(y) << 32);
+    let p1 = u64::from(z) | (u64::from(w) << 32);
+    let lo = mix(p0 ^ idx.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        ^ mix(p1 ^ idx.wrapping_mul(0x517c_c1b7_2722_0a95)).rotate_left(23);
+    let hi = mix(p1 ^ idx.wrapping_mul(0x94d0_49bb_1331_11eb))
+        ^ mix(p0 ^ idx.wrapping_mul(0xbf58_476d_1ce4_e5b9)).rotate_left(41);
+    u128::from(lo) | (u128::from(hi) << 64)
+}
+
 #[derive(Default)]
 pub(super) struct Constants {
     fingerprint: std::cell::Cell<Option<u128>>,
     registers: Arc<Registers>,
     captured: std::cell::RefCell<Option<Captured>>,
+    snapshots: SnapshotCache,
 }
 #[derive(Clone)]
 struct Captured {
@@ -153,7 +181,13 @@ impl Clone for Constants {
             registers: self.registers.clone(),
             fingerprint: self.fingerprint.clone(),
             captured: std::cell::RefCell::new(self.captured.borrow().clone()),
+            snapshots: std::rc::Rc::clone(&self.snapshots),
         }
+    }
+    fn clone_from(&mut self, source: &Self) {
+        self.registers.clone_from(&source.registers);
+        self.fingerprint.set(source.fingerprint.get());
+        *self.captured.get_mut() = source.captured.borrow().clone();
     }
 }
 impl std::ops::Deref for Constants {
@@ -191,6 +225,34 @@ impl Constants {
                 .map_or([0; 4], |(_, v)| *v),
         }
     }
+    fn matches_snapshot(
+        &self,
+        usage: adv_device::constants::ConstantUsage,
+        extra: &[(usize, [u32; 4])],
+        snap: &adv_device::gpu::ConstantSnapshot,
+    ) -> bool {
+        for ((_, packed), range) in snap.ranges(usage).zip(usage.ranges()) {
+            let start = range.start / 16;
+            let end = range.end / 16;
+            let float_end = end.min(256);
+            let mut offset = 0usize;
+            if start < float_end {
+                let float_bytes: &[u8] = bytemuck::cast_slice(&self.floats[start..float_end]);
+                if packed[..float_bytes.len()] != *float_bytes {
+                    return false;
+                }
+                offset = float_bytes.len();
+            }
+            for n in start.max(256)..end {
+                let word = self.read(extra, n);
+                if packed[offset..offset + 16] != *bytemuck::bytes_of(&word) {
+                    return false;
+                }
+                offset += 16;
+            }
+        }
+        true
+    }
     fn capture(
         &self,
         usage: adv_device::constants::ConstantUsage,
@@ -208,7 +270,13 @@ impl Constants {
             for range in usage.ranges() {
                 range.start.hash(&mut h);
                 h.write_usize(range.len());
-                for n in range.start / 16..range.end / 16 {
+                let start = range.start / 16;
+                let end = range.end / 16;
+                let float_end = end.min(256);
+                if start < float_end {
+                    h.write(bytemuck::cast_slice(&self.floats[start..float_end]));
+                }
+                for n in start.max(256)..end {
                     h.write(bytemuck::bytes_of(&self.read(extra, n)));
                 }
             }
@@ -221,7 +289,26 @@ impl Constants {
         }
         let c = captured.as_mut().unwrap();
         if snapshot && c.snapshot.is_none() {
-            let taken = adv_device::gpu::ConstantSnapshot::capture(usage, |n| self.read(extra, n));
+            let taken = if usage == adv_device::constants::ConstantUsage::default() {
+                adv_device::gpu::ConstantSnapshot::default()
+            } else if let Some(cached) = self
+                .snapshots
+                .borrow()
+                .get(&(usage, c.key))
+                .filter(|snap| self.matches_snapshot(usage, extra, snap))
+                .cloned()
+            {
+                cached
+            } else {
+                let fresh =
+                    adv_device::gpu::ConstantSnapshot::capture(usage, |n| self.read(extra, n));
+                let mut map = self.snapshots.borrow_mut();
+                if map.len() >= 256 {
+                    map.clear();
+                }
+                map.insert((usage, c.key), fresh.clone());
+                fresh
+            };
             #[cfg(any(test, feature = "d3d9-counters"))]
             {
                 let mut h = xxhash_rust::xxh3::Xxh3::new();
@@ -251,9 +338,7 @@ impl Constants {
         }
     }
     fn recompute(&self) -> u128 {
-        (0..288).fold(0, |key, n| {
-            key ^ super::recording::hash((n, self.register_bits(n)))
-        })
+        (0..288).fold(0, |key, n| key ^ register_hash(n, self.register_bits(n)))
     }
     pub(super) fn fingerprint(&self) -> u128 {
         let key = self.fingerprint.get().unwrap_or_else(|| {
@@ -270,9 +355,10 @@ impl Constants {
         if old == value {
             return false;
         }
-        let key = self.fingerprint()
-            ^ super::recording::hash((n, old))
-            ^ super::recording::hash((n, value));
+        let key = self
+            .fingerprint
+            .get()
+            .map(|fp| fp ^ register_hash(n, old) ^ register_hash(n, value));
         self.invalidate_register(n);
         let r = Arc::make_mut(&mut self.registers);
         match n {
@@ -280,7 +366,7 @@ impl Constants {
             256..272 => r.integers[n - 256] = value.map(|v| v as i32),
             _ => r.booleans[n - 272] = value[0] as i32,
         }
-        self.fingerprint.set(Some(key));
+        self.fingerprint.set(key);
         true
     }
     pub(super) fn key(
@@ -827,23 +913,21 @@ fn constants_set(
     if adv_abi::guest::check_range(env.cpu, input.addr(), bytes, Prot::READ).is_err() {
         return INVALID;
     }
-    let mut storage = [0u8; 4096];
-    let data = &mut storage[..bytes as usize];
-    if bytes != 0 && env.cpu.read(input.addr(), data).is_err() {
-        return INVALID;
-    }
-    store_constants(env, id, range, data, stage, kind)
-}
-fn store_constants(
-    env: &mut Env<'_>,
-    id: Id,
-    range: std::ops::Range<usize>,
-    data: &[u8],
-    stage: Stage,
-    kind: ConstantKind,
-) -> u32 {
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
         return INVALID;
+    };
+    let mut storage;
+    let data: &[u8] = if bytes == 0 {
+        &[]
+    } else if let Some(shared) = env.cpu.shared_bytes(input.addr(), bytes as usize) {
+        shared
+    } else {
+        storage = [0u8; 4096];
+        let data = &mut storage[..bytes as usize];
+        if env.cpu.read(input.addr(), data).is_err() {
+            return INVALID;
+        }
+        data
     };
     if let Some(recording) = d.recording.as_mut() {
         recording.mark_constants(stage, kind, range.clone());
