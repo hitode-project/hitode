@@ -4,6 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
   import AndroidStorageSetting from "../components/AndroidStorageSetting.svelte";
+  import CopyImportsSetting from "../components/CopyImportsSetting.svelte";
   import GamepadSettingRow from "../components/GamepadSettingRow.svelte";
   import RadialSettingRow from "../components/RadialSettingRow.svelte";
   import GameStorageSetting from "../components/GameStorageSetting.svelte";
@@ -170,6 +171,7 @@
       <ScreenshotStorageSetting />
       <WineEnvironmentSetting />
       <ClearCacheSetting />
+      <CopyImportsSetting />
     </section>
 
     {#if !libraryOnly}

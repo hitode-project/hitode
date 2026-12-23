@@ -53,6 +53,10 @@ export interface Prefs {
   hideControlsHintSeen: boolean;
   /** iOS: ask for JIT whenever the launcher opens, once a pairing file is imported. */
   autoJit: boolean;
+  /** iOS: Files copies picked game folders into the app, for signatures that get no access to them. */
+  copyImports: boolean;
+  /** iOS: a folder was read in place, or the advice to copy it instead has been shown. */
+  folderAccessHintSeen: boolean;
   /** iOS: the LiveContainer folder-import guidance has been shown. */
   liveContainerImportHintSeen: boolean;
   /** iOS: permanently dismiss library and game-launch JIT warnings. */
@@ -101,6 +105,8 @@ const defaults: Prefs = {
   hideControls: false,
   hideControlsHintSeen: false,
   autoJit: true,
+  copyImports: false,
+  folderAccessHintSeen: false,
   liveContainerImportHintSeen: false,
   hideJitWarnings: false,
   hideMemoryWarning: false,

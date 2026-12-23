@@ -22,6 +22,8 @@ export interface HostInfo {
   /** A Samsung device, whose Bluetooth S Pen can send air actions. */
   penAirActions?: boolean;
   pencilShortcuts?: boolean;
+  /** iOS: the signature names another bundle identifier, so Files may ignore folder picks. */
+  signedForAnotherApp?: boolean;
 }
 
 const ACL_PATTERNS = ["not allowed by ACL", "not allowed on window", "not allowed on origin", "not allowed. "];
