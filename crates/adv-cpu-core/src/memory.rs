@@ -295,8 +295,17 @@ impl Memory {
             counts.tlb_misses += 1;
             self.host_access.set(counts);
         }
-        for page in first as usize..=last as usize {
-            self.include_host_page(&mut info, page);
+        if first == last {
+            self.include_host_page(&mut info, first as usize);
+        } else {
+            let pages = first as usize..=last as usize;
+            info.committed = !self.mapped[pages.clone()].contains(&false);
+            info.watched = self.watched[pages.clone()].contains(&true);
+            info.resident = self.resident_pages[pages.clone()].contains(&true);
+            for &perms in &self.perms[pages] {
+                info.protection &= perms;
+                info.flags |= perms;
+            }
         }
         if info.protection & SHARED != 0
             && let Some(SharedPage::Storage { storage, offset }) =
@@ -2943,6 +2952,19 @@ mod window_tests {
             let first = (base as usize).next_multiple_of(host);
             let blocks = (base as usize + len - first) / host;
             let bytes = vec![0; host];
+            let start = first as u32;
+            let span = blocks * host;
+            memory.map(start, span, READ | WRITE).unwrap();
+            let middle = start + (64 * PAGE_SIZE) as u32;
+            memory.protect(middle, PAGE_SIZE, READ | EXEC).unwrap();
+            let info = memory.host_range(&memory.range(start + 1, span - 2).unwrap());
+            assert_eq!((info.protection, info.flags), (READ, READ | WRITE | EXEC));
+            assert!(!info.watched && info.committed);
+            memory.protect(middle, PAGE_SIZE, READ | WRITE).unwrap();
+            assert!(memory.writable_bytes(start, span).is_some());
+            memory.watch_code(middle, 1);
+            assert!(memory.writable_bytes(start, span).is_none());
+            memory.unmap(start, span).unwrap();
             let mut random = 0x713e_4a95_u64;
             check(&memory, bitmap, 0);
             for step in 1..=768 {
