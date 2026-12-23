@@ -13,8 +13,8 @@
 //! The version an older Windows reports has two parts. Wine's ntdll reads the
 //! one its APIs return from `AppDefaults\<image>`, whose key is volatile, so a
 //! run cut short leaves nothing behind. The values programs read themselves
-//! are in persistent keys; every session writes the ones that differ, which
-//! also repairs what such a run left.
+//! are in persistent keys. Every session writes the ones that differ, so what
+//! such a run left there never reaches a game.
 use super::*;
 use adv_nt::profile::{Profile, Windows};
 

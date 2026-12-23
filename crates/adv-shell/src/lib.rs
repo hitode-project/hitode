@@ -261,12 +261,12 @@ pub struct System {
 }
 
 impl System {
-    /// A century either way.
-    const MAX_DATE_OFFSET_DAYS: u32 = 36_500;
+    /// From 1980, as the server's clock starts in 1970, to a century ahead.
+    const DATE_OFFSET_DAYS: std::ops::RangeInclusive<i32> = -16_800..=36_500;
 
     fn check(&self) -> Result<(), String> {
-        if self.date_offset_days.unsigned_abs() > Self::MAX_DATE_OFFSET_DAYS {
-            return Err("the date offset must be within 36500 days".into());
+        if !Self::DATE_OFFSET_DAYS.contains(&self.date_offset_days) {
+            return Err("the date offset must be from -16800 to 36500 days".into());
         }
         for (name, value) in &self.variables {
             if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
@@ -1926,7 +1926,7 @@ mod tests {
             System::default(),
             variable("NAME", "a=b"),
             System {
-                date_offset_days: -36_500,
+                date_offset_days: -16_800,
                 ..System::default()
             },
         ] {
@@ -1937,7 +1937,7 @@ mod tests {
             variable("A=B", "value"),
             variable("NAME", "a\0b"),
             System {
-                date_offset_days: i32::MIN,
+                date_offset_days: -16_801,
                 ..System::default()
             },
         ] {

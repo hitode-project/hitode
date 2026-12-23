@@ -1,7 +1,7 @@
 //! General MIDI synthesis on the execution owner. PCM enters the ordinary
 //! mixer queue; the audio callback never loads fonts or processes MIDI events.
 use oxisynth::{MidiEvent as Event, SoundFont, SoundFontId, Synth as Engine, SynthDescriptor};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -96,12 +96,19 @@ pub fn set_bank(path: Option<PathBuf>) {
 }
 
 /// Reads a SoundFont file (SF2 or SF3). The parser asserts what it expects of
-/// a file, so one that is something else can panic.
+/// a file, so a damaged one can panic; other files are turned away first, as
+/// every panic is also reported.
 fn read_bank(path: &Path) -> Result<SoundFont, String> {
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut file = std::io::BufReader::new(file);
+    let mut header = [0; 12];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"sfbk" {
+        return Err("not a SoundFont".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SoundFont::load(&mut file)))
-        .map_err(|_| "not a SoundFont".to_string())?
+        .map_err(|_| "damaged SoundFont".to_string())?
         .map_err(|e| format!("not a playable SoundFont: {e:?}"))
 }
 
@@ -591,6 +598,8 @@ mod tests {
         let bundled = Synth::new().unwrap();
         let path = std::env::temp_dir().join(format!("adv-sound-bank-{}.sf3", std::process::id()));
         std::fs::write(&path, b"RIFF, but no SoundFont").unwrap();
+        assert_eq!(check_bank(&path).unwrap_err(), "not a SoundFont");
+        std::fs::write(&path, b"RIFF\x0c\0\0\0sfbkJUNK\0\0\0\0").unwrap();
         assert!(check_bank(&path).is_err());
         set_bank(Some(path.clone()));
         let fallback = Synth::new().unwrap();

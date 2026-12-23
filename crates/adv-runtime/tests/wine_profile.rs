@@ -137,14 +137,29 @@ fn chosen_windows_reaches_the_game_and_its_children_and_leaves_with_the_session(
         chosen[4]
     );
 
+    // The furthest date back the launcher offers.
+    let before = date(-16_800);
     let old = run(Profile {
         windows: Windows::Win98,
+        date_offset_days: -16_800,
         ..Default::default()
     });
+    let after = date(-16_800);
+    assert!(
+        old[4].ends_with(&before) || old[4].ends_with(&after),
+        "{}, expected {before}",
+        old[4]
+    );
     assert_eq!(
         old[3],
         "main:win=4.10.2222/1 [ A ] reg=///4.10.2222/0/0 kuser=4.10/0"
     );
+
+    // The registry on disk, before another session could rewrite it.
+    let system = std::fs::read_to_string(prefix.join("system.reg")).unwrap();
+    for kept in ["Microsoft Windows XP", "Microsoft Windows 98", "4.10.2222"] {
+        assert!(!system.contains(kept), "{kept} outlasted its session");
+    }
 
     // Without a manifest GetVersionEx stops at Windows 8, as on Windows 10.
     let default = run(Profile::default());

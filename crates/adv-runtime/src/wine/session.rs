@@ -222,6 +222,8 @@ impl Drop for Session {
         if let Err(error) = self.fonts.restore(&mut self.machine) {
             eprintln!("{error}");
         }
+        // A player's SoundFont can be large; do not hold it between games.
+        adv_device::midi::set_bank(None);
     }
 }
 
