@@ -518,6 +518,11 @@ When a game moves below its drive root, the host MUST update the generated drive
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
 
+### HOST-SAVE-11 Work identity across devices
+
+**Rule**: Save sync MUST match works by a manual key, by identifiers of the linked work or by the executable's fingerprint, never by title. It MUST prefer the identifier that another device already publishes. Linking a work or finding its VNDB entry MUST NOT part devices in sync, and a changed key MUST keep the lineage of its revisions.
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

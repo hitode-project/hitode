@@ -181,6 +181,39 @@ impl Key {
     }
 }
 
+/// Every identifier that certainly names the linked work, VNDB first and then
+/// the source most games are listed at. Save sync meets other devices by them,
+/// so an entry matched by title is left out.
+#[cfg(any(not(windows), test))]
+pub(crate) fn work_keys(game: &LibraryGame) -> Vec<String> {
+    let vndb = game.vndb.as_ref().map(|novel| novel.id.clone());
+    let vndb = vndb.or_else(|| named_vndb(game, &[]));
+    let sure: Vec<_> = match &game.vndb {
+        Some(_) => game.works.iter().filter(|w| w.vndb == vndb).collect(),
+        None => game
+            .works
+            .iter()
+            .filter(|work| work.joined(&game.works[0]))
+            .collect(),
+    };
+    let own = |source: Source| {
+        let entries = sure.iter().filter(move |work| work.source == source);
+        entries.map(|work| &work.id)
+    };
+    let mut keys = Vec::new();
+    let mut add = |key: String| {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    };
+    vndb.iter().for_each(|id| add(format!("vndb:{id}")));
+    own(Source::Bangumi)
+        .chain(sure.iter().filter_map(|work| work.bangumi.as_ref()))
+        .for_each(|id| add(format!("bangumi:{id}")));
+    own(Source::Nextmoe).for_each(|id| add(format!("nextmoe:{id}")));
+    keys
+}
+
 /// The latest answer about an entry's source.
 fn newest<'a>(work: &'a Work, found: &'a [Work]) -> &'a Work {
     let same = |other: &&Work| other.source == work.source;

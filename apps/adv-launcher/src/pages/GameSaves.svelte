@@ -815,7 +815,7 @@
                         {#if syncInfo.workKey}
                           {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
                         {:else}
-                          {t("未识别（关联 VNDB 或手动指定后可跨设备对齐）")}
+                          {t("未识别（关联作品或手动指定后可跨设备对齐）")}
                         {/if}
                       </div>
                     </div>

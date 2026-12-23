@@ -202,6 +202,26 @@ fn only_joined_entries_that_agree_name_the_vndb_entry() {
     assert_eq!(Key::of(&saved).unwrap().0, "bangumi:41");
 }
 
+// spec: HOST-SAVE-11
+#[test]
+fn save_sync_knows_a_work_by_every_certain_identifier() {
+    let mut linked = bangumi::work(&subject()).unwrap();
+    linked.vndb = None;
+    let mut joined = nextmoe::work(&item()).unwrap();
+    let all = ["vndb:v900001", "bangumi:41", "nextmoe:77"];
+    assert!(work_keys(&game(None, vec![])).is_empty());
+    assert_eq!(work_keys(&game(None, vec![linked.clone()])), ["bangumi:41"]);
+    let both = vec![linked.clone(), joined.clone()];
+    assert_eq!(work_keys(&game(None, both.clone())), all);
+    assert_eq!(work_keys(&game(Some(novel("v900001")), both)), all);
+    assert_eq!(work_keys(&game(None, vec![joined.clone()])), all);
+    // Neither a title match nor an entry of another VNDB work counts.
+    joined.bangumi = None;
+    let loose = vec![linked, joined];
+    assert_eq!(work_keys(&game(None, loose.clone())), ["bangumi:41"]);
+    assert_eq!(work_keys(&game(Some(novel("v2")), loose)), ["vndb:v2"]);
+}
+
 // spec: HOST-VNDB-1
 #[test]
 fn links_name_entries_only_on_their_own_sites() {

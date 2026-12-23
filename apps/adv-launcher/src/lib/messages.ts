@@ -1241,9 +1241,9 @@ export const messages: Record<string, [string, string]> = {
   "去配对设备…": ["Pair devices…", "デバイスをペアリング…"],
   "跨设备作品标识": ["Cross-device work key", "デバイス間作品キー"],
   "手动指定": ["Custom", "手動指定"],
-  "未识别（关联 VNDB 或手动指定后可跨设备对齐）": [
-    "Unidentified (link VNDB or set a custom key to sync across devices)",
-    "未識別（VNDB と紐付けるか手動設定すると同期できます）",
+  "未识别（关联作品或手动指定后可跨设备对齐）": [
+    "Unidentified (link a work or set a custom key to sync across devices)",
+    "未識別（作品と紐付けるか手動設定すると同期できます）",
   ],
   "修改": ["Edit", "編集"],
   "恢复自动": ["Reset to auto", "自動に戻す"],

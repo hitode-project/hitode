@@ -4948,7 +4948,10 @@ pub async fn save_sync_game_info(
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let state = save_sync::load_sync_state(&data_dir);
-        let work_key = save_sync::resolve_work_key(&game, &state, None);
+        let device = save_sync::load_or_create_device_identity(&data_dir)
+            .map_err(|e| e.to_string())?
+            .device_id;
+        let work_key = save_sync::resolve_work_key(&game, &state, &device, None);
         let work_key_override = state.work_key_overrides.get(&game.id).cloned();
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
@@ -4981,7 +4984,10 @@ pub async fn save_sync_set_work_key(
     tauri::async_runtime::spawn_blocking(move || {
         save_sync::set_work_key_override(&data_dir, &game.id, work_key.as_deref())?;
         let state = save_sync::load_sync_state(&data_dir);
-        let resolved = save_sync::resolve_work_key(&game, &state, None);
+        let device = save_sync::load_or_create_device_identity(&data_dir)
+            .map_err(|e| e.to_string())?
+            .device_id;
+        let resolved = save_sync::resolve_work_key(&game, &state, &device, None);
         let override_val = state.work_key_overrides.get(&game.id).cloned();
         let cfg = load_lan_config(&data_dir).unwrap_or_default();
         let cloud = crate::sync_cloud::load_cloud_config(&data_dir);
@@ -5125,6 +5131,7 @@ mod tests {
             save_sync::rename_device_identity(&data_dir, device_name).unwrap();
 
             let game = LibraryGame {
+                works: Vec::new(),
                 custom_cover: None,
                 id: format!("g_{tag}"),
                 title: "Test Game".into(),
