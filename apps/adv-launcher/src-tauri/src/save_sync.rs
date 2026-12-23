@@ -59,13 +59,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{LazyLock, Mutex};
+use std::time::Duration;
 
 pub(crate) const SYNC_SCHEMA_VERSION: u32 = 1;
 const MAX_PARENT_REVS: usize = 16;
 const MAX_RECENT_ANCESTORS: usize = 64;
 const MAX_PINNED_REVS: usize = 64;
 const MAX_LINEAGE_HOPS: usize = 256;
+/// Branches that one conflict offers. The merge names each of them, and half of
+/// its lineage stays free for older revisions. Further branches come up next time.
+const MAX_CONFLICT_BRANCHES: usize = MAX_RECENT_ANCESTORS / 2;
+/// Requests for device documents that run at a time.
+const HEAD_FETCHES: usize = 8;
+/// How long an unnamed cached manifest stays, as it may belong to a sync that is
+/// still under way.
+pub(crate) const REVISION_CACHE_GRACE: Duration = Duration::from_secs(3600);
 const MAX_WORK_KEY_LEN: usize = 192;
 const MAX_NAME_LEN: usize = 128;
 const MAX_LABEL_LEN: usize = 256;
@@ -343,6 +353,19 @@ fn with_sync_state_mut<R>(
     let out = f(&mut state);
     save_sync_state_unlocked(data_dir, &state).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Forgets the heads that a device showed over one transport.
+pub(crate) fn forget_device_heads(
+    data_dir: &Path,
+    transport_id: &str,
+    device_id: &str,
+) -> Result<(), String> {
+    with_sync_state_mut(data_dir, |state| {
+        state
+            .remote_head_cache
+            .remove(&cache_key(transport_id, device_id));
+    })
 }
 
 /// Loads or lazily initializes this device's stable sync identity.
@@ -655,7 +678,7 @@ pub enum HeadFetchResult {
 
 /// Transport interface implemented by WebDAV, S3, LAN mTLS peers, encrypted
 /// wrappers and in-memory test backends.
-pub trait SyncTransport {
+pub trait SyncTransport: Sync {
     fn transport_id(&self) -> &str;
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String>;
     fn list_devices(&self) -> Result<Vec<String>, String>;
@@ -1142,19 +1165,20 @@ impl LineageGraph {
     }
 }
 
+/// Lineage for a manifest: the direct parents, then what some device still names
+/// as its head, then the rest in the given order, newest first. A device that
+/// rests for a long time is so still known to be behind.
 fn merge_recent_ancestors(
-    existing: &[AncestorRef],
     direct_parents: &[AncestorRef],
-    extra: &[AncestorRef],
+    named: &HashSet<String>,
+    older: &[&[AncestorRef]],
 ) -> Vec<AncestorRef> {
+    let older = || older.iter().copied().flatten();
+    let still_named = older().filter(|item| named.contains(&item.rev_id));
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for item in direct_parents
-        .iter()
-        .chain(existing.iter())
-        .chain(extra.iter())
-    {
-        if !item.rev_id.is_empty() && seen.insert(item.rev_id.clone()) {
+    for item in direct_parents.iter().chain(still_named).chain(older()) {
+        if !item.rev_id.is_empty() && seen.insert(item.rev_id.as_str()) {
             out.push(item.clone());
             if out.len() >= MAX_RECENT_ANCESTORS {
                 break;
@@ -1162,6 +1186,25 @@ fn merge_recent_ancestors(
         }
     }
     out
+}
+
+/// Every revision that a known device names as its head of this set.
+fn named_heads(state: &SyncLocalState, work_key: &str, sync_set_id: &str) -> HashSet<String> {
+    state
+        .remote_head_cache
+        .values()
+        .filter_map(|cached| cached.doc.works.get(work_key)?.get(sync_set_id))
+        .map(|head| head.head_rev.clone())
+        .collect()
+}
+
+/// The lineages of several branches in turns, so that none crowds out another.
+fn interleaved<'a>(lineages: impl IntoIterator<Item = &'a [AncestorRef]>) -> Vec<AncestorRef> {
+    let lineages: Vec<&[AncestorRef]> = lineages.into_iter().collect();
+    (0..MAX_RECENT_ANCESTORS)
+        .flat_map(|at| lineages.iter().filter_map(move |lineage| lineage.get(at)))
+        .cloned()
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1239,8 +1282,8 @@ pub enum ConflictResolution {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rev_id: Option<String>,
     },
-    /// For `LocalVsRemote`: keep both local and remote saves as separate sets,
-    /// launching with `launch_side`.
+    /// For `LocalVsRemote`: keep the local save and every remote one as separate
+    /// sets, launching with `launch_side`.
     KeepBoth {
         launch_side: ConflictSide,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1266,6 +1309,8 @@ pub struct CompatMismatch {
     pub sync_set_id: String,
     pub remote_rev_id: String,
     pub remote_device_name: String,
+    #[serde(default)]
+    pub remote_device_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_compat: Option<LaunchFingerprint>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1334,6 +1379,21 @@ pub enum SetSyncOutcome {
         sync_set_id: String,
         reason: String,
     },
+}
+
+impl SetSyncOutcome {
+    pub fn sync_set_id(&self) -> &str {
+        match self {
+            Self::UpToDate { sync_set_id, .. }
+            | Self::Pushed { sync_set_id, .. }
+            | Self::Pulled { sync_set_id, .. }
+            | Self::CreatedLocalSet { sync_set_id, .. }
+            | Self::DeletedLocalSet { sync_set_id, .. }
+            | Self::Skipped { sync_set_id, .. } => sync_set_id,
+            Self::CompatForkRequired(mismatch) => &mismatch.sync_set_id,
+            Self::Conflict(conflict) => &conflict.sync_set_id,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1496,82 +1556,64 @@ fn decide_set_sync(
 // Remote head fetching & caching (unlocked network helpers)
 // ---------------------------------------------------------------------------
 
+/// Runs `each` for every item, at most `limit` at a time, and keeps the order.
+pub(crate) fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    limit: usize,
+    each: impl Fn(&T) -> R + Sync,
+) -> Vec<R> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        while let Some((at, item)) = {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            items.get(at).map(|item| (at, item))
+        } {
+            done.push((at, each(item)));
+        }
+        done
+    };
+    let mut done = std::thread::scope(|scope| {
+        let others: Vec<_> = (1..limit.min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
+        let mut done = work();
+        for other in others {
+            done.extend(other.join().expect("a parallel request does not panic"));
+        }
+        done
+    });
+    done.sort_by_key(|(at, _)| *at);
+    done.into_iter().map(|(_, result)| result).collect()
+}
+
 fn fetch_all_device_heads(
     transport: &dyn SyncTransport,
     self_device_id: &str,
     head_cache: &mut BTreeMap<String, CachedDeviceHeads>,
 ) -> Result<Vec<DeviceHeadsDoc>, String> {
-    let device_ids = transport.list_devices()?;
-    let tid = transport.transport_id().to_owned();
+    let mut device_ids = transport.list_devices()?;
+    device_ids.retain(|id| id != self_device_id && valid_id(id));
+    let tid = transport.transport_id();
+    let known = &*head_cache;
+    let answers = in_parallel(&device_ids, HEAD_FETCHES, |id| {
+        let cached = known.get(&cache_key(tid, id));
+        transport.get_device_heads(id, cached.and_then(|c| c.etag.as_deref()))
+    });
     let mut docs = Vec::new();
-    for dev_id in device_ids {
-        if dev_id == self_device_id || !valid_id(&dev_id) {
-            continue;
+    for (id, answer) in device_ids.iter().zip(answers) {
+        let key = cache_key(tid, id);
+        let newest = head_cache.get(&key).map_or(0, |cached| cached.doc.seq);
+        // A device that cannot be read, or whose document is damaged or older than
+        // the one seen before, never blocks the others. Its last document counts.
+        if let Ok(HeadFetchResult::Fetched { doc, etag }) = answer
+            && validate_device_heads(&doc, id).is_ok()
+            && doc.seq >= newest
+        {
+            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc });
         }
-        let ckey = cache_key(&tid, &dev_id);
-        let prev_seq = head_cache.get(&ckey).map(|c| c.doc.seq).unwrap_or(0);
-        let cached_etag = head_cache.get(&ckey).and_then(|c| c.etag.clone());
-        // Isolate per-device fetch/decode failures so one corrupt peer never blocks others.
-        let Ok(res) = transport.get_device_heads(&dev_id, cached_etag.as_deref()) else {
-            if let Some(cached) = head_cache.get(&ckey) {
-                docs.push(cached.doc.clone());
-            }
-            continue;
-        };
-        let fetched = match res {
-            HeadFetchResult::NotFound => {
-                // Keep cached copy if peer had published a positive sequence before (anti-rollback).
-                if prev_seq > 0 {
-                    head_cache.get(&ckey).map(|c| c.doc.clone())
-                } else {
-                    head_cache.remove(&ckey);
-                    None
-                }
-            }
-            HeadFetchResult::NotModified => {
-                if let Some(cached) = head_cache.get(&ckey) {
-                    Some(cached.doc.clone())
-                } else {
-                    match transport.get_device_heads(&dev_id, None) {
-                        Ok(HeadFetchResult::Fetched { doc, etag })
-                            if validate_device_heads(&doc, &dev_id).is_ok()
-                                && doc.seq >= prev_seq =>
-                        {
-                            head_cache.insert(
-                                ckey,
-                                CachedDeviceHeads {
-                                    etag,
-                                    doc: doc.clone(),
-                                },
-                            );
-                            Some(doc)
-                        }
-                        _ => None,
-                    }
-                }
-            }
-            HeadFetchResult::Fetched { doc, etag } => {
-                if validate_device_heads(&doc, &dev_id).is_ok() {
-                    if doc.seq < prev_seq {
-                        // Reject rolled-back heads document; retain newer cached doc.
-                        head_cache.get(&ckey).map(|c| c.doc.clone())
-                    } else {
-                        head_cache.insert(
-                            ckey,
-                            CachedDeviceHeads {
-                                etag,
-                                doc: doc.clone(),
-                            },
-                        );
-                        Some(doc)
-                    }
-                } else {
-                    head_cache.get(&ckey).map(|c| c.doc.clone())
-                }
-            }
-        };
-        if let Some(doc) = fetched {
-            docs.push(doc);
+        if let Some(cached) = head_cache.get(&key) {
+            docs.push(cached.doc.clone());
         }
     }
     Ok(docs)
@@ -1649,6 +1691,15 @@ struct UploadContext<'a> {
     sync_set_id: &'a str,
 }
 
+/// The parents that a manifest may name. Those beyond the limit lead its lineage.
+fn wire_parents(rev: &SaveRevision) -> Vec<String> {
+    rev.parent_ids()
+        .into_iter()
+        .take(MAX_PARENT_REVS)
+        .map(str::to_owned)
+        .collect()
+}
+
 fn upload_revision_and_blobs(
     ctx: &UploadContext<'_>,
     rev: &SaveRevision,
@@ -1676,7 +1727,7 @@ fn upload_revision_and_blobs(
     let remote_rev = RemoteRevision {
         version: SYNC_SCHEMA_VERSION,
         rev_id: rev.rev_id.clone(),
-        parent_revs: rev.parent_ids().into_iter().map(str::to_owned).collect(),
+        parent_revs: wire_parents(rev),
         recent_ancestors,
         work_key: ctx.work_key.to_owned(),
         sync_set_id: ctx.sync_set_id.to_owned(),
@@ -1703,7 +1754,7 @@ fn upload_revision_and_blobs(
     Ok(uploaded)
 }
 
-fn download_revision_and_blobs(
+pub(crate) fn download_revision_and_blobs(
     data_dir: &Path,
     transport: &dyn SyncTransport,
     rev_id: &str,
@@ -1851,27 +1902,23 @@ fn collect_parent_refs(data_dir: &Path, set_id: &str, rev: &SaveRevision) -> Vec
         .collect()
 }
 
+/// Records what `head_ref` descends from and returns it for the manifest.
+/// `newer` holds lineage that is newer than what this device knows already.
 fn record_lineage_in_state(
     state: &mut SyncLocalState,
     work_key: &str,
     sync_set_id: &str,
     head_ref: AncestorRef,
     direct_parents: &[AncestorRef],
-    extra: &[AncestorRef],
+    newer: &[AncestorRef],
 ) -> Vec<AncestorRef> {
     let key = scope_key(work_key, sync_set_id);
-    let existing = state.set_ancestors.get(&key).cloned().unwrap_or_default();
-    let merged = merge_recent_ancestors(&existing, direct_parents, extra);
-    let mut stored = Vec::with_capacity(merged.len() + 1);
-    stored.push(head_ref.clone());
-    for item in &merged {
-        if item.rev_id != head_ref.rev_id {
-            stored.push(item.clone());
-        }
-        if stored.len() >= MAX_RECENT_ANCESTORS {
-            break;
-        }
-    }
+    let existing = state.set_ancestors.remove(&key).unwrap_or_default();
+    let named = named_heads(state, work_key, sync_set_id);
+    let mut merged = merge_recent_ancestors(direct_parents, &named, &[newer, &existing]);
+    merged.retain(|item| item.rev_id != head_ref.rev_id);
+    let mut stored = vec![head_ref];
+    stored.extend(merged.iter().take(MAX_RECENT_ANCESTORS - 1).cloned());
     state.set_ancestors.insert(key, stored);
     merged
 }
@@ -1883,20 +1930,19 @@ fn upload_pinned_backups(
     already_published: &mut BTreeSet<String>,
 ) -> Result<Vec<String>, String> {
     let mut pinned_ids = Vec::new();
-    for rev in pinned_revs {
-        if rev.kind == RevisionKind::Manual && rev.pinned {
-            if !already_published.contains(&rev.rev_id) {
-                let _ = upload_revision_and_blobs(
-                    ctx,
-                    rev,
-                    meta,
-                    Vec::new(),
-                    SyncRevisionKind::ManualPinned,
-                )?;
-                already_published.insert(rev.rev_id.clone());
-            }
-            pinned_ids.push(rev.rev_id.clone());
+    // The newest come first. Others refuse a document that lists too many.
+    for rev in pinned_revs.iter().take(MAX_PINNED_REVS) {
+        if !already_published.contains(&rev.rev_id) {
+            let _ = upload_revision_and_blobs(
+                ctx,
+                rev,
+                meta,
+                Vec::new(),
+                SyncRevisionKind::ManualPinned,
+            )?;
+            already_published.insert(rev.rev_id.clone());
         }
+        pinned_ids.push(rev.rev_id.clone());
     }
     Ok(pinned_ids)
 }
@@ -2222,6 +2268,14 @@ fn to_conflict_remote_branch(c: &HeadCandidate) -> ConflictRemoteBranch {
     }
 }
 
+/// The branches that the player chooses from, the newest first.
+fn conflict_branches(remotes: &[HeadCandidate]) -> Vec<ConflictRemoteBranch> {
+    let mut branches: Vec<_> = remotes.iter().map(to_conflict_remote_branch).collect();
+    branches.sort_by_key(|branch| std::cmp::Reverse(branch.updated_at));
+    branches.truncate(MAX_CONFLICT_BRANCHES);
+    branches
+}
+
 /// Processes ONE save set during Phase 2 (unlocked network & verified CAS I/O).
 #[allow(clippy::too_many_arguments)]
 fn phase2_process_one_set(
@@ -2276,17 +2330,23 @@ fn phase2_process_one_set(
         });
     }
 
-    // Respect local tombstone for non-default deleted sets unless a remote
-    // updated strictly after the tombstone timestamp.
+    // A set that this or any other device deleted stays deleted, unless a remote
+    // updated it afterwards. A device that rests may list it for a long time.
+    let local_tombstone = working_state
+        .tombstones
+        .get(work_key)
+        .and_then(|m| m.get(ssid))
+        .copied();
     if local_snap.is_none()
         && ssid != DEFAULT_SET_NAME
-        && let Some(del_at) = working_state
-            .tombstones
-            .get(work_key)
-            .and_then(|m| m.get(ssid))
-            .copied()
+        && let Some(del_at) = local_tombstone.max(remote_tombstone)
         && remote_cands.iter().all(|r| r.updated_at <= del_at)
     {
+        working_state
+            .tombstones
+            .entry(work_key.to_owned())
+            .or_default()
+            .insert(ssid.to_owned(), del_at);
         let published_tombstone = self_doc
             .works
             .get(work_key)
@@ -2313,9 +2373,9 @@ fn phase2_process_one_set(
                 );
             *dirty_self_doc = true;
         }
-        return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::Skipped {
+        return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::UpToDate {
             sync_set_id: ssid.to_owned(),
-            reason: "deleted locally".into(),
+            rev_id: None,
         }));
     }
 
@@ -2358,10 +2418,16 @@ fn phase2_process_one_set(
 
     // Fetch remote revision manifests (from cache or remote); bad/cross-scope
     // manifests are isolated per-candidate instead of aborting the whole game.
+    // What this device's own save came from needs none.
+    let all_behind = local_cand.as_ref().is_some_and(|l| {
+        active_remote_cands
+            .iter()
+            .all(|rc| graph.is_ancestor(&rc.rev_id, &l.rev_id))
+    });
     let mut valid_remote_cands: Vec<HeadCandidate> = Vec::new();
     let mut invalid_reasons: Vec<String> = Vec::new();
     for rc in active_remote_cands {
-        if local_cand.as_ref().is_some_and(|l| l.rev_id == rc.rev_id) {
+        if all_behind || local_cand.as_ref().is_some_and(|l| l.rev_id == rc.rev_id) {
             valid_remote_cands.push(rc);
             continue;
         }
@@ -2675,6 +2741,7 @@ fn phase2_process_one_set(
                     sync_set_id: ssid.to_owned(),
                     remote_rev_id: remote_cand.rev_id,
                     remote_device_name: remote_cand.device_name,
+                    remote_device_id: remote_cand.device_id,
                     local_compat: snap.meta.compat.clone(),
                     remote_compat: remote_cand.compat,
                     expected_local_head_rev: snap.meta.head_rev.clone(),
@@ -2702,7 +2769,7 @@ fn phase2_process_one_set(
                         content_digest: local.content_digest,
                     }),
                     expected_local_head_rev: Some(local.rev_id),
-                    remote_branches: remotes.iter().map(to_conflict_remote_branch).collect(),
+                    remote_branches: conflict_branches(&remotes),
                     common_ancestor_rev: common_ancestor,
                 }),
             )))
@@ -2726,7 +2793,7 @@ fn phase2_process_one_set(
                     set_name,
                     local: None,
                     expected_local_head_rev: local_snap.and_then(|s| s.meta.head_rev.clone()),
-                    remote_branches: remotes.iter().map(to_conflict_remote_branch).collect(),
+                    remote_branches: conflict_branches(&remotes),
                     common_ancestor_rev: common_ancestor,
                 }),
             )))
@@ -3150,16 +3217,20 @@ pub(crate) fn sync_game_core_with_activity(
     // Phase 2 (unlocked): repo check, head docs, manifest/blob transfers.
     transport.ensure_repo()?;
     let mut working_state = snap.state_snapshot;
-    let remote_docs = fetch_all_device_heads(
+    let mut remote_docs = fetch_all_device_heads(
         transport,
         &snap.identity.device_id,
         &mut working_state.remote_head_cache,
     )?;
+    let self_ckey = cache_key(transport.transport_id(), &snap.identity.device_id);
     let mut self_doc = fetch_self_device_heads(
         transport,
         &snap.identity,
         &mut working_state.remote_head_cache,
     )?;
+    // Moving to a new device copies the identity, and the old device may stay in
+    // use, so the heads under this device's own name can be the other one's.
+    remote_docs.push(self_doc.clone());
     self_doc.device_name = snap.identity.device_name.clone();
     self_doc.platform = snap.identity.platform.clone();
 
@@ -3274,8 +3345,6 @@ pub(crate) fn sync_game_core_with_activity(
         head_published = true;
     }
 
-    let tid = transport.transport_id().to_owned();
-    let self_ckey = cache_key(&tid, &snap.identity.device_id);
     with_sync_state_mut(data_dir, |state| {
         for (k, v) in working_state.set_ancestors {
             state.set_ancestors.insert(k, v);
@@ -3359,16 +3428,26 @@ fn create_or_reuse_fork_set(
 ) -> Result<(SaveSetMeta, String, SaveRevision), String> {
     let index = ensure_game_sets(data_dir, game_id, Some(work_key.to_owned()))
         .map_err(|e| e.to_string())?;
-    for existing_id in &index.set_ids {
-        if let Some(mut existing) = load_set_meta(data_dir, existing_id)
-            && existing.name == fork_name
-            && let Some(hid) = existing.head_rev.as_deref()
-            && let Some(hrev) = load_revision(data_dir, existing_id, hid)
+    let existing: Vec<SaveSetMeta> = index
+        .set_ids
+        .iter()
+        .filter_map(|id| load_set_meta(data_dir, id))
+        .collect();
+    // Several devices may have the same name, and then the forks are numbered.
+    let base = fork_name;
+    let mut fork_name = base.clone();
+    let mut number = 2;
+    while let Some(taken) = existing.iter().find(|meta| meta.name == fork_name) {
+        if let Some(hid) = taken.head_rev.as_deref()
+            && let Some(hrev) = load_revision(data_dir, &taken.set_id, hid)
             && hrev.content_digest == content_digest
         {
-            let ssid = ensure_sync_set_id(data_dir, &index, &mut existing)?;
-            return Ok((existing, ssid, hrev));
+            let mut taken = taken.clone();
+            let ssid = ensure_sync_set_id(data_dir, &index, &mut taken)?;
+            return Ok((taken, ssid, hrev));
         }
+        fork_name = format!("{base} {number}");
+        number += 1;
     }
 
     let mut forked = create_save_set_core(
@@ -3655,53 +3734,42 @@ pub fn resolve_conflict_core(
                 fork_set_name,
                 ..
             } => {
-                let rrev = &remote_revs[&primary_remote_id];
-                let peer_name = conflict
-                    .remote_branches
-                    .iter()
-                    .find(|b| b.rev_id == primary_remote_id)
-                    .map(|b| b.device_name.as_str())
-                    .unwrap_or("Remote");
-                let (fname, groups, regs, bytes, digest, compat) = match launch_side {
-                    ConflictSide::Local => (
-                        format_fork_name(&meta.name, peer_name, fork_set_name.as_deref()),
+                let named = fork_set_name.as_deref();
+                if let (ConflictSide::Remote, Some(lrev)) = (launch_side, &local_rev_opt) {
+                    forks_to_upload.push(create_or_reuse_fork_set(
+                        data_dir,
+                        &game.id,
+                        &conflict.work_key,
+                        format_fork_name(&meta.name, &identity.device_name, named),
+                        lrev.groups.clone(),
+                        lrev.registry_groups.clone(),
+                        lrev.total_bytes,
+                        lrev.content_digest.clone(),
+                        meta.compat.clone(),
+                        &identity,
+                        now,
+                    )?);
+                }
+                for branch in &conflict.remote_branches {
+                    let chosen = branch.rev_id == primary_remote_id;
+                    if chosen && *launch_side == ConflictSide::Remote {
+                        continue;
+                    }
+                    let rrev = &remote_revs[&branch.rev_id];
+                    forks_to_upload.push(create_or_reuse_fork_set(
+                        data_dir,
+                        &game.id,
+                        &conflict.work_key,
+                        format_fork_name(&meta.name, &branch.device_name, named.filter(|_| chosen)),
                         rrev.groups.clone(),
                         rrev.registry_groups.clone(),
                         rrev.total_bytes,
                         rrev.content_digest.clone(),
                         rrev.compat.clone(),
-                    ),
-                    ConflictSide::Remote => {
-                        let lrev = local_rev_opt
-                            .as_ref()
-                            .ok_or_else(|| "local branch missing for KeepBoth".to_owned())?;
-                        (
-                            format_fork_name(
-                                &meta.name,
-                                &identity.device_name,
-                                fork_set_name.as_deref(),
-                            ),
-                            lrev.groups.clone(),
-                            lrev.registry_groups.clone(),
-                            lrev.total_bytes,
-                            lrev.content_digest.clone(),
-                            meta.compat.clone(),
-                        )
-                    }
-                };
-                forks_to_upload.push(create_or_reuse_fork_set(
-                    data_dir,
-                    &game.id,
-                    &conflict.work_key,
-                    fname,
-                    groups,
-                    regs,
-                    bytes,
-                    digest,
-                    compat,
-                    &identity,
-                    now,
-                )?);
+                        &identity,
+                        now,
+                    )?);
+                }
             }
             ConflictResolution::KeepAllRemote { fork_set_names, .. } => {
                 for branch in &conflict.remote_branches {
@@ -3738,10 +3806,19 @@ pub fn resolve_conflict_core(
     };
 
     // Phase 4 (unlocked network): upload merge-head, fork sets, and updated self_doc.
-    let mut combined_ancestors: Vec<AncestorRef> = all_frontier_refs.clone();
-    for rrev in remote_revs.values() {
-        combined_ancestors.extend(rrev.recent_ancestors.iter().cloned());
-    }
+    let known = state_snap
+        .set_ancestors
+        .get(&scope_key(&conflict.work_key, &conflict.sync_set_id))
+        .cloned()
+        .unwrap_or_default();
+    let combined_ancestors = interleaved(
+        std::iter::once(known.as_slice()).chain(
+            conflict
+                .remote_branches
+                .iter()
+                .map(|branch| remote_revs[&branch.rev_id].recent_ancestors.as_slice()),
+        ),
+    );
     let recent = record_lineage_in_state(
         &mut state_snap,
         &conflict.work_key,
@@ -3753,6 +3830,9 @@ pub fn resolve_conflict_core(
         &all_frontier_refs,
         &combined_ancestors,
     );
+    // An upload that fails is repeated by the next sync, which needs the lineage.
+    let lineage = state_snap.set_ancestors.clone();
+    with_sync_state_mut(data_dir, |state| state.set_ancestors.extend(lineage))?;
     let merge_ctx = UploadContext {
         data_dir,
         transport,
@@ -4137,6 +4217,37 @@ pub(crate) fn store_cached_remote_revision(
     write_json_atomic(&path, rev).map_err(|e| e.to_string())
 }
 
+/// Deletes cached manifests that no known device names any more, so that the
+/// blobs of its past states can go. `grace` spares what arrived recently.
+pub(crate) fn drop_unnamed_revisions(data_dir: &Path, grace: Duration) {
+    let state = load_sync_state(data_dir);
+    let mut named = BTreeSet::new();
+    let cached = state.remote_head_cache.into_values().map(|c| c.doc);
+    for doc in cached.chain(crate::sync_lan::inbox_docs(data_dir)) {
+        for head in doc.works.into_values().flat_map(BTreeMap::into_values) {
+            named.insert(head.head_rev);
+            named.extend(head.pinned_revs);
+        }
+    }
+    let Ok(entries) = fs::read_dir(rev_cache_dir(data_dir)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let settled = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= grace));
+        let is_named = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_none_or(|stem| named.contains(stem));
+        if settled && !is_named {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Marks every CAS blob referenced by cached remote revisions (`saves-sync/rev-cache/`)
 /// as reachable so `save_sets::prune_and_gc` never deletes pending LAN inbox blobs.
 pub(crate) fn collect_sync_reachable_blobs(data_dir: &Path, reachable: &mut BTreeSet<String>) {
@@ -4299,15 +4410,16 @@ pub(crate) fn load_local_remote_revision(
                 .get(&scope_key(&work_key, &ssid))
                 .cloned()
                 .unwrap_or_default();
+            let named = named_heads(&state, &work_key, &ssid);
             let recent_ancestors: Vec<AncestorRef> =
-                merge_recent_ancestors(&known, &parent_refs, &[])
+                merge_recent_ancestors(&parent_refs, &named, &[&known])
                     .into_iter()
                     .filter(|a| a.rev_id != rev.rev_id)
                     .collect();
             let remote = RemoteRevision {
                 version: SYNC_SCHEMA_VERSION,
                 rev_id: rev.rev_id.clone(),
-                parent_revs: rev.parent_ids().into_iter().map(str::to_owned).collect(),
+                parent_revs: wire_parents(&rev),
                 recent_ancestors,
                 work_key: work_key.clone(),
                 sync_set_id: ssid,
@@ -4362,6 +4474,8 @@ pub(crate) fn capture_active_head_after_run(
 
 #[cfg(test)]
 mod tests {
+    mod many;
+
     use super::*;
     use crate::save_archive::{GroupHint, PortableRegTree, SnapshotFile};
     use crate::save_sets::{delete_save_set_core, rename_save_set_core, save_game_sets};

@@ -580,6 +580,17 @@ When a game moves below its drive root, the host MUST update the generated drive
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
 
+### HOST-SAVE-11 Save synchronization among many devices
+
+**Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.
+**Verification**: Test
+
+Lineage in a manifest is bounded. Revisions that a device still names as its head come before older ones. A manifest names at most 16 parents, and the lineage names the others.
+
+Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device.
+
+Devices are looked for at the same time, so that absent ones cost no more than one. A conflict on the LAN first collects the saves of every reachable peer in the inbox. Cached manifests that no device names are deleted after an hour, and their blobs follow.
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

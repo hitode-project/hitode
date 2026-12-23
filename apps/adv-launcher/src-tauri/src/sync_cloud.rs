@@ -1237,7 +1237,7 @@ enum ConditionalPut {
     PreconditionFailed,
 }
 
-trait CloudObjectStore {
+trait CloudObjectStore: Sync {
     fn transport_id(&self) -> &str;
     fn get(
         &self,

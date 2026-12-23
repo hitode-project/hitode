@@ -3976,6 +3976,7 @@ pub fn prune_and_gc(
             }
         }
     }
+    crate::save_sync::drop_unnamed_revisions(data_dir, crate::save_sync::REVISION_CACHE_GRACE);
     crate::save_sync::collect_sync_reachable_blobs(data_dir, &mut reachable);
     crate::sync_lan::collect_inflight_blobs(&mut reachable);
 
