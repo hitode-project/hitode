@@ -145,6 +145,13 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     {
         return outcome;
     }
+    if file != 0
+        && flags & SEC_IMAGE != 0
+        && let Ok(fd) = server::handle_fd(env, file)
+        && let Some(outcome) = crate::file::network::guest::before_image(env, fd.fd, args, create)
+    {
+        return outcome;
+    }
     status::finish((|| {
         write_u32(env, handle, 0)?;
         let size = match size {

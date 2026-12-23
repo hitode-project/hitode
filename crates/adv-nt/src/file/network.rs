@@ -15,7 +15,10 @@
 //! is synced before the manifest names it, and a hole is punched only after the
 //! manifest stopped naming the block. An extended attribute ties a file to its
 //! entry, so a file that replaced another counts as local. While a listing is
-//! applied the manifest says so, and opening it again finishes the work.
+//! applied the manifest says so, and opening it again finishes the work. A
+//! file keeps the server's time through every fetch and hole, so a complete
+//! file with another time was edited behind the store's back and is local too.
+//! A lock beside the manifest keeps a second store out until the first has saved.
 //!
 //! Every write to a sparse file and every hole happens under the file's gate,
 //! and none happens once the file was released to the guest.
@@ -46,6 +49,8 @@ const SAVE_EVERY: u64 = 32 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(8);
+/// Host files kept open between fetches.
+const OPEN_FILES: usize = 64;
 const MAGIC: &[u8; 8] = b"HTNETF02";
 const TAG: &CStr = c"user.hitode.network";
 
@@ -120,14 +125,18 @@ pub struct RemoteFile {
     released: AtomicBool,
     /// Whether a read has asked for blocks and not collected them.
     waiting: AtomicBool,
+    /// Holds fetched bytes that were not synced yet.
+    dirty: AtomicBool,
+    /// Its name is gone or about to go, so `file` must stay open.
+    unlinked: AtomicBool,
     present: Vec<AtomicU64>,
     /// The store clock at a block's last use, with `HOT` once it was reused.
     used: Vec<AtomicU32>,
     /// Held shared from the presence check to the end of a read and while a
     /// fetch stores blocks; held alone to clear, punch or release.
     gate: RwLock<()>,
-    /// Opened at the first fetch. An open descriptor also keeps the inode of a
-    /// deleted file from naming a new one.
+    /// Opened on demand, see [`Shared::open`]. An open descriptor also keeps
+    /// the inode of a deleted file from naming a new one.
     file: Mutex<Option<Arc<File>>>,
     next: AtomicU64,
 }
@@ -151,6 +160,8 @@ impl RemoteFile {
             pinned: AtomicBool::new(false),
             released: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
+            dirty: AtomicBool::new(false),
+            unlinked: AtomicBool::new(false),
             present: (0..blocks.div_ceil(64))
                 .map(|_| AtomicU64::new(0))
                 .collect(),
@@ -189,6 +200,19 @@ impl RemoteFile {
         (self.version.size - block * BLOCK).min(BLOCK)
     }
 
+    /// The time the host file shows, whatever its blocks went through.
+    fn stamp(&self, file: &File) -> io::Result<()> {
+        file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(self.time()))
+    }
+
+    fn time(&self) -> u64 {
+        const YEAR_1980: u64 = 315_532_800;
+        match self.version.modified {
+            0 => YEAR_1980,
+            modified => modified,
+        }
+    }
+
     fn cached(&self) -> u64 {
         (0..self.blocks())
             .filter(|&block| self.has(block))
@@ -203,6 +227,13 @@ impl RemoteFile {
             return 0..0;
         }
         offset / BLOCK..end.div_ceil(BLOCK)
+    }
+
+    /// Nothing of it is here.
+    fn forget(&self) {
+        for word in &self.present {
+            word.store(0, Ordering::Release);
+        }
     }
 
     fn complete(&self, span: std::ops::Range<u64>) -> bool {
@@ -233,14 +264,67 @@ struct Want {
     seen: Instant,
 }
 
+struct Failing {
+    trouble: Trouble,
+    delay: Duration,
+    until: Instant,
+}
+
 #[derive(Default)]
 struct Queue {
     jobs: VecDeque<Job>,
     queued: HashSet<Job>,
     wants: Vec<Want>,
-    trouble: Option<Trouble>,
+    /// Files whose last fetch failed. One of them never holds up the others.
+    failing: HashMap<u64, Failing>,
     /// Bumped whenever blocks arrive, trouble changes or the store closes.
     revision: u64,
+}
+
+impl Queue {
+    fn live(&self) -> impl Iterator<Item = &Want> {
+        self.wants
+            .iter()
+            .filter(|want| want.seen.elapsed() < WANT_LIFE)
+    }
+
+    /// Tries a run again later while a read waits for it. Read-ahead that failed
+    /// is forgotten, so an idle game leaves an unreachable server alone.
+    fn failed(&mut self, file: u64, run: std::ops::Range<u64>, trouble: Trouble) {
+        let now = Instant::now();
+        let delay = match self.failing.get(&file) {
+            // Another run of the same round failed first.
+            Some(failing) if failing.until > now => failing.delay,
+            Some(failing) => (failing.delay * 2).min(RETRY_MAX),
+            None => RETRY_MIN,
+        };
+        self.failing.insert(
+            file,
+            Failing {
+                trouble,
+                delay,
+                until: now + delay,
+            },
+        );
+        let wanted = self.live().any(|want| {
+            want.file == file && want.span.start < run.end && run.start < want.span.end
+        });
+        for block in run.rev() {
+            let job = Job { file, block };
+            if wanted {
+                self.jobs.push_front(job);
+            } else {
+                self.queued.remove(&job);
+            }
+        }
+    }
+
+    /// What a waiting read waits for.
+    fn trouble(&self) -> Option<Trouble> {
+        self.live()
+            .find_map(|want| self.failing.get(&want.file))
+            .map(|failing| failing.trouble.clone())
+    }
 }
 
 #[derive(Default)]
@@ -266,22 +350,32 @@ struct Shared {
     /// Signals waiting readers that `Queue::revision` changed.
     arrived: Condvar,
     closed: AtomicBool,
-    /// Serializes manifest writes and eviction.
-    saving: Mutex<()>,
+    /// The files on disk may not match a manifest yet, see [`Store::update`].
+    updating: AtomicBool,
+    /// Held shared while a worker stores fetched blocks.
+    storing: RwLock<()>,
+    /// Serializes manifest writes and eviction. True once the store has gone;
+    /// a request still under way then finds nothing left to do.
+    saving: Mutex<bool>,
+    /// Ids of files with an open descriptor, the oldest first.
+    open: Mutex<VecDeque<u64>>,
+    /// Locked for as long as this store owns the manifest.
+    owned: File,
     source: Box<dyn Source>,
 }
 
-/// One network game's files. Dropping it stops the workers and saves.
+/// One network game's files. Dropping it saves, without waiting for requests
+/// that are still under way.
 pub struct Store {
     shared: Arc<Shared>,
-    workers: Vec<std::thread::JoinHandle<()>>,
 }
 
 /// The result of asking for bytes without blocking.
 pub enum Access<'a> {
     /// The bytes are in the file and stay there while this is held.
     Ready(RwLockReadGuard<'a, ()>),
-    Pending,
+    /// Missing, for as long as these bytes have been asked for.
+    Pending(Duration),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -305,6 +399,10 @@ fn relative(path: &str) -> io::Result<PathBuf> {
         ));
     }
     Ok(result)
+}
+
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
 fn check(result: libc::c_int) -> io::Result<()> {
@@ -344,17 +442,17 @@ fn set_tag(file: &File, id: u64) -> io::Result<()> {
 
 /// Whether `path` may lack bytes that only its server has.
 pub fn is_remote(path: &Path) -> bool {
-    File::open(path).is_ok_and(|file| tag(&file).is_some())
+    File::open(path).is_ok_and(|file| tag(file.as_raw_fd()).is_some())
 }
 
-fn tag(file: &File) -> Option<u64> {
+fn tag(fd: RawFd) -> Option<u64> {
     let mut value = [0u8; 8];
-    // SAFETY: a live descriptor, a C string and eight writable bytes.
+    // SAFETY: a descriptor the caller keeps open, a C string and eight writable bytes.
     let count = unsafe {
         #[cfg(target_vendor = "apple")]
         {
             libc::fgetxattr(
-                file.as_raw_fd(),
+                fd,
                 TAG.as_ptr(),
                 value.as_mut_ptr().cast(),
                 value.len(),
@@ -364,15 +462,25 @@ fn tag(file: &File) -> Option<u64> {
         }
         #[cfg(not(target_vendor = "apple"))]
         {
-            libc::fgetxattr(
-                file.as_raw_fd(),
-                TAG.as_ptr(),
-                value.as_mut_ptr().cast(),
-                value.len(),
-            )
+            libc::fgetxattr(fd, TAG.as_ptr(), value.as_mut_ptr().cast(), value.len())
         }
     };
     (count == 8).then(|| u64::from_le_bytes(value))
+}
+
+/// Makes a network file an ordinary one.
+fn untag(file: &File) -> io::Result<()> {
+    // SAFETY: a live descriptor and a C string.
+    check(unsafe {
+        #[cfg(target_vendor = "apple")]
+        {
+            libc::fremovexattr(file.as_raw_fd(), TAG.as_ptr(), 0)
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            libc::fremovexattr(file.as_raw_fd(), TAG.as_ptr())
+        }
+    })
 }
 
 /// Orders file data before the manifest without draining the drive cache.
@@ -438,25 +546,65 @@ impl Shared {
     }
 
     fn open(&self, file: &RemoteFile) -> io::Result<Arc<File>> {
-        let mut slot = lock(&file.file);
-        if let Some(file) = slot.as_ref() {
-            return Ok(file.clone());
+        let opened = {
+            let mut slot = lock(&file.file);
+            if let Some(file) = slot.as_ref() {
+                return Ok(file.clone());
+            }
+            let path = self.root.join(&*lock(&file.path));
+            let opened = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
+            if tag(opened.as_raw_fd()) != Some(file.id) {
+                return Err(io::Error::other("a network file was replaced"));
+            }
+            *slot = Some(opened.clone());
+            opened
+        };
+        let oldest = {
+            let mut open = lock(&self.open);
+            open.push_back(file.id);
+            (open.len() > OPEN_FILES)
+                .then(|| open.pop_front())
+                .flatten()
+        };
+        if let Some(old) = oldest.and_then(|id| self.file(id))
+            && !old.unlinked.load(Ordering::Acquire)
+        {
+            *lock(&old.file) = None;
         }
-        let path = self.root.join(&*lock(&file.path));
-        let opened = Arc::new(OpenOptions::new().read(true).write(true).open(path)?);
-        if tag(&opened) != Some(file.id) {
-            return Err(io::Error::other("a network file was replaced"));
-        }
-        *slot = Some(opened.clone());
         Ok(opened)
     }
 
-    fn request(&self, file: &RemoteFile, span: std::ops::Range<u64>, ahead: u64) {
+    /// Makes the blocks that a manifest is about to name true on disk.
+    fn settle(&self, file: &RemoteFile) -> io::Result<()> {
+        if !file.dirty.swap(false, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let synced = match self.open(file) {
+            Ok(opened) => sync(&opened),
+            // Replaced or deleted behind the store's back; opening the store
+            // again finds that out.
+            Err(error)
+                if error.raw_os_error().is_none() || error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error),
+        };
+        if synced.is_err() {
+            file.dirty.store(true, Ordering::Release);
+        }
+        synced
+    }
+
+    /// Queues what is missing. Returns how long this span has been waited for.
+    fn request(&self, file: &RemoteFile, span: std::ops::Range<u64>, ahead: u64) -> Duration {
         let now = Instant::now();
         let mut queue = lock(&self.queue);
         let queue = &mut *queue;
         let idle = queue.queued.is_empty();
         let mut fresh = false;
+        let mut waited = Duration::ZERO;
+        let mut added = false;
         if !span.is_empty() {
             file.waiting.store(true, Ordering::Relaxed);
             match queue
@@ -464,7 +612,10 @@ impl Shared {
                 .iter_mut()
                 .find(|want| want.file == file.id && want.span == span)
             {
-                Some(want) => want.seen = now,
+                Some(want) => {
+                    want.seen = now;
+                    waited = want.since.elapsed();
+                }
                 None => {
                     fresh = true;
                     queue.wants.push(Want {
@@ -489,6 +640,7 @@ impl Shared {
             };
             if queue.queued.insert(job.clone()) {
                 queue.jobs.push_front(job);
+                added = true;
             } else if fresh && let Some(at) = queue.jobs.iter().position(|other| *other == job) {
                 queue.jobs.remove(at);
                 queue.jobs.push_front(job);
@@ -501,14 +653,16 @@ impl Shared {
             };
             if queue.queued.insert(job.clone()) {
                 queue.jobs.push_back(job);
+                added = true;
             }
         }
-        if !queue.jobs.is_empty() {
+        if added {
             self.work.notify_all();
             if idle {
                 self.arrived.notify_all();
             }
         }
+        waited
     }
 
     fn answered(&self, file: &RemoteFile, span: &std::ops::Range<u64>) {
@@ -539,7 +693,17 @@ impl Shared {
             if self.closed.load(Ordering::Acquire) {
                 return None;
             }
-            if let Some(first) = queue.jobs.pop_front() {
+            let now = Instant::now();
+            let resting = |job: &Job| {
+                queue
+                    .failing
+                    .get(&job.file)
+                    .map(|failing| failing.until)
+                    .filter(|&until| until > now)
+            };
+            let ready = queue.jobs.iter().position(|job| resting(job).is_none());
+            let soonest = queue.jobs.iter().filter_map(resting).min();
+            if let Some(first) = ready.and_then(|at| queue.jobs.remove(at)) {
                 let mut end = first.block + 1;
                 while end - first.block < RUN {
                     let next = Job {
@@ -554,10 +718,18 @@ impl Shared {
                 }
                 return Some((first.file, first.block..end));
             }
-            queue = self
-                .work
-                .wait(queue)
-                .unwrap_or_else(|poison| poison.into_inner());
+            queue = match soonest {
+                Some(until) => {
+                    self.work
+                        .wait_timeout(queue, until - now)
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .0
+                }
+                None => self
+                    .work
+                    .wait(queue)
+                    .unwrap_or_else(|poison| poison.into_inner()),
+            };
         }
     }
 
@@ -571,13 +743,18 @@ impl Shared {
                 io::ErrorKind::InvalidData => Trouble::Changed(file.remote.clone()),
                 _ => Trouble::Offline(error.to_string()),
             })?;
+        let _storing = self.storing.read().unwrap();
         let _gate = file.gate.read().unwrap();
-        if file.released.load(Ordering::Acquire) {
+        if file.released.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
         self.open(file)
-            .and_then(|file| file.write_all_at(&bytes, offset))
+            .and_then(|host| {
+                host.write_all_at(&bytes, offset)?;
+                file.stamp(&host)
+            })
             .map_err(|error| Trouble::Storage(error.to_string()))?;
+        file.dirty.store(true, Ordering::Release);
         // New blocks count as just used, so eviction cannot take them before
         // the read that asked for them.
         let clock = self.clock.fetch_add(1, Ordering::Relaxed) + 1;
@@ -597,39 +774,37 @@ impl Shared {
 
     fn work(&self) {
         while let Some((id, run)) = self.take() {
-            let mut delay = RETRY_MIN;
-            while let Some(file) = self.file(id) {
-                let result = self.fetch(&file, &run);
-                if self.closed.load(Ordering::Acquire) {
-                    return;
-                }
-                let Err(trouble) = result else {
-                    break;
-                };
+            let result = self.file(id).map_or(Ok(()), |file| self.fetch(&file, &run));
+            if self.closed.load(Ordering::Acquire) {
+                return;
+            }
+            if let Err(trouble) = result {
                 // A full device runs below the limit rather than stopping.
                 if matches!(trouble, Trouble::Storage(_))
                     && let Err(error) = self.evict(self.evictable.load(Ordering::Acquire) / 2)
                 {
                     log::warn!("network files: {error}");
                 }
-                self.announce(|queue| queue.trouble = Some(trouble));
-                let queue = lock(&self.queue);
-                drop(
-                    self.work
-                        .wait_timeout_while(queue, delay, |_| !self.closed.load(Ordering::Acquire))
-                        .unwrap_or_else(|poison| poison.into_inner()),
-                );
-                if self.closed.load(Ordering::Acquire) {
-                    return;
-                }
-                delay = (delay * 2).min(RETRY_MAX);
+                self.announce(|queue| queue.failed(id, run, trouble));
+                continue;
             }
+            let mut recovered = false;
             self.announce(|queue| {
-                for block in run.clone() {
+                for block in run {
                     queue.queued.remove(&Job { file: id, block });
                 }
-                queue.trouble = None;
+                queue.failing.remove(&id);
+                // The server is back, so what it could not send is due now.
+                for failing in queue.failing.values_mut() {
+                    if matches!(failing.trouble, Trouble::Offline(_)) {
+                        failing.until = Instant::now();
+                        recovered = true;
+                    }
+                }
             });
+            if recovered {
+                self.work.notify_all();
+            }
             let limit = self.limit.load(Ordering::Acquire);
             let result = if self.evictable.load(Ordering::Acquire) > limit {
                 self.evict(limit / 8 * 7)
@@ -653,13 +828,8 @@ impl Shared {
         Status {
             cached: files.iter().map(|file| file.cached()).sum(),
             total: files.iter().map(|file| file.size()).sum(),
-            waiting: queue
-                .wants
-                .iter()
-                .filter(|want| want.seen.elapsed() < WANT_LIFE)
-                .map(|want| want.since.elapsed())
-                .max(),
-            trouble: queue.trouble.clone(),
+            waiting: queue.live().map(|want| want.since.elapsed()).max(),
+            trouble: queue.trouble(),
         }
     }
 
@@ -691,7 +861,10 @@ impl Shared {
 
     /// Frees the least valuable blocks until at most `target` bytes remain.
     fn evict(&self, target: u64) -> io::Result<()> {
-        let _saving = lock(&self.saving);
+        let gone = lock(&self.saving);
+        if *gone {
+            return Ok(());
+        }
         let files: Vec<_> = self.files.read().unwrap().by_id.values().cloned().collect();
         let wanted: Vec<_> = {
             let mut queue = lock(&self.queue);
@@ -733,12 +906,17 @@ impl Shared {
         if victims.is_empty() {
             return Ok(());
         }
-        self.write_manifest(false)?;
+        self.write_manifest()?;
         for (file, block) in victims {
             let _gate = file.gate.write().unwrap();
             // A read may have fetched the block again since.
             if !file.has(block) {
-                punch(&*self.open(file)?, block * BLOCK, file.block_len(block))?;
+                // A replaced file has no space to give back.
+                let Ok(host) = self.open(file) else {
+                    continue;
+                };
+                punch(&host, block * BLOCK, file.block_len(block))?;
+                file.stamp(&host)?;
             }
         }
         Ok(())
@@ -758,34 +936,35 @@ impl Shared {
         self.evictable.store(present, Ordering::Release);
     }
 
-    /// Creates the sparse file of a manifest entry. The tag comes last: a file
-    /// that has it is whole.
+    /// Creates the sparse file of a manifest entry in one step, in place of an
+    /// older version. A file of the player's is never at this path, see `load`.
     fn materialize(&self, file: &RemoteFile) -> io::Result<()> {
         let host = self.root.join(&*lock(&file.path));
-        if let Some(parent) = host.parent() {
-            std::fs::create_dir_all(parent)?;
+        let parent = host.parent().expect("a path below the root");
+        std::fs::create_dir_all(parent)?;
+        let partial = parent.join(format!(".hitode-{}", file.id));
+        let created = File::create(&partial)?;
+        let whole = created
+            .set_len(file.version.size)
+            .and_then(|()| file.stamp(&created))
+            .and_then(|()| set_tag(&created, file.id))
+            .and_then(|()| std::fs::rename(&partial, &host));
+        if whole.is_err() {
+            let _ = std::fs::remove_file(&partial);
         }
-        let created = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&host)?;
-        created.set_len(file.version.size)?;
-        if file.version.modified != 0 {
-            created.set_modified(
-                SystemTime::UNIX_EPOCH + Duration::from_secs(file.version.modified),
-            )?;
-        }
-        set_tag(&created, file.id)
+        whole
     }
 
     fn save(&self) -> io::Result<()> {
-        let _saving = lock(&self.saving);
-        self.write_manifest(false)
+        let gone = lock(&self.saving);
+        if *gone {
+            return Ok(());
+        }
+        self.write_manifest()
     }
 
-    /// Requires `saving`. `updating` says that entries may lack their files.
-    fn write_manifest(&self, updating: bool) -> io::Result<()> {
+    /// Requires `saving`.
+    fn write_manifest(&self) -> io::Result<()> {
         self.unsaved.store(0, Ordering::Release);
         let files: Vec<_> = self.files.read().unwrap().by_id.values().cloned().collect();
         let mut bytes = MAGIC.to_vec();
@@ -793,7 +972,7 @@ impl Shared {
             bytes.extend((text.len() as u32).to_le_bytes());
             bytes.extend(text.as_bytes());
         };
-        bytes.push(u8::from(updating));
+        bytes.push(u8::from(self.updating.load(Ordering::Acquire)));
         let detached = lock(&self.detached).clone();
         bytes.extend((detached.len() as u32).to_le_bytes());
         for path in &detached {
@@ -807,9 +986,7 @@ impl Shared {
                 .iter()
                 .map(|word| word.load(Ordering::Acquire))
                 .collect();
-            if let Some(file) = lock(&file.file).as_ref() {
-                sync(file)?;
-            }
+            self.settle(&file)?;
             bytes.extend(file.id.to_le_bytes());
             bytes.push(u8::from(file.pinned.load(Ordering::Acquire)));
             text(&mut bytes, &file.remote);
@@ -826,7 +1003,10 @@ impl Shared {
         let mut output = File::create(&partial)?;
         output.write_all(&bytes)?;
         sync(&output)?;
-        std::fs::rename(partial, &self.manifest)
+        std::fs::rename(partial, &self.manifest)?;
+        sync(&File::open(
+            self.manifest.parent().expect("a manifest file"),
+        )?)
     }
 }
 
@@ -836,34 +1016,56 @@ impl Shared {
         let mut files = Files::default();
         for file in recorded {
             let path = self.root.join(&*lock(&file.path));
-            let own = |path: &Path| {
-                File::open(path).ok().filter(|opened| {
-                    tag(opened) == Some(file.id)
-                        && opened
-                            .metadata()
-                            .is_ok_and(|m| m.len() == file.version.size)
+            let mut found = look(&path)?;
+            let ours = |found: &Option<File>| {
+                found.as_ref().is_some_and(|found| {
+                    tag(found.as_raw_fd()) == Some(file.id)
+                        && found.metadata().is_ok_and(|m| m.len() == file.version.size)
                 })
             };
-            let mut opened = own(&path);
-            if opened.is_none() && updating {
-                for word in &file.present {
-                    word.store(0, Ordering::Relaxed);
-                }
+            // An interrupted update left no file yet, or an older version. An
+            // untagged file is the player's in any case.
+            if updating
+                && !ours(&found)
+                && found
+                    .as_ref()
+                    .is_none_or(|found| tag(found.as_raw_fd()).is_some())
+            {
+                file.forget();
                 self.materialize(&file)?;
-                opened = own(&path);
+                found = look(&path)?;
             }
-            let Some(opened) = opened else {
-                // Deleted, replaced or cut short here: the player's from now on.
+            let Some(opened) = found else {
                 lock(&self.detached).insert(file.remote.clone());
                 continue;
             };
             let metadata = opened.metadata()?;
+            let held = metadata.blocks() * 512;
+            // Blocks that a power failure took although the manifest has them.
+            if held < file.cached() && file.cached() > 4096 {
+                file.forget();
+            }
+            let edited = metadata.mtime() != file.time() as i64;
+            if tag(opened.as_raw_fd()) != Some(file.id)
+                || metadata.len() != file.version.size
+                || (edited && file.complete(0..file.blocks()))
+            {
+                // Replaced, cut or edited here: the player's from now on.
+                if tag(opened.as_raw_fd()).is_some() {
+                    untag(&opened)?;
+                }
+                lock(&self.detached).insert(file.remote.clone());
+                continue;
+            }
             // Space that a stopped run fetched or freed but did not finish.
-            if metadata.blocks() * 512 > file.cached().next_multiple_of(BLOCK) {
+            if held > file.cached().next_multiple_of(BLOCK) {
                 let writable = OpenOptions::new().write(true).open(&path)?;
                 for block in (0..file.blocks()).filter(|&block| !file.has(block)) {
                     punch(&writable, block * BLOCK, file.block_len(block))?;
                 }
+                file.stamp(&writable)?;
+            } else if edited {
+                file.stamp(&OpenOptions::new().write(true).open(&path)?)?;
             }
             let file = Arc::new(file);
             files.by_inode.insert(inode(&metadata), file.clone());
@@ -872,9 +1074,26 @@ impl Shared {
         *self.files.write().unwrap() = files;
         self.recount();
         if updating {
-            self.write_manifest(false)?;
+            self.write_manifest()?;
         }
         Ok(())
+    }
+}
+
+/// The file at `path`, or None when there is none. Any other failure must not
+/// pass for a file the player deleted.
+fn look(path: &Path) -> io::Result<Option<File>> {
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -960,8 +1179,24 @@ impl Store {
         limit: u64,
         source: Box<dyn Source>,
     ) -> io::Result<Self> {
+        std::fs::create_dir_all(&root)?;
+        // Renames arrive with the names the system resolved.
+        let root = root.canonicalize()?;
+        let owned = File::create(manifest.with_extension("lock"))?;
+        // SAFETY: a live descriptor. A store that is just closing saves first.
+        check(unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX) })?;
         let recorded = match read_manifest(&manifest) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Manifest::default(),
+            // The next listing builds it again; untagged files stay local.
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
+                ) =>
+            {
+                log::warn!("network files: damaged manifest: {error}");
+                Manifest::default()
+            }
             recorded => recorded?,
         };
         let shared = Arc::new(Shared {
@@ -977,19 +1212,22 @@ impl Store {
             work: Condvar::new(),
             arrived: Condvar::new(),
             closed: AtomicBool::new(false),
-            saving: Mutex::new(()),
+            updating: AtomicBool::new(false),
+            storing: RwLock::new(()),
+            saving: Mutex::new(false),
+            open: Mutex::default(),
+            owned,
             source,
         });
         shared.load(recorded.files, recorded.updating)?;
-        let workers = (0..WORKERS)
-            .map(|index| {
-                let shared = shared.clone();
-                std::thread::Builder::new()
-                    .name(format!("network-files-{index}"))
-                    .spawn(move || shared.work())
-            })
-            .collect::<io::Result<_>>()?;
-        Ok(Self { shared, workers })
+        let store = Self { shared };
+        for index in 0..WORKERS {
+            let shared = store.shared.clone();
+            std::thread::Builder::new()
+                .name(format!("network-files-{index}"))
+                .spawn(move || shared.work())?;
+        }
+        Ok(store)
     }
 
     pub fn root(&self) -> &Path {
@@ -1005,14 +1243,20 @@ impl Store {
             .iter()
             .map(|entry| relative(&entry.path))
             .collect::<io::Result<Vec<_>>>()?;
-        std::fs::create_dir_all(&shared.root)?;
-        let mut files = shared.files.write().unwrap();
-        let mut known: HashMap<String, Arc<RemoteFile>> = files
-            .by_id
-            .values()
-            .map(|file| (file.remote.clone(), file.clone()))
-            .collect();
-        let mut next = files.by_id.keys().next_back().map_or(1, |id| id + 1);
+        if listing.iter().all(|entry| entry.directory) && !self.is_empty() {
+            return Err(invalid("the server lists no files"));
+        }
+        let (mut known, ready, mut next) = {
+            let files = shared.files.read().unwrap();
+            let known: HashMap<String, Arc<RemoteFile>> = files
+                .by_id
+                .values()
+                .map(|file| (file.remote.clone(), file.clone()))
+                .collect();
+            let ready: HashSet<u64> = files.by_inode.values().map(|file| file.id).collect();
+            let next = files.by_id.keys().next_back().map_or(1, |id| id + 1);
+            (known, ready, next)
+        };
         let mut created = Vec::new();
         let mut retired = Vec::new();
         for (entry, path) in listing.iter().zip(paths) {
@@ -1020,44 +1264,64 @@ impl Store {
                 std::fs::create_dir_all(shared.root.join(path))?;
                 continue;
             }
-            let path = match known.remove(&entry.path) {
-                Some(old) if old.version == entry.version => continue,
+            let (path, pinned) = match known.remove(&entry.path) {
+                Some(old) if old.version == entry.version => {
+                    // An update that failed did not get to it.
+                    if !ready.contains(&old.id) {
+                        created.push(old);
+                    }
+                    continue;
+                }
                 Some(old) => {
                     let path = lock(&old.path).clone();
+                    let pinned = old.pinned.load(Ordering::Acquire);
                     retired.push(old);
-                    path
+                    (path, pinned)
                 }
                 None if lock(&shared.detached).contains(&entry.path) => continue,
                 // An untagged file is the player's own.
-                None if File::open(shared.root.join(&path)).is_ok_and(|f| tag(&f).is_none()) => {
+                None if look(&shared.root.join(&path))?
+                    .is_some_and(|found| tag(found.as_raw_fd()).is_none()) =>
+                {
                     lock(&shared.detached).insert(entry.path.clone());
                     continue;
                 }
-                None => path,
+                None => (path, host_reads(Path::new(&entry.path))),
             };
             let file = RemoteFile::new(next, entry.path.clone(), path, entry.version.clone());
-            file.pinned
-                .store(host_reads(Path::new(&entry.path)), Ordering::Relaxed);
+            file.pinned.store(pinned, Ordering::Relaxed);
             created.push(Arc::new(file));
             next += 1;
         }
         let gone: Vec<_> = known.into_values().collect();
-        for old in retired.iter().chain(&gone) {
-            let _gate = old.gate.write().unwrap();
-            old.released.store(true, Ordering::Release);
-            files.by_id.remove(&old.id);
-            files.by_inode.retain(|_, file| file.id != old.id);
+        // From here to the end the folder may not match the manifest.
+        shared.updating.store(true, Ordering::Release);
+        if !gone.is_empty() {
+            shared.write_manifest()?;
         }
         // Files the server lost were never changed here.
         for old in &gone {
-            std::fs::remove_file(shared.root.join(&*lock(&old.path)))?;
+            match std::fs::remove_file(shared.root.join(&*lock(&old.path))) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+                _ => {}
+            }
         }
-        for file in &created {
-            files.by_id.insert(file.id, file.clone());
+        for old in retired.iter().chain(&gone) {
+            let _gate = old.gate.write().unwrap();
+            old.released.store(true, Ordering::Release);
         }
-        drop(files);
+        {
+            let mut files = shared.files.write().unwrap();
+            for old in retired.iter().chain(&gone) {
+                files.by_id.remove(&old.id);
+                files.by_inode.retain(|_, file| file.id != old.id);
+            }
+            for file in &created {
+                files.by_id.insert(file.id, file.clone());
+            }
+        }
         if !created.is_empty() {
-            shared.write_manifest(true)?;
+            shared.write_manifest()?;
         }
         for file in created {
             shared.materialize(&file)?;
@@ -1070,7 +1334,8 @@ impl Store {
                 .insert(inode(&metadata), file);
         }
         shared.recount();
-        shared.write_manifest(false)
+        shared.updating.store(false, Ordering::Release);
+        shared.write_manifest()
     }
 
     /// The network file behind a descriptor, if the server still backs it.
@@ -1081,21 +1346,21 @@ impl Store {
         if unsafe { libc::fstat(fd, &mut stat) } != 0 {
             return None;
         }
-        self.of_inode((stat.st_dev as u64, stat.st_ino as u64))
-    }
-
-    pub fn of_path(&self, path: &Path) -> Option<Arc<RemoteFile>> {
-        self.of_inode(inode(&std::fs::metadata(path).ok()?))
-    }
-
-    fn of_inode(&self, inode: (u64, u64)) -> Option<Arc<RemoteFile>> {
-        self.shared
+        let inode = (stat.st_dev as u64, stat.st_ino as u64);
+        let file = self
+            .shared
             .files
             .read()
             .unwrap()
             .by_inode
             .get(&inode)
-            .cloned()
+            .cloned()?;
+        // The inode may name another file by now.
+        (tag(fd) == Some(file.id)).then_some(file)
+    }
+
+    pub fn of_path(&self, path: &Path) -> Option<Arc<RemoteFile>> {
+        self.of_fd(File::open(path).ok()?.as_raw_fd())
     }
 
     /// Whether the bytes can be read from the file now. Pending bytes are on
@@ -1128,8 +1393,7 @@ impl Store {
         drop(gate);
         // Asking again for the same bytes must still look sequential.
         file.next.store(sequential, Ordering::Relaxed);
-        self.shared.request(file, span, ahead);
-        Access::Pending
+        Access::Pending(self.shared.request(file, span, ahead))
     }
 
     /// Like [`Store::access`], blocking the thread. Fails once the store closes.
@@ -1164,9 +1428,9 @@ impl Store {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             if started.elapsed() > PATIENCE
-                && let Some(trouble) = lock(&self.shared.queue).trouble.clone()
+                && let Some(failing) = lock(&self.shared.queue).failing.get(&file.id)
             {
-                return Err(io::Error::other(trouble));
+                return Err(io::Error::other(failing.trouble.clone()));
             }
         }
     }
@@ -1239,17 +1503,7 @@ impl Store {
                 // A fetch may have written since the caller cut the file.
                 opened.set_len(0)?;
             }
-            // SAFETY: a live descriptor and a C string.
-            check(unsafe {
-                #[cfg(target_vendor = "apple")]
-                {
-                    libc::fremovexattr(opened.as_raw_fd(), TAG.as_ptr(), 0)
-                }
-                #[cfg(not(target_vendor = "apple"))]
-                {
-                    libc::fremovexattr(opened.as_raw_fd(), TAG.as_ptr())
-                }
-            })?;
+            untag(&opened)?;
             file.released.store(true, Ordering::Release);
         }
         {
@@ -1259,7 +1513,7 @@ impl Store {
         }
         lock(&shared.detached).insert(file.remote.clone());
         shared.recount();
-        shared.write_manifest(false)?;
+        shared.write_manifest()?;
         Ok(true)
     }
 
@@ -1270,6 +1524,7 @@ impl Store {
             from.strip_prefix(&shared.root),
             to.strip_prefix(&shared.root),
         ) else {
+            log::warn!("network files: a rename left the game folder");
             return Ok(());
         };
         let mut moved = false;
@@ -1291,7 +1546,10 @@ impl Store {
     /// naming a new file while handles to the old one may still read it.
     pub fn deleting(&self, path: &Path) -> io::Result<()> {
         match self.of_path(path) {
-            Some(file) => self.shared.open(&file).map(drop),
+            Some(file) => {
+                file.unlinked.store(true, Ordering::Release);
+                self.shared.open(&file).map(drop)
+            }
             None => Ok(()),
         }
     }
@@ -1345,6 +1603,11 @@ impl Store {
             .by_id
             .values()
             .all(|file| !select(&lock(&file.path)) || file.complete(0..file.blocks()))
+    }
+
+    /// Whether no listing was applied yet.
+    pub fn is_empty(&self) -> bool {
+        self.shared.files.read().unwrap().by_id.is_empty()
     }
 
     /// Bytes that count toward the limit.
@@ -1408,12 +1671,17 @@ impl std::fmt::Debug for Store {
 impl Drop for Store {
     fn drop(&mut self) {
         self.close();
-        for worker in self.workers.drain(..) {
-            let _ = worker.join();
-        }
-        if let Err(error) = self.shared.save() {
+        let shared = &self.shared;
+        // Ends what workers write; those still waiting for the server see
+        // `closed` when their bytes arrive.
+        drop(shared.storing.write().unwrap());
+        let mut gone = lock(&shared.saving);
+        if let Err(error) = shared.write_manifest() {
             log::warn!("network files: {error}");
         }
+        *gone = true;
+        // SAFETY: a live descriptor. A late worker keeps it open.
+        unsafe { libc::flock(shared.owned.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 

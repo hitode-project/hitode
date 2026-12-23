@@ -7,6 +7,7 @@ use std::os::fd::RawFd;
 use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
+use std::time::Duration;
 
 use adv_cpu::backend::FilePage;
 use adv_machine::{Env, Outcome, Wait};
@@ -16,8 +17,10 @@ use crate::file::volume::{Mounts, ReadFile, mounts};
 use crate::server::HandleFd;
 use crate::status::Error;
 
-/// How soon a parked read looks again, below any server's round trip.
+/// How soon a parked read looks again: below any server's round trip at first,
+/// and seldom once the server is slow to answer.
 const POLL_US: u64 = 2_000;
+const POLL_MAX_US: u64 = 50_000;
 const PAGE: u64 = 4096;
 const DISK_FULL: u32 = 0xc000_007f;
 const ACCESS_DENIED: u32 = 0xc000_0022;
@@ -86,10 +89,11 @@ impl ReadFile for Reader {
 }
 
 /// Parks the calling guest thread, then makes the call again.
-fn again(env: &mut Env<'_>, args: &[u32], call: Call) -> Outcome {
+fn again(env: &mut Env<'_>, waited: Duration, args: &[u32], call: Call) -> Outcome {
     let args = args.to_vec();
+    let poll = (waited.as_micros() as u64 / 16).clamp(POLL_US, POLL_MAX_US);
     Outcome::Block {
-        wait: Wait::Until(env.sys.clock.now_us().saturating_add(POLL_US)),
+        wait: Wait::Until(env.sys.clock.now_us().saturating_add(poll)),
         then: Box::new(move |env, _| call(env, &args)),
         // The bytes take real time to arrive.
         allow_time_skip: false,
@@ -125,7 +129,7 @@ pub(crate) fn before_read(
     let at = u64::try_from(at).ok()?;
     match store.access(&file, at, u64::from(length)) {
         Access::Ready(_) => None,
-        Access::Pending => Some(again(env, args, call)),
+        Access::Pending(waited) => Some(again(env, waited, args, call)),
     }
 }
 
@@ -140,18 +144,33 @@ pub(crate) fn before_change(
     let mounts = mounts(env);
     let store = mounts.network()?;
     let file = store.of_fd(fd)?;
-    let whole = matches!(store.access(&file, 0, file.size()), Access::Ready(_));
-    match if whole {
-        store.release(&file, true)
-    } else {
-        Ok(false)
-    } {
+    if let Access::Pending(waited) = store.access(&file, 0, file.size()) {
+        return Some(again(env, waited, args, call));
+    }
+    match store.release(&file, true) {
         Ok(true) => None,
-        Ok(false) => Some(again(env, args, call)),
+        // Evicted in between.
+        Ok(false) => Some(again(env, Duration::ZERO, args, call)),
         Err(error) => {
             log::warn!("network files: {error}");
             Some(Outcome::Return(DISK_FULL))
         }
+    }
+}
+
+/// What to do before the server reads a whole program image at once.
+pub(crate) fn before_image(
+    env: &mut Env<'_>,
+    fd: RawFd,
+    args: &[u32],
+    call: Call,
+) -> Option<Outcome> {
+    let mounts = mounts(env);
+    let store = mounts.network()?;
+    let file = store.of_fd(fd)?;
+    match store.access(&file, 0, file.size()) {
+        Access::Ready(_) => None,
+        Access::Pending(waited) => Some(again(env, waited, args, call)),
     }
 }
 

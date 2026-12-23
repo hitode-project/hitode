@@ -457,9 +457,15 @@ pub fn set(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         unreachable!()
     };
     // Cutting a file to nothing needs none of its bytes; any other size does.
-    if class == FILE_END_OF_FILE_INFORMATION
-        && length >= 8
-        && read_i64(env, buffer).is_ok_and(|size| size != 0)
+    // A renamed file is the player's own from then on.
+    let changes = match class {
+        FILE_END_OF_FILE_INFORMATION => {
+            length >= 8 && read_i64(env, buffer).is_ok_and(|size| size != 0)
+        }
+        FILE_RENAME_INFORMATION => true,
+        _ => false,
+    };
+    if changes
         && let Ok(fd) = server::handle_fd(env, handle)
         && let Some(outcome) = network::guest::before_change(env, fd.fd, args, set)
     {

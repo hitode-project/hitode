@@ -102,6 +102,15 @@ impl Drop for Fixture {
 
 const MB: usize = 1024 * 1024;
 
+/// Ends a store as a killed process does: nothing more reaches the disk.
+fn kill(store: Store) {
+    store.close();
+    *lock(&store.shared.saving) = true;
+    // SAFETY: a live descriptor.
+    unsafe { libc::flock(store.shared.owned.as_raw_fd(), libc::LOCK_UN) };
+    std::mem::forget(store);
+}
+
 // spec: HOST-NET-1
 #[test]
 fn reads_fetch_only_what_they_touch_and_survive_reopening() {
@@ -230,7 +239,10 @@ fn a_fetch_in_flight_cannot_write_into_a_file_the_guest_cut() {
     store.update(&f.listing()).unwrap();
     let file = store.of_path(&f.path("save.dat")).unwrap();
     *lock(&f.server.held) = true;
-    assert!(matches!(store.access(&file, 0, 500_000), Access::Pending));
+    assert!(matches!(
+        store.access(&file, 0, 500_000),
+        Access::Pending(_)
+    ));
     while f.server.reads.load(Ordering::SeqCst) == 0 {
         std::thread::yield_now();
     }
@@ -283,7 +295,7 @@ fn an_unreachable_server_delays_a_read_and_a_changed_one_never_mixes() {
     store.update(&f.listing()).unwrap();
     f.server.offline.store(true, Ordering::SeqCst);
     let file = store.of_path(&f.path("a.pak")).unwrap();
-    assert!(matches!(store.access(&file, 0, 10), Access::Pending));
+    assert!(matches!(store.access(&file, 0, 10), Access::Pending(_)));
     while store.status().trouble.is_none() {
         std::thread::yield_now();
     }
@@ -294,7 +306,10 @@ fn an_unreachable_server_delays_a_read_and_a_changed_one_never_mixes() {
 
     let newer = pattern(6, 500_000);
     f.put("a.pak", 2, newer.clone());
-    assert!(matches!(store.access(&file, 300_000, 10), Access::Pending));
+    assert!(matches!(
+        store.access(&file, 300_000, 10),
+        Access::Pending(_)
+    ));
     while !matches!(store.status().trouble, Some(Trouble::Changed(_))) {
         std::thread::yield_now();
     }
@@ -317,8 +332,10 @@ fn an_interrupted_update_finishes_when_the_store_opens() {
     f.put("a.pak", 1, data.clone());
     let store = f.open(u64::MAX);
     store.update(&f.listing()).unwrap();
-    store.shared.write_manifest(true).unwrap();
-    std::mem::forget(store); // As if the app was killed before the files existed.
+    // As if the app was killed before the files existed.
+    store.shared.updating.store(true, Ordering::Release);
+    store.shared.write_manifest().unwrap();
+    kill(store);
     std::fs::remove_file(f.path("a.pak")).unwrap();
     let store = f.open(u64::MAX);
     assert_eq!(f.read(&store, "a.pak", 9, 400), data[9..409]);
@@ -382,4 +399,283 @@ fn a_download_that_the_player_watches_can_be_cancelled_or_fails() {
     let failed = store.complete(|_| true, |_| true).unwrap_err();
     let trouble = failed.get_ref().and_then(|error| error.downcast_ref());
     assert!(matches!(trouble, Some(Trouble::Offline(_))));
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_failed_update_is_finished_later_without_losing_a_file() {
+    let f = Fixture::new("failed-update");
+    f.put("a.pak", 1, pattern(1, 100_000));
+    f.put("b.pak", 1, pattern(2, 100_000));
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    f.put("a.pak", 2, pattern(3, 100_000));
+    f.put("b.pak", 2, pattern(4, 100_000));
+    f.put("c.pak", 2, pattern(5, 100_000));
+    let mut blocked = f.listing();
+    blocked.sort_by(|a, b| a.path.cmp(&b.path));
+    // A name no file system takes stands for any file that cannot be created.
+    blocked.insert(
+        1,
+        Entry {
+            path: "x".repeat(300),
+            directory: false,
+            version: Version::default(),
+        },
+    );
+    store.update(&blocked).unwrap_err();
+    let intact = |store: &Store| {
+        store.update(&f.listing()).unwrap();
+        for (name, seed) in [("a.pak", 3), ("b.pak", 4), ("c.pak", 5)] {
+            assert_eq!(
+                f.read(store, name, 9, 5000),
+                pattern(seed, 100_000)[9..5009]
+            );
+        }
+    };
+    // In the same store, and after opening it again.
+    intact(&store);
+    drop(store);
+    intact(&f.open(u64::MAX));
+}
+
+// spec: HOST-NET-4
+#[test]
+fn a_listing_without_files_is_refused() {
+    let f = Fixture::new("empty");
+    let data = pattern(5, MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    store.complete(|_| true, |_| true).unwrap();
+    let folder = Entry {
+        path: "data".into(),
+        directory: true,
+        version: Version::default(),
+    };
+    for listing in [&[][..], &[folder]] {
+        let refused = store.update(listing).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    }
+    assert_eq!(std::fs::read(f.path("a.pak")).unwrap(), data);
+}
+
+// spec: HOST-NET-4
+#[test]
+fn one_changed_file_does_not_hold_up_the_others() {
+    let f = Fixture::new("changed");
+    f.put("bgm.pak", 1, pattern(1, 16 * MB));
+    f.put("other.pak", 1, pattern(2, MB));
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    f.put("bgm.pak", 2, pattern(3, 16 * MB));
+    let bgm = store.of_path(&f.path("bgm.pak")).unwrap();
+    let all = || store.access(&bgm, 0, 16 * MB as u64);
+    assert!(matches!(all(), Access::Pending(_)));
+    while store.status().trouble.is_none() {
+        assert!(matches!(all(), Access::Pending(_)));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let started = Instant::now();
+    assert_eq!(f.read(&store, "other.pak", 0, 10), pattern(2, MB)[..10]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(matches!(all(), Access::Pending(_)));
+    assert_eq!(
+        store.status().trouble,
+        Some(Trouble::Changed("bgm.pak".into()))
+    );
+}
+
+// spec: HOST-NET-4
+#[test]
+fn an_idle_game_leaves_an_unreachable_server_alone() {
+    let f = Fixture::new("idle");
+    f.put("a.pak", 1, pattern(5, 8 * MB));
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    f.server.offline.store(true, Ordering::SeqCst);
+    let file = store.of_path(&f.path("a.pak")).unwrap();
+    // Read-ahead alone, as a sequential reader leaves it behind.
+    store.shared.request(&file, 0..0, 4 * RUN);
+    while !lock(&store.shared.queue).queued.is_empty() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let asked = f.server.reads.load(Ordering::SeqCst);
+    assert!(asked <= 8, "{asked}");
+    std::thread::sleep(2 * RETRY_MIN);
+    assert_eq!(f.server.reads.load(Ordering::SeqCst), asked);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn closing_does_not_wait_for_a_request_and_its_late_bytes_change_nothing() {
+    let f = Fixture::new("handover");
+    let data = pattern(5, MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    f.read(&store, "a.pak", 0, 1000);
+    let reads = f.server.reads.load(Ordering::SeqCst);
+    *lock(&f.server.held) = true;
+    let file = store.of_path(&f.path("a.pak")).unwrap();
+    assert!(matches!(
+        store.access(&file, 900_000, 10),
+        Access::Pending(_)
+    ));
+    while f.server.reads.load(Ordering::SeqCst) == reads {
+        std::thread::yield_now();
+    }
+    // Neither the drop nor the next owner may need the held request.
+    drop(store);
+    let store = f.open(u64::MAX);
+    let space = f.space("a.pak");
+    *lock(&f.server.held) = false;
+    f.server.freed.notify_all();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(f.space("a.pak"), space);
+    assert_eq!(f.read(&store, "a.pak", 0, 1000), data[..1000]);
+    assert_eq!(f.read(&store, "a.pak", 900_000, 10), data[900_000..900_010]);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_second_owner_waits_until_the_first_has_saved() {
+    let f = Fixture::new("owner");
+    f.put("a.pak", 1, pattern(5, MB));
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    std::thread::scope(|scope| {
+        let (tell, told) = std::sync::mpsc::channel();
+        let f = &f;
+        scope.spawn(move || {
+            let second = f.open(u64::MAX);
+            tell.send(second.status().cached).unwrap();
+        });
+        assert!(told.recv_timeout(Duration::from_millis(200)).is_err());
+        f.read(&store, "a.pak", 0, 1000);
+        drop(store);
+        assert!(told.recv_timeout(Duration::from_secs(20)).unwrap() >= BLOCK);
+    });
+}
+
+// spec: HOST-NET-1
+#[test]
+fn files_keep_the_servers_time_and_few_stay_open() {
+    let f = Fixture::new("times");
+    for i in 0..3 * OPEN_FILES {
+        f.put(&format!("f{i}.dat"), 1_000_000_000, pattern(i as u8, 10));
+    }
+    f.put("big.pak", 1_000_000_000, pattern(1, MB));
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    store.complete(|_| true, |_| true).unwrap();
+    let held = |store: &Store| {
+        let files = store.shared.files.read().unwrap();
+        files
+            .by_id
+            .values()
+            .filter(|file| lock(&file.file).is_some())
+            .count()
+    };
+    assert!(held(&store) <= OPEN_FILES);
+    let time = || std::fs::metadata(f.path("big.pak")).unwrap().mtime();
+    assert_eq!(time(), 1_000_000_000);
+    store.free().unwrap();
+    assert_eq!((f.space("big.pak"), time()), (0, 1_000_000_000));
+    for i in 0..3 * OPEN_FILES {
+        let name = format!("f{i}.dat");
+        assert_eq!(f.read(&store, &name, 0, 10), pattern(i as u8, 10));
+    }
+}
+
+// spec: HOST-NET-3
+#[test]
+fn a_file_edited_outside_a_session_becomes_local() {
+    let f = Fixture::new("edited");
+    let data = pattern(5, 100_000);
+    f.put("save.dat", 1, data.clone());
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    f.read(&store, "save.dat", 0, data.len());
+    drop(store);
+    let mut mine = data;
+    mine[..4].copy_from_slice(b"MINE");
+    std::fs::write(f.path("save.dat"), &mine).unwrap();
+    let store = f.open(u64::MAX);
+    f.put("save.dat", 2, pattern(6, 100_000));
+    store.update(&f.listing()).unwrap();
+    store.free().unwrap();
+    assert!(!is_remote(&f.path("save.dat")));
+    assert_eq!(std::fs::read(f.path("save.dat")).unwrap(), mine);
+}
+
+// spec: HOST-NET-3
+#[test]
+fn renames_are_followed_below_a_linked_folder() {
+    let f = Fixture::new("linked");
+    let data = pattern(5, 100_000);
+    f.put("data/save.dat", 1, data.clone());
+    let real = f.dir.join("real");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, f.dir.join("link")).unwrap();
+    let store = Store::open(
+        f.dir.join("link/game"),
+        f.dir.join("manifest"),
+        u64::MAX,
+        Box::new(f.server.clone()),
+    )
+    .unwrap();
+    store.update(&f.listing()).unwrap();
+    let game = real.join("game");
+    std::fs::rename(game.join("data"), game.join("old")).unwrap();
+    store
+        .renamed(&game.join("data"), &game.join("old"))
+        .unwrap();
+    assert_eq!(store.contents(&game.join("old/save.dat")).unwrap(), data);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_damaged_manifest_and_lost_blocks_are_fetched_again() {
+    let f = Fixture::new("damaged");
+    let data = pattern(5, MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    std::fs::write(f.path("save.dat"), b"mine").unwrap();
+    store.complete(|_| true, |_| true).unwrap();
+    drop(store);
+    // A power failure kept the manifest but not the data.
+    let host = OpenOptions::new()
+        .write(true)
+        .open(f.path("a.pak"))
+        .unwrap();
+    punch(&host, 0, MB as u64).unwrap();
+    host.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let store = f.open(u64::MAX);
+    assert_eq!(f.read(&store, "a.pak", 0, MB), data);
+    drop(store);
+    std::fs::write(f.dir.join("manifest"), b"HTNETF02\0\x01").unwrap();
+    let store = f.open(u64::MAX);
+    assert!(store.is_empty());
+    store.update(&f.listing()).unwrap();
+    assert_eq!(f.read(&store, "a.pak", 0, MB), data);
+    assert_eq!(std::fs::read(f.path("save.dat")).unwrap(), b"mine");
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_new_version_of_a_downloaded_game_stays_downloaded() {
+    let f = Fixture::new("pinned");
+    f.put("a.pak", 1, pattern(5, MB));
+    let store = f.open(0);
+    store.update(&f.listing()).unwrap();
+    store.complete(|_| true, |_| true).unwrap();
+    f.put("a.pak", 2, pattern(6, MB));
+    store.update(&f.listing()).unwrap();
+    assert!(!store.has(|_| true));
+    f.read(&store, "a.pak", 0, MB);
+    assert_eq!(store.evictable(), 0);
+    assert!(store.has(|_| true));
 }
