@@ -37,7 +37,7 @@ fn feed(h: &mut History, mut next: Sequence) {
     h.start(key, bounds, false, None);
     *h.next.last_mut().unwrap() = next;
     for (key, bounds) in entries {
-        h.record(key, bounds, Samples::default(), SmallVec::new(), false);
+        h.record(key, bounds, Samples::default(), Inputs::Empty, false);
     }
 }
 /// One generation's change, settled as the final version.
@@ -199,7 +199,7 @@ fn partial_execution_scissors_align_to_render_area_granularity() {
                 ignores_sampled_color: false,
                 clear_keys: [Some(1), None, None],
             };
-            analysis.record(&clear, [1, 0], &contents, &[], false);
+            analysis.record(&clear, [1, 0], &contents, &[], None, false);
             let draw = Input {
                 kind: Kind::Draw,
                 view: full,
@@ -214,7 +214,7 @@ fn partial_execution_scissors_align_to_render_area_granularity() {
                 ignores_sampled_color: false,
                 clear_keys: [None; 3],
             };
-            analysis.record(&draw, [10 + frame, 0], &contents, &[], false);
+            analysis.record(&draw, [10 + frame, 0], &contents, &[], None, false);
             analysis.plan(false, slot, granularity, &contents);
             if frame == 1 {
                 let clips = analysis
