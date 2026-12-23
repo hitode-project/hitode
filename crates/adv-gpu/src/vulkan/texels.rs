@@ -39,6 +39,7 @@ const GROUP: (u32, u32) = (16, 8);
 pub(super) struct Texels {
     write: crate::RenderPipeline,
     read: crate::ComputePipeline,
+    regions: Mutex<crate::Ring>,
 }
 
 impl Texels {
@@ -51,6 +52,8 @@ impl Texels {
         let binding = |slot, kind, stages| Binding { slot, kind, stages };
         let uniform = BindingKind::UniformBuffer;
         Ok(Self {
+            // One aligned uniform per rectangle, retired with its command buffer.
+            regions: Mutex::new(device.ring(64 * 1024)?),
             write: device.create_render_pipeline(
                 &RenderPipelineDesc {
                     vertex: shader.entry("vs", Stage::Vertex)?,
@@ -172,12 +175,21 @@ impl Encoder {
         };
         let mut pass = self.render_pass(&desc, 1, 0);
         pass.set_pipeline(&texels.write);
-        pass.bind(0, Bind::Uniform(region.slice(0..region.desc().size)));
+        pass.bind(
+            0,
+            Bind::Uniform(
+                region
+                    .buffer()
+                    .slice(region.offset()..region.offset() + region.len()),
+            ),
+        );
         pass.bind(
             3,
             Bind::StorageBuffer(src.buffer.slice(0..src.buffer.desc().size)),
         );
         pass.draw(0..3, 0..1);
+        drop(pass);
+        self.retain(region);
         true
     }
 
@@ -195,7 +207,14 @@ impl Encoder {
             label: "texel readback",
         });
         pass.set_pipeline(&texels.read);
-        pass.bind(0, Bind::Uniform(region.slice(0..region.desc().size)));
+        pass.bind(
+            0,
+            Bind::Uniform(
+                region
+                    .buffer()
+                    .slice(region.offset()..region.offset() + region.len()),
+            ),
+        );
         pass.bind(1, Bind::Sampled(&view));
         pass.bind(
             2,
@@ -206,6 +225,8 @@ impl Encoder {
             size.height.div_ceil(GROUP.1),
             1,
         );
+        drop(pass);
+        self.retain(region);
         true
     }
 
@@ -217,7 +238,7 @@ impl Encoder {
         image: ImageCopy<'_>,
         size: Extent,
         usage: Usage,
-    ) -> Option<(Arc<Texels>, crate::ImageView, crate::Buffer)> {
+    ) -> Option<(Arc<Texels>, crate::ImageView, crate::Span)> {
         let desc = image.image.desc();
         let pitch = if buffer.row_pitch == 0 {
             size.width * 4
@@ -229,6 +250,8 @@ impl Encoder {
             || desc.samples != 1
             || size.depth_or_layers != 1
             || !desc.usage.contains(usage)
+            || buffer.buffer.desc().size
+                > u64::from(self.shared.context.native_limits.max_storage_buffer_range)
             || !buffer.buffer.desc().usage.contains(BufferUsage::STORAGE)
             || !buffer.offset.is_multiple_of(4)
             || !pitch.is_multiple_of(4)
@@ -243,6 +266,9 @@ impl Encoder {
             .texels
             .get_or_init(|| Texels::new(&device).ok().map(Arc::new))
             .clone()?;
+        // A copy-only buffer can still use the native transfer when the
+        // optional shader path has no free descriptor.
+        buffer.buffer.inner.0.storage_index().ok()?;
         let view = image
             .image
             .create_view(&ViewDesc {
@@ -263,17 +289,18 @@ impl Encoder {
             0,
             0,
         ];
-        let region = device
-            .create_buffer(&BufferDesc {
-                size: size_of_val(&words) as u64,
-                usage: BufferUsage::UNIFORM,
-                memory: Memory::Upload,
-                label: "texel copy region",
-            })
+        let alignment = self
+            .shared
+            .context
+            .native_limits
+            .min_uniform_buffer_offset_alignment;
+        let mut region = texels
+            .regions
+            .lock()
+            .unwrap()
+            .reserve(size_of_val(&words) as u64, alignment)
             .ok()?;
-        // SAFETY: No submission uses the new buffer yet.
-        let bytes = unsafe { &mut *region.mapped()?.as_ptr() };
-        for (bytes, word) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(words) {
+        for (bytes, word) in region.bytes().as_chunks_mut::<4>().0.iter_mut().zip(words) {
             *bytes = word.to_le_bytes();
         }
         Some((texels, view, region))

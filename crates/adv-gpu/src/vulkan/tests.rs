@@ -1788,8 +1788,8 @@ fn storage_slice_struct_atomics_keep_dispatch_offsets() {
         let records = buffer(stride * 5, "atomic records");
         let output = buffer(64 * 4, "atomic returns");
         if device.caps().modern.contains(Modern::BINDLESS) {
-            assert_eq!(zero.inner.0.storage, Some(0));
-            assert!(records.inner.0.storage.unwrap() >= 1);
+            assert_eq!(zero.inner.0.storage.get().copied(), Some(0));
+            assert!(*records.inner.0.storage.get().unwrap() >= 1);
         }
         let bindings: Vec<_> = (0..2)
             .map(|slot| Binding {
@@ -2050,7 +2050,7 @@ fn startup_canaries_and_health_cache_round_trip() {
                     label: "first storage slot",
                 })
                 .unwrap();
-            assert_eq!(first.inner.0.storage, Some(0));
+            assert_eq!(first.inner.0.storage.get().copied(), Some(0));
             drop(first);
             queue.poll().unwrap();
         }

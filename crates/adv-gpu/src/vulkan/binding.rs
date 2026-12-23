@@ -581,7 +581,13 @@ impl Bindings {
                         size: slice.size,
                         layout: 0,
                         index: if storage {
-                            core.storage.unwrap_or(0)
+                            match core.storage_index() {
+                                Ok(index) => index,
+                                Err(error) => {
+                                    encoder.error = Some(error);
+                                    return;
+                                }
+                            }
                         } else {
                             0
                         },

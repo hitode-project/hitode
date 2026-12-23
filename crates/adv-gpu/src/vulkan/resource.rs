@@ -17,14 +17,39 @@ pub(super) struct BufferCore {
     allocation: Option<Allocation>,
     pub(super) uniforms: Mutex<HashMap<u64, vk::DescriptorSet>>,
     // One descriptor covers the whole buffer for the allocation's lifetime.
-    pub(super) storage: Option<u32>,
+    pub(super) storage: OnceLock<u32>,
+}
+impl BufferCore {
+    // COPY buffers only need a heap entry if a shader performs the copy.
+    pub(super) fn storage_index(&self) -> Result<u32> {
+        if let Some(&index) = self.storage.get() {
+            return Ok(index);
+        }
+        let Some(heap) = &self.context.heap else {
+            return Ok(0);
+        };
+        let index = heap.insert(
+            &self.context,
+            3,
+            Some(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(self.handle)
+                    .range(self.desc.size),
+            ),
+            None,
+        )?;
+        if self.storage.set(index).is_err() {
+            heap.free(3, index);
+        }
+        Ok(*self.storage.get().unwrap())
+    }
 }
 impl Drop for BufferCore {
     fn drop(&mut self) {
         self.context.retire(Retired::Buffer {
             handle: self.handle,
             allocation: self.allocation.take().unwrap(),
-            storage: self.storage,
+            storage: self.storage.take(),
             uniforms: self
                 .uniforms
                 .get_mut()
@@ -610,6 +635,7 @@ impl Device {
         let requested = desc.usage;
         let mut desc = *desc;
         if self.0.shader_copies
+            && desc.size <= u64::from(self.0.native_limits.max_storage_buffer_range)
             && requested.intersects(BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
         {
             desc.usage |= BufferUsage::STORAGE;
@@ -660,35 +686,16 @@ impl Device {
             self.0.free(allocation);
             return Err(e);
         }
-        let mut core = BufferCore {
+        let core = BufferCore {
             context: self.0.clone(),
             handle,
             desc,
             allocation: Some(allocation),
             uniforms: Mutex::new(HashMap::new()),
-            storage: None,
+            storage: OnceLock::new(),
         };
-        if desc.usage.contains(BufferUsage::STORAGE)
-            && let Some(heap) = &self.0.heap
-        {
-            let slot = heap.insert(
-                &self.0,
-                3,
-                Some(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(handle)
-                        .range(desc.size),
-                ),
-                None,
-            );
-            match slot {
-                Ok(slot) => core.storage = Some(slot),
-                // The native copies still serve this buffer.
-                Err(_) if !requested.contains(BufferUsage::STORAGE) => {
-                    core.desc.usage = requested;
-                }
-                Err(error) => return Err(error),
-            }
+        if requested.contains(BufferUsage::STORAGE) {
+            core.storage_index()?;
         }
         Ok(crate::Buffer {
             inner: Buffer(Arc::new(core), std::sync::OnceLock::new()),

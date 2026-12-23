@@ -568,13 +568,20 @@ fn split_function_loads(
 }
 
 fn members(types: &naga::UniqueArena<Type>, ty: Handle<Type>) -> Option<Vec<Handle<Type>>> {
+    // Bound the whole expansion, including nested arrays, by the aggregate's
+    // validated byte layout. Large values keep the original storage load.
+    const MAX_SPLIT_BYTES: u32 = 4096;
     match &types[ty].inner {
-        TypeInner::Struct { members, .. } => Some(members.iter().map(|m| m.ty).collect()),
+        TypeInner::Struct { members, span } if *span <= MAX_SPLIT_BYTES => {
+            Some(members.iter().map(|m| m.ty).collect())
+        }
         TypeInner::Array {
             base,
             size: naga::ArraySize::Constant(count),
-            ..
-        } => Some(vec![*base; count.get() as usize]),
+            stride,
+        } if count.get().saturating_mul(*stride) <= MAX_SPLIT_BYTES => {
+            Some(vec![*base; count.get() as usize])
+        }
         _ => None,
     }
 }

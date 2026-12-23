@@ -866,7 +866,7 @@ pub(crate) fn clip_distance_block(words: &mut Vec<u32>) {
     let mut output = words[..5].to_vec();
     for i in instructions(words) {
         match i[0] & 0xffff {
-            71 if i[1] == variable => {
+            71 if i == [DECORATE, variable, 11, 3] => {
                 output.extend([(3 << 16) | 71, block, 2]); // OpDecorate Block
                 output.extend([(5 << 16) | 72, block, 0, 11, 3]); // OpMemberDecorate
             }
@@ -876,10 +876,19 @@ pub(crate) fn clip_distance_block(words: &mut Vec<u32>) {
                 output.extend([(4 << 16) | 43, uint, zero, 0]); // OpConstant
                 output.extend([(4 << 16) | 59, block_pointer, variable, 3]);
             }
-            62 if i[1] == variable => {
-                output.extend([(5 << 16) | 65, pointer, next, variable, zero]); // OpAccessChain
-                output.extend([i[0], next, i[2]]);
-                next += 1;
+            // OpLoad, OpStore, OpAccessChain and OpInBoundsAccessChain must
+            // still address the original array. Preserve memory operands.
+            op @ (61 | 62 | 65 | 66) => {
+                let operand = if op == 62 { 1 } else { 3 };
+                if i[operand] == variable {
+                    output.extend([(5 << 16) | 65, pointer, next, variable, zero]);
+                    output.extend_from_slice(&i[..operand]);
+                    output.push(next);
+                    output.extend_from_slice(&i[operand + 1..]);
+                    next += 1;
+                } else {
+                    output.extend_from_slice(i);
+                }
             }
             _ => output.extend_from_slice(i),
         }
