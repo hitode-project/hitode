@@ -26,32 +26,63 @@ export function resolveColors(colors: readonly string[]): Rgb[] | null {
   return colors.map((_, i) => [data[i * 4]!, data[i * 4 + 1]!, data[i * 4 + 2]!]);
 }
 
-/** Centers and radii of the nine tones on the ground, in percent. */
-export const FIELD_AT = [6, 50, 96] as const;
-export const FIELD_RADIUS = [52, 70] as const;
-/** Front to back; the middle tone fills what is left. */
-export const FIELD_ORDER = [0, 2, 8, 6, 5, 3, 1, 7] as const;
+/** OKLab. */
+export type Lab = readonly [number, number, number];
 
-/** Nine tones, row by row, that fade into one another. Opaque RGBA. */
-export function fieldPixels(colors: readonly Rgb[], size: number): Uint8ClampedArray {
-  const out = new Uint8ClampedArray(size * size * 4);
-  // Squared distances to the three columns and rows of centers.
-  const squares = (radius: number) => FIELD_AT.map((at) =>
-    Float64Array.from({ length: size }, (_, i) => (((i + .5) * 100 / size - at) / radius) ** 2));
-  const across = squares(FIELD_RADIUS[0]), down = squares(FIELD_RADIUS[1]);
-  const layers = FIELD_ORDER.map((i) => ({ c: colors[i]!, dx: across[i % 3]!, dy: down[Math.floor(i / 3)]! })).reverse();
-  const [r0, g0, b0] = colors[4]!;
-  for (let y = 0, k = 0; y < size; y++) for (let x = 0; x < size; x++, k += 4) {
-    let r = r0, g = g0, b = b0;
-    for (const { c, dx, dy } of layers) {
-      const square = dx[x]! + dy[y]!;
-      if (square >= 1) continue;
-      const a = 1 - Math.sqrt(square);
-      r += (c[0] - r) * a;
-      g += (c[1] - g) * a;
-      b += (c[2] - b) * a;
+/** Where the other colors of a cover show: around these points, in parts of the ground, and how far. */
+export const SPOTS = [{ x: .93, y: 1.04, reach: .56, strength: .8 }, { x: .5, y: -.12, reach: .44, strength: .68 }] as const;
+
+export interface Ground {
+  /** The main color where the light comes from, at the top left, and where it ends. */
+  from: Lab;
+  to: Lab;
+  spots: readonly { color: Lab; strength: number }[];
+}
+
+/** Linear sRGB. */
+const toLinear = ([l, a, b]: Lab): Rgb => {
+  const r = (l + .3963 * a + .2158 * b) ** 3, g = (l - .1056 * a - .0639 * b) ** 3, u = (l - .0895 * a - 1.2914 * b) ** 3;
+  return [4.0767 * r - 3.3077 * g + .231 * u, -1.2685 * r + 2.6098 * g - .3413 * u, -.0042 * r - .7034 * g + 1.7076 * u];
+};
+
+/** Whether an sRGB screen can show the color. */
+export const shown = (color: Lab) => toLinear(color).every((v) => v > -.0005 && v < 1.0005);
+
+const encode = (v: number) => 255 * (v <= .0031308 ? 12.92 * Math.max(0, v) : 1.055 * Math.min(1, v) ** (1 / 2.4) - .055);
+
+/** One color carries the whole ground; the others only show through at its edges. Opaque RGBA. */
+export function groundPixels({ from, to, spots }: Ground, width: number, height: number): Uint8ClampedArray {
+  const out = new Uint8ClampedArray(width * height * 4);
+  const fall = (count: number, at: number, reach: number, scale: number) =>
+    Float64Array.from({ length: count }, (_, i) => Math.exp(-((((i + .5) / count - at) * scale / reach) ** 2)));
+  const layers = spots.map(({ color, strength }, i) => {
+    const { x, y, reach } = SPOTS[i]!;
+    return { color, strength, chroma: Math.hypot(color[1], color[2]), across: fall(width, x, reach, 1.25), down: fall(height, y, reach, 1) };
+  });
+  for (let y = 0, k = 0; y < height; y++) for (let x = 0; x < width; x++, k += 4) {
+    let t = Math.min(1, (x + .5) / width * .45 + (y + .5) / height * .75);
+    t *= t * (3 - 2 * t);
+    let l = from[0] + (to[0] - from[0]) * t, a = from[1] + (to[1] - from[1]) * t, b = from[2] + (to[2] - from[2]) * t;
+    let chroma = Math.hypot(a, b);
+    for (const layer of layers) {
+      const w = layer.strength * layer.across[x]! * layer.down[y]!;
+      l += (layer.color[0] - l) * w;
+      a += (layer.color[1] - a) * w;
+      b += (layer.color[2] - b) * w;
+      chroma += (layer.chroma - chroma) * w;
     }
-    out[k] = r; out[k + 1] = g; out[k + 2] = b; out[k + 3] = 255;
+    // Colors far apart would meet in gray.
+    const left = Math.hypot(a, b);
+    if (left > 1e-4 && left < chroma * .72) {
+      const lift = Math.min(3, chroma * .72 / left);
+      a *= lift;
+      b *= lift;
+    }
+    const [r, g, u] = toLinear([l, a, b]);
+    out[k] = encode(r);
+    out[k + 1] = encode(g);
+    out[k + 2] = encode(u);
+    out[k + 3] = 255;
   }
   return out;
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { imagePalette, paletteFieldSurface } from "../lib/cover-hue";
+  import { groundSurface, imagePalette } from "../lib/cover-hue";
   import { readPalette } from "../lib/cover-palette";
   import { theme } from "../lib/theme.svelte";
   import type { Game } from "../lib/types";
@@ -31,7 +31,7 @@
 
 <div class="ground" aria-hidden="true">
   {#if palette}
-    <div class="tones" style:background={paletteFieldSurface(palette.paint(theme.dark))}></div>
+    <div class="tones" style:background={groundSurface(palette.ground(theme.dark))}></div>
   {:else if !game.coverUrl}
     <div class="art {game.cover}"></div>
   {/if}

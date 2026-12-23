@@ -11,7 +11,7 @@
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
-  import { imagePalette, nightColor, paletteFieldSurface } from "../lib/cover-hue";
+  import { imagePalette, groundGradient, groundSurface, nightColor } from "../lib/cover-hue";
   import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -70,13 +70,9 @@
   // The theme sets light or dark, the cover the colors.
   const dark = $derived(theme.dark);
   const gradient = $derived.by(() => {
-    if (background === "solid" || !palette) {
-      const night = dark && palette ? palette.hue : null;
-      return night !== null
-        ? `linear-gradient(${nightColor(0.32, 0.09, night)}, ${nightColor(0.24, 0.045, night)})`
-        : `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
-    }
-    return paletteFieldSurface(palette.paint(dark));
+    if (!palette) return `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
+    if (background === "solid") return groundGradient({ ...palette.ground(dark), spots: [] });
+    return groundSurface(palette.ground(dark));
   });
   const beams = [
     [
@@ -282,7 +278,7 @@
 <div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
-  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
+  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={palette?.tint} style:--second-hue={palette?.second} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
       <div class="wash" class:solid={background === "solid"} out:fade={{ duration: washDuration, easing: cubicInOut }}>
@@ -306,7 +302,8 @@
           <div class="type">{painted.title}　{painted.title}　{painted.title}　{painted.title}　</div>
         {/if}
         {#if large.current && painted.image && background !== "solid"}
-          <canvas class="light" {@attach shine} style:inset="{-BLEED * 100}%"></canvas>
+          <canvas class="light" {@attach shine} style:inset="{-BLEED * 100}%"
+            style:--bleed="{BLEED / (1 + 2 * BLEED) * 100}%"></canvas>
         {/if}
       </div>
     {/key}
@@ -383,22 +380,28 @@
     inset: 0;
     display: flex;
     flex-direction: column;
-    --ink: oklch(0.29 0.052 var(--ink-hue));
-    --accent-fill: oklch(0.46 0.145 var(--ink-hue));
+    --ink: oklch(0.28 calc(0.06 * var(--tint, 1)) var(--ink-hue));
+    --accent-fill: oklch(0.46 calc(0.145 * var(--tint, 1)) var(--ink-hue));
+    /* The other color of the cover, for a small mark only. */
+    --second: oklch(0.55 calc(0.17 * var(--tint, 1)) var(--second-hue, var(--ink-hue)));
     --on-accent: white;
     --float: #ffffff82;
     --float-hover: #ffffffbe;
     --float-ink: #1c283e;
     --accent: var(--accent-fill);
     --fg: var(--ink);
-    --fg2: var(--ink);
-    --fg3: color-mix(in oklab, var(--ink) 80%, transparent);
+    /* Three steps of the one color. */
+    --fg2: oklch(0.36 calc(0.075 * var(--tint, 1)) var(--ink-hue));
+    --fg3: oklch(0.41 calc(0.075 * var(--tint, 1)) var(--ink-hue));
     color: var(--ink);
     transition: color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3);
   }
   .dark {
     --ink: white;
-    --accent-fill: oklch(0.87 0.085 var(--ink-hue));
+    --accent-fill: oklch(0.87 calc(0.085 * var(--tint, 1)) var(--ink-hue));
+    --second: oklch(0.84 calc(0.12 * var(--tint, 1)) var(--second-hue, var(--ink-hue)));
+    --fg2: oklch(0.93 calc(0.03 * var(--tint, 1)) var(--ink-hue));
+    --fg3: oklch(0.86 calc(0.05 * var(--tint, 1)) var(--ink-hue));
     --on-accent: #152337;
     --float: #ffffff24;
     --float-hover: #ffffff3d;
@@ -432,8 +435,21 @@
     display: grid;
     gap: 3px;
   }
+  .words > span {
+    color: var(--fg2);
+  }
+  .words > span:last-child {
+    color: var(--fg3);
+  }
+  .copy :global(.fav.on svg) {
+    color: var(--second);
+  }
   .solid .colors {
     inset: 0;
+  }
+  /* At night the light of a wide cover would reach behind the white words. */
+  .dark.melts:not(.upright) .light {
+    mask-image: linear-gradient(to right, #0004 calc(var(--bleed) + var(--from) - 40px), #000 calc(var(--bleed) + var(--from) + 180px));
   }
   .wash:not(:last-child) {
     z-index: 1;

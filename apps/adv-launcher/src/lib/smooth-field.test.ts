@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { fieldPixels, glowPixels, type Rgb } from "./smooth-field.ts";
+import { glowPixels, groundPixels, type Rgb } from "./smooth-field.ts";
 
 const colors: Rgb[] = [[200, 190, 250], [190, 200, 250], [150, 210, 255], [225, 185, 215], [215, 180, 220], [230, 170, 210], [250, 170, 160], [245, 170, 175], [235, 165, 195]];
 
@@ -15,10 +15,14 @@ function turns(values: number[]): number {
   return count;
 }
 
-test("the ground runs smoothly from tone to tone", () => {
-  const size = 64, data = fieldPixels(colors, size);
+test("the ground runs smoothly from color to color", () => {
+  const size = 64;
+  const data = groundPixels({
+    from: [.93, .01, -.05], to: [.83, -.02, -.1],
+    spots: [{ color: [.87, .1, .04], strength: .8 }, { color: [.87, -.08, .07], strength: .6 }],
+  }, size, size);
   for (let line = 0; line < size; line++) for (let c = 0; c < 4; c++) {
-    // The overlapping tones themselves make up to eight; ripples make dozens.
+    // The colors themselves make a few turns; ripples make dozens.
     assert.ok(turns(Array.from({ length: size }, (_, i) => data[(line * size + i) * 4 + c]!)) <= 8, `row ${line}`);
     assert.ok(turns(Array.from({ length: size }, (_, i) => data[(i * size + line) * 4 + c]!)) <= 8, `column ${line}`);
   }

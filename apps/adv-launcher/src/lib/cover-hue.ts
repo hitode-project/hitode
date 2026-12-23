@@ -1,4 +1,4 @@
-import { FIELD_AT, FIELD_ORDER, FIELD_RADIUS, fieldPixels, resolveColors } from "./smooth-field.ts";
+import { groundPixels, shown, SPOTS, type Ground, type Lab } from "./smooth-field.ts";
 
 // Exact 8-bit sRGB transfer curve, shared by all cover samples.
 const linear = Float64Array.from({ length: 256 }, (_, x) =>
@@ -19,35 +19,69 @@ function pixelLab(pixels: Uint8ClampedArray, i: number) {
 
 /** A small OKLab hue histogram, weighted toward colorful, opaque pixels. */
 export function dominantHue(pixels: Uint8ClampedArray): number | undefined {
-  return histogram(pixels);
-}
-
-interface Cell { l: number; a: number; b: number; n: number }
-
-/** Share the color conversion with the nine immersive cells. Both sums
- * retain the original row order, including how they handle partial alpha. */
-function histogram(pixels: Uint8ClampedArray, cells?: Cell[]) {
   const bins = Array<number>(36).fill(0);
   for (let i = 0; i < pixels.length; i += 4) {
     const alpha = pixels[i + 3]!;
     if (!alpha) continue;
-    const { lightness, x, y } = pixelLab(pixels, i);
-    if (cells && alpha >= 128) {
-      const cell = cells[Math.floor(i / (4 * 24 * 8)) * 3 + Math.floor(i / 32) % 3]!;
-      cell.l += lightness;
-      cell.a += x;
-      cell.b += y;
-      cell.n++;
-    }
+    const { x, y } = pixelLab(pixels, i);
     const chroma = Math.hypot(x, y);
-    if (chroma < 0.035) continue;
-    const bin = (Math.round(Math.atan2(y, x) * 18 / Math.PI) + 36) % 36;
-    bins[bin]! += chroma * alpha;
+    if (chroma >= .035) bins[hueBin(x, y)]! += chroma * alpha;
   }
-  // Pool adjacent hues across the zero-degree boundary as well.
-  const scores = bins.map((v, i) => 2 * v + bins[(i + 35) % 36]! + bins[(i + 1) % 36]!);
+  const scores = pooled(bins);
   const peak = Math.max(...scores);
   return peak ? scores.indexOf(peak) * 10 : undefined;
+}
+
+const hueBin = (x: number, y: number) => (Math.round(Math.atan2(y, x) * 18 / Math.PI) + 36) % 36;
+/** Pool adjacent hues, across the zero-degree boundary as well. */
+const pooled = (bins: number[]) => bins.map((v, i) => 2 * v + bins[(i + 35) % 36]! + bins[(i + 1) % 36]!);
+/** The angle from one hue to another, the short way round. */
+const turnTo = (from: number, to: number) => ((to - from) % 360 + 540) % 360 - 180;
+
+/** A color of the cover as it is there, and how much it counts beside the main one. */
+export interface Tone { hue: number; light: number; chroma: number; share: number }
+
+const SIDE = 24;
+
+/** The main color of a 24 by 24 thumbnail, then up to two others well apart from it. */
+export function coverTones(pixels: Uint8ClampedArray): Tone[] {
+  const points: { l: number; x: number; y: number; hue: number; weight: number }[] = [];
+  const bins = Array<number>(36).fill(0);
+  for (let i = 0; i < SIDE * SIDE; i++) {
+    const alpha = pixels[i * 4 + 3]!;
+    if (alpha < 128) continue;
+    const { lightness: l, x, y } = pixelLab(pixels, i * 4);
+    const chroma = Math.hypot(x, y);
+    if (chroma < .03) continue;
+    const hue = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    // Hair and skin fill much of most covers and say little about them. The scene behind them reaches the edges.
+    const skin = hue > 20 && hue < 85 && chroma < .11 ? .25 : 1;
+    const edge = Math.max(Math.abs(i % SIDE + .5 - SIDE / 2), Math.abs(Math.floor(i / SIDE) + .5 - SIDE / 2)) / (SIDE / 2);
+    const weight = Math.min(chroma, .2) * skin * (.7 + .6 * edge);
+    points.push({ l, x, y, hue, weight });
+    bins[hueBin(x, y)]! += weight;
+  }
+  const scores = pooled(bins);
+  const order = scores.map((_, i) => i).sort((a, b) => scores[b]! - scores[a]!);
+  const top = scores[order[0]!]!;
+  const tones: Tone[] = [];
+  for (const i of order) {
+    if (!top || tones.length === 3 || scores[i]! <= top * .12) break;
+    if (tones.some((tone) => Math.abs(turnTo(tone.hue, i * 10)) < 45)) continue;
+    // The ten degrees only find the color. What it looks like is the mean of the pixels that have it.
+    let l = 0, x = 0, y = 0, chroma = 0, n = 0;
+    for (const p of points) {
+      if (Math.abs(turnTo(p.hue, i * 10)) > 20) continue;
+      l += p.l * p.weight;
+      x += p.x * p.weight;
+      y += p.y * p.weight;
+      chroma += Math.hypot(p.x, p.y) * p.weight;
+      n += p.weight;
+    }
+    if (!n) continue;
+    tones.push({ hue: (Math.atan2(y, x) * 180 / Math.PI + 360) % 360, light: l / n, chroma: chroma / n, share: scores[i]! / top });
+  }
+  return tones;
 }
 
 // Preserve the backing store between reads. A failed cross-origin read
@@ -129,14 +163,29 @@ export function coverHue(image: HTMLImageElement, owner?: object): number | unde
  * duller one looks just as muddy.
  */
 export function nightColor(lightness: number, chroma: number, hue: number): string {
-  const turned = hue >= 150 ? hue : hue < 100 ? hue * -.35 : 150 - (150 - hue) * .3;
-  return `oklch(${lightness.toFixed(3)} ${chroma.toFixed(3)} ${Math.round((turned + 360) % 360)})`;
+  return `oklch(${lightness.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(nightHue(hue))})`;
 }
 
-/** Average opaque pixels in each ninth of a 24 by 24 thumbnail in OKLab. */
+function nightHue(hue: number): number {
+  return ((hue >= 150 ? hue : hue < 100 ? hue * -.35 : 150 - (150 - hue) * .3) + 360) % 360;
+}
+
+const clamp = (v: number, from = 0, to = 1) => Math.min(to, Math.max(from, v));
+
+/** The colors a cover gives to the page around it. */
 export function coverPalette(pixels: Uint8ClampedArray) {
   const totals = Array.from({ length: 9 }, () => ({ l: 0, a: 0, b: 0, n: 0 }));
-  const hue = histogram(pixels, totals) ?? 250;
+  for (let i = 0; i < SIDE * SIDE; i++) {
+    if (pixels[i * 4 + 3]! < 128) continue;
+    const { lightness, x, y } = pixelLab(pixels, i * 4);
+    const cell = totals[Math.floor(i / SIDE / 8) * 3 + Math.floor(i % SIDE / 8)]!;
+    cell.l += lightness;
+    cell.a += x;
+    cell.b += y;
+    cell.n++;
+  }
+  const [found, ...others] = coverTones(pixels);
+  const hue = Math.round(found?.hue ?? 250);
   const cells = totals.map(({ l, a, b, n }) => {
     const chroma = n ? Math.hypot(a, b) / n : 0;
     return {
@@ -146,29 +195,68 @@ export function coverPalette(pixels: Uint8ClampedArray) {
   });
   const side = (k: number) => (cells[k]!.light + cells[k + 3]!.light + cells[k + 6]!.light) / 3;
   const left = side(0), right = side(2);
-  // 0 for a bright cover, 1 for a somber one.
-  const deep = Math.min(1, Math.max(0, (.68 - (left + right) / 2) / .3));
   const gray = cells.filter(c => c.chroma > .03).length < 2;
+  // A picture without colors goes by how light it is as a whole.
+  const main: Tone = gray || !found
+    ? { hue, light: cells.reduce((sum, c) => sum + c.light, 0) / 9, chroma: 0, share: 1 }
+    : found;
+  /** From dark to light, and from dull to vivid, within what covers have. */
+  const height = (tone: Tone) => clamp((tone.light - .35) / .4);
+  const vigor = (tone: Tone) => clamp((tone.chroma - .04) / .1);
+  /** How colorful controls and words may be: a gray cover gets graphite. */
+  const tint = gray ? .1 : .85 + .25 * vigor(main);
+  /** The second color of the cover, for a small mark here and there. */
+  const second = others[0] && !gray ? Math.round(others[0].hue) : hue;
   /**
-   * The nine colors for the night or the day theme. The theme alone decides
-   * between a dark and a light ground, so the ink never flips from one cover
-   * to the next; the mood of the cover only shades the ground within it.
+   * The ground for the night or the day theme. The theme alone decides between
+   * a dark and a light one, so the ink never flips from one cover to the next.
+   * Within it a deep blue stays deeper and a pale one paler. The main color is
+   * that of the buttons and lies behind the words; the others stay at the edges.
    */
-  const paint = (night: boolean) => cells.map(c => {
-    const l = night
-      ? (gray ? .2 + .1 * c.light : .2 + .22 * c.light - .03 * deep)
-      : (gray ? .87 + .09 * c.light : .79 + .15 * Math.max(0, (c.light - .3) / .7)) - .04 * deep;
-    const cap = (gray ? .012 : night ? .125 : .118 + .02 * deep) * (c.hue > 75 && c.hue < 135 ? .62 : 1);
-    const chroma = Math.min(cap, c.chroma * 1.75 + .025 + (gray ? 0 : .02 * deep));
-    return night && !gray ? nightColor(l, Math.max(.08, chroma), c.hue) : `oklch(${l.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(c.hue)})`;
-  });
+  const ground = (night: boolean): Ground => {
+    const lab = (l: number, c: number, h: number): Lab => {
+      const turned = (h % 360 + 360) % 360;
+      const wanted = gray ? .01 : c * (!night && turned > 75 && turned < 135 ? .7 : 1);
+      const angle = turned * Math.PI / 180, x = Math.cos(angle), y = Math.sin(angle);
+      // A screen has no dark teal as vivid as a dark blue: rather duller than another hue.
+      let chroma = wanted;
+      while (chroma > .01 && !shown([l, chroma * x, chroma * y])) chroma -= .004;
+      return [l, chroma * x, chroma * y];
+    };
+    const base = night ? nightHue(main.hue) : main.hue;
+    const h = height(main), v = vigor(main);
+    const spots = SPOTS.map(({ strength }, i) => {
+      const pick = others[i];
+      const across = pick ? turnTo(base, night ? nightHue(pick.hue) : pick.hue) : 0;
+      let away = clamp(across, -120, 120);
+      // Yellow green looks sickly beside most colors and turns to olive at night: neither the color itself nor
+      // what it makes on the way to the main one may come near it.
+      const sickly = (at: number) => {
+        const turned = (at % 360 + 360) % 360;
+        return night ? turned > 45 && turned < 150 : turned > 85 && turned < 150;
+      };
+      const lost = !pick || Math.abs(across) < 25 || sickly(base + away) || sickly(base + away / 2) || (night && sickly(pick.hue));
+      // Without another color the main one drifts a little, orange towards peach.
+      if (lost) away = !night && base > 45 && base < 160 ? (i ? -40 : -28) : i ? -24 : 28;
+      const tone = lost ? main : pick;
+      return {
+        color: night
+          ? lab(.42 + .06 * height(tone), .13 + .04 * vigor(tone), base + away)
+          : lab(.835 + .055 * height(tone), .095 + .035 * vigor(tone), base + away),
+        strength: strength * (lost ? .8 : .55 + .45 * pick.share),
+      };
+    });
+    return night
+      ? { from: lab(.35 + .08 * h, .095 + .05 * v, base + 12), to: lab(.25 + .08 * h, .095 + .05 * v, base - 10), spots }
+      : { from: lab(.905 + .04 * h, .04 + .035 * v, base + 12), to: lab(.785 + .08 * h, .08 + .05 * v, base - 8), spots };
+  };
   /** The nine colors of the light around the cover: the same hues, clearer than the ground. */
   const glow = (night: boolean) => cells.map(c => {
     const l = night ? .42 + .32 * c.light : .72 + .18 * c.light;
     const chroma = gray ? .014 : Math.min(night ? .19 : .15, c.chroma * 2.2 + .05);
     return night && !gray ? nightColor(l, chroma, c.hue) : `oklch(${l.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(c.hue)})`;
   });
-  return { hue, paint, glow, deep, gray, fromLeft: left > right };
+  return { hue, second, tint, ground, glow, gray, fromLeft: left > right };
 }
 
 const MAX_PALETTES = 48;
@@ -189,32 +277,15 @@ export function imagePalette(image: HTMLImageElement, key = image.currentSrc || 
   return palette;
 }
 
-// A single scalable image lets the renderer cache the composite while
-// different covers fade over one another. The viewBox is in percentages.
-export function paletteField(colors: string[]): string {
-  let svg = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100" preserveAspectRatio="none">';
-  svg += `<rect width="100" height="100" fill="${colors[4]}"/>`;
-  // SVG paints back to front. Each ellipse has the original 52% and 70%
-  // radii, with the same hue at both stops so only opacity changes.
-  for (let n = FIELD_ORDER.length - 1; n >= 0; n--) {
-    const i = FIELD_ORDER[n]!, color = colors[i]!;
-    const x = FIELD_AT[i % 3]! - FIELD_RADIUS[0], y = FIELD_AT[Math.floor(i / 3)]! - FIELD_RADIUS[1];
-    svg += `<radialGradient id="g${i}"><stop stop-color="${color}"/>` +
-      `<stop offset="1" stop-color="${color}" stop-opacity="0"/></radialGradient>` +
-      `<rect x="${x}" y="${y}" width="104" height="140" fill="url(#g${i})"/>`;
-  }
-  return `url("data:image/svg+xml,${encodeURIComponent(svg + "</svg>")}") 0 0 / 100% 100% no-repeat`;
-}
-
-const SURFACE_SIZE = 64;
-const MAX_FIELD_SURFACES = 20;
-const fieldSurfaces = new Map<string, string>();
+const SURFACE = { width: 80, height: 50 };
+const MAX_SURFACES = 20;
+const surfaces = new Map<string, string>();
 let surfaceCanvas: HTMLCanvasElement | undefined;
 let surfaceCtx: CanvasRenderingContext2D | null | undefined;
 
 /** Releases cached offscreen canvases and rasterized surfaces while a game runs or the app hides. */
 export function releaseCoverHueMemory(): void {
-  fieldSurfaces.clear();
+  surfaces.clear();
   if (surfaceCanvas) surfaceCanvas.width = surfaceCanvas.height = 0;
   surfaceCanvas = undefined;
   surfaceCtx = undefined;
@@ -223,47 +294,54 @@ export function releaseCoverHueMemory(): void {
   ctx = undefined;
 }
 
-function renderPaletteSurface(colors: string[]): string | null {
-  if (typeof document === "undefined" || colors.length < 9) return null;
+const css = ([l, a, b]: Lab, alpha = 1) => `oklab(${l.toFixed(3)} ${a.toFixed(3)} ${b.toFixed(3)} / ${alpha.toFixed(2)})`;
+
+/** The ground in plain CSS, for a page that cannot paint one. */
+export function groundGradient({ from, to, spots }: Ground): string {
+  return [
+    ...spots.map(({ color, strength }, i) => {
+      const { x, y, reach } = SPOTS[i]!;
+      return `radial-gradient(${reach * 160}% ${reach * 200}% at ${x * 100}% ${y * 100}%, ${css(color, strength)}, ${css(color, 0)})`;
+    }),
+    `linear-gradient(150deg, ${css(from)}, ${css(to)})`,
+  ].join(", ");
+}
+
+/** The ground as a small picture that the page stretches; it is kept for the next visit. */
+export function groundSurface(ground: Ground): string {
+  const key = JSON.stringify(ground);
+  let surface = surfaces.get(key);
+  if (surface) surfaces.delete(key);
+  else {
+    const painted = paintSurface(ground);
+    if (!painted) return groundGradient(ground);
+    surface = painted;
+    if (surfaces.size >= MAX_SURFACES) surfaces.delete(surfaces.keys().next().value!);
+  }
+  surfaces.set(key, surface);
+  return surface;
+}
+
+function paintSurface(ground: Ground): string | null {
+  if (typeof document === "undefined") return null;
   try {
-    const tones = resolveColors(colors);
-    if (!tones) return null;
+    const { width, height } = SURFACE;
     if (!surfaceCanvas || !surfaceCtx) {
       const canvas = document.createElement("canvas");
-      canvas.width = SURFACE_SIZE;
-      canvas.height = SURFACE_SIZE;
-      const context = canvas.getContext("2d");
-      if (!context) return null;
+      canvas.width = width;
+      canvas.height = height;
+      surfaceCtx = canvas.getContext("2d");
+      if (!surfaceCtx) return null;
       surfaceCanvas = canvas;
-      surfaceCtx = context;
     }
-    const image = surfaceCtx.createImageData(SURFACE_SIZE, SURFACE_SIZE);
-    image.data.set(fieldPixels(tones, SURFACE_SIZE));
+    const image = surfaceCtx.createImageData(width, height);
+    image.data.set(groundPixels(ground, width, height));
     surfaceCtx.putImageData(image, 0, 0);
     const url = surfaceCanvas.toDataURL("image/png");
-    if (!url.startsWith("data:image/png;base64,")) return null;
-    return `url("${url}") 0 0 / 100% 100% no-repeat`;
+    return url.startsWith("data:image/png;base64,") ? `url("${url}") 0 0 / 100% 100% no-repeat` : null;
   } catch {
     surfaceCanvas = undefined;
     surfaceCtx = undefined;
     return null;
   }
-}
-
-/** Rasterizes the nine-cell radial gradient field to a cached 64x64 PNG surface, falling back to SVG. */
-export function paletteFieldSurface(colors: string[]): string {
-  const key = colors.join("|");
-  const cached = fieldSurfaces.get(key);
-  if (cached) {
-    fieldSurfaces.delete(key);
-    fieldSurfaces.set(key, cached);
-    return cached;
-  }
-  const rendered = renderPaletteSurface(colors);
-  if (!rendered) return paletteField(colors);
-  if (fieldSurfaces.size >= MAX_FIELD_SURFACES) {
-    fieldSurfaces.delete(fieldSurfaces.keys().next().value!);
-  }
-  fieldSurfaces.set(key, rendered);
-  return rendered;
 }
