@@ -150,8 +150,6 @@ pub(crate) mod worker {
     pub const REOFFER: u32 = 64;
     #[cfg(native)]
     pub const RESPECIALIZE: u8 = 2;
-    #[cfg(native)]
-    pub const PAGE_GRANTS: usize = 256;
     /// A helper's wake latency before sampling its actual claims.
     #[cfg(native)]
     pub const WAKE_NS: u64 = 50_000;

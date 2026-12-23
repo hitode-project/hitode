@@ -52,6 +52,7 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
         dirty::flush_bound(&mut env(f), pointer, |_| Outcome::Return(0)),
         Outcome::Return(0)
     ));
+    let indices = &buffers::Indices::new(indices.iter().copied());
     let outcome = indexed(&mut env(f), pointer, (4, 1, indices), |env| {
         builds.set(builds.get() + 1);
         programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
@@ -67,6 +68,46 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
     assert_eq!(a.bytes, b.bytes);
     assert!(a.reads == b.reads && a.writes == b.writes && a.samples == b.samples);
     assert_eq!(a.bounds, b.bounds);
+}
+
+// spec: GFX-REC-4, GFX-REC-11
+#[test]
+fn missed_readback_prediction_does_not_replay_whole_bounds() {
+    let (mut f, data) = reuse_fixture();
+    f.m.cpu.write_u32(data + 32, 7f32.to_bits()).unwrap();
+    let owner = id(&mut f);
+    let builds = std::cell::Cell::new(0);
+    let back = f.back;
+    let image = com(&env(&mut f))
+        .identity::<Payload>(&f.m.sys.objects, back)
+        .unwrap();
+    let target = key::content(&env(&mut f), image, None, 0);
+    for n in 0..3 {
+        clear(&mut f, if n == 0 { 0xff112233 } else { 0xff445566 });
+        if n == 1 {
+            frame(&mut env(&mut f), owner).predicted_readback = Some(ReadbackStream {
+                target,
+                expected: 10,
+                queued: 0,
+                submitted_at: None,
+                resubmitted: false,
+            });
+        }
+        if n > 0 {
+            reuse_draw(&mut f, &[0, 1, 2], &builds);
+            let mut e = env(&mut f);
+            let recording = frame(&mut e, owner);
+            assert!(!recording.core.partial);
+            assert_eq!(
+                recording.core.damage.write_bounds(1).unwrap().w == 16,
+                n == 1
+            );
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+        present(&mut f);
+        f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
+    }
+    assert_eq!(builds.get(), 2);
 }
 
 #[test]
@@ -108,12 +149,13 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
         let pointer = f.device;
         let owner = id(&mut f);
         let start = std::time::Instant::now();
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
         for _ in 0..220 {
             let build = |env: &mut Env<'_>| {
-                programmable::prepare(env, pointer, 4, 1, None, Some(&[0, 1, 2]), 0)
+                programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
             };
             let outcome = if cached {
-                indexed(&mut env(&mut f), pointer, (4, 1, &[0, 1, 2]), build)
+                indexed(&mut env(&mut f), pointer, (4, 1, indices), build)
             } else {
                 let draw = build(&mut env(&mut f)).unwrap();
                 record(&mut env(&mut f), owner, Operation::Draw(draw))
@@ -498,10 +540,15 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
                         Operation::Draw(templates[n as usize].clone()),
                     )
                 } else {
-                    indexed(&mut env(&mut f), d, (4, 1, &[n]), |_| {
-                        builds.set(builds.get() + 1);
-                        Ok(templates[n as usize].clone())
-                    })
+                    indexed(
+                        &mut env(&mut f),
+                        d,
+                        (4, 1, &buffers::Indices::new(std::iter::once(n))),
+                        |_| {
+                            builds.set(builds.get() + 1);
+                            Ok(templates[n as usize].clone())
+                        },
+                    )
                 };
                 assert_eq!(f.finish(outcome), 0);
             }
@@ -573,9 +620,10 @@ fn d3d9_reuse_signature_prefix_rechecks_locked_streams() {
         f.okay("IDirect3DVertexBuffer9::Lock", &[buffer, 0, 0, output, 0]);
     }
     for _ in 0..2 {
-        let outcome = indexed(&mut env(&mut f), d, (4, 1, &[0, 1, 2]), |env| {
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
+        let outcome = indexed(&mut env(&mut f), d, (4, 1, indices), |env| {
             builds.set(builds.get() + 1);
-            programmable::prepare(env, d, 4, 1, None, Some(&[0, 1, 2]), 0)
+            programmable::prepare(env, d, 4, 1, None, Some(indices), 0)
         });
         assert!(matches!(outcome, Outcome::Return(INVALID)));
         f.okay("IDirect3DVertexBuffer9::Unlock", &[buffer]);
@@ -1056,4 +1104,105 @@ fn fast_path_skips_oversized_triangle_fan_while_caching_small_fans() {
         1,
         "only the small triangle fan should hit fast cache: {fast_per_frame:?}"
     );
+}
+
+// spec: GFX-REC-11
+#[test]
+fn draw_indexed_primitive_up_reuses_unchanged_draws_and_clears_bindings() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x44]);
+    let vertices = [
+        [0u32, 0, 0, 1f32.to_bits(), 0xff102030],
+        [
+            1f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            13f32.to_bits(),
+            1f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+        [
+            1f32.to_bits(),
+            9f32.to_bits(),
+            0,
+            1f32.to_bits(),
+            0xff00ff00,
+        ],
+    ];
+    let v_addrs = [f.packet(vertices), f.packet(vertices)];
+    let idx_addr = f.packet([1u16, 2u16, 3u16, 0u16]);
+    let vb_out = f.packet(0u32);
+    let ib_out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateVertexBuffer",
+        &[d, 80, 0, 0x44, 1, vb_out, 0],
+    );
+    f.okay(
+        "IDirect3DDevice9::CreateIndexBuffer",
+        &[d, 16, 0, 101, 1, ib_out, 0],
+    );
+    let vb = f.m.cpu.read_u32(vb_out).unwrap();
+    let ib = f.m.cpu.read_u32(ib_out).unwrap();
+
+    let run_frame = |f: &mut Fixture, v_addr: u32| {
+        clear(f, 0xff000000);
+        f.okay("IDirect3DDevice9::SetStreamSource", &[d, 0, vb, 0, 20]);
+        f.okay("IDirect3DDevice9::SetIndices", &[d, ib]);
+        f.okay(
+            "IDirect3DDevice9::DrawIndexedPrimitiveUP",
+            &[d, 4, 1, 3, 1, idx_addr, 101, v_addr, 20],
+        );
+        {
+            let e = env(f);
+            let hot = device(&e, d).unwrap().hot.borrow();
+            assert!(hot.buffers.streams[0].buffer.is_none());
+            assert!(hot.buffers.indices.is_none());
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        present(f);
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    };
+
+    run_frame(&mut f, v_addrs[0]);
+    let first = f.m.ext.get::<State>().frames;
+    assert!(first.draw_key_hashes > 0);
+
+    run_frame(&mut f, v_addrs[1]);
+    let second = f.m.ext.get::<State>().frames;
+    assert_eq!(second.fixed_draws - first.fixed_draws, 1);
+    assert_eq!(second.draw_key_hashes, first.draw_key_hashes);
+    assert_eq!(second.eliminated_frames - first.eliminated_frames, 1);
+
+    // Mutating vertex 1 (inside minimum..minimum+vertices) invalidates the capture.
+    f.m.cpu.write_u32(v_addrs[1] + 20 + 16, 0xffff0000).unwrap();
+    run_frame(&mut f, v_addrs[1]);
+    let third = f.m.ext.get::<State>().frames;
+    assert!(third.draw_key_hashes > second.draw_key_hashes);
+}
+
+// spec: GFX-REC-1, GFX-REC-11
+#[test]
+fn indexed_up_reuse_validates_the_base_before_adding_the_first_index() {
+    let (mut f, _) = reuse_fixture();
+    let d = f.device;
+    // Both offsets land in the fixture's zero-filled code page. A byte
+    // comparison alone cannot distinguish the invalid base on the second draw.
+    let first = 0x0040_0000u32 / 32;
+    let indices = f.packet([first, first + 1, first + 2]);
+    let draw = |base| [d, 4, first, 3, 1, indices, 102, base, 32];
+    clear(&mut f, 0xff000000);
+    f.okay("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(32));
+    f.okay("IDirect3DDevice9::EndScene", &[d]);
+    present(&mut f);
+    f.okay("IDirect3DDevice9::BeginScene", &[d]);
+    clear(&mut f, 0xff000000);
+    let result = f.call("IDirect3DDevice9::DrawIndexedPrimitiveUP", &draw(0));
+    assert_eq!(f.finish(result), INVALID);
 }

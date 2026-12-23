@@ -33,7 +33,12 @@ int main(void)
     owner = CreateWindowW(L"static", L"media", WS_POPUP | WS_VISIBLE, 40, 30, 160, 120, NULL, NULL, NULL, NULL);
     child = CreateWindowW(L"static", L"", WS_CHILD | WS_VISIBLE, 11, 13, 100, 80, owner, NULL, NULL, NULL);
     if (!owner || !child) return 2;
+#ifdef GUEST_READS
     UpdateWindow(owner);
+#else
+    /* Let video supply the first frame without a GDI base. */
+    RedrawWindow(owner, NULL, NULL, RDW_VALIDATE | RDW_NOERASE | RDW_NOFRAME | RDW_ALLCHILDREN);
+#endif
     check(CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IGraphBuilder, (void **)&graph), "graph");
     check(IGraphBuilder_RenderFile(graph, L"synthetic.mpg", NULL), "render");
     check(IGraphBuilder_QueryInterface(graph, &IID_IMediaControl, (void **)&control), "control");

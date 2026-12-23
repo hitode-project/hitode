@@ -126,11 +126,12 @@ impl Emitter<'_> {
                 crate::translate::lower::resident::split_sensor(
                     &mut self.asm,
                     Reg::new(7),
+                    Reg::new(14),
                     threshold,
                     leave,
                 );
                 self.split = Some((sensor, threshold, leave));
-                words += 3;
+                words += crate::translate::lower::resident::SPLIT_WORDS;
             }
             self.count(head, super::Counter::RowEntry);
             if let Some(target) = domain.target() {

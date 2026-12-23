@@ -3,11 +3,9 @@
 
 use super::{
     ADDRESS, Builder, FpReduction, Memory, OpCode, SCALAR, Shape, Step, Stream, Transfer, Unary,
-    guarded,
+    conditional, guarded,
 };
-use crate::encode::{
-    Arr, Index, Size, VReg, VSize, ldp_v, mov, movz, stp_v, vdup, vtransfer_four_post,
-};
+use crate::encode::{Arr, Index, Reg, Size, VReg, VSize, ldp_v, movz, stp_v, vdup};
 
 pub(super) struct AllocatedCode {
     pub preheader: Vec<Step>,
@@ -80,9 +78,23 @@ impl Slots {
 }
 
 impl Builder<'_> {
-    pub fn allocate(&self) -> Option<AllocatedCode> {
-        if let Some(copy) = self.plain_copy() {
-            return Some(copy);
+    pub fn allocate(&mut self) -> Option<AllocatedCode> {
+        // Each complete forward stream can carry its checked host pointer in
+        // batch scratch instead of rebuilding a guest address at each access.
+        if self.shape == Shape::Packed(16) || self.memory_order {
+            self.cursors.extend(
+                self.insts
+                    .iter()
+                    .filter_map(|inst| match inst.op {
+                        OpCode::Load(m) | OpCode::Store(m)
+                            if m.stream.stride > 0 && m.count.is_multiple_of(2) =>
+                        {
+                            Some(m.stream)
+                        }
+                        _ => None,
+                    })
+                    .take(3),
+            );
         }
         let max_hoist = self
             .insts
@@ -90,52 +102,23 @@ impl Builder<'_> {
             .filter(|i| self.is_hoistable(&i.op) && i.outputs.len() == 1)
             .count();
         for limit in (0..=max_hoist).rev() {
-            if let Some(allocated) = self.try_allocate(limit) {
+            if let Some(mut allocated) = self.try_allocate(limit, &[]) {
+                for (slot, stream) in self.cursors.iter().enumerate() {
+                    allocated
+                        .preheader
+                        .push(Step::Cursor(stream.addr, Reg::new(slot as u8)));
+                }
                 return Some(allocated);
             }
         }
         None
     }
 
-    /// For a plain forward copy the checked pointers advance in lockstep with
-    /// the IVs. Keep them in batch scratch registers across strips.
-    fn plain_copy(&self) -> Option<AllocatedCode> {
-        if self.shape == Shape::Packed(16)
-            && let [load, store] = self.insts.as_slice()
-            && let (OpCode::Load(src), OpCode::Store(dst)) = (&load.op, &store.op)
-            && load.outputs == store.inputs
-            && src.count.is_multiple_of(4)
-            && src.stream.stride > 0
-            && dst.stream.stride > 0
-        {
-            use crate::translate::lower::{X0, X1};
-            let mut preheader = Vec::new();
-            let mut body = Vec::new();
-            for (stream, ptr) in [(src.stream, X0), (dst.stream, X1)] {
-                preheader.push(Step::Address(
-                    stream,
-                    Transfer::Host(mov(Size::X, ptr, ADDRESS)),
-                ));
-                for i in (0..src.count).step_by(4) {
-                    body.push(Step::Word(vtransfer_four_post(
-                        stream.write(),
-                        VReg::new(16 + i as u8),
-                        ptr,
-                    )));
-                }
-            }
-            return Some(AllocatedCode {
-                preheader,
-                body,
-                unroll2: None,
-                epilogue: Vec::new(),
-                stored: None,
-            });
-        }
-        None
-    }
-
-    fn try_allocate(&self, hoist_limit: usize) -> Option<AllocatedCode> {
+    pub fn try_allocate(
+        &self,
+        hoist_limit: usize,
+        shared: &[conditional::Input],
+    ) -> Option<AllocatedCode> {
         let mut last = vec![0; self.next];
         for (i, inst) in self.insts.iter().enumerate() {
             for &v in inst.inputs.iter().chain(&inst.outputs) {
@@ -144,6 +127,9 @@ impl Builder<'_> {
         }
 
         let mut slots = Slots::default();
+        for _ in shared {
+            slots.pin()?;
+        }
         let mut locations = vec![VReg::new(0); self.next];
         let mut preheader = Vec::new();
         let mut epilogue = Vec::new();
@@ -162,6 +148,14 @@ impl Builder<'_> {
         let mut hoisted = vec![false; self.insts.len()];
         let mut hoisted_count = 0usize;
         for (i, inst) in self.insts.iter().enumerate() {
+            if !shared.is_empty()
+                && let Some(input) = conditional::Input::of(inst)
+                && let Some(slot) = shared.iter().position(|&key| key == input)
+            {
+                locations[inst.outputs[0]] = Slots::register(slot);
+                hoisted[i] = true;
+                continue;
+            }
             if hoisted_count >= hoist_limit
                 || !self.is_hoistable(&inst.op)
                 || inst.outputs.len() != 1

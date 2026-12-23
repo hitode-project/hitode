@@ -334,6 +334,7 @@ impl Model {
         offsets: &[Option<i32>; 8],
         i: usize,
     ) -> Result<(), Reject> {
+        use crate::translate::front::forms::Integer;
         use decode::Op as D;
         let part = |s| match s {
             Src::Reg(r) => Part::Reg(r),
@@ -588,6 +589,10 @@ impl Model {
                     }
                 });
                 self.write(Part::Mem(mem), 4, v, offsets);
+            }
+            D::Integer(Integer::Complement(dst, width)) => {
+                let (bits, known) = self.read_bits(dst, width, offsets);
+                self.write_bits(dst, width, !bits, known, offsets);
             }
             D::NarrowStep(up, width, dst) => {
                 let v = self.read(dst, width, offsets).map(|v| {

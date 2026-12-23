@@ -3,11 +3,11 @@
 use super::{FpOp, Stream, Type, Value, sums};
 use crate::encode::{Arr, Logic, Narrowing, Permute, Same, ShiftImm};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Unary {
     Not,
     Shift(ShiftImm, Arr, u32),
-    ShuffleWords(u8),
+    Narrow(Narrowing, Arr),
     FpNeg(bool),
     FpAbs(bool),
     FpToInt(bool, u8),
@@ -16,22 +16,23 @@ pub(super) enum Unary {
     Widen2sTo2d,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Binary {
     Same(Same, Arr),
     Logic(Logic),
     UnsignedGt(Arr),
-    Unpack(Permute, u8),
-    Pack(Narrowing, u8),
+    Table,
+    Permute(Permute, Arr),
     Fp(FpOp, bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Memory {
     pub stream: Stream,
     pub count: usize,
 }
 
+#[derive(PartialEq, Eq)]
 pub(super) enum OpCode {
     Load(Memory),
     Store(Memory),

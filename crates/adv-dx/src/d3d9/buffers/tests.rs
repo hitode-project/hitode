@@ -263,38 +263,42 @@ fn getter_validates_every_output_before_retain_or_partial_publication() {
 }
 
 #[test]
-fn index_decode_preserves_signed_base_and_observes_guest_writes_without_reusing_a_snapshot() {
+fn index_decode_preserves_signed_base_and_observes_guest_writes_on_cache_hits() {
     let mut m = super::super::tests::machine();
     m.cpu.map(0x550000, 4096, Prot::RW).unwrap();
     m.cpu.write(0x550000, &[1, 0, 2, 0, 3, 0]).unwrap();
-    let env = Env {
+    let mut env = Env {
         context: m.sys.current,
         cpu: &mut m.cpu,
         sys: &mut m.sys,
         ext: &mut m.ext,
         thunk: 0,
     };
+    let original = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -1).unwrap();
     assert_eq!(
-        decode_indices(&env, 0x550000, 101, 3, 1, 3, -1).unwrap(),
-        [0, 1, 2]
+        (original.first, original.bytes.as_slice()),
+        (0, &[0, 1, 2][..])
     );
+    let shifted = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, 7).unwrap();
+    assert_eq!(shifted.first, 8);
+    assert_eq!(original.bytes.as_ptr(), shifted.bytes.as_ptr());
     env.cpu.write(0x550000, &[3, 0]).unwrap();
+    let changed = decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -1).unwrap();
     assert_eq!(
-        decode_indices(&env, 0x550000, 101, 3, 1, 3, -1).unwrap(),
-        [2, 1, 2]
+        (changed.first, changed.bytes.as_slice()),
+        (1, &[1, 0, 1][..])
     );
-    assert!(decode_indices(&env, 0x550000, 101, 3, 1, 2, -1).is_err());
-    assert!(decode_indices(&env, 0x550000, 101, 3, 1, 3, -4).is_err());
-    assert!(decode_indices(&env, 0xffff_fffe, 102, 3, 0, 4, 0).is_err());
+    assert_eq!(original.bytes.as_slice(), &[0, 1, 2]);
+    assert!(decode_indices(&mut env, 0x550000, 101, 3, 1, 2, -1).is_err());
+    assert!(decode_indices(&mut env, 0x550000, 101, 3, 1, 3, -4).is_err());
+    assert!(decode_indices(&mut env, 0xffff_fffe, 102, 3, 0, 4, 0).is_err());
     let wide: Vec<u8> = [5u32, 0x10, 7]
         .iter()
         .flat_map(|n| n.to_le_bytes())
         .collect();
     env.cpu.write(0x550100, &wide).unwrap();
-    assert_eq!(
-        decode_indices(&env, 0x550100, 102, 3, 5, 12, 2).unwrap(),
-        [7, 18, 9]
-    );
+    let wide = decode_indices(&mut env, 0x550100, 102, 3, 5, 12, 2).unwrap();
+    assert_eq!((wide.first, wide.bytes.as_slice()), (7, &[0, 11, 2][..]));
 }
 
 #[test]

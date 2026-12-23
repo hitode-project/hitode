@@ -237,10 +237,16 @@ fn last_recording_slot_flushes_alike_through_direct_and_traced_calls() {
             [16f32.to_bits(), 0, 0, 1f32.to_bits(), 0xff00ff00],
             [0, 12f32.to_bits(), 0, 1f32.to_bits(), 0xff0000ff],
         ]);
-        for _ in 0..4095 {
+        f.okay(
+            "IDirect3DDevice9::Clear",
+            &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+        );
+        // Draws share one render pass. A clear in each slot would make the
+        // flush encode thousands of passes while the guest waits for it.
+        for _ in 0..4094 {
             f.okay(
-                "IDirect3DDevice9::Clear",
-                &[this, 0, 0, 1, 0xff123456, 1f32.to_bits(), 0],
+                "IDirect3DDevice9::DrawPrimitiveUP",
+                &[this, 4, 1, vertices, 20],
             );
         }
         let mut code = Asm::new(CODE);
@@ -352,7 +358,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
         let tex_out = f.packet(0u32);
         f.okay(
             "IDirect3DDevice9::CreateTexture",
-            &[this, 4, 4, 1, 0, 21, 0, tex_out, 0],
+            &[this, 4, 4, 1, resources::AUTOGEN, 21, 0, tex_out, 0],
         );
         let tex = f.m.cpu.read_u32(tex_out).unwrap();
         let elements = f.packet([[0u8, 0, 0, 0, 2, 0, 0, 0], [0xff, 0, 0, 0, 17, 0, 0, 0]]);
@@ -651,7 +657,7 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
             ),
             (
                 "IDirect3DTexture9::GetLevelDesc",
-                vec![tex, 9, out_buf + 220],
+                vec![tex, 1, out_buf + 220],
             ),
             ("IDirect3DTexture9::GetLevelDesc", vec![tex, 0, 0]),
             (
@@ -764,6 +770,74 @@ fn all_bound_d3d9_direct_bodies_match_full_path_and_preserve_redundant_keys() {
     let hot = d.hot.borrow();
     assert_eq!(hot.versions, v0);
     assert_eq!(hot.fixed.key(), key0);
+}
+
+// spec: GFX-REC-6, PROC-MACH-8, A64-CALL-6
+#[test]
+#[cfg(not(feature = "d3d9-counters"))]
+fn shared_bindings_transfer_repeated_slots_and_defer_final_release() {
+    use adv_cpu::body::{Body, GuestMem, Scratch, Stop};
+    let mut f = fixture(false);
+    let d = f.device;
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[d, 4, 4, 1, 0, 21, 0, out, 0],
+    );
+    let tex = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::CreateStateBlock", &[d, 1, out]);
+    let block = f.m.cpu.read_u32(out).unwrap();
+    let com = f.m.ext.get::<State>().com;
+    let id = com.identity::<Payload>(&f.m.sys.objects, tex).unwrap();
+    let counter = f.m.cpu.read_u32(tex + 4).unwrap();
+    let limit = f.m.cpu.read_u32(counter + 4).unwrap();
+    let invoke = |f: &mut Fixture, body: Body, a, b, c| {
+        let services = f.m.sys.services(&f.m.ext);
+        let mut scratch = Scratch::default();
+        let mut mem = GuestMem::for_body(&mut f.m.cpu, &mut scratch, services);
+        (body.full)(&mut mem, [a, b, c, 0, 0, 0, 0]).map(|ret| ret.value)
+    };
+    for slot in [0, 3] {
+        assert_eq!(invoke(&mut f, direct::SET_TEXTURE, d, slot, tex), Ok(0));
+    }
+    assert_eq!(
+        invoke(&mut f, direct::STATEBLOCK_CAPTURE, block, 0, 0),
+        Ok(0)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(4));
+    for slot in [0, 3] {
+        assert_eq!(invoke(&mut f, direct::SET_TEXTURE, d, slot, 0), Ok(0));
+    }
+    // Only the first incoming reference fits. Both acquisitions must roll back.
+    f.m.cpu.write_u32(counter, limit - 3).unwrap();
+    assert_eq!(
+        invoke(&mut f, direct::STATEBLOCK_APPLY, block, 0, 0),
+        Err(Stop::Guest)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(2));
+    assert_eq!(f.m.cpu.read_u32(counter + 4).unwrap(), limit - 2);
+    f.m.cpu.write_u32(counter, 1).unwrap();
+    assert_eq!(invoke(&mut f, direct::STATEBLOCK_APPLY, block, 0, 0), Ok(0));
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(4));
+    let mut env = stretch::tests::env(&mut f.m);
+    assert_eq!(release(&mut env, block), 0);
+    assert_eq!(release(&mut env, tex), 0);
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, 0]);
+    assert_eq!(
+        invoke(&mut f, direct::SET_TEXTURE, d, 3, 0),
+        Err(Stop::Guest)
+    );
+    assert_eq!(com.internal_references(&f.m.sys.objects, id), Some(1));
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 3, 0]);
+    assert_eq!(com.identity::<Payload>(&f.m.sys.objects, tex), None);
+    assert_eq!(
+        invoke(&mut f, direct::SET_TEXTURE, d, 0, tex),
+        Err(Stop::Guest)
+    );
 }
 
 // spec: A64-CALL-2, A64-CALL-6, GFX-REC-1, GFX-REC-2

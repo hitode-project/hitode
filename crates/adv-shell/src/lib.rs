@@ -346,7 +346,7 @@ pub struct Options {
     tuning: Option<adv_report::Tuning>,
     jit: bool,
     /// The Wine installation to run on.
-    wine: Option<PathBuf>,
+    pub wine: Option<PathBuf>,
     /// The player's Wine prefix, which every game shares; next to the data
     /// directory when none.
     pub wine_prefix: Option<PathBuf>,
@@ -748,7 +748,8 @@ impl Options {
         Self::parse_args(std::env::args().skip(1))
     }
 
-    fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
+    /// The command line of `adv-run`, without the program name.
+    pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut exe = None;
         let mut data_dir = None;
         let mut arguments = None;

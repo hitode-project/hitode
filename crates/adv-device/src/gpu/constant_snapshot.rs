@@ -30,6 +30,14 @@ impl ConstantSnapshot {
                     .unwrap_or_default()
             }
             Storage::Packed(p) => {
+                if n < 64 {
+                    let word = p.usage.registers[0];
+                    if word & (1u64 << n) == 0 {
+                        return [0; 4];
+                    }
+                    let index = (word & ((1u64 << n) - 1)).count_ones() as usize;
+                    return p.words[index];
+                }
                 let Some(&word) = p.usage.registers.get(n / 64) else {
                     return [0; 4];
                 };

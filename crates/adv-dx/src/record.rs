@@ -61,8 +61,8 @@ pub struct Counters {
     pub uncoalesced_gpu_draws: u64,
     pub fast_path_draws: u64,
     pub general_path_draws: u64,
-    /// Present, readback, lock, DC, Reset, Release, limit, existing GPU wait.
-    pub flushes: [u64; 8],
+    /// Present, readback, lock, DC, Reset, Release, limit, existing GPU wait, streaming handoff.
+    pub flushes: [u64; 9],
     pub eliminated_frames: u64,
     pub verification_mismatches: u64,
     pub full_executions: u64,

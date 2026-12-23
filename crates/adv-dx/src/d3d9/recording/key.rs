@@ -28,7 +28,7 @@ pub(super) fn target_key(t: &Target) -> TargetKey {
         t.depth().map(|d| (d.width(), d.height(), d.format())),
     )
 }
-pub(super) fn raster(s: DrawState) -> u128 {
+pub(in crate::d3d9) fn raster(s: DrawState) -> u128 {
     let DrawState {
         topology,
         last_pixel,
@@ -218,6 +218,7 @@ pub(super) struct Prepared {
     pub writes: SmallVec<[(Content, bool); 4]>,
     pub bytes: usize,
     pub bounds: adv_device::surface::Rect,
+    pub skipped_placement: bool,
 }
 impl Prepared {
     pub(super) fn kind(&self) -> crate::record::Kind {
@@ -426,13 +427,14 @@ fn prepare_checked(
             region,
             filter,
             resources,
+            levels,
         } => {
             // Retention uses the container. Dependencies follow each view.
             write(
-                content(env, resources[1], Some(destination.image.base_mip()), 0),
+                content(env, resources[1], Some(levels[1]), 0),
                 format::covers(*region, &destination.image),
             );
-            reads.push(content(env, resources[0], Some(source.base_mip()), 0));
+            reads.push(content(env, resources[0], Some(levels[0]), 0));
             (
                 2u8,
                 image(source),
@@ -532,7 +534,27 @@ fn prepare_checked(
         }
         _ => return Err(INVALID),
     }
-    let bounds = super::damage::bounds(env, d, &operation);
+    // Whole execution still needs bounds if a readback baseline can
+    // preserve pixels outside the drawing.
+    let (bounds, skipped_placement) = if let Operation::Draw(draw) = &operation
+        && draw.state.scissor.is_none()
+        && let [(target, false)] = writes.as_slice()
+        && d.frame.first_readback.is_none()
+        && d.frame
+            .predicted_readback
+            .as_ref()
+            .is_some_and(|s| s.target == *target)
+        && d.frame.core.damage.whole_change(target)
+        && !d
+            .frame
+            .readback_targets
+            .contains_key(&draw.target.image.id())
+        && !crate::text::on(env)
+    {
+        (damage::full(&draw.target.image), true)
+    } else {
+        (damage::bounds(env, d, &operation), false)
+    };
     let samples = damage::sampling::prepare(env, d, &operation, &reads);
     // Programmable streams already own these exact inputs; bounds have consumed
     // the neutral representation and backend execution only reads the streams.
@@ -546,6 +568,7 @@ fn prepare_checked(
         #[cfg(feature = "d3d9-counters")]
         lookups: lookups() - before,
         bounds,
+        skipped_placement,
         operation,
         key: h.digest128(),
         reads,
@@ -560,7 +583,7 @@ fn draw_state(draw: &fixed::Draw, h: &mut Hasher) {
         3u8,
         target_key(&draw.target),
         draw.image.as_ref().map(image),
-        raster(draw.state),
+        draw.raster_key.unwrap_or_else(|| raster(draw.state)),
         &draw.recording_key,
         &draw.program_key,
     )
@@ -716,7 +739,7 @@ fn validate(operation: &Operation) -> Result<(), u32> {
                     let last = p
                         .indices
                         .as_ref()
-                        .and_then(|i| i.iter().max().copied())
+                        .and_then(|i| i.maximum())
                         .unwrap_or(p.vertex_count.saturating_sub(1));
                     let mut locations = 0u16;
                     n <= 0x300000

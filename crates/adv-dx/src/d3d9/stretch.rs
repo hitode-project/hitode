@@ -195,6 +195,7 @@ fn stretch_body(
         resources::binding_owner(env, destination_id),
     ];
     readback::invalidate_offscreen_shadow(env, destination_id);
+    let levels = [source.base_mip(), destination.image.base_mip()];
     dispatch(
         env,
         owner,
@@ -205,6 +206,7 @@ fn stretch_body(
             region: to,
             filter: sampling,
             resources,
+            levels,
         },
     )
 }
@@ -423,6 +425,9 @@ fn surface_uploaded(
                 {
                     r.levels[level as usize].dirty = None;
                     r.levels[level as usize].upload_probe = None;
+                    if level == 0 {
+                        return resources::level_zero_written(env, resource);
+                    }
                 }
             }
             Outcome::Return(0)

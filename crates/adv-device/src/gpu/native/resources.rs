@@ -8,7 +8,7 @@
 use super::super::{AlphaMode, DepthFormat, Error, Rect, TexelFormat};
 use super::Gpu;
 use adv_gpu::resource::{BufferDesc, BufferUsage, Dimension, ImageDesc, Memory, Usage, ViewDesc};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 pub(super) fn gpu_error(error: adv_gpu::Error) -> Error {
     match error {
@@ -360,84 +360,110 @@ impl Target {
 /// Idle staging bytes kept for reuse.
 const FREE_STAGING_BYTES: u64 = 64 << 20;
 
-/// Every staging buffer, shared with the [`Staged`] handles that use it. A
-/// buffer is free once the pool holds its only reference: the owner thread
-/// drops its handle after the submission that read it completed.
+/// Only idle buffers are pooled. The last handle may be released on the
+/// owner thread after completion or by a later CPU comparison.
 #[derive(Default)]
-pub(super) struct StagingPool(Vec<Arc<adv_gpu::Buffer>>);
+pub(super) struct StagingPool {
+    free: std::collections::VecDeque<adv_gpu::Buffer>,
+    bytes: u64,
+}
 
 impl StagingPool {
-    /// The smallest free buffer of at least `size` bytes, or a new one after
-    /// trimming idle buffers to the budget.
-    fn take(&mut self, device: &adv_gpu::Device, size: u64) -> Result<Arc<adv_gpu::Buffer>, Error> {
-        let mut best: Option<(usize, u64)> = None;
-        for (n, buffer) in self.0.iter_mut().enumerate() {
-            let len = buffer.desc().size;
-            if len >= size && best.is_none_or(|(_, b)| len < b) && Arc::get_mut(buffer).is_some() {
-                best = Some((n, len));
+    fn take(&mut self, size: u64, memory: Memory) -> Option<adv_gpu::Buffer> {
+        let mut best = None;
+        let mut smallest = u64::MAX;
+        for (n, buffer) in self.free.iter().enumerate() {
+            let desc = buffer.desc();
+            if desc.memory == memory && desc.size >= size && desc.size < smallest {
+                best = Some(n);
+                smallest = desc.size;
+                if smallest == size {
+                    break;
+                }
             }
         }
-        if let Some((n, _)) = best {
-            return Ok(self.0[n].clone());
+        let buffer = self.free.swap_remove_back(best?)?;
+        self.bytes -= smallest;
+        Some(buffer)
+    }
+
+    fn recycle(&mut self, buffer: &adv_gpu::Buffer) {
+        let size = buffer.desc().size;
+        if size > FREE_STAGING_BYTES {
+            return;
         }
-        let mut idle: u64 = self
-            .0
-            .iter_mut()
-            .filter_map(|b| Arc::get_mut(b).map(|b| b.desc().size))
-            .sum();
-        self.0.retain_mut(|b| {
-            let Some(b) = Arc::get_mut(b) else {
-                return true;
-            };
-            if idle + size <= FREE_STAGING_BYTES {
-                return true;
-            }
-            idle -= b.desc().size;
-            false
-        });
-        let buffer = Arc::new(
-            device
-                .create_buffer(&BufferDesc {
-                    size,
-                    usage: BufferUsage::COPY_SRC,
-                    memory: Memory::Upload,
-                    label: "staged guest rows",
-                })
-                .map_err(gpu_error)?,
-        );
-        self.0.push(buffer.clone());
-        Ok(buffer)
+        while self.bytes + size > FREE_STAGING_BYTES {
+            self.bytes -= self.free.pop_front().unwrap().desc().size;
+        }
+        self.bytes += size;
+        self.free.push_back(buffer.clone());
+    }
+}
+
+/// Packed rows used for both an immutable upload and subsequent CPU comparisons.
+pub struct SharedRows(Staged);
+
+impl SharedRows {
+    pub fn staged(&self) -> &Staged {
+        &self.0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.0.buffer().desc().size as usize
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: stage_shared_rows initializes every row. GPU access is read-only
+        // and the pool cannot reuse this allocation until all handles are gone.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.0.buffer().mapped().unwrap().cast().as_ptr(),
+                self.0.len(),
+            )
+        }
     }
 }
 
 /// Immutable guest rows in a pooled, CPU-written upload buffer.
 #[derive(Clone)]
-pub struct Staged {
-    buffer: Arc<adv_gpu::Buffer>,
+pub struct Staged(Arc<StagedRows>);
+
+struct StagedRows {
+    buffer: adv_gpu::Buffer,
+    pool: Weak<Mutex<StagingPool>>,
     pitch: u32,
     len: u32,
 }
+
+impl Drop for StagedRows {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.lock().unwrap().recycle(&self.buffer);
+        }
+    }
+}
+
 impl Staged {
     pub(super) fn copy(&self, rows: u32) -> adv_gpu::encode::BufferCopy<'_> {
         adv_gpu::encode::BufferCopy {
             buffer: self.buffer(),
             offset: 0,
-            row_pitch: self.pitch,
+            row_pitch: self.pitch(),
             rows,
         }
     }
 
     pub fn pitch(&self) -> u32 {
-        self.pitch
+        self.0.pitch
     }
     pub fn len(&self) -> usize {
-        self.len as usize
+        self.0.len as usize
     }
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.0.len == 0
     }
     pub(super) fn buffer(&self) -> &adv_gpu::Buffer {
-        &self.buffer
+        &self.0.buffer
     }
 }
 
@@ -587,19 +613,60 @@ impl Gpu {
     pub fn stores(&self, texel: TexelFormat) -> bool {
         stores(&self.device, texel)
     }
-    fn take_stage(&self, row_bytes: u32, rows: u32) -> Result<(Arc<adv_gpu::Buffer>, u32), Error> {
+    fn take_stage(&self, pitch: u32, rows: u32, memory: Memory) -> Result<Staged, Error> {
         self.check()?;
-        let size = row_bytes
+        let len = pitch
             .checked_mul(rows)
-            .filter(|_| row_bytes != 0 && rows != 0)
+            .filter(|&size| size != 0)
             .ok_or_else(|| Error::Invalid("staged upload size".into()))?;
-        Ok((
-            self.staging
-                .borrow_mut()
-                .take(&self.device, u64::from(size))?,
-            size,
-        ))
+        let size = u64::from(len);
+        let idle = self.staging.lock().unwrap().take(size, memory);
+        let buffer = match idle {
+            Some(buffer) => buffer,
+            None => self
+                .device
+                .create_buffer(&BufferDesc {
+                    size,
+                    usage: BufferUsage::COPY_SRC,
+                    memory,
+                    label: "staged guest rows",
+                })
+                .map_err(gpu_error)?,
+        };
+        Ok(Staged(Arc::new(StagedRows {
+            buffer,
+            pool: Arc::downgrade(&self.staging),
+            pitch,
+            len,
+        })))
     }
+    /// Snapshot a pitched source in a CPU-readable upload, without row padding.
+    pub fn stage_shared_rows(
+        &self,
+        pitch: u32,
+        rows: u32,
+        src: &[u8],
+        source_pitch: usize,
+    ) -> Result<SharedRows, Error> {
+        let staged = self.take_stage(pitch, rows, Memory::Shared)?;
+        // SAFETY: the pool handed out an exclusive allocation fitting all rows.
+        let out = unsafe { &mut staged.buffer().mapped().unwrap().as_mut()[..staged.len()] };
+        if source_pitch == pitch as usize {
+            out.copy_from_slice(&src[..out.len()]);
+        } else {
+            for (y, row) in out.chunks_exact_mut(pitch as usize).enumerate() {
+                let start = y * source_pitch;
+                row.copy_from_slice(&src[start..start + pitch as usize]);
+            }
+        }
+        staged
+            .buffer()
+            .flush(std::iter::once(0..staged.len() as u64));
+        #[cfg(feature = "graphics-counters")]
+        self.count_upload(staged.len() as u64);
+        Ok(SharedRows(staged))
+    }
+
     pub fn stage_image_bytes(
         &self,
         row_bytes: u32,
@@ -607,14 +674,14 @@ impl Gpu {
         rows: u32,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<Staged, Error> {
-        let (buffer, len) = self.take_stage(pitch, rows)?;
+        let staged = self.take_stage(pitch, rows, Memory::Upload)?;
         // SAFETY: the staging allocation has no GPU users or other writers.
-        fill(unsafe { &mut buffer.mapped().unwrap().as_mut()[..len as usize] });
+        fill(unsafe { &mut staged.buffer().mapped().unwrap().as_mut()[..staged.len()] });
         #[cfg(feature = "graphics-counters")]
         self.count_upload(u64::from(row_bytes) * u64::from(rows));
         #[cfg(not(feature = "graphics-counters"))]
         let _ = row_bytes;
-        Ok(Staged { buffer, pitch, len })
+        Ok(staged)
     }
 
     /// Copy a tightly packed pixel slice into a mapped staging buffer.
@@ -630,24 +697,20 @@ impl Gpu {
         src: &[u8],
         mut inspect: impl FnMut(&[u8]),
     ) -> Result<Staged, Error> {
-        let (buffer, size) = self.take_stage(row_bytes, rows)?;
-        if src.len() != size as usize {
+        let staged = self.take_stage(row_bytes, rows, Memory::Upload)?;
+        if src.len() != staged.len() {
             return Err(Error::Invalid("staged byte slice length".into()));
         }
         // SAFETY: `take_stage` returns an exclusive staging buffer.
-        let bytes = unsafe { &mut buffer.mapped().unwrap().as_mut()[..size as usize] };
+        let bytes = unsafe { &mut staged.buffer().mapped().unwrap().as_mut()[..staged.len()] };
         const CHUNK: usize = 32 * 1024;
         for (dst, chunk) in bytes.chunks_mut(CHUNK).zip(src.chunks(CHUNK)) {
             dst.copy_from_slice(chunk);
             inspect(chunk);
         }
         #[cfg(feature = "graphics-counters")]
-        self.count_upload(u64::from(size));
-        Ok(Staged {
-            buffer,
-            pitch: row_bytes,
-            len: size,
-        })
+        self.count_upload(staged.len() as u64);
+        Ok(staged)
     }
     /// Write rows directly into a mapped staging buffer, without clearing it.
     pub fn stage<E>(
@@ -656,22 +719,18 @@ impl Gpu {
         rows: u32,
         fill: impl FnOnce(&mut dyn FnMut(u32, &[u8])) -> Result<(), E>,
     ) -> Result<Result<Staged, E>, Error> {
-        let (buffer, size) = self.take_stage(row_bytes, rows)?;
+        let staged = self.take_stage(row_bytes, rows, Memory::Upload)?;
         // SAFETY: `take_stage` returns a buffer no other handle shares, so neither the
         // GPU nor another writer touches it until the returned `Staged` is used.
-        let bytes = unsafe { &mut buffer.mapped().unwrap().as_mut()[..size as usize] };
+        let bytes = unsafe { &mut staged.buffer().mapped().unwrap().as_mut()[..staged.len()] };
         let result = fill(&mut |y, row| {
             let at = y as usize * row_bytes as usize;
             bytes[at..at + row_bytes as usize].copy_from_slice(row);
         });
         Ok(result.map(|()| {
             #[cfg(feature = "graphics-counters")]
-            self.count_upload(u64::from(size));
-            Staged {
-                buffer,
-                pitch: row_bytes,
-                len: size,
-            }
+            self.count_upload(staged.len() as u64);
+            staged
         }))
     }
     pub fn upload_staged(
@@ -682,9 +741,11 @@ impl Gpu {
     ) -> Result<(), Error> {
         #[cfg(feature = "test-support")]
         self.stream.0.borrow().admit()?;
-        upload_bounds(image, rectangle, staged.pitch, staged.len())?;
+        upload_bounds(image, rectangle, staged.pitch(), staged.len())?;
         self.check()?;
-        self.execution.worker.admit_cmd(0, self.wake.get())?;
+        self.execution
+            .worker
+            .admit_cmd(staged.len(), self.wake.get())?;
         self.execution.worker.push(
             super::record::WorkerItem::UploadStaged {
                 facade: self.facade_id,
@@ -692,7 +753,7 @@ impl Gpu {
                 rectangle,
                 staged: staged.clone(),
             },
-            0,
+            staged.len(),
         );
         Ok(())
     }
@@ -1343,20 +1404,26 @@ pub(super) mod tests {
         let small = stage(&mut gpu, 4);
         let medium = stage(&mut gpu, 8);
         let large = stage(&mut gpu, 12);
-        let medium_id = Arc::as_ptr(&medium.buffer);
+        let id = |rows: &Staged| rows.buffer().mapped().unwrap().cast::<u8>();
+        let medium_id = id(&medium);
         let held = medium.clone();
         drop(medium);
         // A clone still shares it, so a fitting request allocates.
-        assert_ne!(Arc::as_ptr(&stage(&mut gpu, 8).buffer), medium_id);
+        let pending = stage(&mut gpu, 8);
+        assert_ne!(id(&pending), medium_id);
         drop(large);
         std::thread::spawn(move || drop(held)).join().unwrap();
-        assert_eq!(Arc::as_ptr(&stage(&mut gpu, 5).buffer), medium_id);
-        drop(small);
-        assert_eq!(gpu.staging.borrow().0.len(), 4);
-        // A request past the budget trims every idle buffer first.
-        let above_budget = stage(&mut gpu, FREE_STAGING_BYTES as u32);
-        assert_eq!(gpu.staging.borrow().0.len(), 1);
-        drop(above_budget);
+        assert_eq!(id(&stage(&mut gpu, 5)), medium_id);
+        drop(pending);
+        assert_eq!(gpu.staging.lock().unwrap().free.len(), 3);
+        let full = stage(&mut gpu, FREE_STAGING_BYTES as u32);
+        drop(full);
+        assert_eq!(gpu.staging.lock().unwrap().bytes, FREE_STAGING_BYTES);
+        // No further allocation is needed to bound the idle pool.
+        std::thread::spawn(move || drop(small)).join().unwrap();
+        let pool = gpu.staging.lock().unwrap();
+        assert_eq!(pool.bytes, 4);
+        assert_eq!(pool.free.len(), 1);
     }
     // spec: GFX-SAMPLER-4
     #[test]

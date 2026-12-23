@@ -11,8 +11,9 @@ use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
 use crate::encode::{
-    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, eor, fmov_from_v, fmov_to_v, orr, rbit, rorv,
-    shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg, vumov,
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, dup_high, eor, fmov_d, fmov_from_v, fmov_to_v,
+    orr, rbit, rorv, shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg,
+    vumov,
 };
 use loops::vector::Work;
 
@@ -35,7 +36,7 @@ pub(super) struct Price {
 /// invariant SSA inputs. It cannot change the scalar CFG or recovery records.
 pub(in crate::translate::opt) struct BatchEmitter<'b, 'f> {
     emitter: &'b mut Emitter<'f>,
-    head: u32,
+    batch: &'b Batch,
     bail: Option<Label>,
 }
 
@@ -70,7 +71,19 @@ impl BatchEmitter<'_, '_> {
     }
 
     pub fn count_class(&mut self, class: u8) {
-        self.emitter.count(self.head, Counter::Class(class));
+        self.emitter
+            .count(self.batch.loop_.eip, Counter::Class(class));
+    }
+
+    /// A repeated input has no stores and only idempotent register updates.
+    /// The batch has already reserved the base charge for every strip.
+    pub fn repeat_class(&mut self, class: u8, cost: i32, extra: u32) {
+        let head = self.batch.loop_.eip;
+        self.emitter.count_many(head, Counter::Batch, extra);
+        self.emitter.count_many(head, Counter::Class(class), extra);
+        self.debit(cost * extra as i32);
+        self.emitter.advance_batch(self.batch, Some(extra));
+        self.asm().emit(sub_imm(X, X4, X4, extra, false));
     }
 
     pub fn price_class(&mut self, work: Work, words: u32) {
@@ -85,8 +98,8 @@ impl BatchEmitter<'_, '_> {
             self.emitter.copy(loc, Host::Register(out), ty);
         } else {
             let out = self.emitter.vd(value);
-            self.asm().emit(vumov(3, T, from, lane));
-            self.asm().emit(super::fmov_to_v(X, out, T));
+            let select = if lane == 0 { fmov_d } else { dup_high };
+            self.asm().emit(select(out, from));
             self.emitter.copy(loc, Host::Vector(out), ty);
         }
     }
@@ -97,16 +110,19 @@ impl BatchEmitter<'_, '_> {
         if keep == 0 {
             self.emitter.imm(out, u64::from(set));
         } else {
-            let old = self.emitter.gp_at(loc, T);
-            if keep != u32::MAX {
-                self.emitter.imm(U, u64::from(keep));
-                self.asm().emit(and(W, out, old, U, Shift::Lsl, 0));
-            } else if out != old {
-                self.asm().emit(mov(W, out, old));
-            }
-            if set != 0 {
-                self.emitter.imm(U, u64::from(set));
-                self.asm().emit(orr(W, out, out, U, Shift::Lsl, 0));
+            let mut src = self.emitter.gp_at(loc, T);
+            // Bits set by the OR need no clearing in the AND.
+            for (op, bits, identity) in [(IntOp::And, keep | set, u32::MAX), (IntOp::Or, set, 0)] {
+                if bits == identity {
+                    continue;
+                }
+                let word = int_immediate(op, W, out, src, u64::from(bits)).unwrap_or_else(|| {
+                    self.emitter.imm(U, u64::from(bits));
+                    let reg = if op == IntOp::And { and } else { orr };
+                    reg(W, out, src, U, Lsl, 0)
+                });
+                self.asm().emit(word);
+                src = out;
             }
         }
         self.emitter.copy(loc, Host::Register(out), Type::I32);
@@ -313,6 +329,27 @@ impl BatchEmitter<'_, '_> {
 }
 
 impl Emitter<'_> {
+    fn advance_batch(&mut self, batch: &Batch, strips: Option<u32>) {
+        let lanes = u32::from(batch.plan.lanes);
+        for iv in &batch.loop_.ivs {
+            let loc = self.locations[iv.base.0 as usize];
+            let src = self.gp_at(loc, T);
+            let dst = match loc {
+                Host::Register(r) => r,
+                _ => T,
+            };
+            let step = (iv.stride as u32).wrapping_mul(lanes);
+            if let Some(n) = strips {
+                self.batch_add(dst, src, step.wrapping_mul(n), U);
+            } else {
+                // X3 still holds the number of complete, precharged strips.
+                self.imm(U, u64::from(step));
+                self.asm.emit(crate::encode::madd(W, dst, X3, U, src));
+            }
+            self.copy(loc, Host::Register(dst), Type::I32);
+        }
+    }
+
     pub(super) fn batch(
         &mut self,
         batch: &Batch,
@@ -342,11 +379,7 @@ impl Emitter<'_> {
                 str(X, T, RT, entries),
             ]);
         }
-        if !self.resident && self.func.head_exit == Some(batch.loop_.head) {
-            // Split jobs and deferred recalls still stop at their scalar edge.
-            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
-            self.asm.cbz(W, true, T, scalar);
-        }
+        let bounded = !self.resident && self.func.head_exit == Some(batch.loop_.head);
         if prefix != 0 {
             self.imm(T, prefix);
             self.asm.emit(sub(X, X3, COUNT, T, Lsl, 0));
@@ -356,6 +389,15 @@ impl Emitter<'_> {
         self.asm.tbz(true, X3, 63, scalar);
         self.batch_div(X3, X3, charge + u64::from(lanes) * prefix);
         self.batch_trip(batch.loop_.trip, lanes, scalar);
+        if bounded {
+            // Leave the final iteration to the scalar latch, which publishes
+            // canonical state on a split boundary or deferred recall. Zero
+            // denotes a whole job and wraps to the largest unsigned bound.
+            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+            self.asm.emit(sub_imm(W, T, T, 1, false));
+            self.batch_div(T, T, u64::from(lanes));
+            self.batch_min(T);
+        }
         self.batch_minimum(price, scalar);
 
         for &addr in &batch.alignments {
@@ -406,7 +448,7 @@ impl Emitter<'_> {
         let mut bail = {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail: None,
             };
             batch.plan.body.lower_preheader(&mut emitter);
@@ -428,23 +470,14 @@ impl Emitter<'_> {
                 // to the scalar tail.
                 let mut emitter = BatchEmitter {
                     emitter: self,
-                    head: batch.loop_.eip,
+                    batch,
                     bail: Some(inner),
                 };
                 batch.plan.body.lower_unroll2(&mut emitter);
             }
             self.count(batch.loop_.eip, Counter::Batch);
             self.count(batch.loop_.eip, Counter::Batch);
-            for iv in &batch.loop_.ivs {
-                let loc = self.locations[iv.base.0 as usize];
-                let src = self.gp_at(loc, T);
-                let dst = match loc {
-                    Host::Register(r) => r,
-                    _ => T,
-                };
-                self.batch_add(dst, src, (iv.stride as u32).wrapping_mul(lanes * 2), U);
-                self.copy(loc, Host::Register(dst), Type::I32);
-            }
+            self.advance_batch(batch, Some(2));
             self.asm.emit_all(&[
                 sub_imm(X, X4, X4, 2, false),
                 super::cmp_imm(X, X4, 2, false),
@@ -460,36 +493,36 @@ impl Emitter<'_> {
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail,
             };
             batch.plan.body.lower(&mut emitter);
             bail = emitter.bail;
         }
         let body_end = self.asm.offset();
-        for iv in &batch.loop_.ivs {
-            let loc = self.locations[iv.base.0 as usize];
-            let src = self.gp_at(loc, T);
-            let dst = match loc {
-                Host::Register(r) => r,
-                _ => T,
-            };
-            self.batch_add(dst, src, (iv.stride as u32).wrapping_mul(lanes), U);
-            self.copy(loc, Host::Register(dst), Type::I32);
+        let deferred = batch.plan.body.advances_pointers();
+        if !deferred {
+            self.advance_batch(batch, Some(1));
         }
         self.asm.emit(sub_imm(X, X4, X4, 1, false));
         self.asm.cbz(X, true, X4, inner);
         let words = self.words_since(inner_start);
         self.asm.bind(strips_done);
         let epilogue_start = self.asm.offset();
+        if deferred {
+            self.advance_batch(batch, None);
+        }
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail,
             };
             batch.plan.body.lower_epilogue(&mut emitter);
             bail = emitter.bail;
+        }
+        if bounded {
+            self.advance_head_exit(lanes);
         }
         let epilogue = self.words_since(epilogue_start);
         let is_float = batch.plan.body.is_float();
@@ -534,7 +567,7 @@ impl Emitter<'_> {
             {
                 let mut emitter = BatchEmitter {
                     emitter: self,
-                    head: batch.loop_.eip,
+                    batch,
                     bail: None,
                 };
                 batch.plan.body.lower_epilogue(&mut emitter);
@@ -555,6 +588,9 @@ impl Emitter<'_> {
             }
             self.imm(T, charge);
             self.asm.emit(mul(X, X5, X3, T));
+            if bounded {
+                self.advance_head_exit(lanes);
+            }
             self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
             self.asm.b(scalar);
         }
@@ -593,6 +629,16 @@ impl Emitter<'_> {
                 classes,
             }),
         )
+    }
+
+    /// X3 counts only committed strips, including on a mid-batch bail.
+    fn advance_head_exit(&mut self, lanes: u32) {
+        let whole = self.asm.label();
+        self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.cbz(W, false, T, whole);
+        self.asm.emit(sub(W, T, T, X3, Lsl, lanes.trailing_zeros()));
+        self.asm.emit(super::str(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.bind(whole);
     }
 
     fn batch_minimum(&mut self, price: Option<Label>, scalar: Label) {

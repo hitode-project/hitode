@@ -16,7 +16,7 @@ pub(super) struct Node {
     pub slot: u128,
     pub record: Record,
     /// For each demand, the write that produced the version it reads.
-    pub producers: SmallVec<[Option<usize>; 1]>,
+    pub producers: Inputs<Option<usize>>,
     /// For each write, the write before it to the same content.
     pub previous: SmallVec<[Option<usize>; 1]>,
     pub generations: SmallVec<[Generation; 1]>,
@@ -288,7 +288,7 @@ impl<'a> Graph<'a> {
         let intermediate = &mut scratch.intermediate;
         intermediate.clear();
         for node in nodes {
-            for ((source, _), producer) in node.record.demands.iter().zip(&node.producers) {
+            for ((source, _), producer) in node.record.demands.iter().zip(node.producers.iter()) {
                 if let Some(p) = producer
                     && *p >= start[source]
                     && *p != last[source]

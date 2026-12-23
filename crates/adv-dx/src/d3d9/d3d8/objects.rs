@@ -34,8 +34,11 @@ fn create_texture(
     pool: i32,
     output: GuestPtr<u32>,
 ) -> Outcome {
-    // Compressed top levels hold whole blocks; smaller levels may not.
-    if format::is_compressed(format) && !(width.is_multiple_of(4) && height.is_multiple_of(4)) {
+    // Compressed top levels hold whole blocks; smaller levels may not. Direct3D
+    // 8 has no generated mipmaps.
+    if format::is_compressed(format) && !(width.is_multiple_of(4) && height.is_multiple_of(4))
+        || usage & resources::AUTOGEN != 0
+    {
         let _ = output.write(env.cpu, 0);
         return Outcome::Return(INVALID);
     }

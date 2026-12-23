@@ -739,8 +739,10 @@ mod tests {
     // spec: PROC-CLOCK-3, PROC-CLOCK-6
     #[test]
     fn late_idle_polls_advance_the_shared_clock_at_each_tick() {
-        // Freeze the host sample while injecting a deterministic late wake.
-        let mut machine = poll_machine(Clock::real());
+        // Machine setup can exceed the passive step limit on a busy host.
+        let mut clock = Clock::real();
+        clock.pause();
+        let mut machine = poll_machine(clock);
         let mut env = crate::Env {
             cpu: &mut machine.cpu,
             sys: &mut machine.sys,
@@ -748,7 +750,6 @@ mod tests {
             context: 0,
             thunk: 0,
         };
-        env.sys.clock.pause();
         let read = |env: &mut crate::Env<'_>| {
             super::poll_clock(env, |_, us| crate::Outcome::Return((us / 1000) as u32))
         };

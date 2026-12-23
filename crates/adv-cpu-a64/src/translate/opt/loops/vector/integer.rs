@@ -4,7 +4,7 @@ use super::{
     Access, Binary, Builder, Cc, FlagKind, IntUnary, Integer, MASKED, Op, OpCode, PackedUnary,
     Shape, Tree, Type, Unary, Value, VecOp, low_mask, ops, packed_binary,
 };
-use crate::encode::{Arr, Logic, Same, ShiftImm};
+use crate::encode::{Arr, Logic, Narrowing, Permute, Same, ShiftImm};
 
 /// The lanes where something holds.
 #[derive(Clone, Copy, PartialEq)]
@@ -71,6 +71,10 @@ impl Builder<'_> {
         let arr = self.shape.integers();
         let bits = arr.bits();
         if let Some(n) = defs.constant(v) {
+            if self.shape == Shape::Packed(8) && self.values.func.ty(v) == Type::I32 {
+                let word = u128::from(n as u32);
+                return Some(self.constant(word | word << 32));
+            }
             return Some(self.constant(n));
         }
         // Each dword holds independent byte, word or dword lanes. Combine
@@ -141,13 +145,13 @@ impl Builder<'_> {
                     };
                     let a = self.scalar(a, of_a)?;
                     let b = self.scalar(b, of_b)?;
-                    self.binary(Binary::Logic(kind), a, b)
+                    self.dword(OpCode::Binary(Binary::Logic(kind)), vec![a, b])
                 }
                 Integer::Same(kind) => {
                     let demand = u32::MAX >> mask.leading_zeros();
                     let a = self.scalar(a, demand)?;
                     let b = self.scalar(b, demand)?;
-                    self.binary(Binary::Same(kind, arr), a, b)
+                    self.dword(OpCode::Binary(Binary::Same(kind, arr)), vec![a, b])
                 }
                 Integer::Left => {
                     let shift = defs.constant(b)? as u32 & 31;
@@ -180,7 +184,7 @@ impl Builder<'_> {
             },
             Op::IntUnary(IntUnary::Not, a) => {
                 let a = self.scalar(a, mask)?;
-                self.emit(OpCode::Unary(Unary::Not), vec![a])
+                self.dword(OpCode::Unary(Unary::Not), vec![a])
             }
             Op::IntUnary(op, a) => {
                 let (width, signed) = ops::extension(op)?;
@@ -430,6 +434,34 @@ impl Builder<'_> {
         Some(self.blend(if inverted { !cond } else { cond }, t, f))
     }
 
+    /// Produce the two low dwords consumed by the final interleave. Both
+    /// inputs can share a conversion, including across independent packs.
+    fn narrow(&mut self, value: usize, op: Narrowing, log: u8) -> usize {
+        if let Some(source) = self.defining(value) {
+            if source.op == OpCode::Constant(0) {
+                return value;
+            }
+            // Discarding exactly the low half of a lane already puts it in
+            // range for the matching signed or unsigned saturation.
+            if let OpCode::Unary(Unary::Shift(shift, arr, n)) = source.op
+                && n == 8 << log
+                && arr.bits() == 2 * n
+                && matches!(
+                    (shift, op),
+                    (ShiftImm::Ushr, Narrowing::Sqxtun) | (ShiftImm::Sshr, Narrowing::Sqxtn)
+                )
+            {
+                let input = source.inputs[0];
+                let lanes = Arr::new(u32::from(log), true);
+                return self.binary(Binary::Permute(Permute::Uzp2, lanes), input, input);
+            }
+        }
+        self.emit(
+            OpCode::Unary(Unary::Narrow(op, Arr::new(u32::from(log), false))),
+            vec![value],
+        )
+    }
+
     pub fn packed(&mut self, v: Value) -> Option<usize> {
         let v = self.resolve(v);
         if let Some(&id) = self.mapped.get(&(v, u32::MAX)) {
@@ -456,8 +488,34 @@ impl Builder<'_> {
                 Op::VecUnary(op, a) => match ops::packed_unary(op, full)? {
                     PackedUnary::Low => self.packed(a)?,
                     PackedUnary::ShuffleWords(imm) => {
-                        let a = self.packed(a)?;
-                        self.emit(OpCode::Unary(Unary::ShuffleWords(imm)), vec![a])
+                        let mut a = self.packed(a)?;
+                        // The table can select bytes in either dword directly
+                        // and supplies zero for out-of-range indices.
+                        let mut mask = [0xff; 16];
+                        if let Some(and) = self.defining(a)
+                            && and.op == OpCode::Binary(Binary::Logic(Logic::And))
+                            && let Some(bits) = self.defining(and.inputs[1])
+                            && let OpCode::Constant(bits) = bits.op
+                            && bits.to_le_bytes().iter().all(|&b| b == 0 || b == 0xff)
+                        {
+                            mask = bits.to_le_bytes();
+                            a = and.inputs[0];
+                        }
+                        let source = self.high_dword(a).unwrap_or(a);
+                        let offset = if source != a { 4 } else { 0 };
+                        let indices = std::array::from_fn(|i| {
+                            let word = (i % 8) / 2;
+                            let byte = i % 2 + 2 * usize::from((imm >> (2 * word)) & 3);
+                            let index = i / 8 * 8 + byte;
+                            if mask[index] == 0 || byte + offset >= 8 {
+                                0xff
+                            } else {
+                                (index + offset) as u8
+                            }
+                        });
+                        let table =
+                            self.emit(OpCode::Constant(u128::from_le_bytes(indices)), vec![]);
+                        self.binary(Binary::Table, source, table)
                     }
                     PackedUnary::Shift(_, _, 0) => self.packed(a)?,
                     PackedUnary::Shift(op, arr, n)
@@ -477,8 +535,22 @@ impl Builder<'_> {
                     let kind = packed_binary(op, full)?;
                     let mut a = self.packed(a)?;
                     let mut b = self.packed(b)?;
-                    if matches!(op, VecOp::AndNot(_)) {
-                        std::mem::swap(&mut a, &mut b);
+                    match op {
+                        VecOp::AndNot(_) => std::mem::swap(&mut a, &mut b),
+                        VecOp::Unpack(_, log, _) => {
+                            // The low and high projections share these two
+                            // interleaves. Keep both visible to value numbering.
+                            let arr = Arr::new(u32::from(log), true);
+                            (a, b) = (
+                                self.binary(Binary::Permute(Permute::Zip1, arr), a, b),
+                                self.binary(Binary::Permute(Permute::Zip2, arr), a, b),
+                            );
+                        }
+                        VecOp::Pack(narrow, log, _) => {
+                            a = self.narrow(a, narrow, log);
+                            b = self.narrow(b, narrow, log);
+                        }
+                        _ => (),
                     }
                     self.binary(kind, a, b)
                 }

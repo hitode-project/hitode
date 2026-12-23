@@ -136,3 +136,36 @@ fn retirement_keeps_the_scissor_cursor_of_a_busy_write() {
     assert_eq!(*plan.at(&recording, 1).unwrap().payload, 20);
     assert_eq!(recording.cursor.scissors, 0);
 }
+
+// spec: GFX-REC-2 GFX-REC-5 GFX-REC-13
+#[test]
+fn shared_reads_stop_at_writes_and_keep_earlier_readers_ordered() {
+    let mut recording = Recording::default();
+    let [a, b, first, second] = [key(1), key(2), key(3), key(4)];
+    let sources = [a, b, ResourceKey(a.0, 1, 0)];
+    let writes = [(first, false)];
+    let read = || draw(10, 3, VIEW, &sources, &writes);
+    let before = recording
+        .damage
+        .read_set(&read().effects, &recording.contents)
+        .unwrap();
+    recording.admit(read());
+    recording.admit(read());
+    assert!(recording.can_merge(0, 1));
+    let repeat = recording
+        .damage
+        .read_set(&read().effects, &recording.contents)
+        .unwrap();
+    assert!(Arc::ptr_eq(&before, &repeat));
+
+    recording.admit(draw(11, 2, VIEW, &[], &[(b, true)]));
+    recording.admit(draw(10, 4, VIEW, &sources, &[(second, true)]));
+    assert_ne!(
+        recording.command_identities[0],
+        recording.command_identities[3]
+    );
+    let plan = recording.plan(Reason::Readback(second), (1, 1));
+    for i in 0..4 {
+        assert!(plan.at(&recording, i).is_some());
+    }
+}

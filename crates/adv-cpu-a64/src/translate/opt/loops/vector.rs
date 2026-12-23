@@ -106,7 +106,6 @@ impl LoopKernel for Vector {
         let groups = loop_.groups();
         let has_write = loop_.streams.iter().any(|s| s.write());
         if has_write
-            && func.resident
             && loop_.streams.iter().any(|s| s.write() && s.width == 8)
             && let Some(plan) = conditional::recognize(func, loop_, &defs, &groups)
         {

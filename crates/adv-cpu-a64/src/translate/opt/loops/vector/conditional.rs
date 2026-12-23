@@ -3,11 +3,14 @@
 
 use super::{
     Access, BatchBody, BatchEmitter, Builder, Defs, End, FlagKind, Func, IntOp, Known, Loop,
-    Memory, Op, OpCode, Paths, Plan, Program, Shape, Stream, Target, Type, Unary, Value, Values,
-    Work, ops,
+    Memory, Op, OpCode, Paths, Plan, Program, Shape, Step, Stream, Target, Type, Unary, Value,
+    Values, Work, ops,
 };
 use crate::asm::Label;
-use crate::encode::Reg;
+use crate::encode::{
+    Cond, Index, Logic, Reg, Size, VReg, VSize, cmn_imm, cmp_imm, fmov_from_v, ldp_v, umaxv, vlogic,
+};
+use crate::translate::lower::X4;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Default)]
@@ -42,6 +45,19 @@ enum Dispatch {
 }
 
 impl Dispatch {
+    /// A single mask can decide the whole strip before the remaining
+    /// predicates. Mixed strips still use both lanes of the original mask.
+    fn early_arm(&self) -> Option<(usize, bool)> {
+        let Self::Test(_, taken, fall) = self else {
+            return None;
+        };
+        match (&**taken, &**fall) {
+            (Self::Arm(arm), Self::Test(..)) => Some((*arm, true)),
+            (Self::Test(..), Self::Arm(arm)) => Some((*arm, false)),
+            _ => None,
+        }
+    }
+
     /// Branches to the case of the arm `lane` takes, or falls through to
     /// the one of `last`.
     fn emit(&self, emitter: &mut BatchEmitter<'_, '_>, lane: u32, cases: &[Label]) {
@@ -184,19 +200,119 @@ impl Walk<'_> {
 
 pub(in crate::translate::opt) type Path = Vec<(super::super::Block, usize)>;
 
+/// A value whose meaning is independent of the selected arm. Only streams
+/// already loaded by the dispatch can be read before choosing the arms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Input {
+    Load(Stream),
+    Constant(u128),
+    Broadcast(Value),
+}
+
+impl Input {
+    pub(super) fn of(inst: &super::Inst) -> Option<Self> {
+        match inst.op {
+            OpCode::Load(Memory { stream, count: 1 }) => Some(Self::Load(stream)),
+            OpCode::Constant(bits) => Some(Self::Constant(bits)),
+            OpCode::Broadcast(value) => Some(Self::Broadcast(value)),
+            _ => None,
+        }
+    }
+
+    fn op(self) -> OpCode {
+        match self {
+            Self::Load(stream) => OpCode::Load(Memory { stream, count: 1 }),
+            Self::Constant(bits) => OpCode::Constant(bits),
+            Self::Broadcast(value) => OpCode::Broadcast(value),
+        }
+    }
+}
+
 struct Cases {
     tests: Program,
     dispatch: Dispatch,
     cases: Vec<Vec<Program>>,
     paths: Vec<Path>,
     backwards: bool,
+    repeated: Option<(Stream, VReg)>,
+}
+
+/// Once a whole strip takes a store-free path, four more copies of
+/// its sole varying input need no further classification. Only compare
+/// within the current checked span, before advancing any induction value.
+fn repeat(
+    emitter: &mut BatchEmitter<'_, '_>,
+    stream: Stream,
+    value: VReg,
+    class: u8,
+    debit: i32,
+    exit: Label,
+) -> u32 {
+    let start = emitter.asm().offset();
+    emitter.asm().emit(cmp_imm(Size::X, X4, 5, false));
+    emitter.asm().b_cond(Cond::Lo, exit);
+    let (base, offset) = if stream.stride < 0 {
+        (stream.addr.shifted(stream.stride as u32), -64)
+    } else {
+        (stream.addr, 16)
+    };
+    let address = emitter.address(base);
+    let [a, b, c, d] = [28, 29, 30, 31].map(VReg::new);
+    let bits = Reg::new(16);
+    emitter.asm().emit_all(&[
+        ldp_v(VSize::Q, Index::Offset, a, b, address, offset),
+        ldp_v(VSize::Q, Index::Offset, c, d, address, offset + 32),
+        vlogic(Logic::Eor, true, a, a, value),
+        vlogic(Logic::Eor, true, b, b, value),
+        vlogic(Logic::Eor, true, c, c, value),
+        vlogic(Logic::Eor, true, d, d, value),
+        vlogic(Logic::Orr, true, a, a, b),
+        vlogic(Logic::Orr, true, c, c, d),
+        vlogic(Logic::Orr, true, a, a, c),
+        umaxv(a, a),
+        fmov_from_v(Size::W, bits, a),
+    ]);
+    emitter.asm().cbz(Size::W, true, bits, exit);
+    let check = ((emitter.asm().offset() - start) / 4) as u32;
+    emitter.repeat_class(class, debit, 4);
+    emitter.asm().b(exit);
+    // Price the failed check or the amortized successful group, whichever
+    // costs more per strip.
+    check.max(((emitter.asm().offset() - start) / 4).div_ceil(5) as u32)
 }
 
 impl BatchBody for Cases {
+    fn lower_preheader(&self, emitter: &mut BatchEmitter<'_, '_>) {
+        self.tests.lower_preheader(emitter);
+    }
+
     fn lower(&self, emitter: &mut BatchEmitter<'_, '_>) {
         let test_start = emitter.asm().offset();
-        self.tests.lower_preheader(emitter);
-        self.tests.lower(emitter);
+        let mut rest = self.tests.code.as_slice();
+        let early = self.dispatch.early_arm().map(|(arm, ones)| {
+            let end = rest
+                .iter()
+                .position(|s| matches!(s, Step::ClassTest(..)))
+                .unwrap()
+                + 1;
+            let (first, later) = rest.split_at(end);
+            self.tests.lower_steps(first, emitter, 0);
+            rest = later;
+            let target = emitter.asm().label();
+            let mask = Reg::new(0);
+            if ones {
+                emitter.asm().emit(cmn_imm(Size::X, mask, 1, false));
+                emitter.asm().b_cond(Cond::Eq, target);
+            } else {
+                emitter.asm().cbz(Size::X, false, mask, target);
+            }
+            (
+                arm,
+                target,
+                ((emitter.asm().offset() - test_start) / 4) as u32,
+            )
+        });
+        self.tests.lower_steps(rest, emitter, 0);
         let test_words = ((emitter.asm().offset() - test_start) / 4) as u32;
         let count = self.paths.len();
         let first = (0..count)
@@ -217,16 +333,39 @@ impl BatchBody for Cases {
             for right in order() {
                 let program = &self.cases[left][right];
                 emitter.asm().bind(choices[right]);
-                emitter.count_class((left * count + right) as u8);
+                let tests = if let Some((_, target, words)) =
+                    early.filter(|&(arm, _, _)| left == arm && right == arm)
+                {
+                    emitter.asm().bind(target);
+                    words
+                } else {
+                    test_words
+                        + self.dispatch.words(left).unwrap()
+                        + self.dispatch.words(right).unwrap()
+                };
+                let class = (left * count + right) as u8;
+                emitter.count_class(class);
                 let body_start = emitter.asm().offset();
-                program.lower_preheader(emitter);
                 program.lower(emitter);
-                emitter.asm().b(exit);
-                let body = ((emitter.asm().offset() - body_start) / 4) as u32;
-                let tests =
-                    self.dispatch.words(left).unwrap() + self.dispatch.words(right).unwrap();
+                let mut body = ((emitter.asm().offset() - body_start) / 4) as u32;
+                if let Some((stream, value)) = self.repeated
+                    && early.is_some_and(|(arm, _, _)| left == arm && right == arm)
+                    && program
+                        .code
+                        .iter()
+                        .all(|s| matches!(s, Step::Update(..) | Step::Debit(_)))
+                {
+                    let debit = match program.code.last() {
+                        Some(Step::Debit(cost)) => *cost,
+                        _ => 0,
+                    };
+                    body += repeat(emitter, stream, value, class, debit, exit);
+                } else {
+                    emitter.asm().b(exit);
+                    body += 1;
+                }
                 let paths = [left, right].map(|arm| self.paths[arm].clone());
-                emitter.price_class(Work::Paths(paths), test_words + tests + body);
+                emitter.price_class(Work::Paths(paths), tests + body);
             }
         }
         emitter.asm().bind(exit);
@@ -319,6 +458,33 @@ pub(super) fn recognize(
     {
         return None;
     }
+    // Each strip reserves a guarded scalar iteration before the next
+    // checkpoint. It defines head values used only by recovery in the
+    // loop. A forwarded parameter, even on just one arm, is a real use.
+    let mut used = vec![false; func.types.len()];
+    let mut mark = |v: Value| used[v.0 as usize] = true;
+    for (index, block) in func.blocks.iter().enumerate() {
+        let outside = !lp.blocks.iter().any(|b| b.0 as usize == index);
+        if outside && let Some(head) = block.head {
+            func.records[head.record.0 as usize]
+                .uses()
+                .for_each(&mut mark);
+        }
+        for (_, op) in &block.insts {
+            op.uses().for_each(&mut mark);
+            if outside && let Op::Store { after, .. } = op {
+                func.records[after.0 as usize].uses().for_each(&mut mark);
+            }
+        }
+        for edge in block.end.targets() {
+            edge.args.iter().copied().for_each(&mut mark);
+        }
+        match block.end {
+            End::Branch { cond, .. } => mark(cond),
+            End::Exit(id) => func.records[id.0 as usize].uses().for_each(&mut mark),
+            _ => {}
+        }
+    }
     let paths = Paths::default();
     let stable = lp
         .carried
@@ -350,19 +516,12 @@ pub(super) fn recognize(
         let mut b = Builder::new(&values, shape);
         b.read_inputs(groups)?;
         build(&mut b)?;
-        let allocated = b.live_code()?;
+        b.retain_live();
         inputs.extend(b.insts.iter().filter_map(|i| match i.op {
             OpCode::Broadcast(v) => Some(v),
             _ => None,
         }));
-        Some(Program {
-            shape,
-            backwards,
-            preheader: allocated.preheader,
-            code: allocated.body,
-            unroll2: None,
-            epilogue: Vec::new(),
-        })
+        Some(b)
     };
     let tests = program(&mut |b| {
         let loads = b.mapped.clone();
@@ -382,11 +541,83 @@ pub(super) fn recognize(
         let mut row = Vec::new();
         for (b, right) in walk.arms.iter().enumerate() {
             row.push(program(&mut |builder| {
-                pair(builder, [left, right], a == b, backwards)
+                pair(builder, [left, right], a == b, backwards, &used)
             })?);
         }
         cases.push(row);
     }
+    // Reserve the same registers across the dispatch and all its successors.
+    // Keep only as many as fit the most demanding arm without spilling.
+    let mut shared = Vec::new();
+    let invariants = cases
+        .iter()
+        .flatten()
+        .flat_map(|b| b.insts.iter().filter_map(Input::of))
+        .filter(|input| !matches!(input, Input::Load(_)));
+    // A non-repeating vector constant costs two scalar constructions and
+    // transfers. Reserve it ahead of single broadcasts under pressure.
+    let tables = invariants
+        .clone()
+        .filter(|input| matches!(*input, Input::Constant(n) if n as u64 != (n >> 64) as u64));
+    let test_inputs = tests.insts.iter().filter_map(Input::of);
+    let loads = test_inputs.clone().filter(|i| matches!(i, Input::Load(_)));
+    for input in loads.chain(tables).chain(test_inputs).chain(invariants) {
+        if !shared.contains(&input) {
+            shared.push(input);
+            if shared.len() == 12 {
+                break;
+            }
+        }
+    }
+    let (tests, cases, repeated) = (0..=shared.len()).rev().find_map(|n| {
+        let shared = &shared[..n];
+        let allocate = |builder: &Builder<'_>| {
+            let allocated = builder.try_allocate(0, shared)?;
+            Some(Program {
+                shape,
+                backwards,
+                preheader: allocated.preheader,
+                code: allocated.body,
+                unroll2: None,
+                epilogue: Vec::new(),
+            })
+        };
+        let mut dispatch = allocate(&tests)?;
+        let cases = cases
+            .iter()
+            .map(|row| row.iter().map(allocate).collect::<Option<Vec<_>>>())
+            .collect::<Option<Vec<_>>>()?;
+        let mut loads = Vec::new();
+        for (slot, &input) in shared.iter().enumerate() {
+            let steps = if matches!(input, Input::Load(s) if s.stride != 0) {
+                &mut loads
+            } else {
+                &mut dispatch.preheader
+            };
+            let inst = super::Inst {
+                op: input.op(),
+                inputs: Vec::new(),
+                outputs: vec![0],
+            };
+            tests.emit_inst(steps, &inst, &[VReg::new(16 + slot as u8)], None, None, 0);
+        }
+        loads.append(&mut dispatch.code);
+        dispatch.code = loads;
+        let mut varying = tests.insts.iter().filter_map(|i| match i.op {
+            OpCode::Load(m) if m.stream.stride != 0 => Some(m),
+            _ => None,
+        });
+        let repeated = match (varying.next(), varying.next()) {
+            (Some(Memory { stream, count: 1 }), None) if stream.stride.unsigned_abs() == 8 => {
+                shared
+                    .iter()
+                    .position(|&i| i == Input::Load(stream))
+                    .map(|slot| (stream, VReg::new(16 + slot as u8)))
+            }
+            _ => None,
+        };
+        Some((dispatch, cases, repeated))
+    })?;
     inputs.sort_unstable_by_key(|v| v.0);
     inputs.dedup();
     Some(Plan {
@@ -401,6 +632,7 @@ pub(super) fn recognize(
             dispatch,
             cases,
             backwards,
+            repeated,
             paths: walk.arms.into_iter().map(|arm| arm.path).collect(),
         }),
     })
@@ -412,13 +644,14 @@ fn pair(
     [left, right]: [&Arm; 2],
     same: bool,
     backwards: bool,
+    used: &[bool],
 ) -> Option<()> {
     let values = builder.values;
     let mut stores = Vec::new();
     let mut outputs = Vec::new();
     let mut publish = [Vec::new(), Vec::new()];
     for &(param, returned) in &values.loop_.carried {
-        if values.loop_.ivs.iter().any(|iv| iv.base == param) {
+        if !used[param.0 as usize] || values.loop_.ivs.iter().any(|iv| iv.base == param) {
             continue;
         }
         let ty = values.func.ty(param);

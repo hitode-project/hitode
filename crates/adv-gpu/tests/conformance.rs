@@ -25,7 +25,7 @@ use adv_gpu::pipeline::{
 use adv_gpu::queue::{DeviceOptions, QueryKind};
 use adv_gpu::resource::{
     Address, BorderColor, BufferDesc, BufferUsage, Dimension, Filter, ImageDesc, Memory,
-    SamplerDesc, Usage,
+    SamplerDesc, Usage, ViewDesc,
 };
 use adv_gpu::shader::{ShaderDesc, Source, Stage};
 use adv_gpu::{
@@ -1732,48 +1732,67 @@ fn multisampled_targets_resolve() {
 }
 
 #[test]
-fn loaded_multisample_target_resolves_without_draws() {
+fn stored_multisample_target_resolves_in_the_view_format() {
     let mut gpu = gpu!();
     if !gpu.has(Features::MULTISAMPLE) || gpu.device.caps().limits.sample_counts & (1 << 2) == 0 {
         return;
     }
-    let msaa = gpu
-        .device
-        .create_image(&ImageDesc {
-            dimension: Dimension::D2,
-            size: extent(8, 8),
-            format: Format::Rgba8Unorm,
-            mips: 1,
-            samples: 4,
-            usage: Usage::COLOR,
-            view_formats: &[],
-            label: "stored msaa",
-        })
-        .unwrap();
-    let resolved = gpu.target(8, 8, Format::Rgba8Unorm);
-    let mut encoder = gpu.queue.encoder("resolve stored samples");
-    drop(encoder.render_pass(&pass(
-        color(msaa.view(), Load::Clear(GREEN.map(f64::from))),
-        None,
-        whole(8, 8),
-    )));
-    drop(
-        encoder.render_pass(&pass(
-            [ColorAttachment {
-                view: msaa.view(),
-                load: Load::Load,
-                store: Store::DontCare,
-                resolve: Some(resolved.view()),
-            }]
-            .into_iter()
-            .collect(),
-            None,
-            whole(8, 8),
-        )),
+    const FORMATS: [Format; 2] = [Format::Rgba8Unorm, Format::Rgba8Srgb];
+    let image = |samples, label| {
+        gpu.device
+            .create_image(&ImageDesc {
+                dimension: Dimension::D2,
+                size: extent(8, 8),
+                format: FORMATS[0],
+                mips: 1,
+                samples,
+                usage: Usage::COLOR | Usage::COPY_SRC | Usage::COPY_DST,
+                view_formats: &[Format::Rgba8Srgb],
+                label,
+            })
+            .unwrap()
+    };
+    let msaa = image(4, "stored msaa");
+    let resolved = image(1, "resolved");
+    let mut desc = gpu.solid_desc(FORMATS[0]);
+    desc.samples = 4;
+    // The pipeline sample mask is Vulkan-only. Both backends accept fragment coverage.
+    let shader = gpu.shader(
+        "struct Pixel { @location(0) color: vec4<f32>, @builtin(sample_mask) mask: u32 }
+         @fragment fn fs() -> Pixel { return Pixel(vec4<f32>(1.0), 3u); }",
+        7,
     );
-    gpu.submit(encoder);
-    for texel in gpu.read(&resolved).chunks(4) {
-        assert_eq!(texel, rgba8(GREEN));
+    desc.fragment = Some(shader.entry("fs", Stage::Fragment).unwrap());
+    let pipeline = gpu.pipeline(&desc);
+    draw_solid(
+        &mut gpu,
+        &pipeline,
+        pass(color(msaa.view(), Load::Clear([0.0; 4])), None, whole(8, 8)),
+        &[block([1.0; 4], 0.5)],
+        None,
+    );
+    // Half the samples are white. sRGB views average the decoded values.
+    for (format, expected) in FORMATS.into_iter().zip([[128; 4], [188, 188, 188, 128]]) {
+        let view = |image: &Image| {
+            image
+                .create_view(&ViewDesc {
+                    format: (format != FORMATS[0]).then_some(format),
+                    dimension: None,
+                    mips: 0..1,
+                    layers: 0..1,
+                    plane: 0,
+                })
+                .unwrap()
+        };
+        let mut encoder = gpu.queue.encoder("resolve stored samples");
+        encoder.resolve(&view(&msaa), &view(&resolved));
+        gpu.submit(encoder);
+        for texel in gpu.read(&resolved).chunks(4) {
+            assert!(
+                texel.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1),
+                "{format:?}: {texel:?}"
+            );
+        }
     }
 }
 

@@ -71,9 +71,9 @@ pub(super) fn float_unary(op: FpUnary, double: bool) -> Unary {
 pub(super) fn packed_binary(op: VecOp, full: bool) -> Option<Binary> {
     Some(match op {
         VecOp::Unpack(op @ (Permute::Zip1 | Permute::Zip2), log, false) if !full && log < 2 => {
-            Binary::Unpack(op, log)
+            Binary::Permute(op, Arr::D2)
         }
-        VecOp::Pack(op, log, false) if !full => Binary::Pack(op, log),
+        VecOp::Pack(_, _, false) if !full => Binary::Permute(Permute::Zip1, Arr::S4),
         VecOp::And(q) if q == full => Binary::Logic(Logic::And),
         VecOp::AndNot(q) if q == full => Binary::Logic(Logic::Bic),
         VecOp::Or(q) if q == full => Binary::Logic(Logic::Orr),

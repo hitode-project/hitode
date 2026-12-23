@@ -116,6 +116,9 @@ pub(super) struct JobPlan {
     pub splits: bool,
     pub scoped: bool,
     pub split_minimum: Cell<u64>,
+    /// Smallest job that actually shared work. Its cost can change with
+    /// the data even when the row count and width stay constant.
+    shared_minimum: Cell<u64>,
     pub scope_offers: Cell<u64>,
     pub scope_splits: Cell<u64>,
     misses: Cell<u32>,
@@ -128,6 +131,8 @@ pub(super) struct JobPlan {
     pub mode: Cell<Mode>,
     /// Instructions and time per outer iteration, once a job showed them.
     pub per_iteration: Cell<Option<(u64, f64)>>,
+    /// Inner batches in each row of that sample, zero for whole jobs.
+    sampled_work: Cell<u32>,
     /// Serial ns of the last job that showed them.
     cost: Cell<u64>,
 }
@@ -147,6 +152,7 @@ impl JobPlan {
         prepared: &JobPlan,
         done: &Completion<Option<ExecutionContext>>,
         iterations: u32,
+        row_work: u32,
         execution: Duration,
         wake: f64,
     ) {
@@ -156,9 +162,16 @@ impl JobPlan {
         let n = u64::from(iterations);
         let ns = execution.as_nanos() as f64;
         prepared.set_cost(ns as u64);
+        prepared.sampled_work.set(row_work);
         if prepared.scoped && ns > 0.0 {
+            // Only an offer can lower an elevated wake estimate, so one must
+            // not raise the work threshold that makes the offer.
+            let wake = wake.min(WAKE_NS as f64);
+            // Count one unit for the row itself, even when setup leaves
+            // no full inner batches. The entry sensor uses the same units.
+            let units = n * (1 + u64::from(row_work));
             prepared.split_minimum.set(
-                ((1.0 + 2.0 * BLOCKS_PER_THREAD) * wake * n as f64 / ns)
+                ((1.0 + 2.0 * BLOCKS_PER_THREAD) * wake * units as f64 / ns)
                     .ceil()
                     .max(2.0) as u64,
             );
@@ -179,6 +192,7 @@ impl JobPlan {
             splits,
             scoped: false,
             split_minimum: Cell::new(2),
+            shared_minimum: Cell::new(u64::MAX),
             scope_offers: Cell::new(0),
             scope_splits: Cell::new(0),
             misses: Cell::new(0),
@@ -188,6 +202,7 @@ impl JobPlan {
             backoff: Cell::new(0),
             mode: Cell::new(mode),
             per_iteration: Cell::new(None),
+            sampled_work: Cell::new(0),
             cost: Cell::new(0),
         }
     }
@@ -222,16 +237,35 @@ impl JobPlan {
         self.building.set(false);
     }
 
-    pub fn estimated_cost(&self, count: u32) -> u64 {
-        self.per_iteration
-            .get()
+    pub fn price(&self, row_work: u32) -> Option<(u64, f64)> {
+        let (retired, ns) = self.per_iteration.get()?;
+        let sampled = self.sampled_work.get();
+        if sampled == row_work {
+            return Some((retired, ns));
+        }
+        let scale = (1.0 + f64::from(row_work)) / (1.0 + f64::from(sampled));
+        Some(((retired as f64 * scale).ceil() as u64, ns * scale))
+    }
+
+    pub fn estimated_cost(&self, count: u32, row_work: u32) -> u64 {
+        self.price(row_work)
             .map_or(WAKE_NS * (1 + 2 * BLOCKS_PER_THREAD as u64), |(_, ns)| {
                 (f64::from(count) * ns) as u64
             })
     }
 
     pub fn scope_threshold(&self, enabled: bool) -> Option<u64> {
-        (self.scoped && enabled).then(|| self.split_minimum.get())
+        (self.scoped && enabled).then(|| self.split_minimum.get().min(self.shared_minimum.get()))
+    }
+
+    pub fn shared(&self, rows: u32, row_work: u32) {
+        let units = u64::from(rows) * (1 + u64::from(row_work));
+        self.shared_minimum
+            .set(self.shared_minimum.get().min(units));
+    }
+
+    pub fn needs_sample(&self, rows: u32, row_work: u32) -> bool {
+        u64::from(rows) * (1 + u64::from(row_work)) < self.split_minimum.get()
     }
 
     pub fn gate(&self) -> store::OfferEntry {
@@ -412,6 +446,8 @@ impl WakeEstimate {
     }
 }
 
+/// A block runs to its latch before honoring a recall. Bound the rows by
+/// retirement even when the previous sample took a cheap branch.
 pub(super) fn rows_per_slice(retired: u64) -> u32 {
     (u64::from(COMPUTATION_SLICE) / retired).max(1) as u32
 }
@@ -735,9 +771,13 @@ impl Probation {
     }
 
     pub fn profitable(&self, entries: u64, retired: u64) -> bool {
-        let entries = entries + self.cold_entries;
-        let retired = retired + self.cold_retired;
-        retired / entries / self.iteration_retired * self.saved_words >= self.entry_exit_words
+        let entries = u128::from(entries + self.cold_entries);
+        if entries == 0 {
+            return false;
+        }
+        let retired = u128::from(retired + self.cold_retired);
+        retired * u128::from(self.saved_words)
+            >= entries * u128::from(self.iteration_retired) * u128::from(self.entry_exit_words)
     }
 }
 
@@ -1229,5 +1269,18 @@ mod tests {
         assert!(!arbiter.sample(0x2000, 3));
         assert!(!arbiter.sample(0x2000, 3));
         assert!(arbiter.sample(0x2000, 3));
+    }
+
+    // spec: A64-OPT-8
+    #[test]
+    fn probation_preserves_fractional_iterations() {
+        let prob = Probation::price(Some(2400), 1400, 100, 300)
+            .unwrap()
+            .unwrap();
+        // 127 full-trace equivalents across 256 arrivals (~0.496 trace/entry)
+        // saves 127 * 1000 = 127_000 words >= 256 * 300 = 76_800 entry/exit words.
+        assert!(prob.profitable(256, 127 * 100));
+        assert!(!prob.profitable(256, 70 * 100));
+        assert!(!prob.profitable(0, 127 * 100));
     }
 }

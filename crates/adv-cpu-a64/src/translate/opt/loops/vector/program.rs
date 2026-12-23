@@ -31,6 +31,7 @@ impl Transfer {
 pub(super) enum Step {
     Word(u32),
     Address(Stream, Transfer),
+    Cursor(Address, Reg),
     AddressShift(Stream, u32, Transfer),
     Gp(Value, VReg, Arr),
     Vector(Value, VReg),
@@ -51,6 +52,7 @@ pub(super) enum Step {
     BailNonZero(Reg),
     BailNonZeroX(Reg),
     Imm(u64),
+    ClassTest(Reg, VReg),
     LaneStore(Stream, u32, VReg),
     Reduce {
         param: Value,
@@ -154,6 +156,7 @@ impl Program {
         for &step in steps {
             match step {
                 Step::Word(word) => emitter.asm().emit(word),
+                Step::Cursor(addr, reg) => emitter.address_in(reg, addr),
                 Step::Address(stream, transfer) => {
                     let extra = if self.shape.repeat() {
                         iteration
@@ -237,6 +240,13 @@ impl Program {
                     emitter.asm().cbz(Size::X, true, reg, bail);
                 }
                 Step::Imm(bits) => emitter.immediate(SCALAR, bits),
+                Step::ClassTest(dst, mask) => {
+                    let tmp = VReg::new(28);
+                    emitter.asm().emit_all(&[
+                        vpermute(Permute::Uzp1, Arr::S4, tmp, mask, mask),
+                        vumov(3, dst, tmp, 0),
+                    ]);
+                }
                 Step::LaneStore(stream, lane, value) => {
                     emitter.address(stream.addr.shifted(lane.wrapping_mul(stream.stride as u32)));
                     let physical = lane ^ u32::from(stream.stride < 0);
@@ -310,6 +320,14 @@ impl BatchBody for Program {
         for iteration in 0..=u32::from(self.shape.repeat()) {
             self.lower_steps(&self.code, emitter, iteration);
         }
+    }
+
+    fn advances_pointers(&self) -> bool {
+        self.preheader.iter().any(|s| matches!(s, Step::Cursor(..)))
+            && self
+                .code
+                .iter()
+                .all(|s| matches!(s, Step::Word(_) | Step::Debit(_)))
     }
 
     fn has_unroll2(&self) -> bool {

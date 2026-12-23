@@ -41,7 +41,7 @@ fn schedule(
     };
     let Ok(inputs) = (match declaration {
         Some(elements) => declaration_inputs(elements, vs),
-        None => super::inputs(env, pointer, vs),
+        None => super::inputs(env, &hot, vs),
     }) else {
         return;
     };
@@ -69,7 +69,7 @@ fn schedule(
     };
     let streams_meta = hot.buffers.streams;
     let frequencies = hot.buffers.frequencies;
-    drop(hot);
+
     // The first draw is predicted to match the last one (triangle lists
     // before any); raster conversion and attachments are the draw's own.
     let (kind, up_stride) = env
@@ -81,11 +81,12 @@ fn schedule(
     let prediction = fixed::topology(kind)
         .ok()
         .and_then(|topology| fixed::prepare_state(env, pointer, topology, None).ok())
-        .map(|(target, _, lowered)| {
-            let state = lowered.state;
-            let textures = std::array::from_fn(|slot| texture(env, pointer, slot, &state).ok());
+        .map(|(target, _, raster)| {
+            let state = raster.lowered.state;
+            let textures = std::array::from_fn(|slot| texture(env, &hot, slot, &state).ok());
             (target, state, textures)
         });
+    drop(hot);
     let streams: Vec<_> = (0..16)
         .filter_map(|n| {
             let attributes: Vec<_> = inputs
@@ -453,7 +454,7 @@ mod tests {
             .find(|(key, _)| {
                 key.vertex.is_some()
                     && key.pixel.is_some()
-                    && key.inputs == vec![(0, AttributeFormat::Float3)]
+                    && *key.inputs == [(0, AttributeFormat::Float3)]
             })
             .unwrap();
         assert!(key.vertex.is_some());

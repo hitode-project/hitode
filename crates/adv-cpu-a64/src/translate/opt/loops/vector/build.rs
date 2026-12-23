@@ -3,10 +3,10 @@
 
 use super::flow::Guard;
 use super::{
-    Access, AllocatedCode, Binary, Cost, Inst, Mask, Memory, Op, OpCode, Shape, Stream, Tree,
+    Access, AllocatedCode, Binary, Cost, Inst, Mask, Memory, Op, OpCode, Shape, Stream, Tree, Type,
     Unary, Value, Values, low_mask, sums,
 };
-use crate::encode::{Same, ShiftImm};
+use crate::encode::{Arr, Same, ShiftImm};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) struct Builder<'a> {
@@ -15,6 +15,8 @@ pub(super) struct Builder<'a> {
     pub mapped: BTreeMap<(Value, u32), usize>,
     pub checked: BTreeSet<usize>,
     pub insts: Vec<Inst>,
+    pub memory_order: bool,
+    pub cursors: Vec<Stream>,
     pub next: usize,
     bindings: BTreeMap<Value, Value>,
     pub conditions: BTreeMap<Value, Mask>,
@@ -32,6 +34,8 @@ impl<'a> Builder<'a> {
             mapped: BTreeMap::new(),
             checked: BTreeSet::new(),
             insts: Vec::new(),
+            memory_order: false,
+            cursors: Vec::new(),
             next: 0,
             bindings: BTreeMap::new(),
             conditions: BTreeMap::new(),
@@ -46,6 +50,11 @@ impl<'a> Builder<'a> {
         bindings: &BTreeMap<Value, Value>,
         mapped: &BTreeMap<(Value, u32), usize>,
     ) {
+        // Consecutive tests on the same edge bindings see the same SSA
+        // values, including any expressions already reduced to lane masks.
+        if self.bindings == *bindings {
+            return;
+        }
         self.bindings.clone_from(bindings);
         self.mapped.clone_from(mapped);
         self.conditions.clear();
@@ -149,7 +158,9 @@ impl<'a> Builder<'a> {
         // Before the strip changes them.
         self.insts
             .sort_by_key(|inst| !matches!(inst.op, OpCode::Current(_) | OpCode::Before(..)));
-        self.live_code()
+        self.retain_live();
+        self.memory_order = self.preserves_memory_order();
+        self.allocate()
     }
 
     /// What every lane retires, and what each retires beyond that.
@@ -367,7 +378,69 @@ impl<'a> Builder<'a> {
         });
     }
 
-    pub fn live_code(&mut self) -> Option<AllocatedCode> {
+    /// A transpose at the loads cancels the inverse transpose at the stores
+    /// if every column follows the same lane-local expression. Walk the live
+    /// operands together, including their order, back to complete input groups.
+    fn preserves_memory_order(&self) -> bool {
+        let width = match self.shape {
+            Shape::Scalar(w) | Shape::Packed(w @ 8) => w,
+            _ => return false,
+        };
+        if !self
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, OpCode::Store(m) if m.count > 1))
+        {
+            return false;
+        }
+        let mut producer = vec![0; self.next];
+        let mut pending = Vec::new();
+        for (n, inst) in self.insts.iter().enumerate() {
+            for &id in &inst.outputs {
+                producer[id] = n;
+            }
+            match inst.op {
+                OpCode::Store(m) if m.stream.width == width => pending.push(inst.inputs.clone()),
+                OpCode::Charge(_) => (),
+                _ if inst.outputs.is_empty() => return false,
+                _ => (),
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(group) = pending.pop() {
+            if seen.contains(&group) {
+                continue;
+            }
+            let source = |id: usize| &self.insts[producer[id]];
+            let first = source(group[0]);
+            if group.iter().any(|&id| source(id).op != first.op) {
+                return false;
+            }
+            match first.op {
+                OpCode::Load(m) if m.stream.stride != 0 => {
+                    if m.stream.width != width || first.outputs != group {
+                        return false;
+                    }
+                }
+                OpCode::Load(m) if m.count == 1 && m.stream.width <= width => (),
+                OpCode::Broadcast(_) => (),
+                OpCode::Constant(bits) if width < 8 || bits.rotate_left(64) == bits => (),
+                OpCode::Unary(Unary::Not) | OpCode::Binary(Binary::Logic(_)) | OpCode::Blend => (),
+                OpCode::Binary(Binary::Same(Same::Addp, _)) => return false,
+                OpCode::Unary(Unary::Shift(_, arr, _))
+                | OpCode::Binary(Binary::Same(_, arr) | Binary::UnsignedGt(arr))
+                    if arr.bits() <= u32::from(width) * 8 => {}
+                _ => return false,
+            }
+            for i in 0..first.inputs.len() {
+                pending.push(group.iter().map(|&id| source(id).inputs[i]).collect());
+            }
+            seen.insert(group);
+        }
+        true
+    }
+
+    pub fn retain_live(&mut self) {
         let mut live = vec![false; self.next];
         self.insts = std::mem::take(&mut self.insts)
             .into_iter()
@@ -383,7 +456,6 @@ impl<'a> Builder<'a> {
             })
             .collect();
         self.insts.reverse();
-        self.allocate()
     }
 
     fn memory_shape(&self, stream: Stream, count: usize) -> Option<()> {
@@ -424,6 +496,21 @@ impl<'a> Builder<'a> {
     }
 
     pub fn emit(&mut self, op: OpCode, inputs: Vec<usize>) -> usize {
+        // Key packed arithmetic by the actual vector operands. Guest values
+        // from different arms or different dwords can name the same work.
+        if self.shape == Shape::Packed(8)
+            && matches!(
+                op,
+                OpCode::Unary(_) | OpCode::Binary(_) | OpCode::Constant(_) | OpCode::Broadcast(_)
+            )
+            && let Some(prior) = self
+                .insts
+                .iter()
+                .rev()
+                .find(|i| i.op == op && i.inputs == inputs)
+        {
+            return prior.outputs[0];
+        }
         let id = self.next;
         self.next += 1;
         self.insts.push(Inst {
@@ -434,8 +521,56 @@ impl<'a> Builder<'a> {
         id
     }
 
+    pub fn defining(&self, id: usize) -> Option<&Inst> {
+        self.insts.iter().rev().find(|i| i.outputs == [id])
+    }
+
+    /// The unshifted source of a high dword, including a broadcast that
+    /// already provides the same value in both halves.
+    pub fn high_dword(&self, id: usize) -> Option<usize> {
+        let def = self.defining(id)?;
+        match def.op {
+            OpCode::Unary(Unary::Shift(ShiftImm::Ushr, Arr::D2, 32)) => Some(def.inputs[0]),
+            OpCode::Constant(n) if n.rotate_left(32) == n => Some(id),
+            OpCode::Broadcast(v) if self.values.func.ty(v) == Type::I32 => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Keep lane-wise integer expressions in their original dwords until
+    /// a consumer needs a particular one. This lets both projections share
+    /// the arithmetic, even when the guest computed them independently.
+    pub fn dword(&mut self, op: OpCode, mut inputs: Vec<usize>) -> usize {
+        if self.shape != Shape::Packed(8) {
+            return self.emit(op, inputs);
+        }
+        if inputs.iter().all(|&v| self.high_dword(v).is_some()) {
+            let mut shifted = false;
+            for input in &mut inputs {
+                let full = self.high_dword(*input).unwrap();
+                shifted |= full != *input;
+                *input = full;
+            }
+            if shifted {
+                let value = self.emit(op, inputs);
+                return self.emit(
+                    OpCode::Unary(Unary::Shift(ShiftImm::Ushr, Arr::D2, 32)),
+                    vec![value],
+                );
+            }
+        }
+        self.emit(op, inputs)
+    }
+
     pub fn constant(&mut self, n: u128) -> usize {
-        self.emit(OpCode::Constant(n), vec![])
+        // Packed constants describe the whole register, so a table with
+        // different indices in each half can use the same allocator.
+        let bits = if self.shape == Shape::Packed(8) {
+            u128::from(n as u64) | (n << 64)
+        } else {
+            n
+        };
+        self.emit(OpCode::Constant(bits), vec![])
     }
 
     pub fn binary(&mut self, op: Binary, a: usize, b: usize) -> usize {
@@ -446,7 +581,7 @@ impl<'a> Builder<'a> {
         if bits == 0 {
             a
         } else {
-            self.emit(
+            self.dword(
                 OpCode::Unary(Unary::Shift(op, self.shape.integers(), bits)),
                 vec![a],
             )

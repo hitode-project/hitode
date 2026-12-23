@@ -133,6 +133,9 @@ impl PushLayout {
 /// the most a 16-bit packed index addresses; samplers, storage images and
 /// storage buffers are host-owned and few.
 const CAPACITY: [u32; 4] = [65536, 1024, 1024, 1024];
+// Copy-only buffers can outlive their submission in a staging pool. Their
+// optional descriptors may only use headroom above the regular heap.
+const COPY_SLOTS: u32 = 64;
 
 pub(super) struct Heap {
     device: ash::Device,
@@ -146,12 +149,14 @@ pub(super) struct Heap {
 }
 struct HeapState {
     free: [Vec<u32>; 4],
+    copies: Vec<u32>,
 }
 impl Heap {
     pub(super) fn new(
         instance: &ash::Instance,
         physical: vk::PhysicalDevice,
         device: &ash::Device,
+        shader_copies: bool,
     ) -> Result<Self> {
         let mut indexing = vk::PhysicalDeviceDescriptorIndexingProperties::default();
         unsafe {
@@ -174,11 +179,18 @@ impl Heap {
                 .max_descriptor_set_update_after_bind_storage_buffers
                 .min(indexing.max_per_stage_descriptor_update_after_bind_storage_buffers),
         ];
-        let counts: [u32; 4] = std::array::from_fn(|kind| {
-            limits[kind]
-                .min(CAPACITY[kind])
-                .min(indexing.max_per_stage_update_after_bind_resources / 4)
-        });
+        let per_kind = indexing.max_per_stage_update_after_bind_resources / 4;
+        let regular: [u32; 4] =
+            std::array::from_fn(|kind| limits[kind].min(CAPACITY[kind]).min(per_kind));
+        let mut counts = regular;
+        if shader_copies {
+            let spare = indexing
+                .max_update_after_bind_descriptors_in_all_pools
+                .saturating_sub(regular.iter().sum());
+            counts[3] = (regular[3] + COPY_SLOTS.min(spare))
+                .min(limits[3])
+                .min(per_kind);
+        }
         let kinds = [
             vk::DescriptorType::SAMPLED_IMAGE,
             vk::DescriptorType::SAMPLER,
@@ -210,7 +222,8 @@ impl Heap {
             pool: vk::DescriptorPool::null(),
             uniforms: vk::DescriptorPool::null(),
             state: Mutex::new(HeapState {
-                free: counts.map(|n| (0..n).rev().collect()),
+                free: regular.map(|n| (0..n).rev().collect()),
+                copies: (regular[3]..counts[3]).rev().collect(),
             }),
         };
         unsafe {
@@ -279,7 +292,9 @@ impl Heap {
     }
     #[cfg(test)]
     pub(super) fn used(&self, kind: usize) -> usize {
-        self.counts[kind] as usize - self.state.lock().unwrap().free[kind].len()
+        let state = self.state.lock().unwrap();
+        let copies = if kind == 3 { state.copies.len() } else { 0 };
+        self.counts[kind] as usize - state.free[kind].len() - copies
     }
     pub(super) fn insert(
         &self,
@@ -288,10 +303,23 @@ impl Heap {
         buffer: Option<vk::DescriptorBufferInfo>,
         image: Option<vk::DescriptorImageInfo>,
     ) -> Result<u32> {
+        self.try_insert(context, kind, buffer, image, false)
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))
+    }
+    pub(super) fn try_insert(
+        &self,
+        context: &Context,
+        kind: usize,
+        buffer: Option<vk::DescriptorBufferInfo>,
+        image: Option<vk::DescriptorImageInfo>,
+        optional: bool,
+    ) -> Option<u32> {
         let mut state = self.state.lock().unwrap();
-        let index = state.free[kind]
-            .pop()
-            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))?;
+        let index = if optional {
+            state.copies.pop()?
+        } else {
+            state.free[kind].pop()?
+        };
         let mut write = vk::WriteDescriptorSet::default()
             .dst_set(self.set)
             .dst_binding(kind as u32)
@@ -314,17 +342,25 @@ impl Heap {
         unsafe {
             context.update_descriptor_sets(&[write]);
         }
-        Ok(index)
+        Some(index)
     }
     pub(super) fn free(&self, kind: usize, index: u32) {
-        self.state.lock().unwrap().free[kind].push(index);
+        let mut state = self.state.lock().unwrap();
+        if kind == 3 && index >= CAPACITY[3] {
+            state.copies.push(index);
+        } else {
+            state.free[kind].push(index);
+        }
     }
     /// Restores ascending allocation order (`0, 1, 2, ...`) once startup
     /// canaries have reaped every temporary descriptor.
     pub(super) fn reset_free_order(&self) {
         let mut state = self.state.lock().unwrap();
+        let copies = state.copies.len();
+        state.copies.sort_unstable_by(|a, b| b.cmp(a));
         for (kind, list) in state.free.iter_mut().enumerate() {
-            debug_assert_eq!(list.len(), self.counts[kind] as usize);
+            let total = list.len() + if kind == 3 { copies } else { 0 };
+            debug_assert_eq!(total, self.counts[kind] as usize);
             let tail = list.len().saturating_sub(8);
             list[tail..].sort_unstable_by(|a, b| b.cmp(a));
         }
@@ -581,7 +617,13 @@ impl Bindings {
                         size: slice.size,
                         layout: 0,
                         index: if storage {
-                            core.storage.unwrap_or(0)
+                            match core.storage_index() {
+                                Ok(index) => index,
+                                Err(error) => {
+                                    encoder.error = Some(error);
+                                    return;
+                                }
+                            }
                         } else {
                             0
                         },

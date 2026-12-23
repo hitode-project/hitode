@@ -500,9 +500,6 @@ fn classify(
     };
     let sign = matches!(cond, Cc::s | Cc::ns);
     let (mut value, mut bound) = if sign {
-        if !func.resident {
-            return Err(Reject::Latch);
-        }
         cond = if cond == Cc::s { Cc::l } else { Cc::ge };
         // SF describes the wrapped result. Ordered comparisons of the
         // operands would instead include the subtraction's overflow bit.
@@ -652,6 +649,11 @@ pub(super) trait LoopKernel {
 pub(super) trait BatchBody {
     fn lower_preheader(&self, _emitter: &mut BatchEmitter<'_, '_>) {}
     fn lower(&self, emitter: &mut BatchEmitter<'_, '_>);
+    /// All varying addresses advance in the emitted body. No intermediate
+    /// induction values are observable and the batch cannot bail early.
+    fn advances_pointers(&self) -> bool {
+        false
+    }
     fn has_unroll2(&self) -> bool {
         false
     }

@@ -77,6 +77,7 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 | Queues | `PeekMessageA` and `PeekMessageW` finding no message, `MsgWaitForMultipleObjectsEx` with zero objects and zero timeout finding no message, `GetQueueStatus`, `GetInputState` |
 | Objects | Waits with a zero timeout, `SetEvent`, `ResetEvent`, `ReleaseSemaphore`, `ReleaseMutex` |
 | Files | File position queries and changes, `GetFileSize`, `GetFileSizeEx` |
+| Unix locks | Uncontended `pthread_mutex_lock` and `pthread_mutex_unlock` share the handler's ownership and recursion depth. Exhausting the recursive lock count returns EAGAIN without changing ownership. Contention and tracked window surface unlocks return to the full handler before changing ownership (WINE-GFX-7). |
 
 Windows empty A/W peeks preserve last error and MSG, dispatch pending sent messages despite filters, and skip GETMESSAGE/FOREGROUNDIDLE hooks. Measured WoW64 empty peeks hand off about once per 100 calls, including PM_NOYIELD; the body requests that completed-call handoff from its owner. Driver jobs, dirty surfaces, internal messages and matching messages or timers requiring server processing retain the full path. The ANSI wrapper keeps its pending character conversion state and reaches the shared empty-peek body through NtUserPeekMessage. The full USER path advances pending server activity before Wine reads its shared queue bits. File cursors belong to server fd ownership, including inherited and duplicate handles whose clients have not admitted a descriptor.
 

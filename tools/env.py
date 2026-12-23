@@ -65,7 +65,7 @@ def apple() -> bool:
     return sys.platform == 'darwin' and os.uname().machine == 'arm64'
 
 
-def android(env: dict) -> tuple[dict, list[str]]:
+def android(env: dict, *, media=True) -> tuple[dict, list[str]]:
     """JDK, SDK and NDK locations, and what is missing of them."""
     brew = output('brew', '--prefix') if apple() else None
     java = (env.get('JAVA_HOME') or (apple() and output('/usr/libexec/java_home', '-v', '21'))
@@ -90,7 +90,7 @@ def android(env: dict) -> tuple[dict, list[str]]:
     legacy, home = env.get('ANDROID_SDK_HOME'), env.get('ANDROID_USER_HOME')
     if legacy and home and Path(legacy) / '.android' != Path(home):
         problems.append('conflicting Android user directories: unset ANDROID_SDK_HOME to use ANDROID_USER_HOME')
-    if sys.platform == 'win32':
+    if media and sys.platform == 'win32':
         clang = env.get('LIBCLANG_PATH')
         if not clang or not (Path(clang) / 'libclang.dll').is_file():
             problems.append('set LIBCLANG_PATH to the LLVM bin directory containing libclang.dll')
@@ -98,6 +98,24 @@ def android(env: dict) -> tuple[dict, list[str]]:
         if not prefix or not (Path(prefix) / 'lib/libavcodec.a').is_file():
             problems.append('set FFMPEG_DIR to the unpacked Android arm64 static FFmpeg prefix')
     return {'JAVA_HOME': java, 'ANDROID_HOME': sdk, 'NDK_HOME': ndk, 'ANDROID_NDK_HOME': ndk}, problems
+
+
+def screen_tools() -> dict:
+    tools, problems = android(os.environ, media=False)
+    if problems:
+        raise Missing(problems)
+    return tools
+
+
+def debug_keystore(java: Path) -> Path:
+    keystore = Path.home() / '.android/debug.keystore'
+    if not keystore.exists():
+        keystore.parent.mkdir(exist_ok=True)
+        subprocess.run([java / 'bin/keytool', '-genkeypair', '-keystore', keystore,
+                        '-storepass', 'android', '-alias', 'androiddebugkey', '-keypass', 'android',
+                        '-keyalg', 'RSA', '-validity', '10000', '-dname', 'CN=Android Debug,O=Android,C=US'],
+                       check=True)
+    return keystore
 
 
 def ndk_toolchain(ndk: Path) -> Path:

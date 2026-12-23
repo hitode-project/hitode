@@ -209,7 +209,15 @@ pub(super) struct ResidentVersion<R> {
     pub iteration_retired: u64,
     pub accounting: Vec<(usize, u32)>,
     split: Option<PlacedSplit>,
-    offloaded: Cell<(u64, u64, u64)>,
+    offloaded: Cell<Offloaded>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Offloaded {
+    entries: u64,
+    rows: u64,
+    work: u64,
+    retired: u64,
 }
 
 struct PlacedSplit {
@@ -228,23 +236,23 @@ impl<R> ResidentVersion<R> {
         }
     }
 
-    pub fn account_rows(&self, rows: u32, work: u32) {
+    pub fn account_rows(&self, rows: u32, work: u32, retired: u64) {
         if rows != 0 {
-            let (entries, completed, paid_work) = self.offloaded.get();
-            self.offloaded.set((
-                entries + 1,
-                completed + u64::from(rows),
-                paid_work + u64::from(rows) * u64::from(work),
-            ));
+            let mut total = self.offloaded.get();
+            total.entries += 1;
+            total.rows += u64::from(rows);
+            total.work += u64::from(rows) * u64::from(work);
+            total.retired += retired;
+            self.offloaded.set(total);
         }
     }
 
     pub fn row_counts(&self) -> (u64, u64, u64) {
-        let (entries, rows, work) = self.offloaded.get();
+        let offloaded = self.offloaded.get();
         (
-            self.slot.entries.get() + entries,
-            self.slot.rows.get() + rows,
-            self.slot.row_work.get() + work,
+            self.slot.entries.get() + offloaded.entries,
+            self.slot.rows.get() + offloaded.rows,
+            self.slot.row_work.get() + offloaded.work,
         )
     }
 
@@ -450,7 +458,7 @@ impl<R> CodeStore<R> {
                 .patch(split.threshold + 4, (threshold >> 32) as u32);
             split.active
         } else {
-            b(12)
+            b(ingress::SPLIT_WORDS as i32 * 4)
         };
         self.cache.patch(split.sensor, sensor);
     }
@@ -586,7 +594,7 @@ impl<R> CodeStore<R> {
             let leave = entry.form + split.leave * 4;
             words[split.leave] = branch(leave, target);
             let active = words[split.sensor];
-            words[split.sensor] = b(12);
+            words[split.sensor] = b(ingress::SPLIT_WORDS as i32 * 4);
             PlacedSplit {
                 sensor: entry.form + split.sensor * 4,
                 active,
@@ -696,7 +704,7 @@ impl<R> CodeStore<R> {
             accounting,
             iteration_retired: u64::from(iteration_retired),
             split,
-            offloaded: Cell::new((0, 0, 0)),
+            offloaded: Cell::default(),
         };
         let versions = &mut self.resident_mut(eip).unwrap().versions;
         if index == versions.len() {
@@ -943,13 +951,10 @@ impl<R> CodeStore<R> {
         self.resident(eip).unwrap().versions.iter().fold(
             (0, 0),
             |(entries, iterations), version| {
-                let (offloaded_entries, offloaded_rows, _) = version.offloaded.get();
+                let (arrivals, rows, _) = version.row_counts();
                 (
-                    entries + version.slot.entries.get() + offloaded_entries,
-                    iterations
-                        + version.iterations(version.slot.countdown[1].get())
-                        + version.slot.rows.get()
-                        + offloaded_rows,
+                    entries + arrivals,
+                    iterations + version.iterations(version.slot.countdown[1].get()) + rows,
                 )
             },
         )
@@ -1357,7 +1362,13 @@ impl<R> CodeStore<R> {
             .versions[index];
         version.probation = false;
         version.account(&mut self.cache, false);
-        (version.slot.entries.get(), version.slot.countdown[1].get())
+        // Scoped jobs bypass both the resident entry and exit counters. Their
+        // actual retirement includes variable-length inner loops and tails.
+        let offloaded = version.offloaded.get();
+        (
+            version.slot.entries.get() + offloaded.entries,
+            version.slot.countdown[1].get() + offloaded.retired,
+        )
     }
 
     pub(super) fn forget_dynamic(&mut self) -> u64 {

@@ -13,7 +13,7 @@ use super::{
 };
 
 /// What an iteration does to a register before it adds to it.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Turn {
     scale: u32,
     /// Bits to the right. One of the two does nothing.

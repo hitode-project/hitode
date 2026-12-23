@@ -48,7 +48,6 @@ pub(crate) struct Core {
     pub attachment: u128,
     pub damage: Arc<damage::Saved>,
     pub pass: passes::Effects,
-    pub reads: SmallVec<[Option<u128>; 2]>,
 }
 #[derive(Clone)]
 pub(crate) struct Saved {

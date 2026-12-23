@@ -892,7 +892,7 @@ Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed RGB 
 
 ### WINE-MEDIA-10 Wine video geometry
 
-**Rule**: Native video layers MUST use the driver's Wine HWND geometry and inherited visibility. Presented pixels MUST occupy the owner's position within the presented canvas.
+**Rule**: Native video layers MUST use the driver's Wine HWND geometry and inherited visibility. Presented pixels MUST occupy the owner's position within the presented canvas. When video supplies the first frame, the canvas is the drawing area of the owner's top-level window.
 **Verification**: Test
 
 ### WINE-MEDIA-11 Host playback service

@@ -70,10 +70,15 @@ impl Builder<'_> {
             }
             OpCode::Constant(0) => code.push(Step::Word(vzero(true, target()))),
             OpCode::Constant(bits) => {
-                code.push(Step::Imm(bits as u64));
-                code.push(Step::Word(vdup(self.shape.arr(), target(), SCALAR)));
+                if matches!(self.shape, Shape::Packed(_)) && bits.rotate_left(32) == bits {
+                    code.push(Step::Imm(bits as u32 as u64));
+                    code.push(Step::Word(vdup(Arr::S4, target(), SCALAR)));
+                } else {
+                    code.push(Step::Imm(bits as u64));
+                    code.push(Step::Word(vdup(self.shape.arr(), target(), SCALAR)));
+                }
                 let high = (bits >> 64) as u64;
-                if self.shape == Shape::Packed(16) && high != bits as u64 {
+                if matches!(self.shape, Shape::Packed(_)) && high != bits as u64 {
                     code.push(Step::Imm(high));
                     code.push(Step::Word(vins_general(3, target(), 1, SCALAR)));
                 }
@@ -143,18 +148,7 @@ impl Builder<'_> {
             OpCode::CheckIntRange { double, rounding } => {
                 check_int_range(code, read(0), double, rounding);
             }
-            OpCode::ClassTest(test) => {
-                let r = Reg::new(test);
-                let tmp = VReg::new(28);
-                code.push(Step::Word(vpermute(
-                    Permute::Uzp1,
-                    Arr::S4,
-                    tmp,
-                    read(0),
-                    read(0),
-                )));
-                code.push(Step::Word(vumov(3, r, tmp, 0)));
-            }
+            OpCode::ClassTest(test) => code.push(Step::ClassTest(Reg::new(test), read(0))),
             OpCode::LaneStore(stream, lane) => code.push(Step::LaneStore(stream, lane, read(0))),
             OpCode::Publish(v, lane, ty) => code.push(Step::Publish(v, lane, ty, read(0))),
             OpCode::Update(v, keep, set) => code.push(Step::Update(v, keep, set)),
@@ -260,8 +254,27 @@ impl Builder<'_> {
         }
         // Adjacent full vectors are already packed. Use the allocated registers
         // directly, without interleaving lanes or moving through temporaries.
-        if self.shape == Shape::Packed(16) && regs.len() > 1 {
+        if (self.shape == Shape::Packed(16) || self.memory_order) && regs.len() > 1 {
             let pair = if write { stp_v } else { ldp_v };
+            if let Some(slot) = self.cursors.iter().position(|&stream| stream == s) {
+                let ptr = Reg::new(slot as u8);
+                let mut rest = regs;
+                while let [a, b, tail @ ..] = rest {
+                    if rest.len() >= 4
+                        && rest[..4]
+                            .iter()
+                            .enumerate()
+                            .all(|(i, r)| r.number() == a.number() + i as u32)
+                    {
+                        code.push(Step::Word(vtransfer_four_post(write, *a, ptr)));
+                        rest = &rest[4..];
+                    } else {
+                        code.push(Step::Word(pair(VSize::Q, Index::Post, *a, *b, ptr, 32)));
+                        rest = tail;
+                    }
+                }
+                return;
+            }
             for (i, chunk) in regs.chunks(2).enumerate() {
                 let offset = (i * 32) as i32;
                 let word = if let &[a, b] = chunk {
@@ -271,9 +284,7 @@ impl Builder<'_> {
                 } else {
                     vldr(VMem::Q, chunk[0], ADDRESS, offset as u32)
                 };
-                if regs.len() == 1 {
-                    emit_addr(code, Transfer::One(VMem::Q, chunk[0], write));
-                } else if i == 0 {
+                if i == 0 {
                     emit_addr(code, Transfer::Host(word));
                 } else {
                     code.push(Step::Word(word));
@@ -362,21 +373,7 @@ fn emit_unary(code: &mut Vec<Step>, op: Unary, to: VReg, from: VReg, sign_mask_r
         Unary::Shift(op, arr, n) => {
             code.push(Step::Word(vshift(op, arr, to, from, n)));
         }
-        Unary::ShuffleWords(imm) => {
-            let mut index = 0u64;
-            for word in 0..4 {
-                let byte = u64::from(2 * (imm >> (2 * word) & 3));
-                index |= (byte | ((byte + 1) << 8)) << (16 * word);
-            }
-            let table = VReg::new(28);
-            code.push(Step::Imm(index));
-            code.push(Step::Word(fmov_to_v(Size::X, table, SCALAR)));
-            code.push(Step::Imm(index + 0x0808_0808_0808_0808));
-            code.push(Step::Word(vins_general(3, table, 1, SCALAR)));
-            code.push(Step::Word(
-                0x4e00_0000 | (table.number() << 16) | (from.number() << 5) | to.number(),
-            ));
-        }
+        Unary::Narrow(op, arr) => code.push(Step::Word(vnarrow(op, arr, to, from))),
         Unary::FpNeg(double) | Unary::FpAbs(double) => {
             let logic = if matches!(op, Unary::FpNeg(_)) {
                 Logic::Eor
@@ -415,24 +412,12 @@ fn emit_unary(code: &mut Vec<Step>, op: Unary, to: VReg, from: VReg, sign_mask_r
 }
 
 fn emit_binary(code: &mut Vec<Step>, op: Binary, to: VReg, [a, b]: [VReg; 2]) {
-    let x = VReg::new(28);
-    let y = VReg::new(29);
     let word = match op {
         Binary::Same(op, arr) => vsame(op, arr, to, a, b),
         Binary::Logic(op) => vlogic(op, true, to, a, b),
         Binary::UnsignedGt(arr) => vsame(Same::Cmgt, arr, to, a, b) | 1 << 29,
-        Binary::Unpack(op, log) => {
-            let arr = Arr::new(u32::from(log), true);
-            code.push(Step::Word(vpermute(Permute::Zip1, arr, x, a, b)));
-            code.push(Step::Word(vpermute(Permute::Zip2, arr, y, a, b)));
-            vpermute(op, Arr::D2, to, x, y)
-        }
-        Binary::Pack(op, log) => {
-            let narrow = Arr::new(u32::from(log), false);
-            code.push(Step::Word(vnarrow(op, narrow, x, a)));
-            code.push(Step::Word(vnarrow(op, narrow, y, b)));
-            vpermute(Permute::Zip1, Arr::S4, to, x, y)
-        }
+        Binary::Table => vtbl(true, 1, to, a, b),
+        Binary::Permute(op, arr) => vpermute(op, arr, to, a, b),
         Binary::Fp(fp, double) => {
             if double {
                 vfloat_2d(float_op(fp), to, a, b)
