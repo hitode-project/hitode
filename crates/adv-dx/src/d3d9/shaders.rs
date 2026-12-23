@@ -117,6 +117,8 @@ pub(super) struct Shader {
     pub device: Id,
     pub parsed: Arc<crate::shader::Shader>,
     pub translation: TranslationJob,
+    pub sampling_coordinates:
+        [std::sync::OnceLock<super::recording::damage::sampling::CachedCoordinates>; 2],
 }
 #[derive(Clone)]
 pub(super) struct Registers {
@@ -580,6 +582,7 @@ fn create_shader(
             device,
             parsed: Arc::new(parsed),
             translation,
+            sampling_coordinates: Default::default(),
         }),
     ) else {
         let _ = com(env).release_identity(&mut env.sys.objects, device);

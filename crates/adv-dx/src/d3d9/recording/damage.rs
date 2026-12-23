@@ -5,7 +5,7 @@ use adv_device::{
     surface::Rect,
 };
 
-pub(super) mod sampling;
+pub(in crate::d3d9) mod sampling;
 
 pub(super) fn image(operation: &Operation) -> Option<&Image> {
     match operation {
@@ -32,7 +32,7 @@ pub(in crate::d3d9) fn bounds(env: &Env<'_>, device: &Device, operation: &Operat
     }
 }
 fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> {
-    use crate::shader::sm::{Inputs, PLACED};
+    use crate::shader::sm::PLACED;
     if d.programmable
         .as_ref()
         .is_some_and(|p| p.instance_count != 1 || p.streams.iter().any(|s| s.instance))
@@ -119,14 +119,40 @@ fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> 
             let program = shader.parsed.program()?;
             let mut scratch = device.frame.placement.borrow_mut();
             let mask = program.placement_inputs();
-            let mut inputs: [Inputs; PLACED] = Default::default();
+            let mut bindings = [None; 16];
+            for stream in &p.streams {
+                for a in &stream.attributes {
+                    if mask & 1u32.checked_shl(a.location)? != 0 {
+                        *bindings.get_mut(a.location as usize)? =
+                            Some((stream, stream.bytes.raw_bytes(), a));
+                    }
+                }
+            }
             for first in (0..count).step_by(PLACED) {
-                let inputs = &mut inputs[..(count - first).min(PLACED)];
-                read_inputs(&p.streams, first, mask, inputs)?;
+                let batch_len = PLACED.min(count - first);
+                let valid = std::cell::Cell::new(true);
                 let placed = program
-                    .place_all(inputs, &p.vertex_constants, &mut scratch)
+                    .place_bits_with(
+                        batch_len,
+                        &p.vertex_constants,
+                        &mut scratch,
+                        |n, register| {
+                            let Some(&(stream, raw, a)) =
+                                bindings.get(register as usize).and_then(Option::as_ref)
+                            else {
+                                return [0; 4];
+                            };
+                            attribute_bits(stream, raw, a, first + n).unwrap_or_else(|| {
+                                valid.set(false);
+                                [0; 4]
+                            })
+                        },
+                    )
                     .ok()?;
-                for placed in &placed[..inputs.len()] {
+                if !valid.get() {
+                    return None;
+                }
+                for placed in &placed[..batch_len] {
                     if point.is_some() && translation.writes_point_size {
                         margin = margin.max(1. + point_size(placed.point_size)? * 0.5);
                     }
@@ -226,58 +252,46 @@ pub(in crate::d3d9) fn stream_input(
     n: u32,
 ) -> Option<crate::shader::sm::Inputs> {
     let mut input = crate::shader::sm::Inputs::default();
-    read_inputs(
-        streams,
-        n as usize,
-        u32::MAX,
-        std::slice::from_mut(&mut input),
-    )?;
+    for stream in streams {
+        let raw = stream.bytes.raw_bytes();
+        for a in &stream.attributes {
+            *input.v.get_mut(a.location as usize)? =
+                attribute_bits(stream, raw, a, n as usize)?.map(f32::from_bits);
+        }
+    }
     Some(input)
 }
 
-// The selected attributes overwrite the same registers on every batch.
-// Untouched registers keep their initial values for the whole draw.
-fn read_inputs(
-    streams: &[adv_device::gpu::VertexStream],
-    first: usize,
-    mask: u32,
-    inputs: &mut [crate::shader::sm::Inputs],
-) -> Option<()> {
-    for stream in streams {
-        for a in &stream.attributes {
-            if mask & 1u32.checked_shl(a.location)? == 0 {
-                continue;
-            }
-            let location = a.location as usize;
-            let stride = stream.stride as usize;
-            let offset = a.offset as usize;
-            let read =
-                |n, bytes: &mut [u8]| stream.bytes.read_vertex(first + n, stride, offset, bytes);
-            if a.format == AttributeFormat::Bgra8Unorm {
-                for (n, input) in inputs.iter_mut().enumerate() {
-                    let mut bytes = [0; 4];
-                    read(n, &mut bytes)?;
-                    *input.v.get_mut(location)? =
-                        [bytes[2], bytes[1], bytes[0], bytes[3]].map(|v| f32::from(v) / 255.);
-                }
-                continue;
-            }
-            if !matches!(
-                a.format,
-                AttributeFormat::Float1
-                    | AttributeFormat::Float2
-                    | AttributeFormat::Float3
-                    | AttributeFormat::Float4
-            ) {
-                return None;
-            }
-            let size = a.format.size() as usize;
-            for (n, input) in inputs.iter_mut().enumerate() {
-                let v = input.v.get_mut(location)?;
-                *v = [0., 0., 0., 1.];
-                read(n, &mut bytemuck::bytes_of_mut(v)[..size])?;
-            }
+/// Decode the same bits for placement, sampling and fixed-function vertices.
+/// A deferred stream can supply an attribute without packing the whole stream.
+fn attribute_bits(
+    stream: &adv_device::gpu::VertexStream,
+    raw: Option<&[u8]>,
+    attribute: &adv_device::gpu::Attribute,
+    n: usize,
+) -> Option<[u32; 4]> {
+    let stride = stream.stride as usize;
+    let offset = attribute.offset as usize;
+    let size = attribute.format.size() as usize;
+    let mut scratch = [0u8; 16];
+    let bytes = if let Some(raw) = raw {
+        let start = n * stride + offset;
+        raw.get(start..start + size)?
+    } else {
+        let dst = scratch.get_mut(..size)?;
+        stream.bytes.read_vertex(n, stride, offset, dst)?;
+        dst
+    };
+    use AttributeFormat::*;
+    match attribute.format {
+        Bgra8Unorm => {
+            Some([bytes[2], bytes[1], bytes[0], bytes[3]].map(|v| (f32::from(v) / 255.).to_bits()))
         }
+        Float1 | Float2 | Float3 | Float4 => {
+            let mut bits = [0, 0, 0, 1f32.to_bits()];
+            bytemuck::bytes_of_mut(&mut bits)[..size].copy_from_slice(bytes);
+            Some(bits)
+        }
+        _ => None,
     }
-    Some(())
 }

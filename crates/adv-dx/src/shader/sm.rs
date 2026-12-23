@@ -2392,6 +2392,7 @@ pub struct Program {
     placement: Option<ir::interpreter::Prepared>,
     /// `placement` for many vertices at once, when it has no branches.
     batch: Option<ir::interpreter::batch::Batch>,
+    placement_fields: smallvec::SmallVec<[Field; 2]>,
     inputs: Vec<u32>,
     fields: Vec<Field>,
 }
@@ -2523,12 +2524,13 @@ impl Program {
                 .map(|p| p.with_fuel(MAX_EXECUTION_STEPS * expansion))
                 .map_err(|e| Error::new(0, format!("lowered shader: {e}")))
         };
-        let placement: Vec<u32> = lowered
+        let placement_fields: smallvec::SmallVec<[Field; 2]> = lowered
             .fields
             .iter()
+            .copied()
             .filter(|f| matches!(f.target, Target::Position | Target::PointSize))
-            .map(|f| f.register)
             .collect();
+        let placement: Vec<u32> = placement_fields.iter().map(|f| f.register).collect();
         let placement = match placement.is_empty() {
             true => None,
             false => Some(prepare(&ir::passes::slice(&lowered.module, &placement))?),
@@ -2539,6 +2541,7 @@ impl Program {
             prepared,
             batch: placement.as_ref().and_then(|p| p.batch(&lowered.inputs)),
             placement,
+            placement_fields,
             inputs: lowered.inputs,
             fields: lowered.fields,
         })
@@ -2596,11 +2599,35 @@ impl Program {
         constants: &C,
         scratch: &mut Scratch,
     ) -> Result<[Placement; PLACED], Error> {
+        self.place_bits_with(inputs.len(), constants, scratch, |n, register| {
+            inputs[n].register(register).map(f32::to_bits)
+        })
+    }
+
+    /// Read only the registers used by the placement slice.
+    pub(crate) fn place_bits_with<C: ConstantSource + ?Sized>(
+        &self,
+        count: usize,
+        constants: &C,
+        scratch: &mut Scratch,
+        read: impl Fn(usize, u32) -> [u32; 4],
+    ) -> Result<[Placement; PLACED], Error> {
         let mut placed = [Placement::default(); PLACED];
         let Some(batch) = &self.batch else {
-            for (placed, input) in placed.iter_mut().zip(inputs) {
-                let output = self.place_in(input, constants, &mut NoTextures, scratch)?;
-                *placed = Placement {
+            let mut input = Inputs::default();
+            for (n, out) in placed[..count].iter_mut().enumerate() {
+                for &reg in &self.inputs {
+                    let v = read(n, reg).map(f32::from_bits);
+                    match reg {
+                        0..=15 => input.v[reg as usize] = v,
+                        16..=23 => input.t[(reg - 16) as usize] = v,
+                        INPUT_POSITION => input.position = v,
+                        INPUT_FACE => input.front_face = v[0] > 0.0,
+                        _ => {}
+                    }
+                }
+                let output = self.place_in(&input, constants, &mut NoTextures, scratch)?;
+                *out = Placement {
                     position: output.position,
                     point_size: output.point_size,
                 };
@@ -2608,10 +2635,8 @@ impl Program {
             return Ok(placed);
         };
         let slots = &mut scratch.slots;
-        batch.run(&Buffers(constants), slots, inputs.len(), |n, register| {
-            inputs[n].register(register).map(f32::to_bits)
-        });
-        for f in &self.fields {
+        batch.run(&Buffers(constants), slots, count, read);
+        for f in &self.placement_fields {
             let slot = || {
                 batch
                     .output_slot(slots, f.register)
@@ -2620,7 +2645,7 @@ impl Program {
             match f.target {
                 Target::Position => {
                     let values = slot();
-                    for (n, out) in placed[..inputs.len()].iter_mut().enumerate() {
+                    for (n, out) in placed[..count].iter_mut().enumerate() {
                         for lane in (0..4).filter(|lane| f.mask & (1 << lane) != 0) {
                             out.position[lane] = f32::from_bits(values[lane][n]);
                         }
@@ -2628,7 +2653,7 @@ impl Program {
                 }
                 Target::PointSize => {
                     let values = &slot()[f.mask.trailing_zeros() as usize];
-                    for (out, &bits) in placed[..inputs.len()].iter_mut().zip(values) {
+                    for (out, &bits) in placed[..count].iter_mut().zip(values) {
                         out.point_size = f32::from_bits(bits);
                     }
                 }

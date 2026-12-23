@@ -54,11 +54,18 @@ pub(in crate::d3d9::recording) fn prepare(
 
 /// One varying component as `scale * varying + offset`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Coordinate {
+pub(in crate::d3d9) struct Coordinate {
     varying: usize,
     component: usize,
     scale: f64,
     offset: f64,
+}
+pub(in crate::d3d9) type CoordinatePair = (usize, [Coordinate; 2]);
+
+#[derive(Clone)]
+pub(in crate::d3d9) enum CachedCoordinates {
+    Static(Option<Arc<[CoordinatePair]>>),
+    Dynamic,
 }
 impl Coordinate {
     fn varying(varying: usize, component: usize) -> Self {
@@ -293,11 +300,58 @@ fn coordinates(
     Some(samples)
 }
 
+fn cached_coordinates(
+    pixel: &crate::d3d9::shaders::Shader,
+    vertex: Option<&Shader>,
+    constant: &dyn Fn(usize) -> [f32; 4],
+) -> Option<smallvec::SmallVec<[CoordinatePair; 2]>> {
+    let sm3_vs = usize::from(vertex.is_some_and(|v| v.version.major == 3));
+    let entry = pixel.sampling_coordinates[sm3_vs].get_or_init(|| {
+        let used_external = std::cell::Cell::new(false);
+        let result = coordinates(&pixel.parsed, vertex, &|_| {
+            used_external.set(true);
+            [0.; 4]
+        });
+        if used_external.get() {
+            CachedCoordinates::Dynamic
+        } else {
+            CachedCoordinates::Static(result.map(Into::into))
+        }
+    });
+    match entry {
+        CachedCoordinates::Static(saved) => saved
+            .as_ref()
+            .map(|slice| smallvec::SmallVec::from_slice(slice)),
+        CachedCoordinates::Dynamic => {
+            coordinates(&pixel.parsed, vertex, constant).map(smallvec::SmallVec::from_vec)
+        }
+    }
+}
+
+fn draw_vertex_count(draw: &fixed::Draw, has_vertex_shader: bool) -> usize {
+    let transformed = draw
+        .programmable
+        .as_ref()
+        .is_some_and(|p| p.parameters[15][0] != 0);
+    if let Some(fixed) = &draw.fixed_vertex {
+        draw.programmable.as_ref().map_or(0, |p| {
+            p.indices.as_ref().map_or(fixed.count as usize, |i| i.len())
+        })
+    } else if !has_vertex_shader && !transformed {
+        draw.vertices.len()
+    } else {
+        draw.programmable
+            .as_ref()
+            .map_or(0, |p| p.vertex_count as usize)
+    }
+}
+
 fn draw_reads(
     env: &Env<'_>,
     device: &Device,
     draw: &fixed::Draw,
 ) -> Result<smallvec::SmallVec<[Read; 2]>, &'static str> {
+    const UNPLACED: &str = "vertices are not 3 to 64 with one positive w";
     if draw
         .programmable
         .as_ref()
@@ -324,6 +378,9 @@ fn draw_reads(
                     .is_none_or(|p| p.parameters[15][0] == 0)
         })
         .and_then(|id| shaders::bound(env, id));
+    if !(3..=64).contains(&draw_vertex_count(draw, vertex.is_some())) {
+        return Err(UNPLACED);
+    }
     if vertex.is_some_and(|v| {
         v.translation
             .as_ref()
@@ -336,7 +393,7 @@ fn draw_reads(
     let samples = if let Some(pixel) = pixel {
         let constants = draw.programmable.as_ref().map(|p| &p.pixel_constants);
         let constant = |n: usize| constants.map_or([0.; 4], |c| c.register(n).map(f32::from_bits));
-        coordinates(&pixel.parsed, vertex.map(|v| v.parsed.as_ref()), &constant).ok_or_else(
+        cached_coordinates(pixel, vertex.map(|v| v.parsed.as_ref()), &constant).ok_or_else(
             || {
                 if super::super::trace::capturing() {
                     super::super::trace::detail(unmapped_detail(draw, vertex, pixel));
@@ -352,7 +409,7 @@ fn draw_reads(
         {
             return Err("several textures without a pixel shader");
         }
-        vec![(0, [Coordinate::varying(2, 0), Coordinate::varying(2, 1)])]
+        smallvec::smallvec![(0, [Coordinate::varying(2, 0), Coordinate::varying(2, 1)])]
     };
     if vertex.is_some_and(|v| v.translation.as_ref().is_err()) {
         return Err("vertex shader is untranslated");
@@ -399,10 +456,12 @@ fn draw_reads(
             refuted(vertices, coordinates, [image.width(), image.height()])
         })
     };
+    let mut scratch = device.frame.placement.borrow_mut();
     let vertices = vertices(
         draw,
         vertex.map(|v| v.parsed.as_ref()),
         pixel.map(|p| p.parsed.as_ref()),
+        &mut scratch,
         refuted,
     )?;
     let mut result = smallvec::SmallVec::new();
@@ -448,7 +507,8 @@ fn unmapped_detail(
         ),
     });
     let vertex = vertex.map(|v| v.parsed.as_ref());
-    match vertices(draw, vertex, Some(&pixel.parsed), |_| false) {
+    let mut scratch = crate::shader::sm::Scratch::default();
+    match vertices(draw, vertex, Some(&pixel.parsed), &mut scratch, |_| false) {
         Ok(vertices) => {
             for v in &vertices {
                 text.push(format!(
@@ -484,6 +544,7 @@ fn vertices(
     draw: &fixed::Draw,
     vertex: Option<&Shader>,
     pixel: Option<&Shader>,
+    scratch: &mut crate::shader::sm::Scratch,
     refuted: impl Fn(&[Vertex]) -> bool,
 ) -> Result<Vec<Vertex>, &'static str> {
     const UNPLACED: &str = "vertices are not 3 to 64 with one positive w";
@@ -491,29 +552,20 @@ fn vertices(
         .programmable
         .as_ref()
         .is_some_and(|p| p.parameters[15][0] != 0);
-    let count = if let Some(fixed) = &draw.fixed_vertex {
-        let p = draw.programmable.as_ref().ok_or(UNPLACED)?;
-        p.indices.as_ref().map_or(fixed.count as usize, |i| i.len())
-    } else if vertex.is_none() && !transformed {
-        draw.vertices.len()
-    } else {
-        draw.programmable
-            .as_ref()
-            .map_or(0, |p| p.vertex_count as usize)
-    };
+    let count = draw_vertex_count(draw, vertex.is_some());
     if !(3..=64).contains(&count) {
         return Err(UNPLACED);
     }
     let mut result = Vec::with_capacity(count);
     let mut common_w = None;
-    let mut scratch = crate::shader::sm::Scratch::default();
-    let mut inputs: [Inputs; PLACED] = Default::default();
+    let mut inputs = smallvec::SmallVec::<[Inputs; 4]>::new();
     while result.len() < count {
         let first = result.len();
+        let batch_len = PLACED.min(count - first);
         let mut shaded = match vertex {
             Some(vertex) => {
-                let inputs = &mut inputs[..PLACED.min(count - first)];
-                shade(draw, vertex, first, inputs, &mut scratch).ok_or(UNPLACED)?
+                inputs.resize_with(batch_len, Inputs::default);
+                shade(draw, vertex, first, &mut inputs[..batch_len], scratch).ok_or(UNPLACED)?
             }
             None => smallvec::SmallVec::new(),
         }
