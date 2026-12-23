@@ -493,6 +493,11 @@
     --surface: #ffffff24;
     --surface-fg: #f1f4fa;
   }
+  /* The large cover of Immersive reaches the top right corner. */
+  @media (min-width: 1000px) and (min-height: 600px) and (min-aspect-ratio: 13/10) {
+    .showcase header { justify-content: flex-start; }
+    .showcase .tools { margin-left: 0; }
+  }
   .tool,
   .search,
   .tools :global(.add-game > .icon-btn) {

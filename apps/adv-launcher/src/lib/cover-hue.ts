@@ -160,7 +160,13 @@ export function coverPalette(pixels: Uint8ClampedArray) {
     const chroma = Math.min(cap, c.chroma * 1.75 + .025 + (gray ? 0 : .02 * deep));
     return night && !gray ? nightColor(l, Math.max(.08, chroma), c.hue) : `oklch(${l.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(c.hue)})`;
   });
-  return { hue, paint, deep, gray, fromLeft: left > right };
+  /** The nine colors of the light around the cover: the same hues, clearer than the ground. */
+  const glow = (night: boolean) => cells.map(c => {
+    const l = night ? .42 + .32 * c.light : .72 + .18 * c.light;
+    const chroma = gray ? .014 : Math.min(night ? .19 : .15, c.chroma * 2.2 + .05);
+    return night && !gray ? nightColor(l, chroma, c.hue) : `oklch(${l.toFixed(3)} ${chroma.toFixed(3)} ${Math.round(c.hue)})`;
+  });
+  return { hue, paint, glow, deep, gray, fromLeft: left > right };
 }
 
 const MAX_PALETTES = 48;

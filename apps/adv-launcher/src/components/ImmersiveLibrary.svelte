@@ -1,14 +1,23 @@
+<script module lang="ts">
+  // Kept while other screens are open: a cover that comes back from the launch
+  // screen has to know its place before its image is there.
+  const ratios = new Map<string, number>();
+</script>
+
 <script lang="ts">
   import { onDestroy, tick, untrack } from "svelte";
   import { cubicInOut } from "svelte/easing";
+  import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
   import { imagePalette, nightColor, paletteFieldSurface } from "../lib/cover-hue";
+  import { BLEED, coverBox, paintLight, type Light } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
-  import { t } from "../lib/i18n.svelte";
+  import { locale, t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { gameIntro } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { theme } from "../lib/theme.svelte";
@@ -19,6 +28,7 @@
   import DetailCover from "./DetailCover.svelte";
   import GameActions from "./GameActions.svelte";
   import Icon from "./Icon.svelte";
+  import Introduction from "./Introduction.svelte";
 
   let {
     game,
@@ -41,10 +51,10 @@
   const index = $derived(items.findIndex((item) => item.id === game.id));
   let strip = $state<HTMLElement>();
   let actions = $state<HTMLElement>();
+  let copy = $state<HTMLElement>();
   let direction = $state(1);
   let art = $state<HTMLImageElement>();
   let artForId = $state("");
-  const ratios = new Map<string, number>();
   let duration = $state(0);
   let prevBackground = untrack(() => prefs.immersiveBackground);
   const washDuration = $derived.by(() => {
@@ -90,7 +100,7 @@
       [96, 3],
     ],
   ] as const;
-  let painted = $state({ id: "", title: "" });
+  let painted = $state.raw<{ id: string; title: string; image?: HTMLImageElement | undefined }>({ id: "", title: "" });
   const rays = $derived(beams[Array.from(painted.id).reduce((v, c) => (v * 31 + c.charCodeAt(0)) >>> 0, 7) % 4]!);
   let request = 0;
   async function loaded(image: HTMLImageElement | undefined, id: string) {
@@ -113,7 +123,7 @@
     const angle = Math.abs((next?.hue ?? 0) - (prev?.hue ?? 0));
     duration =
       !prev || reduced.current ? 0 : 560 + Math.min(angle, 360 - angle) * 2;
-    painted = { id, title: game.title };
+    painted = { id, title: game.title, image };
     palette = next;
   }
   let w = $state(0),
@@ -132,6 +142,28 @@
       (currentArt?.naturalWidth ?? 520) * 1.06,
     );
   });
+  // Large windows give the cover the height of the screen. The header in
+  // GalleryLibrary makes room for it under the same condition.
+  const large = new MediaQuery("(min-width: 1000px) and (min-height: 600px) and (min-aspect-ratio: 13/10)");
+  let width = $state(0), height = $state(0);
+  const stage = $derived({ width, height });
+  const box = $derived.by(() => {
+    const image = art && artForId === game.id ? art : undefined;
+    const ratio = image ? image.naturalWidth / image.naturalHeight : (ratios.get(game.id) ?? 5 / 7);
+    return coverBox(stage.width, stage.height, ratio, image?.naturalWidth);
+  });
+  const light = $derived<Light | null>(
+    large.current && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
+      ? { stage, box, colors: palette.glow(dark), image: painted.image }
+      : null,
+  );
+  function shine(canvas: HTMLCanvasElement) {
+    $effect(() => {
+      // While the next cover loads, this one keeps its light.
+      if (light) paintLight(canvas, light);
+    });
+  }
+  const intro = $derived(large.current ? gameIntro(game, locale(), prefs.sourceOrder) : null);
   let coverClick: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(coverClick));
   function clickCover(e: MouseEvent, target: Game) {
@@ -194,7 +226,11 @@
     );
     choices.sort((a, b) => Number(getComputedStyle(a).order) - Number(getComputedStyle(b).order));
     const active = choices.findIndex((el) => el === document.activeElement);
-    if (event.key === "ArrowUp" && active <= 0) browse();
+    // The introduction lies between the actions and the way out at the top.
+    const unfold = copy?.querySelector<HTMLButtonElement>("[data-unfold]");
+    if (event.key === "ArrowUp" && active === 0 && unfold) unfold.focus();
+    else if (event.key === "Enter" && document.activeElement === unfold) return;
+    else if (event.key === "ArrowUp" && active <= 0) browse();
     else if (event.key === "ArrowDown" || event.key === "ArrowUp")
       choices[Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))]?.focus();
     else if (!libraryOnly && event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
@@ -236,7 +272,9 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
+<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts}
+  bind:clientWidth={width} bind:clientHeight={height}
+  style:--from={large.current ? box.x + "px" : undefined} style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
       <div class="wash" class:solid={background === "solid"} out:fade={{ duration: washDuration, easing: cubicInOut }}>
@@ -259,6 +297,9 @@
         {:else if background === "type"}
           <div class="type">{painted.title}　{painted.title}　{painted.title}　{painted.title}　</div>
         {/if}
+        {#if large.current && painted.image && background !== "solid"}
+          <canvas class="light" {@attach shine} style:inset="{-BLEED * 100}%"></canvas>
+        {/if}
       </div>
     {/key}
   </div>
@@ -270,11 +311,14 @@
         <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
         <div
           class="art"
-          style:width={coverWidth + "px"}
+          style:width={(large.current ? box.width : coverWidth) + "px"}
+          style:left={large.current ? box.x + "px" : undefined}
+          style:top={large.current ? box.y + "px" : undefined}
+          style:height={large.current ? box.height + "px" : undefined}
           onclick={(e) => clickCover(e, currentGame)}
           ondblclick={libraryOnly ? undefined : (e) => launchCover(e, currentGame)}
-          in:fly={{ x: direction * 90, duration: motionMs(380) }}
-          out:fly={{ x: -direction * 46, duration: motionMs(360) }}
+          in:fly={{ x: direction * (large.current ? 56 : 90), duration: motionMs(380) }}
+          out:fly={{ x: -direction * (large.current ? 32 : 46), duration: motionMs(360) }}
         >
           <DetailCover {game} onart={(image) => loaded(image, id)} />
         </div>
@@ -288,7 +332,7 @@
         >
       {/if}
     </div>
-    <div class="copy">
+    <div class="copy" bind:this={copy}>
       <button class="title" onclick={inspect} aria-label={t("游戏详情")}>
         {#key game.id}
           <span class="words"
@@ -298,6 +342,7 @@
           >
         {/key}
       </button>
+      {#if intro}{#key game.id}<Introduction {intro} />{/key}{/if}
       <div bind:this={actions}>
         <GameActions {game} variant="immersive">
           <button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}>
@@ -681,6 +726,127 @@
     box-shadow:
       0 0 0 3px white,
       0 0 0 7px var(--accent-fill);
+  }
+  /* The cover stands at the right and lights the whole screen; the words, the
+     actions and the strip share the left. */
+  .light {
+    position: absolute;
+    width: calc(100% + 24%);
+    height: calc(100% + 24%);
+    z-index: 3;
+  }
+  .large .stage {
+    position: static;
+    display: flex;
+    align-items: flex-end;
+    padding: calc(var(--safe-top) + clamp(66px, 11vh, 110px)) 0 clamp(12px, 2.4vh, 28px) max(var(--safe-left), var(--edge));
+  }
+  .large .artbox {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    pointer-events: none;
+  }
+  .large .art {
+    pointer-events: auto;
+  }
+  .large .art :global(.cv.hero) {
+    border-radius: clamp(14px, 2.2vh, 26px);
+    box-shadow: 0 30px 60px -22px #10234673;
+  }
+  /* Wide art has no edge: it goes over into the light. The mask is on the
+     cover itself, so it stays on while the cover flies to the launch screen. */
+  .melts .art :global(.cv.hero) {
+    border-radius: 0;
+    box-shadow: none;
+    mask-image: linear-gradient(to right, transparent 1%, #000 16%), linear-gradient(#000 90%, transparent 99.5%);
+    mask-composite: intersect;
+  }
+  .large .copy {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    width: calc(var(--from) - max(var(--safe-left), var(--edge)) - clamp(20px, 3vw, 64px));
+    max-width: 760px;
+    padding: 8px 6px;
+    overflow: visible;
+  }
+  .large .title {
+    flex: none;
+    font-size: clamp(14px, 1.8vh, 20px);
+    margin-bottom: clamp(12px, 2vh, 20px);
+  }
+  .large .copy :global(.notice) {
+    margin-block: 0 18px !important;
+  }
+  .large strong {
+    text-wrap: balance;
+    font-size: clamp(32px, min(4.2vw, 7.6vh), 84px);
+  }
+  .large .copy :global(.game-actions.immersive) {
+    flex-direction: row;
+    align-items: center;
+    width: auto;
+    margin-top: 0;
+    gap: 10px;
+  }
+  .large .copy :global(.immersive > button) {
+    width: clamp(46px, 6.4vh, 58px);
+    height: clamp(46px, 6.4vh, 58px);
+    justify-content: center;
+    padding: 0;
+    background: var(--float);
+    color: var(--float-ink);
+  }
+  .large .copy :global(.immersive > button:hover) {
+    background: var(--float-hover);
+  }
+  .large .copy :global(.immersive > .primary) {
+    flex: none;
+    width: auto;
+    height: clamp(52px, 7.4vh, 68px);
+    padding: 0 clamp(26px, 2.6vw, 40px);
+    margin-right: 6px;
+    gap: 11px;
+    background: var(--accent-fill);
+    color: var(--on-accent);
+  }
+  .large .copy :global(.immersive > .saves) {
+    width: auto;
+    padding: 0 20px;
+    gap: 9px;
+  }
+  .large .copy :global(.immersive > .ghost:not(.saves) span) {
+    display: none;
+  }
+  .large .strip {
+    box-sizing: border-box;
+    width: calc(var(--from) - 124px);
+    height: clamp(96px, 16vh, 170px);
+    margin-bottom: clamp(8px, 2.6vh, 30px);
+    padding: 0 40px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
+    background: none;
+    mask-image: linear-gradient(to right, transparent, #000 calc(var(--edge) * .8), #000 calc(100% - 56px), transparent);
+  }
+  .large .prev,
+  .large .next {
+    pointer-events: auto;
+    top: auto;
+    left: auto;
+    right: calc(100% - var(--from) + 26px);
+    bottom: calc(clamp(96px, 16vh, 170px) / 2 + clamp(8px, 2.6vh, 30px) - 22px);
+  }
+  .large .prev {
+    right: calc(100% - var(--from) + 78px);
+  }
+  .melts .copy :global(.immersive > .saves) {
+    width: clamp(46px, 6.4vh, 58px);
+    padding: 0;
+  }
+  .melts .copy :global(.immersive > .saves span) {
+    display: none;
   }
   @media (max-height: 610px), (max-width: 740px) {
     .stage {

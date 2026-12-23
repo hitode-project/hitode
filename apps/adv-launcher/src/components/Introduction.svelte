@@ -1,0 +1,92 @@
+<script lang="ts">
+  import { t } from "../lib/i18n.svelte";
+  import { SOURCES, type Intro } from "../lib/metadata";
+
+  // The story of the game on the main screen: a few lines, and all of it on request.
+  let { intro }: { intro: Intro } = $props();
+
+  let open = $state(false);
+  let text = $state<HTMLElement>();
+  let height = $state(0);
+  /** Whether the short form hides anything. */
+  const long = $derived(height > 0 && !!text && text.scrollHeight > text.clientHeight + 2);
+  let more = $state(false);
+  $effect(() => {
+    if (!open) more = long;
+  });
+</script>
+
+<div class="intro" class:open>
+  <p class:more lang={intro.lang} bind:this={text} bind:clientHeight={height}>{intro.text}</p>
+  <div class="foot">
+    {#if more || open}
+      <button data-unfold aria-expanded={open} onclick={() => { open = !open; if (!open) text?.scrollTo({ top: 0 }); }}>
+        {open ? t("收起") : t("展开全文")}
+      </button>
+    {/if}
+    <a href={intro.url} target="_blank" rel="noreferrer">{t("简介来自 {0}", SOURCES[intro.source].name)}</a>
+    {#if intro.machine}<span>{t("机器翻译")}</span>{/if}
+    {#if intro.credit}<span class="credit" lang="en" title={intro.credit}>{intro.credit}</span>{/if}
+  </div>
+</div>
+
+<style>
+  .intro {
+    --line-height: 1.75em;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    max-width: 38em;
+    font-size: clamp(14px, 1.9vh, 18px);
+    margin-bottom: clamp(16px, 2.8vh, 28px);
+  }
+  /* Comes in just after the title. */
+  @media (prefers-reduced-motion: no-preference) {
+    .intro { animation: come 0.4s var(--ease-glide) calc(var(--duration, 0ms) * 0.38 + 50ms) both; }
+  }
+  @keyframes come { from { opacity: 0; transform: translateY(14px); } }
+  p {
+    flex: 0 1 auto;
+    margin: 0;
+    line-height: var(--line-height);
+    max-height: calc(3 * var(--line-height));
+    overflow: hidden;
+    text-wrap: pretty;
+    scrollbar-width: thin;
+    transition: max-height var(--motion-panel) var(--ease-glide);
+  }
+  .more { mask-image: linear-gradient(#000 calc(100% - 1.8 * var(--line-height)), transparent); }
+  .open p {
+    max-height: 38vh;
+    /* Paragraphs only here: a gap would waste one of the few lines. */
+    white-space: pre-line;
+    overflow: auto;
+    mask-image: none;
+    user-select: text;
+  }
+  .foot {
+    flex: none;
+    display: flex;
+    gap: 14px;
+    align-items: baseline;
+    margin-top: 6px;
+    font-size: 13px;
+  }
+  button, a {
+    font: inherit;
+    padding: 4px 0;
+    border: 0;
+    border-radius: 4px;
+    background: none;
+    color: inherit;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  button { font-weight: 650; }
+  a, span { color: var(--fg3); }
+  a, button, span { flex: none; }
+  .credit { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  a:hover, button:hover { text-decoration: underline; text-underline-offset: 3px; }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
+  @media (prefers-reduced-motion: reduce) { p { transition: none; } }
+</style>
