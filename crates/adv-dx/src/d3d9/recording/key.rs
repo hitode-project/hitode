@@ -739,7 +739,7 @@ fn validate(operation: &Operation) -> Result<(), u32> {
                     let last = p
                         .indices
                         .as_ref()
-                        .and_then(|i| i.iter().max().copied())
+                        .and_then(|i| i.maximum())
                         .unwrap_or(p.vertex_count.saturating_sub(1));
                     let mut locations = 0u16;
                     n <= 0x300000

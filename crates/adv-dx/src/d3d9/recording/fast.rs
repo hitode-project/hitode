@@ -159,14 +159,46 @@ impl<K: Eq + Hash, V> GenerationalCache<K, V> {
 }
 
 /// Index order survives changes to vertex positions, constants and targets.
-/// The bytes themselves are the key, independently for each index width.
+/// A digest indexes the bytes, which are verified before reuse.
 #[derive(Default)]
 pub(in crate::d3d9) struct IndexCache {
-    narrow: GenerationalCache<Box<[u8]>, buffers::Indices>,
-    wide: GenerationalCache<Box<[u8]>, buffers::Indices>,
+    narrow: Orders,
+    wide: Orders,
+}
+
+#[derive(Default)]
+struct Orders {
+    table: GenerationalCache<u128, (Box<[u8]>, buffers::Indices)>,
+    missed: bool,
+    reused: bool,
+    cold_frame: bool,
+    rest: u8,
+    skip: u8,
 }
 
 impl IndexCache {
+    /// Allow two consecutive frames to demonstrate reuse. Streams of unique
+    /// orders then skip hashing and retention for progressively longer runs.
+    pub(super) fn finish(&mut self) {
+        for orders in [&mut self.narrow, &mut self.wide] {
+            if orders.skip != 0 {
+                orders.skip -= 1;
+            } else if orders.reused {
+                orders.rest = 0;
+                orders.cold_frame = false;
+            } else if orders.missed {
+                if orders.cold_frame {
+                    orders.table.clear();
+                    orders.rest = (orders.rest * 2).clamp(1, 64);
+                    orders.skip = orders.rest;
+                }
+                orders.cold_frame = !orders.cold_frame;
+            }
+            orders.missed = false;
+            orders.reused = false;
+        }
+    }
+
     pub(in crate::d3d9) fn capture(
         &mut self,
         raw: &[u8],
@@ -177,20 +209,33 @@ impl IndexCache {
         if bytes > MAX_ENTRY_BYTES {
             return decode();
         }
-        let table = if width == 2 {
+        let orders = if width == 2 {
             &mut self.narrow
         } else {
             &mut self.wide
         };
+        if orders.skip != 0 {
+            return decode();
+        }
+        let key = xxhash_rust::xxh3::xxh3_128(raw);
+        let table = &mut orders.table;
         if let Some(hit) = table
-            .get_current(raw)
-            .cloned()
-            .or_else(|| table.promote(raw).cloned())
+            .get_current(&key)
+            .filter(|(saved, _)| saved.as_ref() == raw)
+            .map(|(_, indices)| indices.clone())
+            .or_else(|| {
+                table
+                    .promote(&key)
+                    .filter(|(saved, _)| saved.as_ref() == raw)
+                    .map(|(_, indices)| indices.clone())
+            })
         {
+            orders.reused = true;
             return hit;
         }
+        orders.missed = true;
         let indices = decode();
-        table.insert(raw.into(), indices.clone(), bytes);
+        table.insert(key, (raw.into(), indices.clone()), bytes);
         indices
     }
 }
@@ -623,6 +668,35 @@ pub(super) fn materialize(draw: &mut fixed::Draw, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: GFX-REC-1
+    #[test]
+    fn changing_index_orders_rest_and_recover_cross_frame_hits() {
+        let mut cache = IndexCache::default();
+        let capture = |cache: &mut IndexCache, value: u16| {
+            cache.capture(&value.to_le_bytes(), 2, || {
+                buffers::Indices::new([u32::from(value)].into_iter())
+            })
+        };
+        for i in 0..2 {
+            capture(&mut cache, i);
+            cache.finish();
+        }
+        assert_eq!(cache.narrow.skip, 1);
+        capture(&mut cache, 3);
+        assert!(cache.narrow.table.states.is_empty());
+        cache.finish();
+        capture(&mut cache, 4);
+        cache.finish();
+        assert_eq!(
+            cache
+                .capture(&4u16.to_le_bytes(), 2, || unreachable!())
+                .first,
+            4
+        );
+        cache.finish();
+        assert_eq!(cache.narrow.rest, 0);
+    }
 
     fn lookup<'a, K: Eq + Hash, V>(
         cache: &'a mut GenerationalCache<K, V>,

@@ -1550,6 +1550,7 @@ fn finish(
     f.verify_image = None;
     f.last_copy = copy;
     f.reuse.finish();
+    env.ext.get_mut::<State>().indices.finish();
 }
 fn verify_pixels(
     env: &mut Env<'_>,

@@ -728,6 +728,7 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     }
 
     if let Payload::Device(device) = destroyed.value {
+        env.ext.get_mut::<State>().indices = recording::IndexCache::default();
         {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();
             shared.remove_device(device.pointer);
@@ -1694,6 +1695,7 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         d.needs_reset = false;
         d.gpu_lost = false;
         d.frame = recording::Recording::default();
+        env.ext.get_mut::<State>().indices = recording::IndexCache::default();
         if extended {
             let mut hot = d.hot.borrow_mut();
             hot.target_version += 1;
