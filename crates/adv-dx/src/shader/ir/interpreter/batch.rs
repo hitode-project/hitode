@@ -54,6 +54,7 @@ pub struct Batch {
     slots: usize,
     inputs: Vec<(u32, usize)>,
     input_mask: u32,
+    input_slots_mask: u64,
     outputs: Vec<(u32, usize)>,
 }
 
@@ -102,25 +103,22 @@ impl Prepared {
         let input_mask = reads
             .iter()
             .fold(0, |mask, &(n, _)| mask | 1u32.checked_shl(n).unwrap_or(0));
+        let input_slots_mask =
+            reads.iter().fold(
+                0u64,
+                |mask, &(_, s)| {
+                    if s < 64 { mask | (1u64 << s) } else { mask }
+                },
+            );
         Some(Batch {
             steps,
             slots: slots.len(),
             inputs: reads,
             input_mask,
+            input_slots_mask,
             outputs: writes,
         })
     }
-}
-
-/// `f` for every invocation of up to three lanes.
-fn each(a: &Lane, b: &Lane, c: &Lane, f: impl Fn(u32, u32, u32) -> u32) -> Lane {
-    std::array::from_fn(|n| f(a[n], b[n], c[n]))
-}
-
-fn float(a: &Lane, b: &Lane, c: &Lane, f: impl Fn(f32, f32, f32) -> f32) -> Lane {
-    each(a, b, c, |a, b, c| {
-        f(f32::from_bits(a), f32::from_bits(b), f32::from_bits(c)).to_bits()
-    })
 }
 
 impl Batch {
@@ -217,8 +215,20 @@ impl Batch {
         input: impl Fn(usize, u32) -> Vector,
     ) {
         assert!(count <= WIDTH);
-        slots.clear();
-        slots.resize(self.slots, [[0; WIDTH]; 4]);
+        if count == 0 {
+            return;
+        }
+        if slots.len() < self.slots {
+            slots.resize(self.slots, [[0; WIDTH]; 4]);
+        }
+        for (s, slot) in slots[..self.slots].iter_mut().enumerate() {
+            if s < 64 && (self.input_slots_mask & (1u64 << s)) != 0 {
+                continue;
+            }
+            for lane in slot.iter_mut() {
+                lane[..count].fill(0);
+            }
+        }
         for &(register, index) in &self.inputs {
             let slot = &mut slots[index];
             for n in 0..count {
@@ -229,7 +239,7 @@ impl Batch {
             }
         }
         for step in &self.steps {
-            step.run(constants, slots);
+            step.run(constants, slots, count);
         }
     }
 
@@ -248,79 +258,215 @@ impl Batch {
 }
 
 impl Step {
-    fn run(&self, constants: &impl ConstantBuffers, slots: &mut Slots) {
+    fn run(&self, constants: &impl ConstantBuffers, slots: &mut Slots, count: usize) {
         use Opcode::*;
-        // Scalar writes only need the selected swizzle of each source. Read
-        // them all before writing, since the destination can alias an input.
         if let [write] = self.writes.as_slice()
-            && let Some(slot) = write.slot
-            && write.mask.is_power_of_two()
-            && matches!(self.operation.opcode, Mov | Add | Mul | Mad)
+            && matches!(
+                self.operation.opcode,
+                Mov | Movc | Add | Mul | Mad | Dp2 | Dp3 | Dp4 | Rcp | Rsq | Min | Max
+            )
         {
-            let k = write.mask.trailing_zeros() as usize;
-            let lane = |i: usize| self.reads[i].lane(constants, slots, k);
-            let a = lane(0);
-            let result = match self.operation.opcode {
-                Mov => a,
-                Add => float(&a, &lane(1), &a, |x, y, _| x + y),
-                Mul => float(&a, &lane(1), &a, |x, y, _| x * y),
-                Mad => float(&a, &lane(1), &lane(2), |x, y, z| x * y + z),
-                _ => unreachable!(),
+            let Some(dst_slot) = write.slot else {
+                return;
             };
-            slots[slot][k] = write.finish(result);
-            return;
-        }
-        let mut arguments: SmallVec<[Slot; 3]> = SmallVec::new();
-        for read in &self.reads {
-            arguments.push(read.load(constants, slots));
-        }
-        let zero = [[0; WIDTH]; 4];
-        let argument = |n: usize| arguments.get(n).unwrap_or(&zero);
-        let (a, b, c) = (argument(0), argument(1), argument(2));
-        let floats = |f: fn(f32, f32, f32) -> f32| -> Slot {
-            std::array::from_fn(|k| float(&a[k], &b[k], &c[k], f))
-        };
-        let mut results = [zero; 2];
-        results[0] = match self.operation.opcode {
-            Mov => *a,
-            Movc => std::array::from_fn(|k| {
-                each(&a[k], &b[k], &c[k], |a, b, c| if a == 0 { c } else { b })
-            }),
-            Add => std::array::from_fn(|k| float(&a[k], &b[k], &c[k], |x, y, _| x + y)),
-            Mul => std::array::from_fn(|k| float(&a[k], &b[k], &c[k], |x, y, _| x * y)),
-            Mad => std::array::from_fn(|k| float(&a[k], &b[k], &c[k], |x, y, z| x * y + z)),
-            Dp2 | Dp3 | Dp4 => {
-                let count = match self.operation.opcode {
-                    Dp2 => 2,
-                    Dp3 => 3,
-                    _ => 4,
-                };
-                // The scalar sum adds the first product last.
-                let mut rest = float(&a[1], &b[1], &b[1], |x, y, _| x * y);
-                for k in 2..count {
-                    rest = float(&a[k], &b[k], &rest, |x, y, sum| sum + x * y);
-                }
-                [float(&a[0], &b[0], &rest, |x, y, sum| x * y + sum); 4]
+            let mask = write.mask;
+            if mask == 0 {
+                return;
             }
-            Rcp => floats(|x, _, _| 1.0 / x),
-            Rsq => floats(|x, _, _| 1.0 / x.sqrt()),
-            Min => floats(|x, y, _| x.min(y)),
-            Max => floats(|x, y, _| x.max(y)),
-            _ => {
-                for n in 0..WIDTH {
-                    let scalar: SmallVec<[Vector; 6]> =
-                        arguments.iter().map(|v| v.map(|lane| lane[n])).collect();
-                    let values =
-                        evaluate(&self.operation, &scalar).expect("the opcode was accepted");
-                    for (result, value) in results.iter_mut().zip(values) {
-                        for (lane, value) in result.iter_mut().zip(value) {
-                            lane[n] = value;
+            match self.operation.opcode {
+                Dp2 | Dp3 | Dp4 => {
+                    let terms = match self.operation.opcode {
+                        Dp2 => 2,
+                        Dp3 => 3,
+                        _ => 4,
+                    };
+                    let mut out = [0u32; WIDTH];
+                    if let (Source::Slot(src_slot), false, Modifier::None, Some(b)) = (
+                        self.reads[0].source,
+                        self.reads[0].flush,
+                        self.reads[0].modifier,
+                        self.reads[1].uniform_vector(constants),
+                    ) {
+                        let swz = self.reads[0].swizzle;
+                        let s = &slots[src_slot];
+                        let a0 = &s[swz[0] as usize][..count];
+                        let a1 = &s[swz[1] as usize][..count];
+                        let b0 = f32::from_bits(b[0]);
+                        let b1 = f32::from_bits(b[1]);
+                        match terms {
+                            2 => {
+                                for ((dst, &x0), &x1) in out[..count].iter_mut().zip(a0).zip(a1) {
+                                    let rest = f32::from_bits(x1) * b1;
+                                    *dst = (f32::from_bits(x0) * b0 + rest).to_bits();
+                                }
+                            }
+                            3 => {
+                                let a2 = &s[swz[2] as usize][..count];
+                                let b2 = f32::from_bits(b[2]);
+                                for (((dst, &x0), &x1), &x2) in
+                                    out[..count].iter_mut().zip(a0).zip(a1).zip(a2)
+                                {
+                                    let rest = f32::from_bits(x1) * b1 + f32::from_bits(x2) * b2;
+                                    *dst = (f32::from_bits(x0) * b0 + rest).to_bits();
+                                }
+                            }
+                            _ => {
+                                let a2 = &s[swz[2] as usize][..count];
+                                let a3 = &s[swz[3] as usize][..count];
+                                let b2 = f32::from_bits(b[2]);
+                                let b3 = f32::from_bits(b[3]);
+                                for ((((dst, &x0), &x1), &x2), &x3) in
+                                    out[..count].iter_mut().zip(a0).zip(a1).zip(a2).zip(a3)
+                                {
+                                    let rest = (f32::from_bits(x1) * b1 + f32::from_bits(x2) * b2)
+                                        + f32::from_bits(x3) * b3;
+                                    *dst = (f32::from_bits(x0) * b0 + rest).to_bits();
+                                }
+                            }
+                        }
+                    } else {
+                        let mut sa = [[0u32; WIDTH]; 4];
+                        let mut sb = [[0u32; WIDTH]; 4];
+                        let [sa0, sa1, sa2, sa3] = &mut sa;
+                        let [sb0, sb1, sb2, sb3] = &mut sb;
+                        let a0 = self.reads[0].slice(constants, slots, 0, count, sa0);
+                        let a1 = self.reads[0].slice(constants, slots, 1, count, sa1);
+                        let b0 = self.reads[1].slice(constants, slots, 0, count, sb0);
+                        let b1 = self.reads[1].slice(constants, slots, 1, count, sb1);
+                        for ((dst, &x1), &y1) in out[..count].iter_mut().zip(a1).zip(b1) {
+                            *dst = (f32::from_bits(x1) * f32::from_bits(y1)).to_bits();
+                        }
+                        if terms >= 3 {
+                            let a2 = self.reads[0].slice(constants, slots, 2, count, sa2);
+                            let b2 = self.reads[1].slice(constants, slots, 2, count, sb2);
+                            for ((dst, &x2), &y2) in out[..count].iter_mut().zip(a2).zip(b2) {
+                                *dst = (f32::from_bits(*dst)
+                                    + f32::from_bits(x2) * f32::from_bits(y2))
+                                .to_bits();
+                            }
+                        }
+                        if terms == 4 {
+                            let a3 = self.reads[0].slice(constants, slots, 3, count, sa3);
+                            let b3 = self.reads[1].slice(constants, slots, 3, count, sb3);
+                            for ((dst, &x3), &y3) in out[..count].iter_mut().zip(a3).zip(b3) {
+                                *dst = (f32::from_bits(*dst)
+                                    + f32::from_bits(x3) * f32::from_bits(y3))
+                                .to_bits();
+                            }
+                        }
+                        for ((dst, &x0), &y0) in out[..count].iter_mut().zip(a0).zip(b0) {
+                            *dst = (f32::from_bits(x0) * f32::from_bits(y0) + f32::from_bits(*dst))
+                                .to_bits();
+                        }
+                    }
+                    write.finish_slice(&mut out[..count]);
+                    for (k, lane) in slots[dst_slot].iter_mut().enumerate() {
+                        if mask & (1 << k) != 0 {
+                            lane[..count].copy_from_slice(&out[..count]);
                         }
                     }
                 }
-                results[0]
+                op => {
+                    let mut out_lanes = [[0u32; WIDTH]; 4];
+                    let mut s0 = [0u32; WIDTH];
+                    let mut s1 = [0u32; WIDTH];
+                    let mut s2 = [0u32; WIDTH];
+                    for (k, out) in out_lanes.iter_mut().enumerate() {
+                        if mask & (1 << k) == 0 {
+                            continue;
+                        }
+                        let dst = &mut out[..count];
+                        let a = self.reads[0].slice(constants, slots, k, count, &mut s0);
+                        match op {
+                            Mov => dst.copy_from_slice(a),
+                            Movc => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                let c = self.reads[2].slice(constants, slots, k, count, &mut s2);
+                                for (((d, &x), &y), &z) in dst.iter_mut().zip(a).zip(b).zip(c) {
+                                    *d = if x == 0 { z } else { y };
+                                }
+                            }
+                            Add => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                                    *d = (f32::from_bits(x) + f32::from_bits(y)).to_bits();
+                                }
+                            }
+                            Mul => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                                    *d = (f32::from_bits(x) * f32::from_bits(y)).to_bits();
+                                }
+                            }
+                            Mad => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                let c = self.reads[2].slice(constants, slots, k, count, &mut s2);
+                                for (((d, &x), &y), &z) in dst.iter_mut().zip(a).zip(b).zip(c) {
+                                    *d = (f32::from_bits(x) * f32::from_bits(y)
+                                        + f32::from_bits(z))
+                                    .to_bits();
+                                }
+                            }
+                            Rcp => {
+                                for (d, &x) in dst.iter_mut().zip(a) {
+                                    *d = (1.0 / f32::from_bits(x)).to_bits();
+                                }
+                            }
+                            Rsq => {
+                                for (d, &x) in dst.iter_mut().zip(a) {
+                                    *d = (1.0 / f32::from_bits(x).sqrt()).to_bits();
+                                }
+                            }
+                            Min => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                                    *d = f32::from_bits(x).min(f32::from_bits(y)).to_bits();
+                                }
+                            }
+                            Max => {
+                                let b = self.reads[1].slice(constants, slots, k, count, &mut s1);
+                                for ((d, &x), &y) in dst.iter_mut().zip(a).zip(b) {
+                                    *d = f32::from_bits(x).max(f32::from_bits(y)).to_bits();
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                        write.finish_slice(dst);
+                    }
+                    for (k, out) in out_lanes.iter().enumerate() {
+                        if mask & (1 << k) != 0 {
+                            slots[dst_slot][k][..count].copy_from_slice(&out[..count]);
+                        }
+                    }
+                }
             }
+            return;
+        }
+        let zero = [[0; WIDTH]; 4];
+        let mut fixed_args = [zero; 3];
+        let mut extra_args: SmallVec<[Slot; 6]> = SmallVec::new();
+        let arguments: &[Slot] = if self.reads.len() <= 3 {
+            for (dst, read) in fixed_args.iter_mut().zip(&self.reads) {
+                *dst = read.load(constants, slots, count);
+            }
+            &fixed_args[..self.reads.len()]
+        } else {
+            for read in &self.reads {
+                extra_args.push(read.load(constants, slots, count));
+            }
+            &extra_args
         };
+        let mut results = [zero; 2];
+        for n in 0..count {
+            let scalar: SmallVec<[Vector; 6]> =
+                arguments.iter().map(|v| v.map(|lane| lane[n])).collect();
+            let values = evaluate(&self.operation, &scalar).expect("the opcode was accepted");
+            for (result, value) in results.iter_mut().zip(values) {
+                for (lane, value) in result.iter_mut().zip(value) {
+                    lane[n] = value;
+                }
+            }
+        }
         for (write, result) in self.writes.iter().zip(&mut results) {
             let Some(slot) = write.slot else {
                 continue;
@@ -329,51 +475,114 @@ impl Step {
                 if write.mask & 1 << k == 0 {
                     continue;
                 }
-                slots[slot][k] = write.finish(*lane);
+                write.finish_slice(&mut lane[..count]);
+                slots[slot][k][..count].copy_from_slice(&lane[..count]);
             }
         }
     }
 }
 
 impl Write {
-    fn finish(&self, mut lane: Lane) -> Lane {
+    #[inline(always)]
+    fn finish_slice(&self, slice: &mut [u32]) {
         if self.flush {
-            lane = lane.map(flush);
+            for v in slice.iter_mut() {
+                *v = flush(*v);
+            }
         }
         if self.saturate {
-            lane = lane.map(saturate);
+            for v in slice.iter_mut() {
+                *v = saturate(*v);
+            }
         }
-        lane
     }
 }
 
 impl Read {
-    fn lane(&self, constants: &impl ConstantBuffers, slots: &Slots, k: usize) -> Lane {
-        let component = self.swizzle[k] as usize;
-        let mut lane = match self.source {
-            Source::Slot(slot) => slots[slot][component],
-            Source::Row(slot, row) => [constants.row(slot, row)[component]; WIDTH],
-            Source::Immediate(value) => [value[component]; WIDTH],
+    #[inline(always)]
+    fn uniform_vector(&self, constants: &impl ConstantBuffers) -> Option<Vector> {
+        let raw = match self.source {
+            Source::Slot(_) => return None,
+            Source::Row(slot, row) => constants.row(slot, row),
+            Source::Immediate(raw) => raw,
         };
-        if self.flush {
-            lane = lane.map(flush);
-        }
-        if self.modifier != Modifier::None {
-            lane = lane.map(|v| modify(v, self.modifier, self.ty, false));
-        }
-        lane
+        Some(self.swizzle.map(|k| {
+            let mut v = raw[k as usize];
+            if self.flush {
+                v = flush(v);
+            }
+            if self.modifier != Modifier::None {
+                v = modify(v, self.modifier, self.ty, false);
+            }
+            v
+        }))
     }
 
-    fn load(&self, constants: &impl ConstantBuffers, slots: &Slots) -> Slot {
-        let vector = match self.source {
-            Source::Slot(_) => return std::array::from_fn(|k| self.lane(constants, slots, k)),
-            Source::Row(slot, row) => constants.row(slot, row),
-            Source::Immediate(value) => value,
-        };
-        self.swizzle.map(|k| {
-            let value = vector[k as usize];
-            let value = if self.flush { flush(value) } else { value };
-            [modify(value, self.modifier, self.ty, false); WIDTH]
+    #[inline(always)]
+    fn slice<'a>(
+        &self,
+        constants: &impl ConstantBuffers,
+        slots: &'a Slots,
+        k: usize,
+        count: usize,
+        scratch: &'a mut Lane,
+    ) -> &'a [u32] {
+        let component = self.swizzle[k] as usize;
+        if let Source::Slot(slot) = self.source
+            && !self.flush
+            && self.modifier == Modifier::None
+        {
+            return &slots[slot][component][..count];
+        }
+        let dst = &mut scratch[..count];
+        match self.source {
+            Source::Slot(slot) => {
+                dst.copy_from_slice(&slots[slot][component][..count]);
+                if self.flush {
+                    for v in dst.iter_mut() {
+                        *v = flush(*v);
+                    }
+                }
+                if self.modifier != Modifier::None {
+                    for v in dst.iter_mut() {
+                        *v = modify(*v, self.modifier, self.ty, false);
+                    }
+                }
+            }
+            Source::Row(slot, row) => {
+                let mut v = constants.row(slot, row)[component];
+                if self.flush {
+                    v = flush(v);
+                }
+                if self.modifier != Modifier::None {
+                    v = modify(v, self.modifier, self.ty, false);
+                }
+                dst.fill(v);
+            }
+            Source::Immediate(value) => {
+                let mut v = value[component];
+                if self.flush {
+                    v = flush(v);
+                }
+                if self.modifier != Modifier::None {
+                    v = modify(v, self.modifier, self.ty, false);
+                }
+                dst.fill(v);
+            }
+        }
+        dst
+    }
+
+    #[inline]
+    fn load(&self, constants: &impl ConstantBuffers, slots: &Slots, count: usize) -> Slot {
+        if let Some(vector) = self.uniform_vector(constants) {
+            return vector.map(|v| [v; WIDTH]);
+        }
+        std::array::from_fn(|k| {
+            let mut scratch = [0; WIDTH];
+            let mut lane = [0; WIDTH];
+            lane[..count].copy_from_slice(self.slice(constants, slots, k, count, &mut scratch));
+            lane
         })
     }
 }
