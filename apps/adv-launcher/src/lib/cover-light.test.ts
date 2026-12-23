@@ -1,22 +1,42 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverBox } from "./cover-light.ts";
+import { coverBox, shelfHeight } from "./cover-light.ts";
 
-test("a cover keeps its shape and stays on the stage", () => {
-  for (const [w, h] of [[1280, 720], [2560, 1080], [1024, 768], [3840, 2160]] as const) {
-    for (const ratio of [.5, 5 / 7, 1, 1.2, 1.41, 1.78, 2.4]) {
-      const box = coverBox(w, h, ratio);
-      assert.ok(Math.abs(box.width / box.height - ratio) < 1e-6);
-      assert.ok(box.y >= -1e-6 && box.y + box.height <= h + 1e-6, `${w}x${h} ${ratio}`);
-      assert.ok(box.x >= w * .35 && box.x + box.width <= w + 1e-6, `${w}x${h} ${ratio}: room for the words`);
-      assert.equal(box.melts, ratio > 1.2);
-    }
+const screens = [
+  [1920, 1080], [3440, 1440], [5120, 1440], // monitors and televisions
+  [1470, 923], [1728, 1084], // MacBooks
+  [1180, 820], [1366, 1024], [1133, 744], // iPads
+  [1280, 800], [1200, 800], [960, 600], [860, 560], // Android tablets, small windows
+] as const;
+const ratios = [.5, 5 / 7, 1, 1.2, 1.34, 1.42, 1.78, 2.4];
+
+test("a cover keeps its shape, and leaves room for the words and the row", () => {
+  for (const [w, h] of screens) for (const ratio of ratios) {
+    const box = coverBox(w, h, ratio), at = `${w}x${h} ${ratio}`;
+    assert.ok(Math.abs(box.width / box.height - ratio) < 1e-6, at);
+    assert.ok(box.x + box.width <= w + 1e-6 && box.words >= Math.min(399, w * .37), at);
+    assert.ok(box.y >= 0 && box.y + box.height <= h - shelfHeight(w, h) * .84 + 1e-6, at);
+    assert.equal(box.melts, ratio > 1.2);
   }
 });
 
+test("upright, the cover stands above the words", () => {
+  for (const [w, h] of [[820, 1180], [1024, 1366], [744, 1133], [800, 1280], [700, 1000]] as const) for (const ratio of ratios) {
+    const box = coverBox(w, h, ratio);
+    assert.ok(Math.abs(box.width / box.height - ratio) < 1e-6);
+    assert.ok(box.x >= -1e-6 && box.x + box.width <= w + 1e-6);
+    assert.ok(box.y + box.height <= h - shelfHeight(w, h) - 400 + 1e-6, `${w}x${h} ${ratio}`);
+  }
+});
+
+test("the row of covers depends on the window alone", () => {
+  assert.equal(shelfHeight(3440, 1440), 0);
+  assert.equal(shelfHeight(2000, 1000), 0);
+  assert.ok(shelfHeight(1920, 1080) > 0 && shelfHeight(820, 1180) > 0);
+});
+
 test("a small picture is not blown up", () => {
-  const box = coverBox(1920, 1080, 5 / 7, 256);
-  assert.equal(box.width, 384);
-  assert.ok(Math.abs(box.y * 2 + box.height - 1080) < 1e-6);
+  assert.equal(coverBox(1920, 1080, 5 / 7, 256).width, 384);
+  assert.equal(coverBox(1920, 1080, 1.5, 400).width, 800);
   assert.equal(coverBox(1920, 1080, 1.5).y, 0);
 });

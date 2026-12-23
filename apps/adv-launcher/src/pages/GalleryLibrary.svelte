@@ -501,8 +501,9 @@
     --surface: #ffffff24;
     --surface-fg: #f1f4fa;
   }
-  /* The large cover of Immersive reaches the top right corner. */
-  @media (min-width: 1000px) and (min-height: 600px) and (min-aspect-ratio: 13/10) {
+  /* The cover of Immersive has the right side, in large windows up to the
+     corner. Only where it stacks on a phone are the tools at the right. */
+  @media (min-width: 621px), (orientation: landscape) {
     .showcase header { justify-content: flex-start; }
     .showcase .tools { margin-left: 0; }
   }

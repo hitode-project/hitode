@@ -12,7 +12,7 @@
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
   import { imagePalette, nightColor, paletteFieldSurface } from "../lib/cover-hue";
-  import { BLEED, coverBox, paintLight, type Light } from "../lib/cover-light";
+  import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { locale, t } from "../lib/i18n.svelte";
@@ -144,7 +144,7 @@
   });
   // Large windows give the cover the height of the screen. The header in
   // GalleryLibrary makes room for it under the same condition.
-  const large = new MediaQuery("(min-width: 1000px) and (min-height: 600px) and (min-aspect-ratio: 13/10)");
+  const large = new MediaQuery("(min-width: 860px) and (min-height: 560px), (min-width: 621px) and (min-height: 960px) and (max-aspect-ratio: 5/6)");
   let width = $state(0), height = $state(0);
   const stage = $derived({ width, height });
   const box = $derived.by(() => {
@@ -152,6 +152,9 @@
     const ratio = image ? image.naturalWidth / image.naturalHeight : (ratios.get(game.id) ?? 5 / 7);
     return coverBox(stage.width, stage.height, ratio, image?.naturalWidth);
   });
+  // The row of covers runs along the whole window, below every cover alike.
+  const shelved = $derived(large.current && shelfHeight(stage.width, stage.height) > 0);
+  let shelfWidth = $state(0);
   const light = $derived<Light | null>(
     large.current && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
       ? { stage, box, colors: palette.glow(dark), image: painted.image }
@@ -272,9 +275,10 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts}
+<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)}
   bind:clientWidth={width} bind:clientHeight={height}
-  style:--from={large.current ? box.x + "px" : undefined} style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
+  style:--from={large.current ? box.words + "px" : undefined}
+  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
       <div class="wash" class:solid={background === "solid"} out:fade={{ duration: washDuration, easing: cubicInOut }}>
@@ -352,7 +356,7 @@
       </div>
     </div>
   </main>
-  <div class="strip" bind:this={strip}>
+  <div class="strip" bind:this={strip} bind:offsetWidth={shelfWidth}>
     {#each items as item, i (item.id)}
       <button
         aria-pressed={item.id === game.id}
@@ -553,7 +557,7 @@
     flex: 1;
     min-height: 0;
     display: grid;
-    grid-template-columns: 56% 44%;
+    grid-template-columns: 44% 56%;
     padding: calc(var(--safe-top) + clamp(66px, 10vh, 94px)) 4% 2vh;
     align-items: center;
     touch-action: pan-y;
@@ -566,6 +570,8 @@
     height: 100%;
     min-height: 0;
     margin: 0 12%;
+    /* The cover stands at the right in every width, the words at the left. */
+    order: 1;
   }
   .art {
     position: absolute;
@@ -762,6 +768,13 @@
     mask-image: linear-gradient(to right, transparent 1%, #000 16%), linear-gradient(#000 90%, transparent 99.5%);
     mask-composite: intersect;
   }
+  .shelved.melts .art :global(.cv.hero) {
+    mask-image: linear-gradient(to right, transparent 1%, #0003 6%, #000c 13%, #000 19%), linear-gradient(#000 86%, transparent 99.5%);
+  }
+  /* As wide as the screen, it only goes over into the words below. */
+  .upright.melts .art :global(.cv.hero) {
+    mask-image: linear-gradient(#000 80%, transparent 99.5%);
+  }
   .large .copy {
     container-type: inline-size;
     position: relative;
@@ -785,6 +798,10 @@
   .large strong {
     text-wrap: balance;
     font-size: clamp(32px, min(4.2vw, 7.6vh), 84px);
+  }
+  .upright strong {
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
   }
   .large .copy :global(.game-actions.immersive) {
     flex-direction: row;
@@ -824,23 +841,28 @@
   }
   .large .strip {
     box-sizing: border-box;
-    width: calc(var(--from) - 124px);
+    width: calc(var(--shelf) - 124px);
     height: clamp(96px, 16vh, 170px);
     margin-bottom: clamp(8px, 2.6vh, 30px);
     padding: 0 40px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
     background: none;
     mask-image: linear-gradient(to right, transparent, #000 calc(var(--edge) * .8), #000 calc(100% - 56px), transparent);
   }
+  .shelved .strip {
+    width: max-content;
+    max-width: calc(100% - 124px - var(--safe-right));
+    padding-right: 58px;
+  }
   .large .prev,
   .large .next {
     pointer-events: auto;
     top: auto;
     left: auto;
-    right: calc(100% - var(--from) + 26px);
+    right: calc(100% - var(--shelf) + 26px);
     bottom: calc(clamp(96px, 16vh, 170px) / 2 + clamp(8px, 2.6vh, 30px) - 22px);
   }
   .large .prev {
-    right: calc(100% - var(--from) + 78px);
+    right: calc(100% - var(--shelf) + 78px);
   }
   .melts .copy :global(.immersive > .saves) {
     width: clamp(46px, 6.4vh, 58px);
@@ -850,6 +872,11 @@
     display: none;
   }
   @container (max-width: 540px) {
+    .large .copy :global(.immersive > .primary) {
+      padding: 0 22px;
+      font-size: 16px;
+      gap: 8px;
+    }
     .large .copy :global(.immersive > .saves) {
       width: clamp(46px, 6.4vh, 58px);
       padding: 0;
@@ -861,7 +888,7 @@
   @media (max-height: 610px), (max-width: 740px) {
     .stage {
       padding: calc(var(--safe-top) + 58px) 3% 6px;
-      grid-template-columns: 49% 51%;
+      grid-template-columns: 51% 49%;
     }
     .copy :global(.game-actions.immersive) {
       flex-direction: row;
@@ -915,6 +942,9 @@
       grid-template-rows: minmax(0, 1fr) auto;
       gap: 14px;
       padding: calc(var(--safe-top) + 72px) 5% 10px;
+    }
+    .artbox {
+      order: 0;
     }
     .copy {
       max-height: 32vh;
