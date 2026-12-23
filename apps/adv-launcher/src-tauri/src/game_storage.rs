@@ -1036,8 +1036,12 @@ pub(crate) async fn export_game_copy(app: AppHandle, id: String) -> Reply<Option
     let root = imports(&app).map_err(error)?;
     let source = checked_copy(&root, &id).map_err(error)?;
     #[cfg(not(windows))]
-    if !crate::network::complete(&app, &id)? {
-        return Err("network_incomplete".into());
+    {
+        let data_dir = root.parent().unwrap().to_owned();
+        let whole = move || crate::network::complete(&data_dir, &id).map_err(io::Error::other);
+        if !worker(whole).await? {
+            return Err("network_incomplete".into());
+        }
     }
     let source = export_source(&source).map_err(error)?;
     let name = source.file_name().unwrap().to_string_lossy().into_owned();

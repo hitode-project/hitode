@@ -28,16 +28,16 @@
 
 {#if network.games.length}
   <section>
-    <h3>{t("网络游戏")}</h3>
+    <h3>{t("网络存储")}</h3>
     {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
     <label class="row">
-      <span>{t("占用上限")}<span class="sub">{t("所有网络游戏共用，全部下载的游戏不计入。")}</span></span>
+      <span>{t("占用上限")}</span>
       <select disabled={busy} value={network.limit} onchange={(event) => void set(Number(event.currentTarget.value), network.clearAfterPlay)}>
         {#each LIMITS as limit (limit)}<option value={limit}>{storageSize(limit)}</option>{/each}
       </select>
     </label>
     <div class="row">
-      <span>{t("退出游戏后清空")}<span class="sub">{t("下次玩要重新下载。")}</span></span>
+      <span>{t("退出游戏后清空")}</span>
       <SettingsSwitch touch={device.touch} label={t("退出游戏后清空")} checked={network.clearAfterPlay} onchange={(on) => void set(network.limit, on)} />
     </div>
   </section>
@@ -46,7 +46,7 @@
 <style>
   section { margin: 18px 0; }
   h3 { margin: 0 0 4px; font-size: 14px; }
+  .destructive { color: var(--danger); }
   .row { min-height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
-  .sub { display: block; font-size: 12.5px; color: var(--fg3); }
   select { height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 14px; }
 </style>

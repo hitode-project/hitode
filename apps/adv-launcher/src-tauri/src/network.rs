@@ -15,7 +15,7 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager};
@@ -52,8 +52,12 @@ pub struct Listed {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// The server refused the account, or the address is not acceptable.
+    /// The server refused the account.
     Denied(String),
+    /// The address is not one of a server.
+    Address(String),
+    /// The address needs the player's consent to an unencrypted connection.
+    Insecure,
     Missing,
     /// The file is not the listed version.
     Changed,
@@ -69,6 +73,8 @@ impl Failure {
     fn code(&self) -> &'static str {
         match self {
             Self::Denied(_) => "network_denied",
+            Self::Address(_) => "network_address",
+            Self::Insecure => "network_insecure",
             Self::Missing => "network_missing",
             Self::Changed => "network_changed",
             Self::Unsupported => "network_unsupported",
@@ -118,15 +124,26 @@ fn join(folder: &str, name: &str) -> String {
     }
 }
 
-/// A game folder on a server.
+/// A game folder on a server. It connects at the first read, so looking at a
+/// game's storage costs no connection. The games of a removed server play from
+/// what is already here.
 struct Folder {
-    remote: Arc<dyn Remote>,
+    home: Home,
+    server: String,
     path: String,
+    remote: OnceLock<Arc<dyn Remote>>,
 }
 
 impl Source for Folder {
     fn read(&self, path: &str, version: &Version, at: u64, bytes: &mut [u8]) -> io::Result<()> {
-        self.remote
+        let remote = match self.remote.get() {
+            Some(remote) => remote,
+            None => {
+                let remote = self.home.connect(&self.server).map_err(io::Error::other)?;
+                self.remote.get_or_init(|| remote)
+            }
+        };
+        remote
             .read(&join(&self.path, path), version, at, bytes)
             .map_err(|failure| match failure {
                 Failure::Changed | Failure::Missing => io::ErrorKind::InvalidData.into(),
@@ -191,9 +208,17 @@ pub struct Server {
 }
 
 impl Server {
-    /// Where a password goes; a change discards the stored one.
+    /// Where a password goes; it is never used for another place.
     fn identity(&self) -> (Kind, &str, &str) {
         (self.kind, &self.address, &self.username)
+    }
+
+    /// A local folder name for the whole server.
+    fn folder_name(&self) -> String {
+        let last = self.name.trim_end_matches('/').rsplit('/').next();
+        crate::sync_cloud::percent_decode(last.unwrap_or_default())
+            .trim_start_matches('.')
+            .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|', '\0'], "_")
     }
 
     fn connect(&self, password: &str) -> Result<Arc<dyn Remote>, Failure> {
@@ -219,6 +244,30 @@ struct Config {
     /// Frees each game once it ends.
     #[serde(default)]
     clear_after_play: bool,
+}
+
+/// A stored password with the account it was entered for.
+#[derive(Serialize, Deserialize)]
+struct Secret {
+    kind: Kind,
+    address: String,
+    username: String,
+    password: Zeroizing<String>,
+}
+
+impl Secret {
+    fn new(server: &Server, password: Zeroizing<String>) -> Self {
+        Self {
+            kind: server.kind,
+            address: server.address.clone(),
+            username: server.username.clone(),
+            password,
+        }
+    }
+
+    fn is_for(&self, server: &Server) -> bool {
+        (self.kind, &*self.address, &*self.username) == server.identity()
+    }
 }
 
 fn default_limit() -> u64 {
@@ -278,25 +327,23 @@ impl Home {
     fn save_config(&self, config: &Config) -> io::Result<()> {
         crate::sync_cloud::write_private_json(&self.dir().join("config.json"), config)
     }
-    fn passwords(&self) -> io::Result<BTreeMap<String, Zeroizing<String>>> {
-        let stored: Option<BTreeMap<String, String>> = read_json(&self.dir().join("secrets.json"))?;
-        Ok(stored
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, password)| (id, Zeroizing::new(password)))
-            .collect())
+    fn secrets(&self) -> io::Result<BTreeMap<String, Secret>> {
+        Ok(read_json(&self.dir().join("secrets.json"))?.unwrap_or_default())
     }
-    fn save_passwords(&self, passwords: &BTreeMap<String, Zeroizing<String>>) -> io::Result<()> {
-        let plain: BTreeMap<&str, &str> = passwords
-            .iter()
-            .map(|(id, password)| (id.as_str(), password.as_str()))
-            .collect();
+    fn save_secrets(&self, secrets: &BTreeMap<String, Secret>) -> io::Result<()> {
         let path = self.dir().join("secrets.json");
-        crate::sync_cloud::write_private_json(&path, &plain)?;
+        crate::sync_cloud::write_private_json(&path, secrets)?;
         // A backup never holds a password.
         #[cfg(target_os = "ios")]
         crate::game_storage::exclude_from_backup(&self.dir());
         Ok(())
+    }
+    /// The password stored for exactly this server and account.
+    fn password(&self, server: &Server) -> io::Result<Option<Zeroizing<String>>> {
+        let secret = self.secrets()?.remove(&server.id);
+        Ok(secret
+            .filter(|secret| secret.is_for(server))
+            .map(|secret| secret.password))
     }
     fn origin(&self, id: &str) -> io::Result<Option<Origin>> {
         read_json(&self.dir().join(id).join("origin.json"))
@@ -311,9 +358,8 @@ impl Home {
             .iter()
             .find(|known| known.id == server)
             .ok_or("network_no_server")?;
-        let passwords = self.passwords().map_err(|e| e.to_string())?;
-        let password = passwords.get(&server.id).map_or("", |p| p.as_str());
-        Ok(server.connect(password)?)
+        let password = self.password(server).map_err(|e| e.to_string())?;
+        Ok(server.connect(password.as_deref().map_or("", |p| p.as_str()))?)
     }
     /// Ids of network games, the one played longest ago first.
     fn games(&self) -> io::Result<Vec<(String, Origin)>> {
@@ -338,21 +384,14 @@ impl Home {
     }
 }
 
-/// A server that was removed; its games play from what is already here.
-struct Gone(String);
-
-impl Source for Gone {
-    fn read(&self, _: &str, _: &Version, _: u64, _: &mut [u8]) -> io::Result<()> {
-        Err(io::Error::other(self.0.clone()))
-    }
-}
-
 #[derive(Default)]
 pub struct Network {
     /// A manifest has one owner at a time.
     stores: Mutex<HashMap<String, Weak<Store>>>,
     playing: Mutex<Option<(String, Weak<Store>)>>,
     cancelled: Mutex<Option<Arc<AtomicBool>>>,
+    /// Held while servers and settings are read, changed and written.
+    settings: Mutex<()>,
 }
 
 impl Network {
@@ -361,19 +400,34 @@ impl Network {
         if let Some(store) = stores.get(id).and_then(Weak::upgrade) {
             return Ok(store);
         }
-        let source: Box<dyn Source> = match home.connect(&origin.server) {
-            Ok(remote) => Box::new(Folder {
-                remote,
-                path: origin.path.clone(),
-            }),
-            Err(error) => Box::new(Gone(error)),
+        let source = Folder {
+            home: home.clone(),
+            server: origin.server.clone(),
+            path: origin.path.clone(),
+            remote: OnceLock::new(),
         };
         let root = home.imports().join(id).join(&origin.folder);
         let manifest = home.dir().join(id).join("manifest");
-        let store =
-            Arc::new(Store::open(root, manifest, limit, source).map_err(|e| e.to_string())?);
+        let store = Arc::new(
+            Store::open(root, manifest, limit, Box::new(source)).map_err(|e| e.to_string())?,
+        );
         stores.insert(id.into(), Arc::downgrade(&store));
         Ok(store)
+    }
+
+    /// The store of a game that is read while it does not run, within the shared
+    /// limit.
+    fn open_within(&self, home: &Home, id: &str, origin: &Origin) -> Reply<Arc<Store>> {
+        if let Some(store) = self.stores.lock().unwrap().get(id).and_then(Weak::upgrade) {
+            return Ok(store);
+        }
+        let limit = home.config().map_err(|e| e.to_string())?.limit;
+        let limit = self.make_room(home, id, limit)?;
+        self.open(home, id, origin, limit)
+    }
+
+    fn settings(&self) -> MutexGuard<'_, ()> {
+        self.settings.lock().unwrap()
     }
 
     /// The flag that `network_cancel` raises for the work that starts now.
@@ -491,10 +545,10 @@ impl<'a> Reader<'a> {
                 let home = Home(self.data_dir.into());
                 let path = path.canonicalize()?;
                 let Some((id, origin)) = copy_of(&home, &path)? else {
-                    return fs::read(path);
+                    return Err(io::Error::other("network_missing"));
                 };
                 let store = network()
-                    .open(&home, &id, &origin, u64::MAX)
+                    .open_within(&home, &id, &origin)
                     .map_err(io::Error::other)?;
                 self.store.insert(store)
             }
@@ -567,8 +621,8 @@ pub(crate) fn clear_after_play(app: &AppHandle, id: &str) -> Reply<()> {
 }
 
 /// Whether every file of the managed copy `id` is here.
-pub(crate) fn complete(app: &AppHandle, id: &str) -> Reply<bool> {
-    let home = Home::of(app)?;
+pub(crate) fn complete(data_dir: &Path, id: &str) -> Reply<bool> {
+    let home = Home(data_dir.into());
     let Some(origin) = home.origin(id).map_err(|e| e.to_string())? else {
         return Ok(true);
     };
@@ -606,11 +660,13 @@ pub async fn network_servers(app: AppHandle) -> Reply<Servers> {
     blocking(move || {
         let config = home.config().map_err(|e| e.to_string())?;
         Ok(Servers {
-            with_password: home
-                .passwords()
-                .map_err(|e| e.to_string())?
-                .into_keys()
-                .collect(),
+            with_password: {
+                let secrets = home.secrets().map_err(|e| e.to_string())?;
+                let usable =
+                    |server: &&Server| secrets.get(&server.id).is_some_and(|s| s.is_for(server));
+                let known = config.servers.iter().filter(usable);
+                known.map(|server| server.id.clone()).collect()
+            },
             servers: config.servers,
             limit: config.limit,
             clear_after_play: config.clear_after_play,
@@ -619,30 +675,33 @@ pub async fn network_servers(app: AppHandle) -> Reply<Servers> {
     .await
 }
 
-fn save_server(home: &Home, mut server: Server, password: Option<String>) -> io::Result<Server> {
+fn save_server(
+    home: &Home,
+    mut server: Server,
+    password: Option<Zeroizing<String>>,
+) -> io::Result<Server> {
     let mut config = home.config()?;
-    let mut passwords = home.passwords()?;
+    let mut secrets = home.secrets()?;
     server.address = server.address.trim().into();
     if server.name.trim().is_empty() {
         server.name = server.address.clone();
     }
     match config.servers.iter_mut().find(|old| old.id == server.id) {
-        Some(old) => {
-            // A stored password never goes to another address or account.
-            if old.identity() != server.identity() {
-                passwords.remove(&server.id);
-            }
-            *old = server.clone();
-        }
+        Some(old) => *old = server.clone(),
         None => {
             server.id = new_id()?;
             config.servers.push(server.clone());
         }
     }
     if let Some(password) = password {
-        passwords.insert(server.id.clone(), Zeroizing::new(password));
+        secrets.insert(server.id.clone(), Secret::new(&server, password));
     }
-    home.save_passwords(&passwords)?;
+    // A password names its account, so neither order can send it elsewhere.
+    secrets.retain(|id, secret| {
+        let mut servers = config.servers.iter();
+        servers.any(|server| server.id == *id && secret.is_for(server))
+    });
+    home.save_secrets(&secrets)?;
     home.save_config(&config)?;
     Ok(server)
 }
@@ -656,18 +715,17 @@ pub async fn network_save_server(
 ) -> Reply<Server> {
     let home = Home::of(&app)?;
     blocking(move || {
-        let known = home.config().map_err(|e| e.to_string())?;
-        let same = known
-            .servers
-            .iter()
-            .any(|old| old.id == server.id && old.identity() == server.identity());
-        let stored = home.passwords().map_err(|e| e.to_string())?;
-        let used = match (&password, same) {
-            (Some(password), _) => password.as_str(),
-            (None, true) => stored.get(&server.id).map_or("", |p| p.as_str()),
-            (None, false) => "",
+        let password = password.map(Zeroizing::new);
+        let mut server = server;
+        server.address = server.address.trim().into();
+        let stored = match &password {
+            Some(password) => Some(password.clone()),
+            None => home.password(&server).map_err(|e| e.to_string())?,
         };
-        server.connect(used)?.list("")?;
+        server
+            .connect(stored.as_deref().map_or("", |p| p.as_str()))?
+            .list("")?;
+        let _settings = network().settings();
         save_server(&home, server, password).map_err(|e| e.to_string())
     })
     .await
@@ -677,15 +735,16 @@ pub async fn network_save_server(
 pub async fn network_remove_server(app: AppHandle, id: String) -> Reply<()> {
     let home = Home::of(&app)?;
     blocking(move || {
+        let _settings = network().settings();
         // A server added again would be another one to its games.
         let games = home.games().map_err(|e| e.to_string())?;
         if games.iter().any(|(_, origin)| origin.server == id) {
             return Err("network_in_use".into());
         }
         let remove = || -> io::Result<()> {
-            let mut passwords = home.passwords()?;
-            passwords.remove(&id);
-            home.save_passwords(&passwords)?;
+            let mut secrets = home.secrets()?;
+            secrets.remove(&id);
+            home.save_secrets(&secrets)?;
             let mut config = home.config()?;
             config.servers.retain(|server| server.id != id);
             home.save_config(&config)
@@ -749,7 +808,13 @@ fn create(
 ) -> Reply<PathBuf> {
     let text = |error: io::Error| error.to_string();
     let path = path.trim_matches('/');
-    let folder = path.rsplit('/').next().unwrap_or_default().to_owned();
+    let mut folder = path.rsplit('/').next().unwrap_or_default().to_owned();
+    if folder.is_empty() {
+        // The server's address is the game's folder.
+        let config = home.config().map_err(text)?;
+        let known = config.servers.iter().find(|known| known.id == server);
+        folder = known.ok_or("network_no_server")?.folder_name();
+    }
     if folder.is_empty() || folder.starts_with('.') {
         return Err("network_missing".into());
     }
@@ -777,8 +842,10 @@ fn create(
             state.join("manifest"),
             u64::MAX,
             Box::new(Folder {
-                remote,
+                home: home.clone(),
+                server: server.into(),
                 path: path.into(),
+                remote: OnceLock::from(remote),
             }),
         )
         .map_err(text)?;
@@ -857,7 +924,9 @@ pub struct NetworkGame {
     path: String,
     cached: u64,
     total: u64,
-    /// The whole game is here and plays without the server.
+    /// The player asked for the whole game, so nothing of it is freed.
+    kept: bool,
+    /// The whole game is here to stay and plays without the server.
     offline: bool,
 }
 
@@ -886,7 +955,8 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
                 path: origin.path,
                 cached: status.cached,
                 total: status.total,
-                offline: !store.is_empty() && store.has(|_| true),
+                kept: store.kept(),
+                offline: store.kept() && !store.is_empty() && store.has(|_| true),
                 id,
             })
         });
@@ -918,7 +988,8 @@ pub async fn network_free(app: AppHandle, id: String) -> Reply<()> {
     .await
 }
 
-/// Downloads a whole game, which the limit then leaves alone.
+/// Downloads a whole game, which the limit leaves alone until it is freed.
+/// Stopping pauses the download.
 #[tauri::command]
 pub async fn network_download(
     app: AppHandle,
@@ -934,17 +1005,14 @@ pub async fn network_download(
         let store = network().open(&home, &id, &origin, u64::MAX)?;
         let total = store.status().total;
         store
-            .complete(
-                |_| true,
-                |bytes| {
-                    let _ = progress.send(Progress {
-                        files: 0,
-                        bytes,
-                        total,
-                    });
-                    !cancelled.load(Ordering::Acquire)
-                },
-            )
+            .download(|bytes| {
+                let _ = progress.send(Progress {
+                    files: 0,
+                    bytes,
+                    total,
+                });
+                !cancelled.load(Ordering::Acquire)
+            })
             .map_err(code)
     })
     .await
@@ -956,6 +1024,7 @@ pub async fn network_set_limit(app: AppHandle, limit: u64, clear_after_play: boo
     let home = Home::of(&app)?;
     blocking(move || {
         let _files = files;
+        let _settings = network().settings();
         let limit = limit.max(MIN_LIMIT);
         let mut config = home.config().map_err(|e| e.to_string())?;
         config.limit = limit;

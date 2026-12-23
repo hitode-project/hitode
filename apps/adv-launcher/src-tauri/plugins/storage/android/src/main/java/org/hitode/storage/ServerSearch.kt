@@ -51,7 +51,10 @@ internal class ServerSearch(context: Context, private val done: (Map<String, Str
         @Suppress("DEPRECATION")
         manager.resolveService(info, object : NsdManager.ResolveListener {
             override fun onServiceResolved(info: NsdServiceInfo) = next {
-                info.host?.hostAddress?.let { found[info.serviceName] = it }
+                info.host?.hostAddress?.let { host ->
+                    val name = if (':' in host && info.port != SMB_PORT) "[$host]" else host
+                    found[info.serviceName] = if (info.port == SMB_PORT) name else "$name:${info.port}"
+                }
             }
             override fun onResolveFailed(info: NsdServiceInfo, code: Int) = next {}
         })
@@ -67,5 +70,7 @@ internal class ServerSearch(context: Context, private val done: (Map<String, Str
 
     private companion object {
         const val SEARCH_MS = 3000L
+        /** The port that an address without one means. */
+        const val SMB_PORT = 445
     }
 }

@@ -99,7 +99,7 @@ fn webdav_lists_direct_children_with_their_versions() {
         let body = listing.replace("http://nas.example/", &host);
         reply(stream, "207 Multi-Status", "", body.as_bytes());
     });
-    let dav = webdav::WebDav::new(&server.address, "me", "secret", false).unwrap();
+    let dav = webdav::WebDav::new(&server.address, "me", "secret", true).unwrap();
     let children = dav.list("ゲ").unwrap();
     let expected = [
         Listed {
@@ -150,10 +150,8 @@ fn webdav_reads_ranges_and_keeps_the_password_from_other_servers() {
     let changed = dav.read("a.xp3", &version(4000, ""), 0, &mut read);
     assert_eq!(changed, Err(Failure::Changed));
     // Without consent an encrypted server cannot lead to an open one either.
-    let strict = webdav::WebDav::new(&server.address, "me", "secret", false).unwrap();
-    let refused = strict.read("a.xp3", &version(5000, ""), 0, &mut read);
-    assert!(matches!(refused, Err(Failure::Unreachable(_))));
-    assert_eq!(storage.seen.lock().unwrap().len(), 2);
+    let open = reqwest::Url::parse(&storage.address).unwrap();
+    assert!(webdav::may_follow(&open, true) && !webdav::may_follow(&open, false));
 }
 
 // spec: HOST-NET-5
@@ -170,7 +168,7 @@ fn webdav_recognizes_servers_without_ranges_and_other_answers() {
         "/dav/locked" => reply(stream, "401 Unauthorized", "", b""),
         _ => reply(stream, "404 Not Found", "", b""),
     });
-    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
     let mut ten = [0; 10];
     let mut read = |path, tag| dav.read(path, &version(100, tag), 0, &mut ten);
     assert_eq!(read("whole", ""), Err(Failure::Unsupported));
@@ -205,13 +203,13 @@ fn webdav_refuses_what_is_not_a_whole_listing() {
     ];
     for (status, body) in bodies {
         let server = serve(move |_, _, _, stream| reply(stream, status, "", body.as_bytes()));
-        let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+        let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
         assert!(matches!(dav.list(""), Err(Failure::Unreachable(_))));
     }
     // A file of unknown size shows while browsing but cannot be played.
     let listing = whole(&(folder + &entry("/dav/notes", "<resourcetype/>")));
     let server = serve(move |_, _, _, s| reply(s, "207 Multi-Status", "", listing.as_bytes()));
-    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
     assert!(dav.list("").unwrap()[0].unsized_file);
     assert_eq!(walk(&dav, "", |_| true), Err(Failure::Unsupported));
 }
@@ -227,7 +225,7 @@ fn webdav_recognizes_a_change_by_its_time() {
         );
         reply(stream, "206 Partial Content", &headers, &[7; 10]);
     });
-    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
     let read = |modified| {
         let version = Version {
             size: 100,
@@ -344,7 +342,9 @@ impl Remote for Fake {
     fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
         let mut children = BTreeMap::new();
         for (file, size) in &self.0 {
-            let Some(rest) = file.strip_prefix(&format!("{path}/")) else {
+            let below = join(path, "");
+            let below = if below.is_empty() { below } else { below + "/" };
+            let Some(rest) = file.strip_prefix(&below) else {
                 continue;
             };
             let (name, directory) = match rest.split_once('/') {
@@ -450,8 +450,10 @@ fn games_share_one_limit_and_the_oldest_gives_way() {
             home.dir().join(id).join("manifest"),
             u64::MAX,
             Box::new(Folder {
-                remote: Arc::new(Fake(Vec::new())),
+                home: home.clone(),
+                server: origin.server,
                 path: origin.path,
+                remote: OnceLock::from(Arc::new(Fake(Vec::new())) as Arc<dyn Remote>),
             }),
         )
         .unwrap();
@@ -497,18 +499,28 @@ fn a_changed_server_loses_its_stored_password() {
         username: "me".into(),
         allow_http: false,
     };
-    let mut saved = save_server(&home, server, Some("secret".into())).unwrap();
+    let mut saved = save_server(&home, server, Some("secret".to_owned().into())).unwrap();
     assert_eq!(saved.name, saved.address);
-    let passwords = || home.passwords().unwrap();
-    assert_eq!(passwords()[&saved.id].as_str(), "secret");
+    let password = |server: &super::Server| home.password(server).unwrap();
+    let is_secret = |server: &super::Server| password(server).is_some_and(|p| *p == "secret");
+    assert!(is_secret(&saved));
     saved.name = "NAS".into();
     save_server(&home, saved.clone(), None).unwrap();
-    assert_eq!(passwords()[&saved.id].as_str(), "secret");
+    assert!(is_secret(&saved));
     let config = fs::read_to_string(home.dir().join("config.json")).unwrap();
     assert!(!config.contains("secret"));
-    saved.address = "https://other.example/dav".into();
-    save_server(&home, saved, None).unwrap();
-    assert!(passwords().is_empty());
+    let mut other = saved.clone();
+    other.address = "https://other.example/dav".into();
+    // A save that stops halfway pairs neither server with the other's password.
+    let blocked = home.dir().join("config.json.tmp");
+    fs::create_dir(&blocked).unwrap();
+    save_server(&home, other.clone(), Some("new".to_owned().into())).unwrap_err();
+    assert_eq!(home.config().unwrap().servers, [saved.clone()]);
+    assert!(password(&saved).is_none());
+    fs::remove_dir(&blocked).unwrap();
+    save_server(&home, saved.clone(), Some("secret".to_owned().into())).unwrap();
+    save_server(&home, other.clone(), None).unwrap();
+    assert!(password(&other).is_none() && home.secrets().unwrap().is_empty());
     fs::remove_dir_all(&home.0).unwrap();
 }
 
@@ -603,4 +615,84 @@ fn a_real_server_gives_the_same_bytes() {
         assert_eq!(changed, Err(Failure::Changed));
     }
     assert!(files > 0);
+}
+
+// spec: HOST-NET-5
+#[test]
+fn an_unencrypted_address_always_needs_consent() {
+    let server = serve(|_, _, _, stream| reply(stream, "200 OK", "", b"x"));
+    let refused = |address: &str| webdav::WebDav::new(address, "me", "secret", false).err();
+    assert_eq!(refused(&server.address), Some(Failure::Insecure));
+    assert_eq!(refused("http://nas.example/dav"), Some(Failure::Insecure));
+    assert!(matches!(
+        refused("nas.example/dav"),
+        Some(Failure::Address(_))
+    ));
+    assert!(server.seen.lock().unwrap().is_empty());
+}
+
+// spec: HOST-NET-4
+#[test]
+fn webdav_notices_a_file_that_grew_without_a_length() {
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                   6\r\nlonger\r\n0\r\n\r\n";
+    let server = serve(move |_, _, range, stream| match range {
+        Some((0, _)) => stream.write_all(chunked.as_bytes()).unwrap(),
+        _ => reply(
+            stream,
+            "206 Partial Content",
+            "Content-Range: bytes 1-2/*\r\n",
+            b"on",
+        ),
+    });
+    let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
+    let read = |size, at, bytes: &mut [u8]| dav.read("a", &version(size, ""), at, bytes);
+    assert_eq!(read(3, 0, &mut [0; 3]), Err(Failure::Changed));
+    assert_eq!(read(6, 0, &mut [0; 6]), Ok(()));
+    assert_eq!(read(6, 1, &mut [0; 2]), Err(Failure::Unsupported));
+}
+
+// spec: HOST-NET-7
+#[test]
+fn a_snapshot_stays_within_the_shared_limit() {
+    let home = home("snapshot-limit");
+    let id = add(&home, "vn/a");
+    let server = dav(Arc::new(Mutex::new(vec![("vn/a/data/voice.xp3", 8 * MIB)])));
+    configure(&home, server.address);
+    let mut config = home.config().unwrap();
+    config.limit = 2 * MIB;
+    home.save_config(&config).unwrap();
+    let voice = home.imports().join(&id).join("a/data/voice.xp3");
+    let mut reader = Reader::new(&home.0);
+    assert_eq!(reader.read(&voice).unwrap().len() as u64, 8 * MIB);
+    let store = reader.store.take().unwrap();
+    let started = std::time::Instant::now();
+    while store.evictable() > 2 * MIB {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(store);
+    // Without its manifest nothing can say which bytes are missing.
+    fs::write(home.dir().join(&id).join("manifest"), b"damaged").unwrap();
+    Reader::new(&home.0).read(&voice).unwrap_err();
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-6
+#[test]
+fn a_whole_server_can_be_one_game() {
+    let home = home("root");
+    configure(&home, "https://nas.example/dav/Star%20Island/".into());
+    let mut server = home.config().unwrap().servers.remove(0);
+    save_server(&home, server.clone(), None).unwrap();
+    let files = || Arc::new(Fake(vec![("game.exe", 3000), ("data/voice.xp3", MIB)]));
+    let go = AtomicBool::new(false);
+    let folder = create(&home, "server", "", files(), &go, |_| {}).unwrap();
+    assert_eq!(folder.file_name().unwrap(), "Star Island");
+    assert!(folder.join("game.exe").exists() && folder.join("data/voice.xp3").exists());
+    server.name = "NAS: home".into();
+    save_server(&home, server, None).unwrap();
+    let folder = create(&home, "server", "", files(), &go, |_| {}).unwrap();
+    assert_eq!(folder.file_name().unwrap(), "NAS_ home");
+    fs::remove_dir_all(&home.0).unwrap();
 }

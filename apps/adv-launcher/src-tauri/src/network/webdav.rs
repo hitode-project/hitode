@@ -23,6 +23,11 @@ pub struct WebDav {
     client: Client,
 }
 
+/// Whether a redirect to `url` keeps the encryption that the player expects.
+pub(super) fn may_follow(url: &Url, allow_http: bool) -> bool {
+    allow_http || url.scheme() == "https"
+}
+
 impl WebDav {
     pub fn new(
         address: &str,
@@ -30,8 +35,11 @@ impl WebDav {
         password: &str,
         allow_http: bool,
     ) -> Result<Self, Failure> {
-        let mut base = crate::sync_cloud::validate_endpoint_url(address, allow_http)
-            .map_err(Failure::Denied)?;
+        let mut base =
+            crate::sync_cloud::validate_endpoint_url(address, true).map_err(Failure::Address)?;
+        if base.scheme() == "http" && !allow_http {
+            return Err(Failure::Insecure);
+        }
         base.set_query(None);
         base.set_fragment(None);
         if !base.path().ends_with('/') {
@@ -42,7 +50,7 @@ impl WebDav {
         let policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() > 5 {
                 attempt.error("too many redirects")
-            } else if allow_http || attempt.url().scheme() == "https" {
+            } else if may_follow(attempt.url(), allow_http) {
                 attempt.follow()
             } else {
                 attempt.error("a redirect left for an unencrypted server")
@@ -151,7 +159,11 @@ impl Remote for WebDav {
                 .strip_prefix("bytes ")
                 .and_then(|range| range.split_once('/'))
                 .ok_or(Failure::Unsupported)?;
-            if total != "*" && total.parse() != Ok(version.size) {
+            // An unknown size would hide that the file grew.
+            if total == "*" {
+                return Err(Failure::Unsupported);
+            }
+            if total.parse() != Ok(version.size) {
                 return Err(Failure::Changed);
             }
             if sent != format!("{offset}-{end}") {
@@ -160,11 +172,6 @@ impl Remote for WebDav {
         } else if offset != 0 || bytes.len() as u64 != version.size {
             // The server ignores ranges and would send whole files.
             return Err(Failure::Unsupported);
-        } else if response
-            .content_length()
-            .is_some_and(|length| length != version.size)
-        {
-            return Err(Failure::Changed);
         }
         // Where a redirect leads, tags and times follow another scheme.
         if response.url().origin() == url.origin() {
@@ -178,9 +185,15 @@ impl Remote for WebDav {
                 return Err(Failure::Changed);
             }
         }
-        response
-            .read_exact(bytes)
-            .map_err(|error| Failure::Unreachable(error.to_string()))
+        let broken = |error: std::io::Error| Failure::Unreachable(error.to_string());
+        response.read_exact(bytes).map_err(broken)?;
+        // The whole file ends here, or it grew.
+        if response.status() != StatusCode::PARTIAL_CONTENT
+            && response.read(&mut [0]).map_err(broken)? != 0
+        {
+            return Err(Failure::Changed);
+        }
+        Ok(())
     }
 }
 

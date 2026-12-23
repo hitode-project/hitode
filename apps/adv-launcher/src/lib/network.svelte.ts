@@ -32,6 +32,9 @@ export interface NetworkGame {
   path: string;
   cached: number;
   total: number;
+  /** The player asked for the whole game; it stays until it is freed. */
+  kept: boolean;
+  /** Kept and complete. */
   offline: boolean;
 }
 
@@ -50,7 +53,9 @@ const MB = 1_048_576;
 export const LIMITS = [256, 512, 1024, 2048, 4096, 8192].map((mb) => mb * MB);
 
 const WORDS: Record<string, string> = {
-  network_denied: "服务器拒绝了这个账号或地址，请检查后重试。",
+  network_denied: "服务器拒绝了这个账号，请检查用户名和密码。",
+  network_address: "地址不完整或格式不对。WebDAV 地址要以 https:// 开头。",
+  network_insecure: "这个地址没有加密。请改用 https://，或打开“允许非 HTTPS 连接”。",
   network_missing: "服务器上找不到这个文件夹。",
   network_changed: "服务器上的游戏文件变了，请退出游戏后重新开始。",
   network_unsupported: "这个文件夹无法边玩边下：服务器不支持读取文件的一部分，或文件过多。",
@@ -88,7 +93,7 @@ class Network {
   limit = $state(512 * MB);
   clearAfterPlay = $state(false);
   games = $state<NetworkGame[]>(preview ? [
-    { id: "star-island", server: "NAS", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, offline: false },
+    { id: "star-island", server: "NAS", path: "games/Star Island", cached: 380 * MB, total: 3482 * MB, kept: false, offline: false },
   ] : []);
   /** Set while the running game waits noticeably for its server. */
   waiting = $state<Waiting | null>(null);
@@ -143,13 +148,23 @@ class Network {
     return invokeHost("network_add", { server, path, progress });
   }
 
+  /** Cancelling pauses the download; what arrived stays. */
   async download(id: string, onProgress: (step: NetworkProgress) => void): Promise<void> {
-    if (!preview) {
+    try {
+      if (preview) return;
       const progress = new Channel<NetworkProgress>();
       progress.onmessage = onProgress;
       await invokeHost("network_download", { id, progress });
+    } finally {
+      await this.loadGames();
     }
-    await this.loadGames();
+  }
+
+  /** Deletes the copy of a folder that `add` returned. */
+  async discard(folder: string): Promise<void> {
+    const id = folder.split("/").at(-2);
+    // The storage page lists a copy that could not be deleted.
+    if (id) await call("delete_game_copy", { id }, undefined).catch(() => {});
   }
 
   async free(id: string): Promise<void> {

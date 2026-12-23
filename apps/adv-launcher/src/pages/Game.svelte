@@ -2815,6 +2815,10 @@
     letter-spacing: 0.02em;
     white-space: nowrap;
   }
+  .quitting.network button {
+    height: 44px;
+    font-size: 14px;
+  }
   .grip {
     all: unset;
     box-sizing: border-box;

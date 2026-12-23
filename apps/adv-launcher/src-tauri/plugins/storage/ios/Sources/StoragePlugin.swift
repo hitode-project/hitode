@@ -608,9 +608,11 @@ private class ServerSearch: NSObject, NetServiceBrowserDelegate, NetServiceDeleg
     DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
       self.browser.stop()
       let found = self.services.compactMap { service -> FoundServer? in
-        guard let host = service.hostName else { return nil }
+        guard let full = service.hostName else { return nil }
+        let host = full.hasSuffix(".") ? String(full.dropLast()) : full
+        // An address without a port means 445.
         return FoundServer(
-          name: service.name, host: host.hasSuffix(".") ? String(host.dropLast()) : host)
+          name: service.name, host: service.port == 445 ? host : "\(host):\(service.port)")
       }
       self.services.forEach { $0.stop() }
       done(found.sorted { $0.name < $1.name })

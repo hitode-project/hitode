@@ -37,28 +37,34 @@
 
 {#if game}
   <section class="group">
-    <h3>{t("网络游戏")}</h3>
+    <h3>{t("网络存储")}</h3>
     <p class="sub path">{game.server ?? t("服务器已移除")} / {game.path}</p>
     {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
     {#if progress}
       <p role="status">{t("正在下载 {0} / {1}", storageSize(progress.bytes), storageSize(progress.total))}</p>
-      <button class="secondary" onclick={() => network.cancel()}>{t("取消")}</button>
+      <button class="secondary" onclick={() => network.cancel()}>{t("暂停")}</button>
     {:else}
-      <p class="sub">{game.offline ? t("已全部下载，可以离线玩") : t("已下载 {0} / {1}", storageSize(game.cached), storageSize(game.total))}</p>
+      <p class="sub">{game.offline ? t("已全部下载，可以离线玩")
+        : t(game.kept ? "下载还没有完成：{0} / {1}" : "已下载 {0} / {1}", storageSize(game.cached), storageSize(game.total))}</p>
       <div class="acts">
         {#if !game.offline}
-          <button class="secondary" disabled={busy || !game.server} onclick={download}>{t("全部下载（还需 {0}）", storageSize(game.total - game.cached))}</button>
+          <button class="secondary" disabled={busy || !game.server} onclick={download}>
+            {t(game.kept ? "继续下载（还需 {0}）" : "全部下载（还需 {0}）", storageSize(game.total - game.cached))}
+          </button>
         {/if}
-        <button class="quiet" disabled={busy || !game.server || game.cached === 0} onclick={() => void run(() => network.free(id))}>{t("释放空间")}</button>
+        <button class="quiet" disabled={busy || !game.server || (game.cached === 0 && !game.kept)} onclick={() => void run(() => network.free(id))}>{t("释放空间")}</button>
       </div>
-      <p class="sub">{t("释放空间只清除能重新下载的内容，不影响存档和改动过的文件。")}</p>
     {/if}
   </section>
 {/if}
 
 <style>
+  section { margin-top: 18px; }
+  .destructive { color: var(--danger); }
   h3 { margin: 0 0 6px; font-size: 14px; }
   p { margin: 6px 0; }
+  .sub { font-size: 12.5px; color: var(--fg3); }
+  .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
   .path { overflow-wrap: anywhere; }
   .acts { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
 </style>

@@ -42,7 +42,9 @@
     : game?.offline === "disk" ? "所在磁盘未连接"
     : game?.offline ? location?.kind === "copy" ? "文件已移除" : "找不到文件夹"
     : location?.kind === "copy" ? "Hitode 内部副本" : location?.kind === "documents" ? "Hitode 文件夹" : "外部文件夹");
-  const gameFolder = $derived(game?.offline ? null : location?.copy);
+  // The listed copy follows downloads and freed space.
+  const gameFolder = $derived(game?.offline ? null
+    : gameStorage.folders.find((folder) => folder.id === location?.copy?.id) ?? location?.copy);
   const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.linked(folder).length > 0));
   const linkedFiles = $derived(gameStorage.files.filter((file) => gameStorage.linkedFile(file).length > 0));
   const attachedFiles = $derived(game ? gameStorage.filesForGame(game.id) : []);

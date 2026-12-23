@@ -56,7 +56,7 @@ log.workspace = true
 quick-xml = "0.42"
 smb2 = { version = "=0.44.0", default-features = false, features = ["tokio"] }
 tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
-zeroize = "1.9"
+zeroize = { version = "1.9", features = ["serde"] }
 miniz_oxide = "0.9"
 lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "optimization"] }
 

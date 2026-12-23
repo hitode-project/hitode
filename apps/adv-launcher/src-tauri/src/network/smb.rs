@@ -14,9 +14,9 @@ const READERS: usize = 8;
 const CONNECT: Duration = Duration::from_secs(8);
 /// A sleeping disk answers its first request late.
 const RESPONSE: Duration = Duration::from_secs(20);
-/// An unused session is closed after this long: it wakes the device to keep the
-/// connection alive.
-const IDLE: Duration = Duration::from_secs(60);
+/// An unused session is closed after this long: the library checks each open
+/// connection every second, which a game that waits for its player must not pay.
+const IDLE: Duration = Duration::from_secs(10);
 
 pub struct Smb {
     runtime: Runtime,
@@ -80,9 +80,18 @@ fn seconds(time: smb2::pack::FileTime) -> u64 {
         .map_or(0, |time| time.as_secs())
 }
 
-fn is_version(reader: &FileReader, version: &Version) -> bool {
+fn version_of(reader: &FileReader) -> Version {
     let info = reader.info();
-    info.size == version.size && seconds(info.modified) == version.modified
+    self::version(info.size, info.modified)
+}
+
+/// The write time in full: whole seconds miss a second save within one.
+fn version(size: u64, modified: smb2::pack::FileTime) -> Version {
+    Version {
+        size,
+        modified: seconds(modified),
+        tag: modified.0.to_string(),
+    }
 }
 
 impl Smb {
@@ -90,8 +99,14 @@ impl Smb {
         // Shares are chosen later, so a pasted link gives its server only.
         let address = address.trim().trim_start_matches("smb://");
         let address = address.split('/').next().unwrap_or_default();
+        if address.is_empty() {
+            return Err(Failure::Address("no server".into()));
+        }
         // A bare IPv6 address holds colons of its own.
         let addr = match address.rsplit_once(':') {
+            Some((host, port)) if host.ends_with(']') && port.parse::<u16>().is_ok() => {
+                address.to_owned()
+            }
             Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
                 address.to_owned()
             }
@@ -158,7 +173,7 @@ impl Smb {
         let session = self.connected(session).await?;
         if let Some(at) = session.readers.iter().position(|(open, _)| open == path) {
             let entry = session.readers.remove(at);
-            if entry.1.is_current() && is_version(&entry.1, version) {
+            if entry.1.is_current() && version_of(&entry.1) == *version {
                 session.readers.push(entry.clone());
                 return Ok(entry.1);
             }
@@ -168,7 +183,7 @@ impl Smb {
         let Session { client, share, .. } = &mut *session;
         let (_, tree) = share.as_ref().expect("entered above");
         let reader = client.open_file_reader(tree, file).await.map_err(failure)?;
-        if !is_version(&reader, version) {
+        if version_of(&reader) != *version {
             return Err(Failure::Changed);
         }
         let reader = Arc::new(reader);
@@ -177,6 +192,21 @@ impl Smb {
         }
         session.readers.push((path.into(), reader.clone()));
         Ok(reader)
+    }
+
+    /// The version that `path` names now.
+    async fn current(&self, path: &str) -> Result<Version, Failure> {
+        let mut session = self.session.lock().await;
+        let stat = async {
+            let open = self.connected(&mut session).await?;
+            let (share, file) = split(path);
+            open.enter(share).await?;
+            let (_, tree) = open.share.as_mut().expect("entered above");
+            let info = open.client.stat(tree, file).await.map_err(failure)?;
+            Ok(version(info.size, info.modified))
+        };
+        let result = stat.await;
+        reset(&mut session, result)
     }
 
     async fn children(
@@ -211,11 +241,7 @@ impl Smb {
             .into_iter()
             .filter(|entry| !matches!(entry.name.as_str(), "." | "..") && !entry.is_link())
             .map(|entry| Listed {
-                version: Version {
-                    size: entry.size,
-                    modified: seconds(entry.modified),
-                    tag: String::new(),
-                },
+                version: version(entry.size, entry.modified),
                 name: entry.name,
                 directory: entry.is_directory,
                 unsized_file: false,
@@ -253,13 +279,16 @@ impl Remote for Smb {
     ) -> Result<(), Failure> {
         self.runtime.block_on(async {
             let reader = self.reader(path, version).await?;
-            let read = reader.read_at(offset, bytes.len() as u64).await;
-            match read {
+            match reader.read_at(offset, bytes.len() as u64).await {
+                // The handle keeps the size and time of its opening, while other
+                // clients may write to the file.
                 Ok(data) if data.len() == bytes.len() => {
+                    if self.current(path).await? != *version {
+                        return Err(Failure::Changed);
+                    }
                     bytes.copy_from_slice(&data);
                     Ok(())
                 }
-                // The file was cut since it was opened.
                 Ok(_) => Err(Failure::Changed),
                 Err(error) => {
                     let mut session = self.session.lock().await;

@@ -16,7 +16,7 @@
     type Server,
     type ServerChild,
   } from "../lib/network.svelte";
-  import { setPreparedFolder, storageSize } from "../lib/storage";
+  import { setNetworkFolder, storageSize } from "../lib/storage";
 
   type View = "servers" | "form" | "browse";
   let view = $state<View>("servers");
@@ -29,13 +29,12 @@
   let path = $state<string[]>([]);
   let children = $state<ServerChild[]>([]);
   let adding = $state<NetworkProgress | null>(null);
-  /** Answers of folders the player already left are dropped. */
+  /** Counts pieces of work; one that was left or overtaken shows nothing more. */
   let visit = 0;
 
   const nearby = $derived(found.filter((item) => !network.servers.some((known) => known.address === item.host)));
-  const hasProgram = $derived(children.some((child) => !child.directory && child.name.toLowerCase().endsWith(".exe")));
-  // The first level of an SMB server is its shares.
-  const canAdd = $derived(!busy && !problem && path.length > (server?.kind === "smb" ? 1 : 0));
+  // The first level of an SMB server is its shares, which are no folders.
+  const canAdd = $derived(!busy && !problem && (path.length > 0 || server?.kind === "webdav"));
   const title = $derived(view === "servers" ? t("从网络添加")
     : view === "form" ? t(form.id ? "编辑服务器" : "添加服务器")
     : path.at(-1) ?? server?.name ?? "");
@@ -65,7 +64,7 @@
   function back() {
     problem = "";
     if (adding) network.cancel();
-    else if (view === "browse" && path.length) void open(path.slice(0, -1));
+    else if (view === "browse" && path.length) open(path.slice(0, -1));
     else {
       visit++;
       busy = false;
@@ -73,15 +72,17 @@
     }
   }
 
-  async function run(work: () => Promise<void>) {
+  async function run(work: (live: () => boolean) => Promise<void>) {
+    const current = ++visit;
+    const live = () => current === visit;
     busy = true;
     problem = "";
     try {
-      await work();
+      await work(live);
     } catch (error) {
-      if (!isCancelled(error)) problem = networkError(error);
+      if (live() && !isCancelled(error)) problem = networkError(error);
     } finally {
-      busy = false;
+      if (live()) busy = false;
     }
   }
 
@@ -93,41 +94,34 @@
   }
 
   function connect() {
-    const current = ++visit;
-    void run(async () => {
+    void run(async (live) => {
       const saved = await network.save(form, password === "" && keepsPassword ? null : password);
-      if (current === visit) enter(saved);
+      if (live()) enter(saved);
     });
   }
 
   function remove() {
-    void run(async () => {
+    void run(async (live) => {
       await network.remove(form.id);
-      view = "servers";
+      if (live()) view = "servers";
     });
   }
 
   function enter(target: Server) {
     server = target;
     view = "browse";
-    void open([]);
+    open([]);
   }
 
-  async function open(next: string[]) {
-    if (!server) return;
-    const current = ++visit;
+  function open(next: string[]) {
+    const target = server;
+    if (!target) return;
     path = next;
     children = [];
-    busy = true;
-    problem = "";
-    try {
-      const listed = await network.browse(server.id, next.join("/"));
-      if (current === visit) children = listed;
-    } catch (error) {
-      if (current === visit) problem = networkError(error);
-    } finally {
-      if (current === visit) busy = false;
-    }
+    void run(async (live) => {
+      const listed = await network.browse(target.id, next.join("/"));
+      if (live()) children = listed;
+    });
   }
 
   function add() {
@@ -137,7 +131,7 @@
     void run(async () => {
       try {
         const folder = await network.add(target.id, path.join("/"), (step) => { if (adding) adding = step; });
-        setPreparedFolder(folder);
+        setNetworkFolder(folder);
         adding = null;
         nav.replace({ name: "import" });
       } finally {
@@ -148,14 +142,13 @@
 </script>
 
 <Subpage {title}>
-  {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
+  {#if problem && view !== "form"}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if view === "servers"}
-    <p class="sub">{t("游戏留在服务器上，玩到哪里下到哪里，占用的本机空间有上限。存档只保存在本机。")}</p>
     {#each network.servers as item (item.id)}
       <div class="row">
         <button class="open" onclick={() => enter(item)}>
           <Icon name="disk" size={18} />
-          <span class="names"><strong>{item.name}</strong><span class="sub">{item.address}</span></span>
+          <span class="names"><strong>{item.name}</strong>{#if item.address !== item.name}<span class="sub">{item.address}</span>{/if}</span>
         </button>
         <button class="quiet" aria-label={t("编辑服务器") + " " + item.name} onclick={() => edit(item)}>{t("编辑")}</button>
       </div>
@@ -164,7 +157,7 @@
       <div class="row">
         <button class="open" onclick={() => edit({ ...blank(), name: item.name, address: item.host })}>
           <Icon name="search" size={18} />
-          <span class="names"><strong>{item.name}</strong><span class="sub">{t("在局域网中发现")}</span></span>
+          <span class="names"><strong>{item.name}</strong></span>
         </button>
       </div>
     {/each}
@@ -199,9 +192,12 @@
       </label>
       {#if form.kind === "webdav"}
         <div class="row">
-          <span class="names">{t("允许非 HTTPS 连接")}<span class="sub">{t("账号和文件会不加密传输，只在自己的局域网中使用。")}</span></span>
+          <span class="names">{t("允许非 HTTPS 连接")}</span>
           <SettingsSwitch touch={device.touch} label={t("允许非 HTTPS 连接")} checked={form.allowHttp} onchange={(on) => (form.allowHttp = on)} />
         </div>
+      {/if}
+      {#if problem}
+        <p role="alert" class="destructive problem" {@attach (node) => node.scrollIntoView({ block: "nearest" })}>{problem}</p>
       {/if}
       <div class="acts">
         <button class="primary" disabled={busy || !form.address.trim()} onclick={connect}>{busy ? t("正在连接…") : t("连接")}</button>
@@ -212,16 +208,16 @@
     <p role="status">{progress}</p>
     <div class="acts"><button class="secondary" onclick={() => network.cancel()}>{t("取消")}</button></div>
   {:else}
-    <p class="mono sub">{[server?.name, ...path].join(" / ")}</p>
+    {#if path.length > 1}<p class="mono sub">{[server?.name, ...path].join(" / ")}</p>{/if}
     {#if busy}
       <p role="status" class="sub">{t("正在读取文件夹…")}</p>
     {:else if problem}
-      <div class="acts"><button class="secondary" onclick={() => void open(path)}>{t("再试一次")}</button></div>
+      <div class="acts"><button class="secondary" onclick={() => open(path)}>{t("再试一次")}</button></div>
     {:else}
       {#each children as child (child.name)}
         <div class="row">
           {#if child.directory}
-            <button class="open" onclick={() => void open([...path, child.name])}>
+            <button class="open" onclick={() => open([...path, child.name])}>
               <Icon name="folder" size={18} />
               <span class="names">{child.name}</span>
               <Icon name="chevron-right" size={15} />
@@ -236,7 +232,6 @@
     {/if}
     <div class="acts pinned">
       <button class="primary" disabled={!canAdd} onclick={add}>{t("添加这个文件夹")}</button>
-      {#if canAdd && !hasProgram}<span class="sub">{t("这里没有看到游戏程序，请确认选的是游戏所在的文件夹。")}</span>{/if}
     </div>
   {/if}
 </Subpage>
@@ -269,6 +264,9 @@
     gap: 12px;
     cursor: pointer;
   }
+  .row > .quiet, .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
+  .destructive { color: var(--danger); }
+  .problem { margin: 0; scroll-margin-bottom: 84px; }
   .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .file { cursor: default; color: var(--fg3); }
   .names { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 14px; overflow-wrap: anywhere; }
