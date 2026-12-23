@@ -295,7 +295,7 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-WMV-3 Output properties
 
-**Rule**: Synchronous readers MUST number audio outputs before video and return independent output-property snapshots. Output formats MUST default to PCM audio and RGB24 video, with full source and target rectangles. Format negotiation MUST reject incompatible major types, unsupported video layouts, changed video dimensions, and audio channel expansion with Windows HRESULTs.
+**Rule**: Synchronous readers MUST number audio outputs before video and return independent output-property snapshots. Readers MUST enumerate PCM audio and RGB24 then RGB32 video with full source and target rectangles. Format negotiation MUST reject incompatible major types, unsupported video layouts, changed video dimensions, and audio channel expansion with Windows HRESULTs.
 **Verification**: Test
 
 ### MEDIA-WMV-4 Reader arguments

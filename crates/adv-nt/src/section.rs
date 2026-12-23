@@ -771,9 +771,6 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
     let mut data = vec![0u8; 1024];
     let (reply, size) = server::request(env, &mut request, &[], &mut data)?;
     status::check(reply.header.error)?;
-    if reply.shared_file != 0 {
-        return Err(Error::Unsupported("images with shared sections".into()));
-    }
     if size < PE_IMAGE_INFO_SIZE {
         return Err(Error::Unsupported(
             "mapping a view of a data section".into(),
@@ -800,6 +797,7 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
     let path = file_path(fd.fd);
     drop(fd);
     let mut pe = Pe::parse(&file).map_err(|_| status::INVALID_IMAGE_FORMAT)?;
+    let shared_sections = shared_image_sections(&pe);
     let preferred = if info.map_addr != 0 {
         info.map_addr
     } else {
@@ -830,9 +828,47 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
         pe.rebase(target)
             .map_err(|_| status::INVALID_IMAGE_FORMAT)?;
     }
-    let memory = env.ext.get_or_default::<Memory>();
-    image::map(env.cpu, &mut env.sys.vm, memory, &pe, base)
-        .map_err(|error| Error::Unsupported(format!("mapping image: {error}")))?;
+    let shared_file = if shared_sections.is_empty() {
+        0
+    } else {
+        let mut request = GetMappingInfoRequest {
+            handle: mapping,
+            access: SECTION_MAP_READ,
+            ..Default::default()
+        };
+        let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+        status::check(reply.header.error)?;
+        reply.shared_file
+    };
+    let mapped = if shared_file == 0 {
+        let memory = env.ext.get_or_default::<Memory>();
+        image::map(env.cpu, &mut env.sys.vm, memory, &pe, base)
+    } else {
+        let shared_handle = shared_file;
+        let fd = match server::handle_fd(env, shared_handle) {
+            Ok(fd) => fd,
+            Err(error) => {
+                server::close(env, shared_handle)?;
+                return Err(error);
+            }
+        };
+        let mapped = {
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd.fd) };
+            let memory = env.ext.get_or_default::<Memory>();
+            image::map_with_shared(
+                env.cpu,
+                &mut env.sys.vm,
+                memory,
+                &pe,
+                base,
+                Some((borrowed, &shared_sections)),
+            )
+        };
+        drop(fd);
+        server::close(env, shared_handle)?;
+        mapped
+    };
+    mapped.map_err(|error| Error::Unsupported(format!("mapping image: {error}")))?;
     crate::hotpatch::register(env.cpu, env.ext, base, &file, &pe);
 
     let mut request = MapImageViewRequest {
@@ -865,6 +901,28 @@ fn map_image_at(env: &mut Env<'_>, mapping: u32, requested_base: u32) -> Result<
         relocated: base != preferred,
         info,
     })
+}
+
+/// Describes Wine's packed writable shared PE sections in mapping order.
+fn shared_image_sections(pe: &Pe) -> Vec<image::SharedSection> {
+    const SHARED_WRITE: u32 = 0x9000_0000;
+    let alignment = pe.section_alignment.max(PAGE).next_power_of_two();
+    let mut offset = 0u64;
+    let mut sections = Vec::new();
+    for section in &pe.sections {
+        if section.characteristics & SHARED_WRITE != SHARED_WRITE {
+            continue;
+        }
+        let size = align_up(section.mem_size(), alignment);
+        sections.push(image::SharedSection {
+            rva: section.virtual_address,
+            size,
+            offset,
+            protection: memory::section_protection(section.characteristics),
+        });
+        offset += u64::from(size);
+    }
+    sections
 }
 
 /// Copied host entries retain the body attached to their transport binding.

@@ -1066,6 +1066,94 @@ fn report(
         ));
     }
     fields.push(format!("\"codec\": {codec}"));
+    let media = adv_runtime::wine::media_diagnostics(&session.machine.ext);
+    let last_visible_layer = media.last_visible_layer.map_or_else(
+        || "null".into(),
+        |layer| {
+            format!(
+                concat!(
+                    "{{\"frame_size\":[{},{}],\"source\":[{},{},{},{}],",
+                    "\"destination\":[{},{},{},{}],\"clip\":[{},{},{},{}],",
+                    "\"canvas\":[{},{}]}}"
+                ),
+                layer.frame_width,
+                layer.frame_height,
+                layer.source[0],
+                layer.source[1],
+                layer.source[2],
+                layer.source[3],
+                layer.destination[0],
+                layer.destination[1],
+                layer.destination[2],
+                layer.destination[3],
+                layer.clip[0],
+                layer.clip[1],
+                layer.clip[2],
+                layer.clip[3],
+                layer.canvas[0],
+                layer.canvas[1],
+            )
+        },
+    );
+    let wmv_reader_events = media
+        .wmv_reader_events
+        .iter()
+        .map(|[reader, event, first, second]| format!("[{reader},{event},{first},{second}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    fields.push(format!(
+        concat!(
+            "\"native_media\": {{\"wmv\": {{\"readers\": {}, ",
+            "\"stream_seek_calls\": {}, \"stream_seek_failures\": {}, ",
+            "\"stream_read_calls\": {}, \"stream_read_failures\": {}, ",
+            "\"stream_read_bytes\": {}, \"stream_read_empty\": {}, ",
+            "\"stream_read_streams_finished\": {}, \"samples\": {}, ",
+            "\"compressed_samples\": {}, \"decoded_samples\": {}, \"sample_bytes\": {}, ",
+            "\"decoded_frames\": {}, \"decoded_video_frames\": {}, ",
+            "\"decoded_video_pixels\": {}, \"decoded_video_non_black_pixels\": {}, ",
+            "\"decode_errors\": {}, \"next_sample_calls\": {}, ",
+            "\"next_sample_polls\": {}, \"next_sample_waits\": {}, ",
+            "\"next_sample_invalid_args\": {}, \"next_sample_no_stream\": {}, ",
+            "\"next_sample_no_data\": {}, \"reader_events\": [{}], ",
+            "\"reader_event_drops\": {}}}, ",
+            "\"directshow_video\": {{\"published_frames\": {}, \"layer_updates\": {}, ",
+            "\"visible_updates\": {}, \"empty_updates\": {}, \"layer_errors\": {}, ",
+            "\"last_frame_size\": [{},{}], \"last_visible_layer\": {}}}}}"
+        ),
+        media.wmv_readers,
+        media.wmv_stream_seek_calls,
+        media.wmv_stream_seek_failures,
+        media.wmv_stream_read_calls,
+        media.wmv_stream_read_failures,
+        media.wmv_stream_read_bytes,
+        media.wmv_stream_read_empty,
+        media.wmv_stream_read_streams_finished,
+        media.wmv_samples,
+        media.wmv_compressed_samples,
+        media.wmv_decoded_samples,
+        media.wmv_sample_bytes,
+        media.wmv_decoded_frames,
+        media.wmv_decoded_video_frames,
+        media.wmv_decoded_video_pixels,
+        media.wmv_decoded_video_non_black_pixels,
+        media.wmv_decode_errors,
+        media.wmv_next_sample_calls,
+        media.wmv_next_sample_polls,
+        media.wmv_next_sample_waits,
+        media.wmv_next_sample_invalid_args,
+        media.wmv_next_sample_no_stream,
+        media.wmv_next_sample_no_data,
+        wmv_reader_events,
+        media.wmv_reader_event_drops,
+        media.video_published_frames,
+        media.video_layer_updates,
+        media.video_visible_updates,
+        media.video_empty_updates,
+        media.video_layer_errors,
+        media.last_frame_size[0],
+        media.last_frame_size[1],
+        last_visible_layer,
+    ));
     if let Some(diagnostics) = &sys.stats.wait_diagnostics {
         fields.push(format!("\"wait_diagnostics\": {}", diagnostics.json()));
     }

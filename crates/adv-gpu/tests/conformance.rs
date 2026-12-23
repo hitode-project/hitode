@@ -33,7 +33,7 @@ use adv_gpu::{
     RenderPassDesc, RenderPipeline, Shader, Token,
 };
 use arrayvec::ArrayVec;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -1614,6 +1614,76 @@ fn pipeline_cache_round_trips_and_rejects_garbage() {
     gpu.device
         .create_render_pipeline(&desc, Some(&garbage))
         .expect("pipeline with discarded cache");
+}
+
+// spec: GFX-CACHE-8
+#[test]
+fn pipeline_cache_serializes_incremental_render_variants_from_worker() {
+    const VARIANTS: usize = 256;
+
+    let gpu = gpu!();
+    if !gpu.has(Features::PIPELINE_CACHE) {
+        return;
+    }
+
+    let cache = Arc::new(PipelineCache::load(&[]));
+    let operations = [
+        BlendOp::Add,
+        BlendOp::Subtract,
+        BlendOp::ReverseSubtract,
+        BlendOp::Min,
+        BlendOp::Max,
+    ];
+    let descriptor = |index: usize| {
+        let source = format!(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+                let x = f32(i & 1u);
+                return vec4<f32>(x * 2.0 - 1.0, 0.0, 0.0, 1.0);
+            }}
+            @fragment fn fs() -> @location(0) vec4<f32> {{
+                return vec4<f32>({index}.0, 0.0, 0.0, 1.0);
+            }}"
+        );
+        let shader = gpu.shader(&source, 100 + index as u64);
+        let component = BlendComponent {
+            src: Factor::One,
+            dst: Factor::Zero,
+            op: operations[(index / 15) % operations.len()],
+        };
+        RenderPipelineDesc {
+            vertex: shader.entry("vs", Stage::Vertex).expect("vertex entry"),
+            fragment: Some(shader.entry("fs", Stage::Fragment).expect("fragment entry")),
+            bindings: Vec::new(),
+            primitive: primitive(),
+            colors: colors(Format::Rgba8Unorm, Some((component, component))),
+            depth_stencil: None,
+            samples: 1,
+            sample_mask: u32::MAX,
+            alpha_to_coverage: false,
+            label: "archive stress",
+        }
+    };
+    let mut latest = Vec::new();
+    for index in 0..VARIANTS {
+        let desc = descriptor(index);
+        gpu.device
+            .create_render_pipeline(&desc, Some(&cache))
+            .expect("pipeline with incremental render archive");
+
+        let cache_for_save = Arc::clone(&cache);
+        let saver = std::thread::spawn(move || cache_for_save.serialize().unwrap());
+        let next_desc = descriptor((index + 1) % VARIANTS);
+        gpu.device
+            .create_render_pipeline(&next_desc, Some(&cache))
+            .expect("pipeline while archive serialization is scheduled");
+        latest = saver.join().unwrap();
+    }
+
+    let loaded = PipelineCache::load(&latest);
+    let desc = descriptor(VARIANTS - 1);
+    gpu.device
+        .create_render_pipeline(&desc, Some(&loaded))
+        .expect("pipeline from incrementally serialized archive");
 }
 
 #[test]

@@ -102,9 +102,10 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
         ..
     } = family;
     let mac = raw.supportsFamily(MTLGPUFamily::Mac2);
+    // Runtime MTLBinaryArchive additions have crashed in Metal while releasing
+    // archive entries, so rely on the higher-level pipeline recipe cache.
     let mut features = Features::SHADER_F16
         | Features::OCCLUSION_QUERIES
-        | Features::PIPELINE_CACHE
         | Features::INDIRECT
         | Features::MULTISAMPLE
         | Features::PRESENTABLE_BUFFERS
