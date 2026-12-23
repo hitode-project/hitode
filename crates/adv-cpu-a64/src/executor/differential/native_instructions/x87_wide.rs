@@ -2019,3 +2019,48 @@ fn phase4_delphi_0x1332_chains_and_unmasked_traps_match_interpreter() {
     );
     same(&actual, &reference);
 }
+
+/// The back edge that makes a loop hot calls the owner from inside a run. The
+/// run's status, control, TOP, IP and opcode survive that call, whichever
+/// vector registers the callee uses.
+// spec: A64F-FP-7 A64-REG-4
+#[test]
+fn x87_run_state_survives_the_hot_back_edge() {
+    let hot = crate::policy::resident::HOT;
+    for count in [hot - 1, hot, hot + 1, hot + 2, 4 * hot] {
+        for integer in [false, true] {
+            let mut p = fixture(|a| {
+                let mut top = a.create_label();
+                a.set_label(&mut top).unwrap();
+                a.fld(dword_ptr(ebx)).unwrap();
+                a.fadd_2(st0, st1).unwrap();
+                a.fstp(dword_ptr(ebx + 8)).unwrap();
+                if integer {
+                    a.add(edx, ecx).unwrap();
+                    a.adc(esi, 1).unwrap();
+                }
+                a.fld(st0).unwrap();
+                a.fucomp(st0, st1).unwrap();
+                a.fnstsw(ax).unwrap();
+                a.dec(ecx).unwrap();
+                a.jnz(top).unwrap();
+                a.fistp(dword_ptr(ebx + 16)).unwrap();
+            });
+            p.state.regs[1] = count;
+            // Rounding down and TOP 5, so each lost field changes a result.
+            p.state.x87.control = 0x067f;
+            p.state.x87.status = 0x2823;
+            p.state.x87.regs[5] = X87Register::from_parts(0xe000_0000_0000_0000, 0x3fff);
+            p.state.x87.tag = 0xf3ff;
+            p.data[..4].copy_from_slice(&0.1f32.to_le_bytes());
+            let config = (Features::default(), false, Checks::Adaptive);
+            let mut native = executor(&p, config, false);
+            let mut oracle = executor(&p, config, true);
+            assert_eq!(
+                native.run(p.stop, 1_000_000).unwrap(),
+                oracle.run(p.stop, 1_000_000).unwrap()
+            );
+            same(&native, &oracle);
+        }
+    }
+}

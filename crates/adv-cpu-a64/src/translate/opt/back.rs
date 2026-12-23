@@ -1796,29 +1796,9 @@ impl<'a> Emitter<'a> {
             .filter(|(d, s, _)| d != s)
             .collect()
     }
-    fn parallel_moves(&mut self, mut moves: Vec<(Host, Host, Type)>) {
-        moves.retain(|(dst, src, _)| dst != src);
-        while !moves.is_empty() {
-            if let Some(i) = moves
-                .iter()
-                .position(|(dst, _, _)| !moves.iter().any(|(_, src, _)| src == dst))
-            {
-                let (dst, src, ty) = moves.remove(i);
-                self.copy(dst, src, ty);
-            } else {
-                let (dst, _, ty) = moves[0];
-                let scratch = if matches!(ty, Type::F64 | Type::V128) {
-                    Host::Vector(A)
-                } else {
-                    Host::Register(T)
-                };
-                self.copy(scratch, dst, ty);
-                for (_, src, _) in &mut moves {
-                    if *src == dst {
-                        *src = scratch;
-                    }
-                }
-            }
+    fn parallel_moves(&mut self, moves: Vec<(Host, Host, Type)>) {
+        for (dst, src, ty) in move_order(moves) {
+            self.copy(dst, src, ty);
         }
     }
 
@@ -4567,6 +4547,41 @@ fn mem_type(ty: Type) -> VMem {
     [VMem::S, VMem::D, VMem::D, VMem::Q, VMem::S][ty as usize]
 }
 
+/// Orders simultaneous moves as single copies, so that each source is read
+/// before its place is overwritten. A cycle goes through `A` or `T`.
+fn move_order(mut moves: Vec<(Host, Host, Type)>) -> Vec<(Host, Host, Type)> {
+    // A spill cell holds values of different types over time, so an edge may
+    // read a cell as one type and write it as another.
+    let shares = |a: Host, b: Host| match (a, b) {
+        (Host::Spill(a, _), Host::Spill(b, _)) => a == b,
+        _ => a == b,
+    };
+    moves.retain(|(dst, src, _)| dst != src);
+    let mut order = Vec::with_capacity(moves.len());
+    while !moves.is_empty() {
+        if let Some(i) = moves
+            .iter()
+            .position(|&(dst, ..)| !moves.iter().any(|&(_, src, _)| shares(src, dst)))
+        {
+            order.push(moves.remove(i));
+            continue;
+        }
+        // Only cycles are left. The saved value has its reader's type.
+        let dst = moves[0].0;
+        let (_, src, ty) = moves
+            .iter_mut()
+            .find(|(_, src, _)| shares(*src, dst))
+            .expect("a blocked destination has a reader");
+        let scratch = if matches!(ty, Type::F64 | Type::V128) {
+            Host::Vector(A)
+        } else {
+            Host::Register(T)
+        };
+        order.push((scratch, std::mem::replace(src, scratch), *ty));
+    }
+    order
+}
+
 pub(super) fn is_fp_zero_const(bits: u128, single: bool) -> bool {
     if single {
         ((bits as u32) & 0x7fff_ffff) == 0
@@ -4599,5 +4614,67 @@ pub(super) fn compare(kind: FlagKind, width: u8, a: VReg, b: VReg) -> u32 {
         (true, false) => fcmps(a, b),
         (false, true) => fcmpe(a, b),
         (false, false) => fcmp(a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `order` on places named by cell or register, ignoring types, and
+    /// compares every destination with the value its source had before.
+    fn check(moves: &[(Host, Host, Type)]) {
+        let place = |host: Host| match host {
+            Host::Spill(n, _) => (0, n),
+            Host::Register(r) => (1, r.number()),
+            Host::Vector(v) => (2, v.number()),
+            _ => unreachable!(),
+        };
+        // An untouched place holds its own name, with the type it is read as.
+        let mut held = std::collections::BTreeMap::new();
+        for &(_, src, ty) in moves {
+            held.insert(place(src), (place(src), ty));
+        }
+        for (dst, src, ty) in move_order(moves.to_vec()) {
+            let value = held[&place(src)];
+            assert_eq!(value.1, ty, "{src:?} read as another type: {moves:?}");
+            if let Host::Spill(_, cell) = src {
+                assert_eq!(cell, ty, "{src:?} loaded as another type: {moves:?}");
+            }
+            held.insert(place(dst), value);
+        }
+        for &(dst, src, ty) in moves {
+            assert_eq!(held[&place(dst)], (place(src), ty), "{dst:?} in {moves:?}");
+        }
+    }
+
+    // spec: A64-OPT-9
+    #[test]
+    fn moves_through_one_spill_cell_keep_values_of_different_types() {
+        use Type::{I32, V128};
+        let cell = Host::Spill;
+        let vector = |n| Host::Vector(VReg::new(n));
+        let register = |n| Host::Register(Reg::new(n));
+        // Written as one type while another move still reads it as the other.
+        check(&[
+            (cell(4, I32), register(6), I32),
+            (vector(3), cell(4, V128), V128),
+        ]);
+        check(&[
+            (cell(4, V128), vector(3), V128),
+            (register(6), cell(4, I32), I32),
+        ]);
+        // Cycles, where the saved value has the type of its reader.
+        check(&[
+            (cell(1, V128), cell(2, V128), V128),
+            (cell(2, I32), cell(1, I32), I32),
+        ]);
+        check(&[
+            (cell(1, I32), cell(2, I32), I32),
+            (cell(2, V128), cell(3, V128), V128),
+            (cell(3, V128), cell(1, V128), V128),
+            (vector(0), vector(1), V128),
+            (vector(1), vector(0), V128),
+        ]);
     }
 }
