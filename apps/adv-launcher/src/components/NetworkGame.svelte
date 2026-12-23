@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy, onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
   import { isCancelled, network, networkError, type NetworkProgress } from "../lib/network.svelte";
   import { storageSize } from "../lib/storage";
@@ -10,10 +11,8 @@
   let busy = $state(false);
   let problem = $state("");
 
-  $effect(() => {
-    void network.loadGames().catch((error) => (problem = networkError(error)));
-    return () => { if (progress) network.cancel(); };
-  });
+  onMount(() => void network.loadGames().catch((error) => (problem = networkError(error))));
+  onDestroy(() => { if (progress) network.cancel(); });
 
   async function run(work: () => Promise<void>) {
     busy = true;

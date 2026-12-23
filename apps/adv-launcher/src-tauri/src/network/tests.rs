@@ -110,11 +110,13 @@ fn webdav_lists_direct_children_with_their_versions() {
                 modified: 1_796_083_210,
                 tag: "\"v1\"".into(),
             },
+            unsized_file: false,
         },
         Listed {
             name: "save".into(),
             directory: true,
             version: Version::default(),
+            unsized_file: false,
         },
     ];
     assert_eq!(children, expected);
@@ -183,6 +185,158 @@ fn webdav_recognizes_servers_without_ranges_and_other_answers() {
     assert!(!server.seen.lock().unwrap().iter().any(|(_, _, sent)| *sent));
 }
 
+// spec: HOST-NET-5
+#[test]
+fn webdav_refuses_what_is_not_a_whole_listing() {
+    let entry = |href: &str, rest: &str| {
+        format!("<response><href>{href}</href><propstat><prop>{rest}</prop></propstat></response>")
+    };
+    let folder = entry("/dav/", "<resourcetype><collection/></resourcetype>");
+    let whole = |entries: &str| format!("<multistatus xmlns=\"DAV:\">{entries}</multistatus>");
+    let bodies = [
+        ("200 OK", "<html><body>Sign in</body></html>".to_owned()),
+        ("207 Multi-Status", String::new()),
+        ("207 Multi-Status", whole("")),
+        ("207 Multi-Status", whole(&entry("/other/", ""))),
+        (
+            "207 Multi-Status",
+            format!("<multistatus xmlns=\"DAV:\">{folder}"),
+        ),
+    ];
+    for (status, body) in bodies {
+        let server = serve(move |_, _, _, stream| reply(stream, status, "", body.as_bytes()));
+        let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+        assert!(matches!(dav.list(""), Err(Failure::Unreachable(_))));
+    }
+    // A file of unknown size shows while browsing but cannot be played.
+    let listing = whole(&(folder + &entry("/dav/notes", "<resourcetype/>")));
+    let server = serve(move |_, _, _, s| reply(s, "207 Multi-Status", "", listing.as_bytes()));
+    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    assert!(dav.list("").unwrap()[0].unsized_file);
+    assert_eq!(walk(&dav, "", |_| true), Err(Failure::Unsupported));
+}
+
+// spec: HOST-NET-4
+#[test]
+fn webdav_recognizes_a_change_by_its_time() {
+    let server = serve(|_, _, range, stream| {
+        let (from, to) = range.unwrap();
+        let headers = format!(
+            "Content-Range: bytes {from}-{to}/100\r\n\
+             Last-Modified: Tue, 01 Dec 2026 00:00:10 GMT\r\n"
+        );
+        reply(stream, "206 Partial Content", &headers, &[7; 10]);
+    });
+    let dav = webdav::WebDav::new(&server.address, "", "", false).unwrap();
+    let read = |modified| {
+        let version = Version {
+            size: 100,
+            modified,
+            tag: String::new(),
+        };
+        dav.read("a", &version, 0, &mut [0; 10])
+    };
+    assert_eq!(read(1_796_083_210), Ok(()));
+    assert_eq!(read(1_796_083_209), Err(Failure::Changed));
+    assert_eq!(read(0), Ok(()));
+}
+
+/// A WebDAV server with `files`, whose bytes derive from their paths as those of
+/// [`Fake`] do. An empty list is a server whose drive is missing.
+fn dav(files: Arc<Mutex<Vec<(&'static str, u64)>>>) -> Server {
+    serve(move |method, path, range, stream| {
+        let path = path.trim_start_matches("/dav").trim_matches('/');
+        let fake = Fake(files.lock().unwrap().clone());
+        if method == "PROPFIND" {
+            let mut body = format!(
+                "<multistatus xmlns=\"DAV:\"><response><href>/dav/{path}/</href></response>"
+            );
+            for child in fake.list(path).unwrap() {
+                let kind = if child.directory { "<collection/>" } else { "" };
+                body += &format!(
+                    "<response><href>/dav/{path}/{}</href><resourcetype>{kind}</resourcetype>\
+                     <getcontentlength>{}</getcontentlength></response>",
+                    child.name, child.version.size
+                );
+            }
+            body += "</multistatus>";
+            return reply(stream, "207 Multi-Status", "", body.as_bytes());
+        }
+        let Some((_, size)) = fake.0.iter().find(|(name, _)| *name == path) else {
+            return reply(stream, "404 Not Found", "", b"");
+        };
+        let data: Vec<u8> = (0..*size).map(|i| (path.len() as u64 + i) as u8).collect();
+        part(stream, &data, range.unwrap());
+    })
+}
+
+/// Makes `server` the one that games added by [`add`] come from.
+fn configure(home: &Home, address: String) {
+    let config = Config {
+        servers: vec![super::Server {
+            id: "server".into(),
+            kind: Kind::WebDav,
+            name: String::new(),
+            address,
+            username: String::new(),
+            allow_http: true,
+        }],
+        ..Config::default()
+    };
+    home.save_config(&config).unwrap();
+}
+
+// spec: HOST-NET-6
+#[test]
+fn a_start_follows_the_server_but_not_a_missing_drive() {
+    let home = home("start");
+    let id = add(&home, "vn/a");
+    let files = Arc::new(Mutex::new(vec![
+        ("vn/a/game.exe", 3000),
+        ("vn/a/data/voice.xp3", 8 * MIB),
+        ("vn/a/patch.dll", 500),
+    ]));
+    let server = dav(files.clone());
+    configure(&home, server.address);
+    let folder = home.imports().join(&id).join("a");
+    let exe = folder.join("game.exe");
+    let network = Network::default();
+    let start = || {
+        network
+            .refresh(&home, &exe, &[], || true)
+            .map(|started| started.map(|(id, _)| id))
+    };
+    assert_eq!(start(), Ok(Some(id.clone())));
+    let patch = fs::read(folder.join("patch.dll")).unwrap();
+    assert_eq!(patch[0], "vn/a/patch.dll".len() as u8);
+    // An empty mount point and a folder with other things in it.
+    for wrong in [vec![], vec![("vn/a/readme.txt", 5)]] {
+        let good = std::mem::replace(&mut *files.lock().unwrap(), wrong);
+        assert_eq!(start(), Ok(Some(id.clone())));
+        assert!(exe.exists() && folder.join("data/voice.xp3").exists());
+        *files.lock().unwrap() = good;
+    }
+    // Nobody listens there: the last listing still starts the game.
+    configure(&home, "http://127.0.0.1:9/dav".into());
+    assert_eq!(start(), Ok(Some(id)));
+    // Not without the files that the host reads.
+    let origin = home.games().unwrap().remove(0);
+    let store = network.open(&home, &origin.0, &origin.1, 0).unwrap();
+    files.lock().unwrap().push(("vn/a/new.dll", 10));
+    let mut listing = walk(&Fake(files.lock().unwrap().clone()), "vn/a", |_| true).unwrap();
+    listing.sort_by(|a, b| a.path.cmp(&b.path));
+    store.update(&listing).unwrap();
+    drop(store);
+    assert_eq!(start(), Err("network_unreachable".into()));
+    assert!(
+        network
+            .refresh(&home, Path::new("/x/game.exe"), &[], || true)
+            .unwrap()
+            .is_none()
+    );
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
 /// A server in memory, with a file's bytes derived from its path.
 struct Fake(Vec<(&'static str, u64)>);
 
@@ -204,6 +358,7 @@ impl Remote for Fake {
                     name: name.into(),
                     directory,
                     version,
+                    unsized_file: false,
                 },
             );
         }
@@ -322,6 +477,11 @@ fn games_share_one_limit_and_the_oldest_gives_way() {
     // The game to play is not asked for room, and gets what others leave.
     assert_eq!(network.make_room(&home, &ids[1], 20 * MIB), Ok(18 * MIB));
     assert_eq!(held(&ids[1]), 8 * MIB);
+    // A limit that everything fits into takes nothing away.
+    assert_eq!(network.shrink(&home, "", 10 * MIB), Ok(10 * MIB));
+    // One damaged game does not stop the others.
+    fs::write(home.dir().join(&ids[0]).join("origin.json"), b"{").unwrap();
+    assert_eq!(network.shrink(&home, "", 4 * MIB), Ok(4 * MIB));
     fs::remove_dir_all(&home.0).unwrap();
 }
 
@@ -363,18 +523,7 @@ fn a_save_snapshot_fetches_what_the_server_still_holds() {
         let data: Vec<u8> = (0..8 * MIB as usize).map(|i| (first + i) as u8).collect();
         part(stream, &data, range.unwrap());
     });
-    let config = Config {
-        servers: vec![super::Server {
-            id: "server".into(),
-            kind: Kind::WebDav,
-            name: String::new(),
-            address: server.address,
-            username: String::new(),
-            allow_http: true,
-        }],
-        ..Config::default()
-    };
-    home.save_config(&config).unwrap();
+    configure(&home, server.address);
     let folder = home.imports().join(&id).join("a");
     let voice = folder.join("data/voice.xp3");
     fs::write(folder.join("save.dat"), b"mine").unwrap();

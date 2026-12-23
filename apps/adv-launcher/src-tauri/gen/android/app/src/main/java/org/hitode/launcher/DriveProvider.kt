@@ -8,6 +8,7 @@ import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
 import android.provider.DocumentsContract.Root
 import android.provider.DocumentsProvider
+import android.system.Os
 import android.webkit.MimeTypeMap
 import java.io.File
 import java.io.FileNotFoundException
@@ -37,6 +38,8 @@ internal data class DriveEntry(
 internal class DriveDocuments(
     private val dataDir: File,
     private val isGameRunning: () -> Boolean = { false },
+    /** Whether a file may lack bytes that only its server has (HOST-NET-9). */
+    private val isRemote: (File) -> Boolean = { false },
 ) {
     internal data class ParsedId(
         val rootId: String,
@@ -153,6 +156,10 @@ internal class DriveDocuments(
         return file
     }
 
+    /** The launcher knows a server's file by its place, so neither it nor a folder above it moves. */
+    private fun holdsRemote(parsed: ParsedId, file: File) = parsed.isManaged &&
+        file.walkTopDown().any { !it.isDirectory && isRemote(it) }
+
     /** A name the player gives stays one entry of its directory. */
     private fun child(parent: File, name: String): File {
         if (name.isEmpty() || name == "." || name == ".." || '/' in name || '\u0000' in name) {
@@ -182,6 +189,9 @@ internal class DriveDocuments(
         if (writable(parsed, file)) {
             flags = if (file.isDirectory) Document.FLAG_DIR_SUPPORTS_CREATE else Document.FLAG_SUPPORTS_WRITE
             if (removable(parsed, file)) flags = flags or Document.FLAG_SUPPORTS_DELETE or Document.FLAG_SUPPORTS_RENAME
+            if (parsed.isManaged && !file.isDirectory && isRemote(file)) {
+                flags = flags and (Document.FLAG_SUPPORTS_WRITE or Document.FLAG_SUPPORTS_RENAME).inv()
+            }
         }
         val name = if (parsed.isRoot) parsed.rootId else file.name
         return DriveEntry(
@@ -241,7 +251,7 @@ internal class DriveDocuments(
     fun openFile(documentId: String, reading: Boolean): File {
         val parsed = parseOrThrow(documentId)
         val file = if (reading) resolve(parsed, documentId) else mutable(parsed, documentId)
-        if (file.isDirectory) throw FileNotFoundException(documentId)
+        if (file.isDirectory || holdsRemote(parsed, file)) throw FileNotFoundException(documentId)
         return file
     }
 
@@ -270,7 +280,7 @@ internal class DriveDocuments(
         val parsed = parseOrThrow(documentId)
         val source = mutable(parsed, documentId, removing = true)
         val target = child(source.parentFile ?: throw FileNotFoundException(documentId), displayName)
-        if ((parsed.isManaged && exists(target)) || !source.renameTo(target)) {
+        if ((parsed.isManaged && exists(target)) || holdsRemote(parsed, source) || !source.renameTo(target)) {
             throw FileNotFoundException(documentId)
         }
         return ParsedId(parsed.rootId, parsed.segments.dropLast(1) + target.name).canonicalId
@@ -303,7 +313,9 @@ class DriveProvider : DocumentsProvider() {
     }
 
     private val store: DriveDocuments
-        get() = DriveDocuments(context!!.dataDir) { gameRunning }
+        get() = DriveDocuments(context!!.dataDir, { gameRunning }) { file ->
+            runCatching { Os.getxattr(file.path, "user.hitode.network") }.isSuccess
+        }
 
     override fun onCreate() = true
 

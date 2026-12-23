@@ -4,7 +4,7 @@ use super::{Failure, Listed, Remote};
 use adv_shell::network::Version;
 use quick_xml::events::Event;
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{CONTENT_RANGE, ETAG, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
 use reqwest::{Method, StatusCode, Url};
 use std::io::Read;
 use std::time::Duration;
@@ -118,6 +118,10 @@ impl Remote for WebDav {
                 .header("Content-Type", "application/xml; charset=utf-8")
                 .body(PROPERTIES),
         )?;
+        // A login page answers 200.
+        if response.status() != StatusCode::MULTI_STATUS {
+            return Err(Failure::Unreachable(response.status().to_string()));
+        }
         let mut body = String::new();
         response
             .take(LISTING_LIMIT)
@@ -156,13 +160,23 @@ impl Remote for WebDav {
         } else if offset != 0 || bytes.len() as u64 != version.size {
             // The server ignores ranges and would send whole files.
             return Err(Failure::Unsupported);
-        }
-        // Where a redirect leads, tags follow another scheme.
-        if response.url().origin() == url.origin()
-            && !version.tag.is_empty()
-            && header(ETAG).is_some_and(|tag| opaque(tag) != opaque(&version.tag))
+        } else if response
+            .content_length()
+            .is_some_and(|length| length != version.size)
         {
             return Err(Failure::Changed);
+        }
+        // Where a redirect leads, tags and times follow another scheme.
+        if response.url().origin() == url.origin() {
+            let changed = match header(ETAG).filter(|_| !version.tag.is_empty()) {
+                Some(tag) => opaque(tag) != opaque(&version.tag),
+                None => header(LAST_MODIFIED)
+                    .filter(|_| version.modified != 0)
+                    .is_some_and(|time| seconds(time) != version.modified),
+            };
+            if changed {
+                return Err(Failure::Changed);
+            }
         }
         response
             .read_exact(bytes)
@@ -170,7 +184,16 @@ impl Remote for WebDav {
     }
 }
 
-/// The children in a `207 Multi-Status` answer about `folder`.
+/// An HTTP date in seconds since 1970, or 0.
+fn seconds(date: &str) -> u64 {
+    chrono::DateTime::parse_from_rfc2822(date.trim())
+        .ok()
+        .and_then(|time| time.timestamp().try_into().ok())
+        .unwrap_or(0)
+}
+
+/// The children in a `207 Multi-Status` answer about `folder`. An answer
+/// that is cut short or about another folder is no listing.
 fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
     let bad = |error: quick_xml::Error| Failure::Unreachable(format!("listing: {error}"));
     let mut reader = quick_xml::Reader::from_str(body);
@@ -178,6 +201,8 @@ fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
     let mut href = String::new();
     let mut version = Version::default();
     let mut directory = false;
+    let mut size = None;
+    let (mut itself, mut whole) = (false, false);
     let mut text = String::new();
     loop {
         match reader.read_event().map_err(bad)? {
@@ -187,6 +212,7 @@ fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
                         href.clear();
                         version = Version::default();
                         directory = false;
+                        size = None;
                     }
                     "collection" => directory = true,
                     _ => {}
@@ -203,16 +229,16 @@ fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
             },
             Event::End(tag) => match tag.local_name().as_ref() {
                 "href" => href = text.trim().to_owned(),
-                "getcontentlength" => version.size = text.trim().parse().unwrap_or(0),
+                "getcontentlength" => size = text.trim().parse().ok(),
                 "getlastmodified" => {
-                    version.modified = chrono::DateTime::parse_from_rfc2822(text.trim())
-                        .ok()
-                        .and_then(|time| time.timestamp().try_into().ok())
-                        .unwrap_or(0);
+                    version.modified = seconds(&text);
                 }
                 "getetag" => version.tag = text.trim().to_owned(),
                 "response" => {
-                    if let Some(name) = child(&href, folder) {
+                    let parts = folder.join(&href).ok().and_then(|url| parts(&url));
+                    itself |= parts.is_some() && parts == self::parts(folder);
+                    if let Some(name) = parts.and_then(|parts| child(parts, folder)) {
+                        version.size = size.unwrap_or(0);
                         entries.push(Listed {
                             name,
                             directory,
@@ -221,29 +247,37 @@ fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
                             } else {
                                 std::mem::take(&mut version)
                             },
+                            unsized_file: !directory && size.is_none(),
                         });
                     }
                 }
+                "multistatus" => whole = true,
                 _ => {}
             },
-            Event::Eof => return Ok(entries),
+            Event::Eof if itself && whole => return Ok(entries),
+            Event::Eof => {
+                return Err(Failure::Unreachable(
+                    "the listing is incomplete or about another folder".into(),
+                ));
+            }
             _ => {}
         }
     }
 }
 
-/// The name of the direct child of `folder` that `href` points at.
-fn child(href: &str, folder: &Url) -> Option<String> {
-    let path = |url: &Url| -> Option<Vec<String>> {
-        url.path_segments()?
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                let name = crate::sync_cloud::percent_decode(part);
-                (!name.contains('/')).then_some(name)
-            })
-            .collect()
-    };
-    let mut parts = path(&folder.join(href).ok()?)?;
-    let name = parts.pop()?;
-    (parts == path(folder)?).then_some(name)
+/// The names along a URL's path.
+fn parts(url: &Url) -> Option<Vec<String>> {
+    url.path_segments()?
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let name = crate::sync_cloud::percent_decode(part);
+            (!name.contains('/')).then_some(name)
+        })
+        .collect()
+}
+
+/// The last of `path` when the rest of it is `folder`.
+fn child(mut path: Vec<String>, folder: &Url) -> Option<String> {
+    let name = path.pop()?;
+    (path == parts(folder)?).then_some(name)
 }

@@ -5,7 +5,7 @@ use smb2::client::stream::FileReader;
 use smb2::client::tree::Tree;
 use smb2::{ClientConfig, ErrorKind, SmbClient};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tokio::runtime::{Builder, Runtime};
 use tokio::sync::Mutex;
 
@@ -14,11 +14,14 @@ const READERS: usize = 8;
 const CONNECT: Duration = Duration::from_secs(8);
 /// A sleeping disk answers its first request late.
 const RESPONSE: Duration = Duration::from_secs(20);
+/// An unused session is closed after this long: it wakes the device to keep the
+/// connection alive.
+const IDLE: Duration = Duration::from_secs(60);
 
 pub struct Smb {
     runtime: Runtime,
     config: ClientConfig,
-    session: Mutex<Option<Session>>,
+    session: Arc<Mutex<Option<Session>>>,
 }
 
 struct Session {
@@ -26,6 +29,33 @@ struct Session {
     share: Option<(String, Tree)>,
     /// Most recently used last.
     readers: Vec<(String, Arc<FileReader>)>,
+    used: Instant,
+}
+
+/// Forgets a session that failed; the next call starts over on a new one.
+fn reset<T>(session: &mut Option<Session>, result: Result<T, Failure>) -> Result<T, Failure> {
+    if matches!(result, Err(Failure::Unreachable(_))) {
+        *session = None;
+    }
+    result
+}
+
+/// Closes the session once nothing has used it for [`IDLE`].
+async fn close_when_idle(session: Arc<Mutex<Option<Session>>>) {
+    let mut wait = IDLE;
+    loop {
+        tokio::time::sleep(wait).await;
+        let mut session = session.lock().await;
+        let Some(open) = session.as_ref() else {
+            return;
+        };
+        let unused = open.used.elapsed();
+        if unused >= IDLE {
+            *session = None;
+            return;
+        }
+        wait = IDLE - unused;
+    }
 }
 
 /// `share/folder/file` as its share and the path in it.
@@ -35,9 +65,10 @@ fn split(path: &str) -> (&str, &str) {
 
 fn failure(error: smb2::Error) -> Failure {
     match error.kind() {
-        ErrorKind::AuthRequired | ErrorKind::SigningRequired | ErrorKind::AccessDenied => {
-            Failure::Denied(error.to_string())
-        }
+        ErrorKind::AuthRequired
+        | ErrorKind::SigningRequired
+        | ErrorKind::GuestSessionRefused
+        | ErrorKind::AccessDenied => Failure::Denied(error.to_string()),
         ErrorKind::NotFound => Failure::Missing,
         _ => Failure::Unreachable(error.to_string()),
     }
@@ -56,10 +87,9 @@ fn is_version(reader: &FileReader, version: &Version) -> bool {
 
 impl Smb {
     pub fn new(address: &str, username: &str, password: &str) -> Result<Self, Failure> {
-        let address = address
-            .trim()
-            .trim_start_matches("smb://")
-            .trim_matches('/');
+        // Shares are chosen later, so a pasted link gives its server only.
+        let address = address.trim().trim_start_matches("smb://");
+        let address = address.split('/').next().unwrap_or_default();
         // A bare IPv6 address holds colons of its own.
         let addr = match address.rsplit_once(':') {
             Some((host, port)) if port.parse::<u16>().is_ok() && !host.contains(':') => {
@@ -87,7 +117,7 @@ impl Smb {
                 response_timeout: Some(RESPONSE),
                 ..ClientConfig::default()
             },
-            session: Mutex::new(None),
+            session: Arc::default(),
         })
     }
 
@@ -104,14 +134,28 @@ impl Smb {
                 client,
                 share: None,
                 readers: Vec::new(),
+                used: Instant::now(),
             });
+            tokio::spawn(close_when_idle(self.session.clone()));
         }
-        Ok(session.as_mut().expect("connected above"))
+        let session = session.as_mut().expect("connected above");
+        session.used = Instant::now();
+        Ok(session)
     }
 
     async fn reader(&self, path: &str, version: &Version) -> Result<Arc<FileReader>, Failure> {
         let mut session = self.session.lock().await;
-        let session = self.connected(&mut session).await?;
+        let result = self.opened(&mut session, path, version).await;
+        reset(&mut session, result)
+    }
+
+    async fn opened(
+        &self,
+        session: &mut Option<Session>,
+        path: &str,
+        version: &Version,
+    ) -> Result<Arc<FileReader>, Failure> {
+        let session = self.connected(session).await?;
         if let Some(at) = session.readers.iter().position(|(open, _)| open == path) {
             let entry = session.readers.remove(at);
             if entry.1.is_current() && is_version(&entry.1, version) {
@@ -134,6 +178,50 @@ impl Smb {
         session.readers.push((path.into(), reader.clone()));
         Ok(reader)
     }
+
+    async fn children(
+        &self,
+        session: &mut Option<Session>,
+        path: &str,
+    ) -> Result<Vec<Listed>, Failure> {
+        let session = self.connected(session).await?;
+        if path.is_empty() {
+            let shares = session.client.list_shares().await.map_err(failure)?;
+            return Ok(shares
+                .into_iter()
+                // Hidden and administrative shares end in `$`.
+                .filter(|share| !share.name.ends_with('$'))
+                .map(|share| Listed {
+                    name: share.name,
+                    directory: true,
+                    version: Version::default(),
+                    unsized_file: false,
+                })
+                .collect());
+        }
+        let (share, folder) = split(path);
+        session.enter(share).await?;
+        let (_, tree) = session.share.as_mut().expect("entered above");
+        let entries = session
+            .client
+            .list_directory(tree, folder)
+            .await
+            .map_err(failure)?;
+        Ok(entries
+            .into_iter()
+            .filter(|entry| !matches!(entry.name.as_str(), "." | "..") && !entry.is_link())
+            .map(|entry| Listed {
+                version: Version {
+                    size: entry.size,
+                    modified: seconds(entry.modified),
+                    tag: String::new(),
+                },
+                name: entry.name,
+                directory: entry.is_directory,
+                unsized_file: false,
+            })
+            .collect())
+    }
 }
 
 impl Session {
@@ -150,48 +238,9 @@ impl Session {
 impl Remote for Smb {
     fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
         self.runtime.block_on(async {
-            let mut guard = self.session.lock().await;
-            let session = self.connected(&mut guard).await?;
-            if path.is_empty() {
-                let shares = session.client.list_shares().await.map_err(failure)?;
-                return Ok(shares
-                    .into_iter()
-                    // Hidden and administrative shares end in `$`.
-                    .filter(|share| !share.name.ends_with('$'))
-                    .map(|share| Listed {
-                        name: share.name,
-                        directory: true,
-                        version: Version::default(),
-                    })
-                    .collect());
-            }
-            let (share, folder) = split(path);
-            session.enter(share).await?;
-            let (_, tree) = session.share.as_mut().expect("entered above");
-            let entries = match session.client.list_directory(tree, folder).await {
-                Ok(entries) => entries,
-                Err(error) => {
-                    // The next call starts over on a new connection.
-                    let failure = failure(error);
-                    if matches!(failure, Failure::Unreachable(_)) {
-                        *guard = None;
-                    }
-                    return Err(failure);
-                }
-            };
-            Ok(entries
-                .into_iter()
-                .filter(|entry| !matches!(entry.name.as_str(), "." | "..") && !entry.is_link())
-                .map(|entry| Listed {
-                    version: Version {
-                        size: entry.size,
-                        modified: seconds(entry.modified),
-                        tag: String::new(),
-                    },
-                    name: entry.name,
-                    directory: entry.is_directory,
-                })
-                .collect())
+            let mut session = self.session.lock().await;
+            let result = self.children(&mut session, path).await;
+            reset(&mut session, result)
         })
     }
 

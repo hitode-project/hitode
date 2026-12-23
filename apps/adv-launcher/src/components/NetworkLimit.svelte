@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -9,9 +10,7 @@
   let busy = $state(false);
   let problem = $state("");
 
-  $effect(() => {
-    void Promise.all([network.load(), network.loadGames()]).catch((error) => (problem = networkError(error)));
-  });
+  onMount(() => void Promise.all([network.load(), network.loadGames()]).catch((error) => (problem = networkError(error))));
 
   async function set(limit: number, clearAfterPlay: boolean) {
     busy = true;

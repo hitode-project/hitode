@@ -378,10 +378,10 @@ A network game is a folder of sparse files with a server's names, sizes and time
 
 ### HOST-NET-1 Reads on demand
 
-**Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read that waits for the server MUST suspend only its own guest thread.
+**Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read or program image that waits for the server MUST suspend only its own guest thread.
 **Verification**: Test
 
-Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. A fault in a mapped view blocks the machine until its block arrives.
+Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives.
 
 ### HOST-NET-2 Storage limit
 
@@ -392,8 +392,10 @@ Transfers in flight can exceed the limit by one run of blocks for each worker.
 
 ### HOST-NET-3 Local changes
 
-**Rule**: Before the guest changes a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, moved or deleted here. The server's files MUST NOT be written.
+**Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written.
 **Verification**: Test
+
+Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only.
 
 > Warning: a block that is evicted from, or fetched into, a changed file loses a save.
 
@@ -401,6 +403,8 @@ Transfers in flight can exceed the limit by one run of blocks for each worker.
 
 **Rule**: A read whose bytes cannot be fetched MUST wait and retry, and MUST NOT fail or return other bytes. A server file that differs from the listed version MUST NOT supply bytes until the listing is refreshed. Closing the store MUST end every wait.
 **Verification**: Test
+
+A failing file does not hold up the others, and read-ahead that fails is dropped, so an idle game does not call the server. After a WebDAV redirect to another server only the file's size tells a change.
 
 ### HOST-NET-5 Servers
 
@@ -416,7 +420,7 @@ A WebDAV server can redirect a read to a cloud drive's own servers. A server tha
 **Applies to**: Launcher
 **Verification**: Test
 
-An incomplete copy cannot be exported.
+A listing without files or without the started program counts as no answer: the server's drive may be missing. An incomplete copy cannot be exported.
 
 ### HOST-NET-7 Shared limit
 
@@ -432,7 +436,7 @@ An incomplete copy cannot be exported.
 
 ### HOST-NET-9 Host reads of network files
 
-**Rule**: A save snapshot MUST contain the server's bytes of a file that is not here yet, or fail. It MUST NOT contain the zeros of a missing block.
+**Rule**: A save snapshot MUST contain the server's bytes of a file that is not here yet, or fail. It MUST NOT contain the zeros of a missing block. Android's file provider MUST NOT open or rename such a file.
 **Applies to**: Launcher
 **Verification**: Test
 

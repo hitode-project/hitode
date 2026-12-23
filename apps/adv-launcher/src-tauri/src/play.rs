@@ -191,11 +191,10 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
-    if let Err(error) = crate::network::finished(window.app_handle()) {
-        log::warn!("network: {error}");
-    }
-    let needs_post_save =
-        save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
+    let network_game = crate::network::ended();
+    let needs_post_save = save_mode != crate::saves::MergeMode::Disabled
+        || revert_to_set_id.is_some()
+        || network_game.is_some();
     if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -215,6 +214,11 @@ pub(crate) fn finished(
             }
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
+            }
+            if let Some(game) = network_game
+                && let Err(error) = crate::network::clear_after_play(&app, &game)
+            {
+                log::warn!("network: {error}");
             }
             // Hold the Activity lease across local save settlement and temporary-set
             // revert so a fast relaunch cannot race them, then release before sync.
@@ -347,6 +351,14 @@ impl Playback {
                 _ => candidate.to_path_buf(),
             }
         });
+        // Before the check below: this brings back a program that is missing.
+        #[cfg(not(windows))]
+        let network = {
+            let (app, exe, discs) = (app.clone(), exe.clone(), self.discs.clone());
+            tauri::async_runtime::spawn_blocking(move || crate::network::attach(&app, &exe, &discs))
+                .await
+                .map_err(|e| e.to_string())??
+        };
         match std::fs::metadata(program.as_deref().unwrap_or(&exe)) {
             _ if setup.is_some() => {}
             Ok(meta) if meta.is_file() => {}
@@ -359,15 +371,10 @@ impl Playback {
                 });
             }
         }
-        let mut options = self.options(exe.clone(), data_dir.clone(), codepage)?;
+        let mut options = self.options(exe, data_dir.clone(), codepage)?;
         #[cfg(not(windows))]
         {
-            let (network, discs) = (app.clone(), self.discs.clone());
-            options.network = tauri::async_runtime::spawn_blocking(move || {
-                crate::network::attach(&network, &exe, &discs)
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+            options.network = network;
         }
         options.main_arguments = main_arguments;
         options.program = program.map(|path| adv_shell::Program {

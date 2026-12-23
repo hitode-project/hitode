@@ -43,6 +43,10 @@
     : adding.total ? t("正在下载程序文件 {0} / {1}", storageSize(adding.bytes), storageSize(adding.total))
     : t("正在读取文件列表（{0}）", adding.files));
 
+  // Another address or account does not get the stored password.
+  const keepsPassword = $derived(network.withPassword.includes(form.id) && network.servers.some((known) =>
+    known.id === form.id && known.kind === form.kind && known.address === form.address.trim() && known.username === form.username));
+
   function blank(): Server {
     return { id: "", kind: "smb", name: "", address: "", username: "", allowHttp: false };
   }
@@ -89,9 +93,10 @@
   }
 
   function connect() {
+    const current = ++visit;
     void run(async () => {
-      const keeps = password === "" && network.withPassword.includes(form.id);
-      enter(await network.save(form, keeps ? null : password));
+      const saved = await network.save(form, password === "" && keepsPassword ? null : password);
+      if (current === visit) enter(saved);
     });
   }
 
@@ -190,7 +195,7 @@
         <span class="sub">{t("密码或应用专用密码")}</span>
         <input type="password" autocomplete="current-password" bind:value={password}
           onkeydown={(event) => { if (event.key === "Enter" && form.address.trim() && !busy) connect(); }}
-          placeholder={network.withPassword.includes(form.id) ? t("已保存（留空保持不变）") : ""} />
+          placeholder={keepsPassword ? t("已保存（留空保持不变）") : ""} />
       </label>
       {#if form.kind === "webdav"}
         <div class="row">

@@ -12,8 +12,8 @@ pub mod gamepad;
 mod heap;
 mod host_error;
 mod panic_report;
-#[cfg(host_view)]
 pub use adv_runtime::network;
+#[cfg(host_view)]
 pub use adv_runtime::system_font_families;
 #[cfg(host_view)]
 pub use adv_runtime::wine::session::{

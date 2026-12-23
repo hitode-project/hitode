@@ -46,6 +46,8 @@ pub struct Listed {
     pub name: String,
     pub directory: bool,
     pub version: Version,
+    /// The server does not say how large the file is.
+    pub unsized_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -145,6 +147,9 @@ fn walk(
         for child in remote.list(&join(path, &folder))? {
             if LITTER.contains(&child.name.as_str()) {
                 continue;
+            }
+            if child.unsized_file {
+                return Err(Failure::Unsupported);
             }
             let path = join(&folder, &child.name);
             if child.directory && depth < MAX_DEPTH {
@@ -319,11 +324,13 @@ impl Home {
         };
         for entry in entries {
             let id = entry?.file_name().to_string_lossy().into_owned();
-            if crate::game_storage::copy_id(&id)
-                && self.imports().join(&id).is_dir()
-                && let Some(origin) = self.origin(&id)?
-            {
-                games.push((id, origin));
+            if crate::game_storage::copy_id(&id) && self.imports().join(&id).is_dir() {
+                match self.origin(&id) {
+                    Ok(Some(origin)) => games.push((id, origin)),
+                    Ok(None) => {}
+                    // One damaged game leaves the others playable.
+                    Err(error) => log::warn!("network game {id}: {error}"),
+                }
             }
         }
         games.sort_by_key(|(_, origin)| origin.last_used);
@@ -376,19 +383,71 @@ impl Network {
         flag
     }
 
+    /// The store of the game that `exe` belongs to, up to date and ready to start.
+    fn refresh(
+        &self,
+        home: &Home,
+        exe: &Path,
+        discs: &[PathBuf],
+        running: impl Fn() -> bool,
+    ) -> Reply<Option<(String, Arc<Store>)>> {
+        let Some((id, mut origin)) = copy_of(home, exe).map_err(|e| e.to_string())? else {
+            return Ok(None);
+        };
+        let config = home.config().map_err(|e| e.to_string())?;
+        let limit = self.make_room(home, &id, config.limit)?;
+        let store = self.open(home, &id, &origin, limit)?;
+        store.set_limit(limit).map_err(|e| e.to_string())?;
+        // A folder without the game is not the game: its drive may be missing.
+        let local = exe.exists() && !adv_shell::network::is_remote(exe);
+        let program = exe.strip_prefix(store.root()).ok();
+        let holds_game = |listing: &[Entry]| {
+            local || program.is_none_or(|exe| listing.iter().any(|e| Path::new(&e.path) == exe))
+        };
+        let listing = home.connect(&origin.server).and_then(|remote| {
+            let listing = walk(&*remote, &origin.path, |_| running())?;
+            holds_game(&listing)
+                .then_some(listing)
+                .ok_or_else(|| Failure::Missing.into())
+        });
+        let host_reads =
+            |path: &Path| Store::host_reads(path) || discs.iter().any(|disc| disc.ends_with(path));
+        match listing {
+            Ok(listing) => store.update(&listing).map_err(|e| e.to_string())?,
+            _ if !running() => return Err("cancelled".into()),
+            // What is here is playable until a read misses.
+            Err(_) if !store.is_empty() && store.has(host_reads) => {}
+            Err(error) => return Err(error),
+        }
+        store.complete(host_reads, |_| running()).map_err(code)?;
+        origin.last_used = crate::library::now();
+        home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
+        Ok(Some((id, store)))
+    }
+
     /// Room for `id` within the limit all games share: at least half of it, for
     /// which the games played longest ago give up their blocks first.
     fn make_room(&self, home: &Home, id: &str, limit: u64) -> Reply<u64> {
+        let held = self.shrink(home, id, limit / 2)?;
+        Ok(limit - held.min(limit / 2))
+    }
+
+    /// Frees blocks of all games but `except`, those played longest ago first,
+    /// until they hold `target` bytes at most. Returns what they hold.
+    fn shrink(&self, home: &Home, except: &str, target: u64) -> Reply<u64> {
         let mut others = Vec::new();
-        for (other, origin) in home.games().map_err(|e| e.to_string())? {
-            if other != id {
-                let store = self.open(home, &other, &origin, u64::MAX)?;
-                others.push((store.evictable(), store));
+        for (id, origin) in home.games().map_err(|e| e.to_string())? {
+            if id == except {
+                continue;
+            }
+            match self.open(home, &id, &origin, u64::MAX) {
+                Ok(store) => others.push((store.evictable(), store)),
+                Err(error) => log::warn!("network game {id}: {error}"),
             }
         }
         let mut held: u64 = others.iter().map(|(held, _)| held).sum();
         for (bytes, store) in &others {
-            let excess = held.saturating_sub(limit / 2);
+            let excess = held.saturating_sub(target);
             if excess == 0 {
                 break;
             }
@@ -396,7 +455,7 @@ impl Network {
             store.set_limit(bytes - freed).map_err(|e| e.to_string())?;
             held -= freed;
         }
-        Ok(limit - held.min(limit / 2))
+        Ok(held)
     }
 }
 
@@ -465,32 +524,12 @@ fn copy_of(home: &Home, path: &Path) -> io::Result<Option<(String, Origin)>> {
 /// Before `exe` starts: takes the server's current files and downloads what the
 /// session reads itself. None for a game that is not on a server.
 pub(crate) fn attach(app: &AppHandle, exe: &Path, discs: &[PathBuf]) -> Reply<Option<Arc<Store>>> {
-    let home = Home::of(app)?;
-    let Some((id, mut origin)) = copy_of(&home, exe).map_err(|e| e.to_string())? else {
-        return Ok(None);
-    };
     let network = self::network();
     let cancelled = network.cancellable();
     let running = || !cancelled.load(Ordering::Acquire);
-    let config = home.config().map_err(|e| e.to_string())?;
-    let limit = network.make_room(&home, &id, config.limit)?;
-    let store = network.open(&home, &id, &origin, limit)?;
-    store.set_limit(limit).map_err(|e| e.to_string())?;
-    let listing = home
-        .connect(&origin.server)
-        .and_then(|remote| walk(&*remote, &origin.path, |_| running()).map_err(String::from));
-    let host_reads =
-        |path: &Path| Store::host_reads(path) || discs.iter().any(|disc| disc.ends_with(path));
-    match listing {
-        Ok(listing) => store.update(&listing).map_err(|e| e.to_string())?,
-        _ if !running() => return Err("cancelled".into()),
-        // What is here is playable until a read misses.
-        Err(_) if store.has(host_reads) => {}
-        Err(error) => return Err(error),
-    }
-    store.complete(host_reads, |_| running()).map_err(code)?;
-    origin.last_used = crate::library::now();
-    home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
+    let Some((id, store)) = network.refresh(&Home::of(app)?, exe, discs, running)? else {
+        return Ok(None);
+    };
     let window = app.clone();
     store
         .watch(PATIENCE, move |status| {
@@ -510,18 +549,20 @@ pub(crate) fn abandon() {
     }
 }
 
-/// After a session: frees the game's blocks when the player asked for that.
-pub(crate) fn finished(app: &AppHandle) -> Reply<()> {
-    let network = self::network();
-    let Some((id, _)) = network.playing.lock().unwrap().take() else {
-        return Ok(());
-    };
+/// The game that was played, once its session has ended.
+pub(crate) fn ended() -> Option<String> {
+    let played = network().playing.lock().unwrap().take();
+    played.map(|(id, _)| id)
+}
+
+/// Frees a game's blocks after play when the player asked for that.
+pub(crate) fn clear_after_play(app: &AppHandle, id: &str) -> Reply<()> {
     let home = Home::of(app)?;
     if !home.config().map_err(|e| e.to_string())?.clear_after_play {
         return Ok(());
     }
-    let origin = game(&home, &id)?;
-    let store = network.open(&home, &id, &origin, u64::MAX)?;
+    let origin = game(&home, id)?;
+    let store = network().open(&home, id, &origin, u64::MAX)?;
     store.set_limit(0).map_err(|e| e.to_string())
 }
 
@@ -532,7 +573,7 @@ pub(crate) fn complete(app: &AppHandle, id: &str) -> Reply<bool> {
         return Ok(true);
     };
     let store = network().open(&home, id, &origin, u64::MAX)?;
-    Ok(store.has(|_| true))
+    Ok(!store.is_empty() && store.has(|_| true))
 }
 
 /// After the managed copy `id` was deleted.
@@ -826,26 +867,30 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
     blocking(move || {
         let config = home.config().map_err(|e| e.to_string())?;
         let network = self::network();
-        home.games()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|(id, origin)| {
-                let store = network.open(&home, &id, &origin, u64::MAX)?;
-                let status = store.status();
-                Ok(NetworkGame {
-                    server: config
-                        .servers
-                        .iter()
-                        .find(|server| server.id == origin.server)
-                        .map(|server| server.name.clone()),
-                    path: origin.path,
-                    cached: status.cached,
-                    total: status.total,
-                    offline: store.has(|_| true),
-                    id,
-                })
+        let games = home.games().map_err(|e| e.to_string())?;
+        let described = games.into_iter().filter_map(|(id, origin)| {
+            let store = match network.open(&home, &id, &origin, u64::MAX) {
+                Ok(store) => store,
+                Err(error) => {
+                    log::warn!("network game {id}: {error}");
+                    return None;
+                }
+            };
+            let status = store.status();
+            Some(NetworkGame {
+                server: config
+                    .servers
+                    .iter()
+                    .find(|server| server.id == origin.server)
+                    .map(|server| server.name.clone()),
+                path: origin.path,
+                cached: status.cached,
+                total: status.total,
+                offline: !store.is_empty() && store.has(|_| true),
+                id,
             })
-            .collect()
+        });
+        Ok(described.collect())
     })
     .await
 }
@@ -916,8 +961,7 @@ pub async fn network_set_limit(app: AppHandle, limit: u64, clear_after_play: boo
         config.limit = limit;
         config.clear_after_play = clear_after_play;
         home.save_config(&config).map_err(|e| e.to_string())?;
-        // No game is favored, so all of them fit into half the limit.
-        network().make_room(&home, "", limit).map(drop)
+        network().shrink(&home, "", limit).map(drop)
     })
     .await
 }

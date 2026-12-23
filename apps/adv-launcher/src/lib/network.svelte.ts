@@ -108,7 +108,8 @@ class Network {
   }
 
   async loadGames(): Promise<void> {
-    this.games = await call("network_games", {}, this.games);
+    const games = await call<NetworkGame[] | null>("network_games", {}, null);
+    if (games) this.games = games;
   }
 
   /** A null password keeps the stored one. */
