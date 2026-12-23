@@ -37,10 +37,10 @@ pub fn read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         Err(Error::Status(status::BAD_DEVICE_TYPE)) => return server_read(env, args),
         Err(error) => return status::finish(Err(error)),
     };
-    if let Some(outcome) = super::network::guest::before_read(env, &fd, offset, length, args, read)
-    {
-        return outcome;
-    }
+    let _hold = match super::network::guest::before_read(env, &fd, offset, length, args, read) {
+        Ok(hold) => hold,
+        Err(outcome) => return outcome,
+    };
     let result = (|| {
         if fd.access & 1 == 0 {
             return Err(0xc000_0022u32.into());
@@ -955,11 +955,19 @@ fn segmented_io(env: &mut Env<'_>, args: &[u32], writing: bool) -> Outcome {
         Ok(fd) => fd,
         Err(error) => return status::finish(Err(error)),
     };
-    // Unbuffered scatter reads are rare enough to complete the file for them.
-    let call = if writing { write_gather } else { read_scatter };
-    if let Some(outcome) = super::network::guest::before_change(env, fd.fd, args, call) {
-        return outcome;
-    }
+    let _hold = if writing {
+        if let Some(outcome) = super::network::guest::before_change(env, fd.fd, args, write_gather)
+        {
+            return outcome;
+        }
+        None
+    } else {
+        use super::network::guest::before_read;
+        match before_read(env, &fd, offset, length, args, read_scatter) {
+            Ok(hold) => hold,
+            Err(outcome) => return outcome,
+        }
+    };
     let result = (|| {
         if fd.kind != FD_TYPE_FILE || fd.options & FILE_SYNCHRONOUS_IO != 0 || fd.options & 8 == 0 {
             if event != 0 {

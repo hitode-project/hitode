@@ -381,21 +381,21 @@ A network game is a folder of sparse files with a server's names, sizes and time
 **Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read or program image that waits for the server MUST suspend only its own guest thread.
 **Verification**: Test
 
-Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives.
+Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives. A network file that the manifest does not name is an error to read.
 
 ### HOST-NET-2 Storage limit
 
-**Rule**: Blocks MUST return their space to the file system, least recently used first, when they exceed the player's limit. Files the host reads itself, files the player downloaded and blocks a read waits for MUST stay. The manifest MUST NOT name a block that the file does not hold, even after a crash.
+**Rule**: Blocks MUST return their space to the file system, least recently used first, when they exceed the player's limit. Files the host reads itself, blocks a read needs and games the player downloads in full MUST stay. The manifest MUST NOT name a block that the file does not hold, even after a crash.
 **Verification**: Test
 
-Transfers in flight can exceed the limit by one run of blocks for each worker.
+A block counts with the space the file system allocates for it. Transfers in flight can exceed the limit by one run of blocks for each worker. A single read larger than the limit exceeds it until the read ends. A paused download stays until the player frees it. APFS allocates holes of a few megabytes when it writes a file out. Each save of the manifest frees them again.
 
 ### HOST-NET-3 Local changes
 
 **Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written.
 **Verification**: Test
 
-Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only.
+Setting the time or the read-only attribute is a change. Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only. Of two server names that differ only in case, a case-insensitive file system holds the first.
 
 > Warning: a block that is evicted from, or fetched into, a changed file loses a save.
 
@@ -404,11 +404,11 @@ Files below a renamed folder still come from the server. An edit outside a sessi
 **Rule**: A read whose bytes cannot be fetched MUST wait and retry, and MUST NOT fail or return other bytes. A server file that differs from the listed version MUST NOT supply bytes until the listing is refreshed. Closing the store MUST end every wait.
 **Verification**: Test
 
-A failing file does not hold up the others, and read-ahead that fails is dropped, so an idle game does not call the server. After a WebDAV redirect to another server only the file's size tells a change.
+A failing file does not hold up the others, and read-ahead that fails is dropped, so an idle game does not call the server. After a WebDAV redirect to another server, or when the server sends neither a tag nor a time, only the file's size tells a change.
 
 ### HOST-NET-5 Servers
 
-**Rule**: The launcher MUST read network games over SMB 2 or later and over WebDAV with ranged requests. A redirect MUST NOT take the account to another server. Unencrypted HTTP MUST need the player's consent.
+**Rule**: The launcher MUST read network games over SMB 2 or later and over WebDAV with ranged requests. A redirect MUST NOT take the account to another server. Unencrypted HTTP MUST need the player's consent, on this device too.
 **Applies to**: Launcher
 **Verification**: Test
 
@@ -416,7 +416,7 @@ A WebDAV server can redirect a read to a cloud drive's own servers. A server tha
 
 ### HOST-NET-6 Adding and starting
 
-**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
+**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
 **Applies to**: Launcher
 **Verification**: Test
 
@@ -430,7 +430,7 @@ A listing without files or without the started program counts as no answer: the 
 
 ### HOST-NET-8 Server passwords
 
-**Rule**: Passwords MUST be stored apart from the server list and MUST NOT reach the front end, a log or a backup. A changed address, account or protocol MUST discard the stored password.
+**Rule**: Passwords MUST be stored apart from the server list and MUST NOT reach the front end, a log or a backup. A password MUST be used only for the address, account and protocol it was entered for.
 **Applies to**: Launcher
 **Verification**: Test
 

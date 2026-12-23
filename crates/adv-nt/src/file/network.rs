@@ -16,12 +16,15 @@
 //! manifest stopped naming the block. An extended attribute ties a file to its
 //! entry, so a file that replaced another counts as local. While a listing is
 //! applied the manifest says so, and opening it again finishes the work. A
-//! file keeps the server's time through every fetch and hole, so a complete
-//! file with another time was edited behind the store's back and is local too.
+//! file keeps the server's time, in whole seconds, through every fetch and
+//! hole, so a complete file with another time was edited behind the store's
+//! back and is local too.
 //! A lock beside the manifest keeps a second store out until the first has saved.
 //!
 //! Every write to a sparse file and every hole happens under the file's gate,
-//! and none happens once the file was released to the guest.
+//! and none happens once the file was released to the guest. A [`Hold`] keeps a
+//! file's blocks from eviction between the check that they are here and the
+//! read.
 pub(crate) mod guest;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -32,7 +35,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 
 /// The unit of presence and eviction.
@@ -45,12 +48,19 @@ const WORKERS: usize = 4;
 const WANT_LIFE: Duration = Duration::from_secs(2);
 /// Fetched bytes after which the manifest is written again.
 const SAVE_EVERY: u64 = 32 * 1024 * 1024;
+/// What a fetch counts as at least: until the next save, the system may
+/// allocate the hole around its blocks, see [`Shared::free_gaps`].
+const SAVE_STEP: u64 = SAVE_EVERY / 16;
 /// How long a download that the player watches retries before it fails.
 const PATIENCE: Duration = Duration::from_secs(10);
 const RETRY_MIN: Duration = Duration::from_millis(500);
 const RETRY_MAX: Duration = Duration::from_secs(8);
 /// Host files kept open between fetches.
 const OPEN_FILES: usize = 64;
+/// The same with deleted files, which the guest may still read.
+const OPEN_DELETED: usize = 512;
+/// What file systems allocate at least.
+const PAGE: u64 = 4096;
 const MAGIC: &[u8; 8] = b"HTNETF02";
 const TAG: &CStr = c"user.hitode.network";
 
@@ -119,7 +129,7 @@ pub struct RemoteFile {
     version: Version,
     /// Relative to the store's root.
     path: Mutex<PathBuf>,
-    /// A file the host reads itself or the player downloaded; never evicted.
+    /// A file the host reads itself; never evicted.
     pinned: AtomicBool,
     /// Set under the gate once the file belongs to the guest.
     released: AtomicBool,
@@ -130,23 +140,19 @@ pub struct RemoteFile {
     /// Its name is gone or about to go, so `file` must stay open.
     unlinked: AtomicBool,
     present: Vec<AtomicU64>,
-    /// The store clock at a block's last use, with `HOT` once it was reused.
+    /// The store clock at a block's last use.
     used: Vec<AtomicU32>,
-    /// Held shared from the presence check to the end of a read and while a
-    /// fetch stores blocks; held alone to clear, punch or release.
+    /// Held shared for a presence check and while a fetch stores blocks; held
+    /// alone to clear, punch or release.
     gate: RwLock<()>,
+    /// Live [`Hold`]s, taken under the gate.
+    holds: AtomicU32,
     /// Opened on demand, see [`Shared::open`]. An open descriptor also keeps
     /// the inode of a deleted file from naming a new one.
     file: Mutex<Option<Arc<File>>>,
     next: AtomicU64,
 }
 
-const HOT: u32 = 1 << 31;
-/// Uses this many fetches apart count as separate uses.
-const REUSE: u32 = 32;
-/// How many fetches longer a reused block stays than one read once, so that a
-/// scan or a film does not push out what the game keeps coming back to.
-const HOT_LIFE: u32 = 4096;
 /// The most blocks one request queues; a longer wait asks again.
 const ASK: u64 = 256;
 
@@ -167,6 +173,7 @@ impl RemoteFile {
                 .collect(),
             used: (0..blocks).map(|_| AtomicU32::new(0)).collect(),
             gate: RwLock::new(()),
+            holds: AtomicU32::new(0),
             file: Mutex::new(None),
             next: AtomicU64::new(u64::MAX),
             version,
@@ -200,6 +207,11 @@ impl RemoteFile {
         (self.version.size - block * BLOCK).min(BLOCK)
     }
 
+    /// What the block takes on the device.
+    fn block_space(&self, block: u64) -> u64 {
+        self.block_len(block).next_multiple_of(PAGE)
+    }
+
     /// The time the host file shows, whatever its blocks went through.
     fn stamp(&self, file: &File) -> io::Result<()> {
         file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(self.time()))
@@ -214,9 +226,17 @@ impl RemoteFile {
     }
 
     fn cached(&self) -> u64 {
+        self.sum(Self::block_len)
+    }
+
+    fn space(&self) -> u64 {
+        self.sum(Self::block_space)
+    }
+
+    fn sum(&self, size: impl Fn(&Self, u64) -> u64) -> u64 {
         (0..self.blocks())
             .filter(|&block| self.has(block))
-            .map(|block| self.block_len(block))
+            .map(|block| size(self, block))
             .sum()
     }
 
@@ -227,6 +247,42 @@ impl RemoteFile {
             return 0..0;
         }
         offset / BLOCK..end.div_ceil(BLOCK)
+    }
+
+    /// Gives back what the host file takes beyond the present blocks. Nothing
+    /// else may store blocks meanwhile.
+    fn punch_gaps(&self, host: &File) -> io::Result<()> {
+        if host.metadata()?.blocks() * 512 < self.space() + BLOCK {
+            return Ok(());
+        }
+        let mut at = 0;
+        while let Some(start) = (at..self.blocks()).find(|&block| !self.has(block)) {
+            at = (start..self.blocks())
+                .find(|&block| self.has(block))
+                .unwrap_or(self.blocks());
+            let end = (at * BLOCK).min(self.version.size);
+            punch(host, start * BLOCK, end - start * BLOCK)?;
+        }
+        self.stamp(host)
+    }
+
+    /// Forgets blocks that a power failure took although the manifest has them.
+    fn check_stored(&self, host: &File) -> io::Result<()> {
+        let size = self.version.size;
+        if host.metadata()?.len() != size {
+            return Ok(());
+        }
+        let mut at = 0;
+        while let Some(block) = (at..self.blocks()).find(|&block| self.has(block)) {
+            let gap = hole(host, block * BLOCK)?;
+            if gap >= size {
+                break;
+            }
+            // Up to the hole the bytes are here; its own block is not.
+            self.clear(gap / BLOCK);
+            at = gap / BLOCK + 1;
+        }
+        Ok(())
     }
 
     /// Nothing of it is here.
@@ -242,12 +298,14 @@ impl RemoteFile {
 
     fn touch(&self, span: std::ops::Range<u64>, clock: u32) {
         for block in span {
-            let cell = &self.used[block as usize];
-            let old = cell.load(Ordering::Relaxed);
-            let last = old & !HOT;
-            let hot = old & HOT != 0 || (last != 0 && clock.saturating_sub(last) >= REUSE);
-            cell.store(clock | if hot { HOT } else { 0 }, Ordering::Relaxed);
+            self.used[block as usize].store(clock, Ordering::Relaxed);
         }
+    }
+
+    /// Whether someone other than the store changed this complete file.
+    fn edited(&self, metadata: &std::fs::Metadata) -> bool {
+        (metadata.mtime(), metadata.mtime_nsec()) != (self.time() as i64, 0)
+            && self.complete(0..self.blocks())
     }
 }
 
@@ -264,6 +322,13 @@ struct Want {
     seen: Instant,
 }
 
+/// What a worker does next.
+enum Task {
+    Fetch(u64, std::ops::Range<u64>),
+    /// Brings the blocks back below the limit.
+    Trim,
+}
+
 struct Failing {
     trouble: Trouble,
     delay: Duration,
@@ -274,6 +339,7 @@ struct Failing {
 struct Queue {
     jobs: VecDeque<Job>,
     queued: HashSet<Job>,
+    trim: bool,
     wants: Vec<Want>,
     /// Files whose last fetch failed. One of them never holds up the others.
     failing: HashMap<u64, Failing>,
@@ -337,7 +403,9 @@ struct Shared {
     root: PathBuf,
     manifest: PathBuf,
     limit: AtomicU64,
-    /// Bytes present in files that are not pinned.
+    /// The player wants the whole game here, so nothing is evicted.
+    keep: AtomicBool,
+    /// Space of the blocks that may be evicted.
     evictable: AtomicU64,
     unsaved: AtomicU64,
     clock: AtomicU32,
@@ -352,11 +420,15 @@ struct Shared {
     closed: AtomicBool,
     /// The files on disk may not match a manifest yet, see [`Store::update`].
     updating: AtomicBool,
+    /// Starts the workers at the first request.
+    started: Once,
     /// Held shared while a worker stores fetched blocks.
     storing: RwLock<()>,
     /// Serializes manifest writes and eviction. True once the store has gone;
     /// a request still under way then finds nothing left to do.
     saving: Mutex<bool>,
+    /// The manifest as it is on disk.
+    written: Mutex<Vec<u8>>,
     /// Ids of files with an open descriptor, the oldest first.
     open: Mutex<VecDeque<u64>>,
     /// Locked for as long as this store owns the manifest.
@@ -370,16 +442,41 @@ pub struct Store {
     shared: Arc<Shared>,
 }
 
+/// Keeps a file's blocks from eviction while someone reads them.
+pub struct Hold {
+    shared: Arc<Shared>,
+    file: Arc<RemoteFile>,
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.file.holds.fetch_sub(1, Ordering::AcqRel);
+        // Eviction passed over what this read held.
+        if self.shared.over_limit() {
+            lock(&self.shared.queue).trim = true;
+            self.shared.start();
+            self.shared.work.notify_one();
+        }
+    }
+}
+
 /// The result of asking for bytes without blocking.
-pub enum Access<'a> {
+pub enum Access {
     /// The bytes are in the file and stay there while this is held.
-    Ready(RwLockReadGuard<'a, ()>),
+    Ready(Hold),
     /// Missing, for as long as these bytes have been asked for.
     Pending(Duration),
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// The first byte from `offset` that the file system does not store.
+fn hole(file: &File, offset: u64) -> io::Result<u64> {
+    // SAFETY: a live descriptor.
+    let at = unsafe { libc::lseek(file.as_raw_fd(), offset as libc::off_t, libc::SEEK_HOLE) };
+    u64::try_from(at).map_err(|_| io::Error::last_os_error())
 }
 
 /// A listing's path as one below the game folder.
@@ -491,7 +588,6 @@ fn sync(file: &File) -> io::Result<()> {
 
 /// Returns a block-aligned range's space to the file system.
 fn punch(file: &File, offset: u64, length: u64) -> io::Result<()> {
-    const PAGE: u64 = 4096;
     let length = length.next_multiple_of(PAGE);
     #[cfg(target_vendor = "apple")]
     {
@@ -541,6 +637,27 @@ fn host_reads(path: &Path) -> bool {
 }
 
 impl Shared {
+    fn start(self: &Arc<Self>) {
+        self.started.call_once(|| {
+            for index in 0..WORKERS {
+                let shared = self.clone();
+                std::thread::Builder::new()
+                    .name(format!("network-files-{index}"))
+                    .spawn(move || shared.work())
+                    .expect("a thread for network files");
+            }
+        });
+    }
+
+    fn over_limit(&self) -> bool {
+        self.evictable.load(Ordering::Acquire) > self.limit.load(Ordering::Acquire)
+    }
+
+    /// Whether eviction leaves the file alone.
+    fn fixed(&self, file: &RemoteFile) -> bool {
+        self.keep.load(Ordering::Acquire) || file.pinned.load(Ordering::Acquire)
+    }
+
     fn file(&self, id: u64) -> Option<Arc<RemoteFile>> {
         self.files.read().unwrap().by_id.get(&id).cloned()
     }
@@ -559,45 +676,78 @@ impl Shared {
             *slot = Some(opened.clone());
             opened
         };
-        let oldest = {
-            let mut open = lock(&self.open);
-            open.push_back(file.id);
-            (open.len() > OPEN_FILES)
-                .then(|| open.pop_front())
-                .flatten()
-        };
-        if let Some(old) = oldest.and_then(|id| self.file(id))
-            && !old.unlinked.load(Ordering::Acquire)
-        {
-            *lock(&old.file) = None;
+        let mut open = lock(&self.open);
+        open.push_back(file.id);
+        if open.len() > OPEN_FILES {
+            let files = self.files.read().unwrap();
+            let deleted = |id: &u64| {
+                let file = files.by_id.get(id);
+                file.is_some_and(|file| file.unlinked.load(Ordering::Acquire))
+            };
+            let earlier = open.len() - 1;
+            let oldest = (0..earlier)
+                .find(|&at| !deleted(&open[at]))
+                .or((open.len() > OPEN_DELETED).then_some(0));
+            if let Some(old) = oldest
+                .and_then(|at| open.remove(at))
+                .and_then(|id| files.by_id.get(&id))
+            {
+                *lock(&old.file) = None;
+            }
         }
         Ok(opened)
     }
 
-    /// Makes the blocks that a manifest is about to name true on disk.
-    fn settle(&self, file: &RemoteFile) -> io::Result<()> {
+    /// Makes the blocks that a manifest is about to name true on disk. Returns
+    /// whether the file had new ones.
+    fn settle(&self, file: &RemoteFile) -> io::Result<bool> {
         if !file.dirty.swap(false, Ordering::AcqRel) {
-            return Ok(());
+            return Ok(false);
         }
-        let synced = match self.open(file) {
-            Ok(opened) => sync(&opened),
-            // Replaced or deleted behind the store's back; opening the store
-            // again finds that out.
-            Err(error)
-                if error.raw_os_error().is_none() || error.kind() == io::ErrorKind::NotFound =>
-            {
-                Ok(())
-            }
+        let synced = match self.open_present(file) {
+            Ok(opened) => opened.map_or(Ok(()), |opened| sync(&opened)),
             Err(error) => Err(error),
         };
         if synced.is_err() {
             file.dirty.store(true, Ordering::Release);
         }
-        synced
+        synced.map(|()| true)
+    }
+
+    /// The host file, or None when it was replaced or deleted behind the store's
+    /// back; opening the store again finds that out.
+    fn open_present(&self, file: &RemoteFile) -> io::Result<Option<Arc<File>>> {
+        match self.open(file) {
+            Err(error)
+                if error.raw_os_error().is_none() || error.kind() == io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            opened => opened.map(Some),
+        }
+    }
+
+    /// Frees the space around the blocks: APFS allocates holes of up to about
+    /// 16 MiB when it writes a file out. The manifest on disk must not name an
+    /// absent block any more: such a hole can read as stored zeros later.
+    fn free_gaps(&self, file: &RemoteFile) -> io::Result<()> {
+        let Some(opened) = self.open_present(file)? else {
+            return Ok(());
+        };
+        let _gate = file.gate.write().unwrap();
+        if file.released.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        file.punch_gaps(&opened)
     }
 
     /// Queues what is missing. Returns how long this span has been waited for.
-    fn request(&self, file: &RemoteFile, span: std::ops::Range<u64>, ahead: u64) -> Duration {
+    fn request(
+        self: &Arc<Self>,
+        file: &RemoteFile,
+        span: std::ops::Range<u64>,
+        ahead: u64,
+    ) -> Duration {
         let now = Instant::now();
         let mut queue = lock(&self.queue);
         let queue = &mut *queue;
@@ -657,6 +807,7 @@ impl Shared {
             }
         }
         if added {
+            self.start();
             self.work.notify_all();
             if idle {
                 self.arrived.notify_all();
@@ -686,12 +837,15 @@ impl Shared {
         self.arrived.notify_all();
     }
 
-    /// The next run of adjacent queued blocks.
-    fn take(&self) -> Option<(u64, std::ops::Range<u64>)> {
+    /// The next run of adjacent queued blocks, or a due eviction.
+    fn take(&self) -> Option<Task> {
         let mut queue = lock(&self.queue);
         loop {
             if self.closed.load(Ordering::Acquire) {
                 return None;
+            }
+            if std::mem::take(&mut queue.trim) {
+                return Some(Task::Trim);
             }
             let now = Instant::now();
             let resting = |job: &Job| {
@@ -716,7 +870,7 @@ impl Shared {
                     queue.jobs.remove(at);
                     end += 1;
                 }
-                return Some((first.file, first.block..end));
+                return Some(Task::Fetch(first.file, first.block..end));
             }
             queue = match soonest {
                 Some(until) => {
@@ -762,18 +916,23 @@ impl Shared {
         for block in run.clone() {
             file.used[block as usize].fetch_max(clock, Ordering::Relaxed);
             if file.set(block) {
-                added += file.block_len(block);
+                added += file.block_space(block);
             }
         }
-        if !file.pinned.load(Ordering::Acquire) {
+        if !self.fixed(file) {
             self.evictable.fetch_add(added, Ordering::AcqRel);
         }
-        self.unsaved.fetch_add(added, Ordering::AcqRel);
+        self.unsaved
+            .fetch_add(added.max(SAVE_STEP), Ordering::AcqRel);
         Ok(())
     }
 
     fn work(&self) {
-        while let Some((id, run)) = self.take() {
+        while let Some(task) = self.take() {
+            let Task::Fetch(id, run) = task else {
+                self.fit();
+                continue;
+            };
             let result = self.file(id).map_or(Ok(()), |file| self.fetch(&file, &run));
             if self.closed.load(Ordering::Acquire) {
                 return;
@@ -805,17 +964,23 @@ impl Shared {
             if recovered {
                 self.work.notify_all();
             }
-            let limit = self.limit.load(Ordering::Acquire);
-            let result = if self.evictable.load(Ordering::Acquire) > limit {
-                self.evict(limit / 8 * 7)
-            } else if self.unsaved.load(Ordering::Acquire) >= SAVE_EVERY {
-                self.save()
-            } else {
-                Ok(())
-            };
-            if let Err(error) = result {
+            if self.over_limit() {
+                self.fit();
+            } else if self.unsaved.load(Ordering::Acquire) >= SAVE_EVERY
+                && let Err(error) = self.save()
+            {
                 log::warn!("network files: {error}");
             }
+        }
+    }
+
+    /// Evicts to a little below the limit, so not every fetch has to.
+    fn fit(&self) {
+        let limit = self.limit.load(Ordering::Acquire);
+        if self.over_limit()
+            && let Err(error) = self.evict(limit / 8 * 7)
+        {
+            log::warn!("network files: {error}");
         }
     }
 
@@ -859,7 +1024,7 @@ impl Shared {
         }
     }
 
-    /// Frees the least valuable blocks until at most `target` bytes remain.
+    /// Frees the blocks used longest ago until the rest takes `target` at most.
     fn evict(&self, target: u64) -> io::Result<()> {
         let gone = lock(&self.saving);
         if *gone {
@@ -877,14 +1042,13 @@ impl Shared {
         };
         let mut present = 0;
         let mut blocks = Vec::new();
-        for file in files.iter().filter(|f| !f.pinned.load(Ordering::Acquire)) {
+        for file in files.iter().filter(|file| !self.fixed(file)) {
             let spans: Vec<_> = wanted.iter().filter(|want| want.0 == file.id).collect();
             for block in (0..file.blocks()).filter(|&block| file.has(block)) {
-                present += file.block_len(block);
+                present += file.block_space(block);
                 if spans.iter().all(|(_, span)| !span.contains(&block)) {
                     let used = file.used[block as usize].load(Ordering::Relaxed);
-                    let bonus = if used & HOT != 0 { HOT_LIFE } else { 0 };
-                    blocks.push(((used & !HOT) + bonus, file, block));
+                    blocks.push((used, file, block));
                 }
             }
         }
@@ -894,10 +1058,10 @@ impl Shared {
             if present <= target {
                 break;
             }
-            // Readers that saw the block present finish before it goes.
             let _gate = file.gate.write().unwrap();
-            if file.clear(block) {
-                present -= file.block_len(block);
+            // Whoever holds the file saw the block present and reads it now.
+            if file.holds.load(Ordering::Acquire) == 0 && file.clear(block) {
+                present -= file.block_space(block);
                 victims.push((file, block));
             }
         }
@@ -906,20 +1070,37 @@ impl Shared {
         if victims.is_empty() {
             return Ok(());
         }
-        self.write_manifest()?;
+        if let Err(error) = self.write_manifest() {
+            // Nothing was punched yet, so the blocks are still here and count.
+            for (file, block) in victims {
+                file.set(block);
+            }
+            self.recount();
+            return Err(error);
+        }
+        let mut freed = Ok(());
         for (file, block) in victims {
-            let _gate = file.gate.write().unwrap();
-            // A read may have fetched the block again since.
-            if !file.has(block) {
-                // A replaced file has no space to give back.
-                let Ok(host) = self.open(file) else {
-                    continue;
-                };
-                punch(&host, block * BLOCK, file.block_len(block))?;
-                file.stamp(&host)?;
+            if let Err(error) = self.discard(file, block) {
+                // The next save tries the file's gaps again.
+                file.dirty.store(true, Ordering::Release);
+                freed = Err(error);
             }
         }
-        Ok(())
+        freed
+    }
+
+    /// Returns the space of a cleared block that the manifest no longer names.
+    fn discard(&self, file: &RemoteFile, block: u64) -> io::Result<()> {
+        let _gate = file.gate.write().unwrap();
+        // A read may have fetched the block again since.
+        if file.has(block) {
+            return Ok(());
+        }
+        let Some(host) = self.open_present(file)? else {
+            return Ok(());
+        };
+        punch(&host, block * BLOCK, file.block_len(block))?;
+        file.stamp(&host)
     }
 
     /// Requires `saving`.
@@ -930,29 +1111,76 @@ impl Shared {
             .unwrap()
             .by_id
             .values()
-            .filter(|file| !file.pinned.load(Ordering::Acquire))
-            .map(|file| file.cached())
+            .filter(|file| !self.fixed(file))
+            .map(|file| file.space())
             .sum();
         self.evictable.store(present, Ordering::Release);
     }
 
     /// Creates the sparse file of a manifest entry in one step, in place of an
-    /// older version. A file of the player's is never at this path, see `load`.
-    fn materialize(&self, file: &RemoteFile) -> io::Result<()> {
+    /// older version. Returns false when the path holds something else: a file
+    /// of the player's, or another entry whose name this file system does not
+    /// tell apart.
+    fn materialize(&self, file: &RemoteFile, others: &HashSet<u64>) -> io::Result<bool> {
         let host = self.root.join(&*lock(&file.path));
-        let parent = host.parent().expect("a path below the root");
-        std::fs::create_dir_all(parent)?;
-        let partial = parent.join(format!(".hitode-{}", file.id));
-        let created = File::create(&partial)?;
-        let whole = created
-            .set_len(file.version.size)
-            .and_then(|()| file.stamp(&created))
-            .and_then(|()| set_tag(&created, file.id))
-            .and_then(|()| std::fs::rename(&partial, &host));
-        if whole.is_err() {
-            let _ = std::fs::remove_file(&partial);
+        if let Some(found) = look(&host)? {
+            match tag(found.as_raw_fd()) {
+                Some(id) if id == file.id || !others.contains(&id) => {}
+                Some(_) => {
+                    log::warn!("network files: two names for one file: {}", file.remote);
+                    return Ok(false);
+                }
+                None => {
+                    lock(&self.detached).insert(file.remote.clone());
+                    return Ok(false);
+                }
+            }
         }
-        whole
+        std::fs::create_dir_all(host.parent().expect("a path below the root"))?;
+        // Beside the manifest, where no name of the game's can be in use.
+        let partial = self.manifest.with_extension("new");
+        let created = File::create(&partial)?;
+        created.set_len(file.version.size)?;
+        file.stamp(&created)?;
+        set_tag(&created, file.id)?;
+        std::fs::rename(&partial, &host)?;
+        Ok(true)
+    }
+
+    /// The host file of an entry, unless the player deleted, replaced, cut or
+    /// edited it. Then it is the player's from now on.
+    fn claim(&self, file: &RemoteFile) -> io::Result<Option<File>> {
+        let found = look(&self.root.join(&*lock(&file.path)))?;
+        if let Some(found) = found {
+            let metadata = found.metadata()?;
+            let tagged = tag(found.as_raw_fd());
+            if tagged == Some(file.id)
+                && metadata.len() == file.version.size
+                && !file.edited(&metadata)
+            {
+                return Ok(Some(found));
+            }
+            if tagged == Some(file.id) {
+                untag(&found)?;
+            }
+        }
+        lock(&self.detached).insert(file.remote.clone());
+        Ok(None)
+    }
+
+    /// Deletes files that no entry backs, which a lost manifest leaves behind.
+    /// Their missing bytes would read as zeros.
+    fn sweep(&self, folder: &Path) -> io::Result<()> {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                self.sweep(&entry.path())?;
+            } else if kind.is_file() && is_remote(&entry.path()) {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 
     fn save(&self) -> io::Result<()> {
@@ -967,12 +1195,39 @@ impl Shared {
     fn write_manifest(&self) -> io::Result<()> {
         self.unsaved.store(0, Ordering::Release);
         let files: Vec<_> = self.files.read().unwrap().by_id.values().cloned().collect();
+        let mut settled = Vec::new();
+        let written = self
+            .encode_manifest(&files, &mut settled)
+            .and_then(|bytes| self.replace_manifest(bytes));
+        for file in settled {
+            let freed = if written.is_ok() {
+                self.free_gaps(file)
+            } else {
+                Err(io::Error::other("the manifest was not written"))
+            };
+            if let Err(error) = freed {
+                // The next save tries again.
+                file.dirty.store(true, Ordering::Release);
+                log::warn!("network files: {error}");
+            }
+        }
+        written
+    }
+
+    /// The manifest of `files`, whose new blocks are on disk after this. Adds the
+    /// files that had some to `settled`.
+    fn encode_manifest<'a>(
+        &self,
+        files: &'a [Arc<RemoteFile>],
+        settled: &mut Vec<&'a RemoteFile>,
+    ) -> io::Result<Vec<u8>> {
         let mut bytes = MAGIC.to_vec();
         let text = |bytes: &mut Vec<u8>, text: &str| {
             bytes.extend((text.len() as u32).to_le_bytes());
             bytes.extend(text.as_bytes());
         };
-        bytes.push(u8::from(self.updating.load(Ordering::Acquire)));
+        let updating = u8::from(self.updating.load(Ordering::Acquire));
+        bytes.push(updating | u8::from(self.keep.load(Ordering::Acquire)) << 1);
         let detached = lock(&self.detached).clone();
         bytes.extend((detached.len() as u32).to_le_bytes());
         for path in &detached {
@@ -986,7 +1241,9 @@ impl Shared {
                 .iter()
                 .map(|word| word.load(Ordering::Acquire))
                 .collect();
-            self.settle(&file)?;
+            if self.settle(file)? {
+                settled.push(file);
+            }
             bytes.extend(file.id.to_le_bytes());
             bytes.push(u8::from(file.pinned.load(Ordering::Acquire)));
             text(&mut bytes, &file.remote);
@@ -999,6 +1256,14 @@ impl Shared {
                 bytes.extend(word.to_le_bytes());
             }
         }
+        Ok(bytes)
+    }
+
+    fn replace_manifest(&self, bytes: Vec<u8>) -> io::Result<()> {
+        let mut written = lock(&self.written);
+        if *written == bytes {
+            return Ok(());
+        }
         let partial = self.manifest.with_extension("tmp");
         let mut output = File::create(&partial)?;
         output.write_all(&bytes)?;
@@ -1006,7 +1271,9 @@ impl Shared {
         std::fs::rename(partial, &self.manifest)?;
         sync(&File::open(
             self.manifest.parent().expect("a manifest file"),
-        )?)
+        )?)?;
+        *written = bytes;
+        Ok(())
     }
 }
 
@@ -1014,58 +1281,35 @@ impl Shared {
     fn load(&self, recorded: Vec<RemoteFile>, updating: bool) -> io::Result<()> {
         let _saving = lock(&self.saving);
         let mut files = Files::default();
+        let ids: HashSet<u64> = recorded.iter().map(|file| file.id).collect();
         for file in recorded {
             let path = self.root.join(&*lock(&file.path));
-            let mut found = look(&path)?;
-            let ours = |found: &Option<File>| {
-                found.as_ref().is_some_and(|found| {
+            if updating {
+                // An interrupted update left no file yet, or an older version.
+                let made = look(&path)?.is_some_and(|found| {
                     tag(found.as_raw_fd()) == Some(file.id)
                         && found.metadata().is_ok_and(|m| m.len() == file.version.size)
-                })
-            };
-            // An interrupted update left no file yet, or an older version. An
-            // untagged file is the player's in any case.
-            if updating
-                && !ours(&found)
-                && found
-                    .as_ref()
-                    .is_none_or(|found| tag(found.as_raw_fd()).is_some())
-            {
-                file.forget();
-                self.materialize(&file)?;
-                found = look(&path)?;
+                });
+                if !made {
+                    file.forget();
+                    if !self.materialize(&file, &ids)? {
+                        continue;
+                    }
+                }
             }
-            let Some(opened) = found else {
-                lock(&self.detached).insert(file.remote.clone());
+            if let Some(found) = look(&path)? {
+                file.check_stored(&found)?;
+            }
+            let Some(opened) = self.claim(&file)? else {
                 continue;
             };
             let metadata = opened.metadata()?;
-            let held = metadata.blocks() * 512;
-            // Blocks that a power failure took although the manifest has them.
-            if held < file.cached() && file.cached() > 4096 {
-                file.forget();
-            }
-            let edited = metadata.mtime() != file.time() as i64;
-            if tag(opened.as_raw_fd()) != Some(file.id)
-                || metadata.len() != file.version.size
-                || (edited && file.complete(0..file.blocks()))
-            {
-                // Replaced, cut or edited here: the player's from now on.
-                if tag(opened.as_raw_fd()).is_some() {
-                    untag(&opened)?;
-                }
-                lock(&self.detached).insert(file.remote.clone());
-                continue;
-            }
-            // Space that a stopped run fetched or freed but did not finish.
-            if held > file.cached().next_multiple_of(BLOCK) {
-                let writable = OpenOptions::new().write(true).open(&path)?;
-                for block in (0..file.blocks()).filter(|&block| !file.has(block)) {
-                    punch(&writable, block * BLOCK, file.block_len(block))?;
-                }
-                file.stamp(&writable)?;
-            } else if edited {
-                file.stamp(&OpenOptions::new().write(true).open(&path)?)?;
+            // A stopped run may have left space or a time of its own.
+            let writable = || OpenOptions::new().write(true).open(&path);
+            if metadata.blocks() * 512 >= file.space() + BLOCK {
+                file.punch_gaps(&writable()?)?;
+            } else if (metadata.mtime(), metadata.mtime_nsec()) != (file.time() as i64, 0) {
+                file.stamp(&writable()?)?;
             }
             let file = Arc::new(file);
             files.by_inode.insert(inode(&metadata), file.clone());
@@ -1125,17 +1369,17 @@ impl Reader<'_> {
 #[derive(Default)]
 struct Manifest {
     updating: bool,
+    keep: bool,
     detached: BTreeSet<String>,
     files: Vec<RemoteFile>,
 }
 
-fn read_manifest(path: &Path) -> io::Result<Manifest> {
-    let bytes = std::fs::read(path)?;
-    let mut reader = Reader(&bytes);
+fn parse_manifest(bytes: &[u8]) -> io::Result<Manifest> {
+    let mut reader = Reader(bytes);
     if &reader.bytes::<8>()? != MAGIC {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let updating = reader.bytes::<1>()?[0] != 0;
+    let [flags] = reader.bytes()?;
     let mut detached = BTreeSet::new();
     for _ in 0..reader.int()? {
         detached.insert(reader.text()?);
@@ -1164,7 +1408,8 @@ fn read_manifest(path: &Path) -> io::Result<Manifest> {
         files.push(file);
     }
     Ok(Manifest {
-        updating,
+        updating: flags & 1 != 0,
+        keep: flags & 2 != 0,
         detached,
         files,
     })
@@ -1185,24 +1430,24 @@ impl Store {
         let owned = File::create(manifest.with_extension("lock"))?;
         // SAFETY: a live descriptor. A store that is just closing saves first.
         check(unsafe { libc::flock(owned.as_raw_fd(), libc::LOCK_EX) })?;
-        let recorded = match read_manifest(&manifest) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Manifest::default(),
+        let written = match std::fs::read(&manifest) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+            written => written?,
+        };
+        let recorded = if written.is_empty() {
+            Manifest::default()
+        } else {
             // The next listing builds it again; untagged files stay local.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-                ) =>
-            {
+            parse_manifest(&written).unwrap_or_else(|error| {
                 log::warn!("network files: damaged manifest: {error}");
                 Manifest::default()
-            }
-            recorded => recorded?,
+            })
         };
         let shared = Arc::new(Shared {
             root,
             manifest,
             limit: AtomicU64::new(limit),
+            keep: AtomicBool::new(recorded.keep),
             evictable: AtomicU64::new(0),
             unsaved: AtomicU64::new(0),
             clock: AtomicU32::new(0),
@@ -1213,21 +1458,16 @@ impl Store {
             arrived: Condvar::new(),
             closed: AtomicBool::new(false),
             updating: AtomicBool::new(false),
+            started: Once::new(),
             storing: RwLock::new(()),
             saving: Mutex::new(false),
+            written: Mutex::new(written),
             open: Mutex::default(),
             owned,
             source,
         });
         shared.load(recorded.files, recorded.updating)?;
-        let store = Self { shared };
-        for index in 0..WORKERS {
-            let shared = store.shared.clone();
-            std::thread::Builder::new()
-                .name(format!("network-files-{index}"))
-                .spawn(move || shared.work())?;
-        }
-        Ok(store)
+        Ok(Self { shared })
     }
 
     pub fn root(&self) -> &Path {
@@ -1257,8 +1497,20 @@ impl Store {
             let next = files.by_id.keys().next_back().map_or(1, |id| id + 1);
             (known, ready, next)
         };
+        if known.is_empty() {
+            shared.sweep(&shared.root)?;
+        }
         let mut created = Vec::new();
+        let mut outdated = Vec::new();
         let mut retired = Vec::new();
+        // The listing took time, in which files may have become the player's.
+        let mut claimed = |file: &Arc<RemoteFile>| -> io::Result<bool> {
+            let claimed = !ready.contains(&file.id) || shared.claim(file)?.is_some();
+            if !claimed {
+                retired.push(file.clone());
+            }
+            Ok(claimed)
+        };
         for (entry, path) in listing.iter().zip(paths) {
             if entry.directory {
                 std::fs::create_dir_all(shared.root.join(path))?;
@@ -1273,9 +1525,12 @@ impl Store {
                     continue;
                 }
                 Some(old) => {
+                    if !claimed(&old)? {
+                        continue;
+                    }
                     let path = lock(&old.path).clone();
                     let pinned = old.pinned.load(Ordering::Acquire);
-                    retired.push(old);
+                    outdated.push(old);
                     (path, pinned)
                 }
                 None if lock(&shared.detached).contains(&entry.path) => continue,
@@ -1293,7 +1548,13 @@ impl Store {
             created.push(Arc::new(file));
             next += 1;
         }
-        let gone: Vec<_> = known.into_values().collect();
+        let mut gone = Vec::new();
+        for old in known.into_values() {
+            if claimed(&old)? {
+                gone.push(old);
+            }
+        }
+        retired.append(&mut outdated);
         // From here to the end the folder may not match the manifest.
         shared.updating.store(true, Ordering::Release);
         if !gone.is_empty() {
@@ -1323,8 +1584,12 @@ impl Store {
         if !created.is_empty() {
             shared.write_manifest()?;
         }
+        let ids: HashSet<u64> = shared.files.read().unwrap().by_id.keys().copied().collect();
         for file in created {
-            shared.materialize(&file)?;
+            if !shared.materialize(&file, &ids)? {
+                shared.files.write().unwrap().by_id.remove(&file.id);
+                continue;
+            }
             let metadata = std::fs::metadata(shared.root.join(&*lock(&file.path)))?;
             shared
                 .files
@@ -1365,9 +1630,16 @@ impl Store {
 
     /// Whether the bytes can be read from the file now. Pending bytes are on
     /// their way; ask again.
-    pub fn access<'a>(&self, file: &'a RemoteFile, offset: u64, length: u64) -> Access<'a> {
+    pub fn access(&self, file: &Arc<RemoteFile>, offset: u64, length: u64) -> Access {
         let span = file.span(offset, length);
         let gate = file.gate.read().unwrap();
+        let hold = || {
+            file.holds.fetch_add(1, Ordering::AcqRel);
+            Access::Ready(Hold {
+                shared: self.shared.clone(),
+                file: file.clone(),
+            })
+        };
         let sequential = file.next.swap(span.end, Ordering::Relaxed);
         let ahead = if sequential == span.start || sequential == span.start + 1 {
             RUN
@@ -1376,19 +1648,17 @@ impl Store {
         };
         // The host file is the truth of a released one.
         if file.released.load(Ordering::Acquire) {
-            return Access::Ready(gate);
+            return hold();
         }
         if file.complete(span.clone()) {
-            file.touch(
-                span.clone(),
-                self.shared.clock.load(Ordering::Relaxed).max(1),
-            );
+            let clock = self.shared.clock.fetch_add(1, Ordering::Relaxed) + 1;
+            file.touch(span.clone(), clock);
             // Keep a sequential stream ahead of the guest.
             if ahead != 0 && span.end < file.blocks() && !file.has(span.end) {
                 self.shared.request(file, span.end..span.end, ahead);
             }
             self.shared.answered(file, &span);
-            return Access::Ready(gate);
+            return hold();
         }
         drop(gate);
         // Asking again for the same bytes must still look sequential.
@@ -1397,32 +1667,27 @@ impl Store {
     }
 
     /// Like [`Store::access`], blocking the thread. Fails once the store closes.
-    pub fn wait<'a>(
-        &self,
-        file: &'a RemoteFile,
-        offset: u64,
-        length: u64,
-    ) -> io::Result<RwLockReadGuard<'a, ()>> {
+    pub fn wait(&self, file: &Arc<RemoteFile>, offset: u64, length: u64) -> io::Result<Hold> {
         loop {
-            if let Some(gate) = self.wait_once(file, offset, length)? {
-                return Ok(gate);
+            if let Some(hold) = self.wait_once(file, offset, length)? {
+                return Ok(hold);
             }
         }
     }
 
     /// Like [`Store::wait`] for the launcher's own work: stops when `running`
     /// says so, and fails when the server does not answer for a while.
-    fn wait_patiently<'a>(
+    fn wait_patiently(
         &self,
-        file: &'a RemoteFile,
+        file: &Arc<RemoteFile>,
         offset: u64,
         length: u64,
         mut running: impl FnMut() -> bool,
-    ) -> io::Result<RwLockReadGuard<'a, ()>> {
+    ) -> io::Result<Hold> {
         let started = Instant::now();
         loop {
-            if let Some(gate) = self.wait_once(file, offset, length)? {
-                return Ok(gate);
+            if let Some(hold) = self.wait_once(file, offset, length)? {
+                return Ok(hold);
             }
             if !running() {
                 return Err(io::ErrorKind::Interrupted.into());
@@ -1438,24 +1703,26 @@ impl Store {
     /// The whole of a small file at `path`, for host code outside a session.
     pub fn contents(&self, path: &Path) -> io::Result<Vec<u8>> {
         let Some(file) = self.of_path(path) else {
-            return std::fs::read(path);
+            return if is_remote(path) {
+                Err(invalid("a file whose server is not known"))
+            } else {
+                std::fs::read(path)
+            };
         };
-        let gate = self.wait_patiently(&file, 0, file.size(), || true)?;
-        let bytes = std::fs::read(path);
-        drop(gate);
-        bytes
+        let _hold = self.wait_patiently(&file, 0, file.size(), || true)?;
+        std::fs::read(path)
     }
 
     /// Waits for one change of the store at most.
-    fn wait_once<'a>(
+    fn wait_once(
         &self,
-        file: &'a RemoteFile,
+        file: &Arc<RemoteFile>,
         offset: u64,
         length: u64,
-    ) -> io::Result<Option<RwLockReadGuard<'a, ()>>> {
+    ) -> io::Result<Option<Hold>> {
         let revision = lock(&self.shared.queue).revision;
-        if let Access::Ready(gate) = self.access(file, offset, length) {
-            return Ok(Some(gate));
+        if let Access::Ready(hold) = self.access(file, offset, length) {
+            return Ok(Some(hold));
         }
         let queue = lock(&self.shared.queue);
         // Renews the wait's claim on its blocks well within WANT_LIFE.
@@ -1477,32 +1744,43 @@ impl Store {
     }
 
     /// Reads what is in the file at `offset`, fetching it first if needed.
-    pub fn read(&self, file: &RemoteFile, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
-        let _gate = self.wait(file, offset, bytes.len() as u64)?;
+    pub fn read(&self, file: &Arc<RemoteFile>, offset: u64, bytes: &mut [u8]) -> io::Result<usize> {
+        let _hold = self.wait(file, offset, bytes.len() as u64)?;
         self.shared.open(file)?.read_at(bytes, offset)
     }
 
-    /// Turns a file into an ordinary local one, so the guest may change it. With
-    /// `keep`, returns false while bytes are missing; ask for the whole file
-    /// first. Without it, the caller has just cut the file to nothing.
-    pub fn release(&self, file: &RemoteFile, keep: bool) -> io::Result<bool> {
+    /// Turns a file into an ordinary local one, so the guest may change it.
+    /// Fails unless the caller holds the whole of it.
+    pub fn release(&self, file: &RemoteFile) -> io::Result<()> {
+        self.give_up(file, |host| {
+            if !file.complete(0..file.blocks()) {
+                return Err(invalid("bytes of the file are missing"));
+            }
+            sync(host)
+        })
+    }
+
+    /// The same for a file that the guest has just cut to nothing.
+    pub fn cut(&self, file: &RemoteFile) -> io::Result<()> {
+        // A fetch may have written since.
+        self.give_up(file, |host| host.set_len(0))
+    }
+
+    fn give_up(
+        &self,
+        file: &RemoteFile,
+        settle: impl Fn(&File) -> io::Result<()>,
+    ) -> io::Result<()> {
         let shared = &self.shared;
         let _saving = lock(&shared.saving);
         if shared.file(file.id).is_none() {
-            return Ok(true);
+            return Ok(());
         }
+        // Stays open for views that still read through the store.
         let opened = shared.open(file)?;
         {
             let _gate = file.gate.write().unwrap();
-            if keep && !file.complete(0..file.blocks()) {
-                return Ok(false);
-            }
-            if keep {
-                sync(&opened)?;
-            } else {
-                // A fetch may have written since the caller cut the file.
-                opened.set_len(0)?;
-            }
+            settle(&opened)?;
             untag(&opened)?;
             file.released.store(true, Ordering::Release);
         }
@@ -1513,8 +1791,7 @@ impl Store {
         }
         lock(&shared.detached).insert(file.remote.clone());
         shared.recount();
-        shared.write_manifest()?;
-        Ok(true)
+        shared.write_manifest()
     }
 
     /// Follows a rename of a file or of a folder above network files.
@@ -1554,29 +1831,54 @@ impl Store {
         }
     }
 
-    /// Downloads what matches `select`, reporting the bytes present so far.
+    /// Downloads what matches `select` and keeps it, reporting the bytes present
+    /// so far.
     pub fn complete(
         &self,
         select: impl Fn(&Path) -> bool,
-        mut progress: impl FnMut(u64) -> bool,
+        progress: impl FnMut(u64) -> bool,
     ) -> io::Result<()> {
-        let files: Vec<_> = self
-            .shared
-            .files
-            .read()
-            .unwrap()
+        let files = self.select(select);
+        for file in &files {
+            file.pinned.store(true, Ordering::Release);
+        }
+        self.fetch_all(files, progress)
+    }
+
+    /// Downloads the whole game. From the start of this until [`Store::free`],
+    /// nothing is evicted, so an interrupted download goes on where it stopped.
+    pub fn download(&self, progress: impl FnMut(u64) -> bool) -> io::Result<()> {
+        self.shared.keep.store(true, Ordering::Release);
+        self.fetch_all(self.select(|_| true), progress)
+    }
+
+    /// Whether the player wants the whole game here.
+    pub fn kept(&self) -> bool {
+        self.shared.keep.load(Ordering::Acquire)
+    }
+
+    fn select(&self, select: impl Fn(&Path) -> bool) -> Vec<Arc<RemoteFile>> {
+        let files = self.shared.files.read().unwrap();
+        files
             .by_id
             .values()
             .filter(|file| select(&lock(&file.path)))
             .cloned()
-            .collect();
+            .collect()
+    }
+
+    fn fetch_all(
+        &self,
+        files: Vec<Arc<RemoteFile>>,
+        mut progress: impl FnMut(u64) -> bool,
+    ) -> io::Result<()> {
+        {
+            let _saving = lock(&self.shared.saving);
+            self.shared.recount();
+            self.shared.write_manifest()?;
+        }
         let mut done = 0;
         for file in files {
-            file.pinned.store(true, Ordering::Release);
-            {
-                let _saving = lock(&self.shared.saving);
-                self.shared.recount();
-            }
             let mut offset = 0;
             while offset < file.size() {
                 let length = (file.size() - offset).min(RUN * BLOCK * WORKERS as u64);
@@ -1610,7 +1912,7 @@ impl Store {
         self.shared.files.read().unwrap().by_id.is_empty()
     }
 
-    /// Bytes that count toward the limit.
+    /// Space that counts toward the limit.
     pub fn evictable(&self) -> u64 {
         self.shared.evictable.load(Ordering::Acquire)
     }
@@ -1622,6 +1924,7 @@ impl Store {
 
     /// Frees every block the server can give again, except [`Store::prepare`]'s.
     pub fn free(&self) -> io::Result<()> {
+        self.shared.keep.store(false, Ordering::Release);
         for file in self.shared.files.read().unwrap().by_id.values() {
             let kept = host_reads(Path::new(&file.remote));
             file.pinned.store(kept, Ordering::Release);

@@ -84,7 +84,7 @@ impl Fixture {
     fn read(&self, store: &Store, path: &str, at: u64, length: usize) -> Vec<u8> {
         let host = File::open(self.path(path)).unwrap();
         let file = store.of_fd(host.as_raw_fd()).expect("a network file");
-        let _gate = store.wait(&file, at, length as u64).unwrap();
+        let _hold = store.wait(&file, at, length as u64).unwrap();
         let mut bytes = vec![0; length];
         host.read_exact_at(&mut bytes, at).unwrap();
         bytes
@@ -213,9 +213,9 @@ fn a_released_file_is_never_evicted_overwritten_or_refreshed() {
     let store = f.open(u64::MAX);
     store.update(&f.listing()).unwrap();
     let file = store.of_path(&f.path("save.dat")).unwrap();
-    assert!(!store.release(&file, true).unwrap());
+    store.release(&file).unwrap_err();
     drop(store.wait(&file, 0, file.size()).unwrap());
-    assert!(store.release(&file, true).unwrap());
+    store.release(&file).unwrap();
     assert!(store.of_path(&f.path("save.dat")).is_none());
     std::fs::write(f.path("save.dat"), b"my save").unwrap();
 
@@ -247,7 +247,7 @@ fn a_fetch_in_flight_cannot_write_into_a_file_the_guest_cut() {
         std::thread::yield_now();
     }
     std::fs::write(f.path("save.dat"), b"").unwrap();
-    assert!(store.release(&file, false).unwrap());
+    store.cut(&file).unwrap();
     std::fs::write(f.path("save.dat"), b"new").unwrap();
     *lock(&f.server.held) = false;
     f.server.freed.notify_all();
@@ -650,7 +650,7 @@ fn a_damaged_manifest_and_lost_blocks_are_fetched_again() {
         .write(true)
         .open(f.path("a.pak"))
         .unwrap();
-    punch(&host, 0, MB as u64).unwrap();
+    punch(&host, 5 * BLOCK, 4096).unwrap();
     host.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
         .unwrap();
     let store = f.open(u64::MAX);
@@ -678,4 +678,310 @@ fn a_new_version_of_a_downloaded_game_stays_downloaded() {
     f.read(&store, "a.pak", 0, MB);
     assert_eq!(store.evictable(), 0);
     assert!(store.has(|_| true));
+}
+
+impl Fixture {
+    /// A store that took the listing.
+    fn updated(&self, limit: u64) -> Store {
+        let store = self.open(limit);
+        store.update(&self.listing()).unwrap();
+        store
+    }
+}
+
+fn settled(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(20));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// spec: HOST-NET-9
+#[test]
+fn a_file_without_an_entry_is_never_read_as_zeros() {
+    let f = Fixture::new("orphan");
+    let data = pattern(3, 1000);
+    f.put("old/a.dat", 1, data.clone());
+    drop(f.updated(u64::MAX));
+    std::fs::rename(f.path("old"), f.path("moved")).unwrap();
+    std::fs::write(f.dir.join("manifest"), b"damaged").unwrap();
+    let store = f.open(u64::MAX);
+    store.contents(&f.path("moved/a.dat")).unwrap_err();
+    store.update(&f.listing()).unwrap();
+    assert!(!f.path("moved/a.dat").exists());
+    assert_eq!(store.contents(&f.path("old/a.dat")).unwrap(), data);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_small_file_that_lost_its_block_is_fetched_again() {
+    let f = Fixture::new("small");
+    let data = pattern(3, 1024);
+    f.put("a.dat", 1, data.clone());
+    let store = f.updated(u64::MAX);
+    store.complete(|_| true, |_| true).unwrap();
+    drop(store);
+    let host = OpenOptions::new()
+        .write(true)
+        .open(f.path("a.dat"))
+        .unwrap();
+    punch(&host, 0, 1024).unwrap();
+    host.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1))
+        .unwrap();
+    let store = f.open(u64::MAX);
+    assert!(!store.has(|_| true));
+    assert_eq!(store.contents(&f.path("a.dat")).unwrap(), data);
+}
+
+// spec: HOST-NET-3
+#[test]
+fn files_that_become_local_during_a_refresh_stay() {
+    let f = Fixture::new("refresh");
+    for name in [
+        "new.dat",
+        "edited.dat",
+        "deleted.dat",
+        "lost.dat",
+        "same.dat",
+    ] {
+        f.put(name, 1_700_000_000, pattern(1, 128));
+    }
+    let store = f.updated(u64::MAX);
+    store.complete(|_| true, |_| true).unwrap();
+    // The listing is under way; the player's changes come before its end.
+    for name in ["new.dat", "lost.dat"] {
+        std::fs::write(f.path("mine"), b"mine").unwrap();
+        std::fs::rename(f.path("mine"), f.path(name)).unwrap();
+    }
+    // In place, with the same size and within the same second.
+    std::fs::write(f.path("edited.dat"), pattern(7, 128)).unwrap();
+    File::open(f.path("edited.dat"))
+        .unwrap()
+        .set_modified(SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 700_000_000))
+        .unwrap();
+    std::fs::remove_file(f.path("deleted.dat")).unwrap();
+    for name in ["new.dat", "edited.dat", "deleted.dat"] {
+        f.put(name, 1_700_000_001, pattern(9, 128));
+    }
+    lock(&f.server.files).remove("lost.dat");
+    store.update(&f.listing()).unwrap();
+    store.free().unwrap();
+    drop(store);
+    for _ in 0..2 {
+        assert_eq!(std::fs::read(f.path("new.dat")).unwrap(), b"mine");
+        assert_eq!(std::fs::read(f.path("lost.dat")).unwrap(), b"mine");
+        assert_eq!(
+            std::fs::read(f.path("edited.dat")).unwrap(),
+            pattern(7, 128)
+        );
+        assert!(!f.path("deleted.dat").exists());
+        assert!(is_remote(&f.path("same.dat")));
+        drop(f.updated(u64::MAX));
+    }
+}
+
+// spec: HOST-NET-3
+#[test]
+fn names_that_the_file_system_does_not_tell_apart_share_no_file() {
+    let f = Fixture::new("names");
+    f.put("data.xp3", 1, pattern(7, 1024));
+    f.put("DATA.xp3", 1, pattern(8, 1024));
+    let mut listing = f.listing();
+    listing.sort_by(|a, b| b.path.cmp(&a.path));
+    let store = f.open(u64::MAX);
+    std::fs::write(f.path(".hitode-1"), b"mine").unwrap();
+    for _ in 0..2 {
+        store.update(&listing).unwrap();
+        assert_eq!(
+            store.contents(&f.path("data.xp3")).unwrap(),
+            pattern(7, 1024)
+        );
+    }
+    assert_eq!(std::fs::read(f.path(".hitode-1")).unwrap(), b"mine");
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_download_stays_until_the_player_frees_it() {
+    let f = Fixture::new("download");
+    f.put("a.pak", 1, pattern(5, 10 * MB));
+    let store = f.updated(0);
+    let paused = store.download(|done| done < 4 * MB as u64).unwrap_err();
+    assert_eq!(paused.kind(), io::ErrorKind::Interrupted);
+    drop(store);
+    let store = f.open(0);
+    assert!(store.kept() && store.status().cached >= 4 * MB as u64);
+    store.download(|_| true).unwrap();
+    // The new version of a file belongs to the download too.
+    f.put("a.pak", 2, pattern(6, 10 * MB));
+    store.update(&f.listing()).unwrap();
+    f.read(&store, "a.pak", 0, 2 * MB);
+    assert!(store.kept() && !store.has(|_| true));
+    assert!(f.space("a.pak") >= 2 * MB as u64);
+    store.free().unwrap();
+    assert!(!store.kept());
+    assert_eq!(f.space("a.pak"), 0);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_read_larger_than_the_limit_leaves_nothing_above_it() {
+    let f = Fixture::new("large");
+    let data = pattern(4, 16 * MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.updated(MB as u64);
+    assert_eq!(f.read(&store, "a.pak", 0, 16 * MB), data);
+    settled(|| f.space("a.pak") <= MB as u64);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn space_counts_as_the_device_allocates_it() {
+    let f = Fixture::new("allocated");
+    for i in 0..100 {
+        f.put(&format!("{i}"), 1, vec![1]);
+    }
+    let store = f.updated(16 * 4096);
+    for i in 0..100 {
+        f.read(&store, &format!("{i}"), 0, 1);
+    }
+    settled(|| (0..100).map(|i| f.space(&format!("{i}"))).sum::<u64>() <= 16 * 4096);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn the_block_used_longest_ago_goes_first() {
+    let f = Fixture::new("lru");
+    f.put("a.pak", 1, pattern(1, 3 * MB));
+    let store = f.updated(u64::MAX);
+    let file = store.of_path(&f.path("a.pak")).unwrap();
+    for block in [0, 20, 0] {
+        drop(store.wait(&file, block * BLOCK, 1).unwrap());
+    }
+    settled(|| lock(&store.shared.queue).queued.is_empty());
+    store.set_limit(BLOCK).unwrap();
+    assert!(file.has(0) && !file.has(20));
+}
+
+// spec: HOST-NET-1
+#[test]
+fn a_held_read_needs_the_server_no_more() {
+    let f = Fixture::new("held");
+    f.put("a.pak", 1, pattern(2, 100));
+    let store = f.updated(u64::MAX);
+    let file = store.of_path(&f.path("a.pak")).unwrap();
+    let hold = store.wait(&file, 0, 100).unwrap();
+    f.server.offline.store(true, Ordering::SeqCst);
+    store.set_limit(0).unwrap();
+    let mut bytes = [0; 100];
+    store.read(&file, 0, &mut bytes).unwrap();
+    assert_eq!(bytes[..], pattern(2, 100));
+    drop(hold);
+    settled(|| f.space("a.pak") == 0);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn space_that_could_not_be_freed_still_counts() {
+    let f = Fixture::new("failed-free");
+    let data = pattern(1, MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.updated(u64::MAX);
+    f.read(&store, "a.pak", 0, MB);
+    store.shared.save().unwrap();
+    // Nothing can be written where the next manifest goes.
+    std::fs::create_dir(f.dir.join("manifest.tmp")).unwrap();
+    store.free().unwrap_err();
+    assert_eq!(store.evictable(), MB as u64);
+    std::fs::remove_dir(f.dir.join("manifest.tmp")).unwrap();
+    assert_eq!(f.read(&store, "a.pak", 0, MB), data);
+    store.free().unwrap();
+    assert_eq!((store.evictable(), f.space("a.pak")), (0, 0));
+}
+
+// spec: HOST-NET-1
+#[test]
+fn deleted_files_hold_a_bounded_number_of_descriptors() {
+    let f = Fixture::new("unlinked");
+    let count = OPEN_DELETED + 20;
+    for i in 0..count {
+        f.put(&format!("{i}"), 1, vec![1; 3]);
+    }
+    let store = f.updated(u64::MAX);
+    // One that the guest still reads after it is gone.
+    let host = File::open(f.path("0")).unwrap();
+    let file = store.of_fd(host.as_raw_fd()).unwrap();
+    for i in 0..count {
+        store.deleting(&f.path(&format!("{i}"))).unwrap();
+        std::fs::remove_file(f.path(&format!("{i}"))).unwrap();
+        if i == OPEN_FILES + 10 {
+            let mut bytes = [0; 3];
+            store.read(&file, 0, &mut bytes).unwrap();
+            assert_eq!(bytes, [1; 3]);
+        }
+    }
+    let files = store.shared.files.read().unwrap();
+    let held = files.by_id.values().filter(|f| lock(&f.file).is_some());
+    assert_eq!(held.count(), OPEN_DELETED);
+}
+
+// spec: HOST-NET-1
+#[test]
+fn a_store_that_only_reports_starts_nothing_and_writes_nothing() {
+    let f = Fixture::new("report");
+    f.put("a.pak", 1, pattern(1, MB));
+    drop(f.updated(u64::MAX));
+    let written = || {
+        std::fs::metadata(f.dir.join("manifest"))
+            .unwrap()
+            .modified()
+            .unwrap()
+    };
+    let before = written();
+    let store = f.open(u64::MAX);
+    assert_eq!(store.status().total, MB as u64);
+    assert!(!store.shared.started.is_completed());
+    drop(store);
+    assert_eq!(written(), before);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn holes_between_scattered_blocks_take_no_space() {
+    let f = Fixture::new("gaps");
+    let data = pattern(5, 40 * MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.updated(u64::MAX);
+    // APFS allocates holes of a few megabytes when it writes a file out.
+    for i in 0..40 {
+        let at = (i * 17 % 40) * MB + 5;
+        assert_eq!(f.read(&store, "a.pak", at as u64, 10), data[at..at + 10]);
+    }
+    settled(|| lock(&store.shared.queue).queued.is_empty());
+    store.shared.save().unwrap();
+    assert_eq!(f.space("a.pak"), store.evictable());
+    assert!(store.evictable() < 10 * MB as u64);
+    store.complete(|_| true, |_| true).unwrap();
+    assert!(std::fs::read(f.path("a.pak")).unwrap() == data);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_block_keeps_its_bytes_until_no_manifest_names_it() {
+    let f = Fixture::new("order");
+    let data = pattern(1, 2 * MB);
+    f.put("a.pak", 1, data.clone());
+    let store = f.updated(u64::MAX);
+    f.read(&store, "a.pak", 0, MB);
+    store.shared.save().unwrap();
+    // New bytes make the next save look at the file's gaps.
+    f.read(&store, "a.pak", MB as u64, MB);
+    std::fs::create_dir(f.dir.join("manifest.tmp")).unwrap();
+    store.set_limit(0).unwrap_err();
+    // A power failure here leaves the old manifest and what it names.
+    assert!(std::fs::read(f.path("a.pak")).unwrap()[..MB] == data[..MB]);
+    std::fs::remove_dir(f.dir.join("manifest.tmp")).unwrap();
+    store.set_limit(0).unwrap();
+    assert_eq!(f.space("a.pak"), 0);
 }

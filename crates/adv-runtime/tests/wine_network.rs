@@ -72,6 +72,8 @@ fn a_guest_reads_maps_and_changes_files_that_a_server_supplies() {
         "moved.dat",
         "slot.dat",
         "gone.dat",
+        "locked.dat",
+        "scatter.dat",
     ] {
         files.insert(name, pattern(150_000));
     }
@@ -153,7 +155,11 @@ fn a_guest_reads_maps_and_changes_files_that_a_server_supplies() {
     assert_eq!(read("slot.dat"), b"slot");
     let missing = |name: &str| !Path::new(&game).join(name).exists();
     assert!(missing("gone.dat") && missing("moved.dat") && missing("save.tmp"));
-    let blocks = std::fs::metadata(game.join("data.pak")).unwrap().blocks();
-    assert_eq!(blocks, 0, "free() returned the space");
+    assert!(read("locked.dat") == original);
+    // Reads of any kind leave a file to the server.
+    for name in ["data.pak", "scatter.dat"] {
+        let blocks = std::fs::metadata(game.join(name)).unwrap().blocks();
+        assert_eq!(blocks, 0, "free() returned the space of {name}");
+    }
     std::fs::remove_dir_all(&root).unwrap();
 }

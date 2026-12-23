@@ -12,7 +12,7 @@ use std::time::Duration;
 use adv_cpu::backend::FilePage;
 use adv_machine::{Env, Outcome, Wait};
 
-use super::{Access, RemoteFile, Store};
+use super::{Access, Hold, RemoteFile, Store};
 use crate::file::volume::{Mounts, ReadFile, mounts};
 use crate::server::HandleFd;
 use crate::status::Error;
@@ -100,7 +100,8 @@ fn again(env: &mut Env<'_>, waited: Duration, args: &[u32], call: Call) -> Outco
     }
 }
 
-/// What to do instead of a read whose bytes have not arrived.
+/// Keeps the bytes of a read here until it is done, or says what to do instead
+/// while they have not arrived.
 pub(crate) fn before_read(
     env: &mut Env<'_>,
     fd: &HandleFd,
@@ -108,16 +109,22 @@ pub(crate) fn before_read(
     length: u32,
     args: &[u32],
     call: Call,
-) -> Option<Outcome> {
+) -> Result<Option<Hold>, Outcome> {
     let mounts = mounts(env);
-    let store = mounts.network()?;
-    let file = store.of_fd(fd.fd)?;
+    let Some((store, file)) = mounts
+        .network()
+        .and_then(|store| Some((store, store.of_fd(fd.fd)?)))
+    else {
+        return Ok(None);
+    };
     let given = if offset == 0 {
         None
     } else {
         // The call itself reports an unreadable offset.
         let mut bytes = [0; 8];
-        env.cpu.read(offset, &mut bytes).ok()?;
+        if env.cpu.read(offset, &mut bytes).is_err() {
+            return Ok(None);
+        }
         Some(i64::from_le_bytes(bytes))
             .filter(|&at| at != super::super::FILE_USE_FILE_POINTER_POSITION)
     };
@@ -126,10 +133,12 @@ pub(crate) fn before_read(
         // SAFETY: the server descriptor is live.
         None => unsafe { libc::lseek(fd.fd, 0, libc::SEEK_CUR) },
     });
-    let at = u64::try_from(at).ok()?;
+    let Ok(at) = u64::try_from(at) else {
+        return Ok(None);
+    };
     match store.access(&file, at, u64::from(length)) {
-        Access::Ready(_) => None,
-        Access::Pending(waited) => Some(again(env, waited, args, call)),
+        Access::Ready(hold) => Ok(Some(hold)),
+        Access::Pending(waited) => Err(again(env, waited, args, call)),
     }
 }
 
@@ -144,13 +153,12 @@ pub(crate) fn before_change(
     let mounts = mounts(env);
     let store = mounts.network()?;
     let file = store.of_fd(fd)?;
-    if let Access::Pending(waited) = store.access(&file, 0, file.size()) {
-        return Some(again(env, waited, args, call));
-    }
-    match store.release(&file, true) {
-        Ok(true) => None,
-        // Evicted in between.
-        Ok(false) => Some(again(env, Duration::ZERO, args, call)),
+    let _hold = match store.access(&file, 0, file.size()) {
+        Access::Ready(hold) => hold,
+        Access::Pending(waited) => return Some(again(env, waited, args, call)),
+    };
+    match store.release(&file) {
+        Ok(()) => None,
         Err(error) => {
             log::warn!("network files: {error}");
             Some(Outcome::Return(DISK_FULL))
@@ -158,19 +166,23 @@ pub(crate) fn before_change(
     }
 }
 
-/// What to do before the server reads a whole program image at once.
+/// Like [`before_read`] for a whole program image, which the server reads.
 pub(crate) fn before_image(
     env: &mut Env<'_>,
     fd: RawFd,
     args: &[u32],
     call: Call,
-) -> Option<Outcome> {
+) -> Result<Option<Hold>, Outcome> {
     let mounts = mounts(env);
-    let store = mounts.network()?;
-    let file = store.of_fd(fd)?;
+    let Some((store, file)) = mounts
+        .network()
+        .and_then(|store| Some((store, store.of_fd(fd)?)))
+    else {
+        return Ok(None);
+    };
     match store.access(&file, 0, file.size()) {
-        Access::Ready(_) => None,
-        Access::Pending(waited) => Some(again(env, waited, args, call)),
+        Access::Ready(hold) => Ok(Some(hold)),
+        Access::Pending(waited) => Err(again(env, waited, args, call)),
     }
 }
 
@@ -189,7 +201,7 @@ pub(crate) fn before_replace(
 /// After the guest cut a network file to nothing.
 pub(crate) fn cut(mounts: &Mounts, file: &RemoteFile) -> Result<(), Error> {
     if let Some(store) = mounts.network() {
-        store.release(file, false).map_err(failed)?;
+        store.cut(file).map_err(failed)?;
     }
     Ok(())
 }

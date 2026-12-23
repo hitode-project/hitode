@@ -119,6 +119,28 @@ int main(void)
     check("replaced bytes", ReadFile(file, text, 8, &done, NULL) && done == 4
         && !memcmp(text, "slot", 4));
     CloseHandle(file);
+    check("read-only", SetFileAttributesA("locked.dat", FILE_ATTRIBUTE_READONLY));
+    file = open_file("locked.dat", GENERIC_READ, OPEN_EXISTING);
+    check("read-only bytes", ReadFile(file, buffer, 150000, &done, NULL) && done == 150000
+        && matches(buffer, 0, done));
+    CloseHandle(file);
+
+    /* A scatter read takes its pages only. */
+    file = CreateFileA("scatter.dat", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+        FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED, NULL);
+    check("scatter.dat", file != INVALID_HANDLE_VALUE);
+    {
+        FILE_SEGMENT_ELEMENT segments[2] = {{0}};
+        OVERLAPPED where = {0};
+        BYTE *page = VirtualAlloc(NULL, 4096, MEM_COMMIT, PAGE_READWRITE);
+        segments[0].Buffer = PtrToPtr64(page);
+        where.Offset = 8192;
+        check("scatter", (ReadFileScatter(file, segments, 4096, NULL, &where)
+            || GetLastError() == ERROR_IO_PENDING)
+            && GetOverlappedResult(file, &where, &done, TRUE) && done == 4096
+            && matches(page, 8192, 4096));
+    }
+    CloseHandle(file);
     check("delete", DeleteFileA("gone.dat"));
     check("deleted", GetFileAttributesA("gone.dat") == INVALID_FILE_ATTRIBUTES);
     return 0;
