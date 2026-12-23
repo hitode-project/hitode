@@ -352,6 +352,12 @@ fn readback_uploads_do_not_repeatedly_drain_pending_draws() {
 // spec: GFX-REC-1, GFX-REC-2, GFX-REC-5
 #[test]
 fn readback_hands_off_the_changed_pass_and_keeps_the_next_target_queued() {
+    for batches in [1, 2] {
+        check_readback_tail(batches);
+    }
+}
+
+fn check_readback_tail(batches: usize) {
     let mut f = fixture();
     let system = f.surface(16, 12, 22, 2);
     let other = f.render_target(16, 12, 21);
@@ -375,14 +381,18 @@ fn readback_hands_off_the_changed_pass_and_keeps_the_next_target_queued() {
         assert_eq!(recording.core.commands.len(), if early { 1 } else { 3 });
         f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
         let batch = adv_device::gpu::Gpu::RECORDING_BATCH;
-        for _ in 0..=batch {
+        for _ in 0..=batch * batches {
             let d = draw(&mut f);
             record_draw(&mut f, d);
         }
-        // The encoder takes the next batch without consuming the unrelated
-        // clear or the last draw, which belongs to the actual readback.
+        // A second submission is useful only for a multi-batch tail. Both
+        // paths leave the unrelated clear and the last draw for the barrier.
         if early {
-            assert_eq!(frame(&mut env(&mut f), owner).core.commands.len(), 2);
+            let mut e = env(&mut f);
+            let recording = frame(&mut e, owner);
+            assert_eq!(recording.core.commands.len(), 2);
+            let prediction = recording.predicted_readback.as_ref().unwrap();
+            assert_eq!(prediction.resubmitted, batches > 1);
         }
         f.okay(
             "IDirect3DDevice9::GetRenderTargetData",

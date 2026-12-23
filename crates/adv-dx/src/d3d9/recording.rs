@@ -131,7 +131,8 @@ struct ReadbackStream {
     target: Content,
     expected: usize,
     queued: usize,
-    submitted: bool,
+    submitted_at: Option<usize>,
+    resubmitted: bool,
 }
 
 enum Handoff {
@@ -741,7 +742,8 @@ impl Recording {
                     target,
                     expected,
                     queued: 0,
-                    submitted: false,
+                    submitted_at: None,
+                    resubmitted: false,
                 })
         });
     }
@@ -756,15 +758,26 @@ impl Recording {
         if recorded <= stream.queued {
             return None;
         }
-        // Start GPU execution once, preferably between passes. Both sides
-        // of that submission can stream to the encoder in worker batches.
-        let action = if !stream.submitted
+        // Start GPU execution once, preferably between passes. When an early
+        // sub-pass switch leaves a large multi-batch tail before readback,
+        // submit once more halfway through that tail so the GPU does not idle.
+        let batch = adv_device::gpu::Gpu::RECORDING_BATCH;
+        let action = if stream.submitted_at.is_none()
             && end < stream.expected
             && (end != recorded || end == stream.expected.div_ceil(2))
         {
-            stream.submitted = true;
+            stream.submitted_at = Some(recorded);
             Handoff::Submit
-        } else if recorded - stream.queued >= adv_device::gpu::Gpu::RECORDING_BATCH {
+        } else if !stream.resubmitted
+            && end < stream.expected
+            && stream.submitted_at.is_some_and(|at| {
+                stream.expected.saturating_sub(at) >= 2 * batch
+                    && end >= (at + stream.expected).div_ceil(2)
+            })
+        {
+            stream.resubmitted = true;
+            Handoff::Submit
+        } else if recorded - stream.queued >= batch {
             Handoff::Encode
         } else {
             return None;

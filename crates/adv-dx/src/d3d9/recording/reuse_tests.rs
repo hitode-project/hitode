@@ -89,7 +89,8 @@ fn missed_readback_prediction_does_not_replay_whole_bounds() {
                 target,
                 expected: 10,
                 queued: 0,
-                submitted: false,
+                submitted_at: None,
+                resubmitted: false,
             });
         }
         if n > 0 {
