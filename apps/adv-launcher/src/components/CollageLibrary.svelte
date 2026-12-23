@@ -868,6 +868,9 @@
     scrollbar-width: none;
     overflow-anchor: none;
   }
+  .shelf::-webkit-scrollbar {
+    display: none;
+  }
   /* Translated stickers must not extend the scroll range past the illustration. */
   .sheet {
     position: relative;

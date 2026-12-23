@@ -189,6 +189,9 @@
     scrollbar-width: none;
     transition: translate var(--motion-medium) var(--ease-enter);
   }
+  .sheet::-webkit-scrollbar {
+    display: none;
+  }
   .sheet.dragging {
     transition: none;
   }

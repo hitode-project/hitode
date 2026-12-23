@@ -2380,6 +2380,9 @@
     box-shadow: none;
     border-radius: 0;
   }
+  .panel.floatingMenu::-webkit-scrollbar {
+    display: none;
+  }
   .floatingMenu .head {
     padding: 24px 28px 8px;
     background: var(--panel);
@@ -2496,6 +2499,9 @@
     min-height: 0;
     overflow-y: auto;
     scrollbar-width: none;
+  }
+  .phone .middle::-webkit-scrollbar {
+    display: none;
   }
   .phone .rows {
     padding: 0 16px 6px;

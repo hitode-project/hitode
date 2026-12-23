@@ -220,6 +220,9 @@
     display: flex;
     flex-direction: column;
   }
+  .items::-webkit-scrollbar {
+    display: none;
+  }
   .si {
     all: unset;
     box-sizing: border-box;

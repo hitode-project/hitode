@@ -89,6 +89,9 @@
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
   }
+  .side.floating::-webkit-scrollbar {
+    display: none;
+  }
   .floating .drag, .floating .navlabel, .floating .spacer { display: none; }
   .floating .rail-divider {
     display: block;

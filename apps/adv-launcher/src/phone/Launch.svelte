@@ -239,6 +239,9 @@
     flex-direction: column;
     scrollbar-width: none;
   }
+  .body::-webkit-scrollbar {
+    display: none;
+  }
   .center {
     flex: 1 0 auto;
     display: flex;

@@ -31,4 +31,7 @@
     padding: 8px calc(var(--safe-right) + 16px) calc(var(--safe-bottom) + 104px) calc(var(--safe-left) + 16px);
     scrollbar-width: none;
   }
+  main::-webkit-scrollbar {
+    display: none;
+  }
 </style>
