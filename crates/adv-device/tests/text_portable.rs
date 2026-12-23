@@ -2907,6 +2907,33 @@ fn outline_metrics_name_the_family_enumeration_listed() {
     }
 }
 
+// spec: DEV-FONT-3, DEV-FONT-4
+#[test]
+fn outline_metrics_name_an_installed_family_as_enumeration_does() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(LEGACY, true).unwrap();
+    for language in ["ja-JP", "zh-Hans"] {
+        text.set_language(language);
+        // Either language's legacy name, the typographic one and a vertical face.
+        for requested in [
+            "ADV Resource Fixture Medium",
+            "测试字体 Medium",
+            "ADV Resource Fixture",
+            "@测试字体 Medium",
+        ] {
+            let listed = text
+                .enumerate(Some(requested), FontEnumeration::Families)
+                .unwrap();
+            assert_eq!(listed[0].font.face, requested);
+            let names = text.outline_metrics(&font(requested)).unwrap().names;
+            assert_eq!(names[0], requested);
+        }
+    }
+    // An alias reports the real family in the guest UI language.
+    let alias = text.outline_metrics(&font("MS Shell Dlg")).unwrap();
+    assert_eq!(alias.names[0], "测试字体 Medium");
+}
+
 // spec: DEV-FONT-13
 #[test]
 fn families_nothing_provides_are_reported_without_bitmap_or_catalog_families() {

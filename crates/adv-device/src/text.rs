@@ -1329,7 +1329,8 @@ impl Text {
         Ok(self.font(request)?.metrics())
     }
     pub fn outline_metrics(&mut self, request: &FontRequest) -> Result<OutlineMetrics, TextError> {
-        self.font(request)?.outline_metrics()
+        let language = self.backend.language;
+        self.font(request)?.outline_metrics(language)
     }
     /// Unicode range, default and break characters from the same realized font
     /// that owns numeric metrics and glyph rasterization. These units cannot be

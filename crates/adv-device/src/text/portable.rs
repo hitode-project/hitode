@@ -685,7 +685,7 @@ impl Backend {
             false,
             false,
         )?;
-        font.outline_metrics()
+        font.outline_metrics(self.language)
     }
     pub(super) fn add_resource(
         &mut self,
@@ -1091,7 +1091,6 @@ impl Backend {
                 )
                 .collect(),
         };
-        let requested_name = named.map(str::to_lowercase);
         for (info, forced) in faces
             .into_iter()
             .filter(|(info, _)| !hidden.contains(&info.id))
@@ -1109,26 +1108,9 @@ impl Backend {
                 .map(|data| -> Result<_, TextError> {
                     let (bytes, index) = (data.as_ref().as_ref(), info.index);
                     let font = FontRef::from_index(bytes, index).map_err(font_error)?;
-                    // Report the legacy family GDI uses: the requested spelling
-                    // when it names one, else the guest UI language, else English.
-                    let requested = forced.clone().or_else(|| {
-                        let name = requested_name.as_deref()?;
-                        legacy_families(&font).find(|family| family.to_lowercase() == name)
-                    });
-                    let localized = self.language.and_then(|tag| {
-                        font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
-                            .find(|name| name.language() == Some(tag))
-                            .map(|name| name.to_string())
-                    });
-                    let name = requested
-                        .or(localized)
-                        .or_else(|| {
-                            font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
-                                .english_or_first()
-                                .map(|name| name.to_string())
-                        })
-                        .or_else(|| info.families.first().map(|family| family.0.clone()))
-                        .unwrap_or_default();
+                    let name = forced
+                        .clone()
+                        .unwrap_or_else(|| reported_family(&font, info, named, self.language));
                     let mut request = enumeration_request(info, name);
                     let signature = matches!(mode, FontEnumeration::FamiliesEx(_)).then(|| {
                         font.os2()
@@ -1943,6 +1925,38 @@ fn legacy_matches(db: &Database, store: &Mutex<FaceStore>, face: &FaceInfo, name
     }
     matched
 }
+/// The family name GDI reports for a face: the requested spelling when it
+/// names the face, else the legacy family in the guest UI language, else in
+/// English. A vertical request keeps its `@`.
+fn reported_family(
+    font: &FontRef<'_>,
+    info: &FaceInfo,
+    requested: Option<&str>,
+    language: Option<&str>,
+) -> String {
+    let vertical = requested.is_some_and(|name| name.starts_with('@'));
+    let strings = || font.localized_strings(skrifa::string::StringId::FAMILY_NAME);
+    let family = requested
+        .and_then(|name| {
+            let name = normalized_name(name);
+            legacy_families(font)
+                .chain(info.families.iter().map(|family| family.0.clone()))
+                .find(|family| family.to_lowercase() == name)
+        })
+        .or_else(|| {
+            strings()
+                .find(|name| language.is_some() && name.language() == language)
+                .or_else(|| strings().english_or_first())
+                .map(|name| name.to_string())
+        })
+        .or_else(|| info.families.first().map(|family| family.0.clone()))
+        .unwrap_or_default();
+    if vertical {
+        format!("@{family}")
+    } else {
+        family
+    }
+}
 /// The name ID 1 family in every language the font provides.
 fn legacy_families<'a>(font: &FontRef<'a>) -> impl Iterator<Item = String> + 'a {
     font.localized_strings(skrifa::string::StringId::FAMILY_NAME)
@@ -2644,9 +2658,11 @@ impl Font {
     /// Mac values from hhea, the box and minimum size from head and
     /// the underline and italic angle from post, scaled to this font's em
     /// as GDI scales them. Names are family, full (ID 4), subfamily (ID 2)
-    /// and unique (ID 3); the family is the requested one when the face
-    /// stands in for it.
-    pub(super) fn outline_metrics(&self) -> Result<OutlineMetrics, TextError> {
+    /// and unique (ID 3); the family is the one enumeration reports.
+    pub(super) fn outline_metrics(
+        &self,
+        language: Option<&str>,
+    ) -> Result<OutlineMetrics, TextError> {
         let font = self.primary.font()?;
         let (hhea, head) = (
             font.hhea().map_err(font_error)?,
@@ -2706,12 +2722,12 @@ impl Font {
         let family = if self.keeps_requested_name {
             self.request.face.clone()
         } else {
-            self.primary
-                .info
-                .families
-                .first()
-                .map(|name| name.0.clone())
-                .unwrap_or_else(|| name(skrifa::string::StringId::FAMILY_NAME))
+            let requested = self
+                .request
+                .default
+                .is_none()
+                .then_some(&*self.request.face);
+            reported_family(&font, &self.primary.info, requested, language)
         };
         let point = |px: i16, py: i16| Point { x: x(px), y: y(py) };
         let mac_ascent = y(hhea.ascender().to_i16());

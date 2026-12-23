@@ -32,7 +32,6 @@ struct LogFont {
 pub(super) struct Fonts {
     pub text: Text,
     codec: adv_os::nls::Codec,
-    locale: u32,
     resources: std::collections::BTreeMap<(String, u32), resource::Reference>,
     memory: std::collections::BTreeMap<u32, text::FontResourceId>,
     next_memory: u32,
@@ -68,6 +67,7 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         _ => 1252,
     };
     let mut text = text;
+    text.set_language(enumeration::language(locale));
     text.set_ansi_encoding(match acp {
         932 => Encoding::Japanese,
         936 => Encoding::SimplifiedChinese,
@@ -80,7 +80,6 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         text,
         apis,
         codec: adv_os::nls::Codec::new(acp),
-        locale,
         resources: Default::default(),
         memory: Default::default(),
         next_memory: 0,
