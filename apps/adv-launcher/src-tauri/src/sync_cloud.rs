@@ -34,8 +34,8 @@ use crate::save_sets::{
 };
 use crate::save_sync::{
     self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
-    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
-    RepoEncryptionMeta, SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
+    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
+    RepoEncryptionMeta, SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
 };
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
@@ -309,7 +309,8 @@ fn load_cloud_secrets_unlocked(data_dir: &Path) -> CloudSecrets {
     CloudSecrets::default()
 }
 
-fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
+/// Replaces a file only this app may read.
+pub(crate) fn write_private_json(path: &Path, secrets: &impl Serialize) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -332,6 +333,7 @@ fn write_secrets_atomic(path: &Path, secrets: &CloudSecrets) -> io::Result<()> {
         f.write_all(&json)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
+        crate::save_sets::sync_parent_dir(path);
         Ok(())
     })();
     if res.is_err() {
@@ -514,7 +516,7 @@ pub fn configure_cloud(
             None
         },
     };
-    write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
@@ -789,7 +791,7 @@ pub fn import_cloud_bundle(
     };
 
     let _guard = lock_cloud_state();
-    write_secrets_atomic(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
 
     Ok(CloudStatusView {
@@ -819,7 +821,10 @@ fn is_loopback_host(host: &str) -> bool {
     )
 }
 
-fn validate_endpoint_url(raw: &str, allow_insecure_http: bool) -> Result<reqwest::Url, String> {
+pub(crate) fn validate_endpoint_url(
+    raw: &str,
+    allow_insecure_http: bool,
+) -> Result<reqwest::Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("server URL cannot be empty".into());
@@ -1229,11 +1234,33 @@ enum ObjectGet {
 }
 
 enum ConditionalPut {
-    Created,
+    Written(Option<String>),
     PreconditionFailed,
+    /// The server knows no such condition.
+    Unsupported,
 }
 
-trait CloudObjectStore {
+#[derive(Clone, Copy)]
+enum Condition<'a> {
+    Absent,
+    Tag(&'a str),
+}
+
+impl<'a> Condition<'a> {
+    fn header(self) -> (&'static str, &'a str) {
+        match self {
+            Self::Absent => ("if-none-match", "*"),
+            Self::Tag(etag) => ("if-match", etag),
+        }
+    }
+}
+
+fn etag_of(response: &reqwest::blocking::Response) -> Option<String> {
+    let etag = response.headers().get(ETAG)?.to_str().ok()?;
+    Some(etag.to_owned())
+}
+
+trait CloudObjectStore: Sync {
     fn transport_id(&self) -> &str;
     fn get(
         &self,
@@ -1242,11 +1269,12 @@ trait CloudObjectStore {
         max_bytes: usize,
     ) -> Result<ObjectGet, String>;
     fn put(&self, key: &str, bytes: &[u8], content_type: &str) -> Result<Option<String>, String>;
-    fn put_if_absent(
+    fn put_if(
         &self,
         key: &str,
         bytes: &[u8],
         content_type: &str,
+        condition: Condition<'_>,
     ) -> Result<ConditionalPut, String>;
     fn exists(&self, key: &str) -> Result<bool, String>;
     fn list_child_dirs(&self, dir_prefix: &str) -> Result<Vec<String>, String>;
@@ -1384,6 +1412,20 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
         Ok(format!("revs/{rev_id}.json"))
     }
 
+    /// Whether an object is still the one that was `seen`. Some servers refuse
+    /// every write with a condition.
+    fn still(&self, key: &str, seen: Seen<'_>) -> Result<bool, String> {
+        let tag = match seen {
+            Seen::Tag(tag) => Some(tag),
+            _ => None,
+        };
+        Ok(match self.store.get(key, tag, MAX_META_RESPONSE_BYTES)? {
+            ObjectGet::NotFound => seen == Seen::Absent,
+            ObjectGet::NotModified => true,
+            ObjectGet::Found { etag, .. } => tag.is_some() && etag.as_deref() == tag,
+        })
+    }
+
     fn heads_key(device_id: &str) -> Result<String, String> {
         if !valid_id(device_id) {
             return Err(format!("invalid device id: {device_id}"));
@@ -1433,11 +1475,15 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
                     encryption,
                 };
                 let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+                let absent = Condition::Absent;
                 match self
                     .store
-                    .put_if_absent("repo.json", &bytes, "application/json")?
+                    .put_if("repo.json", &bytes, "application/json", absent)?
                 {
-                    ConditionalPut::Created => {
+                    ConditionalPut::Unsupported => {
+                        Err("this server cannot create a repository safely (HTTP 501)".into())
+                    }
+                    ConditionalPut::Written(_) => {
                         self.set_cipher(cipher);
                         if let Some(ref dir) = self.data_dir {
                             record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id);
@@ -1490,7 +1536,7 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
         }
     }
 
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String> {
         let key = Self::heads_key(&doc.device_id)?;
         let json = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
         let (payload, ct) = match self.current_cipher() {
@@ -1500,7 +1546,21 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
             ),
             None => (json, "application/json"),
         };
-        self.store.put(&key, &payload, ct)
+        let condition = match seen {
+            Seen::Absent => Some(Condition::Absent),
+            // A weak tag never matches.
+            Seen::Tag(etag) if !etag.starts_with("W/") => Some(Condition::Tag(etag)),
+            Seen::Tag(_) | Seen::Untagged => None,
+        };
+        if let Some(condition) = condition {
+            match self.store.put_if(&key, &payload, ct, condition)? {
+                ConditionalPut::Written(etag) => return Ok(HeadPut::Written(etag)),
+                ConditionalPut::PreconditionFailed if self.still(&key, seen)? => {}
+                ConditionalPut::PreconditionFailed => return Ok(HeadPut::Changed),
+                ConditionalPut::Unsupported => {}
+            }
+        }
+        self.store.put(&key, &payload, ct).map(HeadPut::Written)
     }
 
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -1768,11 +1828,7 @@ impl CloudObjectStore for WebDavStore {
         let status = resp.status().as_u16();
         match status {
             200 => {
-                let etag = resp
-                    .headers()
-                    .get(ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
+                let etag = etag_of(&resp);
                 let bytes = read_bounded_bytes(resp, max_bytes, key)?;
                 Ok(ObjectGet::Found { bytes, etag })
             }
@@ -1797,12 +1853,7 @@ impl CloudObjectStore for WebDavStore {
             .map_err(|e| format!("WebDAV PUT {key}: {e}"))?;
         let status = resp.status().as_u16();
         if matches!(status, 200 | 201 | 204) {
-            let etag = resp
-                .headers()
-                .get(ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Ok(etag)
+            Ok(etag_of(&resp))
         } else if matches!(status, 401 | 403) {
             Err(format!("WebDAV authentication failed (HTTP {status})"))
         } else {
@@ -1810,12 +1861,14 @@ impl CloudObjectStore for WebDavStore {
         }
     }
 
-    fn put_if_absent(
+    fn put_if(
         &self,
         key: &str,
         bytes: &[u8],
         content_type: &str,
+        condition: Condition<'_>,
     ) -> Result<ConditionalPut, String> {
+        let (header, value) = condition.header();
         self.ensure_parent_dirs(key)?;
         let url = self.url_for(key);
         let resp = self
@@ -1823,15 +1876,17 @@ impl CloudObjectStore for WebDavStore {
                 self.client
                     .put(&url)
                     .header(CONTENT_TYPE, content_type)
-                    .header(IF_NONE_MATCH, "*")
+                    .header(header, value)
                     .body(bytes.to_vec()),
             )
             .send()
             .map_err(|e| format!("WebDAV conditional PUT {key}: {e}"))?;
         let status = resp.status().as_u16();
         match status {
-            200 | 201 | 204 => Ok(ConditionalPut::Created),
-            412 => Ok(ConditionalPut::PreconditionFailed),
+            200 | 201 | 204 => Ok(ConditionalPut::Written(etag_of(&resp))),
+            // S3 answers 409 when another write is under way.
+            409 | 412 => Ok(ConditionalPut::PreconditionFailed),
+            501 => Ok(ConditionalPut::Unsupported),
             401 | 403 => Err(format!("WebDAV authentication failed (HTTP {status})")),
             _ => Err(format!("WebDAV PUT {key} failed (HTTP {status})")),
         }
@@ -2019,7 +2074,7 @@ fn unescape_xml_basic(s: &str) -> String {
     out
 }
 
-fn percent_decode(s: &str) -> String {
+pub(crate) fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2233,11 +2288,7 @@ impl CloudObjectStore for S3Store {
         let status = resp.status().as_u16();
         match status {
             200 => {
-                let etag = resp
-                    .headers()
-                    .get(ETAG)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_owned);
+                let etag = etag_of(&resp);
                 let bytes = read_bounded_bytes(resp, max_bytes, key)?;
                 Ok(ObjectGet::Found { bytes, etag })
             }
@@ -2259,12 +2310,7 @@ impl CloudObjectStore for S3Store {
         )?;
         let status = resp.status().as_u16();
         if matches!(status, 200 | 201 | 204) {
-            let etag = resp
-                .headers()
-                .get(ETAG)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned);
-            Ok(etag)
+            Ok(etag_of(&resp))
         } else if matches!(status, 401 | 403) {
             Err(format!("S3 authentication failed (HTTP {status})"))
         } else {
@@ -2272,24 +2318,28 @@ impl CloudObjectStore for S3Store {
         }
     }
 
-    fn put_if_absent(
+    fn put_if(
         &self,
         key: &str,
         bytes: &[u8],
         content_type: &str,
+        condition: Condition<'_>,
     ) -> Result<ConditionalPut, String> {
+        let (header, value) = condition.header();
         let full = self.full_object_key(key);
         let resp = self.signed_send(
             Method::PUT,
             &full,
             &[],
-            &[("content-type", content_type), ("if-none-match", "*")],
+            &[("content-type", content_type), (header, value)],
             bytes.to_vec(),
         )?;
         let status = resp.status().as_u16();
         match status {
-            200 | 201 | 204 => Ok(ConditionalPut::Created),
-            412 => Ok(ConditionalPut::PreconditionFailed),
+            200 | 201 | 204 => Ok(ConditionalPut::Written(etag_of(&resp))),
+            // S3 answers 409 when another write is under way.
+            409 | 412 => Ok(ConditionalPut::PreconditionFailed),
+            501 => Ok(ConditionalPut::Unsupported),
             401 | 403 => Err(format!("S3 authentication failed (HTTP {status})")),
             _ => Err(format!("S3 PUT {key} failed (HTTP {status})")),
         }
@@ -2998,7 +3048,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
     use std::thread;
 
     struct TestCloudDevice {
@@ -3116,6 +3166,8 @@ mod tests {
         stop: Arc<AtomicBool>,
         objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
         saw_auth_header: Arc<Mutex<Vec<String>>>,
+        /// The status for every write with `If-Match`; 0 compares the tag.
+        if_match: Arc<AtomicU16>,
     }
 
     impl MockHttpServer {
@@ -3131,6 +3183,8 @@ mod tests {
             let stop_l = stop.clone();
             let obj_l = objects.clone();
             let auth_l = saw_auth_header.clone();
+            let if_match = Arc::new(AtomicU16::new(0));
+            let if_match_l = if_match.clone();
             thread::spawn(move || {
                 while !stop_l.load(Ordering::Acquire) {
                     match listener.accept() {
@@ -3150,6 +3204,7 @@ mod tests {
                             let target = parts[1];
                             let mut content_len = 0usize;
                             let mut if_none_match: Option<String> = None;
+                            let mut wanted: Option<String> = None;
                             loop {
                                 let mut line = String::new();
                                 if reader.read_line(&mut line).unwrap_or(0) == 0 {
@@ -3166,6 +3221,8 @@ mod tests {
                                         content_len = vt.parse().unwrap_or(0);
                                     } else if kl == "if-none-match" {
                                         if_none_match = Some(vt.to_owned());
+                                    } else if kl == "if-match" {
+                                        wanted = Some(vt.to_owned());
                                     } else if kl == "authorization" {
                                         auth_l.lock().unwrap().push(vt.to_owned());
                                     }
@@ -3251,8 +3308,15 @@ mod tests {
                                     }
                                     (_, "PUT") => {
                                         let mut map = obj_l.lock().unwrap();
-                                        if if_none_match.as_deref() == Some("*")
-                                            && map.contains_key(&clean_path)
+                                        let answer = if_match_l.load(Ordering::Acquire);
+                                        let current = map.get(&clean_path);
+                                        let current =
+                                            current.map(|data| format!("\"{}\"", sha256_hex(data)));
+                                        if wanted.is_some() && answer == 501 {
+                                            ("HTTP/1.1 501 Not Implemented", Vec::new(), Vec::new())
+                                        } else if if_none_match.is_some() && current.is_some()
+                                            || wanted.is_some()
+                                                && (answer == 412 || wanted != current)
                                         {
                                             (
                                                 "HTTP/1.1 412 Precondition Failed",
@@ -3329,6 +3393,7 @@ mod tests {
                 stop,
                 objects,
                 saw_auth_header,
+                if_match,
             }
         }
     }
@@ -3853,5 +3918,44 @@ mod tests {
         assert_eq!(encoded_s3["accessKeyId"], "AKIA123");
         assert_eq!(encoded_s3["forcePathStyle"], false);
         assert_eq!(encoded_s3["allowInsecureHttp"], true);
+    }
+
+    // spec: HOST-SAVE-11
+    #[test]
+    fn a_heads_document_replaces_only_the_one_that_was_read() {
+        let server = MockHttpServer::start(MockKind::WebDav);
+        let store = WebDavStore::new(
+            &format!("http://127.0.0.1:{}/dav", server.port),
+            "",
+            "",
+            true,
+            Duration::from_secs(2),
+            Duration::from_secs(5),
+        );
+        let cloud = CloudSyncTransport::new(store.unwrap(), None, None, false, None);
+        let doc = |seq| DeviceHeadsDoc {
+            version: SYNC_SCHEMA_VERSION,
+            device_id: "phone".into(),
+            device_name: "Phone".into(),
+            platform: "android".into(),
+            seq,
+            updated_at: seq,
+            works: BTreeMap::new(),
+        };
+        let put = |seq, seen: Seen<'_>| cloud.put_device_heads(&doc(seq), seen).unwrap();
+        let written = |put| match put {
+            HeadPut::Written(Some(etag)) => etag,
+            other => panic!("{other:?}"),
+        };
+        let first = written(put(1, Seen::Absent));
+        assert_eq!(put(2, Seen::Absent), HeadPut::Changed);
+        let second = written(put(2, Seen::Tag(&first)));
+        assert_eq!(put(3, Seen::Tag(&first)), HeadPut::Changed);
+        // Servers that know no such condition still take the document.
+        server.if_match.store(501, Ordering::Release);
+        let third = written(put(3, Seen::Tag(&second)));
+        server.if_match.store(412, Ordering::Release);
+        assert_eq!(put(4, Seen::Tag(&second)), HeadPut::Changed);
+        written(put(4, Seen::Tag(&third)));
     }
 }

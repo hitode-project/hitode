@@ -2,6 +2,7 @@
 <full-backup-content>
   <exclude domain="root" path="runtime" />
   <exclude domain="root" path="imports" />
+  <exclude domain="root" path="network" />
   <exclude domain="root" path="files" />
   <exclude domain="root" path="games" />
   <exclude domain="root" path="wine" />
@@ -9,6 +10,7 @@
   <exclude domain="root" path="saves-sync" />
   <exclude domain="file" path="runtime" />
   <exclude domain="file" path="imports" />
+  <exclude domain="file" path="network" />
   <exclude domain="file" path="files" />
   <exclude domain="file" path="games" />
   <exclude domain="file" path="wine" />

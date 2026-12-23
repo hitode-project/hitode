@@ -133,6 +133,29 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[handle, access, attributes, size, protection, flags, file] = args else {
         unreachable!()
     };
+    // A writable view shares the host file's pages, so they must all be there.
+    if file != 0
+        && flags & SEC_IMAGE == 0
+        && matches!(
+            protection & 0xff,
+            crate::memory::PAGE_READWRITE | crate::memory::PAGE_EXECUTE_READWRITE
+        )
+        && let Ok(fd) = server::handle_fd(env, file)
+        && let Some(outcome) = crate::file::network::guest::before_change(env, fd.fd, args, create)
+    {
+        return outcome;
+    }
+    let _hold = if file != 0
+        && flags & SEC_IMAGE != 0
+        && let Ok(fd) = server::handle_fd(env, file)
+    {
+        match crate::file::network::guest::before_image(env, fd.fd, args, create) {
+            Ok(hold) => hold,
+            Err(outcome) => return outcome,
+        }
+    } else {
+        None
+    };
     status::finish((|| {
         write_u32(env, handle, 0)?;
         let size = match size {

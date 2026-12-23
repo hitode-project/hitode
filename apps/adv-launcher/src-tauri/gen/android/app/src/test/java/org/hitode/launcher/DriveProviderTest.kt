@@ -11,11 +11,12 @@ import org.junit.Test
 class DriveProviderTest {
     private fun withStore(
         isGameRunning: () -> Boolean = { false },
+        isRemote: (File) -> Boolean = { false },
         block: (File, DriveDocuments) -> Unit,
     ) {
         val dataDir = Files.createTempDirectory("drive-provider-test").toFile()
         try {
-            block(dataDir, DriveDocuments(dataDir, isGameRunning))
+            block(dataDir, DriveDocuments(dataDir, isGameRunning, isRemote))
         } finally {
             dataDir.deleteRecursively()
         }
@@ -354,4 +355,27 @@ class DriveProviderTest {
         store.deleteDocument("Games:game1/Title/save2.dat")
         assertNotFound { store.entry("Games:game1/Title/save2.dat") }
     }
+
+    // spec: HOST-NET-9
+    @Test fun filesOnAServerAreNeitherOpenedNorMoved() =
+        withStore(isRemote = { it.name == "voice.pak" }) { dataDir, store ->
+            val title = File(dataDir, "imports/game1/Title")
+            File(title, "data/sub").mkdirs()
+            File(title, "saves").mkdirs()
+            val remote = File(title, "data/sub/voice.pak").apply { writeText("zeros") }
+            val save = File(title, "saves/save.dat").apply { writeText("save") }
+
+            val id = "Games:/game1/Title/data/sub/voice.pak"
+            assertEquals(Document.FLAG_SUPPORTS_DELETE, store.entry(id).flags)
+            assertNotFound { store.openFile(id, reading = true) }
+            assertNotFound { store.openFile(id, reading = false) }
+            assertNotFound { store.rename(id, "other.pak") }
+            assertNotFound { store.rename("Games:/game1/Title/data", "old") }
+            assertTrue(remote.exists())
+
+            // The player's own files in the same game stay usable.
+            assertEquals(save, store.openFile("Games:/game1/Title/saves/save.dat", reading = false))
+            store.rename("Games:/game1/Title/saves", "old")
+            assertTrue(File(title, "old/save.dat").exists())
+        }
 }

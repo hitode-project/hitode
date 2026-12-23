@@ -42,7 +42,20 @@ interface Folder {
 }
 
 let preparedFolder: string | null = null;
+let networkFolder: string | null = null;
 let copyableUri: string | null = null;
+
+/** Hands a new network copy to the next import screen in place of the system picker. */
+export function setNetworkFolder(folder: string): void {
+  networkFolder = folder;
+}
+
+/** The import screen that takes the copy deletes it again unless it gets added. */
+export function takeNetworkFolder(): string | null {
+  const folder = networkFolder;
+  networkFolder = null;
+  return folder;
+}
 
 /** Consume the permission sheet's folder without opening a second system picker. */
 export function takePreparedFolder(): string | null {

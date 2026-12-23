@@ -47,9 +47,10 @@ targets:
         LSRequiresIPhoneOS: true
         CADisableMinimumFrameDurationOnPhone: true
         # iOS 27 advertises the RemotePairing port, which changes at each boot;
-        # LAN save sync advertises and discovers `_hitode-sync._tcp`.
-        NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp]
-        NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT and LAN save sync.
+        # LAN save sync advertises and discovers `_hitode-sync._tcp`;
+        # network games discover servers by `_smb._tcp`.
+        NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp, _smb._tcp]
+        NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT, LAN save sync and games on your own server.
         UIStatusBarHidden: true
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]

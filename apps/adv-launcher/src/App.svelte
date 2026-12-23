@@ -8,6 +8,7 @@
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
+  import UnsentNotice from "./components/UnsentNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
   import GamepadHintBar from "./components/GamepadHintBar.svelte";
@@ -35,6 +36,7 @@
   import Install from "./pages/Install.svelte";
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
+  import Network from "./pages/Network.svelte";
   import Report from "./pages/Report.svelte";
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
@@ -173,7 +175,7 @@
       class:inset={device.touch && !phonePage && !gallery}
     >
       {#if !phonePage}<JitBanner />{/if}
-      {#if !phonePage && route.name === "library"}<UpdateNotice /><AndroidStorageBanner />{/if}
+      {#if !phonePage && route.name === "library"}<UpdateNotice /><UnsentNotice /><AndroidStorageBanner />{/if}
       {#if route.name === "library"}
         {@const view = untrack(() => new LibraryView())}
         {#if gallery}
@@ -193,6 +195,8 @@
         {#if phonePage}<PhoneImport />{:else}<Import />{/if}
       {:else if route.name === "scan"}
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
+      {:else if route.name === "network"}
+        <Network />
       {:else if route.name === "settings"}
         <Settings />
       {:else if route.name === "advanced"}

@@ -12,6 +12,7 @@ pub mod gamepad;
 mod heap;
 mod host_error;
 mod panic_report;
+pub use adv_runtime::network;
 #[cfg(host_view)]
 pub use adv_runtime::system_font_families;
 #[cfg(host_view)]
@@ -261,6 +262,8 @@ pub struct Options {
     data_dir: PathBuf,
     no_code_cache: bool,
     pub cdroms: Vec<(char, PathBuf)>,
+    /// Supplies the bytes of a game folder whose files are on a server.
+    pub network: Option<std::sync::Arc<network::Store>>,
     pub install_dir: Option<PathBuf>,
     tuning: Option<adv_report::Tuning>,
     jit: bool,
@@ -581,6 +584,7 @@ impl Options {
             data_dir,
             no_code_cache: false,
             cdroms: Vec::new(),
+            network: None,
             install_dir: None,
             tuning: None,
             jit: true,

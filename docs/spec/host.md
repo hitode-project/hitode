@@ -372,6 +372,92 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher, macOS
 **Verification**: Test
 
+## Network games
+
+A network game is a folder of sparse files with a server's names, sizes and times. `adv_nt::file::network` fetches what the guest reads, in blocks of 64 KiB.
+
+### HOST-NET-1 Reads on demand
+
+**Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read or program image that waits for the server MUST suspend only its own guest thread.
+**Verification**: Test
+
+Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates with the `save` folder beside them (HOST-SAVE-5). A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives. A network file that the manifest does not name is an error to read.
+
+### HOST-NET-2 Storage limit
+
+**Rule**: Blocks MUST return their space to the file system, least recently used first, when they exceed the player's limit. Files the host reads itself, blocks a read needs and games the player downloads in full MUST stay. The manifest MUST NOT name a block that the file does not hold, even after a crash.
+**Verification**: Test
+
+A block counts with the space the file system allocates for it. Transfers in flight can exceed the limit by one run of blocks for each worker. A single read larger than the limit exceeds it until the read ends. A paused download stays until the player frees it. APFS allocates holes of a few megabytes when it writes a file out. Each save of the manifest frees them again. A store that closes returns to its limit first.
+
+### HOST-NET-3 Local changes
+
+**Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written, except saves (HOST-NET-11).
+**Verification**: Test
+
+Setting the time or the read-only attribute is a change. Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only. A file that moved outside a session is found by its tag and still comes from the server. Of two server names that differ only in case, a case-insensitive file system holds the first.
+
+> Warning: a block that is evicted from, or fetched into, a changed file loses a save.
+
+### HOST-NET-4 Unreachable and changed servers
+
+**Rule**: A read whose bytes cannot be fetched MUST wait and retry, and MUST NOT fail or return other bytes. A server file that differs from the listed version MUST NOT supply bytes until the listing is refreshed. Closing the store MUST end every wait.
+**Verification**: Test
+
+A failing file does not hold up the others, and read-ahead that fails is dropped, so an idle game does not call the server. After a WebDAV redirect to another server, or when the server sends neither a tag nor a time, only the file's size tells a change.
+
+### HOST-NET-5 Servers
+
+**Rule**: The launcher MUST read network games over SMB 2 or later and over WebDAV with ranged requests. A redirect MUST NOT take the account to another server. Unencrypted HTTP MUST need the player's consent, on this device too.
+**Applies to**: Launcher
+**Verification**: Test
+
+A WebDAV server can redirect a read to a cloud drive's own servers. A request that writes follows no redirect. A server that ignores ranges supplies only files that fit into one read.
+
+### HOST-NET-6 Adding and starting
+
+**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
+**Applies to**: Launcher
+**Verification**: Test
+
+A listing without files or without the started program counts as no answer: the server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
+
+### HOST-NET-7 Shared limit
+
+**Rule**: All network games MUST share one storage limit. Starting a game MUST leave it at least half of the limit, taken first from the games played longest ago.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-NET-8 Server passwords
+
+**Rule**: Passwords MUST be stored apart from the server list and MUST NOT reach the front end, a log or a backup. A password MUST be used only for the address, account and protocol it was entered for.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-NET-9 Host reads of network files
+
+**Rule**: A save snapshot MUST contain the server's bytes of a file that is not here yet, or fail. It MUST NOT contain the zeros of a missing block. Android's file provider MUST NOT open or rename such a file.
+**Applies to**: Launcher
+**Verification**: Test
+
+Restoring a snapshot replaces files as a whole, which makes them local (HOST-NET-3).
+
+### HOST-NET-10 Saves shared with the server's folder
+
+**Rule**: A start MUST take saves that changed only on the server, and the end of play MUST send saves that changed only here. All saves of a game MUST go one way together. When both sides changed, the start MUST stop until the player chooses a side, and the replaced side MUST be backed up first.
+**Applies to**: Launcher
+**Verification**: Test
+
+This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last, by contents before anything is replaced. A file with other times but the same bytes did not change. The saves of a game that syncs are whole files here, and only an exchange takes newer ones, never a refresh of the listing. An exchange sends the saves as they were when it read them, so the next session need not wait. A choice holds only for the contents that the player was asked about. A server that does not answer never holds up a start. Saves count as unsent from the start of play, because the system can end the launcher at any time. The launcher sends unsent saves when it starts, on request, when syncing is turned on, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
+
+### HOST-NET-11 What reaches the server
+
+**Rule**: Only tracked saves inside the game's folder MUST be written to the server, and never programs, game assets or files above 32 MB. A file MUST be complete beside its target, and the target unchanged, before it takes the target's place in one step. Deletions MUST NOT be sent.
+**Applies to**: Launcher
+**Verification**: Test
+
+The player can turn this off for each game, when adding it and later. Each upload has a name that no other device uses. When one file of a save cannot take its place, those before it go back. A leftover of a lost connection is deleted by the next exchange of the device that made it. Two names that Windows does not tell apart stop the exchange. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection
@@ -493,6 +579,19 @@ When a game moves below its drive root, the host MUST update the generated drive
 
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
+
+### HOST-SAVE-11 Save synchronization among many devices
+
+**Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.
+**Verification**: Test
+
+Lineage in a manifest is bounded to 64 revisions, and a device remembers 512. Revisions that a device still names as its head come before older ones. A manifest names at most 16 parents, and the lineage names the others. One choice therefore covers 63 other saves, and further ones are asked about next.
+
+A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. Clocks decide only about unrelated saves.
+
+Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. On cloud servers they are replaced only if they are still the ones that were compared.
+
+Devices are looked for at the same time, so that absent ones cost no more than one. A conflict on the LAN first collects the saves of every reachable peer in the inbox. Cached manifests that no device names are deleted after an hour, and their blobs follow.
 
 ## macOS packaging
 

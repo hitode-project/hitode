@@ -8,4 +8,5 @@ permissions = [
   "allow-folder-size",
   "allow-copy-folder",
   "allow-cancel-copy",
+  "allow-find-servers",
 ]

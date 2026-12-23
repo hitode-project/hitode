@@ -253,6 +253,23 @@ async fn cancel_copy<R: Runtime>(app: AppHandle<R>, id: String) -> Reply<()> {
     app.storage().call("cancelCopy", json!({ "id": id })).await
 }
 
+/// A server that announces SMB on the local network.
+#[derive(Deserialize, Serialize)]
+pub struct FoundServer {
+    name: String,
+    host: String,
+}
+
+#[tauri::command]
+async fn find_servers<R: Runtime>(app: AppHandle<R>) -> Reply<Vec<FoundServer>> {
+    #[derive(Deserialize)]
+    struct Found {
+        servers: Vec<FoundServer>,
+    }
+    let found: Found = app.storage().call("findServers", json!({})).await?;
+    Ok(found.servers)
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("storage")
         .invoke_handler(tauri::generate_handler![
@@ -262,7 +279,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             resolve_folder,
             folder_size,
             copy_folder,
-            cancel_copy
+            cancel_copy,
+            find_servers
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]

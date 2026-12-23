@@ -5,6 +5,7 @@
   import AddGameButton from "../components/AddGameButton.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
   import JitBanner from "../components/JitBanner.svelte";
+  import UnsentNotice from "../components/UnsentNotice.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import EmptyLibrary from "../components/EmptyLibrary.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
@@ -284,7 +285,7 @@
   </header>
 {/snippet}
 
-{#if phone}<JitBanner /><UpdateNotice /><AndroidStorageBanner />{/if}
+{#if phone}<JitBanner /><UpdateNotice /><UnsentNotice /><AndroidStorageBanner />{/if}
 <div
   class="gallery-page"
   class:collage
