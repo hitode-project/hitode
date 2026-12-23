@@ -21,6 +21,8 @@
     formatZoom,
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
+  import { appearance } from "../lib/prefs.svelte";
+  import GamePlaces from "./GamePlaces.svelte";
   import { canReveal, reveal, revealC, revealLabel } from "../lib/reveal";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
@@ -129,6 +131,7 @@
               </button>
             </div>
           {/if}
+          {#if appearance.cardPanels}<GamePlaces {game} />{/if}
         </section>
 
         <section class="sec" aria-labelledby="gs-view">
@@ -274,25 +277,27 @@
         </div>
       {/if}
 
-      <nav aria-label={t("更多")} style="display: flex; gap: 4px; margin: -8px 0 0 -10px">
-        {#if device.gameView || device.simulated}
-          <button class="quiet" onclick={revealC}>
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
-            <span>{t("打开 C 盘")}</span>
-          </button>
-        {/if}
-        {#if canReveal()}
-          <button class="quiet" title={game.path} disabled={game.offline !== null} onclick={() => reveal(game.path)}>
-            <Icon name="folder" size={15} />
-            <span>{t(revealLabel())}</span>
-          </button>
-        {:else}
-          <button class="quiet" onclick={() => revealFolder(game.path)}>
-            <Icon name="folder" size={15} />
-            <span>{t("打开所在文件夹")}</span>
-          </button>
-        {/if}
-      </nav>
+      {#if !appearance.cardPanels}
+        <nav aria-label={t("更多")} style="display: flex; gap: 4px; margin: -8px 0 0 -10px">
+          {#if device.gameView || device.simulated}
+            <button class="quiet" onclick={revealC}>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
+              <span>{t("打开 C 盘")}</span>
+            </button>
+          {/if}
+          {#if canReveal()}
+            <button class="quiet" title={game.path} disabled={game.offline !== null} onclick={() => reveal(game.path)}>
+              <Icon name="folder" size={15} />
+              <span>{t(revealLabel())}</span>
+            </button>
+          {:else}
+            <button class="quiet" onclick={() => revealFolder(game.path)}>
+              <Icon name="folder" size={15} />
+              <span>{t("打开所在文件夹")}</span>
+            </button>
+          {/if}
+        </nav>
+      {/if}
     </div>
 
     <div class="foot">

@@ -21,6 +21,7 @@
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
   import Cover from "./Cover.svelte";
+  import GamePlaces from "./GamePlaces.svelte";
   import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
@@ -120,6 +121,7 @@
           </button>
         </div>
       {/if}
+      {#if floating}<GamePlaces {game} />{/if}
     </section>
 
     <section class="sec" aria-labelledby="pg-view">
@@ -261,18 +263,20 @@
       </section>
     {/if}
 
-    <nav aria-label={t("更多")} class="more">
-      {#if device.gameView || device.simulated}
-        <button class="link" onclick={revealC}>
-          <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
-          <span>{t("打开 C 盘")}</span>
+    {#if !floating}
+      <nav aria-label={t("更多")} class="more">
+        {#if device.gameView || device.simulated}
+          <button class="link" onclick={revealC}>
+            <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
+            <span>{t("打开 C 盘")}</span>
+          </button>
+        {/if}
+        <button class="link" onclick={() => revealFolder(game.path)}>
+          <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"></path></svg>
+          <span>{t("打开所在文件夹")}</span>
         </button>
-      {/if}
-      <button class="link" onclick={() => revealFolder(game.path)}>
-        <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"></path></svg>
-        <span>{t("打开所在文件夹")}</span>
-      </button>
-    </nav>
+      </nav>
+    {/if}
 
     {#if device.gameView || device.simulated}
       <div style="display: flex; justify-content: center; margin-top: -8px">
