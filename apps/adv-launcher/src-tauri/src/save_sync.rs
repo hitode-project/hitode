@@ -1857,6 +1857,7 @@ fn apply_local_synced_revision(
             backup_kind: RevisionKind::PreSync,
             allow_empty_overwrite: false,
             remove_scope: RemoveScope::All,
+            removed: &[],
             extra_reg_imports: &[],
         };
         target_meta.head_rev = Some(local_rev.rev_id.clone());
@@ -5529,6 +5530,7 @@ mod tests {
             extra_reg_roots: Vec::new(),
             managed_reg_roots: Vec::new(),
             remove_scope: RemoveScope::All,
+            removed: Vec::new(),
             staging_dir: phone.data_dir.join("stage"),
             created_at: 1,
         };

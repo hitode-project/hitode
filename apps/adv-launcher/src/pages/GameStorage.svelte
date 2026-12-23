@@ -11,7 +11,7 @@
   import { androidStorage } from "../lib/android-access.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { networkError } from "../lib/network.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import {
     gameStorage,
     type GameCopy,
@@ -223,7 +223,7 @@
       {:else if location}
         {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
-        {#if gameFolder}<NetworkGame id={gameFolder.id} onchange={() => void gameStorage.refresh()} />{/if}
+        {#if gameFolder}<NetworkGame id={gameFolder.id} gameId={game.id} onchange={() => void gameStorage.refresh()} />{/if}
       {/if}
     </section>
     {#if attachedFiles.length || location}
@@ -384,6 +384,7 @@
     {@const folder = active}
     {@const linked = gameStorage.linked(folder)}
     <p>{t("此文件夹里的存档和补丁也会一起删除。")}</p>
+    {#if linked.some((item) => network.savesOf(item.id)?.trouble)}<p class="destructive">{t("有存档尚未同步到服务器。")}</p>{/if}
     {#if linked.length}<p>{t("这些游戏会保留在库中：{0}", linked.map((item) => item.title).join("、"))}</p>{/if}
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteCopy(folder)}>{t("删除本地副本")}</button></div>
   {:else if operation === "delete-file" && activeFile}

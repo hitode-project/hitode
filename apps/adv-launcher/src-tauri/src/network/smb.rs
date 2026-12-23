@@ -1,5 +1,5 @@
 //! SMB 2 and 3 as a source of game files.
-use super::{Failure, Listed, Remote, staged};
+use super::{Failure, Listed, Remote};
 use adv_shell::network::Version;
 use smb2::client::stream::FileReader;
 use smb2::client::tree::Tree;
@@ -11,6 +11,8 @@ use tokio::sync::Mutex;
 
 /// Open files kept between reads; a game reads from a few archives at a time.
 const READERS: usize = 8;
+/// How much of an upload one call hands over.
+const PIECE: usize = 1024 * 1024;
 const CONNECT: Duration = Duration::from_secs(8);
 /// A sleeping disk answers its first request late.
 const RESPONSE: Duration = Duration::from_secs(20);
@@ -235,6 +237,9 @@ impl Smb {
     async fn current(&self, path: &str) -> Result<Version, Failure> {
         self.on_share(path, async |client, tree, file| {
             let info = client.stat(tree, file).await.map_err(failure)?;
+            if info.is_directory {
+                return Err(Failure::Changed);
+            }
             Ok(version(info.size, info.modified))
         })
         .await
@@ -337,36 +342,36 @@ impl Remote for Smb {
         })
     }
 
-    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
+    fn version(&self, path: &str) -> Result<Option<Version>, Failure> {
+        match self.runtime.block_on(self.current(path)) {
+            Err(Failure::Missing) => Ok(None),
+            current => current.map(Some),
+        }
+    }
+
+    fn create(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
         let write = self.on_share(path, async |client, tree, file| {
-            let written = client.write_file(tree, &staged(file), bytes).await;
-            written.map(drop).map_err(failure)
+            let created = client.create_file_writer_exclusive(tree, file).await;
+            let mut writer = created.map_err(|error| match error.kind() {
+                ErrorKind::AlreadyExists => Failure::Changed,
+                _ => failure(error),
+            })?;
+            for piece in bytes.chunks(PIECE) {
+                writer.write_chunk(piece).await.map_err(failure)?;
+            }
+            writer.finish().await.map(drop).map_err(failure)
         });
         self.runtime.block_on(write)
     }
 
-    fn commit(
-        &self,
-        path: &str,
-        size: u64,
-        expected: Option<&Version>,
-    ) -> Result<Version, Failure> {
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Failure> {
         self.runtime.block_on(async {
-            if self.current(&staged(path)).await?.size != size {
-                return Err(Failure::Changed);
-            }
-            let current = match self.current(path).await {
-                Err(Failure::Missing) => None,
-                current => Some(current?),
-            };
-            if current.as_ref() != expected {
-                return Err(Failure::Changed);
-            }
             // Windows refuses to replace an open file, also for who opened it.
-            self.release(path).await?;
-            self.on_share(path, async |client, tree, file| {
-                let options = RenameOptions::new().replace_if_exists(expected.is_some());
-                let renamed = client.rename_with(tree, &staged(file), file, options).await;
+            self.release(from).await?;
+            self.release(to).await?;
+            self.on_share(from, async |client, tree, file| {
+                let options = RenameOptions::new().replace_if_exists(replace);
+                let renamed = client.rename_with(tree, file, split(to).1, options).await;
                 renamed.map_err(|error| match error.kind() {
                     // The answer for a file that a program holds open.
                     ErrorKind::AccessDenied => Failure::InUse,
@@ -374,17 +379,18 @@ impl Remote for Smb {
                     _ => failure(error),
                 })
             })
-            .await?;
-            self.current(path).await
+            .await
         })
     }
 
-    fn discard(&self, path: &str) -> Result<(), Failure> {
-        self.runtime
-            .block_on(self.on_share(path, async |client, tree, file| {
-                let deleted = client.delete_file(tree, &staged(file)).await;
-                deleted.map_err(failure)
-            }))
+    fn delete(&self, path: &str) -> Result<(), Failure> {
+        self.runtime.block_on(async {
+            self.release(path).await?;
+            self.on_share(path, async |client, tree, file| {
+                client.delete_file(tree, file).await.map_err(failure)
+            })
+            .await
+        })
     }
 
     fn create_folder(&self, path: &str) -> Result<(), Failure> {

@@ -1,10 +1,11 @@
 //! WebDAV as a source of game files. Reads are ranged GET requests; a server
-//! may redirect them to where the bytes are, such as a cloud drive's CDN.
-use super::{Failure, Listed, Remote, staged};
+//! may redirect them to where the bytes are, such as a cloud drive's CDN. A
+//! request that writes stays on the server that the player entered.
+use super::{Failure, Listed, Remote};
 use adv_shell::network::Version;
 use quick_xml::events::Event;
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_NONE_MATCH, LAST_MODIFIED, RANGE};
 use reqwest::{Method, StatusCode, Url};
 use std::io::Read;
 use std::time::Duration;
@@ -23,6 +24,8 @@ pub struct WebDav {
     username: String,
     password: String,
     client: Client,
+    /// Follows no redirect.
+    writer: Client,
 }
 
 /// Whether a redirect to `url` keeps the encryption that the player expects.
@@ -58,21 +61,25 @@ impl WebDav {
                 attempt.error("a redirect left for an unencrypted server")
             }
         });
-        let client = Client::builder()
-            .redirect(policy)
-            .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(60))
-            .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
-        #[cfg(target_os = "android")]
-        let client = client
-            .tls_certs_only(crate::vndb::system_certificates().map_err(Failure::Unreachable)?);
+        let client = |policy| {
+            let client = Client::builder()
+                .redirect(policy)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(60))
+                .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
+            #[cfg(target_os = "android")]
+            let client = client
+                .tls_certs_only(crate::vndb::system_certificates().map_err(Failure::Unreachable)?);
+            client
+                .build()
+                .map_err(|error| Failure::Unreachable(error.to_string()))
+        };
         Ok(Self {
             base,
             username: username.into(),
             password: password.into(),
-            client: client
-                .build()
-                .map_err(|error| Failure::Unreachable(error.to_string()))?,
+            client: client(policy)?,
+            writer: client(reqwest::redirect::Policy::none())?,
         })
     }
 
@@ -85,28 +92,55 @@ impl WebDav {
         url
     }
 
-    /// The entry of `path` in the listing of its folder.
-    fn entry(&self, path: &str) -> Result<Option<Listed>, Failure> {
-        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
-        let mut entries = self.list(folder)?.into_iter();
-        Ok(entries.find(|entry| entry.name == name && !entry.directory))
+    /// What the server says about `url`, and about its children with `depth` 1.
+    fn properties(&self, url: Url, depth: &str) -> Result<Answer, Failure> {
+        let method = Method::from_bytes(b"PROPFIND").expect("a method name");
+        let response = self.send(
+            self.client
+                .request(method, url.clone())
+                .header("Depth", depth)
+                .header("Content-Type", "application/xml; charset=utf-8")
+                .body(PROPERTIES),
+        )?;
+        // A login page answers 200.
+        if response.status() != StatusCode::MULTI_STATUS {
+            return Err(Failure::Unreachable(response.status().to_string()));
+        }
+        parse(&text(response)?, &url)
     }
 
-    fn method(&self, name: &str, path: &str) -> RequestBuilder {
+    fn method(&self, name: &str, url: Url) -> RequestBuilder {
         let method = Method::from_bytes(name.as_bytes()).expect("a method name");
-        self.client.request(method, self.url(path))
+        self.writer.request(method, url)
     }
 
     /// Sends a request that writes. A server without that method is read-only.
     fn change(&self, request: RequestBuilder) -> Result<(), Failure> {
-        match self.send(request) {
-            Err(Failure::Refused(StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED)) => {
-                Err(Failure::Denied("the server takes no files".into()))
+        let response = match self.send(request) {
+            Err(Failure::Refused(status)) => {
+                return Err(match status {
+                    StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
+                        Failure::Denied("the server takes no files".into())
+                    }
+                    StatusCode::LOCKED => Failure::InUse,
+                    StatusCode::PRECONDITION_FAILED => Failure::Changed,
+                    status if status.is_redirection() => {
+                        Failure::Denied("the server sends files elsewhere".into())
+                    }
+                    status => Failure::Refused(status),
+                });
             }
-            Err(Failure::Refused(StatusCode::LOCKED)) => Err(Failure::InUse),
-            Err(Failure::Refused(StatusCode::PRECONDITION_FAILED)) => Err(Failure::Changed),
-            result => result.map(drop),
+            response => response?,
+        };
+        // This success lists what failed.
+        if response.status() == StatusCode::MULTI_STATUS {
+            return Err(if text(response)?.contains(" 423 ") {
+                Failure::InUse
+            } else {
+                Failure::Refused(StatusCode::MULTI_STATUS)
+            });
         }
+        Ok(())
     }
 
     fn send(&self, request: RequestBuilder) -> Result<Response, Failure> {
@@ -131,6 +165,15 @@ impl WebDav {
     }
 }
 
+fn text(response: Response) -> Result<String, Failure> {
+    let mut body = String::new();
+    response
+        .take(LISTING_LIMIT)
+        .read_to_string(&mut body)
+        .map_err(|error| Failure::Unreachable(error.to_string()))?;
+    Ok(body)
+}
+
 /// A tag without its quotes and weakness, which servers write in a listing
 /// differently from a response.
 fn opaque(tag: &str) -> &str {
@@ -139,29 +182,9 @@ fn opaque(tag: &str) -> &str {
 
 impl Remote for WebDav {
     fn list(&self, path: &str) -> Result<Vec<Listed>, Failure> {
-        let mut url = self.url(path);
         // Servers redirect a folder without the final slash.
-        if !url.path().ends_with('/') {
-            url.path_segments_mut().expect("an http URL").push("");
-        }
-        let method = Method::from_bytes(b"PROPFIND").expect("a method name");
-        let response = self.send(
-            self.client
-                .request(method, url.clone())
-                .header("Depth", "1")
-                .header("Content-Type", "application/xml; charset=utf-8")
-                .body(PROPERTIES),
-        )?;
-        // A login page answers 200.
-        if response.status() != StatusCode::MULTI_STATUS {
-            return Err(Failure::Unreachable(response.status().to_string()));
-        }
-        let mut body = String::new();
-        response
-            .take(LISTING_LIMIT)
-            .read_to_string(&mut body)
-            .map_err(|error| Failure::Unreachable(error.to_string()))?;
-        parse(&body, &url)
+        let url = folder(self.url(path));
+        Ok(self.properties(url, "1")?.children)
     }
 
     fn read(
@@ -222,42 +245,44 @@ impl Remote for WebDav {
         Ok(())
     }
 
-    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
-        let request = self.method("PUT", &staged(path)).timeout(UPLOAD);
-        self.change(request.body(bytes.to_vec()))
+    fn version(&self, path: &str) -> Result<Option<Version>, Failure> {
+        match self.properties(self.url(path), "0") {
+            Err(Failure::Missing) => Ok(None),
+            Ok(Answer { itself, .. }) if itself.directory => Err(Failure::Changed),
+            Ok(Answer { itself, .. }) if itself.unsized_file => Err(Failure::Unsupported),
+            answer => Ok(Some(answer?.itself.version)),
+        }
     }
 
-    fn commit(
-        &self,
-        path: &str,
-        size: u64,
-        expected: Option<&Version>,
-    ) -> Result<Version, Failure> {
-        let sent = self.entry(&staged(path))?;
-        // A redirect can lose the body.
-        if sent.is_none_or(|entry| entry.unsized_file || entry.version.size != size) {
-            return Err(Failure::Changed);
-        }
-        let current = self.entry(path)?.map(|entry| entry.version);
-        if current.as_ref() != expected {
-            return Err(Failure::Changed);
-        }
+    fn create(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
+        let request = self.method("PUT", self.url(path)).timeout(UPLOAD);
+        self.change(request.header(IF_NONE_MATCH, "*").body(bytes.to_vec()))
+    }
+
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Failure> {
         self.change(
-            self.method("MOVE", &staged(path))
-                .header("Destination", self.url(path).as_str())
-                .header("Overwrite", if expected.is_some() { "T" } else { "F" }),
-        )?;
-        let entry = self.entry(path)?.ok_or(Failure::Missing)?;
-        Ok(entry.version)
+            self.method("MOVE", self.url(from))
+                .header("Destination", self.url(to).as_str())
+                .header("Overwrite", if replace { "T" } else { "F" }),
+        )
     }
 
-    fn discard(&self, path: &str) -> Result<(), Failure> {
-        self.change(self.method("DELETE", &staged(path)))
+    fn delete(&self, path: &str) -> Result<(), Failure> {
+        self.change(self.method("DELETE", self.url(path)))
     }
 
     fn create_folder(&self, path: &str) -> Result<(), Failure> {
-        self.change(self.method("MKCOL", path))
+        // Some servers redirect a folder without the final slash.
+        self.change(self.method("MKCOL", folder(self.url(path))))
     }
+}
+
+/// `url` with a final slash.
+fn folder(mut url: Url) -> Url {
+    if !url.path().ends_with('/') {
+        url.path_segments_mut().expect("an http URL").push("");
+    }
+    url
 }
 
 /// An HTTP date in seconds since 1970, or 0.
@@ -268,17 +293,22 @@ fn seconds(date: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The children in a `207 Multi-Status` answer about `folder`. An answer
-/// that is cut short or about another folder is no listing.
-fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
+struct Answer {
+    itself: Listed,
+    children: Vec<Listed>,
+}
+
+/// The `207 Multi-Status` answer about `asked`. One that is cut short or about
+/// something else is none.
+fn parse(body: &str, asked: &Url) -> Result<Answer, Failure> {
     let bad = |error: quick_xml::Error| Failure::Unreachable(format!("listing: {error}"));
     let mut reader = quick_xml::Reader::from_str(body);
-    let mut entries = Vec::new();
+    let mut children = Vec::new();
     let mut href = String::new();
     let mut version = Version::default();
     let mut directory = false;
     let mut size = None;
-    let (mut itself, mut whole) = (false, false);
+    let (mut itself, mut whole) = (None, false);
     let mut text = String::new();
     loop {
         match reader.read_event().map_err(bad)? {
@@ -311,30 +341,44 @@ fn parse(body: &str, folder: &Url) -> Result<Vec<Listed>, Failure> {
                 }
                 "getetag" => version.tag = text.trim().to_owned(),
                 "response" => {
-                    let parts = folder.join(&href).ok().and_then(|url| parts(&url));
-                    itself |= parts.is_some() && parts == self::parts(folder);
-                    if let Some(name) = parts.and_then(|parts| child(parts, folder)) {
-                        version.size = size.unwrap_or(0);
-                        entries.push(Listed {
-                            name,
-                            directory,
-                            version: if directory {
-                                Version::default()
-                            } else {
-                                std::mem::take(&mut version)
-                            },
-                            unsized_file: !directory && size.is_none(),
-                        });
+                    let Some(parts) = asked.join(&href).ok().and_then(|url| parts(&url)) else {
+                        continue;
+                    };
+                    let itself_named = Some(&parts) == self::parts(asked).as_ref();
+                    let name = if itself_named {
+                        String::new()
+                    } else if let Some(name) = child(parts, asked) {
+                        name
+                    } else {
+                        continue;
+                    };
+                    version.size = size.unwrap_or(0);
+                    let entry = Listed {
+                        name,
+                        directory,
+                        version: if directory {
+                            Version::default()
+                        } else {
+                            std::mem::take(&mut version)
+                        },
+                        unsized_file: !directory && size.is_none(),
+                    };
+                    if itself_named {
+                        itself = Some(entry);
+                    } else {
+                        children.push(entry);
                     }
                 }
                 "multistatus" => whole = true,
                 _ => {}
             },
-            Event::Eof if itself && whole => return Ok(entries),
             Event::Eof => {
-                return Err(Failure::Unreachable(
-                    "the listing is incomplete or about another folder".into(),
-                ));
+                return match itself {
+                    Some(itself) if whole => Ok(Answer { itself, children }),
+                    _ => Err(Failure::Unreachable(
+                        "the listing is incomplete or about another folder".into(),
+                    )),
+                };
             }
             _ => {}
         }

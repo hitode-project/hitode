@@ -191,6 +191,11 @@ impl RemoteFile {
         self.version.size
     }
 
+    /// The path on the server.
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
     fn blocks(&self) -> u64 {
         self.used.len() as u64
     }
@@ -1594,7 +1599,11 @@ impl Store {
 
     /// The same without the listed files that `held` names: those stay the
     /// version that is here, or away.
-    pub fn update_except(&self, listing: &[Entry], held: impl Fn(&str) -> bool) -> io::Result<()> {
+    pub fn update_except(
+        &self,
+        listing: &[Entry],
+        held: impl Fn(&Entry) -> bool,
+    ) -> io::Result<()> {
         let shared = &self.shared;
         let _saving = lock(&shared.saving);
         let paths = listing
@@ -1655,7 +1664,7 @@ impl Store {
                     }
                     continue;
                 }
-                Some(_) | None if held(&entry.path) => continue,
+                Some(_) | None if held(entry) => continue,
                 Some(old) => {
                     if !claimed(&old)? {
                         continue;
@@ -1901,7 +1910,7 @@ impl Store {
     /// Turns a file into an ordinary local one, so the guest may change it.
     /// Fails unless the caller holds the whole of it.
     pub fn release(&self, file: &Arc<RemoteFile>) -> io::Result<()> {
-        self.give_up(std::slice::from_ref(file), |file, host| {
+        self.give_up(std::slice::from_ref(file), |_, file, host| {
             if !file.complete(0..file.blocks()) {
                 return Err(invalid("bytes of the file are missing"));
             }
@@ -1909,18 +1918,29 @@ impl Store {
         })
     }
 
-    /// Downloads `files` and makes them ordinary local ones.
-    pub fn adopt(&self, files: &[Arc<RemoteFile>]) -> io::Result<()> {
+    /// Downloads `files` and makes them ordinary local ones. `each` gets the
+    /// contents of those that the guest did not change meanwhile.
+    pub fn adopt(
+        &self,
+        files: &[Arc<RemoteFile>],
+        mut each: impl FnMut(usize, Vec<u8>),
+    ) -> io::Result<()> {
         let mut holds = Vec::new();
         for file in files {
             holds.push(self.wait_patiently(file, 0, file.size(), || true)?);
         }
-        self.give_up(files, |_, host| sync(host))
+        self.give_up(files, |at, file, host| {
+            sync(host)?;
+            let mut bytes = vec![0; file.size() as usize];
+            host.read_exact_at(&mut bytes, 0)?;
+            each(at, bytes);
+            Ok(())
+        })
     }
 
     /// Deletes files that nobody changed here and whose server has other ones.
     pub fn drop_files(&self, files: &[Arc<RemoteFile>]) -> io::Result<()> {
-        self.give_up(files, |file, _| {
+        self.give_up(files, |_, file, _| {
             std::fs::remove_file(self.shared.root.join(&*lock(&file.path)))
         })
     }
@@ -1928,24 +1948,27 @@ impl Store {
     /// The same for a file that the guest has just cut to nothing.
     pub fn cut(&self, file: &Arc<RemoteFile>) -> io::Result<()> {
         // A fetch may have written since.
-        self.give_up(std::slice::from_ref(file), |_, host| host.set_len(0))
+        self.give_up(std::slice::from_ref(file), |_, _, host| host.set_len(0))
     }
 
     fn give_up(
         &self,
         files: &[Arc<RemoteFile>],
-        settle: impl Fn(&RemoteFile, &File) -> io::Result<()>,
+        mut settle: impl FnMut(usize, &RemoteFile, &File) -> io::Result<()>,
     ) -> io::Result<()> {
         let shared = &self.shared;
         let _saving = lock(&shared.saving);
         let mut given = Vec::new();
         let mut result = Ok(());
-        for file in files.iter().filter(|file| shared.file(file.id).is_some()) {
+        for (at, file) in files.iter().enumerate() {
+            if shared.file(file.id).is_none() {
+                continue;
+            }
             result = (|| {
                 // Stays open for views that still read through the store.
                 let opened = shared.open(file)?;
                 let _gate = file.gate.write().unwrap();
-                settle(file, &opened)?;
+                settle(at, file, &opened)?;
                 untag(&opened)?;
                 file.released.store(true, Ordering::Release);
                 Ok(())

@@ -31,14 +31,14 @@
     <h3>{t("网络存储")}</h3>
     {#if problem}<p role="alert" class="destructive">{problem}</p>{/if}
     <label class="row">
-      <span>{t("占用上限")}</span>
+      <span>{t("共享缓存上限")}</span>
       <select disabled={busy} value={network.limit} onchange={(event) => void set(Number(event.currentTarget.value), network.clearAfterPlay)}>
         {#each LIMITS as limit (limit)}<option value={limit}>{storageSize(limit)}</option>{/each}
       </select>
     </label>
     <div class="row">
-      <span>{t("退出游戏后清空")}</span>
-      <SettingsSwitch touch={device.touch} label={t("退出游戏后清空")} checked={network.clearAfterPlay} onchange={(on) => void set(network.limit, on)} />
+      <span>{t("退出后清除缓存")}</span>
+      <SettingsSwitch touch={device.touch} label={t("退出后清除缓存")} checked={network.clearAfterPlay} onchange={(on) => void set(network.limit, on)} />
     </div>
   </section>
 {/if}
@@ -49,4 +49,5 @@
   .destructive { color: var(--danger); }
   .row { min-height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
   select { height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 14px; }
+  :global(:root[data-device="phone"]) select { height: 44px; }
 </style>

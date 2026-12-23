@@ -237,6 +237,9 @@ pub struct PendingTransaction {
     /// Which rollback files Step 4 removed before installing the target.
     #[serde(default)]
     pub remove_scope: RemoveScope,
+    /// More files that Step 4 removes.
+    #[serde(default)]
+    pub removed: Vec<(Anchor, String)>,
     pub staging_dir: PathBuf,
     pub created_at: u64,
 }
@@ -605,7 +608,7 @@ fn pending_tx_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
     Ok(data_dir.join("games").join(game_id).join(PENDING_TX_FILE))
 }
 
-fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && let Ok(dir) = File::open(parent)
@@ -1859,17 +1862,34 @@ struct Removal {
     prune_stop: Option<PathBuf>,
 }
 
-/// Lists the files of `old_rev` that `scope` removes before `target` installs,
-/// never including executables, game assets, symlinks or paths `target`
-/// rewrites. Fails if a directory that would be cleaned is unsafe.
+/// Lists `removed` and the files of `old_rev` that `scope` removes before
+/// `target` installs, never including executables, game assets, symlinks or
+/// paths `target` rewrites. Fails if a directory that would be cleaned is unsafe.
 fn plan_removals(
     old_rev: &SaveRevision,
     target: &SaveRevision,
     scope: RemoveScope,
+    removed: &[(Anchor, String)],
     roots: &HostRoots<'_>,
     keep_paths: &BTreeSet<PathBuf>,
 ) -> Result<Vec<Removal>, String> {
-    let mut out = Vec::new();
+    let removable = |anchor, rel: &str| -> Option<PathBuf> {
+        if is_blocked_executable_path(rel) || is_protected_asset_path(rel) {
+            return None;
+        }
+        let (game, drive_c) = (roots.game_folder, roots.drive_c);
+        let host = resolve_host_path(anchor, rel, game, drive_c, roots.program_files)?;
+        let file = fs::symlink_metadata(&host).is_ok_and(|meta| meta.is_file());
+        (file && !keep_paths.contains(&host)).then_some(host)
+    };
+    let mut out: Vec<_> = removed
+        .iter()
+        .filter_map(|(anchor, rel)| removable(*anchor, rel))
+        .map(|host| Removal {
+            host,
+            prune_stop: None,
+        })
+        .collect();
     if scope == RemoveScope::Keep {
         return Ok(out);
     }
@@ -1904,27 +1924,9 @@ fn plan_removals(
                 }
                 checked_dir = true;
             }
-            if is_blocked_executable_path(&rel) || is_protected_asset_path(&rel) {
-                continue;
-            }
-            let Some(host) = resolve_host_path(
-                group.hint.anchor,
-                &rel,
-                roots.game_folder,
-                roots.drive_c,
-                roots.program_files,
-            ) else {
+            let Some(host) = removable(group.hint.anchor, &rel) else {
                 continue;
             };
-            if keep_paths.contains(&host) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&host) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
             out.push(Removal {
                 host,
                 prune_stop: match group.hint.kind {
@@ -1987,6 +1989,8 @@ pub struct TxOptions<'a> {
     pub backup_kind: RevisionKind,
     pub allow_empty_overwrite: bool,
     pub remove_scope: RemoveScope,
+    /// Files to remove beyond that.
+    pub removed: &'a [(Anchor, String)],
     pub extra_reg_imports: &'a [TxRegImport],
 }
 
@@ -2205,6 +2209,7 @@ where
         &rollback_rev,
         target_rev,
         opts.remove_scope,
+        opts.removed,
         roots,
         &keep_paths,
     )?;
@@ -2241,6 +2246,7 @@ where
         extra_reg_roots,
         managed_reg_roots: managed_reg_roots.clone(),
         remove_scope: opts.remove_scope,
+        removed: opts.removed.to_vec(),
         staging_dir: stage_dir.clone(),
         created_at: library::now(),
     };
@@ -2617,6 +2623,7 @@ pub fn switch_active_set_core(
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             commit_index,
@@ -2646,6 +2653,7 @@ pub fn switch_active_set_core(
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             commit_index,
@@ -2728,7 +2736,8 @@ pub fn recover_pending_tx_core(
     let removals = match action {
         RecoveryAction::Rollback => match &target_rev {
             Some(target) => {
-                plan_removals(target, &apply_rev, RemoveScope::All, roots, &keep_paths)?
+                let all = RemoveScope::All;
+                plan_removals(target, &apply_rev, all, &[], roots, &keep_paths)?
             }
             None => Vec::new(),
         },
@@ -2736,6 +2745,7 @@ pub fn recover_pending_tx_core(
             &rollback_rev,
             &apply_rev,
             tx.remove_scope,
+            &tx.removed,
             roots,
             &keep_paths,
         )?,
@@ -3050,6 +3060,7 @@ pub fn restore_backup_core(
             backup_kind,
             allow_empty_overwrite,
             remove_scope: RemoveScope::All,
+            removed: &[],
             extra_reg_imports: &[],
         },
         || {
@@ -3382,6 +3393,7 @@ pub fn execute_import_core(
                     ImportMode::Replace => RemoveScope::Overlapping,
                     ImportMode::Merge => RemoveScope::Keep,
                 },
+                removed: &[],
                 extra_reg_imports: &tx_reg_imports,
             },
             || {
@@ -3476,6 +3488,7 @@ pub fn execute_import_core(
             backup_kind: RevisionKind::PreSwitch,
             allow_empty_overwrite: req.allow_empty_overwrite,
             remove_scope: RemoveScope::All,
+            removed: &[],
             extra_reg_imports: &tx_reg_imports,
         },
         || {
@@ -6264,6 +6277,7 @@ mod tests {
             extra_reg_roots: vec![r"HKCU\Software\Brand\ExtraKey".into()],
             managed_reg_roots: Vec::new(),
             remove_scope: RemoveScope::All,
+            removed: Vec::new(),
             staging_dir: staging_root(&data).join("tx_a"),
             created_at: 1,
         };
@@ -6376,6 +6390,7 @@ mod tests {
                 backup_kind: RevisionKind::PreRestore,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             || Ok(()),
@@ -7583,6 +7598,7 @@ mod tests {
                 extra_reg_roots: Vec::new(),
                 managed_reg_roots: Vec::new(),
                 remove_scope: RemoveScope::Keep,
+                removed: Vec::new(),
                 staging_dir: staging_root(&data).join("tx_merge"),
                 created_at: 1,
             },
@@ -7710,6 +7726,7 @@ mod tests {
             extra_reg_roots: Vec::new(),
             managed_reg_roots: Vec::new(),
             remove_scope: RemoveScope::All,
+            removed: Vec::new(),
             staging_dir: PathBuf::from("/s"),
             created_at: 1,
         };
@@ -8167,6 +8184,7 @@ mod tests {
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::Keep,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             || Err("simulated crash before metadata commit".into()),

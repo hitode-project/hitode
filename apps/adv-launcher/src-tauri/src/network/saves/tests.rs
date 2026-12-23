@@ -2,6 +2,7 @@ use super::*;
 use crate::network::{Config, Folder, Kind, Server, create};
 use crate::save_sets::NoopRegistryIo;
 use crate::saves::TrackSource;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{OnceLock, Weak};
 
@@ -17,6 +18,8 @@ struct Pc {
     held: Mutex<Option<String>>,
     /// The PC saves this file once all uploads are staged.
     races: Mutex<Option<String>>,
+    /// The PC saves this file right after an upload took its place.
+    late: Mutex<Option<String>>,
     requests: AtomicU64,
 }
 
@@ -34,6 +37,10 @@ impl Pc {
     fn get(&self, path: &str) -> Option<Vec<u8>> {
         let files = self.files.lock().unwrap();
         files.get(path).map(|(_, bytes)| bytes.clone())
+    }
+    fn staged(&self) -> usize {
+        let files = self.files.lock().unwrap();
+        files.keys().filter(|path| path.contains(".hitode")).count()
     }
     fn answer(&self) -> Result<(), Failure> {
         self.requests.fetch_add(1, Ordering::SeqCst);
@@ -89,40 +96,48 @@ impl Remote for Pc {
         out.copy_from_slice(&bytes[at as usize..at as usize + out.len()]);
         Ok(())
     }
-    fn stage(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
-        self.write()?;
-        self.put(&super::super::staged(path), bytes);
-        Ok(())
+    fn version(&self, path: &str) -> Result<Option<Version>, Failure> {
+        self.answer()?;
+        let mut races = self.races.lock().unwrap();
+        if self.staged() > 0 && races.as_deref() == Some(path) {
+            races.take();
+            self.put(path, b"saved meanwhile");
+        }
+        let files = self.files.lock().unwrap();
+        Ok(files.get(path).map(|(version, _)| version.clone()))
     }
-    fn commit(
-        &self,
-        path: &str,
-        size: u64,
-        expected: Option<&Version>,
-    ) -> Result<Version, Failure> {
+    fn create(&self, path: &str, bytes: &[u8]) -> Result<(), Failure> {
         self.write()?;
-        if let Some(raced) = self.races.lock().unwrap().take() {
-            self.put(&raced, b"saved meanwhile");
-        }
-        let staged = super::super::staged(path);
-        assert_eq!(self.get(&staged).unwrap().len() as u64, size);
-        if self.held.lock().unwrap().as_deref() == Some(path) {
-            return Err(Failure::InUse);
-        }
-        let mut files = self.files.lock().unwrap();
-        if files.get(path).map(|(version, _)| version) != expected {
+        if self.get(path).is_some() {
             return Err(Failure::Changed);
         }
-        let file = files.remove(&staged).unwrap();
-        let version = file.0.clone();
-        files.insert(path.into(), file);
-        Ok(version)
-    }
-    fn discard(&self, path: &str) -> Result<(), Failure> {
-        self.write()?;
-        let mut files = self.files.lock().unwrap();
-        files.remove(&super::super::staged(path));
+        self.put(path, bytes);
         Ok(())
+    }
+    fn rename(&self, from: &str, to: &str, replace: bool) -> Result<(), Failure> {
+        self.write()?;
+        if self.held.lock().unwrap().as_deref() == Some(to) {
+            return Err(Failure::InUse);
+        }
+        {
+            let mut files = self.files.lock().unwrap();
+            if !replace && files.contains_key(to) {
+                return Err(Failure::Changed);
+            }
+            let file = files.remove(from).ok_or(Failure::Missing)?;
+            files.insert(to.into(), file);
+        }
+        let mut late = self.late.lock().unwrap();
+        if late.as_deref() == Some(to) {
+            late.take();
+            self.put(to, b"saved right after");
+        }
+        Ok(())
+    }
+    fn delete(&self, path: &str) -> Result<(), Failure> {
+        self.write()?;
+        let removed = self.files.lock().unwrap().remove(path);
+        removed.map(drop).ok_or(Failure::Missing)
     }
     fn create_folder(&self, path: &str) -> Result<(), Failure> {
         self.write()?;
@@ -182,6 +197,7 @@ impl Phone {
             pc,
         };
         phone.track(Anchor::GameDir, "savedata");
+        super::super::joined(&phone.home.0, &phone.game).unwrap();
         phone
     }
 
@@ -228,6 +244,15 @@ impl Phone {
     }
 
     fn run(&self, store: &Store, when: When) -> Reply<()> {
+        self.run_with(store, when, &|| Ok(self.pc.clone()))
+    }
+
+    fn run_with(
+        &self,
+        store: &Store,
+        when: When,
+        connect: &dyn Fn() -> Reply<Arc<dyn Remote>>,
+    ) -> Reply<()> {
         let origin = self.home.origin(&self.copy).unwrap().unwrap();
         let drive_c = self.home.0.join("drive_c");
         Exchange {
@@ -235,12 +260,22 @@ impl Phone {
             copy: &self.copy,
             origin: &origin,
             store,
-            connect: &|| Ok(self.pc.clone()),
+            connect,
             game: &self.game,
             roots: &save_sets::build_roots(&self.home.0, &drive_c, &self.game),
             registry: &NoopRegistryIo,
         }
-        .run(when)
+        .run(when, None)
+    }
+
+    fn state(&self) -> State {
+        state(&self.home, &self.copy, "g").unwrap()
+    }
+
+    /// Chooses a side of the conflict that waits.
+    fn choose(&self, here: bool) -> Reply<()> {
+        let id = self.state().conflict.unwrap().id;
+        self.run(&self.store(), When::Chosen { here, id })
     }
 
     /// Starts the game, which writes `saves`, and ends it.
@@ -248,7 +283,9 @@ impl Phone {
         let store = self.store();
         if !self.pc.offline.load(Ordering::SeqCst) {
             let listing = super::super::walk(&*self.pc, "vn/a", |_| true).unwrap();
-            store.update(&listing).unwrap();
+            let library = std::slice::from_ref(&self.game);
+            let held = held(&self.home, &self.copy, library, &store).unwrap();
+            store.update_except(&listing, held).unwrap();
             self.run(&store, When::Starting)?;
         }
         for (path, bytes) in saves {
@@ -276,7 +313,7 @@ impl Phone {
     }
 
     fn trouble(&self) -> Option<String> {
-        state(&self.home, &self.copy, "g").unwrap().trouble
+        self.state().trouble
     }
 
     /// The contents of `path` in each backup, the oldest first.
@@ -367,19 +404,17 @@ fn saves_changed_on_both_sides_wait_for_the_players_choice() {
 
         assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
         assert_eq!(phone.trouble().as_deref(), Some(CONFLICT));
-        let sides = state(&phone.home, &phone.copy, "g")
-            .unwrap()
-            .conflict
-            .unwrap();
+        let sides = phone.state().conflict.unwrap();
         assert!(sides.here > 1_700_000_000_000 && sides.there >= 1_000_000);
         // Until then both sides stay as they are.
         assert_eq!(phone.there("1.sav").unwrap(), b"both");
         assert_eq!(phone.here("global.dat").unwrap(), b"both");
         assert_eq!(phone.there("9.sav"), None);
 
-        let store = phone.store();
-        phone.run(&store, When::Chosen { here: keep_here }).unwrap();
-        drop(store);
+        phone.choose(keep_here).unwrap();
+        // The start that follows sends them.
+        let unsent = keep_here.then(|| PENDING.to_owned());
+        assert_eq!(phone.trouble(), unsent);
         phone.play(&[]).unwrap();
         let sides = |path| (phone.here(path), phone.there(path));
         let same = |bytes: &[u8]| (Some(bytes.to_vec()), Some(bytes.to_vec()));
@@ -403,10 +438,6 @@ fn saves_changed_on_both_sides_wait_for_the_players_choice() {
 #[test]
 fn a_save_that_could_not_be_sent_leaves_the_pc_whole_and_goes_later() {
     let phone = Phone::new("later");
-    let staged = || {
-        let files = phone.pc.files.lock().unwrap();
-        files.keys().filter(|path| path.contains(".hitode")).count()
-    };
     let saves: [(&str, &[u8]); 2] = [("1.sav", b"phone 1"), ("2.sav", b"phone 2")];
     phone.pc.read_only.store(true, Ordering::SeqCst);
     assert_eq!(phone.play(&saves), Err("network_saves_read_only".into()));
@@ -417,8 +448,10 @@ fn a_save_that_could_not_be_sent_leaves_the_pc_whole_and_goes_later() {
     let store = phone.store();
     let sent = phone.run(&store, When::Ended);
     assert_eq!(sent, Err("network_file_in_use".into()));
+    // The one that had arrived went back, so the PC finds no half of a save.
+    assert_eq!(phone.there("1.sav").unwrap(), b"pc slot 1");
     assert_eq!(phone.there("2.sav").unwrap(), b"pc slot 2");
-    assert_eq!(staged(), 0);
+    assert_eq!(phone.pc.staged(), 0);
     *phone.pc.held.lock().unwrap() = None;
 
     // The PC saves at the last moment: its file is not lost.
@@ -426,9 +459,9 @@ fn a_save_that_could_not_be_sent_leaves_the_pc_whole_and_goes_later() {
     let sent = phone.run(&store, When::Ended);
     assert_eq!(sent, Err("network_changed".into()));
     assert_eq!(phone.there("2.sav").unwrap(), b"saved meanwhile");
-    assert_eq!(staged(), 0);
+    assert_eq!(phone.pc.staged(), 0);
     assert_eq!(phone.run(&store, When::Ended), Err(CONFLICT.into()));
-    phone.run(&store, When::Chosen { here: true }).unwrap();
+    phone.choose(true).unwrap();
     phone.run(&store, When::Ended).unwrap();
     assert_eq!(phone.there("1.sav").unwrap(), b"phone 1");
     assert_eq!(phone.there("2.sav").unwrap(), b"phone 2");
@@ -522,15 +555,7 @@ fn a_missing_drive_or_another_save_set_receives_nothing() {
 #[test]
 fn the_storage_page_knows_which_saves_stay_here() {
     let phone = Phone::new("view");
-    let origin = phone.home.origin(&phone.copy).unwrap().unwrap();
-    let view = || {
-        View::of(
-            &phone.home,
-            &phone.copy,
-            &origin,
-            std::slice::from_ref(&phone.game),
-        )
-    };
+    let view = || View::of(&phone.home, &phone.copy, &phone.game);
     phone.track(Anchor::UserProfile, "Documents/Game");
     assert!(view().sync && !view().elsewhere);
     save_sets::update_set_profile(&phone.home.0, "g", None, None, None, |profile| {
@@ -554,9 +579,208 @@ fn turning_syncing_on_sends_what_was_saved_while_it_was_off() {
     assert_eq!(phone.trouble(), None);
 
     // The mark stays if the launcher ends before the saves have arrived.
-    begin(&phone.home, &phone.copy, std::slice::from_ref(&phone.game)).unwrap();
+    set_sync(&phone.home, &phone.copy, "g", false).unwrap();
+    assert!(!View::of(&phone.home, &phone.copy, &phone.game).sync);
+    set_sync(&phone.home, &phone.copy, "g", true).unwrap();
     assert_eq!(phone.trouble().as_deref(), Some(PENDING));
     phone.run(&phone.store(), When::Ended).unwrap();
     assert_eq!(phone.trouble(), None);
     assert_eq!(phone.there("2.sav").as_deref(), Some(&b"while off"[..]));
+}
+
+// spec: HOST-NET-11
+#[test]
+fn a_choice_is_about_the_saves_that_the_player_saw() {
+    let phone = Phone::new("seen");
+    phone.play(&[("1.sav", b"both")]).unwrap();
+    fs::write(phone.folder.join("SaveData/1.sav"), b"phone").unwrap();
+    phone.save_there("1.sav", b"pc");
+    assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
+    // The PC goes on playing while the question is open.
+    phone.save_there("1.sav", b"pc later");
+    assert_eq!(phone.choose(true), Err(CONFLICT.into()));
+    assert_eq!(phone.there("1.sav").unwrap(), b"pc later");
+    phone.choose(true).unwrap();
+    phone.save_there("1.sav", b"pc much later");
+    assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
+    phone.choose(false).unwrap();
+    assert_eq!(phone.here("1.sav").unwrap(), b"pc much later");
+    assert!(phone.backups("1.sav").contains(&b"phone".to_vec()));
+}
+
+// spec: HOST-NET-10
+#[test]
+fn the_flags_of_the_pc_never_join_the_slots_of_this_device() {
+    let phone = Phone::new("together");
+    phone.play(&[("1.sav", b"same")]).unwrap();
+    phone.pc.offline.store(true, Ordering::SeqCst);
+    phone.play(&[("1.sav", b"phone")]).unwrap_err();
+    phone.pc.offline.store(false, Ordering::SeqCst);
+    phone.save_there("global.dat", b"pc flags 2");
+    assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
+    assert_eq!(phone.here("global.dat").unwrap(), b"pc flags");
+    assert_eq!(phone.there("1.sav").unwrap(), b"same");
+}
+
+// spec: HOST-NET-10
+#[test]
+fn a_change_that_size_and_time_miss_is_not_overwritten() {
+    let phone = Phone::new("same-version");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    let mut files = phone.pc.files.lock().unwrap();
+    files.get_mut("vn/a/SaveData/1.sav").unwrap().1 = b"pc!!".to_vec();
+    drop(files);
+    assert_eq!(phone.play(&[("1.sav", b"cell")]), Err(CONFLICT.into()));
+    assert_eq!(phone.there("1.sav").unwrap(), b"pc!!");
+}
+
+// spec: HOST-NET-11
+#[test]
+fn a_program_that_was_patched_here_does_not_vouch_for_the_drive() {
+    let phone = Phone::new("patched");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    let exe = phone.folder.join("game.exe");
+    fs::remove_file(&exe).unwrap();
+    fs::write(exe, b"patched").unwrap();
+    phone.pc.files.lock().unwrap().remove("vn/a/game.exe");
+    fs::write(phone.folder.join("SaveData/1.sav"), b"phone").unwrap();
+    let sent = phone.run(&phone.store(), When::Ended);
+    assert_eq!(sent, Err("network_missing".into()));
+    assert_eq!(phone.there("1.sav").unwrap(), b"base");
+}
+
+// spec: HOST-NET-11
+#[test]
+fn names_that_windows_does_not_tell_apart_stop_the_exchange() {
+    let phone = Phone::new("alias");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    phone.save_there("1.SAV", b"UPPER");
+    let sent = phone.play(&[("1.sav", b"lower")]);
+    assert_eq!(sent, Err("network_ambiguous".into()));
+    assert_eq!(phone.there("1.SAV").unwrap(), b"UPPER");
+    assert_eq!(phone.there("1.sav").unwrap(), b"base");
+}
+
+// spec: HOST-NET-10
+#[test]
+fn what_is_sent_is_what_was_read_when_play_ended() {
+    let phone = Phone::new("moment");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    let slot = phone.folder.join("SaveData/1.sav");
+    fs::write(&slot, b"ended").unwrap();
+    let connect = || -> Reply<Arc<dyn Remote>> {
+        fs::write(&slot, b"the next session").unwrap();
+        Ok(phone.pc.clone())
+    };
+    let sent = phone.run_with(&phone.store(), When::Ended, &connect);
+    assert_eq!(sent, Ok(()));
+    assert_eq!(phone.there("1.sav").unwrap(), b"ended");
+    phone.play(&[]).unwrap();
+    assert_eq!(phone.there("1.sav").unwrap(), b"the next session");
+}
+
+// spec: HOST-NET-11
+#[test]
+fn a_file_deleted_here_stays_away_until_the_pc_changes_it() {
+    let phone = Phone::new("deletion");
+    phone
+        .play(&[("1.sav", b"base"), ("global.dat", b"flags")])
+        .unwrap();
+    fs::remove_file(phone.folder.join("SaveData/1.sav")).unwrap();
+    // The same contents with another time are no change.
+    phone.save_there("1.sav", b"base");
+    phone.save_there("global.dat", b"pc");
+    phone.play(&[]).unwrap();
+    assert_eq!(phone.here("1.sav"), None);
+    assert_eq!(phone.here("global.dat").unwrap(), b"pc");
+    phone.save_there("1.sav", b"pc 1");
+    phone.play(&[]).unwrap();
+    assert_eq!(phone.here("1.sav").unwrap(), b"pc 1");
+}
+
+// spec: HOST-NET-11
+#[test]
+fn a_save_of_the_pc_right_after_an_upload_survives() {
+    let phone = Phone::new("right-after");
+    *phone.pc.late.lock().unwrap() = Some("vn/a/SaveData/global.dat".into());
+    let sent = phone.play(&[("1.sav", b"phone 1"), ("global.dat", b"phone flags")]);
+    assert_eq!(sent, Err("network_changed".into()));
+    assert_eq!(phone.there("global.dat").unwrap(), b"saved right after");
+    assert_eq!(phone.there("1.sav").unwrap(), b"pc slot 1");
+    assert_eq!(phone.pc.staged(), 0);
+    assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
+}
+
+// spec: HOST-NET-11
+#[test]
+fn uploads_that_a_lost_connection_left_are_deleted_later() {
+    let phone = Phone::new("left");
+    phone.play(&[]).unwrap();
+    // One of this device, which knows it, and one that another device is sending.
+    let (own, other) = ["1", "2"].map(|id| staged("SaveData/1.sav", id)).into();
+    for path in [&own, &other] {
+        phone.pc.put(&format!("vn/a/{path}"), b"part");
+    }
+    let mut state = phone.state();
+    state.staged = vec![own.clone()];
+    save_state(&phone.home, &phone.copy, "g", &state).unwrap();
+    phone.play(&[]).unwrap();
+    assert_eq!(phone.pc.get(&format!("vn/a/{own}")), None);
+    assert!(phone.pc.get(&format!("vn/a/{other}")).is_some());
+    assert!(phone.state().staged.is_empty());
+    assert_eq!(phone.here(".1.sav.2.hitode"), None);
+}
+
+// spec: HOST-NET-11
+#[test]
+fn a_file_too_large_to_exchange_is_not_replaced() {
+    let phone = Phone::new("large");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    let large = vec![1; MAX_SIZE as usize + 1];
+    fs::write(phone.folder.join("SaveData/1.sav"), &large).unwrap();
+    phone.save_there("1.sav", b"pc");
+    phone.play(&[]).unwrap();
+    assert!(phone.here("1.sav").unwrap() == large);
+    assert_eq!(phone.there("1.sav").unwrap(), b"pc");
+}
+
+// spec: HOST-NET-10
+#[test]
+fn a_game_without_the_switch_never_writes_to_the_server() {
+    let phone = Phone::new("switch");
+    set_sync(&phone.home, &phone.copy, "g", false).unwrap();
+    let library = std::slice::from_ref(&phone.game);
+    let store = phone.store();
+    let held = held(&phone.home, &phone.copy, library, &store).unwrap();
+    let listing = super::super::walk(&*phone.pc, "vn/a", |_| true).unwrap();
+    assert!(!listing.iter().any(held));
+    // A state that cannot be read is no consent either.
+    fs::write(state_path(&phone.home, &phone.copy, "g"), b"{").unwrap();
+    assert!(!View::of(&phone.home, &phone.copy, &phone.game).sync);
+    assert!(state(&phone.home, &phone.copy, "g").is_err());
+}
+
+// spec: HOST-NET-11
+#[test]
+fn an_interrupted_choice_finishes_with_its_removals() {
+    let phone = Phone::new("interrupted");
+    phone.play(&[("1.sav", b"base")]).unwrap();
+    fs::write(phone.folder.join("SaveData/9.sav"), b"only here").unwrap();
+    phone.save_there("1.sav", b"pc");
+    assert_eq!(phone.play(&[]), Err(CONFLICT.into()));
+    // Storage that takes no writes stops it halfway.
+    let folder = phone.folder.join("SaveData");
+    let mode = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o555);
+    phone.choose(false).unwrap_err();
+    mode(0o755);
+    assert!(save_sets::load_pending_tx(&phone.home.0, "g").is_some());
+    assert_eq!(phone.run(&phone.store(), When::Ended), Err(PENDING.into()));
+    let drive_c = phone.home.0.join("drive_c");
+    let roots = save_sets::build_roots(&phone.home.0, &drive_c, &phone.game);
+    let retry = save_sets::RecoveryAction::Retry;
+    save_sets::recover_pending_tx_core("g", retry, &roots, &NoopRegistryIo).unwrap();
+    phone.play(&[]).unwrap();
+    assert_eq!((phone.here("9.sav"), phone.there("9.sav")), (None, None));
+    assert_eq!(phone.here("1.sav").unwrap(), b"pc");
 }

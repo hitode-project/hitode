@@ -7,12 +7,14 @@
   import SettingsSwitch from "./SettingsSwitch.svelte";
 
   /** `onchange` runs after the copy's size changed. */
-  let { id, onchange }: { id: string; onchange: () => void } = $props();
+  let { id, gameId, onchange }: { id: string; gameId: string; onchange: () => void } = $props();
   const game = $derived(network.games.find((item) => item.id === id));
+  const saves = $derived(network.savesOf(gameId));
   let progress = $state<NetworkProgress | null>(null);
   let busy = $state(false);
   let problem = $state("");
 
+  onMount(() => { if (network.unsent === gameId) network.unsent = null; });
   onMount(() => void network.loadGames().catch((error) => (problem = networkError(error))));
   onDestroy(() => { if (progress) network.cancel(); });
 
@@ -58,18 +60,20 @@
         <span class="sub">{t("不影响存档")}</span>
       </div>
     {/if}
-    <div class="row">
-      <span class="names">
-        <span>{t("与服务器同步存档")}</span>
-        <span class="sub">{t(game.saves.elsewhere ? "存档位于 C 盘，无法同步" : "仅同步游戏文件夹内的存档")}</span>
-      </span>
-      <SettingsSwitch touch={device.touch} label={t("与服务器同步存档")} checked={game.saves.sync}
-        onchange={(on) => { if (!busy) void run(() => network.syncSaves(id, on)); }} />
-    </div>
-    {#if game.saves.trouble}
-      <p role="status" class="sub">{t("存档未同步：{0}", networkError(game.saves.trouble))}</p>
-      {#if !SAVES_WAIT.includes(game.saves.trouble)}
-        <button class="secondary" disabled={busy} onclick={() => void run(() => network.sendSaves(id))}>{t("重试")}</button>
+    {#if saves}
+      <div class="row">
+        <span class="names">
+          <span>{t("与服务器同步存档")}</span>
+          <span class="sub">{t(saves.elsewhere ? "未找到游戏文件夹内的存档" : "仅同步游戏文件夹内的存档")}</span>
+        </span>
+        <SettingsSwitch touch={device.touch} label={t("与服务器同步存档")} checked={saves.sync}
+          onchange={(on) => { if (!busy) void run(() => network.syncSaves(gameId, on)); }} />
+      </div>
+      {#if saves.trouble}
+        <p role="status" class="sub">{t("存档未同步：{0}", networkError(saves.trouble))}</p>
+        {#if !SAVES_WAIT.includes(saves.trouble)}
+          <button class="secondary" disabled={busy} onclick={() => void run(() => network.sendSaves(gameId))}>{t("重试")}</button>
+        {/if}
       {/if}
     {/if}
   </section>

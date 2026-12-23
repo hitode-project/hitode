@@ -33,7 +33,7 @@ import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
-import { network, networkError, SAVES_CONFLICT } from "./network.svelte";
+import { network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import {
   componentForDll,
@@ -584,17 +584,21 @@ export class LaunchFlow {
       return;
     }
     this.#syncSource = "network";
-    this.syncConflict = {
+    this.syncConflict = this.#conflictOf(sides);
+    this.recovery = "sync-conflict";
+    this.#fail("failed", t("检测到存档同步冲突"));
+  }
+
+  #conflictOf(sides: SaveSides): SyncConflict {
+    return {
       kind: "localVsRemote",
       workKey: "",
-      gameId: id,
+      gameId: this.#gameId(),
       syncSetId: "",
       setName: sides.setName,
       local: { revId: "", updatedAt: sides.here, contentDigest: "" },
-      remoteBranches: [{ revId: "server", deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
+      remoteBranches: [{ revId: sides.id, deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
     };
-    this.recovery = "sync-conflict";
-    this.#fail("failed", t("检测到存档同步冲突"));
   }
 
   #failFromMessage(message: string): void {
@@ -738,7 +742,8 @@ export class LaunchFlow {
     this.installError = "";
     try {
       if (this.#syncSource === "network") {
-        await network.resolveSaves(this.#gameId(), resolution.choice === "keepLocal");
+        const shown = this.syncConflict.remoteBranches[0]?.revId ?? "";
+        await network.resolveSaves(this.#gameId(), shown, resolution.choice === "keepLocal");
       } else if (this.#syncSource === "cloud") {
         await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
       } else {
@@ -746,9 +751,24 @@ export class LaunchFlow {
       }
       if (this.#alive) this.retry();
     } catch (error) {
-      if (this.#alive) this.installError = networkError(error);
+      if (this.#alive) await this.#choiceFailed(String(error));
     } finally {
       this.recovering = false;
+    }
+  }
+
+  async #choiceFailed(error: string): Promise<void> {
+    if (error === "save_tx_pending") {
+      this.recovery = "save-tx";
+      this.reason = t("上次存档切换未完成");
+    } else if (error === SAVES_CONFLICT) {
+      // Either side has saved again since it was shown.
+      const sides = await network.saveSides(this.#gameId()).catch(() => null);
+      if (!this.#alive || !sides) return;
+      this.syncConflict = this.#conflictOf(sides);
+      this.installError = t("存档又有更改，请重新选择。");
+    } else {
+      this.installError = networkError(error);
     }
   }
 

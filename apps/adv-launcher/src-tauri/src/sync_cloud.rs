@@ -333,6 +333,7 @@ pub(crate) fn write_private_json(path: &Path, secrets: &impl Serialize) -> io::R
         f.write_all(&json)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
+        crate::save_sets::sync_parent_dir(path);
         Ok(())
     })();
     if res.is_err() {

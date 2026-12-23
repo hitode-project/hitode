@@ -289,7 +289,13 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
         };
         run_startup_maintenance(&data_dir, &cache_dir, &known_games, current_runtime_id);
         #[cfg(not(windows))]
-        crate::network::saves::resume(&app, files);
+        {
+            let library = crate::network::saves::library(&app);
+            if let Err(error) = crate::network::settle(&data_dir, &library) {
+                log::warn!("network: {error}");
+            }
+            crate::network::saves::resume(&app, files);
+        }
         #[cfg(windows)]
         drop(files);
     });

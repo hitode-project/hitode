@@ -93,6 +93,7 @@ export interface PendingTransaction {
   extraRegRoots: string[];
   managedRegRoots: string[];
   removeScope: RemoveScope;
+  removed: [Anchor, string][];
   stagingDir: string;
   createdAt: number;
 }
@@ -636,6 +637,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         extraRegRoots: [],
         managedRegRoots: [],
         removeScope: "all",
+        removed: [],
         stagingDir: "",
         createdAt: now - 600_000,
       },

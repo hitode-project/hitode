@@ -301,7 +301,7 @@ fn a_start_follows_the_server_but_not_a_missing_drive() {
     let network = Network::default();
     let start = || {
         network
-            .refresh(&home, &exe, &[], || true)
+            .refresh(&home, &exe, &[], &[], || true)
             .map(|started| started.map(|ready| ready.id))
     };
     assert_eq!(start(), Ok(Some(id.clone())));
@@ -328,7 +328,7 @@ fn a_start_follows_the_server_but_not_a_missing_drive() {
     assert_eq!(start(), Err("network_unreachable".into()));
     assert!(
         network
-            .refresh(&home, Path::new("/x/game.exe"), &[], || true)
+            .refresh(&home, Path::new("/x/game.exe"), &[], &[], || true)
             .unwrap()
             .is_none()
     );
@@ -371,13 +371,16 @@ impl Remote for Fake {
         }
         Ok(())
     }
-    fn stage(&self, _: &str, _: &[u8]) -> Result<(), Failure> {
+    fn version(&self, _: &str) -> Result<Option<Version>, Failure> {
         unreachable!("a server that nothing writes to")
     }
-    fn commit(&self, _: &str, _: u64, _: Option<&Version>) -> Result<Version, Failure> {
+    fn create(&self, _: &str, _: &[u8]) -> Result<(), Failure> {
         unreachable!("a server that nothing writes to")
     }
-    fn discard(&self, _: &str) -> Result<(), Failure> {
+    fn rename(&self, _: &str, _: &str, _: bool) -> Result<(), Failure> {
+        unreachable!("a server that nothing writes to")
+    }
+    fn delete(&self, _: &str) -> Result<(), Failure> {
         unreachable!("a server that nothing writes to")
     }
     fn create_folder(&self, _: &str) -> Result<(), Failure> {
@@ -642,88 +645,99 @@ fn write_to(remote: &dyn Remote, folder: &str) {
         remote.read(&path, version, 0, &mut bytes).map(|()| bytes)
     };
     let large = vec![9; 5 << 20];
-    remote.stage(&path, &large).unwrap();
-    assert!(
-        remote
-            .list(&folder)
-            .unwrap()
-            .iter()
-            .all(|f| litter(&f.name))
-    );
-    let first = remote.commit(&path, large.len() as u64, None).unwrap();
+    assert_eq!(remote.version(&path), Ok(None));
+    let new = staged(&path, "1");
+    remote.create(&new, &large).unwrap();
+    assert_eq!(remote.create(&new, b"other"), Err(Failure::Changed));
+    let listing = remote.list(&folder).unwrap();
+    assert!(listing.iter().all(|file| litter(&file.name)));
+    remote.rename(&new, &path, false).unwrap();
+    let first = remote.version(&path).unwrap().unwrap();
     assert!(read(&first).unwrap() == large);
     assert_eq!(remote.list(&folder).unwrap()[0].version, first);
 
-    remote.stage(&path, b"second").unwrap();
-    // Cut short, already there, and changed by someone else.
-    let refused = |size, expected| remote.commit(&path, size, expected).unwrap_err();
-    assert_eq!(refused(7, Some(&first)), Failure::Changed);
-    assert_eq!(refused(6, None), Failure::Changed);
-    assert_eq!(refused(6, Some(&version(1, "x"))), Failure::Changed);
-    let second = remote.commit(&path, 6, Some(&first)).unwrap();
+    remote.create(&new, b"second").unwrap();
+    assert_eq!(remote.rename(&new, &path, false), Err(Failure::Changed));
+    remote.rename(&new, &path, true).unwrap();
+    let second = remote.version(&path).unwrap().unwrap();
     assert_eq!(read(&second).unwrap(), b"second");
-    remote.stage(&path, b"third").unwrap();
-    remote.discard(&path).unwrap();
+    remote.create(&new, b"third").unwrap();
+    remote.delete(&new).unwrap();
+    assert_eq!(remote.delete(&new), Err(Failure::Missing));
+    assert!(remote.version(&folder).is_err());
     let left = remote.list(&folder).unwrap();
     assert_eq!((left.len(), &left[0].version), (1, &second));
 }
 
 // spec: HOST-NET-11
 #[test]
-fn webdav_replaces_a_file_only_as_expected() {
-    let listing = |files: &[(&str, u64)]| {
-        let files = files.iter().map(|(name, size)| {
-            format!(
-                "<response><href>/dav/{name}</href>\
-                 <getcontentlength>{size}</getcontentlength></response>"
-            )
-        });
-        let files: String = files.collect();
+fn webdav_names_why_a_write_failed() {
+    // What the server answers to a write, and the result.
+    let part = |status: &str| {
         format!(
-            "<multistatus xmlns=\"DAV:\"><response><href>/dav/</href></response>{files}</multistatus>"
+            "<multistatus xmlns=\"DAV:\"><response><href>/dav/1.sav</href>\
+             <status>HTTP/1.1 {status}</status></response></multistatus>"
         )
     };
-    let staged = ".1.sav.hitode";
-    // The size that arrived, what the server answers to a write, and the result.
+    let denied = || Failure::Denied(String::new());
+    let refused = Failure::Refused(reqwest::StatusCode::MULTI_STATUS);
     let cases = [
-        (4, "201 Created", Ok(version(4, ""))),
-        (3, "201 Created", Err(Failure::Changed)),
-        (4, "423 Locked", Err(Failure::InUse)),
-        (4, "412 Precondition Failed", Err(Failure::Changed)),
+        ("201 Created", String::new(), Ok(())),
+        ("423 Locked", String::new(), Err(Failure::InUse)),
         (
-            4,
-            "405 Method Not Allowed",
-            Err(Failure::Denied(String::new())),
+            "412 Precondition Failed",
+            String::new(),
+            Err(Failure::Changed),
         ),
+        ("405 Method Not Allowed", String::new(), Err(denied())),
+        ("302 Found", String::new(), Err(denied())),
+        // These answers count as successes in HTTP.
+        ("207 Multi-Status", part("423 Locked"), Err(Failure::InUse)),
+        ("207 Multi-Status", part("403 Forbidden"), Err(refused)),
     ];
-    for (arrived, status, expected) in cases {
-        let moved = AtomicBool::new(false);
-        let server = serve(move |method, path, _, stream| match method {
-            "PROPFIND" if moved.load(Ordering::SeqCst) => {
-                reply(
-                    stream,
-                    "207 Multi-Status",
-                    "",
-                    listing(&[("1.sav", 4)]).as_bytes(),
-                );
-            }
-            "PROPFIND" => {
-                let files = listing(&[("1.sav", 9), (staged, arrived)]);
-                reply(stream, "207 Multi-Status", "", files.as_bytes());
-            }
-            _ => {
-                assert_eq!((method, path), ("MOVE", "/dav/.1.sav.hitode"));
-                moved.store(true, Ordering::SeqCst);
-                reply(stream, status, "", b"");
-            }
+    for (status, body, expected) in cases {
+        let elsewhere = serve(|_, _, _, stream| reply(stream, "201 Created", "", b""));
+        let location = format!("Location: {}/x\r\n", elsewhere.address);
+        let server = serve(move |method, path, _, stream| {
+            assert_eq!((method, path), ("MOVE", "/dav/new"));
+            reply(stream, status, &location, body.as_bytes());
         });
         let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
-        match (dav.commit("1.sav", 4, Some(&version(9, ""))), expected) {
+        match (dav.rename("new", "1.sav", true), &expected) {
             (Err(Failure::Denied(_)), Err(Failure::Denied(_))) => {}
-            (result, expected) => assert_eq!(result, expected),
+            (result, _) => assert_eq!(result, expected, "{status}"),
         }
-        assert_eq!(dav.commit("1.sav", 4, None).unwrap_err(), Failure::Changed);
+        // A save goes to no server that the player did not enter.
+        assert!(elsewhere.seen.lock().unwrap().is_empty());
     }
+}
+
+// spec: HOST-NET-11
+#[test]
+fn webdav_asks_about_one_file() {
+    let entry = |name: &str, rest: &str| {
+        format!(
+            "<multistatus xmlns=\"DAV:\"><response><href>/dav/{name}</href>{rest}\
+             </response></multistatus>"
+        )
+    };
+    let server = serve(move |method, path, _, stream| {
+        assert_eq!(method, "PROPFIND");
+        let body = match path {
+            "/dav/1.sav" => entry("1.sav", "<getcontentlength>9</getcontentlength>"),
+            "/dav/folder" => entry("folder/", "<resourcetype><collection/></resourcetype>"),
+            "/dav/notes" => entry("notes", ""),
+            "/dav/other" => entry("1.sav", "<getcontentlength>9</getcontentlength>"),
+            _ => return reply(stream, "404 Not Found", "", b""),
+        };
+        reply(stream, "207 Multi-Status", "", body.as_bytes());
+    });
+    let dav = webdav::WebDav::new(&server.address, "", "", true).unwrap();
+    assert_eq!(dav.version("1.sav"), Ok(Some(version(9, ""))));
+    assert_eq!(dav.version("gone"), Ok(None));
+    assert_eq!(dav.version("folder"), Err(Failure::Changed));
+    assert_eq!(dav.version("notes"), Err(Failure::Unsupported));
+    assert!(matches!(dav.version("other"), Err(Failure::Unreachable(_))));
 }
 
 // spec: HOST-NET-5
@@ -803,5 +817,51 @@ fn a_whole_server_can_be_one_game() {
     save_server(&home, server, None).unwrap();
     let folder = create(&home, "server", "", files(), true, &go, |_| {}).unwrap();
     assert_eq!(folder.file_name().unwrap(), "NAS_ home");
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-6
+#[test]
+fn an_addition_that_never_reached_the_library_goes_away() {
+    let home = home("unfinished");
+    let [joined, stopped, lost] = ["vn/a", "vn/b", "vn/a"].map(|game| add(&home, game));
+    let game = |id: &str, name: &str| LibraryGame {
+        id: id.into(),
+        folder: home.imports().join(id).join(name),
+        exe: "game.exe".into(),
+        ..LibraryGame::default()
+    };
+    // The launcher ended right after the library got its game.
+    let library = [game(&joined, "a")];
+    // Only its bookkeeping is left of another one.
+    fs::remove_dir_all(home.imports().join(&lost)).unwrap();
+    settle(&home.0, &library).unwrap();
+    assert_eq!(home.origin(&joined).unwrap().unwrap().unfinished, None);
+    for id in [&stopped, &lost] {
+        assert!(!home.imports().join(id).exists() && !home.dir().join(id).exists());
+    }
+    // It is one of the library's from now on.
+    settle(&home.0, &[]).unwrap();
+    assert!(home.imports().join(&joined).join("a/game.exe").exists());
+    fs::remove_dir_all(&home.0).unwrap();
+}
+
+// spec: HOST-NET-6
+#[test]
+fn a_patched_program_does_not_vouch_for_the_drive() {
+    let home = home("patched");
+    let id = add(&home, "vn/a");
+    let files = vec![("vn/a/game.exe", 3000), ("vn/a/data/voice.xp3", 8 * MIB)];
+    let files = Arc::new(Mutex::new(files));
+    configure(&home, dav(files.clone()).address);
+    let folder = home.imports().join(&id).join("a");
+    let exe = folder.join("game.exe");
+    fs::remove_file(&exe).unwrap();
+    fs::write(&exe, b"patched").unwrap();
+    // Another folder of the server is mounted there now.
+    *files.lock().unwrap() = vec![("vn/a/readme.txt", 5)];
+    let network = Network::default();
+    network.refresh(&home, &exe, &[], &[], || true).unwrap();
+    assert!(folder.join("data/voice.xp3").exists() && !folder.join("readme.txt").exists());
     fs::remove_dir_all(&home.0).unwrap();
 }

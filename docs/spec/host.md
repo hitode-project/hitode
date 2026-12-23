@@ -412,7 +412,7 @@ A failing file does not hold up the others, and read-ahead that fails is dropped
 **Applies to**: Launcher
 **Verification**: Test
 
-A WebDAV server can redirect a read to a cloud drive's own servers. A server that ignores ranges supplies only files that fit into one read.
+A WebDAV server can redirect a read to a cloud drive's own servers. A request that writes follows no redirect. A server that ignores ranges supplies only files that fit into one read.
 
 ### HOST-NET-6 Adding and starting
 
@@ -420,7 +420,7 @@ A WebDAV server can redirect a read to a cloud drive's own servers. A server tha
 **Applies to**: Launcher
 **Verification**: Test
 
-A listing without files or without the started program counts as no answer: the server's drive may be missing. An incomplete copy cannot be exported.
+A listing without files or without the started program counts as no answer: the server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
 
 ### HOST-NET-7 Shared limit
 
@@ -448,7 +448,7 @@ Restoring a snapshot replaces files as a whole, which makes them local (HOST-NET
 **Applies to**: Launcher
 **Verification**: Test
 
-This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last. A file with other times but the same bytes did not change. A server that does not answer never holds up a start. The launcher sends unsent saves when it starts, on request, when syncing is turned on, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
+This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last, by contents before anything is replaced. A file with other times but the same bytes did not change. The saves of a game that syncs are whole files here, and only an exchange takes newer ones, never a refresh of the listing. An exchange sends the saves as they were when it read them, so the next session need not wait. A choice holds only for the contents that the player was asked about. A server that does not answer never holds up a start. The launcher sends unsent saves when it starts, on request, when syncing is turned on, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
 
 ### HOST-NET-11 What reaches the server
 
@@ -456,7 +456,7 @@ This is for a PC that plays the original game in the same folder. Each side is c
 **Applies to**: Launcher
 **Verification**: Test
 
-The player can turn this off for each game, when adding it and later. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
+The player can turn this off for each game, when adding it and later. Each upload has a name that no other device uses. When one file of a save cannot take its place, those before it go back. A leftover of a lost connection is deleted by the next exchange of the device that made it. Two names that Windows does not tell apart stop the exchange. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
 
 ## Menus and dialogs
 

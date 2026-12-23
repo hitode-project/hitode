@@ -801,7 +801,7 @@
     {@const { trouble, detail } = network.waiting}
     <div class="quitting network surface fade" role="status" {@attach region}>
       <span>{trouble === null ? t("正在从网络读取…")
-        : trouble === "offline" ? `${networkError(detail)} ${t("正在重试…")}`
+        : trouble === "offline" ? detail === "network_unreachable" ? t("无法连接服务器，正在重试…") : `${networkError(detail)} ${t("正在重试…")}`
         : networkError(trouble === "changed" ? "network_changed" : "network_storage")}</span>
       <button class="quiet" onclick={leave}>{t("退出游戏")}</button>
     </div>
@@ -2800,8 +2800,12 @@
     white-space: nowrap;
   }
   .network {
-    max-width: calc(100% - 24px);
-    box-sizing: border-box;
+    /* Half the screen is all that `left: 50%` would leave for the text. */
+    inset-inline: 12px;
+    width: fit-content;
+    max-width: 420px;
+    margin-inline: auto;
+    transform: none;
     white-space: normal;
   }
   .quitting span {
@@ -2814,6 +2818,10 @@
     font-size: 12px;
     letter-spacing: 0.02em;
     white-space: nowrap;
+  }
+  .quitting.network button {
+    flex: none;
+    height: 44px;
   }
   .quitting.network button {
     height: 44px;

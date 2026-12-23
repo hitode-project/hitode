@@ -1151,14 +1151,18 @@ fn held_files_stay_the_version_that_is_here() {
     f.put("1.sav", 2, pattern(2, 100));
     f.put("2.sav", 2, pattern(2, 100));
     f.put("a.pak", 2, pattern(2, 100));
-    let held = |path: &str| path.ends_with(".sav");
+    let held = |entry: &Entry| entry.path.ends_with(".sav");
     store.update_except(&f.listing(), held).unwrap();
     assert_eq!(f.read(&store, "1.sav", 0, 100), pattern(1, 100));
     assert!(!f.path("2.sav").exists());
     assert_eq!(f.read(&store, "a.pak", 0, 100), pattern(2, 100));
 
     let file = store.of_path(&f.path("1.sav")).unwrap();
-    store.adopt(std::slice::from_ref(&file)).unwrap();
+    let mut contents = Vec::new();
+    store
+        .adopt(&[file], |at, bytes| contents.push((at, bytes)))
+        .unwrap();
+    assert_eq!(contents, [(0, pattern(1, 100))]);
     assert!(!is_remote(&f.path("1.sav")));
     assert_eq!(std::fs::read(f.path("1.sav")).unwrap(), pattern(1, 100));
     assert_eq!(store.taken()["1.sav"].as_ref().unwrap().modified, 1);

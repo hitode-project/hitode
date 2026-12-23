@@ -23,7 +23,7 @@
     compat?: CompatMismatch | null;
     /** When true, action buttons explicitly say "启动" (e.g. "使用本机存档启动"). */
     forLaunch?: boolean;
-    /** The other side holds one save set, so both cannot be kept. */
+    /** The other side is the game's server, which holds one save set. */
     oneOnly?: boolean;
     busy?: boolean;
     error?: string;
@@ -44,6 +44,11 @@
 
   /** With more than two saves the rows are the choice, however many devices there are. */
   const many = $derived((conflict?.remoteBranches.length ?? 0) > 1);
+  /** Tells apart devices with the same name. */
+  const branchName = (branch: SyncConflict["remoteBranches"][number]) =>
+    conflict?.remoteBranches.some((other) => other !== branch && other.deviceName === branch.deviceName)
+      ? `${branch.deviceName} (${branch.revId.slice(-4).toUpperCase()})`
+      : branch.deviceName;
   const primaryRemote = $derived(conflict?.remoteBranches[0] ?? null);
 
   const usePicked = () =>
@@ -87,17 +92,11 @@
 
     {#snippet row(revId: string | null, name: string, updatedAt: number)}
       {#if many}
-        <button
-          class="branch pick"
-          role="radio"
-          aria-checked={picked === revId}
-          disabled={busy}
-          onclick={() => (picked = revId)}
-        >
-          <span class="dot"></span>
+        <label class="branch pick">
+          <input type="radio" name="save-side" checked={picked === revId} disabled={busy} onchange={() => (picked = revId)} />
           <span class="b-name">{name}</span>
           <span class="b-time">{formatSaveTime(updatedAt)}</span>
-        </button>
+        </label>
       {:else}
         <div class="branch">
           <span class="b-name">{name}</span>
@@ -111,7 +110,7 @@
         {@render row(null, t("本机存档"), conflict.local.updatedAt)}
       {/if}
       {#each conflict.remoteBranches as branch (branch.revId)}
-        {@render row(branch.revId, t("{0} 的存档", branch.deviceName), branch.updatedAt)}
+        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch.updatedAt)}
       {/each}
     </div>
 
@@ -186,9 +185,11 @@
             onclick={() =>
               onResolveConflict?.({ choice: "useRemote", revId: primaryRemote.revId })}
           >
-            {forLaunch
-              ? t("使用 {0} 的存档启动", primaryRemote.deviceName)
-              : t("使用 {0} 的存档", primaryRemote.deviceName)}
+            {oneOnly
+              ? t("使用服务器存档启动")
+              : forLaunch
+                ? t("使用 {0} 的存档启动", primaryRemote.deviceName)
+                : t("使用 {0} 的存档", primaryRemote.deviceName)}
           </button>
           {#if !oneOnly}
             <button
@@ -283,39 +284,27 @@
     font-size: 13px;
   }
   .pick {
-    width: 100%;
-    border-width: 0 0 1px;
-    background: none;
-    color: inherit;
-    font-family: inherit;
-    text-align: left;
+    cursor: pointer;
   }
-  .pick .b-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-  .dot {
+  .pick input {
     flex: none;
-    box-sizing: border-box;
     width: 16px;
     height: 16px;
-    border-radius: 50%;
-    border: 1.5px solid var(--fg3);
-  }
-  .pick[aria-checked="true"] .dot {
-    border: 5px solid var(--accent);
+    margin: 0 0 0 2px;
+    accent-color: var(--accent);
   }
   :global(:root[data-device="phone"]) .pick {
     min-height: 44px;
   }
   .b-name {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
     font-weight: 500;
     color: var(--fg);
   }
   .b-time {
+    flex: none;
     font-size: 12px;
     color: var(--fg3);
     font-variant-numeric: tabular-nums;
@@ -341,18 +330,19 @@
   }
   .btn {
     box-sizing: border-box;
-    height: 34px;
-    padding: 0 14px;
+    max-width: 100%;
+    min-height: 34px;
+    padding: 4px 14px;
     border-radius: 17px;
     font-size: 13px;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   :global(:root[data-device="phone"]) .btn {
-    height: 38px;
-    border-radius: 19px;
+    min-height: 44px;
+    border-radius: 22px;
     font-size: 14px;
   }
 </style>
