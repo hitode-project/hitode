@@ -70,12 +70,20 @@ pub(crate) struct DepthBuffer {
     pub(super) owner: std::sync::Mutex<DepthBacking>,
 }
 
-/// Transient or real, and whether the current frame stored it.
+/// Transient or real, whether the frame stored it, whether it holds contents
+/// from before, whether the frame needed a real image, and the frames
+/// in a row that did not.
 #[derive(Default)]
 pub(super) struct DepthBacking {
     image: Option<adv_gpu::Image>,
     stored: bool,
+    kept: bool,
+    needed: bool,
+    idle: u32,
 }
+/// Frames that keep an unneeded real depth image. A driver takes milliseconds
+/// to allocate one, so a target whose use alternates keeps its image.
+const DEPTH_IDLE_FRAMES: u32 = 120;
 
 use super::resources::Storage;
 use super::{Depth, Image};
@@ -296,10 +304,7 @@ impl DepthBacking {
         });
         // A pass over part of a real image keeps the contents outside it.
         let (width, height) = depth.0.size;
-        let keeps = self
-            .image
-            .as_ref()
-            .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
+        let keeps = self.kept
             && plans
                 .iter()
                 .any(|p| p.area.x != 0 || p.area.y != 0 || p.area.w < width || p.area.h < height);
@@ -308,7 +313,7 @@ impl DepthBacking {
         if self
             .image
             .as_ref()
-            .is_none_or(|image| image.desc().usage.contains(Usage::TRANSIENT) == real)
+            .is_none_or(|image| real && image.desc().usage.contains(Usage::TRANSIENT))
         {
             let usage = Usage::DEPTH_STENCIL
                 | if real {
@@ -323,11 +328,15 @@ impl DepthBacking {
             ))?);
         }
         self.stored |= stores;
+        self.kept |= stores;
+        self.needed |= real;
         Ok(self.image.as_ref().unwrap().clone())
     }
 
+    /// Ends a frame that attached the image.
     pub fn end_frame(&mut self) {
-        if !self.stored
+        self.idle = if self.needed { 0 } else { self.idle + 1 };
+        if self.idle >= DEPTH_IDLE_FRAMES
             && self
                 .image
                 .as_ref()
@@ -335,11 +344,15 @@ impl DepthBacking {
         {
             self.image = None;
         }
+        // A frame that attached the image without storing ended its contents.
+        self.kept = self.stored;
         self.stored = false;
+        self.needed = false;
     }
 
+    /// The contents end; the image stays for the frames after.
     pub fn discard(&mut self) {
-        self.image = None;
+        self.kept = false;
         self.stored = false;
     }
 }
@@ -427,6 +440,30 @@ mod tests {
                 .as_ref()
                 .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT))
         );
+
+        // Frames that load without storing, or do neither, reuse the image
+        // until it has been unneeded for a while.
+        let mut passes = [pass(rect(0, 0, 8, 8), Store::DontCare)];
+        let transient = |backing: &DepthBacking| {
+            backing
+                .image
+                .as_ref()
+                .map(|image| image.desc().usage.contains(Usage::TRANSIENT))
+        };
+        for load in [Load::Load, Load::Clear(1.), Load::Load] {
+            passes[0].depth.0 = load;
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        passes[0].depth.0 = Load::Clear(1.);
+        for _ in 0..DEPTH_IDLE_FRAMES {
+            backing.attachment(&depth, &device, &passes).unwrap();
+            assert_eq!(transient(&backing), Some(false));
+            backing.end_frame();
+        }
+        backing.attachment(&depth, &device, &passes).unwrap();
+        assert_eq!(transient(&backing), Some(true));
     }
 
     fn rect(x: u32, y: u32, w: u32, h: u32) -> Rect {
