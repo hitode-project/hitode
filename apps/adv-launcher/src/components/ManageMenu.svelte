@@ -26,8 +26,8 @@
     position?: { x: number; y: number } | null;
     /** When provided, prepends launch / favorite / settings / reveal actions. */
     canLaunch?: boolean;
-    onlaunch?: () => void;
-    onsettings?: () => void;
+    onlaunch?: (game: Game) => void;
+    onsettings?: (game: Game) => void;
   }
 
   let {
@@ -119,9 +119,11 @@
     }
   }
 
-  function go(run: () => void) {
+  function go(run: (game: Game) => void) {
+    // The game goes with the menu.
+    const target = game;
     onclose();
-    run();
+    run(target);
   }
 
   $effect(() =>
@@ -171,7 +173,7 @@
         </button>
       {/if}
       {#if canReveal(game.path)}
-        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(() => reveal(game.path))}>
+        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go((game) => reveal(game.path))}>
           <span class="ic"><Icon name="folder" size={15} /></span>
           <span>{t(revealLabel())}</span>
         </button>
@@ -195,7 +197,7 @@
       <span>{t("隐藏封面")}</span>
       <span class="r ck" class:on={game.nsfw}><Icon name="check" stroke={1.8} /></span>
     </button>
-    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "report", gameId: game.id }); })}>
+    <button class="mi" role="menuitem" onclick={() => go((game) => nav.go({ name: "report", gameId: game.id }))}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
       <span>{t("报告问题…")}</span>
     </button>

@@ -508,8 +508,8 @@
       game={contextGame}
       position={{ x: contextMenu.x, y: contextMenu.y }}
       canLaunch={contextGame.offline === null && !permissionBlocked(contextGame)}
-      onlaunch={() => nav.go({ name: "launch", gameId: contextGame.id })}
-      onsettings={() => { library.focus = contextGame.id; nav.go({ name: "game-settings", gameId: contextGame.id }); }}
+      onlaunch={(game) => nav.go({ name: "launch", gameId: game.id })}
+      onsettings={(game) => nav.go({ name: "game-settings", gameId: game.id })}
       onclose={() => (contextMenu = null)}
       oncover={() => { contextMenu = null; popup = "cover"; }}
       onvndb={() => { contextMenu = null; popup = "vndb"; }}
