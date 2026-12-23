@@ -261,6 +261,7 @@ Replacement caches stay below observable API entry points and drop on any change
 ### DEV-FONT-4 Missing family fallback
 
 **Rule**: Portable enumeration and logical font queries for a missing named family MUST keep the requested name while reporting the substitute face. Hosts MUST record a diagnostic when this happens. A full enumeration MUST likewise report each standard Windows family the host lacks, named in the guest UI language when Windows localizes it.
+Outline metrics MUST name the family as enumeration does, except for the aliases Windows registers as font substitutes, which report the real family.
 A catalog substitute missing the requested CJK charset’s sample glyph MUST lose its catalog priority in both selection and enumeration.
 When generic fallbacks tie for that request, a face mapping the sample glyph MUST take precedence over one that lacks it.
 An automatic substitute for SimHei MUST use regular weight for lighter requests.

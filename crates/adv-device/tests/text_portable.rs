@@ -2848,6 +2848,38 @@ fn automatic_replacements_preserve_requested_logical_face_name() {
     );
 }
 
+// spec: DEV-FONT-4
+#[test]
+fn outline_metrics_name_the_family_enumeration_listed() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(SINGLE, true).unwrap();
+    text.set_font_replacements(&FontReplacements {
+        files: Vec::new(),
+        families: vec![(vec!["Segoe UI".into()], vec!["ADV Resource Fixture".into()])],
+    });
+    // A catalog substitute, a generic one and an installed family.
+    for requested in ["Segoe UI", "Absent Family", "ADV Resource Fixture"] {
+        let listed = text
+            .enumerate(
+                Some(requested),
+                FontEnumeration::FamiliesEx(Encoding::Automatic),
+            )
+            .unwrap();
+        assert_eq!(listed[0].font.face, requested);
+        let names = text.outline_metrics(&font(requested)).unwrap().names;
+        assert_eq!(names[0], requested);
+        assert_eq!(names[1], listed[0].full_name);
+    }
+    let vertical = text.outline_metrics(&font("@Segoe UI")).unwrap();
+    assert_eq!(vertical.names[0], "@Segoe UI");
+    for alias in ["MS Shell Dlg", "Helv", "Arial CYR"] {
+        assert_eq!(
+            text.outline_metrics(&font(alias)).unwrap().names[0],
+            "ADV Resource Fixture"
+        );
+    }
+}
+
 // spec: DEV-FONT-13
 #[test]
 fn families_nothing_provides_are_reported_without_bitmap_or_catalog_families() {

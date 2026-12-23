@@ -777,14 +777,14 @@ impl Backend {
                     .map_or(INSTALLED_TIER + 3, |layer| INSTALLED_TIER + layer)
             })
         };
+        let name = normalized_name(&request.face);
+        let exact = discovery.matching_faces(&self.store, &name);
         if let Some(profile) = &profile {
             let mut guests = Vec::new();
             if !resources.is_empty() && request.default.is_none() {
-                let name = normalized_name(&request.face);
-                let matches = discovery.matching_faces(&self.store, &name);
                 guests.extend(
                     db.faces().filter(|face| {
-                        resources.contains_key(&face.id) && matches.contains(&face.id)
+                        resources.contains_key(&face.id) && exact.contains(&face.id)
                     }),
                 );
             }
@@ -805,7 +805,7 @@ impl Backend {
                 request.face, request.default
             )))?;
             let face = load_face(&db, &self.store, primary, Some(profile))?;
-            return Font::new(
+            let mut font = Font::new(
                 self,
                 request,
                 db,
@@ -815,14 +815,16 @@ impl Backend {
                 None,
                 false,
                 false,
-            );
+            )?;
+            font.keeps_requested_name = request.default.is_none()
+                && !exact.contains(&primary)
+                && keeps_requested_name(&name);
+            return Ok(font);
         }
-        let name = normalized_name(&request.face);
         let replacement = self
             .replacements
             .get(&name)
             .filter(|_| request.default.is_none());
-        let exact = discovery.matching_faces(&self.store, &name);
         let mut regular;
         let request = if request.default.is_none()
             && matches!(name.as_str(), "simhei" | "黑体")
@@ -926,6 +928,7 @@ impl Backend {
         )?;
         font.unresolved =
             substitute && replacement.is_none() && !name.is_empty() && !is_bitmap_family(&name);
+        font.keeps_requested_name = substitute && keeps_requested_name(&name);
         Ok(font)
     }
     pub(super) fn resource_font(
@@ -1969,6 +1972,21 @@ fn is_bitmap_family(name: &str) -> bool {
             | "script"
     )
 }
+/// Whether the outline metrics of a missing family's substitute name the
+/// requested family. The aliases every Windows registers under
+/// `FontSubstitutes` name no font of their own, so GDI reports the real family.
+fn keeps_requested_name(name: &str) -> bool {
+    let regional = ["arial ", "courier new ", "times new roman "]
+        .iter()
+        .find_map(|family| name.strip_prefix(family))
+        .is_some_and(|region| matches!(region, "baltic" | "ce" | "cyr" | "greek" | "tur"));
+    !(name.is_empty()
+        || regional
+        || matches!(
+            name,
+            "ms shell dlg" | "ms shell dlg 2" | "helv" | "helvetica" | "times" | "tms rmn"
+        ))
+}
 /// Standard Windows CJK families with a strict 1:2 halfwidth-to-fullwidth grid.
 fn is_fixed_cjk_family(name: &str) -> bool {
     matches!(
@@ -2527,6 +2545,9 @@ pub(super) struct Font {
     metrics: TextMetrics,
     /// No face and no catalog replacement provides the requested family.
     unresolved: bool,
+    /// The primary face stands in for a missing family that enumeration
+    /// lists under the requested name.
+    keeps_requested_name: bool,
 }
 impl Font {
     #[expect(
@@ -2580,6 +2601,7 @@ impl Font {
             full_database_candidates,
             metrics,
             unresolved: false,
+            keeps_requested_name: false,
         })
     }
     pub(super) fn unresolved(&self) -> bool {
@@ -2619,7 +2641,8 @@ impl Font {
     /// Mac values from hhea, the box and minimum size from head and
     /// the underline and italic angle from post, scaled to this font's em
     /// as GDI scales them. Names are family, full (ID 4), subfamily (ID 2)
-    /// and unique (ID 3).
+    /// and unique (ID 3); the family is the requested one when the face
+    /// stands in for it.
     pub(super) fn outline_metrics(&self) -> Result<OutlineMetrics, TextError> {
         let font = self.primary.font()?;
         let (hhea, head) = (
@@ -2676,13 +2699,17 @@ impl Font {
                 .map(|name| name.to_string())
                 .unwrap_or_default()
         };
-        let family = self
-            .primary
-            .info
-            .families
-            .first()
-            .map(|name| name.0.clone())
-            .unwrap_or_else(|| name(skrifa::string::StringId::FAMILY_NAME));
+        // A presence check compares this name with the one enumeration listed.
+        let family = if self.keeps_requested_name {
+            self.request.face.clone()
+        } else {
+            self.primary
+                .info
+                .families
+                .first()
+                .map(|name| name.0.clone())
+                .unwrap_or_else(|| name(skrifa::string::StringId::FAMILY_NAME))
+        };
         let point = |px: i16, py: i16| Point { x: x(px), y: y(py) };
         let mac_ascent = y(hhea.ascender().to_i16());
         let mac_descent = y(hhea.descender().to_i16());
