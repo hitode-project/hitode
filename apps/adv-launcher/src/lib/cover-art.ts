@@ -1,15 +1,18 @@
 import { prefs } from "./prefs.svelte";
 import { call, inTauri } from "./bridge";
 import type { Game } from "./types";
-import type { LibraryGame, Novel } from "./host";
+import type { LibraryGame, Novel, Work } from "./host";
 import { library } from "./library.svelte";
 import { previewNovels } from "./fake-import";
 import { t } from "./i18n.svelte";
+import { SOURCES, sourceOrder, workFacts } from "./metadata";
 import { coverQuery, cropBox, type Crop } from "./cover-crop";
 
 export type Choice = {
   image: NonNullable<Novel["image"]>;
   release?: string;
+  /** The entry of another source that has this picture; VNDB without one. */
+  work?: Pick<Work, "source" | "id">;
   kind: "main" | "dig" | "pkgfront" | "local" | "current";
   title: string;
   dims?: [number, number];
@@ -58,6 +61,15 @@ function render(image: HTMLImageElement, box: Crop, maxEdge: number) {
   return canvas;
 }
 
+/** The cover of every linked source beside VNDB, the preferred first. */
+export function workCovers(game: Pick<Game, "works">): Choice[] {
+  const order = sourceOrder(prefs.sourceOrder, "");
+  return [...(game.works ?? [])]
+    .sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source))
+    .flatMap(({ source, id, image }) =>
+      image ? [{ kind: "main" as const, title: SOURCES[source].name, image, work: { source, id } }] : []);
+}
+
 export async function versions(vn: Novel, page: number): Promise<Choices> {
   if (inTauri) return call<Choices>("vndb_covers", { vn: vn.id, page }, { results: [], more: false });
   // Render alternate layouts from the same local sample without contacting VNDB.
@@ -91,8 +103,12 @@ export async function versions(vn: Novel, page: number): Promise<Choices> {
 
 async function source(game: Pick<Game, "id" | "vndb">, choice: Choice) {
   if (choice.original) return choice.original;
-  if (!inTauri) return choice.kind === "main" ? game.vndb?.cover || choice.image.thumbnail : choice.image.thumbnail;
+  if (!inTauri) return choice.kind === "main" && !choice.work ? game.vndb?.cover || choice.image.thumbnail : choice.image.thumbnail;
   if (choice.kind === "current") return call("cover_current", { id: game.id }, "");
+  if (choice.work) {
+    const { source, id } = choice.work;
+    return call("metadata_cover_source", { source, work: id, thumbnail: choice.image.thumbnail, quality: prefs.coverQuality }, "");
+  }
   return call(
     "vndb_cover_source",
     { vn: game.vndb?.id, release: choice.release ?? null, thumbnail: choice.image.thumbnail, quality: prefs.coverQuality },
@@ -157,7 +173,7 @@ export async function changeCover(game: Game, choice: Choice | null, box: Crop) 
     library.put(result);
   } else {
     game.customCover = data;
-    game.coverUrl = data ?? game.vndb?.cover ?? game.vndb?.image?.thumbnail;
+    game.coverUrl = data ?? workFacts(game).cover ?? game.vndb?.image?.thumbnail;
     game.nsfw ||= adult;
   }
   delete library.revealed[game.id];

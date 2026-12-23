@@ -8,6 +8,8 @@
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
   import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
+  import { workKey } from "../lib/metadata";
+  import { fillFromNextmoe, lacksNextmoe } from "../lib/metadata-link";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
@@ -37,14 +39,14 @@
     library.games.filter(
       (g) =>
         (!missing || !g.coverUrl) &&
-        [g.title, g.vndb?.id, g.vndb?.title, g.vndb?.alttitle].some((s) =>
+        [g.title, workKey(g)?.id, g.vndb?.title, g.vndb?.alttitle, ...(g.works ?? []).map((work) => work.title)].some((s) =>
           s?.toLowerCase().includes(query.trim().toLowerCase()),
         ),
     ),
   );
   const targets = $derived(
     batchTargets(
-      filtered.filter((g) => includeNames || g.vndb),
+      filtered.filter((g) => g.vndb || (includeNames && !workKey(g))),
       replace,
     ),
   );
@@ -69,6 +71,21 @@
       error = String(e);
     } finally {
       cleaning = false;
+    }
+  }
+  const unfilled = $derived(library.games.filter(lacksNextmoe).length);
+  let filled = $state<number | null>(null);
+  async function fill() {
+    if (running) return;
+    running = true;
+    filled = null;
+    error = "";
+    try {
+      filled = await fillFromNextmoe();
+    } catch (e) {
+      error = String(e);
+    } finally {
+      running = false;
     }
   }
   async function batch() {
@@ -154,6 +171,12 @@
       ? t("未关联游戏仅发送游戏名，确认作品后才会关联。")
       : t("仅按 VNDB ID 更新已关联游戏，保留游戏库名称。")}</small
   >
+  {#if unfilled || filled !== null}
+    <div class="fill">
+      <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介 · {0}", unfilled)}</button>
+      <small role="status">{filled === null ? t("只发送 VNDB 编号，不发送游戏名。") : t("已补充 {0} 部作品的资料", filled)}</small>
+    </div>
+  {/if}
   {#if total}
     <div role="status" class="status">
       {#if running}<progress value={states.length} max={total}></progress>{current} · {states.length} / {total}
@@ -180,7 +203,7 @@
           <span class="meta"
             ><strong>{game.vndb?.title || game.title}</strong>
             <small
-              >{game.vndb?.id || t("未关联")}{game.vndb && game.vndb.title !== game.title
+              >{workKey(game)?.id ?? t("未关联")}{game.vndb && game.vndb.title !== game.title
                 ? " · " + game.title
                 : ""}{game.customCover ? " · " + t("自定义") : ""}</small
             >
@@ -188,7 +211,7 @@
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}
           </span></button
         >
-        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
+        {#if !workKey(game)}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
             >{result?.candidates ? t("确认作品") : t("关联")}</button
           >{/if}
         <button class="quiet" disabled={running} onclick={() => (editingId = game.id)}>{t("选图")}</button>
@@ -292,6 +315,9 @@
     margin-bottom: 7px;
     font-size: 13px;
   }
+  .fill { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; }
+  .fill .quiet { margin-left: -12px; }
+  .fill small { margin: 0; }
   .filters label {
     gap: 6px;
     cursor: pointer;

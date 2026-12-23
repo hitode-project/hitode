@@ -10,7 +10,7 @@
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
   const floating = $derived(appearance.cardPanels);
-  const image = $derived(pick.cover?.choice.image ?? pick.vndb?.image);
+  const image = $derived(pick.cover?.choice.image ?? pick.work?.image);
 </script>
 
 {#snippet artwork()}

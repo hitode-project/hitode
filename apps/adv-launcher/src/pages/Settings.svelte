@@ -19,10 +19,12 @@
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
+  import SourceSettings from "../components/SourceSettings.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
   import { reportContents } from "../lib/fake-settings";
+  import { SENT } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
@@ -111,11 +113,9 @@
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
         {t("封面刮削")}<span class="style-name">VNDB</span><Icon name="chevron-right" />
       </button>
-      <div class="row">
-        <span class="t">{t("导入时自动搜索 VNDB")}</span>
-        <SettingsSwitch {touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
-      </div>
-      <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
+      <SourceSettings {touch} />
+      <p class="credit">{t(SENT)}</p>
+      <p class="credit">{t("资料来源：VNDB、NextMoe（鲲 Galgame 论坛）、Bangumi；封面和简介的版权属于原权利人。")}</p>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />

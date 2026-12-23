@@ -6,6 +6,7 @@
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { SOURCES, workKey } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
   import Portal from "./Portal.svelte";
   import { saveOverview } from "../lib/saves.svelte";
@@ -14,6 +15,7 @@
   import { pop, veil } from "../lib/transitions";
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
+  const work = $derived(workKey(record));
 
   let busy = $state(false);
   let confirmDelete = $state(false);
@@ -114,8 +116,8 @@
       <dl class="meta">
         <dt>{t("累计时长")}</dt><dd class="tabular">{playTimeLabel(record.playMinutes)}</dd>
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(record.lastPlayed, library.now)}</dd>
-        {#if record.vndb}
-          <dt>VNDB</dt><dd class="mono">{record.vndb.id}</dd>
+        {#if work}
+          <dt>{SOURCES[work.source].name}</dt><dd class="mono">{work.id}</dd>
         {/if}
         {#if orphan}
           <dt>{t("存档")}</dt>

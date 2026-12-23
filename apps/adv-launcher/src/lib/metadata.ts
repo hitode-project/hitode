@@ -1,0 +1,175 @@
+import type { Novel, Work } from "./host";
+import type { Game } from "./types";
+
+/** Where facts about a work come from. A VNDB id is the main key of a work. */
+export type Source = "vndb" | "bangumi" | "nextmoe";
+
+/** The story of a work as plain text: no markup, no spoilers. */
+export interface Intro {
+  text: string;
+  source: Source;
+  /** Language of the text, for `lang` attributes and line breaking. */
+  lang: string;
+  /** The page of the work at its source. */
+  url: string;
+  /** Whom the source credits for the text, such as "From a publisher". */
+  credit?: string;
+  /** Translated by a machine. */
+  machine?: boolean;
+}
+
+/** An entry of any source, as a search lists it. */
+export interface Candidate extends Omit<Work, "source"> {
+  source: Source;
+  /** The full VNDB entry, which linking and cover selection need. */
+  novel?: Novel;
+}
+
+export const SOURCES: Record<Source, { name: string; about: string; page: (id: string) => string }> = {
+  vndb: { name: "VNDB", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}` },
+  nextmoe: { name: "NextMoe", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}` },
+  bangumi: { name: "Bangumi", about: "中文资料，补充 VNDB 没有收录的作品", page: (id) => `https://bgm.tv/subject/${id}` },
+};
+
+/** The setting that allows each source to be asked without a click. */
+export const SOURCE_PREF = { vndb: "fetchVndb", nextmoe: "fetchNextmoe", bangumi: "fetchBangumi" } as const;
+
+/** What automatic lookups send, wherever the player allows them. */
+export const SENT = "游戏名会发送给 VNDB。NextMoe 和 Bangumi 会收到作品编号或作品名；VNDB 没有结果时，也会收到游戏名。不发送文件、路径或游玩记录。";
+
+/** The sources beside VNDB that a player can allow, in lookup order. */
+export const OTHER_SOURCES = ["nextmoe", "bangumi"] as const;
+
+/** The player's order of the sources; without one, what suits the language. */
+export function sourceOrder(saved: readonly Source[] | null | undefined, locale: string): Source[] {
+  const usual: Source[] = locale === "en" ? ["vndb", "nextmoe", "bangumi"] : ["nextmoe", "bangumi", "vndb"];
+  // Stored settings may be damaged or older than a source.
+  const known = Array.isArray(saved) ? saved.filter((source) => usual.includes(source)) : [];
+  return [...new Set([...known, ...usual])];
+}
+
+/**
+ * The sources beside VNDB that may be asked without a click, the preferred
+ * first. Allowing VNDB says nothing about them: each needs its own yes.
+ */
+export function automaticSources(
+  prefs: { fetchNextmoe?: boolean; fetchBangumi?: boolean; sourceOrder?: readonly Source[] | null },
+): Work["source"][] {
+  const order = sourceOrder(prefs.sourceOrder, "");
+  return OTHER_SOURCES
+    .filter((source) => prefs[SOURCE_PREF[source]] === true)
+    .sort((a, b) => order.indexOf(a) - order.indexOf(b));
+}
+
+type Linked = Pick<Game, "vndb"> & Partial<Pick<Game, "works">>;
+
+/** What identifies the linked work: VNDB, or another source when VNDB lacks it. */
+export function workKey({ vndb, works = [] }: Linked): { source: Source; id: string } | null {
+  if (vndb) return { source: "vndb", id: vndb.id };
+  // The first is what the player linked. Entries joined to it by identifier
+  // may name the VNDB entry when they agree; one matched by title may not.
+  const linked = works[0];
+  if (!linked) return null;
+  const names = (a: Work, b: Work) => b.source === "bangumi" && a.bangumi === b.id;
+  const named = new Set(
+    works.filter((work) => work === linked || names(work, linked) || names(linked, work)).flatMap((work) => work.vndb ?? []),
+  );
+  const [id] = named;
+  return id && named.size === 1 ? { source: "vndb", id } : { source: linked.source, id: linked.id };
+}
+
+/** What the library shows of the linked work beside its own title. */
+export function workFacts({ vndb, works = [] }: Linked) {
+  const facts = [...(vndb ? [vndb] : []), ...works];
+  const developers = facts.find((fact) => fact.developers.length > 0)?.developers ?? [];
+  return {
+    brand: developers.map((developer) => developer.name).join(" / "),
+    year: Number(facts.find((fact) => fact.released)?.released?.slice(0, 4)) || 0,
+    cover: facts.find((fact) => fact.cover)?.cover ?? undefined,
+  };
+}
+
+export function fromNovel(novel: Novel): Candidate {
+  // VNDB keeps the romanized title first and the original beside it.
+  const title = novel.alttitle || novel.title;
+  return {
+    source: "vndb",
+    id: novel.id,
+    title,
+    translated: novel.title === title ? null : novel.title,
+    aliases: novel.aliases,
+    released: novel.released,
+    developers: novel.developers,
+    intros: novel.description ? [{ lang: "en", text: novel.description }] : [],
+    image: novel.image,
+    vndb: novel.id,
+    novel,
+  };
+}
+
+const CREDIT = /\s*\[((?:[^[\]]*\b)?(?:from|source|translat\w+|edited|adapted|based on|taken|summary by|written by)\b[^[\]]*)\]\s*$/i;
+
+/** Text of a source without its markup; paragraphs stay apart by an empty line. */
+export function plainText(raw: string): { text: string; credit?: string } {
+  let text = raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/<br\s*\/?>/gi, "\n")
+    // An unclosed spoiler hides the rest: showing it would be worse.
+    .replace(/\[(spoiler|mask)\][\s\S]*?(?:\[\/\1\]|$)/gi, "")
+    .replace(/\|\|[^|\n]+\|\||>![\s\S]*?!</g, "")
+    .replace(/!\[[^\]\n]*\]\([^)\n]*\)|\[img[^\]]*\][\s\S]*?\[\/img\]/gi, "")
+    .replace(/\[([^\]\n]+)\]\([^)\n]*\)/g, "$1")
+    .replace(/\[\/?(?:url|b|i|u|s|raw|code|quote|size|color|center|left|right)(?:=[^\]]*)?\]/gi, "")
+    .replace(/<\/?[a-z][^>\n]*>/gi, "")
+    .replace(/https?:\/\/[^\s\])）」]+/g, "")
+    .replace(/\\\n/g, "\n")
+    .replace(/\\([\\`*_{}[\]()#+\-.!|~>])/g, "$1")
+    .replace(/(\*\*|__)(?=\S)([\s\S]*?\S)\1/g, "$2")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/[ \t\u3000]+$|^[ \t\u3000]+/gm, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  const credit = text.match(CREDIT);
+  if (credit) text = text.slice(0, credit.index).trimEnd();
+  return credit ? { text, credit: credit[1]!.trim() } : { text };
+}
+
+/** Lower comes first: languages a reader of the launcher's language can use. */
+function languageRank(lang: string, locale: string): number {
+  const base = lang.toLowerCase();
+  const order = locale === "zh" ? ["zh", "en", "ja"] : locale === "ja" ? ["ja", "en", "zh"] : ["en", "ja", "zh"];
+  const rank = order.findIndex((name) => base === name || base.startsWith(`${name}-`));
+  if (rank < 0) return 9;
+  return rank * 2 + (/^zh-(hant|tw|hk)/.test(base) ? 1 : 0);
+}
+
+/**
+ * All introductions of the linked work, the most suitable first. The order of
+ * the sources decides between texts the player can read equally well.
+ */
+export function introductions({ vndb, works = [] }: Linked, locale: string, saved?: readonly Source[] | null): Intro[] {
+  const order = sourceOrder(saved, locale);
+  const entries: Candidate[] = [...(vndb ? [fromNovel(vndb)] : []), ...works];
+  return entries
+    .flatMap((entry) =>
+      entry.intros.map(({ lang, text, machine }): Intro => ({
+        ...plainText(text),
+        source: entry.source,
+        lang,
+        url: SOURCES[entry.source].page(entry.id),
+        ...(machine ? { machine } : {}),
+      })),
+    )
+    .filter((intro) => intro.text)
+    .sort(
+      (a, b) =>
+        languageRank(a.lang, locale) - languageRank(b.lang, locale) ||
+        Number(!!a.machine) - Number(!!b.machine) ||
+        order.indexOf(a.source) - order.indexOf(b.source),
+    );
+}
+
+/** The introduction that suits the launcher's language best; null without one. */
+export function gameIntro(game: Linked, locale: string, saved?: readonly Source[] | null): Intro | null {
+  return introductions(game, locale, saved)[0] ?? null;
+}

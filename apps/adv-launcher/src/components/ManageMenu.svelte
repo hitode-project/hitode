@@ -182,7 +182,7 @@
     </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
       <span class="ic vndb-tag" aria-hidden="true">VN</span>
-      <span>VNDB {t("搜索／关联资料…")}</span>
+      <span>{t("搜索／关联资料…")}</span>
     </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onrename}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>

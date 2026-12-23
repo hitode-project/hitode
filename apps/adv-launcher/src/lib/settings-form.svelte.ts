@@ -25,8 +25,9 @@ import type { Game } from "./types";
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
   prefs[key] = value;
-  // Changing the switch answers the first-lookup question too.
+  // Changing a switch answers the guide's question too.
   if (key === "fetchVndb") prefs.vndbAsked = true;
+  if (key === "fetchVndb" || key === "fetchNextmoe" || key === "fetchBangumi") prefs.sourcesAsked = true;
   savePrefs();
 }
 

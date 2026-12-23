@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { changeCover, versions, type Choice, type CoverDraft } from "../lib/cover-art";
+  import { changeCover, versions, workCovers, type Choice, type CoverDraft } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
+  import { workKey } from "../lib/metadata";
   import { prefs } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -26,6 +27,7 @@
   let dialog: HTMLDialogElement;
   let input: HTMLInputElement;
   const vn = untrack(() => game?.vndb ?? novel);
+  const key = untrack(() => (game ? workKey(game) : vn));
   const { coverUrl, nsfw } = untrack(() => game ?? { coverUrl: null, nsfw: false });
   const initial = untrack(() => draft);
   const first: Choice[] = [];
@@ -33,6 +35,7 @@
     first.push({ kind: "current", title: t("当前封面"), image: { thumbnail: coverUrl, sexual: nsfw ? 1 : 0 } });
   if (initial && initial.choice.kind !== "main") first.push(initial.choice);
   if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+  first.push(...untrack(() => (game ? workCovers(game) : [])));
   let choices = $state.raw<Choice[]>(first);
   let choice = $state.raw<Choice | undefined>(first[0]);
   let zoom = $state(initial?.zoom ?? 1),
@@ -241,7 +244,7 @@
   <header>
     <div>
       <h2>{game ? t("更换封面") : t("选择封面")}</h2>
-      <small>{vn?.title || game?.title}{vn ? " · " + vn.id : ""}</small>
+      <small>{vn?.title || game?.title}{key ? " · " + key.id : ""}</small>
     </div>
     <button class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}><Icon name="close" /></button>
   </header>
@@ -361,7 +364,7 @@
       />
       <button class="upload" disabled={saving} onclick={() => input.click()}>＋ {t("上传本地封面")}</button>
       <div class="choices">
-        {#each choices as c (c.image.thumbnail + c.kind)}
+        {#each choices as c (c.image.thumbnail + c.kind + (c.work?.source ?? ""))}
           <button
             class="option"
             aria-pressed={choice === c}

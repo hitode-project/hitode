@@ -1,4 +1,4 @@
-import type { Codepage, FolderInspection, Novel, ScanFound } from "./host";
+import type { Codepage, FolderInspection, Novel, ScanFound, Work } from "./host";
 import { fakeLibrary } from "./fake";
 import { library } from "./library.svelte";
 import type { Game } from "./types";
@@ -39,6 +39,21 @@ export function previewNovels(query = ""): Novel[] {
   return catalog.filter((vn) =>
     [vn.title, vn.alttitle, ...vn.aliases].some((name) => name?.toLowerCase().includes(needle)),
   );
+}
+
+/** What NextMoe and Bangumi would know about the sample works. */
+let catalogWorks: Work[] | undefined;
+function sampleWorks(): Work[] {
+  return catalogWorks ??= fakeLibrary().flatMap((game) => game.works ?? []);
+}
+
+export function previewWorks(source: Work["source"], query: string): Work[] {
+  const needle = query.trim().toLowerCase();
+  return sampleWorks().filter((work) => work.source === source && (work.id === needle || work.vndb === needle || work.title.toLowerCase().includes(needle)));
+}
+
+export function previewEnrich(game: Pick<Game, "vndb">, sources: readonly Work["source"][]): Work[] {
+  return sampleWorks().filter((work) => sources.includes(work.source) && !!work.vndb && work.vndb === game.vndb?.id);
 }
 
 /* ---------- Folder scan ---------- */

@@ -2,6 +2,7 @@
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
 import type { Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
+import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
 
 export type Theme = "system" | "light" | "dark";
@@ -38,6 +39,13 @@ export interface Prefs {
   tuning: Tuning;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
+  /** Ask these sources about linked works, and by name when VNDB lists nothing. */
+  fetchNextmoe: boolean;
+  fetchBangumi: boolean;
+  /** Whose introductions come first; null follows the language. */
+  sourceOrder: Source[] | null;
+  /** Whether the user has answered the guide about all sources. */
+  sourcesAsked: boolean;
   coverQuality: "high" | "medium" | "low";
   /** Whether the user has chosen automatic or manual VNDB lookup. */
   vndbAsked: boolean;
@@ -91,6 +99,10 @@ const defaults: Prefs = {
   showFps: false,
   tuning: {},
   fetchVndb: false,
+  fetchNextmoe: false,
+  fetchBangumi: false,
+  sourceOrder: null,
+  sourcesAsked: false,
   coverQuality: "high",
   vndbAsked: false,
   trackPlayTime: true,

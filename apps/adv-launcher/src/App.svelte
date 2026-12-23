@@ -7,6 +7,7 @@
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
+  import MetadataGuide from "./components/MetadataGuide.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
   import GamepadHintBar from "./components/GamepadHintBar.svelte";
@@ -15,7 +16,7 @@
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
-  import { LibraryView } from "./lib/library.svelte";
+  import { LibraryView, library } from "./lib/library.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
@@ -136,7 +137,8 @@
   });
 </script>
 
-{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
+{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
+{:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
 {#if backupError}
   <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
     <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>

@@ -4,19 +4,21 @@
   import type { Codepage } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { SOURCES, workKey } from "../lib/metadata";
   import type { Game } from "../lib/types";
   import DetailSaveRow from "./DetailSaveRow.svelte";
   import Icon from "./Icon.svelte";
   import VndbLink from "./VndbLink.svelte";
 
   let { game, phone = false }: { game: Game; phone?: boolean } = $props();
+  const source = $derived(SOURCES[workKey(game)?.source ?? "vndb"].name);
 </script>
 
 <dl class="meta" class:phone>
   <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
   <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
   {#if !libraryOnly}<DetailSaveRow gameId={game.id} />{/if}
-  <dt>VNDB</dt><dd><VndbLink {game} /></dd>
+  <dt>{source}</dt><dd><VndbLink {game} /></dd>
   <dt>{t("编码")}</dt>
   <dd>
     <label class="cp" title={t("游戏文字的编码；乱码时换一种试试")}>

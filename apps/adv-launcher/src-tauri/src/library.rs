@@ -1,4 +1,5 @@
 //! Shared launcher game library and executable discovery.
+use crate::metadata::Work;
 use chrono::{Duration, Local, TimeZone};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -31,6 +32,13 @@ pub struct LibraryGame {
     pub title: String,
     #[serde(default)]
     pub vndb: Option<crate::vndb::Novel>,
+    /// The same work at other sources, or all there is without a VNDB entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::metadata::known_works"
+    )]
+    pub works: Vec<Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
     pub folder: PathBuf,
@@ -87,6 +95,13 @@ pub struct PlayRecord {
     pub title: String,
     #[serde(default)]
     pub vndb: Option<crate::vndb::Novel>,
+    /// The same work at other sources, or all there is without a VNDB entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::metadata::known_works"
+    )]
+    pub works: Vec<Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
     pub exe: String,
@@ -107,6 +122,7 @@ impl PlayRecord {
             id: game.id.clone(),
             title: game.title.clone(),
             vndb: game.vndb.clone(),
+            works: game.works.clone(),
             custom_cover: game.custom_cover.clone(),
             exe: game.exe.clone(),
             codepage: game.codepage,
@@ -138,6 +154,7 @@ pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
     {
         *cover = crate::covers::url_for(cover);
     }
+    present_works(&mut game.works);
     game
 }
 pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
@@ -147,7 +164,35 @@ pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
     {
         *cover = crate::covers::url_for(cover);
     }
+    present_works(&mut record.works);
     record
+}
+
+fn present_works(works: &mut [Work]) {
+    for cover in works.iter_mut().filter_map(|work| work.cover.as_mut()) {
+        *cover = crate::covers::url_for(cover);
+    }
+}
+
+/// The stored cover names an entry refers to.
+fn stored_covers<'a>(
+    vndb: &'a Option<crate::vndb::Novel>,
+    works: &'a [Work],
+    custom: &'a Option<String>,
+) -> impl Iterator<Item = &'a str> {
+    vndb.iter()
+        .filter_map(|vndb| vndb.cover.as_deref())
+        .chain(works.iter().filter_map(|work| work.cover.as_deref()))
+        .chain(custom.as_deref())
+}
+
+impl LibraryGame {
+    pub(crate) fn has_cover(&self) -> bool {
+        self.custom_cover.is_some()
+            || stored_covers(&self.vndb, &self.works, &None)
+                .next()
+                .is_some()
+    }
 }
 
 fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
@@ -160,6 +205,9 @@ fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
 
 fn normalize_game(game: &mut LibraryGame) {
     normalize_vndb_cover(&mut game.vndb);
+    for cover in game.works.iter_mut().filter_map(|work| work.cover.as_mut()) {
+        *cover = crate::covers::normalize_stored(cover);
+    }
     game.custom_cover = game
         .custom_cover
         .as_deref()
@@ -185,6 +233,18 @@ fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool
         } else {
             false
         }
+    }
+}
+
+/// One entry per source; the newest answer wins and keeps a cached cover.
+fn merge(works: &mut Vec<Work>, mut work: Work) {
+    if let Some(old) = works.iter_mut().find(|old| old.source == work.source) {
+        if old.id == work.id && work.cover.is_none() {
+            work.cover = old.cover.take();
+        }
+        *old = work;
+    } else {
+        works.push(work);
     }
 }
 
@@ -214,6 +274,13 @@ fn record_matches_name(record: &PlayRecord, candidates: &[String]) -> bool {
             }
         }
     }
+    names.extend(
+        record
+            .works
+            .iter()
+            .flat_map(Work::titles)
+            .filter_map(normalized_name),
+    );
     candidates.iter().any(|c| names.iter().any(|n| n == c))
 }
 
@@ -364,17 +431,11 @@ impl Library {
     pub(crate) fn referenced_covers(&self) -> HashSet<String> {
         self.games
             .iter()
-            .filter_map(|g| g.vndb.as_ref()?.cover.as_deref())
+            .flat_map(|g| stored_covers(&g.vndb, &g.works, &g.custom_cover))
             .chain(
                 self.records
                     .iter()
-                    .filter_map(|r| r.vndb.as_ref()?.cover.as_deref()),
-            )
-            .chain(self.games.iter().filter_map(|g| g.custom_cover.as_deref()))
-            .chain(
-                self.records
-                    .iter()
-                    .filter_map(|r| r.custom_cover.as_deref()),
+                    .flat_map(|r| stored_covers(&r.vndb, &r.works, &r.custom_cover)),
             )
             .map(crate::covers::normalize_stored)
             .filter(|name| crate::covers::valid_name(name))
@@ -423,15 +484,6 @@ impl Library {
         game.offline = offline(&game.folder);
         Ok(game)
     }
-    pub(crate) fn set_metadata(
-        &mut self,
-        id: &str,
-        novel: Option<crate::vndb::Novel>,
-        title: Option<String>,
-    ) -> io::Result<LibraryGame> {
-        self.update_artwork(id, novel, title, None)
-    }
-
     pub(crate) fn set_custom_cover(
         &mut self,
         id: &str,
@@ -480,31 +532,135 @@ impl Library {
                 *cover = crate::covers::normalize_stored(cover);
             }
         }
-        let index = self.game(id)?;
-        let game = &mut self.games[index];
-        let before = game.clone();
-        let old_cover = before.vndb.as_ref().and_then(|old| old.cover.clone());
-        if let Some(next) = &novel
-            && game.vndb.as_ref().map(|old| &old.id) != Some(&next.id)
-            && next.image.as_ref().is_some_and(|image| image.sexual >= 1.0)
-        {
-            game.nsfw = true;
-        }
-        if let Some((name, adult)) = custom {
-            game.custom_cover = name;
-            game.nsfw |= adult;
-        }
-        game.vndb = novel;
-        if let Some(title) = title {
+        self.edit(id, |game| {
+            let old = game.vndb.as_ref().map(|old| old.id.clone());
+            let new = novel.as_ref().map(|next| next.id.clone());
+            if old != new {
+                if novel
+                    .as_ref()
+                    .and_then(|next| next.image.as_ref())
+                    .is_some_and(|image| image.sexual >= 1.0)
+                {
+                    game.nsfw = true;
+                }
+                // Other sources described the work this game was linked to.
+                game.works.retain(|work| {
+                    new.is_some() && (work.vndb == new || (old.is_none() && work.vndb.is_none()))
+                });
+            }
+            if let Some((name, adult)) = custom {
+                game.custom_cover = name;
+                game.nsfw |= adult;
+            }
+            game.vndb = novel;
+            if let Some(title) = title {
+                game.title = title;
+            }
+        })
+    }
+
+    /// Links the work the user picked at another source, and the VNDB entry
+    /// that source names for it.
+    pub(crate) fn link_work(
+        &mut self,
+        id: &str,
+        mut novel: Option<crate::vndb::Novel>,
+        work: Work,
+        title: String,
+    ) -> io::Result<LibraryGame> {
+        self.edit(id, |game| {
+            if let (Some(next), Some(old)) = (&mut novel, &game.vndb)
+                && next.id == old.id
+                && next.cover.is_none()
+            {
+                next.cover = old.cover.clone();
+            }
+            let same = game.vndb.as_ref().is_some_and(|old| {
+                let named = novel.as_ref().map(|next| &next.id).or(work.vndb.as_ref());
+                named.is_none_or(|id| *id == old.id)
+            });
+            if !same {
+                game.works.retain(|old| old.joined(&work));
+            }
+            game.nsfw |= work
+                .image
+                .iter()
+                .chain(novel.iter().filter_map(|novel| novel.image.as_ref()))
+                .any(|image| image.sexual >= 1.0);
+            if novel.is_some() || !same {
+                game.vndb = novel;
+            }
             game.title = title;
+            let source = work.source;
+            merge(&mut game.works, work);
+            // The first work is the one the user linked, see `metadata::Key`.
+            game.works.sort_by_key(|work| work.source != source);
+        })
+    }
+
+    /// Adds what other sources say about the linked work, unless the user has
+    /// linked something else in the meantime.
+    pub(crate) fn add_works(
+        &mut self,
+        id: &str,
+        key: &crate::metadata::Key,
+        novel: Option<crate::vndb::Novel>,
+        found: Vec<Work>,
+    ) -> io::Result<LibraryGame> {
+        if crate::metadata::Key::of(&self.games[self.game(id)?]).as_ref() != Some(key) {
+            return Err(io::Error::other("The linked work changed"));
         }
+        if found.is_empty() && novel.is_none() {
+            return self.metadata_target(id);
+        }
+        self.edit(id, |game| {
+            if game.vndb.is_none()
+                && let Some(novel) = novel
+            {
+                game.nsfw |= novel
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.sexual >= 1.0);
+                game.vndb = Some(novel);
+            }
+            for work in found {
+                // Only an entry whose picture was fetched is shown as the cover.
+                game.nsfw |= work.cover.is_some()
+                    && work.image.as_ref().is_some_and(|image| image.sexual >= 1.0);
+                merge(&mut game.works, work);
+            }
+        })
+    }
+
+    /// Removes one source, or with none the whole link.
+    pub(crate) fn unlink(
+        &mut self,
+        id: &str,
+        source: Option<crate::metadata::Source>,
+    ) -> io::Result<LibraryGame> {
+        self.edit(id, |game| match source {
+            Some(source) => game.works.retain(|work| work.source != source),
+            None => {
+                game.vndb = None;
+                game.works.clear();
+            }
+        })
+    }
+
+    /// Changes one game in a single library write, then drops the covers it
+    /// no longer refers to.
+    fn edit(&mut self, id: &str, change: impl FnOnce(&mut LibraryGame)) -> io::Result<LibraryGame> {
+        let index = self.game(id)?;
+        let before = self.games[index].clone();
+        change(&mut self.games[index]);
         if let Err(error) = self.save() {
             self.games[index] = before;
             return Err(error);
         }
-        for old_cover in old_cover.into_iter().chain(before.custom_cover) {
-            let referenced = self.referenced_covers();
-            crate::covers::remove_if_unused(&dir, &old_cover, &referenced);
+        let dir = self.data_dir().to_path_buf();
+        let referenced = self.referenced_covers();
+        for cover in stored_covers(&before.vndb, &before.works, &before.custom_cover) {
+            crate::covers::remove_if_unused(&dir, cover, &referenced);
         }
         self.metadata_target(id)
     }
@@ -594,6 +750,7 @@ impl Library {
                 record.title
             },
             vndb: record.vndb,
+            works: record.works,
             custom_cover: record.custom_cover,
             folder: dir,
             exe,
@@ -729,15 +886,14 @@ impl Library {
             .position(|r| r.id == id)
             .ok_or_else(|| io::Error::other("record not found"))?;
         let removed = self.records.remove(idx);
-        let old_cover = removed.vndb.as_ref().and_then(|v| v.cover.clone());
         if let Err(error) = self.save() {
             self.records.insert(idx, removed);
             return Err(error);
         }
-        for old_cover in old_cover.into_iter().chain(removed.custom_cover) {
-            let dir = self.data_dir().to_path_buf();
-            let referenced = self.referenced_covers();
-            crate::covers::remove_if_unused(&dir, &old_cover, &referenced);
+        let dir = self.data_dir().to_path_buf();
+        let referenced = self.referenced_covers();
+        for cover in stored_covers(&removed.vndb, &removed.works, &removed.custom_cover) {
+            crate::covers::remove_if_unused(&dir, cover, &referenced);
         }
         Ok(())
     }
@@ -1354,6 +1510,173 @@ mod tests {
         assert_eq!(refreshed.title, "Display");
         assert!(refreshed.custom_cover.is_none());
         assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    impl Library {
+        fn set_metadata(
+            &mut self,
+            id: &str,
+            novel: Option<crate::vndb::Novel>,
+            title: Option<String>,
+        ) -> io::Result<LibraryGame> {
+            self.update_artwork(id, novel, title, None)
+        }
+    }
+
+    fn work(source: &str, id: &str, vndb: Option<&str>) -> Work {
+        serde_json::from_value(serde_json::json!({
+            "source": source, "id": id, "title": "Title", "vndb": vndb
+        }))
+        .unwrap()
+    }
+
+    // spec: HOST-VNDB-3
+    #[test]
+    fn libraries_without_other_sources_load_and_unknown_sources_are_skipped() {
+        let (dir, mut lib) = fixture("works-compat");
+        let path = dir.join("app/library.json");
+        let game = lib.add(&dir, "game.exe", 932, "Display").unwrap();
+        assert!(!fs::read_to_string(&path).unwrap().contains("\"works\""));
+        assert!(
+            Library::load(dir.join("app")).unwrap().games[0]
+                .works
+                .is_empty()
+        );
+        lib.link_work(
+            &game.id,
+            None,
+            work("bangumi", "41", None),
+            "Display".into(),
+        )
+        .unwrap();
+        let mut raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let works = raw["games"][0]["works"].as_array_mut().unwrap();
+        works.push(serde_json::json!({"source": "later", "id": 5}));
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let loaded = Library::load(dir.join("app")).unwrap();
+        assert_eq!(loaded.games[0].works.len(), 1);
+        raw["games"][0]["works"] = serde_json::json!("damaged");
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(Library::load(dir.join("app")).unwrap().games.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-VNDB-3
+    #[test]
+    fn other_sources_follow_the_linked_work() {
+        let (dir, mut lib) = fixture("works-link");
+        let app = dir.join("app");
+        let game = lib.add(&dir, "game.exe", 932, "Display").unwrap();
+        let novel = |id: &str| crate::vndb::Novel {
+            id: id.into(),
+            ..Default::default()
+        };
+        let key = |lib: &Library| crate::metadata::Key::of(&lib.games[0]).unwrap();
+        assert!(!lib.games[0].has_cover());
+
+        // A game VNDB does not list keeps its cover from the other source.
+        let mut alone = work("bangumi", "41", None);
+        let cover = crate::covers::store(&app, "bangumi41", "image/png", b"cover").unwrap();
+        alone.cover = Some(cover.clone());
+        lib.link_work(&game.id, None, alone, "Renamed".into())
+            .unwrap();
+        assert!(lib.referenced_covers().contains(&cover));
+        assert!(lib.games[0].has_cover());
+        let before = key(&lib);
+        lib.add_works(&game.id, &before, None, vec![work("nextmoe", "7", None)])
+            .unwrap();
+        lib.set_custom_cover(&game.id, None, false).unwrap();
+        assert_eq!(lib.games[0].works.len(), 2);
+
+        // Only a picture the game shows can mark it as adult.
+        let mut adult = work("nextmoe", "7", None);
+        adult.image = Some(crate::vndb::Image {
+            sexual: 2.0,
+            ..Default::default()
+        });
+        lib.add_works(&game.id, &before, None, vec![adult.clone()])
+            .unwrap();
+        assert!(!lib.games[0].nsfw);
+        adult.cover = Some(crate::covers::store(&app, "nextmoe7", "image/png", b"n").unwrap());
+        lib.add_works(&game.id, &before, None, vec![adult]).unwrap();
+        assert!(lib.games[0].nsfw);
+
+        // VNDB lists the work later: its entry joins, and the link, the title
+        // and the cover stay.
+        let mut listed = Library::load(app.clone()).unwrap();
+        listed
+            .add_works(&game.id, &before, Some(novel("v1")), vec![])
+            .unwrap();
+        assert_eq!(listed.games[0].vndb.as_ref().unwrap().id, "v1");
+        assert_eq!(listed.games[0].works[0].id, "41");
+        assert_eq!(listed.games[0].works[0].cover.as_ref(), Some(&cover));
+        assert_eq!(listed.games[0].title, "Renamed");
+        lib = Library::load(app.clone()).unwrap();
+        lib.unlink(&game.id, None).unwrap();
+        let mut alone = work("bangumi", "41", None);
+        alone.cover = Some(crate::covers::store(&app, "bangumi41", "image/png", b"cover").unwrap());
+        lib.link_work(&game.id, None, alone, "Renamed".into())
+            .unwrap();
+
+        // Another entry replaces the link and keeps only what is joined to it.
+        let mut nextmoe = work("nextmoe", "9", None);
+        nextmoe.bangumi = Some("41".into());
+        lib.link_work(&game.id, None, nextmoe.clone(), "Renamed".into())
+            .unwrap();
+        let ids = |lib: &Library| -> Vec<String> {
+            lib.games[0].works.iter().map(|w| w.id.clone()).collect()
+        };
+        assert_eq!(ids(&lib), ["9", "41"]);
+        lib.link_work(
+            &game.id,
+            None,
+            work("bangumi", "50", None),
+            "Renamed".into(),
+        )
+        .unwrap();
+        assert_eq!(ids(&lib), ["50"]);
+        nextmoe.bangumi = None;
+        lib.add_works(&game.id, &key(&lib), None, vec![nextmoe])
+            .unwrap();
+
+        // A later VNDB link becomes the key and keeps what the user linked.
+        lib.set_metadata(&game.id, Some(novel("v1")), None).unwrap();
+        assert_eq!(lib.games[0].works.len(), 2);
+        assert!(lib.add_works(&game.id, &before, None, vec![]).is_err());
+
+        // Another work drops the entries of the old one.
+        lib.set_metadata(&game.id, Some(novel("v2")), None).unwrap();
+        assert!(lib.games[0].works.is_empty());
+        assert!(!crate::covers::directory(&app).join(&cover).exists());
+
+        // An entry that names a VNDB work moves the link there.
+        lib.link_work(
+            &game.id,
+            Some(novel("v3")),
+            work("nextmoe", "8", Some("v3")),
+            "Renamed".into(),
+        )
+        .unwrap();
+        lib.link_work(
+            &game.id,
+            None,
+            work("bangumi", "42", None),
+            "Renamed".into(),
+        )
+        .unwrap();
+        assert_eq!(lib.games[0].works.len(), 2);
+        lib.unlink(&game.id, Some(crate::metadata::Source::Bangumi))
+            .unwrap();
+        assert_eq!(lib.games[0].works[0].id, "8");
+        lib.games[0].play_seconds = 1;
+        lib.remove(&game.id).unwrap();
+        let mut lib = Library::load(app).unwrap();
+        lib.add(&dir, "game.exe", 932, "Renamed").unwrap();
+        assert_eq!(lib.games[0].works.len(), 1);
+        let unlinked = lib.unlink(&game.id, None).unwrap();
+        assert!(unlinked.vndb.is_none() && unlinked.works.is_empty());
+        assert_eq!(unlinked.title, "Renamed");
         fs::remove_dir_all(dir).unwrap();
     }
 

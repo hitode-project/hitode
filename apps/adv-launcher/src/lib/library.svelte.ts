@@ -17,6 +17,7 @@ import {
   type PlayRecord,
 } from "./host";
 import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { workFacts } from "./metadata";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
@@ -38,16 +39,18 @@ export function placeholderCover(id: string): string {
   return `cv${((h >>> 0) % COVERS) + 1}`;
 }
 
-/** The page model of a library entry, including linked VNDB metadata. */
+/** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(g);
   return {
     id: g.id,
     title: g.title,
     vndb: g.vndb,
+    works: g.works ?? [],
     customCover: g.customCover ?? null,
-    coverUrl: g.customCover ?? g.vndb?.cover ?? undefined,
-    brand: g.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(g.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: g.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(g.id),
     codepage: g.codepage,
     path: g.folder,
@@ -67,14 +70,16 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
 
 /** Converts an archived host play record into the shared Game shape for stats and save labels. */
 export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(r);
   return {
     id: r.id,
     title: r.title,
     vndb: r.vndb,
+    works: r.works ?? [],
     customCover: r.customCover ?? null,
-    coverUrl: r.customCover ?? r.vndb?.cover ?? undefined,
-    brand: r.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(r.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: r.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(r.id),
     codepage: r.codepage,
     path: "",

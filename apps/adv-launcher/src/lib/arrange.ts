@@ -33,12 +33,15 @@ export function lastPlayedGame<T extends Pick<Game, "lastPlayed">>(games: readon
 }
 
 /** Keep the fields separate: a query cannot span a title and its brand. */
-export function searchTerms({ title, brand, vndb }: Pick<Game, "title" | "brand" | "vndb">): string[] {
+export function searchTerms({ title, brand, vndb, works }: Pick<Game, "title" | "brand" | "vndb" | "works">): string[] {
   const terms = [title.toLowerCase(), brand.toLowerCase()];
   if (vndb) {
     if (vndb.title) terms.push(vndb.title.toLowerCase());
     if (vndb.alttitle) terms.push(vndb.alttitle.toLowerCase());
     for (const name of vndb.aliases ?? []) if (name) terms.push(name.toLowerCase());
+  }
+  for (const work of works ?? []) {
+    for (const name of [work.title, work.translated, ...work.aliases]) if (name) terms.push(name.toLowerCase());
   }
   return terms;
 }

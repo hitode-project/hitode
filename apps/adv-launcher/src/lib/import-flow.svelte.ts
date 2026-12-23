@@ -12,8 +12,10 @@ import {
   type Enc,
 } from "./fake-import";
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
-import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type Novel, type ScanFound } from "./host";
+import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type ScanFound } from "./host";
 import { library } from "./library.svelte";
+import type { Candidate } from "./metadata";
+import { enrichAllowed, linkWork } from "./metadata-link";
 import { nav } from "./nav.svelte";
 import { copyExternalFolder, storageSize, takeCopyableUri, type FolderPickOptions } from "./storage";
 
@@ -276,8 +278,8 @@ export class ImportPick {
   exe = $state(-1);
   enc = $state<Enc>("ja");
   title = $state("");
-  /** The VNDB work the user chose; none links nothing. */
-  vndb = $state<Novel | null>(null);
+  /** The work the user chose at any source; none links nothing. */
+  work = $state<Candidate | null>(null);
   cover = $state.raw<CoverDraft | null>(null);
   /** Why linking the chosen work failed after the game was added. */
   linkError = $state("");
@@ -365,14 +367,14 @@ export class ImportPick {
       const previousExe = this.exes[this.exe]?.name.toLowerCase();
       const customTitle = this.title.trim() !== "" && this.title !== this.inspection?.title ? this.title : null;
       const previousEnc = this.enc;
-      const previousVndb = this.vndb;
+      const previousWork = this.work;
       const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
       const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
-      this.vndb = previousVndb;
+      this.work = previousWork;
       this.cover = previousCover;
     } catch (error) {
       if (controller.signal.aborted) return;
@@ -385,7 +387,7 @@ export class ImportPick {
     this.inspection = inspection;
     this.copyableUri = copyable;
     this.title = inspection.title;
-    this.vndb = null;
+    this.work = null;
     this.cover = null;
     this.addedId = null;
     const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
@@ -420,10 +422,10 @@ export class ImportPick {
     this.linkError = "";
     this.#edit(() => (this.cover = draft));
   }
-  setVndb(v: Novel | null): void {
+  setWork(work: Candidate | null): void {
     this.linkError = "";
-    if (v?.id !== this.vndb?.id) this.cover = null;
-    this.#edit(() => (this.vndb = v));
+    if (work?.id !== this.work?.id || work?.source !== this.work?.source) this.cover = null;
+    this.#edit(() => (this.work = work));
   }
 
   /** Start a newly added game where supported, otherwise show its library entry. */
@@ -445,7 +447,8 @@ export class ImportPick {
     this.linkError = "";
     try {
       const title = this.title.trim();
-      const vn = this.vndb;
+      const work = this.work;
+      const vn = work?.novel ?? null;
       let custom = null;
       if (vn && this.cover) {
         try {
@@ -459,10 +462,12 @@ export class ImportPick {
         const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
         if (added) this.addedId = library.put(added).id;
         // The game stays added if its metadata cannot be fetched.
-        if (added && vn) {
+        if (added && work) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
+            if (!vn) await linkWork(added.id, work, title);
+            const linked = vn && await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
+            enrichAllowed(added.id);
           } catch (error) {
             this.linkError = String(error);
           }
@@ -470,6 +475,10 @@ export class ImportPick {
       } else {
         this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
         const added = library.get(this.addedId);
+        if (added && work) {
+          if (!vn) await linkWork(added.id, work, title);
+          enrichAllowed(added.id);
+        }
         if (added && custom) {
           added.customCover = custom.data;
           added.coverUrl = custom.data;
