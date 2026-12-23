@@ -315,10 +315,10 @@
     background: var(--line);
   }
   .name {
+    flex: none;
     height: 36px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    line-height: 36px;
+    text-align: center;
     padding: 0 14px;
     font-size: 13px;
     color: var(--fg3);
@@ -467,6 +467,7 @@
     }
     .name {
       height: 30px;
+      line-height: 30px;
       font-size: 12.5px;
     }
     .si {

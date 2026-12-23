@@ -1,6 +1,7 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
   "关闭": ["Close", "閉じる"],
+  "选项|关闭": ["Off", "オフ"],
   "编辑标题": ["Edit title", "タイトルを編集"],
   "标题": ["Title", "タイトル"],
   "取消": ["Cancel", "キャンセル"],
@@ -136,6 +137,7 @@ export const messages: Record<string, [string, string]> = {
   "快进键": ["Fast-forward key", "早送りキー"],
   "按住": ["Hold", "長押し"],
   "切换": ["Toggle", "切り替え"],
+  "存档|切换": ["Switch", "切り替え"],
   "触屏按键布局": ["Touch control layout", "タッチ操作の配置"],
   "编辑触屏按键布局": ["Edit touch control layout", "タッチ操作の配置を編集"],
   "编辑…": ["Edit…", "編集…"],
@@ -648,7 +650,7 @@ export const messages: Record<string, [string, string]> = {
   "自由": ["Free", "自由"],
   "请选择 24 MB 以内的 JPG、PNG 或 WebP": ["Choose a JPG, PNG or WebP up to 24 MB", "24 MB 以下の JPG、PNG、WebP を選択してください"],
   "选图": ["Choose", "選択"],
-  "选择本地图片或关联 VNDB": ["Choose an image or link to VNDB", "端末の画像を選択するか VNDB と連携してください"],
+  "选择本地图片或关联作品": ["Choose an image or link a work", "端末の画像を選択するか作品と紐付けてください"],
   "重新刮削": ["Refresh", "再取得"],
   "默认封面": ["Default", "標準カバー"],
   "，封面 {0}": [", covers {0}", "、カバー {0}"],
@@ -669,6 +671,7 @@ export const messages: Record<string, [string, string]> = {
   "中文资料，补充 VNDB 没有收录的作品": ["Chinese metadata, also for works VNDB does not list", "中国語の情報。VNDB にない作品にも対応"],
   "从 NextMoe 和 Bangumi 补充": ["Add from NextMoe and Bangumi", "NextMoe と Bangumi から追加"],
   "对应 VNDB 条目 {0}": ["VNDB entry {0}", "VNDB の項目 {0}"],
+  "将补充到已关联的 VNDB 条目 {0}；如果是另一部作品，请先解除关联": ["Adds to the linked VNDB entry {0}. Unlink first if this is a different work.", "関連付け済みの VNDB 項目 {0} に追加します。別の作品の場合は、先に関連付けを解除してください。"],
   "VNDB 没有这部作品，将以 {0} 编号关联": ["Not on VNDB. It will be linked by its {0} ID.", "VNDB にないため、{0} の ID で関連付けます。"],
   "移除 {0} 的资料": ["Remove {0} metadata", "{0} の情報を削除"],
   "没有找到更多资料": ["No more metadata was found", "追加の情報は見つかりませんでした"],

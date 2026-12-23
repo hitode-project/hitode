@@ -75,8 +75,9 @@ export async function enrich(id: string, sources: readonly Work["source"][]): Pr
   }
   const game = library.get(id);
   if (!game) return;
-  const kept = (game.works ?? []).filter((work) => !sources.includes(work.source));
-  game.works = [...kept, ...previewEnrich(game, sources)];
+  const works = game.works ?? [];
+  const found = previewEnrich(game, sources).filter((next) => !works.some((work) => work.source === next.source));
+  game.works = [...works, ...found];
 }
 
 /** After linking: asks the sources the player has allowed. The link stands without them. */

@@ -67,7 +67,7 @@
       position: relative;
       gap: 16px;
     }
-    .cover-wash:has(.leader) { padding-right: 40%; min-height: 142px; justify-content: center; }
+    .overview.theme-panel.cover-wash:has(.leader) { padding-right: 40%; min-height: 142px; justify-content: center; }
     .cover-wash .hero { gap: 4px; }
     .cover-wash .total { font-size: clamp(26px, 10vw, 46px); }
     .cover-wash .unit { font-size: 13px; margin-left: 4px; }

@@ -763,6 +763,7 @@
     mask-composite: intersect;
   }
   .large .copy {
+    container-type: inline-size;
     position: relative;
     z-index: 2;
     display: flex;
@@ -800,7 +801,7 @@
     background: var(--float);
     color: var(--float-ink);
   }
-  .large .copy :global(.immersive > button:hover) {
+  .large .copy :global(.immersive > button:not(.primary):hover) {
     background: var(--float-hover);
   }
   .large .copy :global(.immersive > .primary) {
@@ -847,6 +848,15 @@
   }
   .melts .copy :global(.immersive > .saves span) {
     display: none;
+  }
+  @container (max-width: 540px) {
+    .large .copy :global(.immersive > .saves) {
+      width: clamp(46px, 6.4vh, 58px);
+      padding: 0;
+    }
+    .large .copy :global(.immersive > .saves span) {
+      display: none;
+    }
   }
   @media (max-height: 610px), (max-width: 740px) {
     .stage {

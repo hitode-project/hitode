@@ -210,7 +210,7 @@
     if (empty && activeHasTracked) {
       pendingConfirm = {
         text: t("「{0}」还没有存档，切换后游戏将从头开始。当前存档会先备份。", targetName),
-        label: t("切换"),
+        label: t("存档|切换"),
         act,
       };
       return;
@@ -613,7 +613,7 @@
                         <span class="tag">{t("使用中")}</span>
                       {:else}
                         <button class="secondary sm" disabled={busy} onclick={() => void doSwitch(set.setId, false)}>
-                          {t("切换")}
+                          {t("存档|切换")}
                         </button>
                       {/if}
                       <button
@@ -811,7 +811,7 @@
                   <div class="row">
                     <div class="row-text">
                       <div class="title">{t("跨设备作品标识")}</div>
-                      <div class="meta mono">
+                      <div class="meta" class:mono={syncInfo.workKey}>
                         {#if syncInfo.workKey}
                           {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
                         {:else}
@@ -1137,6 +1137,20 @@
     align-items: center;
     gap: 8px;
   }
+  .head-left {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    min-width: 0;
+  }
+  .head-acts {
+    flex: none;
+    margin-left: auto;
+  }
+  @media (max-width: 340px) {
+    .sec-head {
+      flex-wrap: wrap;
+    }
+  }
   h2 {
     margin: 0;
     font-size: 12px;
@@ -1149,6 +1163,7 @@
     color: var(--fg3);
     text-decoration: underline;
     text-underline-offset: 2px;
+    white-space: nowrap;
     cursor: pointer;
   }
   .link-btn:hover {

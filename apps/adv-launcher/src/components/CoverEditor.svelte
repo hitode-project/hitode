@@ -316,7 +316,7 @@
             </button>
           {/key}
           {#if hidden}<button class="primary reveal" onclick={() => (reveal = true)}>{t("显示封面")}</button>{/if}
-        {:else}<small>{loading ? t("正在获取资料…") : t("选择本地图片或关联 VNDB")}</small>{/if}
+        {:else}<small>{loading ? t("正在获取资料…") : key ? t("没有可用封面") : t("选择本地图片或关联作品")}</small>{/if}
       </div>
       <div class="ratios">
         {#each presets as n, i}<button

@@ -338,6 +338,7 @@
           </div>
           {#if selected.source !== "vndb"}
             <p class="mapped">{selected.vndb ? t("对应 VNDB 条目 {0}", selected.vndb)
+              : game.vndb ? t("将补充到已关联的 VNDB 条目 {0}；如果是另一部作品，请先解除关联", game.vndb.id)
               : t("VNDB 没有这部作品，将以 {0} 编号关联", SOURCES[selected.source].name)}</p>
           {/if}
           {#if text?.text}

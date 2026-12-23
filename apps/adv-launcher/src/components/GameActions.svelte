@@ -51,7 +51,7 @@
     </button>
   {/if}
   {#if variant === "immersive" && !libraryOnly}
-    <button class="ghost saves" aria-label={t("存档")}
+    <button class="ghost saves" aria-label={t("存档")} title={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
     </button>

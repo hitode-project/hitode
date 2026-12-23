@@ -178,7 +178,7 @@
     { id: "dpad", label: "方向" },
     { id: "wheel", label: "滚轮" },
     { id: "keys", label: "四向键" },
-    { id: "off", label: "关闭" },
+    { id: "off", label: "选项|关闭" },
   ];
 
   const dpadOptions: { id: DpadBind; label: string }[] = [
@@ -692,6 +692,12 @@
   .line-row.wrap {
     flex-wrap: wrap;
   }
+  .line-row.wrap .seg {
+    box-sizing: border-box;
+    max-width: 100%;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+  }
   .dev-status {
     display: inline-flex;
     align-items: center;
@@ -949,6 +955,14 @@
     height: 34px;
     padding: 0 11px;
     font-size: 13px;
+  }
+  :global(:root[data-touch][data-panels="cards"]) .line-row.wrap .seg {
+    border-radius: 20px;
+  }
+  :global(:root[data-touch][data-panels="cards"]) .line-row.wrap .seg button {
+    flex: 1 1 auto;
+    padding-inline: 6px;
+    text-align: center;
   }
   :global(:root[data-touch]) .profile-select {
     padding: 7px 10px;

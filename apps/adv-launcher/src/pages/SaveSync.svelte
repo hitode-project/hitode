@@ -750,7 +750,7 @@
             notice = "";
           }}
           options={[
-            { value: "none", label: t("关闭") },
+            { value: "none", label: t("选项|关闭") },
             { value: "webDav", label: "WebDAV" },
             { value: "s3", label: t("S3 兼容") },
           ]}
