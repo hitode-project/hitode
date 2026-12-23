@@ -335,6 +335,10 @@ name = "adv-run"
 version = "0.1.0"
 dependencies = [
  "adv-shell",
+ "jni 0.21.1",
+ "log",
+ "ndk-context",
+ "ndk-sys",
 ]
 
 [[package]]

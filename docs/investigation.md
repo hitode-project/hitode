@@ -123,19 +123,35 @@ python3 tools/dev.py down
   `--headless` to open a window. `up --seed-data DIR` copies a data root into
   the run. Runner input includes `ctl click X Y`, `ctl key enter` and
   `ctl text TEXT`. Use `wait window TEXT` or `wait hit X Y [TEXT]` for UI state.
-- **Android** starts with `doctor android`, `devices` and
-  `use android --serial SERIAL --app`. With one authorized device the serial
-  is optional. `up` installs and opens the development APK. It asks that
-  process for a debugger through its private cache using `run-as`. Start a
-  game on the phone, then use `wait ready`. The phone supports one active
-  debugger. `ctl tap X Y`, `ctl swipe X Y X2 Y2`, `ctl keyevent KEY`,
+- **Android** runs on the device's screen. Start with `doctor android`,
+  `devices` and `use android --serial SERIAL --exe PATH`, where PATH is
+  absolute on the device and readable by apps, such as a folder pushed to
+  `/data/local/tmp`. With one authorized device the serial is optional. Unlock
+  the screen. `up` installs the development APK, adds the executable to its
+  library and starts it through the launcher, then waits for the debugger. It
+  asks that process for a debugger through its private cache using `run-as`,
+  and reaches the launcher page through its DevTools socket. `--app` instead
+  of `--exe` only opens the launcher: start a game on the phone, then use
+  `wait ready`. An installed development APK signed with another key has to be
+  uninstalled first, which deletes its library and saves. The phone supports
+  one active debugger. `ctl tap X Y`, `ctl swipe X Y X2 Y2`, `ctl keyevent KEY`,
   `ctl text TEXT` and `shot` require the development app in front. `down`
   force-stops that app. Save in the game first. After `down` reports `exited`,
   you can unplug the device. If the connection is already lost, reconnect
   or use `down --forget` to detach locally. This leaves the app running if
   it was still open.
-- **Android headless** uses `use android --exe PATH --wine DIR` with absolute
-  paths already accessible to the device shell. `up` pushes the arm64 runner
+- **Android runner on screen** is `up --runner`, with
+  `use android --exe PATH --wine DIR` and paths readable by apps. It runs
+  adv-run in the app `org.hitode.runner` without the launcher and shows the
+  frame rate, the mean frame time and the 99th percentile of the last second.
+  Use it to repeat builds of native code. The small app installs once; each
+  `up` copies the new library into it. `--binary` takes `libadv_run_screen.so`.
+  Touch, `ctl`, `shot` and `down` work as for the launcher. Guest dialogs are
+  only logged. Its saves and Wine prefix stay in the app between runs, apart
+  from the launcher's. Close a running launcher first.
+- **Android headless** needs `up --headless` and `use android --exe PATH --wine DIR`
+  with absolute paths already accessible to the device shell. Use it for
+  unattended mechanism checks; it draws nothing on the screen. It pushes the arm64 runner
   and uses the same controls as on Mac. The broker accepts commands over a
   Windows named pipe or a Unix socket. Keep the same temporary directory
   across invocations. The Android runner's temporary prefix and data are
