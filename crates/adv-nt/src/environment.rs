@@ -111,6 +111,14 @@ impl Environment {
         expanded
     }
 
+    /// The player's variables, which win over all others.
+    pub fn add_overrides(&mut self, variables: &[(String, String)]) {
+        for (name, value) in variables {
+            let value = self.expand(&utf16(value));
+            self.set(&utf16(name), Some(&value));
+        }
+    }
+
     /// The environment block: each string with its NUL, then a NUL.
     pub fn block(&self) -> Vec<u16> {
         let mut block: Vec<u16> = self

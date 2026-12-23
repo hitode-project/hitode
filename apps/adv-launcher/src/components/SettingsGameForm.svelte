@@ -128,6 +128,13 @@
                 {t("打开…")}
               </button>
             </div>
+            <div class="row">
+              <span class="t">{t("高级设置")}</span>
+              {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}
+              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-advanced", gameId: game.id })}>
+                {t("打开…")}
+              </button>
+            </div>
           {/if}
         </section>
 

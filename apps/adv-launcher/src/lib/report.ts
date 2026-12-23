@@ -48,8 +48,31 @@ export interface Tuning {
   no_audio?: boolean;
   codec?: "native" | "guest" | "verify";
 }
+export type Region = "ja-JP" | "zh-CN" | "zh-TW" | "en-US";
+export type WindowsVersion = "win98" | "win2000" | "winxp" | "win7" | "win10";
+/** The Windows a game sees, as settings store it and the host takes it. */
+export interface GuestSystem {
+  /** Region and interface language; null follows the game's encoding. */
+  region?: Region | null;
+  /** `host` or a Windows time zone key; null follows the region. */
+  timeZone?: string | null;
+  windows?: WindowsVersion;
+  dateOffsetDays?: number;
+  variables?: [string, string][];
+  /** An imported SoundFont's path; null plays the bundled bank. */
+  soundBank?: string | null;
+}
+export interface ReportedSystem {
+  region?: Region;
+  time_zone?: "host" | "named";
+  windows?: WindowsVersion;
+  date_offset_days: number;
+  variables: number;
+  sound_bank: boolean;
+}
 export interface ReportSettings {
   tuning?: Tuning & { debug?: boolean; damage_overlay?: boolean };
+  system?: ReportedSystem;
   upscaler?: Upscaler;
   scaling?: Scaling;
   fast_forward?: FastForward;

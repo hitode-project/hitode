@@ -5,6 +5,7 @@ import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
 import { gameCrashed } from "./report";
 import { device } from "./device.svelte";
+import { playback } from "./playback";
 import {
   importRuntimeComponent,
   installRuntimeComponent,
@@ -427,7 +428,7 @@ export class LaunchFlow {
     this.syncConflict = null;
     this.syncCompat = null;
     this.installError = "";
-    if (jit.active && !prefs.tuning.interpreter && !jitDeclined) {
+    if (jit.active && !playback(id).tuning?.interpreter && !jitDeclined) {
       if (!jit.status) await jit.refresh();
       if (jit.busy) {
         this.view = "jit-wait";

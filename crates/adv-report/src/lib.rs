@@ -274,12 +274,59 @@ pub enum Codec {
     Verify,
 }
 
+/// Launcher choices about the Windows a game sees. Variables count without
+/// their names or values, and a named time zone stays unnamed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct System {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time_zone: Option<TimeZone>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub windows: Option<Windows>,
+    pub date_offset_days: i32,
+    pub variables: u32,
+    pub sound_bank: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Region {
+    #[serde(rename = "ja-JP")]
+    Japan,
+    #[serde(rename = "zh-CN")]
+    China,
+    #[serde(rename = "zh-TW")]
+    Taiwan,
+    #[serde(rename = "en-US")]
+    UnitedStates,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TimeZone {
+    Host,
+    Named,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Windows {
+    Win98,
+    Win2000,
+    WinXp,
+    Win7,
+    Win10,
+}
+
 /// Host code-path choices, without file names, font names or paths.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuning: Option<Tuning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<System>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upscaler: Option<Upscaler>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1575,6 +1622,7 @@ mod tests {
                 },
                 settings: Settings {
                     tuning: None,
+                    system: None,
                     upscaler: Some(Upscaler::Off),
                     scaling: Some(Scaling::Fit),
                     fast_forward: Some(FastForward::Hold),
@@ -1839,8 +1887,32 @@ mod tests {
         report.platform.settings.scaling = None;
         report.platform.settings.fast_forward = None;
         report.platform.settings.touch_mode = None;
+        report.platform.settings.system = Some(System {
+            region: Some(Region::China),
+            time_zone: Some(TimeZone::Named),
+            windows: Some(Windows::WinXp),
+            date_offset_days: -3,
+            variables: 2,
+            sound_bank: true,
+        });
+        let json = to_json(&report).unwrap();
+        assert_eq!(serde_json::from_str::<Report>(&json).unwrap(), report);
+        assert_eq!(
+            serde_json::to_value(&report.platform.settings).unwrap()["system"],
+            serde_json::json!({
+                "region": "zh-CN", "time_zone": "named", "windows": "winxp",
+                "date_offset_days": -3, "variables": 2, "sound_bank": true,
+            })
+        );
+        report.platform.settings.system = None;
         let value = serde_json::to_value(&report.platform.settings).unwrap();
-        for field in ["upscaler", "scaling", "fast_forward", "touch_mode"] {
+        for field in [
+            "upscaler",
+            "scaling",
+            "fast_forward",
+            "touch_mode",
+            "system",
+        ] {
             assert!(value.get(field).is_none(), "{field}");
         }
     }

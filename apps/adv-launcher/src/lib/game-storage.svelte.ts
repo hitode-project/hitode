@@ -1,5 +1,6 @@
 import { call, preview } from "./bridge";
 import { PREVIEW_IMPORTS } from "./fake";
+import { prefs } from "./prefs.svelte";
 import { DATA_DIR, removeFileFromSetups, setupUsesFile } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import { library } from "./library.svelte";
@@ -15,7 +16,7 @@ export interface GameCopy {
 export interface ImportedFile {
   id: string;
   name: string;
-  kind: "disc" | "font" | "other";
+  kind: "disc" | "font" | "sound_bank" | "other";
   path: string;
   bytes: number;
 }
@@ -126,7 +127,7 @@ class GameStorage {
   }
 
   get orphanFiles() {
-    return this.files.filter((file) => this.linkedFile(file).length === 0);
+    return this.files.filter((file) => file.path !== prefs.system.soundBank && this.linkedFile(file).length === 0);
   }
 
   /** Screenshots of games no longer in the library. */

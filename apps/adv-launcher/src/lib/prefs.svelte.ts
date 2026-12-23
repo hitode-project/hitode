@@ -1,6 +1,6 @@
 /** Persisted launcher-wide preferences. */
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
-import type { Tuning } from "./report";
+import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
 import { snapCollageScale } from "./collage";
 
@@ -36,6 +36,7 @@ export interface Prefs {
   pauseInBackground: boolean;
   showFps: boolean;
   tuning: Tuning;
+  system: GuestSystem;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   coverQuality: "high" | "medium" | "low";
@@ -94,6 +95,7 @@ const defaults: Prefs = {
   pauseInBackground: true,
   showFps: false,
   tuning: {},
+  system: {},
   fetchVndb: false,
   coverQuality: "high",
   vndbAsked: false,

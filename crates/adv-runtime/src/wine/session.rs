@@ -115,6 +115,10 @@ pub struct SessionOptions {
     pub replacements: Vec<(PathBuf, Vec<u8>)>,
     /// Supplies the bytes of a game folder whose files are on a server.
     pub network: Option<std::sync::Arc<adv_nt::file::network::Store>>,
+    /// The Windows its programs see (WINE-SES-4, WINE-SES-5).
+    pub profile: adv_nt::profile::Profile,
+    /// The SoundFont that plays MIDI; none plays the bundled bank.
+    pub sound_bank: Option<PathBuf>,
 }
 
 /// A program a session starts in place of its game: a tool in the program
@@ -194,7 +198,7 @@ pub struct Session {
     shared: Shared,
     settings: Settings,
     fonts: fonts::Fonts,
-    regional: locale::RegionalState,
+    system: locale::SystemState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
     foreground: i32,
@@ -210,7 +214,7 @@ pub struct Session {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Err(error) = self
-            .regional
+            .system
             .restore(&self.shared, &mut self.machine.sys.clock)
         {
             eprintln!("{error}");
@@ -218,6 +222,8 @@ impl Drop for Session {
         if let Err(error) = self.fonts.restore(&mut self.machine) {
             eprintln!("{error}");
         }
+        // A player's SoundFont can be large; do not hold it between games.
+        adv_device::midi::set_bank(None);
     }
 }
 
@@ -228,6 +234,7 @@ struct Settings {
     prefix: PathBuf,
     drive: PathBuf,
     locale: u32,
+    profile: adv_nt::profile::Profile,
     fonts: String,
     debug: String,
     width: u32,
@@ -833,6 +840,7 @@ impl Session {
         prepare: impl FnOnce(&mut Machine<Cpu>) -> Result<(), String>,
     ) -> Result<Session, String> {
         host.check(config)?;
+        adv_device::midi::set_bank(options.sound_bank.clone());
         let exe = config
             .exe
             .map(std::path::absolute)
@@ -855,6 +863,7 @@ impl Session {
         };
 
         let mut clock = adv_machine::Clock::real();
+        clock.wall_offset_us = i64::from(options.profile.date_offset_days) * 86_400_000_000;
         let shared = host.connect(&config, &mut clock, &wake, prepared.mounts.clone())?;
         let lease = host::Lease(shared.clone());
         let socket = shared
@@ -913,6 +922,7 @@ impl Session {
             directory: &prepared.start,
             environment: ENVIRONMENT,
             locale: config.locale,
+            profile: &options.profile,
             debug: config.debug,
             stdin: input.or(nothing.as_ref().map(std::os::fd::AsRawFd::as_raw_fd)),
             stdout: output.or(config.stdout),
@@ -935,14 +945,15 @@ impl Session {
             (connection, registered),
         )
         .map_err(|e| e.to_string())?;
-        let mut regional = locale::RegionalState::new(config.locale);
+        let mut system = locale::SystemState::new(config.locale, &options.profile);
         let configured = fonts
             .install(&mut machine)
             .and_then(|_| fonts.apply(&mut machine))
-            .and_then(|_| regional.apply(&mut machine))
+            .and_then(|_| system.apply(&mut machine))
+            .and_then(|_| system.apply_process(&mut machine, startup.image))
             .and_then(|_| super::xaudio2::activate(&mut machine, started.main));
         if let Err(error) = configured {
-            let _ = regional.restore(&shared, &mut machine.sys.clock);
+            let _ = system.restore(&shared, &mut machine.sys.clock);
             fonts.restore(&mut machine)?;
             return Err(error);
         }
@@ -982,7 +993,7 @@ impl Session {
             audio,
             metrics: ControlMetrics::default(),
             fonts,
-            regional,
+            system,
             foreground: shared.id.get(),
             schedule_cursor: shared.id.get(),
             next_process: None,
@@ -999,6 +1010,7 @@ impl Session {
                 prefix: prefix.clone(),
                 drive: drive.clone(),
                 locale: config.locale,
+                profile: options.profile.clone(),
                 fonts: config.fonts.to_owned(),
                 debug: config.debug.to_owned(),
                 width: config.width,
@@ -1478,6 +1490,7 @@ impl Session {
                 directory: "",
                 environment: &[],
                 locale: c.locale,
+                profile: &c.profile,
                 debug: &c.debug,
                 stdin: None,
                 stdout: None,
@@ -1500,6 +1513,7 @@ impl Session {
                 (connection, registered),
             )
             .map_err(|e| e.to_string())?;
+            self.system.apply_process(&mut machine, startup.image)?;
             adv_nt::identity::note_ntdll(&mut machine, &c.dist.join(NTDLL), &c.ntdll);
             machine
                 .ext

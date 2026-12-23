@@ -272,6 +272,7 @@ pub fn run_probe_engine(
         environment: &[("SystemDrive", "C:"), ("SystemRoot", r"C:\windows")],
         // en-US
         locale: 0x409,
+        profile: &Default::default(),
         debug: &std::env::var("WINEDEBUG").unwrap_or_default(),
         stdin: None,
         stdout: Some(stdout.as_raw_fd()),

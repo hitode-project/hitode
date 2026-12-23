@@ -82,6 +82,8 @@ pub enum ClockMode {
 pub struct Clock {
     /// Added to every reading so tick counts don't start at zero (some code treats 0 as unset).
     pub epoch_us: u64,
+    /// Added to the wall clock the guest reads; elapsed time does not change.
+    pub wall_offset_us: i64,
     state: std::rc::Rc<ClockState>,
 }
 
@@ -172,6 +174,7 @@ impl Clone for Clock {
     fn clone(&self) -> Self {
         Self {
             epoch_us: self.epoch_us,
+            wall_offset_us: self.wall_offset_us,
             state: std::rc::Rc::new((*self.state).clone()),
         }
     }
@@ -196,6 +199,7 @@ impl Clock {
     fn new(mode: ClockMode) -> Self {
         Self {
             epoch_us: 1_000_000,
+            wall_offset_us: 0,
             state: std::rc::Rc::new(ClockState {
                 mode: Cell::new(mode),
                 active_skip_us: Cell::new(0),
@@ -385,7 +389,7 @@ impl Clock {
 
     /// The guest's UTC time as an NT system time (100 ns units since 1601).
     /// Virtual runs start at a fixed date; real runs read the host's wall
-    /// clock.
+    /// clock. Both add `wall_offset_us`.
     pub fn system_time(&mut self) -> u64 {
         let unix_us = if self.is_virtual() {
             VIRTUAL_START_UNIX * 1_000_000 + self.guest_now_us() - self.epoch_us
@@ -396,7 +400,7 @@ impl Clock {
                 .map(|d| d.as_micros() as u64)
                 .unwrap_or(0)
         };
-        UNIX_EPOCH_SYSTEM_TIME + unix_us * 10
+        (UNIX_EPOCH_SYSTEM_TIME + unix_us * 10).saturating_add_signed(self.wall_offset_us * 10)
     }
 
     /// Virtual mode: move time forward to `us` (never backwards). Real mode: no-op.
@@ -559,6 +563,21 @@ mod tests {
         assert_eq!(clock.state.poll.get().streak, 1);
         assert!(unsafe { Clock::body_poll(clock.body_pointer(), clock.epoch_us, 1) }.is_some());
         assert_eq!(clock.state.poll.get().streak, 1);
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn a_date_offset_moves_the_wall_clock_alone() {
+        const DAY_US: i64 = 86_400_000_000;
+        let mut clock = Clock::virtual_time();
+        let (wall, elapsed) = (clock.system_time(), clock.now_us());
+        for days in [53, -16_800] {
+            clock.wall_offset_us = days * DAY_US;
+            // Each reading moves virtual time a little, far less than a second.
+            let moved = clock.system_time().cast_signed() - wall.cast_signed();
+            assert!((0..10_000_000).contains(&(moved - days * DAY_US * 10)));
+            assert!(clock.now_us() - elapsed < 1_000_000);
+        }
     }
 
     // spec: NAT-BODY-2

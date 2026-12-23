@@ -33,6 +33,7 @@ pub mod object;
 pub mod params;
 pub mod path;
 pub mod process;
+pub mod profile;
 pub mod protocol;
 pub mod registry;
 pub mod section;

@@ -2775,6 +2775,8 @@ fn handle_incoming_pair(
     )
     .is_err()
     {
+        // The attempt is charged before the client hears of it and can retry.
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "invalid client signature".into(),
         };
@@ -2806,6 +2808,7 @@ fn handle_incoming_pair(
 
     // Atomically check session still active and either record failure or consume on success.
     if !mac_ok {
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "pairing code mismatch".into(),
         };
@@ -5288,6 +5291,21 @@ mod tests {
         }
     }
 
+    /// Waits until the server is done with the pairing attempt in flight.
+    fn settled(server: &LanServerHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server
+            .pairing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|session| session.in_flight)
+        {
+            assert!(Instant::now() < deadline, "the attempt never ended");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     impl Drop for TestPeerEnv {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
@@ -5894,7 +5912,7 @@ mod tests {
         assert!(err.contains("already in progress"), "got {err}");
         // Drop s1 without sending PairClientAuth -> charges attempt #1.
         drop(s1);
-        thread::sleep(Duration::from_millis(40));
+        settled(&server);
 
         // 4 more malformed PairClientAuth frames must exhaust all 5 attempts and close pairing.
         for _ in 0..(MAX_PAIR_ATTEMPTS - 1) {
@@ -5903,7 +5921,7 @@ mod tests {
             let _ch = read_raw_frame(&mut s, MAX_HANDSHAKE_BYTES, None).unwrap();
             write_raw_frame(&mut s, b"{not-valid-json", MAX_HANDSHAKE_BYTES).unwrap();
             drop(s);
-            thread::sleep(Duration::from_millis(20));
+            settled(&server);
         }
         assert!(server.current_pairing(&host.data_dir).is_none());
     }

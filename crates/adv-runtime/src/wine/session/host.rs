@@ -176,6 +176,7 @@ impl Host {
             directory: r"C:\windows\system32\",
             environment: ENVIRONMENT,
             locale: config.locale,
+            profile: &Default::default(),
             debug: config.debug,
             stdin: None,
             stdout: None,
