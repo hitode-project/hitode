@@ -225,6 +225,8 @@ pub struct Sys {
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
+    /// The context that completed the last frame.
+    frame_context: Option<CtxId>,
     offer: Arc<PublishedOffer>,
     offer_policy: (bool, bool, bool, Option<u64>),
     pub schedule_trace: schedule_trace::ScheduleTrace,
@@ -1179,8 +1181,27 @@ impl Sys {
     /// The host slept with no ready context, until its timeout or a signal:
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
-        self.load.idle(time, timed_out);
+        self.load
+            .idle(time, timed_out && self.frame_context_timed_out());
         self.publish_split();
+    }
+
+    /// Whether the context that completes frames slept to its own deadline.
+    /// Another context's timer may end a sleep in which this one waits for
+    /// the GPU, which says nothing about the frame rate the game wants. A
+    /// context that is ready sleeps only for the limit on spinning frames.
+    fn frame_context_timed_out(&self) -> bool {
+        let Some(context) = self
+            .frame_context
+            .and_then(|id| self.contexts.get(id as usize))
+        else {
+            return false;
+        };
+        let soon = self.clock.now_us().saturating_add(sched::TICK_US);
+        match context.waiting_on() {
+            Some(wait) => wait.deadline().is_some_and(|at| at <= soon),
+            None => context.is_ready(),
+        }
     }
 
     fn computed_on_owner(&mut self, helpers: Duration) {
@@ -1197,6 +1218,7 @@ impl Sys {
         if let Some(budget) = &mut self.stats.frame_budget {
             budget.mark_frame(u64::from(self.completed_frames));
         }
+        self.frame_context = Some(self.current);
         let (work, actual) = self.load.frame(std::time::Instant::now());
         if let Some(observer) = &self.frame_observer {
             observer(actual);
@@ -2574,6 +2596,7 @@ impl<B: Backend> Machine<B> {
             frame_observer: None,
             offer_input: None,
             load: frame_load::FrameLoad::default(),
+            frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
             pid: 0x1000,

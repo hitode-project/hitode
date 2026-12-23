@@ -24,9 +24,10 @@ so splitting does not change it. The frame's expected work is the larger of the
 last frame's and the work so far plus the loop's last cost. Splitting SHOULD save
 the part past 60% of the frame period that earlier splits in the frame did not.
 The period is 1/60 s, or the median interval of three frames in a row that each
-slept 2 ms to a timeout and ran a tenth longer than that. A game that limits its
-own frames and the owner's limit on spinning frames thus both set it, and any
-other frame restores 1/60 s. A held key or button removes the deadline. A helper
+slept 2 ms to a timeout of the context that completes them and ran a tenth longer
+than that. A game that limits its own frames and the owner's limit on spinning
+frames thus both set it, and any other frame restores 1/60 s, as one that waits
+for the GPU while another context's timer expires. A held key or button removes the deadline. A helper
 is worth waking only for four wake latencies of work, and a split wakes the
 fewest helpers that save what it needs.
 

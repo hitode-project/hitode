@@ -30,16 +30,14 @@ pub(super) fn deadline(
     u64::try_from(boundary).map(Some).map_err(|_| ())
 }
 
-/// Same-slot refresh cap for `D3DPRESENT_INTERVAL_IMMEDIATE` when a live host
-/// frame clock is attached (GFX-PACE-1, HOST-SES-8).
+/// When a Present returns, None at once, and the end of the display slot its
+/// frame takes (GFX-PACE-1, HOST-SES-8).
 ///
-/// The first present in a display slot returns immediately (`wait = None`) so
-/// self-timed 60 Hz games and idle wakes pay zero delay and never double-pace.
-/// A second present arriving before that slot ends (`now < previous`) waits
-/// until `previous` and advances the tracked slot end to the following vsync,
-/// capping uncapped spin-rendering loops at 60 Hz without burning CPU/GPU on
-/// frames the display discards.
-pub(super) fn immediate_slot(
+/// The driver queues a frame, so a Present waits only while the frame before
+/// it still holds its slot (`now < previous`), and then takes the next one.
+/// Frames that keep up are paced by the display; a late one does not wait for
+/// a vsync before the guest starts the next.
+pub(super) fn take_slot(
     now: u64,
     hz: u32,
     vsync: Option<(std::time::Duration, std::time::Duration)>,
@@ -596,14 +594,14 @@ mod tests {
     #[test]
     fn immediate_same_slot_cap_throttles_spinners_without_double_pacing_self_timed_games() {
         // Uncapped spinner presenting every 1 ms locks to 1 frame per 60 Hz slot.
-        let (wait1, mut slot) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait1, mut slot) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait1, None);
         assert_eq!(slot, Some(16_667));
-        let (wait2, next_slot) = immediate_slot(2_000, 60, None, slot).unwrap();
+        let (wait2, next_slot) = take_slot(2_000, 60, None, slot).unwrap();
         assert_eq!(wait2, Some(16_667));
         assert_eq!(next_slot, Some(33_334));
         // Frame 3 arrives 1 ms after waking at 16_667 -> waits for 33_334 (exact 60 Hz).
-        let (wait3, next_slot) = immediate_slot(17_667, 60, None, next_slot).unwrap();
+        let (wait3, next_slot) = take_slot(17_667, 60, None, next_slot).unwrap();
         assert_eq!(wait3, Some(33_334));
         assert_eq!(next_slot, Some(50_000));
 
@@ -611,31 +609,31 @@ mod tests {
         slot = None;
         let mut t = 1_000u64;
         for _ in 0..10 {
-            let (wait, next) = immediate_slot(t, 60, None, slot).unwrap();
+            let (wait, next) = take_slot(t, 60, None, slot).unwrap();
             assert_eq!(wait, None, "self-timed frame at t={t} must not wait");
             slot = next;
             t += 17_000;
         }
 
         // Slightly early Sleep(16) wake waits only the remaining sub-ms to phase-lock.
-        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait, next) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait, None);
         assert_eq!(next, Some(16_667));
-        let (wait, next) = immediate_slot(16_200, 60, None, next).unwrap();
+        let (wait, next) = take_slot(16_200, 60, None, next).unwrap();
         assert_eq!(wait, Some(16_667));
         assert_eq!(next, Some(33_334));
-        let (wait, _) = immediate_slot(33_500, 60, None, next).unwrap();
+        let (wait, _) = take_slot(33_500, 60, None, next).unwrap();
         assert_eq!(wait, None);
 
         // Slow 25 ms frame never repays missed slots.
-        let (wait, next) = immediate_slot(1_000, 60, None, None).unwrap();
+        let (wait, next) = take_slot(1_000, 60, None, None).unwrap();
         assert_eq!(wait, None);
-        let (wait, _) = immediate_slot(26_000, 60, None, next).unwrap();
+        let (wait, _) = take_slot(26_000, 60, None, next).unwrap();
         assert_eq!(wait, None);
 
         // With a 120 Hz host vsync grid, same-slot waits stay locked to 60 Hz vsyncs.
         let period = std::time::Duration::from_nanos(8_333_333);
-        let (wait, next) = immediate_slot(
+        let (wait, next) = take_slot(
             1_000,
             60,
             Some((std::time::Duration::from_micros(1_000), period)),
@@ -644,7 +642,7 @@ mod tests {
         .unwrap();
         assert_eq!(wait, None);
         let slot_end = next.unwrap();
-        let (wait2, next2) = immediate_slot(
+        let (wait2, next2) = take_slot(
             2_000,
             60,
             Some((std::time::Duration::from_micros(2_000), period)),
@@ -657,6 +655,43 @@ mod tests {
             (16_660..=16_675).contains(&step),
             "120 Hz grid should advance by one 60 Hz step, got {step} us"
         );
+    }
+
+    // spec: GFX-PACE-1, HOST-SES-8
+    #[test]
+    fn late_frames_never_wait_and_no_mix_of_frames_beats_the_refresh_rate() {
+        for rate in [0u32, 60, 90, 120, 144, 165] {
+            // Frames of fixed work, then of every mix of fast and late work.
+            for work in [1_000u64, 10_000, 17_000, 25_000, 40_000, 0] {
+                let mut seed = 0x9e37_79b9_u32;
+                let (mut now, mut previous) = (5_000u64, None);
+                let (start, mut frames) = (now, 0u64);
+                while now < start + 4_000_000 {
+                    let vsync = (rate != 0).then(|| {
+                        let period = 1e6 / f64::from(rate);
+                        let since = now as f64 % period;
+                        [since, period].map(|us| std::time::Duration::from_nanos((us * 1e3) as u64))
+                    });
+                    let vsync = vsync.map(|[since, period]| (since, period));
+                    let (wait, next) = take_slot(now, 60, vsync, previous).unwrap();
+                    assert_eq!(wait, previous.filter(|&end| end > now), "{rate} Hz");
+                    frames += 1;
+                    previous = next;
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let mixed = [1_000, 9_000, 17_000, 30_000][(seed >> 30) as usize];
+                    now = wait.unwrap_or(now) + if work == 0 { mixed } else { work };
+                }
+                let elapsed = now - start;
+                assert!(
+                    frames * 1_000_000 <= elapsed * 61 + 2_000_000,
+                    "{frames} frames of {work} us in {elapsed} us at {rate} Hz"
+                );
+                if work >= 17_000 {
+                    // Nothing but the guest's own work paces late frames.
+                    assert!(elapsed <= frames * (work + 700), "{work} us at {rate} Hz");
+                }
+            }
+        }
     }
 
     // spec: GFX-SWAP-1

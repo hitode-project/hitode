@@ -450,11 +450,13 @@ A Present is guest-timed when its thread armed a one-shot WinMM event since
 the previous Present and its latest message wait in that interval waited for
 either that event or mouse button messages. The compositor still presents on its
 own refresh cycle. A surface supplying the compositor's base image uses visible
-refresh pacing even when its device window is hidden. With a host frame clock
-attached and no input held, `D3DPRESENT_INTERVAL_IMMEDIATE` lets the first
-Present in a 60 Hz display slot return immediately and caps subsequent Presents
-in the same slot at that slot's vsync boundary, throttling uncapped render loops
-without double-pacing self-timed 60 Hz games or headless runs.
+refresh pacing even when its device window is hidden. As a driver queues
+frames, a D3D9 Present waits only for the boundary its previous frame took:
+the first one in a display slot returns at once, and so does a late one, whose
+wait for the next vsync would only delay the frame after it.
+`D3DPRESENT_INTERVAL_IMMEDIATE` follows the same slots while a host frame clock
+is attached and no input is held, which throttles uncapped render loops without
+double-pacing self-timed 60 Hz games or headless runs.
 
 `WaitForVBlank` waits for the next refresh. Ex `DONOTWAIT` returns
 `D3DERR_WASSTILLDRAWING` when a previous boundary or the frame budget
