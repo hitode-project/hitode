@@ -123,6 +123,18 @@ struct ReadbackTarget {
     in_flight: Option<u32>,
 }
 
+struct ReadbackStream {
+    target: Content,
+    expected: usize,
+    queued: usize,
+    submitted: bool,
+}
+
+enum Handoff {
+    Encode,
+    Submit,
+}
+
 #[derive(Default)]
 pub(super) struct Recording {
     core: record::Recording<Recorded>,
@@ -135,6 +147,10 @@ pub(super) struct Recording {
     vertices: Vec<u8>,
     /// The resource version the next readback observes.
     observe: Option<Content>,
+    /// First readback and its position in the full recording, across partial flushes.
+    previous_readback: Option<Content>,
+    predicted_readback: Option<ReadbackStream>,
+    first_readback: Option<(Content, usize)>,
     reuse: reuse::Cache,
     readback_targets: HashMap<adv_device::gpu::ImageId, ReadbackTarget>,
     verify_image: Option<adv_device::gpu::Image>,
@@ -339,16 +355,24 @@ pub(super) fn has_work(env: &mut Env<'_>, owner: Id) -> bool {
 /// Whether reading `surface` must first flush recorded work, which then
 /// executes only what that read depends on (GFX-REC-5).
 pub(super) fn observes(env: &mut Env<'_>, owner: Id, surface: Id) -> bool {
-    if !has_work(env, owner) {
+    if !matches!(
+        com(env).get_identity(&env.sys.objects, owner),
+        Some(Payload::Device(_))
+    ) {
         return false;
     }
     let content = key::content(env, surface, None, 0);
-    let f = frame(env, owner);
-    if f.active.is_some() || f.core.commands.is_empty() {
-        return true;
-    }
     let verify = env.ext.get::<State>().verify_frames;
     let f = frame(env, owner);
+    // A worker batch can consume the last recorded draw. The readback
+    // still occurred at that position even when no barrier is left.
+    if f.core.damage.len() != 0 {
+        f.first_readback
+            .get_or_insert((content, f.core.damage.len()));
+    }
+    if f.active.is_some() || f.core.commands.is_empty() {
+        return f.active.is_some() || restore_operation(env, owner).is_some();
+    }
     let pending = f.core.observes(content, verify);
     if pending {
         f.observe = Some(content);
@@ -579,6 +603,7 @@ fn append_owned(
         trace: None,
     });
     let at_limit = admitted.at_limit();
+    let early = f.readback_prefix();
     if let Some((resource, level)) = upload {
         if at_limit {
             f.held_uploads.push((resource, level));
@@ -643,6 +668,9 @@ fn append_owned(
         }
         outcome
     } else {
+        if let Some(target) = early {
+            submit_prefix(env, owner, target);
+        }
         Outcome::Return(0)
     }
 }
@@ -710,6 +738,7 @@ fn append(
         trace: trace::capturing().then_some(&detail as &dyn Fn(_, _, &crate::record::Contents)),
     });
     let at_limit = admitted.at_limit();
+    let early = f.readback_prefix();
     if let Some((resource, level)) = upload {
         // A limit flush keeps the upload reserved while it can suspend.
         if at_limit {
@@ -790,7 +819,74 @@ fn append(
         }
         outcome
     } else {
+        if let Some(target) = early {
+            submit_prefix(env, owner, target);
+        }
         Outcome::Return(0)
+    }
+}
+impl Recording {
+    fn readback_prefix(&mut self) -> Option<(Content, Handoff)> {
+        let stream = self.predicted_readback.as_mut()?;
+        if self.first_readback.is_some() {
+            return None;
+        }
+        let end = self.core.damage.readback_prefix(&stream.target)?;
+        let recorded = self.core.damage.len();
+        if recorded <= stream.queued {
+            return None;
+        }
+        // Start GPU execution once, preferably between passes. Both sides
+        // of that submission can stream to the encoder in worker batches.
+        let action = if !stream.submitted
+            && end < stream.expected
+            && (end != recorded || end == stream.expected.div_ceil(2))
+        {
+            stream.submitted = true;
+            Handoff::Submit
+        } else if recorded - stream.queued >= adv_device::gpu::Gpu::RECORDING_BATCH {
+            Handoff::Encode
+        } else {
+            return None;
+        };
+        stream.queued = recorded;
+        Some((stream.target, action))
+    }
+}
+
+/// After a readback has committed this frame, pass the immutable dirty rows
+/// to the graphics worker while the guest records their consumers.
+pub(super) fn hand_off_upload(env: &mut Env<'_>, resource: Id) {
+    let owner = owner(env, resource);
+    let f = frame(env, owner);
+    if f.core.partial && f.first_readback.is_some() && !f.core.commands.is_empty() {
+        let target = key::content(env, resource, None, 0);
+        submit_prefix(env, owner, (target, Handoff::Encode));
+    }
+}
+
+fn submit_prefix(env: &mut Env<'_>, owner: Id, (target, action): (Content, Handoff)) {
+    frame(env, owner).observe = Some(target);
+    let token = token(env, owner);
+    let result = flush(env, owner, token, Reason::Readback);
+    // On Busy, unlock retains the unexecuted suffix for the next barrier
+    // without parking the producer.
+    unlock(env, owner, token);
+    match result.and_then(|_| {
+        let gpu = env.ext.get_mut::<State>().gpu.as_mut().unwrap();
+        match action {
+            Handoff::Submit => gpu.flush(),
+            Handoff::Encode => {
+                gpu.hand_off();
+                Ok(())
+            }
+        }
+    }) {
+        Ok(()) => (),
+        Err(Error::Busy) => frame(env, owner).predicted_readback = None,
+        Err(_) => {
+            lose(env, owner);
+        }
     }
 }
 fn enter(env: &mut Env<'_>, owner: Id, token: u64, reason: Reason) -> Result<(), Error> {
@@ -1499,6 +1595,17 @@ fn finish(
     };
     d.present_count = d.present_count.wrapping_add(1);
     let f = &mut d.frame;
+    // A one-off capture does not predict another readback.
+    f.predicted_readback = f
+        .first_readback
+        .filter(|&(target, _)| Some(target) == f.previous_readback)
+        .map(|(target, expected)| ReadbackStream {
+            target,
+            expected,
+            queued: 0,
+            submitted: false,
+        });
+    f.previous_readback = f.first_readback.take().map(|(target, _)| target);
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;

@@ -722,7 +722,11 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                     guest,
                 });
             }
-            return dispatch_uploads(env, id, lock, operations, Some(shadow));
+            let outcome = dispatch_uploads(env, id, lock, operations, Some(shadow));
+            if matches!(outcome, Outcome::Return(0)) {
+                recording::hand_off_upload(env, id);
+            }
+            return outcome;
         } else if lock.rectangle == full_rect
             && adv_abi::guest::check_range(env.cpu, storage_base, full_len as u32, Prot::READ)
                 .is_ok()

@@ -401,7 +401,7 @@ pub(super) enum WorkerItem {
         reply: mpsc::SyncSender<Stats>,
     },
     Drain {
-        reply: mpsc::SyncSender<()>,
+        reply: Option<mpsc::SyncSender<()>>,
     },
     #[cfg(test)]
     InspectPipelines {
@@ -772,7 +772,7 @@ impl WorkerHandle {
 
     pub(super) fn drain(&self) {
         let (reply, rx) = mpsc::sync_channel(1);
-        self.push_boundary(WorkerItem::Drain { reply }, 0);
+        self.push_boundary(WorkerItem::Drain { reply: Some(reply) }, 0);
         let _ = rx.recv();
     }
 
@@ -1375,7 +1375,9 @@ impl WorkerState {
             WorkerItem::Drain { reply } => {
                 self.stream.flush_chunk();
                 self.release_queued();
-                let _ = reply.send(());
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
             }
             #[cfg(test)]
             WorkerItem::InspectPipelines { facade, f, reply } => {
@@ -2858,6 +2860,16 @@ impl Gpu {
         self.execution.worker.push_boundary(WorkerItem::Flush, 0);
         Ok(())
     }
+    /// Hand a batch through both graphics queues without closing the pass,
+    /// submitting the encoder or waiting for either queue.
+    pub fn hand_off(&self) {
+        self.execution
+            .worker
+            .push_boundary(WorkerItem::Drain { reply: None }, 0);
+    }
+
+    pub const RECORDING_BATCH: usize = WORKER_BATCH;
+
     pub fn readback(
         &mut self,
         image: &Image,

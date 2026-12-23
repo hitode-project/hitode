@@ -262,6 +262,100 @@ fn equal_full_clear_frames_skip_gpu_and_publication_but_complete_each_guest_fram
     assert_eq!(&f.pixels(&back)[..4], &[0xef, 0xcd, 0xab, 0xff]);
 }
 
+// spec: GFX-REC-1, GFX-REC-2, GFX-REC-5
+#[test]
+fn readback_hands_off_the_changed_pass_and_keeps_the_next_target_queued() {
+    let mut f = fixture();
+    let system = f.surface(16, 12, 22, 2);
+    let other = f.render_target(16, 12, 21);
+    let owner = id(&mut f);
+    for (color, early) in [(0xff112233, false), (0xff445566, false), (0xff778899, true)] {
+        if early {
+            // An unrelated pass has already committed some of this frame.
+            f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, other]);
+            clear(&mut f, 0xff001122);
+            assert!(matches!(flush(&mut f, Reason::Wait), Outcome::Return(0)));
+            f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
+        }
+        clear(&mut f, color);
+        let d = draw(&mut f);
+        record_draw(&mut f, d);
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, other]);
+        clear(&mut f, 0xff000000);
+        let mut e = env(&mut f);
+        let recording = frame(&mut e, owner);
+        assert_eq!(recording.core.partial, early);
+        assert_eq!(recording.core.commands.len(), if early { 1 } else { 3 });
+        f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, f.back]);
+        let batch = adv_device::gpu::Gpu::RECORDING_BATCH;
+        for _ in 0..=batch {
+            let d = draw(&mut f);
+            record_draw(&mut f, d);
+        }
+        // The encoder takes the next batch without consuming the unrelated
+        // clear or the last draw, which belongs to the actual readback.
+        if early {
+            assert_eq!(frame(&mut env(&mut f), owner).core.commands.len(), 2);
+        }
+        f.okay(
+            "IDirect3DDevice9::GetRenderTargetData",
+            &[f.device, f.back, system],
+        );
+        let locked = f.lock(system, 0, 0);
+        assert_eq!(
+            f.m.cpu.read_u32(locked.pBits + (16 * 12 - 1) * 4).unwrap(),
+            color
+        );
+        f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+        present(&mut f);
+    }
+}
+
+// spec: GFX-REC-1, GFX-REC-2, GFX-REC-4, GFX-REC-5
+#[test]
+fn only_changed_readback_prefixes_submit_before_the_last_draw() {
+    let mut f = fixture();
+    let system = f.surface(16, 12, 22, 2);
+    let flushes = |f: &Fixture| f.m.ext.get::<State>().frames.flushes[Reason::Readback as usize];
+    for (color, early, total) in [
+        (0xff000000, 0, 1),
+        (0xff123456, 1, 2),
+        (0xffabcdef, 3, 4),
+        (0xffabcdef, 4, 4),
+    ] {
+        clear(&mut f, color);
+        for _ in 0..3 {
+            let mut d = draw(&mut f);
+            std::sync::Arc::make_mut(&mut d.vertices)[1].position[0] = -0.5;
+            record_draw(&mut f, d);
+        }
+        let owner = id(&mut f);
+        let bounds = frame(&mut env(&mut f), owner)
+            .core
+            .damage
+            .write_bounds(3)
+            .unwrap();
+        assert_eq!(bounds.w, if early == 3 { 16 } else { 5 });
+        assert_eq!(flushes(&f), early);
+        f.okay(
+            "IDirect3DDevice9::GetRenderTargetData",
+            &[f.device, f.back, system],
+        );
+        let locked = f.lock(system, 0, 0);
+        let mut bytes = [0; 16 * 12 * 4];
+        f.m.cpu.read(locked.pBits, &mut bytes).unwrap();
+        assert!(
+            bytes
+                .chunks_exact(4)
+                .any(|p| p[..3] == color.to_le_bytes()[..3])
+        );
+        f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+        assert_eq!(flushes(&f), total);
+        present(&mut f);
+    }
+    assert_eq!(f.m.ext.get::<State>().frames.eliminated_frames, 1);
+}
+
 // spec: GFX-REC-1
 #[test]
 fn render_target_readback_and_gpu_lock_flush_prior_draws() {

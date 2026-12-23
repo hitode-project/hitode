@@ -533,7 +533,27 @@ fn prepare_checked(
         }
         _ => return Err(INVALID),
     }
-    let bounds = super::damage::bounds(env, d, &operation);
+    // Whole execution still needs bounds if a readback baseline can
+    // preserve pixels outside the drawing.
+    let bounds = if let Operation::Draw(draw) = &operation
+        && draw.state.scissor.is_none()
+        && let [(target, false)] = writes.as_slice()
+        && d.frame.first_readback.is_none()
+        && d.frame
+            .predicted_readback
+            .as_ref()
+            .is_some_and(|s| s.target == *target)
+        && d.frame.core.damage.whole_change(target)
+        && !d
+            .frame
+            .readback_targets
+            .contains_key(&draw.target.image.id())
+        && !crate::text::on(env)
+    {
+        damage::full(&draw.target.image)
+    } else {
+        damage::bounds(env, d, &operation)
+    };
     let samples = damage::sampling::prepare(env, d, &operation, &reads);
     // Programmable streams already own these exact inputs; bounds have consumed
     // the neutral representation and backend execution only reads the streams.
