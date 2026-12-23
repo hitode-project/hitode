@@ -2850,6 +2850,33 @@ fn automatic_replacements_preserve_requested_logical_face_name() {
 
 // spec: DEV-FONT-4
 #[test]
+fn thin_requests_for_missing_windows_families_select_the_regular_substitute() {
+    let host = FixtureDirectory::new();
+    for weight in [100, 400] {
+        std::fs::write(
+            host.0.join(format!("weight-{weight}.ttf")),
+            weighted(SINGLE, weight),
+        )
+        .unwrap();
+    }
+    let mut text = Text::with_font_directories(std::slice::from_ref(&host.0));
+    let mut selected = |face: &str, weight| {
+        let request = FontRequest {
+            weight,
+            ..font(face)
+        };
+        text.metrics(&request).unwrap().weight
+    };
+    for face in ["Microsoft YaHei", "微软雅黑", "@SimHei", "ＭＳ ゴシック"] {
+        assert_eq!(selected(face, 100), 400, "{face}");
+    }
+    // Families the host has, and families Windows lacks, keep the request.
+    assert_eq!(selected("ADV Resource Fixture", 100), 100);
+    assert_eq!(selected("Absent Family", 100), 100);
+}
+
+// spec: DEV-FONT-4
+#[test]
 fn outline_metrics_name_the_family_enumeration_listed() {
     let mut text = Text::with_font_directories(&[]);
     text.add_file_resource(SINGLE, true).unwrap();

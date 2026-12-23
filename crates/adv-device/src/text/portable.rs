@@ -827,12 +827,15 @@ impl Backend {
             .filter(|_| request.default.is_none());
         let mut regular;
         let request = if request.default.is_none()
-            && matches!(name.as_str(), "simhei" | "黑体")
-            && exact.is_empty()
             && normalized_weight(request) < 400
+            && exact.is_empty()
+            && WINDOWS_FAMILIES
+                .iter()
+                .any(|family| family.names().any(|known| normalized_name(known) == name))
         {
-            // SimHei has one regular face. A thin LOGFONT request still
-            // selects that face, so its substitute should do the same.
+            // The standard families have no face lighter than regular: GDI
+            // lists the light ones as families of their own. A thin LOGFONT
+            // request still selects regular, so a substitute does the same.
             regular = request.clone();
             regular.weight = 400;
             &regular

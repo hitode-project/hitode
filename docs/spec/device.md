@@ -264,7 +264,7 @@ Replacement caches stay below observable API entry points and drop on any change
 Outline metrics MUST name the family as enumeration does, except for the aliases Windows registers as font substitutes, which report the real family.
 A catalog substitute missing the requested CJK charset’s sample glyph MUST lose its catalog priority in both selection and enumeration.
 When generic fallbacks tie for that request, a face mapping the sample glyph MUST take precedence over one that lacks it.
-An automatic substitute for SimHei MUST use regular weight for lighter requests.
+An automatic substitute for a standard Windows family MUST use regular weight for lighter requests.
 **Verification**: Test
 
 ### DEV-FONT-5 Full family enumeration
