@@ -155,6 +155,8 @@
   // The row of covers runs along the whole window, below every cover alike.
   const shelved = $derived(large.current && shelfHeight(stage.width, stage.height) > 0);
   let shelfWidth = $state(0);
+  /** The game whose whole introduction is open. */
+  let reading = $state("");
   const light = $derived<Light | null>(
     large.current && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
       ? { stage, box, colors: palette.glow(dark), image: painted.image }
@@ -275,7 +277,7 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)}
+<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
   style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--duration={washDuration + "ms"}>
@@ -346,7 +348,7 @@
           >
         {/key}
       </button>
-      {#if intro}{#key game.id}<Introduction {intro} />{/key}{/if}
+      {#if intro}{#key game.id}<Introduction {intro} ontoggle={(open) => (reading = open ? game.id : "")} />{/key}{/if}
       <div bind:this={actions}>
         <GameActions {game} variant="immersive">
           <button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}>
@@ -708,6 +710,11 @@
   .dark .strip {
     background: linear-gradient(transparent, #0003);
   }
+  /* WebKit before 18.2 does not know scrollbar-width. */
+  .strip::-webkit-scrollbar,
+  .copy::-webkit-scrollbar {
+    display: none;
+  }
   .strip button {
     flex: none;
     height: 62%;
@@ -799,6 +806,9 @@
     text-wrap: balance;
     font-size: clamp(32px, min(4.2vw, 7.6vh), 84px);
   }
+  /* The whole story grows up over the cover, which steps back meanwhile. */
+  .upright .art { transition: opacity var(--motion-panel) var(--ease-glide); }
+  .upright.reading .art { opacity: .1; }
   .upright strong {
     line-clamp: 2;
     -webkit-line-clamp: 2;

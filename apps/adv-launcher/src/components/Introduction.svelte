@@ -3,7 +3,7 @@
   import { SOURCES, type Intro } from "../lib/metadata";
 
   // The story of the game on the main screen: a few lines, and all of it on request.
-  let { intro }: { intro: Intro } = $props();
+  let { intro, ontoggle }: { intro: Intro; ontoggle?: (open: boolean) => void } = $props();
 
   let open = $state(false);
   let text = $state<HTMLElement>();
@@ -11,16 +11,19 @@
   /** Whether the short form hides anything. */
   const long = $derived(height > 0 && !!text && text.scrollHeight > text.clientHeight + 2);
   let more = $state(false);
+  let top = $state(0);
+  /** How much text is still below. The fade at the edge is as deep, at most. */
+  const rest = $derived(height > 0 && text ? Math.max(0, text.scrollHeight - text.clientHeight - top) : 0);
   $effect(() => {
     if (!open) more = long;
   });
 </script>
 
 <div class="intro" class:open>
-  <p class:more lang={intro.lang} bind:this={text} bind:clientHeight={height}>{intro.text}</p>
+  <p style:--rest="{rest}px" lang={intro.lang} bind:this={text} bind:clientHeight={height} onscroll={() => (top = text?.scrollTop ?? 0)}>{intro.text}</p>
   <div class="foot">
     {#if more || open}
-      <button data-unfold aria-expanded={open} onclick={() => { open = !open; if (!open) text?.scrollTo({ top: 0 }); }}>
+      <button data-unfold aria-expanded={open} onclick={() => { open = !open; if (!open) text?.scrollTo({ top: 0 }); ontoggle?.(open); }}>
         {open ? t("收起") : t("展开全文")}
       </button>
     {/if}
@@ -52,16 +55,19 @@
     max-height: calc(3 * var(--line-height));
     overflow: hidden;
     text-wrap: pretty;
-    scrollbar-width: thin;
+    /* No scrollbar: it would come up while the text unfolds and leave again,
+       and push the lines about where it takes room. The fade tells of more. */
+    scrollbar-width: none;
+    mask-image: linear-gradient(#000 calc(100% - min(var(--rest), 1.8 * var(--line-height))), transparent);
     transition: max-height var(--motion-panel) var(--ease-glide);
   }
-  .more { mask-image: linear-gradient(#000 calc(100% - 1.8 * var(--line-height)), transparent); }
+  p::-webkit-scrollbar { display: none; }
   .open p {
     max-height: 38vh;
     /* Paragraphs only here: a gap would waste one of the few lines. */
     white-space: pre-line;
     overflow: auto;
-    mask-image: none;
+    overscroll-behavior: contain;
     user-select: text;
   }
   .foot {
