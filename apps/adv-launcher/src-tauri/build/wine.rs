@@ -3,7 +3,6 @@ use lzma_rust2::{XzOptions, XzWriter};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
-    io::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -28,7 +27,7 @@ fn stage_asset(source: &Path, asset: &Path) {
 
 /// Writes the solid archive of `contents`. Compression takes minutes and this
 /// script reruns with every commit, so an archive of the same files stays.
-fn compress(contents: &[Vec<u8>], id: &str, archive: &Path) {
+fn compress(contents: &[PathBuf], id: &str, archive: &Path) {
     let record = archive.with_extension("id");
     if archive.is_file() && std::fs::read_to_string(&record).is_ok_and(|saved| saved == id) {
         return;
@@ -40,8 +39,8 @@ fn compress(contents: &[Vec<u8>], id: &str, archive: &Path) {
     options.lzma_options.depth_limit = 512;
     let file = std::fs::File::create(archive).unwrap();
     let mut compressed = XzWriter::new(file, options).unwrap();
-    for bytes in contents {
-        compressed.write_all(bytes).unwrap();
+    for path in contents {
+        std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut compressed).unwrap();
     }
     compressed.finish().unwrap();
     std::fs::write(record, id).unwrap();
@@ -96,7 +95,7 @@ pub fn bundle() {
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(&bytes);
             writeln!(generated, "({name:?}, Some({})),", bytes.len()).unwrap();
-            contents.push(bytes);
+            contents.push(path.clone());
         }
         let id = format!("{:x}", hash.finalize());
         // Without an asset directory, as when Tauri compiles before it invokes
