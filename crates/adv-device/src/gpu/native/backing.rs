@@ -28,11 +28,9 @@
 //!
 //! A depth buffer starts without memory. A pass whose plan stores depth
 //! ([`super::pass::Pass::depth`] or `stencil` with `Store::Store`) gives it a
-//! real allocation first; until then, and again after a frame in which no
-//! pass stored it, it is transient (`Usage::TRANSIENT`: memoryless on Apple,
-//! lazily allocated on Vulkan) and the real allocation is freed. A pass that
-//! loads depth always follows one that stored it, so transient memory is
-//! never loaded.
+//! real allocation first. After discard, a real allocation can be reused
+//! until it has been idle for 120 frames, including frames that never bind
+//! it. Stored contents stay live until consumed or explicitly discarded.
 
 /// Shared by the images of one swap buffer.
 pub(crate) struct Swap {
@@ -80,10 +78,11 @@ pub(super) struct DepthBacking {
     kept: bool,
     needed: bool,
     idle: u32,
+    pub(super) tracked: bool,
 }
 /// Frames that keep an unneeded real depth image. A driver takes milliseconds
 /// to allocate one, so a target whose use alternates keeps its image.
-const DEPTH_IDLE_FRAMES: u32 = 120;
+pub(super) const DEPTH_IDLE_FRAMES: u32 = 120;
 
 use super::resources::Storage;
 use super::{Depth, Image};
@@ -333,8 +332,8 @@ impl DepthBacking {
         Ok(self.image.as_ref().unwrap().clone())
     }
 
-    /// Ends a frame that attached the image.
-    pub fn end_frame(&mut self) {
+    /// Keep aging unneeded allocations even after the last attachment.
+    pub fn end_frame(&mut self) -> bool {
         self.idle = if self.needed { 0 } else { self.idle + 1 };
         if self.idle >= DEPTH_IDLE_FRAMES
             && self
@@ -348,6 +347,12 @@ impl DepthBacking {
         self.kept = self.stored;
         self.stored = false;
         self.needed = false;
+        self.tracked = !self.kept
+            && self
+                .image
+                .as_ref()
+                .is_some_and(|image| !image.desc().usage.contains(Usage::TRANSIENT));
+        self.tracked
     }
 
     /// The contents end; the image stays for the frames after.

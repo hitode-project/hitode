@@ -125,7 +125,7 @@ struct State {
     expansion: super::expand::Ring,
     uniforms: Vec<super::UniformWindow>,
     timestamp_pipeline: Option<adv_gpu::ComputePipeline>,
-    depths: Vec<Depth>,
+    depths: Vec<std::sync::Weak<backing::DepthBuffer>>,
     run: Run,
     chunks: VecDeque<Chunk>,
     cursor: (usize, usize),
@@ -747,7 +747,7 @@ impl State {
                     extent(rect),
                 );
             }
-            Command::DiscardDepth(depth) => depth.0.owner.lock().unwrap().discard(),
+            Command::DiscardDepth(depth) => self.track_depth(&depth).discard(),
             Command::Readback {
                 image,
                 regions,
@@ -987,10 +987,23 @@ impl State {
             .write_timestamp(&slot.set, slot.index, &pipeline)
     }
 
-    fn end_frame(&mut self) {
-        for depth in self.depths.drain(..) {
-            depth.0.owner.lock().unwrap().end_frame();
+    fn track_depth<'a>(
+        &mut self,
+        depth: &'a Depth,
+    ) -> std::sync::MutexGuard<'a, backing::DepthBacking> {
+        let mut backing = depth.0.owner.lock().unwrap();
+        if !backing.tracked {
+            self.depths.push(Arc::downgrade(&depth.0));
+            backing.tracked = true;
         }
+        backing
+    }
+    fn end_frame(&mut self) {
+        self.depths.retain(|depth| {
+            depth
+                .upgrade()
+                .is_some_and(|depth| depth.owner.lock().unwrap().end_frame())
+        });
     }
     fn submit(&mut self, image: Option<&mut adv_gpu::PresentImage>) -> adv_gpu::Result<Token> {
         let encoder = self
@@ -1026,18 +1039,7 @@ impl State {
         let depth_image = depth
             .as_ref()
             .map(|depth| {
-                if !self
-                    .depths
-                    .iter()
-                    .any(|other| Arc::ptr_eq(&other.0, &depth.0))
-                {
-                    self.depths.push(depth.clone());
-                }
-                depth
-                    .0
-                    .owner
-                    .lock()
-                    .unwrap()
+                self.track_depth(depth)
                     .attachment(depth, self.queue.device(), &run.passes)
             })
             .transpose()?;
@@ -2187,10 +2189,20 @@ struct Color {rgba:vec4<f32>}
             Some((Load::Clear(1.), Store::Store))
         );
         h.producer.push(clear_depth());
-        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(Command::DiscardDepth(depth.clone()));
         h.producer.push(present(&image, whole(&image), 3));
         h.drain();
         assert!(!h.state.passes[2].transient);
+        assert_eq!(h.state.depths.len(), 1);
+        for _ in 0..backing::DEPTH_IDLE_FRAMES {
+            h.state.end_frame();
+        }
+        assert!(h.state.depths.is_empty());
+        h.producer.push(clear_depth());
+        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(present(&image, whole(&image), 4));
+        h.drain();
+        assert!(h.state.passes[3].transient);
         assert_eq!(
             h.state.passes[2].depth,
             Some((Load::Clear(1.), Store::DontCare))
