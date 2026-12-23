@@ -544,3 +544,19 @@ fn the_storage_page_knows_which_saves_stay_here() {
     phone.play(&[("1.sav", b"phone 1")]).unwrap();
     assert_eq!(view().trouble, None);
 }
+
+// spec: HOST-NET-10
+#[test]
+fn turning_syncing_on_sends_what_was_saved_while_it_was_off() {
+    let phone = Phone::new("turned-on");
+    phone.play(&[("1.sav", b"phone 1")]).unwrap();
+    fs::write(phone.folder.join("SaveData/2.sav"), b"while off").unwrap();
+    assert_eq!(phone.trouble(), None);
+
+    // The mark stays if the launcher ends before the saves have arrived.
+    begin(&phone.home, &phone.copy, std::slice::from_ref(&phone.game)).unwrap();
+    assert_eq!(phone.trouble().as_deref(), Some(PENDING));
+    phone.run(&phone.store(), When::Ended).unwrap();
+    assert_eq!(phone.trouble(), None);
+    assert_eq!(phone.there("2.sav").as_deref(), Some(&b"while off"[..]));
+}

@@ -203,6 +203,7 @@ class Network {
     const game = preview && this.games.find((item) => item.id === id);
     if (game) game.saves.sync = on;
     await this.loadGames();
+    if (on) await this.sendSaves(id);
   }
 
   async sendSaves(id: string): Promise<void> {

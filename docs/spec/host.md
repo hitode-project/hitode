@@ -448,7 +448,7 @@ Restoring a snapshot replaces files as a whole, which makes them local (HOST-NET
 **Applies to**: Launcher
 **Verification**: Test
 
-This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last. A file with other times but the same bytes did not change. A server that does not answer never holds up a start. The launcher sends unsent saves when it starts, on request, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
+This is for a PC that plays the original game in the same folder. Each side is compared with the files that both sides had last. A file with other times but the same bytes did not change. A server that does not answer never holds up a start. The launcher sends unsent saves when it starts, on request, when syncing is turned on, or at the next start or end of the game. While both sides differ, nothing is written. The set in use when syncing begins belongs to the server. Other sets and temporary sets are not synced.
 
 ### HOST-NET-11 What reaches the server
 

@@ -889,6 +889,22 @@ pub async fn network_send_saves(app: AppHandle, id: String) -> Reply<()> {
     .await
 }
 
+/// Marks a copy's saves unsent, as they can have changed while syncing was off.
+/// From now on the server holds the set in use.
+fn begin(home: &Home, copy: &str, library: &[LibraryGame]) -> Reply<()> {
+    for game in games_in(home, copy, library) {
+        let mut state = state(home, copy, &game.id)?;
+        let active = save_sets::active_set_id(&home.0, &game.id);
+        if state.set_id != active.unwrap_or_default() {
+            state = State::default();
+        }
+        state.trouble = Some(PENDING.into());
+        save_state(home, copy, &game.id, &state)?;
+    }
+    Ok(())
+}
+
+/// The caller sends the saves next ([`network_send_saves`]).
 #[tauri::command]
 pub async fn network_sync_saves(app: AppHandle, id: String, on: bool) -> Reply<()> {
     let files = app.state::<Activity>().acquire()?;
@@ -902,14 +918,7 @@ pub async fn network_sync_saves(app: AppHandle, id: String, on: bool) -> Reply<(
         if !on {
             return Ok(());
         }
-        // From now on the server holds the set in use.
-        for game in games_in(&home, &id, &library(&app)) {
-            let active = save_sets::active_set_id(&home.0, &game.id);
-            if state(&home, &id, &game.id)?.set_id != active.unwrap_or_default() {
-                save_state(&home, &id, &game.id, &State::default())?;
-            }
-        }
-        Ok(())
+        begin(&home, &id, &library(&app))
     })
     .await
 }
