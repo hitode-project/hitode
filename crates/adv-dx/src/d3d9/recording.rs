@@ -134,6 +134,7 @@ pub(super) struct Recording {
     pub(super) rotate: bool,
     held_uploads: Vec<(Id, Option<u32>)>,
     binding_cache: Option<key::Bindings>,
+    placement: std::cell::RefCell<crate::shader::sm::Scratch>,
     pub(super) active: Option<u64>,
     nonblocking: bool,
     next: u64,

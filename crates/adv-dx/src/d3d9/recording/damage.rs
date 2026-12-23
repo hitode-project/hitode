@@ -32,15 +32,36 @@ pub(in crate::d3d9) fn bounds(env: &Env<'_>, device: &Device, operation: &Operat
     }
 }
 fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> {
-    use crate::shader::sm::NoTextures;
+    use crate::shader::sm::{Inputs, PLACED};
     if d.programmable
         .as_ref()
         .is_some_and(|p| p.instance_count != 1 || p.streams.iter().any(|s| s.instance))
     {
         return None;
     }
-    let mut positions = [[0.; 4]; 64];
-    let count;
+    // A readback consumes the bounds even when execution covers the whole
+    // target. Stream the positions directly into the screen-space bounds.
+    let limit = if device
+        .frame
+        .readback_targets
+        .contains_key(&d.target.image.id())
+    {
+        256
+    } else {
+        64
+    };
+    let mut bounds = Bounds::default();
+    let mut include = |p: [f32; 4]| {
+        if p.iter().any(|x| !x.is_finite()) || p[3] <= 0. {
+            return None;
+        }
+        let screen = screen(p, d.state.viewport);
+        if !screen.into_iter().all(f32::is_finite) {
+            return None;
+        }
+        bounds.add(screen);
+        Some(())
+    };
     let point = d.programmable.as_ref().filter(|p| p.parameters[2][3] != 0);
     let point_size = |value: f32| -> Option<f32> {
         let p = point?;
@@ -57,13 +78,12 @@ fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> 
     if let Some(fixed) = &d.fixed_vertex {
         let p = d.programmable.as_ref()?;
         let length = p.indices.as_ref().map_or(fixed.count as usize, |i| i.len());
-        if length > 64 {
+        if length > limit {
             return None;
         }
-        count = length;
-        for (n, position) in positions[..count].iter_mut().enumerate() {
+        for n in 0..length {
             let (clip, eye) = fixed_position(d, n)?;
-            *position = clip;
+            include(clip)?;
             if let Some([a, b, c]) = fixed.point_scale {
                 let [x, y, z] = eye;
                 let distance = (x * x + y * y + z * z).sqrt();
@@ -73,55 +93,50 @@ fn draw_bounds(env: &Env<'_>, device: &Device, d: &fixed::Draw) -> Option<Rect> 
             }
         }
     } else if !d.vertices.is_empty() {
-        if d.vertices.len() > 64 {
+        if d.vertices.len() > limit {
             return None;
         }
-        count = d.vertices.len();
-        for (out, v) in positions.iter_mut().zip(d.vertices.iter()) {
-            *out = v.position;
+        for v in d.vertices.iter() {
+            include(v.position)?;
         }
     } else {
         let p = d.programmable.as_ref()?;
-        if p.vertex_count > 64 {
+        let count = p.vertex_count as usize;
+        if count > limit {
             return None;
         }
-        count = p.vertex_count as usize;
         if p.parameters[15][0] != 0 {
             for n in 0..p.vertex_count {
                 let input = vertex_input(p, n)?;
-                positions[n as usize] =
-                    crate::fixed::tnl::pretransformed(input.v[0], d.state.viewport)?;
+                include(crate::fixed::tnl::pretransformed(
+                    input.v[0],
+                    d.state.viewport,
+                )?)?;
             }
         } else {
             let shader = shaders::bound(env, device.hot.borrow().shaders.vertex?)?;
             let translation = shader.translation.as_ref().ok()?;
             let program = shader.parsed.program()?;
-            let mut scratch = crate::shader::sm::Scratch::default();
-            for n in 0..p.vertex_count {
-                let input = vertex_input(p, n)?;
-                let output = program
-                    .place_in(&input, &p.vertex_constants, &mut NoTextures, &mut scratch)
+            let mut scratch = device.frame.placement.borrow_mut();
+            let mask = program.placement_inputs();
+            let mut inputs: [Inputs; PLACED] = Default::default();
+            for first in (0..count).step_by(PLACED) {
+                let inputs = &mut inputs[..(count - first).min(PLACED)];
+                read_inputs(&p.streams, first, mask, inputs)?;
+                let placed = program
+                    .place_all(inputs, &p.vertex_constants, &mut scratch)
                     .ok()?;
-                if point.is_some() && translation.writes_point_size {
-                    margin = margin.max(1. + point_size(output.point_size)? * 0.5);
+                for placed in &placed[..inputs.len()] {
+                    if point.is_some() && translation.writes_point_size {
+                        margin = margin.max(1. + point_size(placed.point_size)? * 0.5);
+                    }
+                    let mut position = placed.position;
+                    position[0] += position[3] / d.state.viewport.width;
+                    position[1] -= position[3] / d.state.viewport.height;
+                    include(position)?;
                 }
-                let mut position = output.position;
-                position[0] += position[3] / d.state.viewport.width;
-                position[1] -= position[3] / d.state.viewport.height;
-                positions[n as usize] = position;
             }
         }
-    }
-    let mut bounds = Bounds::default();
-    for &p in &positions[..count] {
-        if p.iter().any(|x| !x.is_finite()) || p[3] <= 0. {
-            return None;
-        }
-        let screen = screen(p, d.state.viewport);
-        if !screen.into_iter().all(f32::is_finite) {
-            return None;
-        }
-        bounds.add(screen);
     }
     margin.is_finite().then(|| bounds.rectangle(d, margin))
 }
@@ -211,18 +226,40 @@ pub(in crate::d3d9) fn stream_input(
     n: u32,
 ) -> Option<crate::shader::sm::Inputs> {
     let mut input = crate::shader::sm::Inputs::default();
+    read_inputs(
+        streams,
+        n as usize,
+        u32::MAX,
+        std::slice::from_mut(&mut input),
+    )?;
+    Some(input)
+}
+
+// The selected attributes overwrite the same registers on every batch.
+// Untouched registers keep their initial values for the whole draw.
+fn read_inputs(
+    streams: &[adv_device::gpu::VertexStream],
+    first: usize,
+    mask: u32,
+    inputs: &mut [crate::shader::sm::Inputs],
+) -> Option<()> {
     for stream in streams {
         for a in &stream.attributes {
+            if mask & 1u32.checked_shl(a.location)? == 0 {
+                continue;
+            }
+            let location = a.location as usize;
+            let stride = stream.stride as usize;
+            let offset = a.offset as usize;
+            let read =
+                |n, bytes: &mut [u8]| stream.bytes.read_vertex(first + n, stride, offset, bytes);
             if a.format == AttributeFormat::Bgra8Unorm {
-                let mut bytes = [0; 4];
-                stream.bytes.read_vertex(
-                    n as usize,
-                    stream.stride as usize,
-                    a.offset as usize,
-                    &mut bytes,
-                )?;
-                input.v[a.location as usize] =
-                    [bytes[2], bytes[1], bytes[0], bytes[3]].map(|v| f32::from(v) / 255.);
+                for (n, input) in inputs.iter_mut().enumerate() {
+                    let mut bytes = [0; 4];
+                    read(n, &mut bytes)?;
+                    *input.v.get_mut(location)? =
+                        [bytes[2], bytes[1], bytes[0], bytes[3]].map(|v| f32::from(v) / 255.);
+                }
                 continue;
             }
             if !matches!(
@@ -234,20 +271,13 @@ pub(in crate::d3d9) fn stream_input(
             ) {
                 return None;
             }
-            let mut v = [0., 0., 0., 1.];
-            let mut attribute = [0; 16];
-            let bytes = &mut attribute[..a.format.size() as usize];
-            stream.bytes.read_vertex(
-                n as usize,
-                stream.stride as usize,
-                a.offset as usize,
-                bytes,
-            )?;
-            for (component, bytes) in bytes.as_chunks::<4>().0.iter().enumerate() {
-                v[component] = f32::from_le_bytes(*bytes);
+            let size = a.format.size() as usize;
+            for (n, input) in inputs.iter_mut().enumerate() {
+                let v = input.v.get_mut(location)?;
+                *v = [0., 0., 0., 1.];
+                read(n, &mut bytemuck::bytes_of_mut(v)[..size])?;
             }
-            *input.v.get_mut(a.location as usize)? = v;
         }
     }
-    Some(input)
+    Some(())
 }
