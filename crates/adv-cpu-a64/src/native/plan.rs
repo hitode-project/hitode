@@ -446,6 +446,8 @@ impl WakeEstimate {
     }
 }
 
+/// A block runs to its latch before honoring a recall. Bound the rows by
+/// retirement even when the previous sample took a cheap branch.
 pub(super) fn rows_per_slice(retired: u64) -> u32 {
     (u64::from(COMPUTATION_SLICE) / retired).max(1) as u32
 }

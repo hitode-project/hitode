@@ -379,11 +379,7 @@ impl Emitter<'_> {
                 str(X, T, RT, entries),
             ]);
         }
-        if !self.resident && self.func.head_exit == Some(batch.loop_.head) {
-            // Split jobs and deferred recalls still stop at their scalar edge.
-            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
-            self.asm.cbz(W, true, T, scalar);
-        }
+        let bounded = !self.resident && self.func.head_exit == Some(batch.loop_.head);
         if prefix != 0 {
             self.imm(T, prefix);
             self.asm.emit(sub(X, X3, COUNT, T, Lsl, 0));
@@ -393,6 +389,15 @@ impl Emitter<'_> {
         self.asm.tbz(true, X3, 63, scalar);
         self.batch_div(X3, X3, charge + u64::from(lanes) * prefix);
         self.batch_trip(batch.loop_.trip, lanes, scalar);
+        if bounded {
+            // Leave the final iteration to the scalar latch, which publishes
+            // canonical state on a split boundary or deferred recall. Zero
+            // denotes a whole job and wraps to the largest unsigned bound.
+            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+            self.asm.emit(sub_imm(W, T, T, 1, false));
+            self.batch_div(T, T, u64::from(lanes));
+            self.batch_min(T);
+        }
         self.batch_minimum(price, scalar);
 
         for &addr in &batch.alignments {
@@ -516,6 +521,9 @@ impl Emitter<'_> {
             batch.plan.body.lower_epilogue(&mut emitter);
             bail = emitter.bail;
         }
+        if bounded {
+            self.advance_head_exit(lanes);
+        }
         let epilogue = self.words_since(epilogue_start);
         let is_float = batch.plan.body.is_float();
         if is_float {
@@ -580,6 +588,9 @@ impl Emitter<'_> {
             }
             self.imm(T, charge);
             self.asm.emit(mul(X, X5, X3, T));
+            if bounded {
+                self.advance_head_exit(lanes);
+            }
             self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
             self.asm.b(scalar);
         }
@@ -618,6 +629,16 @@ impl Emitter<'_> {
                 classes,
             }),
         )
+    }
+
+    /// X3 counts only committed strips, including on a mid-batch bail.
+    fn advance_head_exit(&mut self, lanes: u32) {
+        let whole = self.asm.label();
+        self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.cbz(W, false, T, whole);
+        self.asm.emit(sub(W, T, T, X3, Lsl, lanes.trailing_zeros()));
+        self.asm.emit(super::str(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.bind(whole);
     }
 
     fn batch_minimum(&mut self, price: Option<Label>, scalar: Label) {

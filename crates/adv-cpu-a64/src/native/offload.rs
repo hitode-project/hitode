@@ -412,6 +412,7 @@ fn execute(
         capture: &scratch.capture,
     };
     let countdown = runtime.countdown;
+    let planned_head_exit = runtime.head_exit != 0;
     runtime.cpu = cpu;
     runtime.window = entry.window;
     runtime.shadow = entry.alias;
@@ -488,6 +489,8 @@ fn execute(
         // owner dispatches.
         exit = if recovery.recalled != 0 {
             Exit::Recall
+        } else if planned_head_exit && runtime.head_exit == 0 {
+            Exit::Dispatch
         } else {
             speculation.failures += 1;
             speculation.replays += 1;
@@ -556,8 +559,8 @@ struct Drained {
     execution: Duration,
     sticky: u32,
     blocks: u32,
-    /// From split setup to drain entry, recorded only if it claimed a block.
-    claimed_after: Duration,
+    /// From split setup to drain entry, even for a helper that arrived late.
+    woke_after: Duration,
     /// The last block's completion and its thread.
     last: Option<LastBlock>,
     mmx: MmxJoin,
@@ -789,7 +792,10 @@ impl Blocks {
     fn drain(&self, runtime: &mut Runtime, scratch: &mut ExecuteScratch) -> Drained {
         let started = Instant::now();
         let thread = self.threads.fetch_add(1, Ordering::Relaxed);
-        let mut out = Drained::default();
+        let mut out = Drained {
+            woke_after: started - self.submitted,
+            ..Drained::default()
+        };
         // A block ignores recalls; a request only ends further claims.
         let quiet = Signals {
             recall: self.signals.recall.clone(),
@@ -803,9 +809,6 @@ impl Blocks {
             let index = self.next.fetch_add(1, Ordering::AcqRel);
             if index >= self.count {
                 break;
-            }
-            if out.blocks == 0 {
-                out.claimed_after = started - self.submitted;
             }
             out.blocks += 1;
             self.run_block(index, thread, runtime, scratch, &quiet, &mut out);
@@ -1003,7 +1006,6 @@ struct WorkerSlot {
 struct Pool {
     workers: Vec<WorkerSlot>,
     active: Arc<AtomicUsize>,
-    next: AtomicUsize,
     limit: usize,
 }
 
@@ -1100,7 +1102,6 @@ impl Pool {
         (started != 0).then_some(Self {
             workers,
             active,
-            next: AtomicUsize::new(0),
             limit: started,
         })
     }
@@ -1119,15 +1120,12 @@ impl Pool {
         {
             return false;
         }
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.limit;
         let idx = loop {
-            if let Some(idx) = (0..self.limit).find_map(|offset| {
-                let idx = (start + offset) % self.limit;
+            if let Some(idx) = (0..self.limit).find(|&idx| {
                 self.workers[idx]
                     .busy
                     .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
-                    .then_some(idx)
             }) {
                 break idx;
             }
@@ -1561,12 +1559,14 @@ impl<'a, U, R> Session<'a, U, R> {
         self.counts.wakes += submitted as u64;
         let mut wakes = [0u64; adv_cpu_core::PROCESSORS as usize];
         let mut claimed = 0usize;
+        let mut earliest = u64::MAX;
         for _ in 0..submitted {
             let drained = recv.recv().expect("block helper");
+            let ns = drained.woke_after.as_nanos() as u64;
             if drained.blocks == 0 {
                 self.counts.idle_wakes += 1;
+                earliest = earliest.min(ns);
             } else {
-                let ns = drained.claimed_after.as_nanos() as u64;
                 self.counts.claim_ns += ns;
                 if claimed < wakes.len() {
                     wakes[claimed] = ns;
@@ -1581,6 +1581,10 @@ impl<'a, U, R> Session<'a, U, R> {
             let wakes = &mut wakes[..claimed];
             wakes.sort_unstable();
             self.wake_estimate.record(wakes[claimed / 2]);
+        } else if !blocks.stop.load(Ordering::Acquire) {
+            // If even the first helper missed every block, ignoring that
+            // observation would keep offering the same unprofitable split.
+            self.wake_estimate.record(earliest);
         }
         self.counts.blocks += u64::from(total.blocks);
         let execution = total.execution;
@@ -3617,6 +3621,37 @@ mod tests {
         );
         assert_eq!(retired, u64::from(N) * 8);
         assert_eq!(executor.memory().read(DST, len).unwrap(), expected);
+        // The head can still run vector strips before its scalar exit.
+        // Check tails on either side of a strip and the first untouched word.
+        for size in [255u32, 256, 257] {
+            reset(executor.memory_mut());
+            let mut blocks = stopped_blocks(&executor, &native, &start, 1);
+            blocks.size = size;
+            let mut runtime = Runtime::new(std::ptr::null_mut(), blocks.entry.window);
+            let mut drained = Drained::default();
+            blocks.run_block(
+                0,
+                0,
+                &mut runtime,
+                &mut ExecuteScratch::default(),
+                &blocks.signals,
+                &mut drained,
+            );
+            let (prefix, _) = blocks.finish(1, drained);
+            assert_eq!(prefix.retired, u64::from(size) * 8);
+            assert_eq!(prefix.context.unwrap().cpu().regs[1], N - size);
+            let end = size as usize * 4;
+            assert_eq!(executor.memory().read(DST, end).unwrap(), &expected[..end]);
+            assert_eq!(
+                executor.memory().read(DST + size * 4, 4).unwrap(),
+                &dst[end..end + 4]
+            );
+            assert!(
+                (1..=3).contains(&runtime.vector_regions),
+                "{}",
+                runtime.vector_regions
+            );
+        }
     }
 
     // spec: A64-OPT-1 A64-OPT-6

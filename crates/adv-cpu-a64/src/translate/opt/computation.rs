@@ -1621,9 +1621,7 @@ impl Builder<'_> {
             {
                 self.add(a.base, self.one)
             }
-            (Test::Zero(a), Cond::ns, true) | (Test::Zero(a), Cond::s, false)
-                if self.rows.is_some() =>
-            {
+            (Test::Zero(a), Cond::ns, true) | (Test::Zero(a), Cond::s, false) => {
                 let [(induction, scale)] = *a.terms.as_slice() else {
                     return None;
                 };
@@ -3972,5 +3970,36 @@ pub(crate) mod tests {
         let ranges = proof.evaluate(&cpu, &mut scratch, read).unwrap();
         assert!(ranges.contains(&range(INPUT, 0x200 + 16, false)));
         assert!(ranges.contains(&range(OUTPUT, 0x200 + 16, true)));
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn sign_trip_head_loop_splits_outside_row_proofs() {
+        let proof = proved(|a| {
+            let mut loop_head = a.create_label();
+            a.set_label(&mut loop_head).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.xor(eax, 0x55aa_1234).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jns(loop_head).unwrap();
+            a.int3().unwrap();
+        })
+        .expect("1D sign-trip head loop");
+        assert!(proof.splits());
+        let cpu = CpuState {
+            regs: [0, 7, 0, 0, FRAME, 0, INPUT, OUTPUT],
+            ..CpuState::default()
+        };
+        let mut scratch = Evaluation::default();
+        let ranges = proof.evaluate(&cpu, &mut scratch, |_| None).unwrap();
+        assert!(ranges.contains(&range(INPUT, 8 * 4, false)));
+        assert!(ranges.contains(&range(OUTPUT, 8 * 4, true)));
+        let plan = proof
+            .plan(&cpu, &mut scratch, |_| None)
+            .expect("split plan");
+        assert_eq!(plan.iterations, 8);
     }
 }
