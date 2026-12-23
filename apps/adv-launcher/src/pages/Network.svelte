@@ -144,6 +144,7 @@
 <Subpage {title}>
   {#if problem && view !== "form"}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if view === "servers"}
+    <p class="sub">{t("流式读取，存档仅保存在本机")}</p>
     {#each network.servers as item (item.id)}
       <div class="row">
         <button class="open" onclick={() => enter(item)}>

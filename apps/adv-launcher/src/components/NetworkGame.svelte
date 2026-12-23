@@ -44,8 +44,8 @@
       <p role="status">{t("正在下载 {0} / {1}", storageSize(progress.bytes), storageSize(progress.total))}</p>
       <button class="secondary" onclick={() => network.cancel()}>{t("暂停")}</button>
     {:else}
-      <p class="sub">{game.offline ? t("已全部下载，可以离线玩")
-        : t(game.kept ? "下载还没有完成：{0} / {1}" : "已下载 {0} / {1}", storageSize(game.cached), storageSize(game.total))}</p>
+      <p class="sub">{game.offline ? t("已全部下载，可离线游玩")
+        : t(game.kept ? "下载未完成：{0} / {1}" : "已下载 {0} / {1}", storageSize(game.cached), storageSize(game.total))}</p>
       <div class="acts">
         {#if !game.offline}
           <button class="secondary" disabled={busy || !game.server} onclick={download}>
@@ -53,6 +53,7 @@
           </button>
         {/if}
         <button class="quiet" disabled={busy || !game.server || (game.cached === 0 && !game.kept)} onclick={() => void run(() => network.free(id))}>{t("释放空间")}</button>
+        <span class="sub">{t("不影响存档")}</span>
       </div>
     {/if}
   </section>
@@ -66,5 +67,5 @@
   .sub { font-size: 12.5px; color: var(--fg3); }
   .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
   .path { overflow-wrap: anywhere; }
-  .acts { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+  .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
 </style>
