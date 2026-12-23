@@ -70,21 +70,52 @@ impl SampleOutput {
                 *word = (*word as f32).to_bits();
             }
         }
+        // Adreno's filter precision: BC1 and BC3 colors interpolate within two codes,
+        // sRGB decodes within half an encoded code, and gradients round the
+        // level fraction to a quarter. Point sampling stays exact.
+        let srgb = cfg!(target_os = "android") && name.starts_with("srgb-decode");
+        let precision = if !cfg!(target_os = "android") {
+            0.
+        } else if name.starts_with("bc1-") || name.starts_with("bc3-") {
+            2.1 / 255.
+        } else if (name.contains("mip-linear") || name.contains("aniso"))
+            && !name.contains("single-level")
+        {
+            5. / 255.
+        } else {
+            0.
+        };
+        let tolerance = tolerance.max(precision);
         let pixels = self.draw(r, parameters, warp.len());
         for (x, (actual, warp)) in pixels.iter().zip(&warp).enumerate() {
             for (channel, (&value, &reference)) in actual.iter().zip(warp).enumerate() {
                 let bc_color = channel < 3
                     && (name.starts_with("bc3-")
                         || name == "bc1-3color-blue-red-transparent" && x % 4 == 2);
-                let tolerance = if bc_color { 1. / 255. } else { tolerance };
+                let tolerance = if bc_color {
+                    precision.max(1. / 255.)
+                } else {
+                    tolerance
+                };
                 let difference = (f32::from_bits(value) - f32::from_bits(reference)).abs();
+                let encoded = |bits: u32| {
+                    let v = f32::from_bits(bits);
+                    if v <= 0.0031308 {
+                        v * 12.92
+                    } else {
+                        1.055 * v.powf(1. / 2.4) - 0.055
+                    }
+                };
+                let srgb_code = srgb
+                    && channel < 3
+                    && (encoded(value) - encoded(reference)).abs() <= 0.5 / 255.;
                 let bc_code = bc_color
                     && ((f32::from_bits(value) * 255.).round()
                         - (f32::from_bits(reference) * 255.).round())
                     .abs()
                         <= 1.;
                 assert!(
-                    value == reference || difference <= tolerance || bc_code,
+                    value == reference || difference <= tolerance || bc_code || srgb_code,
                     "{name}[{x}][{channel}] is {value:08x}, hardware {:08x}, WARP {reference:08x}",
                     hardware[x][channel]
                 );

@@ -2283,12 +2283,13 @@ fn repeated_resizes_on_static_frame_preserve_canvas_pixels_and_avoid_double_upsc
             },
         )
         .unwrap();
-    while !display.upscaler_ready(&mut q) {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    display.service(&mut q).unwrap();
+    display.service_upscaler(&mut q);
     let reference_image = display.upscaled_copy(&mut q);
     let reference_upscaled = read(&d, &mut q, &reference_image);
+    // An output no encode wrote would be black, or hold stale memory.
+    assert!(display.totals().upscaled_runs > 0);
+    let drawn = |p: &[u8; 4]| p[..3] != [0; 3];
+    assert!(reference_upscaled.as_chunks::<4>().0.iter().any(drawn));
 
     // Repeatedly resize across downscaled, fractional, custom aspect and back while static.
     for (view, placement, upscaler) in [
@@ -2316,8 +2317,8 @@ fn repeated_resizes_on_static_frame_preserve_canvas_pixels_and_avoid_double_upsc
         cfg.placement = placement;
         cfg.upscaler = upscaler;
         display.settings(&mut q, cfg.clone()).unwrap();
-        while upscaler != Upscaler::Off && !display.upscaler_ready(&mut q) {
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        if upscaler != Upscaler::Off {
+            display.service_upscaler(&mut q);
         }
         display.service(&mut q).unwrap();
     }

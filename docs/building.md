@@ -247,6 +247,8 @@ Run `python3 tools/gpu_test.py host` for the Metal or Vulkan conformance suites.
 Run `python3 tools/gpu_test.py android --suite adv-dx:adv_dx generated_fixed_shader_matches_cpu_pixels_and_damage`
 for the fixed-function shader comparison on the selected Android device. Set
 `ANDROID_NDK_HOME` to the NDK and use `ANDROID_SERIAL` when selecting among devices.
+The tool copies the package's `tests/fixtures` to the device and names the copy in
+`ADV_TEST_FIXTURES` for tests that read fixture files.
 
 ## macOS release package
 
