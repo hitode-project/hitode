@@ -904,6 +904,12 @@ fn the_block_used_longest_ago_goes_first() {
     settled(|| lock(&store.shared.queue).queued.is_empty());
     store.set_limit(BLOCK).unwrap();
     assert!(file.has(0) && !file.has(20));
+    drop(store);
+    // Known without opening the store, and also when its manifest is damaged.
+    let held = || evictable(&f.dir.join("game"), &f.dir.join("manifest")).unwrap();
+    assert_eq!(held(), BLOCK);
+    std::fs::write(f.dir.join("manifest"), b"?").unwrap();
+    assert_eq!(held(), BLOCK);
 }
 
 // spec: HOST-NET-1
@@ -1026,4 +1032,134 @@ fn a_block_keeps_its_bytes_until_no_manifest_names_it() {
     std::fs::remove_dir(f.dir.join("manifest.tmp")).unwrap();
     store.set_limit(0).unwrap();
     assert_eq!(f.space("a.pak"), 0);
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_store_that_closes_after_a_large_read_keeps_to_the_limit() {
+    let f = Fixture::new("close-large");
+    f.put("a.pak", 1, pattern(4, 4 * MB));
+    let store = f.updated(BLOCK);
+    let file = store.of_path(&f.path("a.pak")).unwrap();
+    let hold = store.wait(&file, 0, file.size()).unwrap();
+    settled(|| lock(&store.shared.queue).queued.is_empty());
+    drop(hold);
+    drop(store);
+    assert!(f.space("a.pak") <= BLOCK, "{}", f.space("a.pak"));
+}
+
+// spec: HOST-NET-2
+#[test]
+fn a_small_file_that_could_not_be_opened_is_freed_later() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new("small-free");
+    f.put("a.dat", 1, pattern(2, 500));
+    let store = f.updated(u64::MAX);
+    f.read(&store, "a.dat", 0, 500);
+    store.shared.save().unwrap();
+    let file = store.of_path(&f.path("a.dat")).unwrap();
+    *lock(&file.file) = None;
+    let allow = |mode| std::fs::set_permissions(f.path("a.dat"), PermissionsExt::from_mode(mode));
+    allow(0o400).unwrap();
+    store.free().unwrap_err();
+    assert_eq!(store.evictable(), 4096);
+    allow(0o600).unwrap();
+    store.free().unwrap();
+    assert_eq!((store.evictable(), f.space("a.dat")), (0, 0));
+}
+
+// spec: HOST-NET-3
+#[test]
+fn a_file_edited_while_the_store_is_open_keeps_its_bytes() {
+    let f = Fixture::new("edited-open");
+    for name in ["evicted", "refreshed", "other"] {
+        f.put(name, 1, pattern(1, 100));
+    }
+    let store = f.updated(u64::MAX);
+    for name in ["evicted", "refreshed"] {
+        f.read(&store, name, 0, 100);
+        std::fs::write(f.path(name), vec![8; 100]).unwrap();
+    }
+    store.set_limit(0).unwrap();
+    assert_eq!(std::fs::read(f.path("evicted")).unwrap(), [8; 100]);
+    // The server still has the version that this device took.
+    store.update(&f.listing()).unwrap();
+    store.free().unwrap();
+    for name in ["evicted", "refreshed"] {
+        assert!(!is_remote(&f.path(name)));
+        assert_eq!(std::fs::read(f.path(name)).unwrap(), [8; 100]);
+    }
+}
+
+// spec: HOST-NET-9
+#[test]
+fn a_file_that_moved_without_the_store_still_comes_from_the_server() {
+    let f = Fixture::new("moved");
+    for name in ["a/1.dat", "a/2.dat", "b.dat"] {
+        f.put(name, 1, pattern(7, 123));
+    }
+    drop(f.updated(u64::MAX));
+    // As when the process ends between a rename and its record.
+    std::fs::rename(f.path("a"), f.path("c")).unwrap();
+    std::fs::rename(f.path("b.dat"), f.path("b.bak")).unwrap();
+    std::fs::write(f.path("b.dat"), b"mine").unwrap();
+    let store = f.updated(u64::MAX);
+    for name in ["c/1.dat", "c/2.dat", "b.bak"] {
+        assert_eq!(f.read(&store, name, 0, 123), pattern(7, 123), "{name}");
+    }
+    assert_eq!(std::fs::read(f.path("b.dat")).unwrap(), b"mine");
+    std::fs::rename(f.path("c/1.dat"), f.path("d.dat")).unwrap();
+    store.update(&f.listing()).unwrap();
+    assert_eq!(f.read(&store, "d.dat", 0, 123), pattern(7, 123));
+    assert!(!f.path("a/1.dat").exists());
+}
+
+// spec: HOST-NET-1
+#[test]
+fn the_save_templates_of_an_installer_are_here_before_a_session() {
+    let f = Fixture::new("template");
+    for name in [
+        "vn/Game_inst.xml",
+        "vn/Save/a.dat",
+        "save/b.dat",
+        "vn/c.dat",
+    ] {
+        f.put(name, 1, pattern(7, 100));
+    }
+    let store = f.updated(u64::MAX);
+    store.prepare(|_| true).unwrap();
+    let here = |name: &str| {
+        let file = store.of_path(&f.path(name)).unwrap();
+        file.complete(0..file.blocks())
+    };
+    assert!(here("vn/Game_inst.xml") && here("vn/Save/a.dat"));
+    assert!(!here("save/b.dat") && !here("vn/c.dat"));
+    // A second preparation asks and writes nothing.
+    let reads = f.server.reads.load(Ordering::SeqCst);
+    store.prepare(|_| unreachable!()).unwrap();
+    assert_eq!(f.server.reads.load(Ordering::SeqCst), reads);
+}
+
+// spec: HOST-NET-10
+#[test]
+fn held_files_stay_the_version_that_is_here() {
+    let f = Fixture::new("hold");
+    f.put("1.sav", 1, pattern(1, 100));
+    f.put("a.pak", 1, pattern(1, 100));
+    let store = f.updated(u64::MAX);
+    f.read(&store, "1.sav", 0, 100);
+    f.put("1.sav", 2, pattern(2, 100));
+    f.put("2.sav", 2, pattern(2, 100));
+    f.put("a.pak", 2, pattern(2, 100));
+    let held = |path: &str| path.ends_with(".sav");
+    store.update_except(&f.listing(), held).unwrap();
+    assert_eq!(f.read(&store, "1.sav", 0, 100), pattern(1, 100));
+    assert!(!f.path("2.sav").exists());
+    assert_eq!(f.read(&store, "a.pak", 0, 100), pattern(2, 100));
+
+    let file = store.of_path(&f.path("1.sav")).unwrap();
+    store.adopt(std::slice::from_ref(&file)).unwrap();
+    assert!(!is_remote(&f.path("1.sav")));
+    assert_eq!(std::fs::read(f.path("1.sav")).unwrap(), pattern(1, 100));
+    assert_eq!(store.taken()["1.sav"].as_ref().unwrap().modified, 1);
 }

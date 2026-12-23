@@ -381,21 +381,21 @@ A network game is a folder of sparse files with a server's names, sizes and time
 **Rule**: Listing or opening a network game MUST NOT download file contents, except files the host reads itself. A read or a read-only view MUST return the server's bytes. A read or program image that waits for the server MUST suspend only its own guest thread.
 **Verification**: Test
 
-Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates. A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives. A network file that the manifest does not name is an error to read.
+Host-read files are program images, fonts, scripts, `.ini` settings and installer state templates with the `save` folder beside them (HOST-SAVE-5). A session downloads them before it starts. Every file keeps the server's time. A fault in a mapped view blocks the machine until its block arrives. A network file that the manifest does not name is an error to read.
 
 ### HOST-NET-2 Storage limit
 
 **Rule**: Blocks MUST return their space to the file system, least recently used first, when they exceed the player's limit. Files the host reads itself, blocks a read needs and games the player downloads in full MUST stay. The manifest MUST NOT name a block that the file does not hold, even after a crash.
 **Verification**: Test
 
-A block counts with the space the file system allocates for it. Transfers in flight can exceed the limit by one run of blocks for each worker. A single read larger than the limit exceeds it until the read ends. A paused download stays until the player frees it. APFS allocates holes of a few megabytes when it writes a file out. Each save of the manifest frees them again.
+A block counts with the space the file system allocates for it. Transfers in flight can exceed the limit by one run of blocks for each worker. A single read larger than the limit exceeds it until the read ends. A paused download stays until the player frees it. APFS allocates holes of a few megabytes when it writes a file out. Each save of the manifest frees them again. A store that closes returns to its limit first.
 
 ### HOST-NET-3 Local changes
 
 **Rule**: Before the guest changes or renames a network file, the file MUST be complete and become an ordinary local file. The store MUST NOT evict, overwrite, refresh or recreate files that were changed, replaced, renamed or deleted here, in or outside a session. The server's files MUST NOT be written, except saves (HOST-NET-11).
 **Verification**: Test
 
-Setting the time or the read-only attribute is a change. Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only. Of two server names that differ only in case, a case-insensitive file system holds the first.
+Setting the time or the read-only attribute is a change. Files below a renamed folder still come from the server. An edit outside a session is recognized in a complete file only. A file that moved outside a session is found by its tag and still comes from the server. Of two server names that differ only in case, a case-insensitive file system holds the first.
 
 > Warning: a block that is evicted from, or fetched into, a changed file loses a save.
 

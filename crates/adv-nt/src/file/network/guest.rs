@@ -199,7 +199,7 @@ pub(crate) fn before_replace(
 }
 
 /// After the guest cut a network file to nothing.
-pub(crate) fn cut(mounts: &Mounts, file: &RemoteFile) -> Result<(), Error> {
+pub(crate) fn cut(mounts: &Mounts, file: &Arc<RemoteFile>) -> Result<(), Error> {
     if let Some(store) = mounts.network() {
         store.cut(file).map_err(failed)?;
     }

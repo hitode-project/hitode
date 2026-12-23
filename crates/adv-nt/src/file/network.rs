@@ -27,6 +27,7 @@
 //! read.
 pub(crate) mod guest;
 
+use std::collections::hash_map::Entry as Slot;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CStr;
 use std::fs::{File, OpenOptions};
@@ -140,6 +141,8 @@ pub struct RemoteFile {
     waiting: AtomicBool,
     /// Holds fetched bytes that were not synced yet.
     dirty: AtomicBool,
+    /// A hole of it could not be punched yet.
+    leaks: AtomicBool,
     /// Its name is gone or about to go, so `file` must stay open.
     unlinked: AtomicBool,
     present: Vec<AtomicU64>,
@@ -170,6 +173,7 @@ impl RemoteFile {
             released: AtomicBool::new(false),
             waiting: AtomicBool::new(false),
             dirty: AtomicBool::new(false),
+            leaks: AtomicBool::new(false),
             unlinked: AtomicBool::new(false),
             present: (0..blocks.div_ceil(64))
                 .map(|_| AtomicU64::new(0))
@@ -255,7 +259,9 @@ impl RemoteFile {
     /// Gives back what the host file takes beyond the present blocks. Nothing
     /// else may store blocks meanwhile.
     fn punch_gaps(&self, host: &File) -> io::Result<()> {
-        if host.metadata()?.blocks() * 512 < self.space() + BLOCK {
+        if !self.leaks.load(Ordering::Acquire)
+            && host.metadata()?.blocks() * 512 < self.space() + BLOCK
+        {
             return Ok(());
         }
         let mut at = 0;
@@ -266,6 +272,7 @@ impl RemoteFile {
             let end = (at * BLOCK).min(self.version.size);
             punch(host, start * BLOCK, end - start * BLOCK)?;
         }
+        self.leaks.store(false, Ordering::Release);
         self.stamp(host)
     }
 
@@ -400,6 +407,14 @@ impl Queue {
 struct Files {
     by_id: BTreeMap<u64, Arc<RemoteFile>>,
     by_inode: HashMap<(u64, u64), Arc<RemoteFile>>,
+}
+
+impl Files {
+    fn remove<'a>(&mut self, files: impl IntoIterator<Item = &'a Arc<RemoteFile>>) {
+        let gone: HashSet<u64> = files.into_iter().map(|file| file.id).collect();
+        self.by_id.retain(|id, _| !gone.contains(id));
+        self.by_inode.retain(|_, file| !gone.contains(&file.id));
+    }
 }
 
 struct Shared {
@@ -621,8 +636,11 @@ fn inode(metadata: &std::fs::Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
 
+const INSTALLER_STATE: &str = "_inst.xml";
+
 /// Files the host reads itself, outside the guest's file calls: program images,
-/// fonts, and the scripts and settings a session prepares from.
+/// fonts, and the scripts and settings a session prepares from. See also
+/// [`Store::host_files`].
 fn host_reads(path: &Path) -> bool {
     const KINDS: [&str; 10] = [
         "exe", "dll", "ini", "bat", "cmd", "reg", "ttf", "ttc", "otf", "fon",
@@ -633,7 +651,7 @@ fn host_reads(path: &Path) -> bool {
         .unwrap_or_default()
         .to_ascii_lowercase();
     // An installer leaves its state template beside the game.
-    name.ends_with("_inst.xml")
+    name.ends_with(INSTALLER_STATE)
         || name
             .rsplit_once('.')
             .is_some_and(|(_, extension)| KINDS.contains(&extension))
@@ -1057,11 +1075,31 @@ impl Shared {
         }
         blocks.sort_unstable_by_key(|(used, file, block)| (*used, file.id, *block));
         let mut victims = Vec::new();
+        let mut spared = HashMap::new();
+        let mut freed = Ok(());
         for (_, file, block) in blocks {
             if present <= target {
                 break;
             }
             let _gate = file.gate.write().unwrap();
+            let spare = match spared.entry(file.id) {
+                Slot::Occupied(known) => *known.get(),
+                Slot::Vacant(new) => *new.insert(match self.open_present(file) {
+                    // The next opening or refresh makes an edited file local.
+                    Ok(Some(host)) if host.metadata().is_ok_and(|found| file.edited(&found)) => {
+                        present -= file.space();
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        freed = Err(error);
+                        true
+                    }
+                }),
+            };
+            if spare {
+                continue;
+            }
             // Whoever holds the file saw the block present and reads it now.
             if file.holds.load(Ordering::Acquire) == 0 && file.clear(block) {
                 present -= file.block_space(block);
@@ -1071,7 +1109,7 @@ impl Shared {
         // Fetches since the count above make this low until the next eviction.
         self.evictable.store(present, Ordering::Release);
         if victims.is_empty() {
-            return Ok(());
+            return freed;
         }
         if let Err(error) = self.write_manifest() {
             // Nothing was punched yet, so the blocks are still here and count.
@@ -1081,10 +1119,10 @@ impl Shared {
             self.recount();
             return Err(error);
         }
-        let mut freed = Ok(());
         for (file, block) in victims {
             if let Err(error) = self.discard(file, block) {
                 // The next save tries the file's gaps again.
+                file.leaks.store(true, Ordering::Release);
                 file.dirty.store(true, Ordering::Release);
                 freed = Err(error);
             }
@@ -1150,10 +1188,9 @@ impl Shared {
         Ok(true)
     }
 
-    /// The host file of an entry, unless the player deleted, replaced, cut or
+    /// The host file `found` of an entry, unless the player deleted, replaced, cut or
     /// edited it. Then it is the player's from now on.
-    fn claim(&self, file: &RemoteFile) -> io::Result<Option<File>> {
-        let found = look(&self.root.join(&*lock(&file.path)))?;
+    fn claim(&self, file: &RemoteFile, found: Option<File>) -> io::Result<Option<File>> {
         if let Some(found) = found {
             let metadata = found.metadata()?;
             let tagged = tag(found.as_raw_fd());
@@ -1171,16 +1208,43 @@ impl Shared {
         Ok(None)
     }
 
-    /// Deletes files that no entry backs, which a lost manifest leaves behind.
-    /// Their missing bytes would read as zeros.
-    fn sweep(&self, folder: &Path) -> io::Result<()> {
-        for entry in std::fs::read_dir(folder)? {
-            let entry = entry?;
-            let kind = entry.file_type()?;
-            if kind.is_dir() {
-                self.sweep(&entry.path())?;
-            } else if kind.is_file() && is_remote(&entry.path()) {
-                std::fs::remove_file(entry.path())?;
+    /// Finds the files that moved without the store: outside a session, or when
+    /// the process ended between a rename and its record. Then deletes files that
+    /// no entry backs, whose missing bytes would read as zeros.
+    fn follow<'a>(
+        &self,
+        files: impl Iterator<Item = &'a RemoteFile>,
+        here: impl Fn(&RemoteFile, &Path) -> io::Result<bool>,
+    ) -> io::Result<()> {
+        let mut moved = HashMap::new();
+        let mut known = HashSet::new();
+        for file in files {
+            known.insert(file.id);
+            let host = self.root.join(&*lock(&file.path));
+            if !here(file, &host)? {
+                moved.insert(file.id, file);
+            }
+        }
+        if moved.is_empty() && !known.is_empty() {
+            return Ok(());
+        }
+        let mut folders = vec![PathBuf::new()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(self.root.join(&folder))? {
+                let entry = entry?;
+                let path = folder.join(entry.file_name());
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    folders.push(path);
+                } else if kind.is_file()
+                    && let Some(id) = tag(File::open(entry.path())?.as_raw_fd())
+                {
+                    if let Some(file) = moved.remove(&id) {
+                        *lock(&file.path) = path;
+                    } else if !known.contains(&id) {
+                        std::fs::remove_file(entry.path())?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1292,6 +1356,12 @@ impl Shared {
         let _saving = lock(&self.saving);
         let mut files = Files::default();
         let ids: HashSet<u64> = recorded.iter().map(|file| file.id).collect();
+        // Until an update has ended, its new files have no names yet.
+        if !updating && !recorded.is_empty() {
+            self.follow(recorded.iter(), |file, host| {
+                Ok(look(host)?.is_some_and(|found| tag(found.as_raw_fd()) == Some(file.id)))
+            })?;
+        }
         for file in recorded {
             let path = self.root.join(&*lock(&file.path));
             if updating {
@@ -1307,10 +1377,11 @@ impl Shared {
                     }
                 }
             }
-            if let Some(found) = look(&path)? {
-                file.check_stored(&found)?;
+            let found = look(&path)?;
+            if let Some(found) = &found {
+                file.check_stored(found)?;
             }
-            let Some(opened) = self.claim(&file)? else {
+            let Some(opened) = self.claim(&file, found)? else {
                 continue;
             };
             let metadata = opened.metadata()?;
@@ -1389,6 +1460,31 @@ struct Manifest {
     keep: bool,
     detached: Taken,
     files: Vec<RemoteFile>,
+}
+
+/// What the blocks of a closed store take that may be evicted. Costs no look at
+/// the game's files, unless the manifest cannot tell.
+pub fn evictable(root: &Path, manifest: &Path) -> io::Result<u64> {
+    let recorded = std::fs::read(manifest).and_then(|bytes| parse_manifest(&bytes));
+    if let Ok(recorded) = recorded {
+        let files = recorded.files.iter();
+        let loose = files.filter(|file| !recorded.keep && !file.pinned.load(Ordering::Relaxed));
+        return Ok(loose.map(RemoteFile::space).sum());
+    }
+    let mut space = 0;
+    let mut folders = vec![root.to_owned()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                folders.push(entry.path());
+            } else if kind.is_file() && is_remote(&entry.path()) {
+                space += entry.metadata()?.blocks() * 512;
+            }
+        }
+    }
+    Ok(space)
 }
 
 fn parse_manifest(bytes: &[u8]) -> io::Result<Manifest> {
@@ -1493,6 +1589,12 @@ impl Store {
     /// Makes the folder match a complete server listing. Files that the guest or
     /// the player changed, moved or deleted here stay as they are.
     pub fn update(&self, listing: &[Entry]) -> io::Result<()> {
+        self.update_except(listing, |_| false)
+    }
+
+    /// The same without the listed files that `held` names: those stay the
+    /// version that is here, or away.
+    pub fn update_except(&self, listing: &[Entry], held: impl Fn(&str) -> bool) -> io::Result<()> {
         let shared = &self.shared;
         let _saving = lock(&shared.saving);
         let paths = listing
@@ -1513,15 +1615,26 @@ impl Store {
             let next = files.by_id.keys().next_back().map_or(1, |id| id + 1);
             (known, ready, next)
         };
-        if known.is_empty() {
-            shared.sweep(&shared.root)?;
+        {
+            let files = shared.files.read().unwrap();
+            let named = files.by_inode.values().map(|file| &**file);
+            shared.follow(named, |file, host| match std::fs::metadata(host) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+                found => Ok(files
+                    .by_inode
+                    .get(&inode(&found?))
+                    .is_some_and(|found| found.id == file.id)),
+            })?;
         }
         let mut created = Vec::new();
         let mut outdated = Vec::new();
         let mut retired = Vec::new();
         // The listing took time, in which files may have become the player's.
         let mut claimed = |file: &Arc<RemoteFile>| -> io::Result<bool> {
-            let claimed = !ready.contains(&file.id) || shared.claim(file)?.is_some();
+            let claimed = !ready.contains(&file.id) || {
+                let found = look(&shared.root.join(&*lock(&file.path)))?;
+                shared.claim(file, found)?.is_some()
+            };
             if !claimed {
                 retired.push(file.clone());
             }
@@ -1537,9 +1650,12 @@ impl Store {
                     // An update that failed did not get to it.
                     if !ready.contains(&old.id) {
                         created.push(old);
+                    } else if old.complete(0..old.blocks()) {
+                        claimed(&old)?;
                     }
                     continue;
                 }
+                Some(_) | None if held(&entry.path) => continue,
                 Some(old) => {
                     if !claimed(&old)? {
                         continue;
@@ -1589,10 +1705,7 @@ impl Store {
         }
         {
             let mut files = shared.files.write().unwrap();
-            for old in retired.iter().chain(&gone) {
-                files.by_id.remove(&old.id);
-                files.by_inode.retain(|_, file| file.id != old.id);
-            }
+            files.remove(retired.iter().chain(&gone));
             for file in &created {
                 files.by_id.insert(file.id, file.clone());
             }
@@ -1787,8 +1900,8 @@ impl Store {
 
     /// Turns a file into an ordinary local one, so the guest may change it.
     /// Fails unless the caller holds the whole of it.
-    pub fn release(&self, file: &RemoteFile) -> io::Result<()> {
-        self.give_up(file, |host| {
+    pub fn release(&self, file: &Arc<RemoteFile>) -> io::Result<()> {
+        self.give_up(std::slice::from_ref(file), |file, host| {
             if !file.complete(0..file.blocks()) {
                 return Err(invalid("bytes of the file are missing"));
             }
@@ -1796,38 +1909,64 @@ impl Store {
         })
     }
 
+    /// Downloads `files` and makes them ordinary local ones.
+    pub fn adopt(&self, files: &[Arc<RemoteFile>]) -> io::Result<()> {
+        let mut holds = Vec::new();
+        for file in files {
+            holds.push(self.wait_patiently(file, 0, file.size(), || true)?);
+        }
+        self.give_up(files, |_, host| sync(host))
+    }
+
+    /// Deletes files that nobody changed here and whose server has other ones.
+    pub fn drop_files(&self, files: &[Arc<RemoteFile>]) -> io::Result<()> {
+        self.give_up(files, |file, _| {
+            std::fs::remove_file(self.shared.root.join(&*lock(&file.path)))
+        })
+    }
+
     /// The same for a file that the guest has just cut to nothing.
-    pub fn cut(&self, file: &RemoteFile) -> io::Result<()> {
+    pub fn cut(&self, file: &Arc<RemoteFile>) -> io::Result<()> {
         // A fetch may have written since.
-        self.give_up(file, |host| host.set_len(0))
+        self.give_up(std::slice::from_ref(file), |_, host| host.set_len(0))
     }
 
     fn give_up(
         &self,
-        file: &RemoteFile,
-        settle: impl Fn(&File) -> io::Result<()>,
+        files: &[Arc<RemoteFile>],
+        settle: impl Fn(&RemoteFile, &File) -> io::Result<()>,
     ) -> io::Result<()> {
         let shared = &self.shared;
         let _saving = lock(&shared.saving);
-        if shared.file(file.id).is_none() {
-            return Ok(());
+        let mut given = Vec::new();
+        let mut result = Ok(());
+        for file in files.iter().filter(|file| shared.file(file.id).is_some()) {
+            result = (|| {
+                // Stays open for views that still read through the store.
+                let opened = shared.open(file)?;
+                let _gate = file.gate.write().unwrap();
+                settle(file, &opened)?;
+                untag(&opened)?;
+                file.released.store(true, Ordering::Release);
+                Ok(())
+            })();
+            if result.is_err() {
+                break;
+            }
+            given.push(file);
         }
-        // Stays open for views that still read through the store.
-        let opened = shared.open(file)?;
-        {
-            let _gate = file.gate.write().unwrap();
-            settle(&opened)?;
-            untag(&opened)?;
-            file.released.store(true, Ordering::Release);
+        if given.is_empty() {
+            return result;
         }
-        {
-            let mut files = shared.files.write().unwrap();
-            files.by_id.remove(&file.id);
-            files.by_inode.retain(|_, other| other.id != file.id);
-        }
-        lock(&shared.detached).insert(file.remote.clone(), Some(file.version.clone()));
+        lock(&shared.detached).extend(
+            given
+                .iter()
+                .map(|file| (file.remote.clone(), Some(file.version.clone()))),
+        );
+        shared.files.write().unwrap().remove(given);
         shared.recount();
-        shared.write_manifest()
+        shared.write_manifest()?;
+        result
     }
 
     /// Follows a rename of a file or of a folder above network files.
@@ -1875,8 +2014,12 @@ impl Store {
         progress: impl FnMut(u64) -> bool,
     ) -> io::Result<()> {
         let files = self.select(select);
-        for file in &files {
-            file.pinned.store(true, Ordering::Release);
+        let kept = |file: &Arc<RemoteFile>| {
+            file.pinned.swap(true, Ordering::AcqRel) && file.complete(0..file.blocks())
+        };
+        // `all` would leave files after the first one unpinned.
+        if files.iter().filter(|file| !kept(file)).count() == 0 {
+            return Ok(());
         }
         self.fetch_all(files, progress)
     }
@@ -1929,9 +2072,23 @@ impl Store {
         self.shared.save()
     }
 
-    /// Whether the host reads `path` itself, outside the guest's file calls.
-    pub fn host_reads(path: &Path) -> bool {
-        host_reads(path)
+    /// Names the files that the host reads itself, outside the guest's file
+    /// calls. A session copies the `save` folder beside an installer's state
+    /// template (HOST-SAVE-5).
+    pub fn host_files(&self) -> impl Fn(&Path) -> bool + use<> {
+        let lower = |path: &Path| path.to_string_lossy().to_lowercase();
+        let files = self.shared.files.read().unwrap();
+        let paths = files.by_id.values().map(|file| lower(&lock(&file.path)));
+        let saves: Vec<_> = paths
+            .filter(|path| path.ends_with(INSTALLER_STATE))
+            .map(|path| Path::new(&path).with_file_name("save"))
+            .collect();
+        move |path| {
+            host_reads(path) || {
+                let path = lower(path);
+                saves.iter().any(|save| Path::new(&path).starts_with(save))
+            }
+        }
     }
 
     /// Whether every file that `select` names is here completely.
@@ -1955,7 +2112,7 @@ impl Store {
 
     /// Downloads the files the host reads itself. A session starts after this.
     pub fn prepare(&self, progress: impl FnMut(u64) -> bool) -> io::Result<()> {
-        self.complete(host_reads, progress)
+        self.complete(self.host_files(), progress)
     }
 
     /// Frees every block the server can give again, except [`Store::prepare`]'s.
@@ -2014,6 +2171,8 @@ impl Drop for Store {
         // Ends what workers write; those still waiting for the server see
         // `closed` when their bytes arrive.
         drop(shared.storing.write().unwrap());
+        // The worker that a large read woke for this may not have run yet.
+        shared.fit();
         let mut gone = lock(&shared.saving);
         if let Err(error) = shared.write_manifest() {
             log::warn!("network files: {error}");
