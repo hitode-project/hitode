@@ -100,6 +100,7 @@ fn float_op(op: FpOp) -> Float {
 enum Unary {
     Not,
     Shift(ShiftImm, Arr, u32),
+    Narrow(Narrowing, Arr),
     FpNeg(bool),
     FpAbs(bool),
     FpToInt(bool, u8),
@@ -114,8 +115,7 @@ enum Binary {
     Logic(Logic),
     UnsignedGt(Arr),
     Table,
-    Unpack(Permute, u8),
-    Pack(Narrowing, u8),
+    Permute(Permute, Arr),
     Fp(FpOp, bool),
 }
 
@@ -2133,6 +2133,34 @@ impl<'a> Builder<'a> {
         Some(self.blend(if inverted { !cond } else { cond }, t, f))
     }
 
+    /// Produce the two low dwords consumed by the final interleave. Both
+    /// inputs can share a conversion, including across independent packs.
+    fn narrow(&mut self, value: usize, op: Narrowing, log: u8) -> usize {
+        if let Some(source) = self.defining(value) {
+            if source.op == OpCode::Constant(0) {
+                return value;
+            }
+            // Discarding exactly the low half of a lane already puts it in
+            // range for the matching signed or unsigned saturation.
+            if let OpCode::Unary(Unary::Shift(shift, arr, n)) = source.op
+                && n == 8 << log
+                && arr.bits() == 2 * n
+                && matches!(
+                    (shift, op),
+                    (ShiftImm::Ushr, Narrowing::Sqxtun) | (ShiftImm::Sshr, Narrowing::Sqxtn)
+                )
+            {
+                let input = source.inputs[0];
+                let lanes = Arr::new(u32::from(log), true);
+                return self.binary(Binary::Permute(Permute::Uzp2, lanes), input, input);
+            }
+        }
+        self.emit(
+            OpCode::Unary(Unary::Narrow(op, Arr::new(u32::from(log), false))),
+            vec![value],
+        )
+    }
+
     fn packed(&mut self, v: Value) -> Option<usize> {
         let v = self.resolve(v);
         if let Some(&id) = self.mapped.get(&(v, u32::MAX)) {
@@ -2205,8 +2233,22 @@ impl<'a> Builder<'a> {
                     let kind = packed_binary(op, full)?;
                     let mut a = self.packed(a)?;
                     let mut b = self.packed(b)?;
-                    if matches!(op, VecOp::AndNot(_)) {
-                        std::mem::swap(&mut a, &mut b);
+                    match op {
+                        VecOp::AndNot(_) => std::mem::swap(&mut a, &mut b),
+                        VecOp::Unpack(_, log, _) => {
+                            // The low and high projections share these two
+                            // interleaves. Keep both visible to value numbering.
+                            let arr = Arr::new(u32::from(log), true);
+                            (a, b) = (
+                                self.binary(Binary::Permute(Permute::Zip1, arr), a, b),
+                                self.binary(Binary::Permute(Permute::Zip2, arr), a, b),
+                            );
+                        }
+                        VecOp::Pack(narrow, log, _) => {
+                            a = self.narrow(a, narrow, log);
+                            b = self.narrow(b, narrow, log);
+                        }
+                        _ => (),
                     }
                     self.binary(kind, a, b)
                 }
@@ -2749,6 +2791,9 @@ impl<'a> Builder<'a> {
             }
             OpCode::Unary(op) => match op {
                 Unary::Not => code.push(Step::Word(vnot(true, target(), read(0)))),
+                Unary::Narrow(op, arr) => {
+                    code.push(Step::Word(vnarrow(op, arr, target(), read(0))))
+                }
                 Unary::Shift(op, arr, n) => {
                     code.push(Step::Word(vshift(op, arr, target(), read(0), n)));
                 }
@@ -2793,8 +2838,6 @@ impl<'a> Builder<'a> {
                 }
             },
             OpCode::Binary(op) => {
-                let x = VReg::new(28);
-                let y = VReg::new(29);
                 let word = match op {
                     Binary::Same(op, arr) => vsame(op, arr, target(), read(0), read(1)),
                     Binary::Logic(op) => vlogic(op, true, target(), read(0), read(1)),
@@ -2802,30 +2845,7 @@ impl<'a> Builder<'a> {
                     Binary::UnsignedGt(arr) => {
                         vsame(Same::Cmgt, arr, target(), read(0), read(1)) | 1 << 29
                     }
-                    Binary::Unpack(op, log) => {
-                        let arr = Arr::new(u32::from(log), true);
-                        code.push(Step::Word(vpermute(
-                            Permute::Zip1,
-                            arr,
-                            x,
-                            read(0),
-                            read(1),
-                        )));
-                        code.push(Step::Word(vpermute(
-                            Permute::Zip2,
-                            arr,
-                            y,
-                            read(0),
-                            read(1),
-                        )));
-                        vpermute(op, Arr::D2, target(), x, y)
-                    }
-                    Binary::Pack(op, log) => {
-                        let narrow = Arr::new(u32::from(log), false);
-                        code.push(Step::Word(vnarrow(op, narrow, x, read(0))));
-                        code.push(Step::Word(vnarrow(op, narrow, y, read(1))));
-                        vpermute(Permute::Zip1, Arr::S4, target(), x, y)
-                    }
+                    Binary::Permute(op, arr) => vpermute(op, arr, target(), read(0), read(1)),
                     Binary::Fp(fp, double) => {
                         if double {
                             vfloat_2d(float_op(fp), target(), read(0), read(1))
@@ -3615,9 +3635,9 @@ impl<'a> Builder<'a> {
 fn packed_binary(op: VecOp, full: bool) -> Option<Binary> {
     Some(match op {
         VecOp::Unpack(op @ (Permute::Zip1 | Permute::Zip2), log, false) if !full && log < 2 => {
-            Binary::Unpack(op, log)
+            Binary::Permute(op, Arr::D2)
         }
-        VecOp::Pack(op, log, false) if !full => Binary::Pack(op, log),
+        VecOp::Pack(_, _, false) if !full => Binary::Permute(Permute::Zip1, Arr::S4),
         VecOp::And(q) if q == full => Binary::Logic(Logic::And),
         VecOp::AndNot(q) if q == full => Binary::Logic(Logic::Bic),
         VecOp::Or(q) if q == full => Binary::Logic(Logic::Orr),

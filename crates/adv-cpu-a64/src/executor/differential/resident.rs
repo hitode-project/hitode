@@ -3929,6 +3929,47 @@ fn vector_packs_four_dword_results_without_crossing_byte_lanes() {
 
 // spec: A64-OPT-10
 #[test]
+fn vector_mmx_projections_preserve_both_lanes_and_saturation() {
+    for signed in [false, true] {
+        for shift in [7, 8] {
+            let image = Image::loop_body(|a, head, _| {
+                a.movq(mm0, qword_ptr(esi)).unwrap();
+                a.movq(mm1, mm0).unwrap();
+                a.punpcklbw(mm0, mm7).unwrap();
+                a.punpckhbw(mm1, mm7).unwrap();
+                if signed {
+                    a.psraw(mm0, shift).unwrap();
+                    a.psraw(mm1, shift).unwrap();
+                    a.packsswb(mm0, mm1).unwrap();
+                } else {
+                    a.psrlw(mm0, shift).unwrap();
+                    a.psrlw(mm1, shift).unwrap();
+                    a.packuswb(mm0, mm1).unwrap();
+                }
+                a.movq(qword_ptr(edi), mm0).unwrap();
+                a.add(esi, 8).unwrap();
+                a.add(edi, 8).unwrap();
+                latch(a, head);
+            });
+            let mut cpu = initial(57);
+            cpu.mmx[7] = 0x017f_80fe_ff42_01aa;
+            let mut trial = Trial::new(
+                &image,
+                &cpu,
+                format!("packed signed={signed} shift={shift}"),
+                &[],
+                |m| {
+                    m.write(DATA, &vector_data(179)).unwrap();
+                },
+            );
+            vector_install(&mut trial, cpu, 2);
+            assert_eq!(trial.compare(4096).0, RunOutcome::ReachedStop);
+        }
+    }
+}
+
+// spec: A64-OPT-10
+#[test]
 fn vector_unrolls_independent_packed_integer_iterations() {
     for xmm in [false, true] {
         let width = if xmm { 16 } else { 8 };
