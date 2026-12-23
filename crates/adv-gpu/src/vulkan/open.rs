@@ -1308,6 +1308,7 @@ impl Device {
                 #[cfg(feature = "counters")]
                 promoted_stores: AtomicU64::new(0),
                 eds,
+                shader_copies: adapter.props.vendor_id == QUALCOMM,
                 pipelines: Mutex::new(pipeline::Pipelines::default()),
                 spirv_cache: Mutex::new(shader::SpirvCache::default()),
                 heap,

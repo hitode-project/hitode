@@ -591,7 +591,7 @@ Device creation derives format support from the same backing selection used for 
 
 Typed UAVs use the native storage view when the format supports the shader's operations. The executor copies between the selected image subresources and a linear buffer around dispatches and draws that require it. An A8 storage view writes alpha through the physical red channel.
 
-Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Expanded packed resolves quantize their result to the guest channel widths.
+Filtering can combine point samples from a format that lacks native linear filtering. Mip generation and resolve can combine texel or sample loads. Vulkan resolves copy between images, and a view in another format averages samples in that format. Expanded packed resolves quantize their result to the guest channel widths.
 
 Vulkan float32 color attachments without native blending use ordered input attachment reads on supporting drivers. This path runs at one sample per pixel and preserves the attachment's float32 storage.
 

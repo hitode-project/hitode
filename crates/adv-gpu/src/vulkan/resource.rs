@@ -607,6 +607,13 @@ impl Device {
         if desc.size == 0 {
             return Err(Error::Invalid("zero buffer size".into()));
         }
+        let requested = desc.usage;
+        let mut desc = *desc;
+        if self.0.shader_copies
+            && requested.intersects(BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
+        {
+            desc.usage |= BufferUsage::STORAGE;
+        }
         let mut usage = vk::BufferUsageFlags::empty();
         for (public, native) in [
             (BufferUsage::VERTEX, vk::BufferUsageFlags::VERTEX_BUFFER),
@@ -656,7 +663,7 @@ impl Device {
         let mut core = BufferCore {
             context: self.0.clone(),
             handle,
-            desc: *desc,
+            desc,
             allocation: Some(allocation),
             uniforms: Mutex::new(HashMap::new()),
             storage: None,
@@ -664,18 +671,24 @@ impl Device {
         if desc.usage.contains(BufferUsage::STORAGE)
             && let Some(heap) = &self.0.heap
         {
-            core.storage = Some(
-                heap.insert(
-                    &self.0,
-                    3,
-                    Some(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(handle)
-                            .range(desc.size),
-                    ),
-                    None,
-                )?,
+            let slot = heap.insert(
+                &self.0,
+                3,
+                Some(
+                    vk::DescriptorBufferInfo::default()
+                        .buffer(handle)
+                        .range(desc.size),
+                ),
+                None,
             );
+            match slot {
+                Ok(slot) => core.storage = Some(slot),
+                // The native copies still serve this buffer.
+                Err(_) if !requested.contains(BufferUsage::STORAGE) => {
+                    core.desc.usage = requested;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(crate::Buffer {
             inner: Buffer(Arc::new(core), std::sync::OnceLock::new()),

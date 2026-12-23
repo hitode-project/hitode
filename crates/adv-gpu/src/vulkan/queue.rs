@@ -16,6 +16,7 @@ pub(super) struct Shared {
     pub(super) state: Mutex<State>,
     pub(super) descriptors: Mutex<Vec<binding::DescriptorArena>>,
     pub(super) storage_window: Mutex<Option<crate::Buffer>>,
+    pub(super) texels: OnceLock<Option<Arc<texels::Texels>>>,
 }
 pub(super) struct State {
     next: u64,
@@ -99,6 +100,7 @@ impl Queue {
             context,
             descriptors: Mutex::new(Vec::new()),
             storage_window: Mutex::new(None),
+            texels: OnceLock::new(),
             state: Mutex::new(State {
                 next: 1,
                 completed: 0,

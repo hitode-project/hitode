@@ -1991,7 +1991,8 @@ pub(super) fn present(
                     samples: 1,
                     usage: adv_gpu::resource::Usage::COLOR
                         | adv_gpu::resource::Usage::SAMPLED
-                        | adv_gpu::resource::Usage::COPY_SRC,
+                        | adv_gpu::resource::Usage::COPY_SRC
+                        | adv_gpu::resource::Usage::COPY_DST,
                     ..*image.desc()
                 })
                 .map_err(|error| GpuError::Device(error.to_string()))?;

@@ -47,6 +47,7 @@ mod queue;
 mod resource;
 mod ring;
 mod shader;
+mod texels;
 mod video;
 pub(crate) use video::VideoPool;
 
@@ -81,6 +82,8 @@ impl Device {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
+
+const QUALCOMM: u32 = 0x5143;
 
 pub(crate) struct Context {
     #[cfg(feature = "counters")]
@@ -129,6 +132,8 @@ pub(crate) struct Context {
     timeline_semaphore: vk::Semaphore,
     api: u32,
     anisotropy: bool,
+    /// Copies of [`texels`] replace native ones that the driver stages.
+    shader_copies: bool,
     max_anisotropy: f32,
     mirror_clamp: bool,
     pipelines: Mutex<pipeline::Pipelines>,

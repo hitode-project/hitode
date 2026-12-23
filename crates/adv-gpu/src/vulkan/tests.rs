@@ -2594,3 +2594,119 @@ fn oom_reaps_completed_work_ahead_of_the_waiter() {
         drop(resume);
     }
 }
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
+fn shader_copies_move_the_same_bytes_as_native_ones() {
+    for disable in [Modern::empty(), Modern::all()] {
+        let (device, mut queue) = gpu!(disable);
+        let size = Extent {
+            width: 61,
+            height: 47,
+            depth_or_layers: 2,
+        };
+        let image = |view_formats| {
+            device
+                .create_image(&ImageDesc {
+                    dimension: Dimension::D2,
+                    size,
+                    format: Format::Bgra8Unorm,
+                    mips: 2,
+                    samples: 1,
+                    usage: Usage::COLOR | Usage::SAMPLED | Usage::COPY_SRC | Usage::COPY_DST,
+                    view_formats,
+                    label: "copied image",
+                })
+                .unwrap()
+        };
+        // Declared view formats keep the reference on native commands.
+        let (shaded, native) = (image(&[]), image(&[Format::Bgra8Srgb]));
+        let buffer = |memory| {
+            device
+                .create_buffer(&BufferDesc {
+                    size: 1 << 15,
+                    usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST | BufferUsage::STORAGE,
+                    memory,
+                    label: "copied bytes",
+                })
+                .unwrap()
+        };
+        let source = buffer(Memory::Upload);
+        // SAFETY: No submission uses the buffer yet.
+        for (i, byte) in unsafe { &mut *source.mapped().unwrap().as_ptr() }
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (i * 7 + (i >> 8) * 13) as u8;
+        }
+        let results: Vec<_> = (0..3).map(|_| buffer(Memory::Readback)).collect();
+        // SAFETY: As above.
+        for result in &results {
+            unsafe { &mut *result.mapped().unwrap().as_ptr() }.fill(0xa5);
+        }
+        for (mip, whole) in [(0, (61, 47)), (1, (30, 23))] {
+            let at = |image, origin| ImageCopy {
+                image,
+                mip,
+                layer: 1,
+                origin,
+            };
+            let bytes_at = |buffer, offset, row_pitch| BufferCopy {
+                buffer,
+                offset,
+                row_pitch,
+                rows: 0,
+            };
+            let extent = |(width, height)| Extent {
+                width,
+                height,
+                depth_or_layers: 1,
+            };
+            let part = extent((17, 9));
+            let mut encoder = queue.encoder("shader copies");
+            for image in [&shaded, &native] {
+                for (from, to, size) in [
+                    (bytes_at(&source, 0, 0), (0, 0, 0), extent(whole)),
+                    (bytes_at(&source, 1028, 100), (5, 3, 0), part),
+                ] {
+                    if std::ptr::eq(image, &shaded) {
+                        assert!(encoder.inner.draw_texels(from, at(image, to), size));
+                    } else {
+                        encoder.copy_buffer_to_image(from, at(image, to), size);
+                    }
+                }
+            }
+            for (offset, pitch, origin, size) in [
+                (0, 0, (0, 0, 0), extent(whole)),
+                (16388, 100, (7, 2, 0), part),
+            ] {
+                let to = |result| bytes_at(result, offset, pitch);
+                assert!(
+                    encoder
+                        .inner
+                        .dispatch_texels(at(&shaded, origin), to(&results[0]), size)
+                );
+                encoder.copy_image_to_buffer(at(&native, origin), to(&results[1]), size);
+            }
+            // The native image receives what the pass drew.
+            encoder.copy_image(
+                at(&shaded, (0, 0, 0)),
+                at(&native, (0, 0, 0)),
+                extent(whole),
+            );
+            encoder.copy_image_to_buffer(
+                at(&native, (0, 0, 0)),
+                bytes_at(&results[2], 0, 0),
+                extent(whole),
+            );
+            finish(&mut queue, encoder);
+            assert!(bytes(&results[0]) == bytes(&results[1]), "mip {mip}");
+            let len = (whole.0 * whole.1 * 4) as usize;
+            assert!(
+                bytes(&results[2])[..len] == bytes(&results[0])[..len],
+                "mip {mip} image"
+            );
+            assert_ne!(bytes(&results[0])[..64], [0xa5; 64]);
+        }
+    }
+}
