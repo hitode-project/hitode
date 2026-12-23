@@ -433,7 +433,7 @@ fn dispatch_uploads(
     id: Id,
     lock: Lock,
     mut operations: Vec<Operation>,
-    mut pending_shadow: Option<adv_device::gpu::UploadShadow>,
+    mut pending_shadow: Option<Vec<u8>>,
 ) -> Outcome {
     while !operations.is_empty() {
         let first = operations.remove(0);
@@ -659,7 +659,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
             };
             let dirty_rects = diff_dirty_rects(
                 current,
-                shadow.edit(),
+                &mut shadow,
                 pitch as usize,
                 bytes_per_pixel as usize,
                 lock.rectangle,
@@ -689,14 +689,25 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
                 let guest = format::plane(format, rect_addr, pitch, (rect.w, rect.h));
                 let (pixels, upload_pitch) =
                     if format::texel(format) == Some(target.image.texel_format()) {
-                        let staged = match shadow.stage(gpu, &target.image, rect) {
+                        // The CPU baseline remains writable across queued uploads. Only
+                        // the packed rows of this rectangle live until GPU completion.
+                        let row = rect.w * bytes_per_pixel;
+                        let start = (rect_addr - storage_base) as usize;
+                        let staged = match gpu.stage_image_bytes(row, row, rect.h, |out| {
+                            for (dst, src) in out
+                                .chunks_exact_mut(row as usize)
+                                .zip(shadow[start..].chunks(pitch as usize))
+                            {
+                                dst.copy_from_slice(&src[..row as usize]);
+                            }
+                        }) {
                             Ok(staged) => staged,
                             Err(error) => return gpu_error(error),
                         };
                         state.upload_admission += 1;
                         (
                             Pixels::Staged(staged, UploadKey::Admission(state.upload_admission)),
-                            pitch,
+                            row,
                         )
                     } else if let Some(snapshot) = format::snapshot_with_hash(
                         env.cpu,
@@ -733,7 +744,7 @@ pub(super) fn unlock_internal(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome 
         {
             let mut shadow = vec![0u8; full_len];
             if env.cpu.read(storage_base, &mut shadow).is_ok() {
-                pending_shadow = Some(shadow.into());
+                pending_shadow = Some(shadow);
             }
         }
     }
@@ -1302,7 +1313,7 @@ fn publish_pixels(
             com(env).get_identity_mut(&mut env.sys.objects, transfer.destination)
         && default_offscreen(r)
     {
-        r.offscreen_shadow = Some(pixels.into_owned().into());
+        r.offscreen_shadow = Some(pixels.into_owned());
     }
     if let Some((noter, source)) = transfer.text {
         let plane = adv_machine::text_records::Plane {

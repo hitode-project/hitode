@@ -609,7 +609,7 @@ impl State {
                 self.encoder().copy_buffer_to_image(
                     BufferCopy {
                         buffer: staged.buffer(),
-                        offset: staged.offset.into(),
+                        offset: 0,
                         row_pitch: staged.pitch(),
                         rows: 0,
                     },
@@ -684,10 +684,7 @@ impl State {
                 let (image, _, _) = self.image(&image)?;
                 let source_bytes = match &source {
                     UploadSource::Ring(bytes) => slice(*bytes, &self.chunks[chunk].spans),
-                    UploadSource::Staged(staged) => {
-                        let start = u64::from(staged.offset);
-                        staged.buffer().slice(start..start + staged.len() as u64)
-                    }
+                    UploadSource::Staged(staged) => staged.buffer().slice(0..staged.len() as u64),
                 };
                 self.encoder.as_mut().unwrap().copy_buffer_to_image(
                     BufferCopy {

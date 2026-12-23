@@ -36,7 +36,7 @@ pub(super) struct Resource {
     /// For `default_offscreen` surfaces: full-surface CPU baseline matching the
     /// GPU image and `self.storage`, allowing readback-free locks and tile-diff
     /// partial uploads on unlock.
-    pub offscreen_shadow: Option<adv_device::gpu::UploadShadow>,
+    pub offscreen_shadow: Option<Vec<u8>>,
     /// Texture levels borrow the parent's storage and delegate public counts.
     pub container: Option<Id>,
     /// The texture owns all level storage and interface metadata. Borrowed

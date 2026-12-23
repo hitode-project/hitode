@@ -971,7 +971,7 @@ A disabled color operation or an unbound texture selected by the first color arg
 **Verification**: Test
 **Basis**: Wine d3d9 `colorfill_test`, which passes on Windows.
 
-Plain surfaces with native texels may upload dirty regions directly from their mapped CPU baseline. Each region retains the original pitch and byte offset. Pending uploads MUST retain immutable pixels through GPU completion.
+Plain surfaces with native texels stage dirty regions in packed rows. An outstanding upload MUST NOT require a copy of the entire CPU baseline to update a smaller region. Pending uploads MUST retain immutable pixels through GPU completion.
 
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
 

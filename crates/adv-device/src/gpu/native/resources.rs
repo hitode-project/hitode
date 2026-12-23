@@ -410,94 +410,9 @@ impl StagingPool {
     }
 }
 
-/// CPU baseline for dirty-region comparison. Once uploaded, the baseline
-/// itself supplies the GPU rows. Recorded and in-flight views retain the
-/// mapping until the owner retires their submission token.
-pub struct UploadShadow(ShadowStorage);
-enum ShadowStorage {
-    Host(Vec<u8>),
-    Shared(Arc<adv_gpu::Buffer>),
-}
-
-impl From<Vec<u8>> for UploadShadow {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self(ShadowStorage::Host(bytes))
-    }
-}
-
-impl std::ops::Deref for UploadShadow {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        match &self.0 {
-            ShadowStorage::Host(bytes) => bytes,
-            // SAFETY: the complete allocation was initialized before sharing.
-            // Both the GPU and outstanding stages only read it.
-            ShadowStorage::Shared(buffer) => unsafe { buffer.mapped().unwrap().as_ref() },
-        }
-    }
-}
-
-impl UploadShadow {
-    pub fn edit(&mut self) -> &mut [u8] {
-        if let ShadowStorage::Shared(buffer) = &mut self.0
-            && Arc::get_mut(buffer).is_none()
-        {
-            self.0 = ShadowStorage::Host(self.to_vec());
-        }
-        match &mut self.0 {
-            ShadowStorage::Host(bytes) => bytes,
-            // SAFETY: exclusive access above rules out staged or queued readers.
-            ShadowStorage::Shared(buffer) => unsafe { buffer.mapped().unwrap().as_mut() },
-        }
-    }
-
-    pub fn stage(&mut self, gpu: &Gpu, image: &Image, rect: Rect) -> Result<Staged, Error> {
-        let bpp = image.texel_format().bytes();
-        let pitch = image.width() * bpp;
-        let offset = rect.y * pitch + rect.x * bpp;
-        let row = upload_bounds(
-            image,
-            rect,
-            pitch,
-            self.len().saturating_sub(offset as usize),
-        )?;
-        let len = (rect.h - 1) * pitch + row;
-        if let ShadowStorage::Host(bytes) = &self.0 {
-            let buffer = gpu
-                .device
-                .create_buffer(&BufferDesc {
-                    size: bytes.len() as u64,
-                    usage: BufferUsage::COPY_SRC,
-                    memory: Memory::Shared,
-                    label: "upload shadow",
-                })
-                .map_err(gpu_error)?;
-            // SAFETY: the new allocation is private until fully initialized.
-            unsafe { buffer.mapped().unwrap().as_mut() }.copy_from_slice(bytes);
-            self.0 = ShadowStorage::Shared(Arc::new(buffer));
-        }
-        let ShadowStorage::Shared(buffer) = &self.0 else {
-            unreachable!()
-        };
-        buffer.flush(std::iter::once(
-            u64::from(offset)..u64::from(offset) + u64::from(len),
-        ));
-        #[cfg(feature = "graphics-counters")]
-        gpu.count_upload(u64::from(row) * u64::from(rect.h));
-        Ok(Staged {
-            buffer: buffer.clone(),
-            offset,
-            pitch,
-            len,
-        })
-    }
-}
-
-/// Immutable guest rows in a CPU-written upload buffer.
+/// Immutable guest rows in a pooled, CPU-written upload buffer.
 #[derive(Clone)]
 pub struct Staged {
-    pub(super) offset: u32,
     buffer: Arc<adv_gpu::Buffer>,
     pitch: u32,
     len: u32,
@@ -506,7 +421,7 @@ impl Staged {
     pub(super) fn copy(&self, rows: u32) -> adv_gpu::encode::BufferCopy<'_> {
         adv_gpu::encode::BufferCopy {
             buffer: self.buffer(),
-            offset: self.offset.into(),
+            offset: 0,
             row_pitch: self.pitch,
             rows,
         }
@@ -699,12 +614,7 @@ impl Gpu {
         self.count_upload(u64::from(row_bytes) * u64::from(rows));
         #[cfg(not(feature = "graphics-counters"))]
         let _ = row_bytes;
-        Ok(Staged {
-            buffer,
-            offset: 0,
-            pitch,
-            len,
-        })
+        Ok(Staged { buffer, pitch, len })
     }
 
     /// Copy a tightly packed pixel slice into a mapped staging buffer.
@@ -734,7 +644,6 @@ impl Gpu {
         #[cfg(feature = "graphics-counters")]
         self.count_upload(u64::from(size));
         Ok(Staged {
-            offset: 0,
             buffer,
             pitch: row_bytes,
             len: size,
@@ -759,7 +668,6 @@ impl Gpu {
             #[cfg(feature = "graphics-counters")]
             self.count_upload(u64::from(size));
             Staged {
-                offset: 0,
                 buffer,
                 pitch: row_bytes,
                 len: size,
@@ -776,7 +684,9 @@ impl Gpu {
         self.stream.0.borrow().admit()?;
         upload_bounds(image, rectangle, staged.pitch, staged.len())?;
         self.check()?;
-        self.execution.worker.admit_cmd(0, self.wake.get())?;
+        self.execution
+            .worker
+            .admit_cmd(staged.len(), self.wake.get())?;
         self.execution.worker.push(
             super::record::WorkerItem::UploadStaged {
                 facade: self.facade_id,
@@ -784,7 +694,7 @@ impl Gpu {
                 rectangle,
                 staged: staged.clone(),
             },
-            0,
+            staged.len(),
         );
         Ok(())
     }
@@ -978,7 +888,7 @@ pub(super) mod tests {
                         let span = &chunk.spans[bytes.span as usize];
                         (span.buffer(), span.offset() + u64::from(bytes.offset))
                     }
-                    stream::UploadSource::Staged(staged) => (staged.buffer(), staged.offset.into()),
+                    stream::UploadSource::Staged(staged) => (staged.buffer(), 0),
                 };
                 encoder.copy_buffer_to_image(
                     BufferCopy {

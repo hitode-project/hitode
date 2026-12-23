@@ -1230,10 +1230,7 @@ impl WorkerState {
                     let bytes = self.stream.bytes(staged.len() as u32, 256, |out| {
                         // The producer filled the mapping before it was staged.
                         let mapping = staged.buffer().mapped().expect("staged mapping");
-                        let start = staged.offset as usize;
-                        out.copy_from_slice(
-                            &unsafe { mapping.as_ref() }[start..start + staged.len()],
-                        );
+                        out.copy_from_slice(&unsafe { mapping.as_ref() }[..staged.len()]);
                         guest_order_to_storage(&image, out);
                     });
                     super::stream::UploadSource::Ring(
@@ -2063,7 +2060,7 @@ impl WorkerState {
             .map(|r| u64::from(r.w) * u64::from(r.h) * 4)
             .sum();
         let spare = self.spare_readback.lock().unwrap().take();
-        let buffer = match spare.filter(|b| b.desc().size == size).map_or_else(
+        let buffer = match spare.filter(|b| b.desc().size >= size).map_or_else(
             || {
                 self.device.create_buffer(&BufferDesc {
                     size,
@@ -2081,6 +2078,7 @@ impl WorkerState {
             }
         };
         let mut mapping = MappedPixels {
+            len: size as usize,
             spare: self.spare_readback.clone(),
             buffer: buffer.clone(),
             format: color_format(image),
@@ -2148,6 +2146,7 @@ enum ReadPixels {
     Mapping(MappedPixels),
 }
 struct MappedPixels {
+    len: usize,
     spare: Arc<Mutex<Option<adv_gpu::Buffer>>>,
     buffer: adv_gpu::Buffer,
     format: adv_gpu::Format,
@@ -2159,7 +2158,7 @@ impl MappedPixels {
         // SAFETY: only a completed GPU copy exposes a mapping. The borrowed
         // bytes cannot escape the consumer or overlap the next submission.
         let mapping = self.buffer.mapped().expect("readback mapping");
-        let result = read(unsafe { mapping.as_ref() });
+        let result = read(&unsafe { mapping.as_ref() }[..self.len]);
         *self.spare.lock().unwrap() = Some(self.buffer);
         result
     }
@@ -3735,6 +3734,18 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             .unwrap()
             .unwrap();
         assert!(native.poll_with(|_| ()).is_none());
+        // A smaller read can reuse the allocation but must not expose its tail.
+        let one = Rect {
+            x: 0,
+            y: 0,
+            w: 1,
+            h: 1,
+        };
+        let mut single = gpu
+            .readback_regions(&destination, &[one], Some(wake))
+            .unwrap();
+        single.take_completion_job().unwrap()();
+        assert_eq!(single.poll().unwrap().unwrap(), pixels[..4]);
 
         let image = make_image(&gpu);
         let target = Target {
