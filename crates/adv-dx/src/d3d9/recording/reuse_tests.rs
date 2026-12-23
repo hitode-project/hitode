@@ -52,6 +52,7 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
         dirty::flush_bound(&mut env(f), pointer, |_| Outcome::Return(0)),
         Outcome::Return(0)
     ));
+    let indices = &buffers::Indices::new(indices.iter().copied());
     let outcome = indexed(&mut env(f), pointer, (4, 1, indices), |env| {
         builds.set(builds.get() + 1);
         programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
@@ -108,12 +109,13 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
         let pointer = f.device;
         let owner = id(&mut f);
         let start = std::time::Instant::now();
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
         for _ in 0..220 {
             let build = |env: &mut Env<'_>| {
-                programmable::prepare(env, pointer, 4, 1, None, Some(&[0, 1, 2]), 0)
+                programmable::prepare(env, pointer, 4, 1, None, Some(indices), 0)
             };
             let outcome = if cached {
-                indexed(&mut env(&mut f), pointer, (4, 1, &[0, 1, 2]), build)
+                indexed(&mut env(&mut f), pointer, (4, 1, indices), build)
             } else {
                 let draw = build(&mut env(&mut f)).unwrap();
                 record(&mut env(&mut f), owner, Operation::Draw(draw))
@@ -498,10 +500,15 @@ fn d3d9_differential_frames_match_full_commands_damage_and_pixels_with_statebloc
                         Operation::Draw(templates[n as usize].clone()),
                     )
                 } else {
-                    indexed(&mut env(&mut f), d, (4, 1, &[n]), |_| {
-                        builds.set(builds.get() + 1);
-                        Ok(templates[n as usize].clone())
-                    })
+                    indexed(
+                        &mut env(&mut f),
+                        d,
+                        (4, 1, &buffers::Indices::new(std::iter::once(n))),
+                        |_| {
+                            builds.set(builds.get() + 1);
+                            Ok(templates[n as usize].clone())
+                        },
+                    )
                 };
                 assert_eq!(f.finish(outcome), 0);
             }
@@ -573,9 +580,10 @@ fn d3d9_reuse_signature_prefix_rechecks_locked_streams() {
         f.okay("IDirect3DVertexBuffer9::Lock", &[buffer, 0, 0, output, 0]);
     }
     for _ in 0..2 {
-        let outcome = indexed(&mut env(&mut f), d, (4, 1, &[0, 1, 2]), |env| {
+        let indices = &buffers::Indices::new([0, 1, 2].into_iter());
+        let outcome = indexed(&mut env(&mut f), d, (4, 1, indices), |env| {
             builds.set(builds.get() + 1);
-            programmable::prepare(env, d, 4, 1, None, Some(&[0, 1, 2]), 0)
+            programmable::prepare(env, d, 4, 1, None, Some(indices), 0)
         });
         assert!(matches!(outcome, Outcome::Return(INVALID)));
         f.okay("IDirect3DVertexBuffer9::Unlock", &[buffer]);

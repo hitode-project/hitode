@@ -7,7 +7,9 @@ use crate::shader::{SamplerDimension, Shader, Translation};
 use adv_device::gpu::{
     Attribute, AttributeFormat, IndexBytes, Program, ProgramTexture, ProgrammableDraw, VertexStream,
 };
+use std::rc::Rc;
 mod streams;
+pub(super) use streams::VertexLayout;
 pub(super) mod warmup;
 pub(super) use warmup::warm;
 #[cfg(test)]
@@ -18,7 +20,7 @@ mod tests;
 struct ProgramKey {
     vertex: Option<Id>,
     pixel: Option<Id>,
-    inputs: Vec<(u32, AttributeFormat)>,
+    inputs: Arc<[(u32, AttributeFormat)]>,
     /// Whether the fixed pixel stages combine a second texture stage.
     second: bool,
     features: (u32, bool),
@@ -192,21 +194,17 @@ fn format(kind: u8) -> Result<AttributeFormat, u32> {
         _ => return Err(INVALID),
     })
 }
-fn inputs(env: &Env<'_>, pointer: u32, vs: &Shader) -> Result<Vec<Input>, u32> {
-    let d = device(env, pointer).ok_or(INVALID)?;
-    let hot = d.hot.borrow();
-    let elements = if let Some(id) = hot.buffers.declaration {
+fn inputs(env: &Env<'_>, hot: &HotDevice, vs: &Shader) -> Result<Vec<Input>, u32> {
+    if let Some(id) = hot.buffers.declaration {
         let Some(Payload::Declaration(decl)) = com(env).get_identity(&env.sys.objects, id) else {
             return Err(INVALID);
         };
-        decl.elements.clone()
-    } else {
-        if hot.fixed.fvf == 0 {
-            return Err(UNAVAILABLE);
-        }
-        super::declaration::fvf_elements(hot.fixed.fvf)
-    };
-    declaration_inputs(&elements, vs)
+        return declaration_inputs(&decl.elements, vs);
+    }
+    if hot.fixed.fvf == 0 {
+        return Err(UNAVAILABLE);
+    }
+    declaration_inputs(&super::declaration::fvf_elements(hot.fixed.fvf), vs)
 }
 fn declaration_inputs(elements: &[[u8; 8]], vs: &Shader) -> Result<Vec<Input>, u32> {
     let mut result = Vec::new();
@@ -336,25 +334,86 @@ impl Samplers {
     }
 }
 
+// Shader selection depends on POSITIONT. The fixed cascade contributes
+// sampler slots and reads only when no pixel shader is bound.
+#[derive(PartialEq, Eq)]
+struct ShaderKey {
+    shaders: [Option<Id>; 2],
+    declaration: Option<Id>,
+    fvf: u32,
+    fixed_reads: u32,
+    second: bool,
+}
+
+pub(super) struct ShaderPlan {
+    key: ShaderKey,
+    vertex: Option<StageProgram>,
+    pixel: Option<StageProgram>,
+    samplers: Samplers,
+}
+
+fn shader_plan(env: &Env<'_>, hot: &HotDevice) -> Result<Rc<ShaderPlan>, u32> {
+    let stages = hot.stages();
+    let key = ShaderKey {
+        shaders: [hot.shaders.vertex, hot.shaders.pixel],
+        declaration: hot.buffers.declaration,
+        fvf: hot.fixed.fvf,
+        fixed_reads: stages.sample_mask(),
+        second: stages.second().is_some(),
+    };
+    if let Some(plan) = hot.shader_plan.borrow().as_ref().filter(|p| p.key == key) {
+        return Ok(plan.clone());
+    }
+    let vertex = stage(env, vertex_shader(env, hot)?)?;
+    let pixel = stage(env, hot.shaders.pixel)?;
+    let samplers = Samplers::resolve(
+        vertex.as_ref().map(|s| s.translation.as_ref()),
+        pixel.as_ref().map(|s| s.translation.as_ref()),
+        stages,
+    )?;
+    let plan = Rc::new(ShaderPlan {
+        key,
+        vertex,
+        pixel,
+        samplers,
+    });
+    hot.shader_plan.replace(Some(plan.clone()));
+    Ok(plan)
+}
+
 pub(super) fn sample_mask(env: &Env<'_>, hot: &HotDevice) -> Result<u32, u32> {
-    let vertex = vertex_shader(env, hot)?;
-    if vertex.is_none() && hot.shaders.pixel.is_none() {
+    if hot.shaders.vertex.is_none() && hot.shaders.pixel.is_none() {
         return Ok(hot.stages().sample_mask());
     }
-    let translation = |id| {
-        shaders::bound(env, id)
-            .ok_or(INVALID)?
-            .translation
-            .as_ref()
-            .map(AsRef::as_ref)
-            .map_err(|_| UNAVAILABLE)
+    Ok(shader_plan(env, hot)?.samplers.reads)
+}
+
+#[derive(PartialEq, Eq)]
+enum VertexKey {
+    Shader(Id, Option<Id>, u32),
+    Fixed(fixed_core::VertexLayout),
+}
+
+fn vertex_layout(
+    env: &Env<'_>,
+    hot: &HotDevice,
+    vs: Option<&StageProgram>,
+    fixed: Option<fixed_core::VertexLayout>,
+) -> Result<Rc<VertexLayout>, u32> {
+    let key = match vs {
+        Some(vs) => VertexKey::Shader(vs.id, hot.buffers.declaration, hot.fixed.fvf),
+        None => VertexKey::Fixed(fixed.unwrap()),
     };
-    Ok(Samplers::resolve(
-        vertex.map(translation).transpose()?,
-        hot.shaders.pixel.map(translation).transpose()?,
-        hot.stages(),
-    )?
-    .reads)
+    if let Some(layout) = hot.vertex_layout.borrow().as_ref().filter(|l| l.key == key) {
+        return Ok(layout.clone());
+    }
+    let inputs = match vs {
+        Some(vs) => inputs(env, hot, &vs.parsed)?,
+        None => fixed_core::inputs(fixed.unwrap()),
+    };
+    let layout = Rc::new(VertexLayout::new(key, inputs));
+    hot.vertex_layout.replace(Some(layout.clone()));
+    Ok(layout)
 }
 
 pub(super) fn prepare(
@@ -363,7 +422,7 @@ pub(super) fn prepare(
     kind: i32,
     count: u32,
     up: Option<(GuestPtr<u8>, u32)>,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
     let result = prepare_checked(env, pointer, kind, count, up, indices, start);
@@ -418,16 +477,14 @@ fn prepare_checked(
     kind: i32,
     count: u32,
     up: Option<(GuestPtr<u8>, u32)>,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
     start: u32,
 ) -> Result<fixed::Draw, u32> {
-    let hot_cell = std::rc::Rc::clone(&device(env, pointer).ok_or(INVALID)?.hot);
-    let (vs_id, ps_id, needs_reset) = (
-        hot_cell.borrow().shaders.vertex,
-        hot_cell.borrow().shaders.pixel,
-        device(env, pointer).unwrap().needs_reset,
-    );
+    let d = device(env, pointer).ok_or(INVALID)?;
+    let needs_reset = d.needs_reset;
+    let hot_cell = d.hot.clone();
     let hot = hot_cell.borrow();
+    let (vs_id, ps_id) = (hot.shaders.vertex, hot.shaders.pixel);
     let stages = hot.stages();
     // Like Wine's DrawPrimitiveUP, allow immediate draws between scenes.
     if needs_reset || (!hot.scene && (up.is_none() || indices.is_some())) {
@@ -436,12 +493,12 @@ fn prepare_checked(
     if vs_id.is_none() && ps_id.is_none() && hot.fixed.render[&152] != 0 {
         return Err(UNAVAILABLE);
     }
-    let vs = stage(env, vertex_shader(env, &hot)?)?;
-    let ps = stage(env, ps_id)?;
+    let plan = shader_plan(env, &hot)?;
+    let (vs, ps) = (&plan.vertex, &plan.pixel);
     let vt = vs.as_ref().map(|s| s.translation.as_ref());
     let pt = ps.as_ref().map(|s| s.translation.as_ref());
     let length = fixed::primitive_length(kind, count)?;
-    if indices.is_some_and(|i| i.len() != length as usize) {
+    if indices.is_some_and(|i| i.bytes.len() != length as usize) {
         return Err(INVALID);
     }
     let instanced = indices.is_some()
@@ -487,31 +544,24 @@ fn prepare_checked(
         .transpose()
         .map_err(fixed::Rejected::from)
         .map_err(|e| e.code)?;
-    let mut output_indices = indices.map(|v| v.iter().copied().collect::<IndexBytes>());
-    let first = indices.and_then(|i| i.iter().min().copied()).unwrap_or(0);
-    let last = output_indices
-        .as_ref()
-        .and_then(IndexBytes::maximum)
-        .unwrap_or(length - 1);
-    let mut vertex_count = last
-        .checked_sub(first)
-        .and_then(|v| v.checked_add(1))
-        .ok_or(INVALID)?;
-    if let Some(i) = &mut output_indices {
-        i.rebase(first);
-    }
-    let input_spec = if let Some(layout) = fixed_layout {
-        fixed_core::inputs(layout)
-    } else {
-        inputs(env, pointer, &vs.as_ref().unwrap().parsed)?
+    let mut output_indices = indices.map(|i| i.bytes.clone());
+    let first = indices.map_or(0, |i| i.first);
+    let last = match &output_indices {
+        Some(i) => first
+            .checked_add(i.maximum().ok_or(INVALID)?)
+            .ok_or(INVALID)?,
+        None => length - 1,
     };
+    let mut vertex_count = last - first + 1;
+    let layout = vertex_layout(env, &hot, vs.as_ref(), fixed_layout)?;
+    let input_spec = &layout.inputs;
     if up.is_some() && fixed_layout.is_some() && input_spec.iter().any(|i| i.stream != 0) {
         return Err(UNAVAILABLE);
     }
     let mut streams = streams::capture(
         env,
-        pointer,
-        &input_spec,
+        &hot,
+        &layout,
         up,
         start,
         first..=last,
@@ -527,7 +577,25 @@ fn prepare_checked(
             !target.extra_colors().is_empty(),
         )?;
     let variant = lowered.program.vertex;
-    let (recording_key, hashed) = recording::draw_state_identity(env, pointer);
+    let mut usage = [vt, pt].map(|t| t.map_or(Default::default(), |t| t.constants));
+    let extra = shaders::bump_constants(&hot.fixed, usage[1]);
+    let (pixel_constants, pixel_key) = hot.shaders.pixel_constants.snapshot(usage[1], &extra);
+    let (vertex_constants, vertex_key) = if let Some(variant) = &variant {
+        let (snapshot, registers) = variant
+            .constants(&hot.fixed)
+            .map_err(fixed::Rejected::from)
+            .map_err(|e| e.code)?;
+        usage[0] = registers;
+        // POSITIONT can bypass a still-bound shader. Keep the same state
+        // identity as the recording and reuse probes.
+        (
+            snapshot,
+            recording::constant_key(env, &hot, crate::shader::Stage::Vertex),
+        )
+    } else {
+        hot.shaders.vertex_constants.snapshot(usage[0], &[])
+    };
+    let (recording_key, hashed) = recording::draw_identity(&hot, vertex_key, pixel_key);
     env.ext.get_mut::<State>().frames.draw_key_hashes += u64::from(hashed);
     let mut draw = fixed::Draw {
         target,
@@ -599,9 +667,9 @@ fn prepare_checked(
         draw.state.topology = adv_device::gpu::Topology::Triangles;
         draw.state.cull = adv_device::gpu::Cull::None;
     }
-    let Samplers { slots, reads } = Samplers::resolve(vt, pt, stages)?;
+    let Samplers { slots, reads } = &plan.samplers;
     let mut bindings = Vec::with_capacity(slots.len());
-    for &(vertex, index) in &slots {
+    for &(vertex, index) in slots {
         let slot = Samplers::slot(vertex, index);
         bindings.push(if !vertex && ps.is_none() && index == 0 {
             ProgramTexture {
@@ -609,7 +677,7 @@ fn prepare_checked(
                 sampler: draw.state.sampler,
             }
         } else if reads & (1 << slot) != 0 {
-            texture(env, pointer, slot, &draw.state)?
+            texture(env, &hot, slot, &draw.state)?
         } else {
             ProgramTexture {
                 image: None,
@@ -683,23 +751,10 @@ fn prepare_checked(
             parameters[14][0] |= 1 << ordinal;
         }
     }
-    let mut usage = [vt, pt].map(|t| t.map_or(Default::default(), |t| t.constants));
-    let extra = shaders::bump_constants(&hot.fixed, usage[1]);
-    let pixel_constants = hot.shaders.pixel_constants.snapshot(usage[1], &extra);
-    let vertex_constants = if let Some(variant) = &variant {
-        let (snapshot, registers) = variant
-            .constants(&hot.fixed)
-            .map_err(fixed::Rejected::from)
-            .map_err(|e| e.code)?;
-        usage[0] = registers;
-        snapshot
-    } else {
-        hot.shaders.vertex_constants.snapshot(usage[0], &[])
-    };
     let key = ProgramKey {
         vertex: vs.as_ref().map(|s| s.id),
         pixel: ps.as_ref().map(|s| s.id),
-        inputs: input_spec.iter().map(|i| (i.register, i.format)).collect(),
+        inputs: layout.formats.clone(),
         second: second.is_some(),
         features: (hot.fixed.render[&152], hot.fixed.render[&28] != 0),
         fixed: features,
@@ -731,8 +786,8 @@ fn prepare_checked(
                     ps.as_ref().map(|s| s.parsed.as_ref()),
                 ],
                 [vt, pt],
-                &input_spec,
-                &slots,
+                input_spec,
+                slots,
                 (second.is_some(), key.features.0, key.features.1, key.fixed),
                 key.fixed_vertex.as_ref(),
             )?;
@@ -762,12 +817,10 @@ fn prepare_checked(
 }
 fn texture(
     env: &Env<'_>,
-    pointer: u32,
+    hot: &HotDevice,
     slot: usize,
     state: &adv_device::gpu::DrawState,
 ) -> Result<ProgramTexture, u32> {
-    let d = device(env, pointer).ok_or(INVALID)?;
-    let hot = d.hot.borrow();
     // Extended slots share the same resource ownership rules as stage zero.
     let id = if slot == 0 {
         hot.texture
@@ -839,7 +892,7 @@ mod cache_tests {
         ProgramKey {
             vertex: None,
             pixel: None,
-            inputs: Vec::new(),
+            inputs: Arc::default(),
             second: false,
             features: (id, false),
             fixed: id,

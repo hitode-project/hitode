@@ -89,6 +89,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         shader_stats: ShaderStats::default(),
         shader_translations: shaders::TranslationCache::default(),
         programs: programmable::ProgramCache::default(),
+        indices: recording::IndexCache::default(),
         shader_cache: None,
         frames: FrameCounters::default(),
         raster_poll: pacing::RasterPoll::default(),

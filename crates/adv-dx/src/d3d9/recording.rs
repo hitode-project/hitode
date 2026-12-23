@@ -16,24 +16,28 @@ mod fast;
 mod key;
 mod reuse;
 pub mod trace;
+pub(super) use fast::IndexCache;
 pub(super) use key::{hash, outputs};
 pub(super) use reuse::{bound, indexed, up};
 pub(super) type DrawStateIdentity = (u128, Option<Id>, Option<Id>, Option<Id>, u128, u128);
 
-pub(super) fn draw_state_identity(env: &Env<'_>, pointer: u32) -> (u128, bool) {
-    let d = device(env, pointer).unwrap();
-    draw_state_identity_of(env, d)
-}
-
 pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) {
     let hot = d.hot.borrow();
+    draw_identity(
+        &hot,
+        constant_key(env, &hot, Stage::Vertex),
+        constant_key(env, &hot, Stage::Pixel),
+    )
+}
+
+pub(super) fn draw_identity(hot: &HotDevice, vertex: u128, pixel: u128) -> (u128, bool) {
     let identity = (
         hot.fixed_draw_key(),
         hot.shaders.vertex,
         hot.shaders.pixel,
         hot.buffers.declaration,
-        constant_key(env, &hot, Stage::Vertex),
-        constant_key(env, &hot, Stage::Pixel),
+        vertex,
+        pixel,
     );
     if let Some((last, key)) = hot.draw_key.get()
         && last == identity
@@ -45,7 +49,7 @@ pub(super) fn draw_state_identity_of(env: &Env<'_>, d: &Device) -> (u128, bool) 
     (key, true)
 }
 
-fn constant_key(env: &Env<'_>, hot: &HotDevice, stage: Stage) -> u128 {
+pub(super) fn constant_key(env: &Env<'_>, hot: &HotDevice, stage: Stage) -> u128 {
     let usage = hot
         .shaders
         .binding(stage)
@@ -61,7 +65,7 @@ fn constant_key(env: &Env<'_>, hot: &HotDevice, stage: Stage) -> u128 {
 
 #[cfg(test)]
 pub(super) fn draw_key(env: &Env<'_>, pointer: u32) -> u128 {
-    draw_state_identity(env, pointer).0
+    draw_state_identity_of(env, device(env, pointer).unwrap()).0
 }
 
 #[derive(Clone, Copy, Debug)]

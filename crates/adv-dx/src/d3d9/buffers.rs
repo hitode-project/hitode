@@ -758,15 +758,34 @@ fn draw(env: &mut Env<'_>, this: GuestPtr<()>, kind: i32, start: u32, count: u32
         })
     })
 }
+/// The captured order is relative to its first vertex. A base-vertex
+/// change only moves the stream window, without changing any index.
+#[derive(Clone)]
+pub(super) struct Indices {
+    pub first: u32,
+    pub bytes: adv_device::gpu::IndexBytes,
+}
+impl Indices {
+    pub(super) fn new(raw: impl Iterator<Item = u32>) -> Self {
+        let mut first = u32::MAX;
+        let mut bytes: adv_device::gpu::IndexBytes =
+            raw.inspect(|&n| first = first.min(n)).collect();
+        if first != 0 {
+            bytes.rebase(first);
+        }
+        Self { first, bytes }
+    }
+}
+
 fn decode_indices(
-    env: &Env<'_>,
+    env: &mut Env<'_>,
     data: u32,
     format: i32,
     count: u32,
     minimum: u32,
     vertices: u32,
     base: i32,
-) -> Result<Vec<u32>, u32> {
+) -> Result<Indices, u32> {
     let width = match format {
         101 => 2,
         102 => 4,
@@ -778,22 +797,28 @@ fn decode_indices(
         .checked_add(vertices)
         .filter(|_| vertices > 0)
         .ok_or(INVALID)?;
-    let mut raw = vec![0; bytes as usize];
-    env.cpu.read(data, &mut raw).map_err(|_| INVALID)?;
-    let mut indices = Vec::with_capacity(count as usize);
-    for word in raw.chunks_exact(width as usize) {
-        let index = match *word {
+    let mut owned;
+    let raw = if let Some(raw) = env.cpu.shared_bytes(data, bytes as usize) {
+        raw
+    } else {
+        owned = vec![0; bytes as usize];
+        env.cpu.read(data, &mut owned).map_err(|_| INVALID)?;
+        &owned
+    };
+    let cache = &mut env.ext.get_mut::<State>().indices;
+    let mut indices = cache.capture(raw, width as usize, || {
+        let values = raw.chunks_exact(width as usize).map(|word| match *word {
             [a, b] => u32::from(u16::from_le_bytes([a, b])),
             [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
             _ => unreachable!("index widths are two or four bytes"),
-        };
-        if index < minimum || index >= end || index > 0x000f_ffff {
-            return Err(INVALID);
-        }
-        let adjusted = i64::from(index) + i64::from(base);
-        let physical = u32::try_from(adjusted).map_err(|_| INVALID)?;
-        indices.push(physical);
+        });
+        Indices::new(values)
+    });
+    let last = indices.first + indices.bytes.maximum().ok_or(INVALID)?;
+    if indices.first < minimum || last >= end || last > 0x000f_ffff {
+        return Err(INVALID);
     }
+    indices.first = indices.first.checked_add_signed(base).ok_or(INVALID)?;
     Ok(indices)
 }
 #[win32(d3d9,name="IDirect3DDevice9::DrawIndexedPrimitive",level=implement)]

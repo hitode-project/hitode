@@ -90,11 +90,17 @@ impl<K, V> GenerationalCache<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenerationalCache<K, V> {
-    fn get_current(&self, key: &K) -> Option<&V> {
+    fn get_current<Q: Eq + Hash + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         self.states.get(key).map(|slot| &slot.value)
     }
 
-    fn promote(&mut self, key: &K) -> Option<&V> {
+    fn promote<Q: Eq + Hash + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+    {
         if self.previous.is_empty() {
             return None;
         }
@@ -149,6 +155,43 @@ impl<K: Eq + Hash, V> GenerationalCache<K, V> {
                 true
             }
         }
+    }
+}
+
+/// Index order survives changes to vertex positions, constants and targets.
+/// The bytes themselves are the key, independently for each index width.
+#[derive(Default)]
+pub(in crate::d3d9) struct IndexCache {
+    narrow: GenerationalCache<Box<[u8]>, buffers::Indices>,
+    wide: GenerationalCache<Box<[u8]>, buffers::Indices>,
+}
+
+impl IndexCache {
+    pub(in crate::d3d9) fn capture(
+        &mut self,
+        raw: &[u8],
+        width: usize,
+        decode: impl FnOnce() -> buffers::Indices,
+    ) -> buffers::Indices {
+        let bytes = raw.len() + raw.len() / width * 4;
+        if bytes > MAX_ENTRY_BYTES {
+            return decode();
+        }
+        let table = if width == 2 {
+            &mut self.narrow
+        } else {
+            &mut self.wide
+        };
+        if let Some(hit) = table
+            .get_current(raw)
+            .cloned()
+            .or_else(|| table.promote(raw).cloned())
+        {
+            return hit;
+        }
+        let indices = decode();
+        table.insert(raw.into(), indices.clone(), bytes);
+        indices
     }
 }
 
@@ -252,7 +295,7 @@ pub(super) fn input(
                 buffer.len.checked_sub(offset)?,
             )
         }
-        reuse::Mode::Indexed => return None,
+        reuse::Mode::Indexed(_) => return None,
     };
     if stride == 0 || stride > 2048 || !stride.is_multiple_of(4) {
         return None;

@@ -9,7 +9,7 @@ pub(super) type Cache = crate::record::reuse::Cache<Id, Entry>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Mode {
-    Indexed,
+    Indexed(u32),
     Up(u32),
     Bound(u32),
 }
@@ -195,7 +195,7 @@ fn probe_content_key(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32
 }
 
 fn fixed_bucket(d: &Device, request: (i32, u32, Mode)) -> Option<u128> {
-    if matches!(request.2, Mode::Indexed) {
+    if matches!(request.2, Mode::Indexed(_)) {
         return None;
     }
     let hot = d.hot.borrow();
@@ -227,14 +227,14 @@ fn unchanged(env: &Env<'_>, spans: &fixed::CapturedSpans, up: Option<u32>) -> bo
 pub(in crate::d3d9) fn indexed(
     env: &mut Env<'_>,
     pointer: u32,
-    request: (i32, u32, &[u32]),
+    request: (i32, u32, &buffers::Indices),
     build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
 ) -> Outcome {
     draw(
         env,
         pointer,
-        (request.0, request.1, Mode::Indexed),
-        request.2,
+        (request.0, request.1, Mode::Indexed(request.2.first)),
+        &request.2.bytes,
         None,
         build,
     )

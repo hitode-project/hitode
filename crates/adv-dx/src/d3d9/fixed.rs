@@ -486,7 +486,7 @@ pub(super) fn prepare_bound(
     kind: i32,
     count: u32,
     start: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, None, indices, start)
 }
@@ -521,7 +521,7 @@ pub(super) fn prepare(
     count: u32,
     data: GuestPtr<u8>,
     stride: u32,
-    indices: Option<&[u32]>,
+    indices: Option<&buffers::Indices>,
 ) -> Result<Draw, u32> {
     programmable::prepare(env, pointer, kind, count, Some((data, stride)), indices, 0)
 }

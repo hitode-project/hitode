@@ -238,9 +238,10 @@ impl Constants {
         &self,
         usage: adv_device::constants::ConstantUsage,
         extra: &[(usize, [u32; 4])],
-    ) -> adv_device::gpu::ConstantSnapshot {
+    ) -> (adv_device::gpu::ConstantSnapshot, u128) {
         let captured = self.capture(usage, extra, true);
-        captured.as_ref().unwrap().snapshot.clone().unwrap()
+        let c = captured.as_ref().unwrap();
+        (c.snapshot.clone().unwrap(), c.key)
     }
     fn register_bits(&self, n: usize) -> [u32; 4] {
         match n {
