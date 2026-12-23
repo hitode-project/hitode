@@ -22,6 +22,7 @@ const MUTEX_KIND: u32 = 12;
 const MUTEX_SIZE: usize = 24;
 const MUTEX_RECURSIVE: u32 = 1;
 const RWLOCK_SIZE: usize = 32;
+const EAGAIN: u32 = 11;
 const EDEADLK: u32 = 35;
 const EPERM: u32 = 1;
 const ONCE_RUNNING: u32 = 1;
@@ -74,7 +75,10 @@ impl Mutexes {
                 if kind & 3 != MUTEX_RECURSIVE {
                     return Some(EDEADLK);
                 }
-                *depth += 1;
+                let Some(next) = depth.checked_add(1) else {
+                    return Some(EAGAIN);
+                };
+                *depth = next;
             }
         }
         Some(0)
