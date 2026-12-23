@@ -1756,7 +1756,13 @@ fn stored_multisample_target_resolves_in_the_view_format() {
     let resolved = image(1, "resolved");
     let mut desc = gpu.solid_desc(FORMATS[0]);
     desc.samples = 4;
-    desc.sample_mask = 0b0011;
+    // The pipeline sample mask is Vulkan-only. Both backends accept fragment coverage.
+    let shader = gpu.shader(
+        "struct Pixel { @location(0) color: vec4<f32>, @builtin(sample_mask) mask: u32 }
+         @fragment fn fs() -> Pixel { return Pixel(vec4<f32>(1.0), 3u); }",
+        7,
+    );
+    desc.fragment = Some(shader.entry("fs", Stage::Fragment).unwrap());
     let pipeline = gpu.pipeline(&desc);
     draw_solid(
         &mut gpu,
