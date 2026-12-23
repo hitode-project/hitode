@@ -150,6 +150,7 @@ fn check_sparse_constants(verify: bool) {
                     vertices: Arc::default(),
                     texcoords: None,
                     state: d.state,
+                    raster_key: None,
                     programmable: Some(full.clone()),
                     recording_key: d.recording_key,
                     program_key: d.program_key,

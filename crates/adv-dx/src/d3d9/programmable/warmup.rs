@@ -81,8 +81,8 @@ fn schedule(
     let prediction = fixed::topology(kind)
         .ok()
         .and_then(|topology| fixed::prepare_state(env, pointer, topology, None).ok())
-        .map(|(target, _, lowered)| {
-            let state = lowered.state;
+        .map(|(target, _, raster)| {
+            let state = raster.lowered.state;
             let textures = std::array::from_fn(|slot| texture(env, &hot, slot, &state).ok());
             (target, state, textures)
         });

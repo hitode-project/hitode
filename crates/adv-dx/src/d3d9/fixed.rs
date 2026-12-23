@@ -11,6 +11,7 @@ pub(in crate::d3d9) use state_map::{
     stage_value, transform_slot,
 };
 use state_map::{to_scissor, to_viewport};
+use std::rc::Rc;
 
 pub(super) type CapturedSpans = Vec<CapturedSpan>;
 
@@ -39,14 +40,27 @@ impl CapturedSpan {
     }
 }
 
+/// Raster state and fixed parameters independent of vertex storage, shader
+/// registers and current content versions.
+pub(super) struct Raster {
+    fixed_key: u128,
+    layout: core_fixed::Layout,
+    bias: Option<u32>,
+    pub lowered: core_fixed::Lowered,
+    pub raster_key: u128,
+    pub parameters: [[u32; 4]; 40],
+}
+
 pub(super) struct CachedFixed {
     state: Fixed,
+    raster: std::cell::RefCell<Option<Rc<Raster>>>,
     pub(super) captures: std::cell::RefCell<Option<CapturedSpans>>,
 }
 impl CachedFixed {
     pub(super) fn new(dialect: Dialect, width: u32, height: u32) -> Self {
         Self {
             state: state_map::defaults(dialect, width, height),
+            raster: Default::default(),
             captures: Default::default(),
         }
     }
@@ -133,6 +147,7 @@ pub(super) struct Draw {
     pub vertices: Arc<Vec<Vertex>>,
     pub texcoords: Option<(usize, Arc<Vec<[f32; 4]>>)>,
     pub state: DrawState,
+    pub raster_key: Option<u128>,
     pub programmable: Option<Arc<adv_device::gpu::ProgrammableDraw>>,
     pub recording_key: u128,
     pub program_key: u128,
@@ -567,7 +582,7 @@ pub(super) fn prepare_state(
     pointer: u32,
     topology: Topology,
     vertex: Option<core_fixed::VertexProgram>,
-) -> Result<(Target, Option<Image>, core_fixed::Lowered), Rejected> {
+) -> Result<(Target, Option<Image>, Rc<Raster>), Rejected> {
     let d = device(env, pointer).ok_or(INVALID)?;
     let hot = d.hot.borrow();
     let f = &hot.fixed;
@@ -622,8 +637,28 @@ pub(super) fn prepare_state(
         texture: image.as_ref().map(|image| (image.mip_levels(), lod)),
         stages,
     };
+    let fixed_key = hot.fixed_draw_key();
+    let bias = hot.zbias_scale.map(f32::to_bits);
+    if let Some(raster) = f.raster.borrow().as_ref()
+        && raster.fixed_key == fixed_key
+        && raster.bias == bias
+        && raster.layout == layout
+    {
+        return Ok((target, image, raster.clone()));
+    }
     let lowered = core_fixed::lower(f, &layout, state_map::rules(&hot))?;
-    Ok((target, image, lowered))
+    let raster_key = recording::raster_key(lowered.state);
+    let parameters = programmable::raster_parameters(f, stages, &lowered);
+    let raster = Rc::new(Raster {
+        fixed_key,
+        layout,
+        bias,
+        lowered,
+        raster_key,
+        parameters,
+    });
+    *f.raster.borrow_mut() = Some(raster.clone());
+    Ok((target, image, raster))
 }
 
 pub(super) fn topology(kind: i32) -> Result<Topology, u32> {

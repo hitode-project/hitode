@@ -28,7 +28,7 @@ pub(super) fn target_key(t: &Target) -> TargetKey {
         t.depth().map(|d| (d.width(), d.height(), d.format())),
     )
 }
-pub(super) fn raster(s: DrawState) -> u128 {
+pub(in crate::d3d9) fn raster(s: DrawState) -> u128 {
     let DrawState {
         topology,
         last_pixel,
@@ -583,7 +583,7 @@ fn draw_state(draw: &fixed::Draw, h: &mut Hasher) {
         3u8,
         target_key(&draw.target),
         draw.image.as_ref().map(image),
-        raster(draw.state),
+        draw.raster_key.unwrap_or_else(|| raster(draw.state)),
         &draw.recording_key,
         &draw.program_key,
     )

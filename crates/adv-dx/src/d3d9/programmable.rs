@@ -17,7 +17,7 @@ mod tests;
 // Shader identities, input registers and fixed-function variants determine the
 // assembled entry points.
 #[derive(Clone, PartialEq, Eq)]
-struct ProgramKey {
+pub(super) struct ProgramKey {
     vertex: Option<Id>,
     pixel: Option<Id>,
     inputs: Arc<[(u32, AttributeFormat)]>,
@@ -44,10 +44,10 @@ impl std::hash::Hash for ProgramKey {
 }
 #[derive(Default)]
 pub(super) struct ProgramCache {
-    entries: std::collections::HashMap<ProgramKey, (Program, u128, u64)>,
+    entries: rustc_hash::FxHashMap<ProgramKey, (Program, u128, u64)>,
     bytes: usize,
     clock: u64,
-    warming: std::collections::HashMap<ProgramKey, adv_device::gpu::compile::Compile<Program>>,
+    warming: rustc_hash::FxHashMap<ProgramKey, adv_device::gpu::compile::Compile<Program>>,
     warming_bytes: usize,
     warming_order: std::collections::VecDeque<(ProgramKey, usize)>,
     /// The last programmable draw's primitive type and user-pointer stride:
@@ -471,6 +471,56 @@ fn color_features(
         0
     }))
 }
+pub(super) fn raster_parameters(
+    fixed: &fixed::Fixed,
+    stages: fixed_core::Stages,
+    lowered: &fixed_core::Lowered,
+) -> [[u32; 4]; 40] {
+    let v = lowered.state.viewport;
+    let mut parameters = [[0; 4]; 40];
+    parameters[0] = [
+        v.width.to_bits(),
+        v.height.to_bits(),
+        v.x.to_bits(),
+        v.y.to_bits(),
+    ];
+    parameters[1] = [
+        op(lowered.state.texture_op),
+        op(lowered.state.alpha_texture_op),
+        compare(lowered.state.alpha_test),
+        lowered.state.alpha_reference.to_bits(),
+    ];
+    parameters[13] = stages.second().unwrap_or_default();
+    parameters[36] = fixed_core::tnl::color(fixed.render[&60]).map(f32::to_bits);
+    parameters[37] = stages.first();
+    parameters[38] = lowered.raster_parameters;
+    parameters[3] = [fixed.render[&152], fixed.render[&28], fixed.render[&35], 0];
+    for n in 0..6 {
+        parameters[4 + n] = fixed.clip_planes[n].map(f32::to_bits);
+    }
+    let color = fixed.render[&34];
+    parameters[10] = [
+        ((color >> 16) & 255) as f32 / 255.,
+        ((color >> 8) & 255) as f32 / 255.,
+        (color & 255) as f32 / 255.,
+        1.,
+    ]
+    .map(f32::to_bits);
+    parameters[11] = [
+        fixed.render[&36],
+        fixed.render[&37],
+        fixed.render[&38],
+        fixed.render[&154],
+    ];
+    parameters[12] = [
+        fixed.render[&155],
+        fixed.render[&166],
+        fixed.render[&156],
+        0,
+    ];
+    parameters
+}
+
 fn prepare_checked(
     env: &mut Env<'_>,
     pointer: u32,
@@ -568,8 +618,9 @@ fn prepare_checked(
         instanced,
         fixed_layout.is_some(),
     )?;
-    let (target, image, lowered) =
+    let (target, image, raster) =
         fixed::prepare_state(env, pointer, topology, variant).map_err(|e| e.code)?;
+    let lowered = &raster.lowered;
     let features = lowered.program.features
         | color_features(
             ps.as_ref().map(|s| s.parsed.as_ref()),
@@ -601,6 +652,7 @@ fn prepare_checked(
         target,
         image,
         state: lowered.state,
+        raster_key: Some(raster.raster_key),
         vertices: Arc::default(),
         texcoords: None,
         programmable: None,
@@ -666,6 +718,7 @@ fn prepare_checked(
         output_indices = None;
         draw.state.topology = adv_device::gpu::Topology::Triangles;
         draw.state.cull = adv_device::gpu::Cull::None;
+        draw.raster_key = None;
     }
     let Samplers { slots, reads } = &plan.samplers;
     let mut bindings = Vec::with_capacity(slots.len());
@@ -687,60 +740,14 @@ fn prepare_checked(
     }
     let second = stages.second();
 
-    let v = draw.state.viewport;
-    let mut parameters = [[0; 4]; 40];
-    parameters[0] = [
-        v.width.to_bits(),
-        v.height.to_bits(),
-        v.x.to_bits(),
-        v.y.to_bits(),
-    ];
-    parameters[1] = [
-        op(draw.state.texture_op),
-        op(draw.state.alpha_texture_op),
-        compare(draw.state.alpha_test),
-        draw.state.alpha_reference.to_bits(),
-    ];
+    let mut parameters = raster.parameters;
     parameters[2][0] = u32::from(
         draw.image
             .as_ref()
             .is_some_and(|i| i.alpha_mode() == adv_device::gpu::AlphaMode::Opaque),
     );
     parameters[2][3] = u32::from(expand_points);
-    parameters[13] = second.unwrap_or_default();
-    parameters[36] = fixed_core::tnl::color(hot.fixed.render[&60]).map(f32::to_bits);
-    parameters[37] = stages.first();
-    parameters[38] = lowered.raster_parameters;
     parameters[15][0] = fixed_layout.map_or(0, |l| if l.transformed { 1 } else { 2 });
-    parameters[3] = [
-        hot.fixed.render[&152],
-        hot.fixed.render[&28],
-        hot.fixed.render[&35],
-        0,
-    ];
-    for n in 0..6 {
-        parameters[4 + n] = hot.fixed.clip_planes[n].map(f32::to_bits);
-    }
-    let color = hot.fixed.render[&34];
-    parameters[10] = [
-        ((color >> 16) & 255) as f32 / 255.,
-        ((color >> 8) & 255) as f32 / 255.,
-        (color & 255) as f32 / 255.,
-        1.,
-    ]
-    .map(f32::to_bits);
-    parameters[11] = [
-        hot.fixed.render[&36],
-        hot.fixed.render[&37],
-        hot.fixed.render[&38],
-        hot.fixed.render[&154],
-    ];
-    parameters[12] = [
-        hot.fixed.render[&155],
-        hot.fixed.render[&166],
-        hot.fixed.render[&156],
-        0,
-    ];
     for (ordinal, binding) in bindings.iter().enumerate() {
         parameters[16 + ordinal] = adv_device::gpu::sampler_parameters(binding.sampler);
         if binding
@@ -760,46 +767,59 @@ fn prepare_checked(
         fixed: features,
         fixed_vertex: variant,
     };
+    let generated = u64::from(key.fixed_vertex.is_some());
+    let local_hit = hot
+        .program_hit
+        .borrow()
+        .as_ref()
+        .filter(|(cached_key, _, _)| cached_key == &key)
+        .map(|(_, program, program_key)| (program.clone(), *program_key));
     drop(hot);
     let report = env.ext.get_mut::<State>();
-    let cache = &mut report.programs;
-    let generated = u64::from(key.fixed_vertex.is_some());
-    let (program, program_key) = if let Some(hit) = cache.get(&key) {
+    let (program, program_key) = if let Some(hit) = local_hit {
         report.frames.fixed_shader_cache_hits += generated;
         hit
     } else {
-        let prepared = cache.warming.remove(&key).and_then(|job| {
-            let at = cache
-                .warming_order
-                .iter()
-                .position(|(k, _)| k == &key)
-                .unwrap();
-            cache.warming_bytes -= cache.warming_order.remove(at).unwrap().1;
-            job.wait().as_ref().ok().cloned()
-        });
-        let program = if let Some(program) = prepared {
-            program
+        let cache = &mut report.programs;
+        let hit = if let Some(hit) = cache.get(&key) {
+            report.frames.fixed_shader_cache_hits += generated;
+            hit
         } else {
-            let source = source::build_with_fixed(
-                [
-                    vs.as_ref().map(|s| s.parsed.as_ref()),
-                    ps.as_ref().map(|s| s.parsed.as_ref()),
-                ],
-                [vt, pt],
-                input_spec,
-                slots,
-                (second.is_some(), key.features.0, key.features.1, key.fixed),
-                key.fixed_vertex.as_ref(),
-            )?;
-            let mut program = Program::new(source.into(), slots.iter().map(|s| s.0).collect());
-            program.constants = usage;
-            report.frames.fixed_shaders_built += generated;
-            program
+            let prepared = cache.warming.remove(&key).and_then(|job| {
+                let at = cache
+                    .warming_order
+                    .iter()
+                    .position(|(k, _)| k == &key)
+                    .unwrap();
+                cache.warming_bytes -= cache.warming_order.remove(at).unwrap().1;
+                job.wait().as_ref().ok().cloned()
+            });
+            let program = if let Some(program) = prepared {
+                program
+            } else {
+                let source = source::build_with_fixed(
+                    [
+                        vs.as_ref().map(|s| s.parsed.as_ref()),
+                        ps.as_ref().map(|s| s.parsed.as_ref()),
+                    ],
+                    [vt, pt],
+                    input_spec,
+                    slots,
+                    (second.is_some(), key.features.0, key.features.1, key.fixed),
+                    key.fixed_vertex.as_ref(),
+                )?;
+                let mut program = Program::new(source.into(), slots.iter().map(|s| s.0).collect());
+                program.constants = usage;
+                report.frames.fixed_shaders_built += generated;
+                program
+            };
+            let program_key = recording::hash(&key);
+            report.frames.draw_key_hashes += 1;
+            cache.insert(key.clone(), program.clone(), program_key);
+            (program, program_key)
         };
-        let program_key = recording::hash(&key);
-        report.frames.draw_key_hashes += 1;
-        cache.insert(key, program.clone(), program_key);
-        (program, program_key)
+        *hot_cell.borrow().program_hit.borrow_mut() = Some((key, hit.0.clone(), hit.1));
+        hit
     };
     draw.program_key = program_key;
     draw.programmable = Some(Arc::new(ProgrammableDraw {

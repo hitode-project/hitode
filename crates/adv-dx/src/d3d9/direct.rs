@@ -122,6 +122,8 @@ pub(super) struct HotDevice {
     dirty_fingerprints: Cell<u32>,
     pub(super) shader_plan: RefCell<Option<Rc<programmable::ShaderPlan>>>,
     pub(super) vertex_layout: RefCell<Option<Rc<programmable::VertexLayout>>>,
+    pub(super) program_hit:
+        RefCell<Option<(programmable::ProgramKey, adv_device::gpu::Program, u128)>>,
     pub(super) draw_key: std::cell::Cell<Option<(recording::DrawStateIdentity, u128)>>,
     pub(super) target_size: Option<(u32, u32)>,
     pub(super) recording: bool,
@@ -156,6 +158,7 @@ impl HotDevice {
             dirty_fingerprints: Cell::new(0),
             shader_plan: Default::default(),
             vertex_layout: Default::default(),
+            program_hit: Default::default(),
             draw_key: Default::default(),
             target_size: None,
             recording: false,

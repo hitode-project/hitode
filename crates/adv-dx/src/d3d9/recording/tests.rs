@@ -193,6 +193,7 @@ fn draw(f: &mut Fixture) -> fixed::Draw {
         .into(),
         texcoords: None,
         state: DrawState::new(16, 12),
+        raster_key: None,
         programmable: None,
         recording_key: 0,
         program_key: 0,

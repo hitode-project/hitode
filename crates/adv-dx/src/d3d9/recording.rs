@@ -17,7 +17,7 @@ mod key;
 mod reuse;
 pub mod trace;
 pub(super) use fast::IndexCache;
-pub(super) use key::{hash, outputs};
+pub(super) use key::{hash, outputs, raster as raster_key};
 pub(super) use reuse::{bound, indexed, up};
 pub(super) type DrawStateIdentity = (u128, Option<Id>, Option<Id>, Option<Id>, u128, u128);
 
