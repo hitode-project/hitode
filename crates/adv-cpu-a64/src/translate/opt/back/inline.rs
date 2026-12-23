@@ -4,13 +4,13 @@ use super::super::recovery::{
     self, FlagExpr, FlagGroup, FlagSelect, IrRecord, Location, Recipe, X87,
 };
 use super::{
-    A, ALIAS, Assumed, B, C, Cond, D, E, Emitter, Extend, FlagKind, FlagRecipe, Float, FpOp, Host,
-    Index, IntOp, Label, Lsl, Narrow, Op, RT, Record, RecordId, Reg, Runtime, Source, T, Type, U,
-    Unary, VMem, Value, W, WINDOW, X, add, add_ext, add_imm, and, and_imm, bfi, bic, clz, cmp,
-    cmp_imm, csel, cset, dfloat, eor, fcmp, fcmp_zero, fmov_from_v, fmsub, fnmsub, int_immediate,
-    ldp, ldr, ldr_narrow, ldr_reg, ldrh, ldur, lsl_imm, lsr_imm, mov, movz, mrs_nzcv, msr_nzcv,
-    offset_of, orr, orr_imm, runtime, shiftv, stp, str, str_narrow, str_reg, strh, stur, sub, ubfx,
-    unary, vfneg2d, vldr, vldur, vstur,
+    A, ALIAS, Assumed, B, C, Cond, D, E, Emitter, Extend, FlagKind, FlagRecipe, Float, FpOp, Held,
+    Host, Index, IntOp, Label, Leave, Lsl, Narrow, Op, RT, Record, RecordId, Reg, Runtime, Source,
+    T, Type, U, Unary, VMem, Value, W, WINDOW, X, add, add_ext, add_imm, and, and_imm, bfi, bic,
+    clz, cmp, cmp_imm, csel, cset, dfloat, eor, fcmp, fcmp_zero, fmov_from_v, fmsub, fnmsub,
+    int_immediate, ldp, ldr, ldr_narrow, ldr_reg, ldrh, ldur, lsl_imm, lsr_imm, mov, movz,
+    mrs_nzcv, msr_nzcv, offset_of, orr, orr_imm, runtime, shiftv, stp, str, str_narrow, str_reg,
+    strh, stur, sub, ubfx, unary, vfneg2d, vldr, vldur, vstur,
 };
 use crate::translate::lower::fp_state;
 use crate::translate::lower::stubs;
@@ -483,6 +483,39 @@ impl Emitter<'_> {
         ]);
     }
 
+    /// The current value of `held`, in T unless a register has it. Nothing if
+    /// frame cells of other shapes hold it.
+    pub(super) fn held(&mut self, record: &Record<Host>, held: Held) -> Option<Reg> {
+        let entry = |r: u8| ENTRY + ENTRY_REGS + 4 * u32::from(r);
+        match held {
+            Held::Reg(r) => match record.regs[usize::from(r)] {
+                Some(value) => Some(self.gp_at(numeric(value), T)),
+                None => {
+                    self.asm.emit(ldr(W, T, RT, entry(r)));
+                    Some(T)
+                }
+            },
+            Held::Cell(offset) => {
+                let end = offset + 4;
+                let mut cells = record.frame.iter();
+                match cells.find(|&&(at, width, _)| at < end && offset < at + i32::from(width)) {
+                    Some(&(at, 4, value)) if at == offset => Some(self.gp_at(numeric(value), T)),
+                    Some(_) => None,
+                    None => {
+                        let step = if offset < 0 { super::sub_imm } else { add_imm };
+                        let view = self.data_view();
+                        self.asm.emit_all(&[
+                            ldr(W, T, RT, entry(4)),
+                            step(W, T, T, offset.unsigned_abs(), false),
+                            ldr_reg(W, T, view, T, false),
+                        ]);
+                        Some(T)
+                    }
+                }
+            }
+        }
+    }
+
     /// Reads or writes the little-endian bytes of a frame cell.
     fn frame_cell(&mut self, load: bool, reg: Reg, offset: i32, width: u8) {
         self.asm.emit(ldr(W, S2, RT, ENTRY + ENTRY_REGS + 4 * 4));
@@ -523,7 +556,7 @@ impl Emitter<'_> {
         ir: &IrRecord,
         assumed: &Assumed,
         bytes: u64,
-        (arrival, checkpoint): (bool, bool),
+        (arrival, leave): (bool, Leave),
     ) {
         let start = self.asm.offset();
         let record = recovery::lower_record(ir, &self.locations);
@@ -600,7 +633,7 @@ impl Emitter<'_> {
             });
             probation.exit(&mut self.asm, record.eip, rows);
         }
-        if checkpoint {
+        if leave == Leave::Checkpoint {
             let tier1 = self.asm.label();
             self.asm.emit(ldr(W, T, RT, runtime::DEFERRED));
             self.asm.cbz(W, false, T, tier1);

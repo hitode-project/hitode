@@ -985,6 +985,10 @@ impl Builder<'_> {
         if inst.effects.writes != crate::translate::front::flags::FlagSet::NONE {
             state.test = None;
         }
+        // Only a target that entry registers name can be checked once.
+        if inst.expects.is_some() {
+            return None;
+        }
         match inst.op {
             Op::Nop | Op::Jmp(_) | Op::Jcc(Cc::Flags(_), _) => {}
             Op::Mov(dst, src) => {

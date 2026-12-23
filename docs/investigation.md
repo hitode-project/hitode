@@ -29,6 +29,12 @@ target/scratch/<agent>/          # one-off scripts and intermediate files
 | Wrong behavior after some interaction | Explore to that step in a `hitode_control.py` session, then replay its `schedule.jsonl` with `play_session.py` | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
 | Wrong picture | A `checkpoint` or `capture` | `--gpu-software` compares adapters, and `trace_hresult.py` shows rendering failures. |
 
+For a black DirectShow or Windows Media picture, the final `--report` includes count-only `native_media` diagnostics. WMV sample-request calls, polls, waits, invalid arguments, no-stream and no-data results distinguish an absent request from a request waiting for media. Decoded video frame counts, DirectShow publication counts, layer updates and the last visible layer geometry distinguish decode, delivery and composition boundaries. The report does not include media bytes or frame pixels.
+
+The WMV `reader_events` array retains up to 512 numeric tuples `[reader, event, first, second]`. Event codes are 0 for open and stream count, 1 for stream number and media kind (audio 1, video 2), 2 for stream-to-output mapping, 3 for output format count, 5 for selected stream and selection value, 6 for stream and compressed-read mode, 8 for close and stream count, 9 for a stream's selected and compressed state at close, 10 for the format index (high 32 bits) and stream number (low 32 bits) followed by packed rate/channel or width/height from `GetOutputFormat`, and 11 for the guest return address and process context at `Close`. `reader_event_drops` counts events beyond the cap. Address values remain in local run reports.
+
+The WMV report also counts `IStream` seek and read calls, failures, bytes, empty reads, and read loops that reached their terminal read. These counters retain no stream data.
+
 Authored fixtures and generators for one area:
 
 | Symptom | First | Then |

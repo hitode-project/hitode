@@ -12,6 +12,10 @@ pub(crate) enum ResidentCold {
     FrameDisjoint,
     Division,
     Alignment,
+    /// A value that the form relies on differs, as an indirect target.
+    Unexpected,
+    /// A locked operation reached shared or misaligned memory.
+    Shared,
 }
 
 #[cfg(native)]
@@ -25,6 +29,8 @@ impl ResidentCold {
             n if n == ResidentCold::FrameDisjoint as u64 => ResidentCold::FrameDisjoint,
             n if n == ResidentCold::Division as u64 => ResidentCold::Division,
             n if n == ResidentCold::Alignment as u64 => ResidentCold::Alignment,
+            n if n == ResidentCold::Unexpected as u64 => ResidentCold::Unexpected,
+            n if n == ResidentCold::Shared as u64 => ResidentCold::Shared,
             _ => unreachable!("resident cold reason"),
         };
         Some((detail as u32, reason))

@@ -1,5 +1,7 @@
-export type FolderChoiceResult = "granted" | "copy" | null;
-export type FolderChoiceMode = "permission" | "copy";
+export type FolderChoiceResult = "granted" | "copy" | "direct" | null;
+/** iOS advises copying when the signature looks wrong, a pick came back empty, or access was denied. */
+export type FolderAccessMode = "mismatch" | "empty" | "denied";
+export type FolderChoiceMode = "permission" | "copy" | FolderAccessMode;
 
 export interface FolderChoicePrompt {
   mode: FolderChoiceMode;

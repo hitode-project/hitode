@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Host as WineHost, Session, SessionOptions, Stop};
@@ -1066,6 +1067,93 @@ fn report(
         ));
     }
     fields.push(format!("\"codec\": {codec}"));
+    let (wmv, video) = adv_runtime::wine::media_diagnostics(&session.machine.ext);
+    let last_visible_layer = video.last_visible_layer.map_or_else(
+        || "null".into(),
+        |layer| {
+            format!(
+                concat!(
+                    "{{\"frame_size\":[{},{}],\"source\":[{},{},{},{}],",
+                    "\"destination\":[{},{},{},{}],\"clip\":[{},{},{},{}],",
+                    "\"canvas\":[{},{}]}}"
+                ),
+                layer.frame_width,
+                layer.frame_height,
+                layer.source[0],
+                layer.source[1],
+                layer.source[2],
+                layer.source[3],
+                layer.destination[0],
+                layer.destination[1],
+                layer.destination[2],
+                layer.destination[3],
+                layer.clip[0],
+                layer.clip[1],
+                layer.clip[2],
+                layer.clip[3],
+                layer.canvas[0],
+                layer.canvas[1],
+            )
+        },
+    );
+    let wmv_reader_events = wmv
+        .reader_events
+        .iter()
+        .map(|[reader, event, first, second]| format!("[{reader},{event},{first},{second}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    fields.push(format!(
+        concat!(
+            "\"native_media\": {{\"wmv\": {{\"readers\": {}, ",
+            "\"stream_seek_calls\": {}, \"stream_seek_failures\": {}, ",
+            "\"stream_read_calls\": {}, \"stream_read_failures\": {}, ",
+            "\"stream_read_bytes\": {}, \"stream_read_empty\": {}, ",
+            "\"stream_read_streams_finished\": {}, \"samples\": {}, ",
+            "\"compressed_samples\": {}, \"decoded_samples\": {}, \"sample_bytes\": {}, ",
+            "\"decoded_frames\": {}, \"decoded_video_frames\": {}, ",
+            "\"decode_errors\": {}, \"next_sample_calls\": {}, ",
+            "\"next_sample_polls\": {}, \"next_sample_waits\": {}, ",
+            "\"next_sample_invalid_args\": {}, \"next_sample_no_stream\": {}, ",
+            "\"next_sample_no_data\": {}, \"reader_events\": [{}], ",
+            "\"reader_event_drops\": {}}}, ",
+            "\"directshow_video\": {{\"published_frames\": {}, \"layer_updates\": {}, ",
+            "\"visible_updates\": {}, \"empty_updates\": {}, \"layer_errors\": {}, ",
+            "\"last_frame_size\": [{},{}], \"last_visible_layer\": {}}}}}"
+        ),
+        wmv.readers,
+        wmv.stream_seek_calls,
+        wmv.stream_seek_failures,
+        wmv.stream_read_calls,
+        wmv.stream_read_failures,
+        wmv.stream_read_bytes,
+        wmv.stream_read_empty,
+        wmv.stream_read_streams_finished,
+        wmv.samples,
+        wmv.compressed_samples,
+        wmv.decoded_samples,
+        wmv.sample_bytes,
+        wmv.decode_stats.decoded_frames.load(Ordering::Relaxed),
+        wmv.decode_stats
+            .decoded_video_frames
+            .load(Ordering::Relaxed),
+        wmv.decode_stats.decode_errors.load(Ordering::Relaxed),
+        wmv.next_sample_calls,
+        wmv.next_sample_polls,
+        wmv.next_sample_waits,
+        wmv.next_sample_invalid_args,
+        wmv.next_sample_no_stream,
+        wmv.next_sample_no_data,
+        wmv_reader_events,
+        wmv.reader_event_drops,
+        video.published_frames,
+        video.layer_updates,
+        video.visible_updates,
+        video.empty_updates,
+        video.layer_errors,
+        video.last_frame_width,
+        video.last_frame_height,
+        last_visible_layer,
+    ));
     if let Some(diagnostics) = &sys.stats.wait_diagnostics {
         fields.push(format!("\"wait_diagnostics\": {}", diagnostics.json()));
     }

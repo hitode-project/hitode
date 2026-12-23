@@ -1201,12 +1201,11 @@ impl Native {
             return;
         }
         let unit = self.front_unit(memory, eip, true, true, None);
-        let guarded = unit.trace.insts[..unit.trace.primary].iter().any(|inst| {
-            matches!(inst.op, crate::translate::front::decode::Op::CallIndirect(
-                crate::translate::front::decode::Src::Mem(slot)
-            ) if slot.base.is_some() && slot.index.is_none() && !slot.fs)
+        let indirect = unit.trace.insts[..unit.trace.primary].iter().any(|inst| {
+            use crate::translate::front::decode::Op;
+            matches!(inst.op, Op::CallIndirect(_) | Op::JmpIndirect(_))
         });
-        let extension = guarded.then(|| self.front_unit(memory, eip, true, true, Some(&at.regs)));
+        let extension = indirect.then(|| self.front_unit(memory, eip, true, true, Some(&at.regs)));
         let code = self.code.tier1(source).unwrap().unit;
         self.plans.discover(eip, source, code);
         self.code.prepare_resident(eip, unit, SAMPLE);

@@ -998,16 +998,7 @@ fn nested_inline_frames_restore_the_callers_base_pointer() {
 }
 
 fn rejected(code: &[u8], at: &CpuState) -> Reject {
-    let mut memory = memory(code);
-    let mut unit = Unit::default();
-    unit.build(
-        &mut memory,
-        CODE,
-        &[CODE + code.len() as u32],
-        &|_, _| None,
-        &|_| None,
-        true,
-    );
+    let unit = resident_unit(code);
     let proof = Proof::build(&unit.trace).expect("rejection fixture is an ordinary computation");
     match build(&unit, &proof, at) {
         Err(reason) => reason,

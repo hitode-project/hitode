@@ -102,9 +102,10 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
         ..
     } = family;
     let mac = raw.supportsFamily(MTLGPUFamily::Mac2);
+    // Metal can throw std::out_of_range while reloading a binary archive in
+    // serializeToURL. Game pipelines still use the higher-level recipe cache.
     let mut features = Features::SHADER_F16
         | Features::OCCLUSION_QUERIES
-        | Features::PIPELINE_CACHE
         | Features::INDIRECT
         | Features::MULTISAMPLE
         | Features::PRESENTABLE_BUFFERS

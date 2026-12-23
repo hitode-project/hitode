@@ -43,6 +43,29 @@ pub struct Playback {
     pub completions: u64,
 }
 
+/// Count-only observations of DirectShow video publication and layer geometry.
+#[derive(Default)]
+pub struct VideoDiagnostics {
+    pub published_frames: u64,
+    pub layer_updates: u64,
+    pub visible_updates: u64,
+    pub empty_updates: u64,
+    pub layer_errors: u64,
+    pub last_frame_width: u32,
+    pub last_frame_height: u32,
+    pub last_visible_layer: Option<VideoLayerDiagnostics>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct VideoLayerDiagnostics {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub source: [u32; 4],
+    pub destination: [i64; 4],
+    pub clip: [u32; 4],
+    pub canvas: [u32; 2],
+}
+
 pub(crate) const S_OK: u32 = 0;
 pub(crate) const S_FALSE: u32 = 1;
 pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;

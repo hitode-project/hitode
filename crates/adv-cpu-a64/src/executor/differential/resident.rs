@@ -7912,3 +7912,849 @@ fn cortex_fpsr_mask_validation_lowers_and_matches_interpreter() {
         });
     }
 }
+
+/// Loops with frame cells and other accesses that move by constants.
+type Framed = (&'static str, fn(&mut CodeAssembler, CodeLabel));
+const FRAMED: [Framed; 8] = [
+    ("counter in the frame", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("sum in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("pointers in the frame", |a, head| {
+        a.mov(eax, dword_ptr(esp + 16)).unwrap();
+        a.mov(edx, dword_ptr(eax)).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(eax, dword_ptr(esp + 20)).unwrap();
+        a.not(edx).unwrap();
+        a.mov(dword_ptr(eax), edx).unwrap();
+        a.add(eax, 4).unwrap();
+        a.mov(dword_ptr(esp + 20), eax).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("an index that runs down", |a, head| {
+        a.mov(ecx, dword_ptr(esp + 8)).unwrap();
+        a.mov(eax, dword_ptr(esi + ecx * 4 - 4)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4 - 4), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.mov(dword_ptr(esp + 8), ecx).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("bytes of a cell", |a, head| {
+        a.mov(al, byte_ptr(esi)).unwrap();
+        a.add(byte_ptr(esp + 13), al).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.inc(esi).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("rows of four", |a, head| {
+        let mut column = a.create_label();
+        a.mov(ecx, 4).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.add(edi, 3).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("a fixed address read each time", |a, head| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 16), eax).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+    ("two ways to store", |a, head| {
+        let mut other = a.create_label();
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.test(eax, 1).unwrap();
+        a.jz(other).unwrap();
+        a.inc(dword_ptr(esp + 12)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.jmp(next).unwrap();
+        a.set_label(&mut other).unwrap();
+        a.add(dword_ptr(esp + 16), eax).unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    }),
+];
+
+fn framed_memory(m: &mut Memory, count: u32, [from, to]: [u32; 2]) {
+    m.write(DATA, &vector_data(0x4f)).unwrap();
+    for (offset, value) in [(8, count), (12, 0x0102_0304), (16, from), (20, to)] {
+        m.write(FRAME + offset, &value.to_le_bytes()).unwrap();
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn deferred_frame_writes_are_exact_at_every_stop() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let count = 200;
+        let cpu = initial(count);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            framed_memory(m, count, [DATA, OUTPUT]);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[0], "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-3, A64-OPT-6
+#[test]
+fn deferred_frame_writes_reach_memory_at_a_fault() {
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for before in [1, 6, 40, 41] {
+            let count = 200;
+            let mut cpu = initial(count);
+            let boundary = SPECIAL + HOST_PAGE as u32;
+            let to = boundary - 4 * before;
+            cpu.regs[7] = to;
+            if name == "an index that runs down" {
+                continue;
+            }
+            let extra = [(SPECIAL, HOST_PAGE)];
+            let context = format!("{name}, {before} before");
+            let mut trial = Trial::new(&image, &cpu, context, &extra, |m| {
+                m.map(SPECIAL, 2 * HOST_PAGE, READ | WRITE).unwrap();
+                m.protect(boundary, HOST_PAGE, READ).unwrap();
+                framed_memory(m, count, [DATA, to]);
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(outcome, trial.reference.run(trial.stop, 30_000).unwrap());
+            assert!(
+                matches!(outcome, RunOutcome::WriteFault { .. }),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-3
+#[test]
+fn accesses_that_meet_the_frame_keep_its_writes_in_order() {
+    // Either pointer starts in the frame or runs into it.
+    for (name, body) in FRAMED {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for distance in [-900i32, -256, -64, -8, 0, 8, 12, 16, 24, 64] {
+            for written in [false, true] {
+                let count = 24;
+                let mut cpu = initial(count);
+                let near = FRAME.wrapping_add_signed(distance);
+                let at = if written {
+                    [DATA, near]
+                } else {
+                    [near, OUTPUT]
+                };
+                [cpu.regs[6], cpu.regs[7]] = at;
+                let context = format!("{name}, {distance} from the frame, written {written}");
+                let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                    framed_memory(m, count, at);
+                });
+                if !trial.try_install_at(cpu) {
+                    continue;
+                }
+                for fuel in [9, 50, 3_000] {
+                    trial.compare(fuel);
+                    trial.same_state();
+                }
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn an_array_in_the_frame_reaches_a_cell_after_a_slice() {
+    // One slice cannot bring EDI down to the cell at ESP + 12. The next can.
+    const TOP: u32 = 0x5ff0;
+    let image = Image::loop_body(|a, head, _| {
+        let mut fill = a.create_label();
+        a.lea(edi, dword_ptr(esp + TOP)).unwrap();
+        a.mov(ecx, ebx).unwrap();
+        a.set_label(&mut fill).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.dec(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(fill).unwrap();
+        a.add(dword_ptr(esp + 12), 5).unwrap();
+        a.dec(edx).unwrap();
+        a.jne(head).unwrap();
+    });
+    let mut cpu = initial(1);
+    cpu.regs[0] = 0x5a;
+    cpu.regs[2] = 2;
+    cpu.regs[3] = TOP - 9;
+    let extra = [(STACK + HOST_PAGE as u32, HOST_PAGE)];
+    let mut trial = Trial::new(&image, &cpu, "array in the frame", &extra, |m| {
+        m.map(STACK + HOST_PAGE as u32, HOST_PAGE, READ | WRITE)
+            .unwrap();
+        framed_memory(m, 1, [DATA, OUTPUT]);
+    });
+    assert!(trial.try_install_at(cpu));
+    assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+    trial.same_state();
+}
+
+/// Loops that read an object through ESI, and some another through EBX, each
+/// time around although they store through EDI.
+const REREAD: [Framed; 6] = [
+    ("a bound read after the store", |a, head| {
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.add(eax, 3).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a term read before the store", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.add(edx, ecx).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), edx).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("two objects", |a, head| {
+        a.mov(edx, dword_ptr(esi + 4)).unwrap();
+        a.xor(edx, dword_ptr(ebx + 12)).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(edi, 4).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store to another field", |a, head| {
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.mov(dword_ptr(esi + 12), eax).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("a store on one path", |a, head| {
+        let mut skip = a.create_label();
+        a.test(ecx, 1).unwrap();
+        a.jz(skip).unwrap();
+        a.mov(dword_ptr(edi + ecx * 4), eax).unwrap();
+        a.set_label(&mut skip).unwrap();
+        a.add(eax, dword_ptr(esi + 4)).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+    ("stores that run down", |a, head| {
+        a.mov(dl, byte_ptr(esi + 4)).unwrap();
+        a.mov(byte_ptr(edi), dl).unwrap();
+        a.dec(edi).unwrap();
+        a.inc(ecx).unwrap();
+        a.cmp(ecx, dword_ptr(esi + 8)).unwrap();
+        a.jl(head).unwrap();
+    }),
+];
+
+/// The registers of a loop in `REREAD`, whose object is at `object`.
+fn reread(object: u32, to: u32) -> CpuState {
+    let mut cpu = initial(0);
+    cpu.regs[0] = 0x0102_0304;
+    cpu.regs[1] = 0;
+    cpu.regs[3] = DATA + 0x40;
+    cpu.regs[6] = object;
+    cpu.regs[7] = to;
+    cpu
+}
+
+fn reread_memory(m: &mut Memory, object: u32, count: u32) {
+    m.write(DATA, &vector_data(0x35)).unwrap();
+    for (offset, value) in [(4, 0x1020_3041), (8, count), (12, 7)] {
+        m.write(object + offset, &u32::to_le_bytes(value)).unwrap();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_stores_miss_leave_the_loop() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        // The object lies past what one slice can store.
+        let (object, to) = (STACK + 0x40, DATA + 0x1000);
+        let cpu = reread(object, to);
+        let mut trial = Trial::new(&image, &cpu, name, &[], |m| {
+            reread_memory(m, object, 300);
+        });
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[1], "{name}");
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(30_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-5
+#[test]
+fn loads_that_a_store_reaches_see_what_it_writes() {
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let object = DATA + 0x800;
+        for distance in [-400i32, -64, -9, -4, 0, 4, 5, 8, 11, 12, 16, 100] {
+            let cpu = reread(object, object.wrapping_add_signed(distance));
+            let context = format!("{name}, stores from {distance}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, object, 120);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            for fuel in [9, 50, 700] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-5, A64-OPT-6
+#[test]
+fn a_load_that_left_the_loop_keeps_faults_in_order() {
+    // The store faults on a protected page, or the object is not there.
+    for (name, body) in REREAD {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        for missing in [false, true] {
+            let present = STACK + 0x40;
+            let object = if missing { SPECIAL + 0x40 } else { present };
+            let to = OUTPUT + HOST_PAGE as u32 - 0x1000 - 32;
+            let cpu = reread(object, to);
+            let context = format!("{name}, object missing: {missing}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                reread_memory(m, present, 300);
+            });
+            if !trial.try_install_at(cpu) {
+                continue;
+            }
+            let outcome = trial.live.run(trial.stop, 30_000).unwrap();
+            assert_eq!(
+                outcome,
+                trial.reference.run(trial.stop, 30_000).unwrap(),
+                "{}",
+                trial.context
+            );
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-3, A64-CTL-7
+#[test]
+fn a_guarded_form_checks_again_before_its_next_slice() {
+    let single: Framed = ("one loop", |a, head| {
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    let nested: Framed = ("rows", |a, head| {
+        let mut column = a.create_label();
+        a.mov(esi, dword_ptr(esp + 16)).unwrap();
+        a.mov(edi, dword_ptr(esp + 20)).unwrap();
+        a.mov(ecx, 40).unwrap();
+        a.set_label(&mut column).unwrap();
+        a.movzx(eax, byte_ptr(esi)).unwrap();
+        a.add(dword_ptr(esp + 12), eax).unwrap();
+        a.xor(dword_ptr(esp + 12), 0x5a5a_1235u32).unwrap();
+        a.mov(eax, dword_ptr(esp + 12)).unwrap();
+        a.mov(byte_ptr(edi), al).unwrap();
+        a.inc(esi).unwrap();
+        a.inc(edi).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(column).unwrap();
+        a.inc(dword_ptr(esp + 16)).unwrap();
+        a.dec(dword_ptr(esp + 8)).unwrap();
+        a.jne(head).unwrap();
+    });
+    for ((name, body), count) in [(single, 0x3f00), (nested, 700)] {
+        let image = Image::loop_body(|a, head, _| body(a, head));
+        let mut cpu = initial(count);
+        cpu.regs[7] = SPECIAL;
+        let extra = [(SPECIAL, HOST_PAGE)];
+        let mut trial = Trial::new(&image, &cpu, name, &extra, |m| {
+            m.map(SPECIAL, HOST_PAGE, READ | WRITE).unwrap();
+            framed_memory(m, count, [DATA, SPECIAL]);
+        });
+        trial.live.native.as_mut().unwrap().count_resident_entries = true;
+        assert!(trial.try_install_at(cpu), "{name}");
+        let native = trial.live.native.as_ref().unwrap();
+        assert!(native.slice_guards(image.head)[0], "{name}");
+        // Whole slices, and fuel that ends within one.
+        for fuel in [70_000, 1_000, 40_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+        assert_eq!(trial.compare(400_000).0, RunOutcome::ReachedStop);
+        trial.same_state();
+    }
+}
+
+/// One instruction each that a loop runs on what it loads.
+type Single = (&'static str, fn(&mut CodeAssembler));
+const SINGLES: [Single; 64] = [
+    ("ror m32, imm", |a| a.ror(dword_ptr(ebx + 4), 3).unwrap()),
+    ("rol m32, cl", |a| a.rol(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shl m32, imm", |a| a.shl(dword_ptr(ebx + 4), 1).unwrap()),
+    ("sar m32, cl", |a| a.sar(dword_ptr(ebx + 4), cl).unwrap()),
+    ("shr m16, imm", |a| a.shr(word_ptr(ebx + 4), 3).unwrap()),
+    ("sar m8, cl", |a| a.sar(byte_ptr(ebx + 5), cl).unwrap()),
+    ("shl m8, imm", |a| a.shl(byte_ptr(ebx + 5), 7).unwrap()),
+    ("shr r8, cl", |a| a.shr(ah, cl).unwrap()),
+    ("shl r16, cl", |a| a.shl(ax, cl).unwrap()),
+    ("sar r16, cl", |a| a.sar(dx, cl).unwrap()),
+    ("xchg r32", |a| a.xchg(eax, edx).unwrap()),
+    ("xchg r16", |a| a.xchg(ax, dx).unwrap()),
+    ("xchg r8", |a| a.xchg(al, ah).unwrap()),
+    ("cbw", |a| a.cbw().unwrap()),
+    ("cwd", |a| a.cwd().unwrap()),
+    ("neg r8", |a| a.neg(ah).unwrap()),
+    ("neg r16", |a| a.neg(dx).unwrap()),
+    ("neg m32", |a| a.neg(dword_ptr(ebx + 4)).unwrap()),
+    ("neg m8", |a| a.neg(byte_ptr(ebx + 6)).unwrap()),
+    ("not r8", |a| a.not(al).unwrap()),
+    ("not m16", |a| a.not(word_ptr(ebx + 4)).unwrap()),
+    ("shrd", |a| a.shrd(eax, edx, 16).unwrap()),
+    ("shld m32", |a| a.shld(dword_ptr(ebx + 4), eax, 5).unwrap()),
+    ("mul r8", |a| a.mul(dl).unwrap()),
+    ("imul m8", |a| a.imul(byte_ptr(ebx + 6)).unwrap()),
+    ("mul r16", |a| a.mul(dx).unwrap()),
+    ("imul m16", |a| a.imul(word_ptr(ebx + 6)).unwrap()),
+    ("imul r16, r16", |a| a.imul_2(ax, dx).unwrap()),
+    ("imul r16, m16, imm", |a| {
+        a.imul_3(dx, word_ptr(ebx + 4), -77).unwrap()
+    }),
+    ("rcl r32, 1", |a| a.rcl(eax, 1).unwrap()),
+    ("rcr r32, 1", |a| a.rcr(eax, 1).unwrap()),
+    ("rcl r32, imm", |a| a.rcl(edx, 5).unwrap()),
+    ("rcr r32, imm", |a| a.rcr(edx, 31).unwrap()),
+    ("rcr m32, 1", |a| a.rcr(dword_ptr(ebx + 4), 1).unwrap()),
+    ("rol r8, 1", |a| a.rol(al, 1).unwrap()),
+    ("ror r8, cl", |a| a.ror(ah, cl).unwrap()),
+    ("rol m16, cl", |a| a.rol(word_ptr(ebx + 4), cl).unwrap()),
+    ("ror r16, 8", |a| a.ror(dx, 8).unwrap()),
+    ("bsf r32", |a| a.bsf(edx, eax).unwrap()),
+    ("bsr m32", |a| a.bsr(edx, dword_ptr(ebx + 4)).unwrap()),
+    ("bsf r16", |a| a.bsf(dx, ax).unwrap()),
+    ("bsr r16", |a| a.bsr(ax, dx).unwrap()),
+    ("bsf of zero", |a| {
+        a.and(eax, 0x40).unwrap();
+        a.bsf(edx, eax).unwrap();
+    }),
+    ("bt r32, r32", |a| a.bt(eax, edx).unwrap()),
+    ("bts r32, r32", |a| a.bts(eax, edx).unwrap()),
+    ("btr r16, imm", |a| a.btr(ax, 9).unwrap()),
+    ("btc m32, imm", |a| a.btc(dword_ptr(ebx + 4), 17).unwrap()),
+    ("xadd r32", |a| a.xadd(eax, edx).unwrap()),
+    ("xadd m32", |a| a.xadd(dword_ptr(ebx + 4), edx).unwrap()),
+    ("xadd r8", |a| a.xadd(ah, al).unwrap()),
+    ("xadd itself", |a| a.xadd(edx, edx).unwrap()),
+    ("cmpxchg r32", |a| a.cmpxchg(edx, ebx).unwrap()),
+    ("cmpxchg m32", |a| {
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap()
+    }),
+    ("cmpxchg equal", |a| {
+        a.mov(eax, dword_ptr(ebx + 4)).unwrap();
+        a.cmpxchg(dword_ptr(ebx + 4), edx).unwrap();
+    }),
+    ("cmpxchg m8", |a| a.cmpxchg(byte_ptr(ebx + 4), dl).unwrap()),
+    ("cmpxchg eax", |a| a.cmpxchg(eax, edx).unwrap()),
+    ("clc", |a| a.clc().unwrap()),
+    ("stc", |a| a.stc().unwrap()),
+    ("cmc", |a| a.cmc().unwrap()),
+    ("lea r16", |a| {
+        a.lea(dx, dword_ptr(eax + edx * 2 + 5)).unwrap()
+    }),
+    ("div r8", |a| {
+        a.and(eax, 0x7ff).unwrap();
+        a.or(edx, 0x81).unwrap();
+        a.div(dl).unwrap();
+    }),
+    ("idiv r8", |a| {
+        a.movsx(eax, al).unwrap();
+        a.or(edx, 0x41).unwrap();
+        a.and(edx, 0x7f).unwrap();
+        a.idiv(dl).unwrap();
+    }),
+    ("div m16", |a| {
+        a.mov(edx, 3).unwrap();
+        a.or(word_ptr(ebx + 4), 0x4001).unwrap();
+        a.div(word_ptr(ebx + 4)).unwrap();
+    }),
+    ("idiv r16", |a| {
+        a.mov(ebp, 0x1235).unwrap();
+        a.cwd().unwrap();
+        a.idiv(bp).unwrap();
+    }),
+];
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_rarer_integer_instructions() {
+    for (name, single) in SINGLES {
+        // Whether something reads the flags before others replace them.
+        for read in [false, true] {
+            let image = Image::loop_body(|a, head, _| {
+                a.mov(eax, dword_ptr(esi)).unwrap();
+                a.lea(edx, dword_ptr(eax + eax * 2 + 0x1357)).unwrap();
+                a.add(eax, dword_ptr(ebx + 4)).unwrap();
+                single(a);
+                if read {
+                    a.setc(byte_ptr(edi + 9)).unwrap();
+                    a.sets(byte_ptr(edi + 10)).unwrap();
+                    a.setp(byte_ptr(edi + 11)).unwrap();
+                    a.seto(byte_ptr(edi + 12)).unwrap();
+                }
+                a.mov(dword_ptr(edi), eax).unwrap();
+                a.mov(dword_ptr(edi + 4), edx).unwrap();
+                a.add(esi, 4).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(head).unwrap();
+            });
+            let mut cpu = initial(90);
+            cpu.regs[3] = DATA + 0x800;
+            let context = format!("{name}, flags read: {read}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                m.write(DATA, &vector_data(0x91)).unwrap();
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_path_around_an_instruction_keeps_the_loop() {
+    // `daa` runs in Tier-1 code only.
+    let around = |every: bool| {
+        Image::loop_body(move |a, head, _| {
+            let mut skip = a.create_label();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.test(eax, 0x1f).unwrap();
+            if !every {
+                a.jne(skip).unwrap();
+            }
+            a.daa().unwrap();
+            a.set_label(&mut skip).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(head).unwrap();
+        })
+    };
+    for every in [false, true] {
+        let image = around(every);
+        let cpu = initial(200);
+        let mut trial = Trial::new(&image, &cpu, format!("every: {every}"), &[], |m| {
+            m.write(DATA, &vector_data(0x6b)).unwrap();
+        });
+        assert_eq!(trial.try_install_at(cpu), !every, "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+/// How the loop below gets to one of its two paths.
+#[derive(Clone, Copy, Debug)]
+enum Through {
+    Memory,
+    Register,
+    Switch,
+}
+
+// spec: A64-OPT-8, A64-OPT-9
+#[test]
+fn loops_check_where_an_indirect_transfer_goes() {
+    const OBJECTS: u32 = DATA + 0x1000;
+    const TABLE: u32 = DATA + 0x1800;
+    const MARKS: [u32; 2] = [0x1357_9bdf, 0x2468_ace0];
+    for through in [Through::Memory, Through::Register, Through::Switch] {
+        let image = Image::loop_body(|a, head, stop| {
+            let mut join = a.create_label();
+            let returns = !matches!(through, Through::Switch);
+            a.mov(ebx, dword_ptr(esi)).unwrap();
+            a.mov(eax, dword_ptr(ebx)).unwrap();
+            match through {
+                Through::Memory => a.call(dword_ptr(eax * 4 + TABLE)).unwrap(),
+                Through::Register => {
+                    a.lea(eax, dword_ptr(eax * 4 + TABLE)).unwrap();
+                    a.mov(eax, dword_ptr(eax)).unwrap();
+                    a.cmp(ecx, 7).unwrap();
+                    a.call(eax).unwrap();
+                }
+                Through::Switch => a.jmp(dword_ptr(eax * 4 + TABLE)).unwrap(),
+            }
+            a.set_label(&mut join).unwrap();
+            a.setb(byte_ptr(edi + 4)).unwrap();
+            a.mov(dword_ptr(edi), edx).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 8).unwrap();
+            latch(a, head);
+            a.jmp(stop).unwrap();
+            for (i, mark) in MARKS.into_iter().enumerate() {
+                a.mov(edx, mark).unwrap();
+                if i == 0 {
+                    a.add(edx, dword_ptr(ebx + 4)).unwrap();
+                } else {
+                    a.xor(edx, dword_ptr(ebx + 4)).unwrap();
+                }
+                if returns {
+                    a.ret().unwrap();
+                } else {
+                    a.jmp(join).unwrap();
+                }
+            }
+        });
+        let paths = MARKS.map(|mark| {
+            let bytes = mark.to_le_bytes();
+            let at = image.code.windows(4).position(|w| w == bytes).unwrap();
+            CODE + at as u32 - 1
+        });
+        type Order = (&'static str, fn(u32) -> u32);
+        let orders: [Order; 3] = [
+            ("one way", |_| 0),
+            ("a change", |i| u32::from(i >= 40)),
+            ("by turns", |i| u32::from(i % 3 == 1)),
+        ];
+        for (order, path) in orders {
+            let mut cpu = initial(90);
+            cpu.regs[6] = DATA;
+            cpu.regs[7] = DATA + 0x2000;
+            let context = format!("{through:?}, {order}");
+            let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+                for i in 0..90 {
+                    let object = OBJECTS + path(i) * 8;
+                    m.write(DATA + i * 4, &object.to_le_bytes()).unwrap();
+                }
+                for i in 0..2 {
+                    m.write(OBJECTS + i * 8, &i.to_le_bytes()).unwrap();
+                    m.write(OBJECTS + i * 8 + 4, &(0x7000_0001 + i).to_le_bytes())
+                        .unwrap();
+                    m.write(TABLE + i * 4, &paths[i as usize].to_le_bytes())
+                        .unwrap();
+                }
+            });
+            assert!(trial.try_install_at(cpu), "{}", trial.context);
+            for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+                trial.compare(fuel);
+                trial.same_state();
+            }
+            // A loop that keeps changing its way is given up in the end.
+            let native = trial.live.native.as_ref().unwrap();
+            let arrivals = native.resident_arrivals(image.head);
+            assert!(order != "one way" || arrivals.unwrap() > 0);
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn loops_check_returns_they_cannot_prove() {
+    // The callee moves the stack where its layout cannot be followed, and
+    // sometimes returns past an instruction.
+    let image = Image::loop_body(|a, head, stop| {
+        let mut callee = a.create_label();
+        let mut plain = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.call(callee).unwrap();
+        a.inc(edx).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+        a.jmp(stop).unwrap();
+        a.set_label(&mut callee).unwrap();
+        a.mov(ebx, esp).unwrap();
+        a.sub(esp, dword_ptr(ebp)).unwrap();
+        a.push(eax).unwrap();
+        a.imul_3(eax, dword_ptr(esp), 5).unwrap();
+        a.mov(esp, ebx).unwrap();
+        a.test(eax, 0x1f).unwrap();
+        a.jne(plain).unwrap();
+        a.inc(dword_ptr(esp)).unwrap();
+        a.set_label(&mut plain).unwrap();
+        a.ret().unwrap();
+    });
+    for (often, step) in [(false, 0x20), (true, 1)] {
+        let mut cpu = initial(90);
+        cpu.regs[5] = DATA + 0x800;
+        let context = format!("returns elsewhere: {often}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            for i in 0..90u32 {
+                m.write(DATA + i * 4, &(i * step + 1).to_le_bytes())
+                    .unwrap();
+            }
+            m.write(DATA + 0x800, &0x20u32.to_le_bytes()).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_have_the_return_of_its_function_on_its_way() {
+    let image = Image::loop_body(|a, head, _| {
+        let mut next = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.lea(eax, dword_ptr(eax + eax * 4 + 3)).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(next).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut next).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "a return on the way", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
+    }
+}
+
+// spec: A64-OPT-9
+#[test]
+fn loops_run_locked_operations_on_ordinary_memory() {
+    let image = Image::loop_body(|a, head, _| {
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.mov(edx, 1).unwrap();
+        a.xchg(dword_ptr(ebx), edx).unwrap();
+        a.lock().add(dword_ptr(ebx + 4), eax).unwrap();
+        a.lock().inc(dword_ptr(ebx + 8)).unwrap();
+        a.lock().xadd(dword_ptr(ebx + 12), eax).unwrap();
+        a.mov(edx, eax).unwrap();
+        a.mov(eax, dword_ptr(ebx + 16)).unwrap();
+        a.lock().cmpxchg(dword_ptr(ebx + 16), edx).unwrap();
+        a.setne(byte_ptr(ebx + 20)).unwrap();
+        a.lock().bts(dword_ptr(ebx + 24), 5).unwrap();
+        a.mov(dword_ptr(ebx), 0).unwrap();
+        a.mov(dword_ptr(edi), edx).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(head).unwrap();
+    });
+    // Across words, the ordinary path runs them.
+    for (at, aligned) in [(0x800, true), (0x802, false)] {
+        let mut cpu = initial(90);
+        cpu.regs[3] = DATA + at;
+        let context = format!("aligned: {aligned}");
+        let mut trial = Trial::new(&image, &cpu, context, &[], |m| {
+            m.write(DATA, &vector_data(0x35)).unwrap();
+        });
+        assert!(trial.try_install_at(cpu), "{}", trial.context);
+        for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+            trial.compare(fuel);
+            trial.same_state();
+        }
+    }
+}
+
+// spec: A64-OPT-1, A64-OPT-9
+#[test]
+fn a_loop_may_go_around_by_several_branches() {
+    // The way that never branches returns, twice, before any way back.
+    let image = Image::loop_body(|a, head, _| {
+        let mut more = a.create_label();
+        let mut odd = a.create_label();
+        let mut last = a.create_label();
+        a.mov(eax, dword_ptr(esi)).unwrap();
+        a.dec(ecx).unwrap();
+        a.jne(more).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut more).unwrap();
+        a.test(al, 1).unwrap();
+        a.jne(odd).unwrap();
+        a.cmp(eax, 0x1234_5678).unwrap();
+        a.jne(last).unwrap();
+        a.ret().unwrap();
+        a.set_label(&mut odd).unwrap();
+        a.imul_3(eax, eax, 7).unwrap();
+        a.set_label(&mut last).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        a.add(esi, 4).unwrap();
+        a.add(edi, 4).unwrap();
+        a.jmp(head).unwrap();
+    });
+    let cpu = initial(200);
+    let mut trial = Trial::new(&image, &cpu, "several branches", &[], |m| {
+        m.write(DATA, &vector_data(0x4d)).unwrap();
+        m.write(FRAME, &image.stop.to_le_bytes()).unwrap();
+    });
+    assert!(trial.try_install_at(cpu));
+    for fuel in [1, 2, 3, 5, 7, 11, 13, 40, 101, 333, 3_000] {
+        trial.compare(fuel);
+        trial.same_state();
+    }
+}

@@ -53,6 +53,10 @@ pub(crate) mod resident {
     pub const PROBES: u8 = 8;
     #[cfg(native)]
     pub const PROBATION: u32 = 256;
+    /// The longest trace whose primary path a form may leave to go around an
+    /// instruction. Building longer ones costs more than their few remaining
+    /// iterations give back.
+    pub const PRIMARY_CUT_TRACE: usize = 64;
     #[cfg(native)]
     pub const CHECKED_FAULTS: u64 = 2;
     /// Maximum finished optimizations installed in one non-blocking owner run slice.

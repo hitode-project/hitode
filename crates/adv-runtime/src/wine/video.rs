@@ -15,7 +15,7 @@ use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt};
 use adv_device::media::{Decoder, ReadSeek};
 use adv_device::surface::SurfaceStore;
-use adv_machine::{Env, Machine, Outcome, Wait};
+use adv_machine::{Env, Ext, Machine, Outcome, Wait};
 use adv_nt::process::{module_base, module_export};
 use adv_pe::{ImportModule, ImportName};
 
@@ -27,6 +27,22 @@ const E_FAIL: u32 = 0x8000_4005;
 const ORIGINAL_QUARTZ: &str = adv_dx::dshow::WINE_QUARTZ;
 const ORIGINAL_WMVCORE: &str = "winewmvcore.dll";
 const ORIGINAL_QASF: &str = "wineqasf.dll";
+
+pub fn media_diagnostics(
+    ext: &Ext,
+) -> (
+    &adv_dx::wmvcore::NativeSamples,
+    &adv_dx::dshow::VideoDiagnostics,
+) {
+    use std::sync::LazyLock;
+    static EMPTY_WMV: LazyLock<adv_dx::wmvcore::NativeSamples> = LazyLock::new(Default::default);
+    static EMPTY_VIDEO: LazyLock<adv_dx::dshow::VideoDiagnostics> = LazyLock::new(Default::default);
+    (
+        ext.try_get().unwrap_or(&*EMPTY_WMV),
+        ext.try_get().unwrap_or(&*EMPTY_VIDEO),
+    )
+}
+
 // Wine 11.0's spec files, including the explicitly assigned wmvcore ordinals.
 type ExportSpec = (&'static str, u16, u8);
 const QUARTZ_EXPORTS: &[ExportSpec] = &[

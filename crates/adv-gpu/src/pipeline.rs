@@ -300,8 +300,9 @@ pub struct ComputePipeline {
 }
 
 /// Driver pipeline binaries keyed by our own pipeline identity. Vulkan uses a
-/// `VkPipelineCache`, Metal a binary archive. Data from another driver version
-/// is discarded on load, never trusted.
+/// `VkPipelineCache`. Metal currently reports no driver-cache capability and
+/// returns an empty payload. Higher-level pipeline recipe persistence remains
+/// available to callers independently of driver binaries.
 #[cfg(feature = "backend")]
 pub struct PipelineCache {
     #[allow(dead_code)] // read by the backends
