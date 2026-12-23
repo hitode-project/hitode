@@ -450,7 +450,7 @@ impl<R> CodeStore<R> {
                 .patch(split.threshold + 4, (threshold >> 32) as u32);
             split.active
         } else {
-            b(12)
+            b(ingress::SPLIT_WORDS as i32 * 4)
         };
         self.cache.patch(split.sensor, sensor);
     }
@@ -586,7 +586,7 @@ impl<R> CodeStore<R> {
             let leave = entry.form + split.leave * 4;
             words[split.leave] = branch(leave, target);
             let active = words[split.sensor];
-            words[split.sensor] = b(12);
+            words[split.sensor] = b(ingress::SPLIT_WORDS as i32 * 4);
             PlacedSplit {
                 sensor: entry.form + split.sensor * 4,
                 active,

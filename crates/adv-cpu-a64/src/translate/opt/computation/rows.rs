@@ -3,7 +3,7 @@
 //! first denied page when a profitable prefix remains. An observed optional
 //! tail is guarded separately from the strip that pays for the proof.
 
-use super::{Access, Check, Effect, Expr, ExprId, Graph, Proof, Var, observe_expr};
+use super::{Access, Check, Effect, Expr, ExprId, Graph, Limit, Proof, Var, observe_expr};
 use crate::asm::{Asm, Label};
 use crate::encode::{
     Cond, Extend, Index, Reg,
@@ -133,7 +133,11 @@ impl Domain {
                 bytes,
                 ..
             } = effect;
-            if !limits.is_empty() || addr.terms.len() > 2 || *bytes == 0 {
+            // The row entry checks a conditional access as if every row made it.
+            if limits.iter().any(|l| matches!(l, Limit::Trim(_)))
+                || addr.terms.len() > 2
+                || *bytes == 0
+            {
                 return None;
             }
             let tracked = if addr.terms.is_empty() {

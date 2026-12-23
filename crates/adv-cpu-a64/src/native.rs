@@ -3168,6 +3168,7 @@ mod tests {
                             requires_owner: false,
                         },
                         trained,
+                        0,
                         elapsed,
                         50_000.0,
                     );

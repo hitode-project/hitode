@@ -335,7 +335,11 @@ impl Native {
                         }
                         if self.code.offers_split(head, usize::from(version))
                             && (self.offer_computation()
-                                || self.offer_split(job.policy.estimated_cost(payload)))
+                                || self.offer_split(
+                                    job.policy.estimated_cost(payload, self.runtime.row_work),
+                                ))
+                            && (!job.policy.needs_sample(payload, self.runtime.row_work)
+                                || job.policy.sample_offer())
                         {
                             exit = Exit::Computation;
                             scoped = true;
@@ -2074,7 +2078,7 @@ impl Native {
         self.offload
             .admission
             .split_iterations(proof, cpu, memory)
-            .map_or(0, |count| job.estimated_cost(count))
+            .map_or(0, |count| job.estimated_cost(count, 0))
     }
 
     /// An offer event is separate from ordinary owner dispatch.
