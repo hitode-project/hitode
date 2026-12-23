@@ -78,6 +78,7 @@ pub(super) enum Reason {
     Release,
     Limit,
     Wait,
+    Handoff,
     Query,
 }
 impl crate::record::Front for Payload {
@@ -93,7 +94,9 @@ impl crate::record::Front for Payload {
 
     fn reason((reason, target): Self::Boundary) -> record::Reason {
         match reason {
-            Reason::Readback => target.map_or(record::Reason::Wait, record::Reason::Readback),
+            Reason::Readback | Reason::Handoff => {
+                target.map_or(record::Reason::Wait, record::Reason::Readback)
+            }
             Reason::Query => record::Reason::Query,
             Reason::Lock => record::Reason::Map,
             Reason::Wait => record::Reason::Wait,
@@ -148,7 +151,7 @@ pub(super) struct Recording {
     /// The resource version the next readback observes.
     observe: Option<Content>,
     /// First readback and its position in the full recording, across partial flushes.
-    previous_readback: Option<Content>,
+    readback_history: Vec<(Content, usize)>,
     predicted_readback: Option<ReadbackStream>,
     first_readback: Option<(Content, usize)>,
     reuse: reuse::Cache,
@@ -175,6 +178,14 @@ pub(super) fn forget(env: &mut Env<'_>, owner: Id, id: Option<Id>, pointer: u32)
         let allocation = id.map(Id::key);
         if let Some(allocation) = allocation {
             f.core.forget(allocation);
+            if f.readback_history.iter().any(|(k, _)| k.0 == allocation)
+                || f.first_readback.is_some_and(|(k, _)| k.0 == allocation)
+            {
+                f.reset_prediction();
+            }
+            if f.observe.is_some_and(|k| k.0 == allocation) {
+                f.observe = None;
+            }
         }
         f.binding_cache = None;
         f.fast.clear();
@@ -495,193 +506,23 @@ fn append_owned(
     p: key::Prepared,
     vertices: Option<std::ops::Range<usize>>,
 ) -> Outcome {
+    use std::borrow::Cow;
     if trace::capturing() {
-        return append(env, owner, &p, None, None, vertices);
-    }
-    #[cfg(feature = "d3d9-counters")]
-    let before = lookups();
-    #[cfg(feature = "d3d9-counters")]
-    lookup(1);
-    let upload = match &p.operation {
-        Operation::Upload {
-            resource, level, ..
-        } => Some((*resource, *level)),
-        _ => None,
-    };
-    let (kind, view, attachment, color_shape, slot, bounds, key, ignores_sampled_color, clear_keys) = {
-        let effects = p.damage(None);
-        if crate::text::on(env) {
-            let gpu_lost = match com(env).get_identity(&env.sys.objects, owner) {
-                Some(Payload::Device(d)) => d.gpu_lost,
-                _ => return Outcome::Return(INVALID),
-            };
-            if gpu_lost {
-                if let Some((resource, level)) = upload {
-                    clear_upload_lock(env, resource, level, false);
-                }
-                return Outcome::Return(0);
-            }
-            crate::text::recorded(env, &effects, text_origin(&p.operation));
-        }
-        (
-            effects.kind,
-            effects.view,
-            effects.attachment,
-            effects.color_shape,
-            effects.slot,
-            effects.bounds,
-            effects.key,
-            effects.ignores_sampled_color,
-            effects.clear_keys,
-        )
-    };
-    let is_draw = matches!(&p.operation, Operation::Draw(_));
-    let fixed = matches!(&p.operation, Operation::Draw(d) if d.fixed_vertex.is_some() || d.programmable.is_none());
-    let fresh = matches!(&p.operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_)));
-    #[cfg(feature = "d3d9-counters")]
-    let op_bytes = match &p.operation {
-        Operation::Draw(d) => d.programmable.as_ref().map_or(p.bytes, |draw| {
-            p.bytes - draw.streams.iter().map(|s| s.bytes.len()).sum::<usize>()
-                + std::mem::size_of_val(draw.as_ref())
-                + draw.vertex_constants.retained_bytes()
-                + draw.pixel_constants.retained_bytes()
-                + draw
-                    .streams
-                    .iter()
-                    .map(|s| s.bytes.retained_bytes())
-                    .sum::<usize>()
-        }),
-        _ => p.bytes,
-    };
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
-        return Outcome::Return(INVALID);
-    };
-    if d.gpu_lost {
-        if let Some((resource, level)) = upload {
-            clear_upload_lock(env, resource, level, false);
-        }
-        return Outcome::Return(0);
-    }
-    let f = &mut d.frame;
-    let captured = vertices.is_some();
-    let p_bytes = p.bytes;
-    #[cfg(feature = "d3d9-counters")]
-    let p_reads_len = p.reads.len();
-    #[cfg(feature = "d3d9-counters")]
-    let p_lookups = p.lookups;
-    // Move `operation` directly without cloning; `effects` borrows only `reads`/`samples`/`writes`.
-    let key::Prepared {
-        operation,
-        reads,
-        samples,
-        writes,
-        ..
-    } = p;
-    let effects = crate::record::damage::Input {
-        kind,
-        view,
-        attachment,
-        color_shape,
-        slot,
-        bounds,
-        key,
-        reads: &reads,
-        samples: &samples,
-        writes: &writes,
-        ignores_sampled_color,
-        clear_keys,
-    };
-    let admitted = f.core.admit(record::Op {
-        payload: Recorded {
-            operation,
-            vertices,
-        },
-        effects,
-        bytes: p_bytes,
-        fresh,
-        reuse: None,
-        trace: None,
-    });
-    let at_limit = admitted.at_limit();
-    let early = f.readback_prefix();
-    if let Some((resource, level)) = upload {
-        if at_limit {
-            f.held_uploads.push((resource, level));
-        } else {
-            clear_upload_lock(env, resource, level, false);
-        }
-    }
-    #[cfg(feature = "d3d9-counters")]
-    let work = (!admitted.reused() && is_draw).then_some((
-        (record::Recording::<Recorded>::effect_bytes(p_reads_len)
-            + std::mem::size_of::<Operation>()
-            + op_bytes) as u64,
-        p_lookups + lookups() - before,
-    ));
-    #[cfg(feature = "d3d9-counters")]
-    if let Some((bytes, lookups)) = work {
-        let count = &mut env.ext.get_mut::<State>().frames;
-        count.recorded_draws += 1;
-        count.recorded_draw_bytes += bytes;
-        count.recording_lookups += lookups;
-    }
-    let counters = &mut env.ext.get_mut::<State>().frames;
-    counters.recorded_commands += 1;
-    counters.fast_path_draws += u64::from(captured);
-    counters.general_path_draws += u64::from(is_draw && !captured);
-    counters.fixed_draws += u64::from(fixed);
-    if is_draw {
-        counters.draw_key_hashes += admitted.key_hashes + u64::from(captured);
-    }
-    if at_limit {
-        let outcome = barrier(env, owner, Reason::Limit, |_| Outcome::Return(0));
-        if matches!(outcome, Outcome::Return(OUT_OF_MEMORY)) {
-            let f = frame(env, owner);
-            let recorded = f.core.reject(admitted);
-            if let Some(vertices) = recorded.vertices {
-                f.vertices.truncate(vertices.start);
-            }
-            f.readback_targets.clear();
-            let len = f.core.commands.len();
-            if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
-                && d.queries.scanned > len
-            {
-                if let Operation::Draw(draw) = recorded.operation {
-                    let area = u64::from(draw.target.image.width())
-                        * u64::from(draw.target.image.height());
-                    d.queries.pixels = d.queries.pixels.wrapping_sub(area);
-                }
-                d.queries.scanned = len;
-            }
-            let counters = &mut env.ext.get_mut::<State>().frames;
-            counters.recorded_commands -= 1;
-            counters.fast_path_draws -= u64::from(captured);
-            counters.general_path_draws -= u64::from(is_draw && !captured);
-            counters.fixed_draws -= u64::from(fixed);
-            #[cfg(feature = "d3d9-counters")]
-            if let Some((bytes, lookups)) = work {
-                let count = &mut env.ext.get_mut::<State>().frames;
-                count.recorded_draws -= 1;
-                count.recorded_draw_bytes -= bytes;
-                count.recording_lookups -= lookups;
-            }
-        }
-        outcome
+        append(env, owner, Cow::Borrowed(&p), None, None, vertices)
     } else {
-        if let Some(target) = early {
-            submit_prefix(env, owner, target);
-        }
-        Outcome::Return(0)
+        append(env, owner, Cow::Owned(p), None, None, vertices)
     }
 }
+
 fn append(
     env: &mut Env<'_>,
     owner: Id,
-    p: &key::Prepared,
+    p: std::borrow::Cow<'_, key::Prepared>,
     target: Option<Target>,
     entry: Option<&reuse::Entry>,
     vertices: Option<std::ops::Range<usize>>,
 ) -> Outcome {
+    use std::borrow::Cow;
     #[cfg(feature = "d3d9-counters")]
     let before = lookups();
     #[cfg(feature = "d3d9-counters")]
@@ -716,29 +557,83 @@ fn append(
         return Outcome::Return(0);
     }
     let f = &mut d.frame;
-    let mut operation = p.operation.clone();
+    let bytes = p.bytes;
+    #[cfg(feature = "d3d9-counters")]
+    let work_lookups = p.lookups;
+    // Detach the borrowed lists so a fresh command can move its payload
+    // directly into the recording. A replay still owns its cached payload.
+    let effects = record::damage::Input {
+        reads: &[],
+        samples: &[],
+        writes: &[],
+        ..effects
+    };
+    let (mut operation, reads, samples, writes, traced) = match p {
+        Cow::Owned(key::Prepared {
+            operation,
+            ref reads,
+            ref samples,
+            ref writes,
+            ..
+        }) => (operation, reads, samples, writes, None),
+        Cow::Borrowed(p) => (
+            p.operation.clone(),
+            &p.reads,
+            &p.samples,
+            &p.writes,
+            Some(p),
+        ),
+    };
     if let (Some(target), Operation::Draw(draw)) = (target, &mut operation) {
         draw.target = target;
     }
     let is_draw = matches!(&operation, Operation::Draw(_));
     let fixed = matches!(&operation, Operation::Draw(d) if d.fixed_vertex.is_some() || d.programmable.is_none());
     let captured = vertices.is_some();
-    let detail = |index, reused, contents: &crate::record::Contents| {
-        trace::command(index, p, reused, contents)
+    let fresh = matches!(&operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_)));
+    #[cfg(feature = "d3d9-counters")]
+    let op_bytes = match &operation {
+        Operation::Draw(d) => d.programmable.as_ref().map_or(bytes, |draw| {
+            bytes - draw.streams.iter().map(|s| s.bytes.len()).sum::<usize>()
+                + std::mem::size_of_val(draw.as_ref())
+                + draw.vertex_constants.retained_bytes()
+                + draw.pixel_constants.retained_bytes()
+                + draw
+                    .streams
+                    .iter()
+                    .map(|s| s.bytes.retained_bytes())
+                    .sum::<usize>()
+        }),
+        _ => bytes,
     };
+    let detail = traced.filter(|_| trace::capturing()).map(|p| {
+        move |index, reused, contents: &crate::record::Contents| {
+            trace::command(index, p, reused, contents)
+        }
+    });
     let admitted = f.core.admit(record::Op {
-        payload: Recorded { operation, vertices },
-        effects,
-        bytes: p.bytes,
-        fresh: matches!(&p.operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_))),
+        payload: Recorded {
+            operation,
+            vertices,
+        },
+        effects: record::damage::Input {
+            reads,
+            samples,
+            writes,
+            ..effects
+        },
+        bytes,
+        fresh,
         reuse: entry.map(|entry| record::Reuse {
             saved: &entry.saved,
             core: entry.core.as_ref(),
         }),
-        trace: trace::capturing().then_some(&detail as &dyn Fn(_, _, &crate::record::Contents)),
+        trace: detail
+            .as_ref()
+            .map(|f| f as &dyn Fn(_, _, &crate::record::Contents)),
     });
     let at_limit = admitted.at_limit();
-    let early = f.readback_prefix();
+    let early = if at_limit { None } else { f.readback_prefix() };
     if let Some((resource, level)) = upload {
         // A limit flush keeps the upload reserved while it can suspend.
         if at_limit {
@@ -749,23 +644,10 @@ fn append(
     }
     #[cfg(feature = "d3d9-counters")]
     let work = (!admitted.reused() && is_draw).then_some((
-        (record::Recording::<Recorded>::effect_bytes(p.reads.len())
+        (record::Recording::<Recorded>::effect_bytes(reads.len())
             + std::mem::size_of::<Operation>()
-            + match &p.operation {
-                Operation::Draw(d) => d.programmable.as_ref().map_or(p.bytes, |draw| {
-                    p.bytes - draw.streams.iter().map(|s| s.bytes.len()).sum::<usize>()
-                        + std::mem::size_of_val(draw.as_ref())
-                        + draw.vertex_constants.retained_bytes()
-                        + draw.pixel_constants.retained_bytes()
-                        + draw
-                            .streams
-                            .iter()
-                            .map(|s| s.bytes.retained_bytes())
-                            .sum::<usize>()
-                }),
-                _ => p.bytes,
-            }) as u64,
-        p.lookups + lookups() - before,
+            + op_bytes) as u64,
+        work_lookups + lookups() - before,
     ));
     #[cfg(feature = "d3d9-counters")]
     if let Some((bytes, lookups)) = work {
@@ -782,7 +664,7 @@ fn append(
     if is_draw {
         counters.draw_key_hashes += admitted.key_hashes + u64::from(captured);
     }
-    if admitted.at_limit() {
+    if at_limit {
         let outcome = barrier(env, owner, Reason::Limit, |_| Outcome::Return(0));
         // Parking allocation failure rejects the incoming command. Successful
         // prefixes stay committed; older accepted commands retain their order.
@@ -826,6 +708,42 @@ fn append(
     }
 }
 impl Recording {
+    fn reset_prediction(&mut self) {
+        self.readback_history.clear();
+        self.first_readback = None;
+        self.predicted_readback = None;
+    }
+
+    fn predict_readback(&mut self) {
+        let Some(first) = self.first_readback.take() else {
+            self.reset_prediction();
+            return;
+        };
+        // Only repeat a sequence seen twice. Use the latest command count
+        // for the next target, even if the length of its pass varies.
+        const MAX_PERIOD: usize = 4;
+        let history = &mut self.readback_history;
+        if history.len() == 2 * MAX_PERIOD {
+            history.remove(0);
+        }
+        history.push(first);
+        self.predicted_readback = (1..=history.len() / 2).find_map(|period| {
+            let (previous, last) = history.split_at(history.len() - period);
+            let prior = &previous[previous.len() - period..];
+            let (target, expected) = last[0];
+            prior
+                .iter()
+                .zip(last)
+                .all(|(a, b)| a.0 == b.0)
+                .then_some(ReadbackStream {
+                    target,
+                    expected,
+                    queued: 0,
+                    submitted: false,
+                })
+        });
+    }
+
     fn readback_prefix(&mut self) -> Option<(Content, Handoff)> {
         let stream = self.predicted_readback.as_mut()?;
         if self.first_readback.is_some() {
@@ -868,7 +786,7 @@ pub(super) fn hand_off_upload(env: &mut Env<'_>, resource: Id) {
 fn submit_prefix(env: &mut Env<'_>, owner: Id, (target, action): (Content, Handoff)) {
     frame(env, owner).observe = Some(target);
     let token = token(env, owner);
-    let result = flush(env, owner, token, Reason::Readback);
+    let result = flush(env, owner, token, Reason::Handoff);
     // On Busy, unlock retains the unexecuted suffix for the next barrier
     // without parking the producer.
     unlock(env, owner, token);
@@ -1119,6 +1037,8 @@ fn lose(env: &mut Env<'_>, owner: Id) -> Completion {
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
         d.gpu_lost = true;
         d.frame.core.lose();
+        d.frame.reset_prediction();
+        d.frame.observe = None;
         d.frame.vertices.clear();
     }
     Completion::Command
@@ -1292,6 +1212,8 @@ pub(super) fn cancel(env: &mut Env<'_>, operation: &Operation) {
         if f.active == Some(*token) {
             f.active = None;
             f.core.cancel();
+            f.reset_prediction();
+            f.observe = None;
             f.last_copy = None;
             f.readback_targets.clear();
             f.plan = None;
@@ -1595,17 +1517,7 @@ fn finish(
     };
     d.present_count = d.present_count.wrapping_add(1);
     let f = &mut d.frame;
-    // A one-off capture does not predict another readback.
-    f.predicted_readback = f
-        .first_readback
-        .filter(|&(target, _)| Some(target) == f.previous_readback)
-        .map(|(target, expected)| ReadbackStream {
-            target,
-            expected,
-            queued: 0,
-            submitted: false,
-        });
-    f.previous_readback = f.first_readback.take().map(|(target, _)| target);
+    f.predict_readback();
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;

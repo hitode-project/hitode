@@ -277,10 +277,19 @@ impl HotDevice {
         &self,
         changes: impl IntoIterator<Item = (Option<Id>, Option<Id>)>,
     ) -> Result<(), Stop> {
-        let resolve = |id| self.binding_refs(id);
+        let incoming = |id| {
+            self.bindings
+                .get(&id)
+                .filter(|b| b.clean)
+                .map(|b| b.refs.as_ref())
+                .ok_or(Stop::Guest)
+        };
         let mut counts = SmallVec::<[_; 4]>::new();
         for (old, new) in changes {
-            counts.push((old.map(resolve).transpose()?, new.map(resolve).transpose()?));
+            counts.push((
+                old.map(|id| self.binding_refs(id)).transpose()?,
+                new.map(incoming).transpose()?,
+            ));
         }
         BindingReferences::replace(&counts)
             .then_some(())

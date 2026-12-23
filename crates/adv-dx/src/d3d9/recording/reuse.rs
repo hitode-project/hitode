@@ -441,15 +441,18 @@ fn draw(
         } else {
             (None, None)
         };
-        d.frame.reuse.remember(
-            target_id,
-            index_key,
-            entry.content_key,
-            bucket,
-            expected,
-            origin.as_ref(),
-            entry.clone(),
-        );
+        // A whole-frame shortcut must not outlive the frame that proved it.
+        if !entry.prepared.skipped_placement {
+            d.frame.reuse.remember(
+                target_id,
+                index_key,
+                entry.content_key,
+                bucket,
+                expected,
+                origin.as_ref(),
+                entry.clone(),
+            );
+        }
         (released, d.frame.active.is_some())
     };
     buffers::release_up_bindings(env, released_up.0, released_up.1);
@@ -461,7 +464,7 @@ fn draw(
             append(
                 env,
                 owner,
-                &entry.prepared,
+                std::borrow::Cow::Borrowed(&entry.prepared),
                 Some(target),
                 Some(&entry),
                 None,
@@ -471,7 +474,7 @@ fn draw(
         append(
             env,
             owner,
-            &entry.prepared,
+            std::borrow::Cow::Borrowed(&entry.prepared),
             Some(target),
             Some(&entry),
             None,

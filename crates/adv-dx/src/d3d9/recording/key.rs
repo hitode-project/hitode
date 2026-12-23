@@ -218,6 +218,7 @@ pub(super) struct Prepared {
     pub writes: SmallVec<[(Content, bool); 4]>,
     pub bytes: usize,
     pub bounds: adv_device::surface::Rect,
+    pub skipped_placement: bool,
 }
 impl Prepared {
     pub(super) fn kind(&self) -> crate::record::Kind {
@@ -535,7 +536,7 @@ fn prepare_checked(
     }
     // Whole execution still needs bounds if a readback baseline can
     // preserve pixels outside the drawing.
-    let bounds = if let Operation::Draw(draw) = &operation
+    let (bounds, skipped_placement) = if let Operation::Draw(draw) = &operation
         && draw.state.scissor.is_none()
         && let [(target, false)] = writes.as_slice()
         && d.frame.first_readback.is_none()
@@ -550,9 +551,9 @@ fn prepare_checked(
             .contains_key(&draw.target.image.id())
         && !crate::text::on(env)
     {
-        damage::full(&draw.target.image)
+        (damage::full(&draw.target.image), true)
     } else {
-        damage::bounds(env, d, &operation)
+        (damage::bounds(env, d, &operation), false)
     };
     let samples = damage::sampling::prepare(env, d, &operation, &reads);
     // Programmable streams already own these exact inputs; bounds have consumed
@@ -567,6 +568,7 @@ fn prepare_checked(
         #[cfg(feature = "d3d9-counters")]
         lookups: lookups() - before,
         bounds,
+        skipped_placement,
         operation,
         key: h.digest128(),
         reads,

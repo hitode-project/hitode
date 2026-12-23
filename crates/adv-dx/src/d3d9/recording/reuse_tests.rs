@@ -70,6 +70,45 @@ fn reuse_draw(f: &mut Fixture, indices: &[u32], builds: &std::cell::Cell<u32>) {
     assert_eq!(a.bounds, b.bounds);
 }
 
+// spec: GFX-REC-4, GFX-REC-11
+#[test]
+fn missed_readback_prediction_does_not_replay_whole_bounds() {
+    let (mut f, data) = reuse_fixture();
+    f.m.cpu.write_u32(data + 32, 7f32.to_bits()).unwrap();
+    let owner = id(&mut f);
+    let builds = std::cell::Cell::new(0);
+    let back = f.back;
+    let image = com(&env(&mut f))
+        .identity::<Payload>(&f.m.sys.objects, back)
+        .unwrap();
+    let target = key::content(&env(&mut f), image, None, 0);
+    for n in 0..3 {
+        clear(&mut f, if n == 0 { 0xff112233 } else { 0xff445566 });
+        if n == 1 {
+            frame(&mut env(&mut f), owner).predicted_readback = Some(ReadbackStream {
+                target,
+                expected: 10,
+                queued: 0,
+                submitted: false,
+            });
+        }
+        if n > 0 {
+            reuse_draw(&mut f, &[0, 1, 2], &builds);
+            let mut e = env(&mut f);
+            let recording = frame(&mut e, owner);
+            assert!(!recording.core.partial);
+            assert_eq!(
+                recording.core.damage.write_bounds(1).unwrap().w == 16,
+                n == 1
+            );
+        }
+        f.okay("IDirect3DDevice9::EndScene", &[f.device]);
+        present(&mut f);
+        f.okay("IDirect3DDevice9::BeginScene", &[f.device]);
+    }
+    assert_eq!(builds.get(), 2);
+}
+
 #[test]
 // spec: GFX-REC-11
 fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {

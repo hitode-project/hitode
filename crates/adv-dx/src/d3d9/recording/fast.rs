@@ -369,7 +369,7 @@ pub(super) fn remember(
     input: Input,
     p: &key::Prepared,
 ) {
-    if p.reads.len() > 4 {
+    if p.skipped_placement || p.reads.len() > 4 {
         return;
     }
     let Operation::Draw(draw) = &p.operation else {

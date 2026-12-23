@@ -550,7 +550,7 @@ impl Debugger {
              backbuffer per present: delta {:.0} px, E {:.0} px, E\\delta {:.0} px\n\
              chains run whole: intermediate read {}, late demand {}\n\
              whole changes: content flush {}, presentation {}, copy {}, analysis {}\n\
-             flushes: present {}, readback {}, lock {}, dc {}, reset {}, release {}, limit {}, wait {}",
+             flushes: present {}, readback {}, lock {}, dc {}, reset {}, release {}, limit {}, wait {}, handoff {}",
             now.eliminated_frames - base.eliminated_frames,
             (now.recorded_commands - base.recorded_commands) as f64 / frames,
             (now.gpu_draws - base.gpu_draws) as f64 / frames,
@@ -580,6 +580,7 @@ impl Debugger {
             flushes[5],
             flushes[6],
             flushes[7],
+            flushes[8],
         )
     }
 

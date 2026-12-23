@@ -262,6 +262,58 @@ fn equal_full_clear_frames_skip_gpu_and_publication_but_complete_each_guest_fram
     assert_eq!(&f.pixels(&back)[..4], &[0xef, 0xcd, 0xab, 0xff]);
 }
 
+// spec: GFX-REC-1
+#[test]
+fn queued_offscreen_edits_stage_only_the_locked_pixels() {
+    let mut f = fixture();
+    let surface = f.surface(256, 128, 21, 0);
+    let owner = id(&mut f);
+    let full = f.lock(surface, 0, 0);
+    f.m.cpu.write_u32(full.pBits, 1).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let rect = f.packet([100i32, 5, 101, 8]);
+    for value in [2, 3] {
+        let locked = f.lock(surface, rect, 0);
+        f.m.cpu.write_u32(locked.pBits, value).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+        let mut e = env(&mut f);
+        let Operation::Upload {
+            pixels: Pixels::Staged(staged, _),
+            ..
+        } = frame(&mut e, owner).commands().last().unwrap()
+        else {
+            panic!("expected a staged upload");
+        };
+        assert_eq!((staged.pitch(), staged.len()), (4, 12));
+    }
+}
+
+// spec: GFX-REC-5
+#[test]
+fn readback_prediction_requires_a_repeated_sequence() {
+    let mut f = Recording::default();
+    let a = Content((1, 0), 0, 0);
+    let b = Content((2, 0), 0, 0);
+    for (target, size, prediction) in [
+        (a, 10, None),
+        (b, 20, None),
+        (a, 12, None),
+        (b, 22, Some((a, 12))),
+        (a, 14, Some((b, 22))),
+    ] {
+        f.first_readback = Some((target, size));
+        f.predict_readback();
+        assert_eq!(
+            f.predicted_readback
+                .as_ref()
+                .map(|s| (s.target, s.expected)),
+            prediction
+        );
+    }
+    f.predict_readback();
+    assert!(f.predicted_readback.is_none());
+}
+
 // spec: GFX-REC-1, GFX-REC-2, GFX-REC-5
 #[test]
 fn readback_hands_off_the_changed_pass_and_keeps_the_next_target_queued() {
@@ -317,11 +369,11 @@ fn only_changed_readback_prefixes_submit_before_the_last_draw() {
     let mut f = fixture();
     let system = f.surface(16, 12, 22, 2);
     let flushes = |f: &Fixture| f.m.ext.get::<State>().frames.flushes[Reason::Readback as usize];
-    for (color, early, total) in [
-        (0xff000000, 0, 1),
-        (0xff123456, 1, 2),
-        (0xffabcdef, 3, 4),
-        (0xffabcdef, 4, 4),
+    for (color, early, total, handoffs) in [
+        (0xff000000, 0, 1, 0),
+        (0xff123456, 1, 2, 0),
+        (0xffabcdef, 2, 3, 1),
+        (0xffabcdef, 3, 3, 1),
     ] {
         clear(&mut f, color);
         for _ in 0..3 {
@@ -335,8 +387,12 @@ fn only_changed_readback_prefixes_submit_before_the_last_draw() {
             .damage
             .write_bounds(3)
             .unwrap();
-        assert_eq!(bounds.w, if early == 3 { 16 } else { 5 });
+        assert_eq!(bounds.w, if early == 2 { 16 } else { 5 });
         assert_eq!(flushes(&f), early);
+        assert_eq!(
+            f.m.ext.get::<State>().frames.flushes[Reason::Handoff as usize],
+            handoffs
+        );
         f.okay(
             "IDirect3DDevice9::GetRenderTargetData",
             &[f.device, f.back, system],
@@ -346,7 +402,9 @@ fn only_changed_readback_prefixes_submit_before_the_last_draw() {
         f.m.cpu.read(locked.pBits, &mut bytes).unwrap();
         assert!(
             bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .any(|p| p[..3] == color.to_le_bytes()[..3])
         );
         f.okay("IDirect3DSurface9::UnlockRect", &[system]);
