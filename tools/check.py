@@ -3,7 +3,7 @@
 
   python tools/check.py                 # what is staged (the pre-commit hook runs this)
   python tools/check.py --all           # every workspace crate (cargo fmt --check)
-  python tools/check.py --ci            # --all plus the Clippy gates of CI; run before pushing
+  python tools/check.py --ci            # optional workspace checks, including cargo check and Clippy
   python tools/check.py --fix           # apply formatting and regenerate generated tables
   python tools/check.py --install-hook  # run the staged check before every commit
 
@@ -226,7 +226,7 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--all", action="store_true", help="check every workspace crate")
-    group.add_argument("--ci", action="store_true", help="--all plus the Clippy gates of CI")
+    group.add_argument("--ci", action="store_true", help="run workspace checks, including cargo check and Clippy")
     group.add_argument("--fix", action="store_true", help="apply formatting and regenerate tables")
     group.add_argument("--install-hook", action="store_true", help="install the pre-commit hook")
     args = parser.parse_args(argv)
