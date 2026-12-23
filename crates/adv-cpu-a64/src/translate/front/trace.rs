@@ -68,9 +68,11 @@ pub enum Mode {
 pub struct Inst {
     /// The thunk of a recognized host call (A64-CTL-12).
     pub call: Option<u32>,
+    /// The slot that names this call's target, which the entry of a form
+    /// checks once.
     pub guarded_slot: Option<super::decode::Mem>,
-    /// What the target of this call or jump was read from. It has to be the
-    /// same again wherever the trace runs.
+    /// What the target of this call or jump was read from, where no entry can
+    /// check it. It has to be the same again each time the trace runs.
     pub expects: Option<Src>,
     pub row_alignment: Option<(u8, u32, bool)>,
     pub locked: Option<(super::decode::Mem, u8, u8)>,
@@ -1052,7 +1054,7 @@ impl Trace {
                 }
                 _ => op,
             };
-            let mut expects = guarded_slot.map(Src::Mem);
+            let mut expects = None;
             let op = match op {
                 Op::CallIndirect(src) | Op::JmpIndirect(src)
                     if let Some(foresight) = &foresight
@@ -1069,7 +1071,8 @@ impl Trace {
             };
             let op = match op {
                 Op::Call(target)
-                    if expects.is_none()
+                    if guarded_slot.is_none()
+                        && expects.is_none()
                         && probe.is_none()
                         && target != next_pc
                         && self.bodies.len() <= usize::from(u8::MAX) =>

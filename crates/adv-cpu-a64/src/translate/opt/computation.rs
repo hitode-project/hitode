@@ -966,7 +966,7 @@ impl Builder<'_> {
             state.test = None;
         }
         // Only a target that entry registers name can be checked once.
-        if inst.expects.is_some() && inst.guarded_slot.is_none() {
+        if inst.expects.is_some() {
             return None;
         }
         match inst.op {
