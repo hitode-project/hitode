@@ -1,5 +1,6 @@
 import { tick } from "svelte";
 import { inTauri, onHostEvent } from "./bridge";
+import { lastGame } from "./last-game.svelte";
 import { nav } from "./nav.svelte";
 import { onOverlayInput } from "./overlay";
 import { selectSheet } from "./select-sheet.svelte";
@@ -133,6 +134,18 @@ function findByFocusKey(focusables: readonly HTMLElement[], key: string | null):
     if (focusKeyOf(el) === key) return el;
   }
   return null;
+}
+
+/**
+ * Where the focus goes when the library comes back: to a control of the game
+ * that led away, else to the game itself, not to the button that opened the
+ * other page.
+ */
+function findReturn(focusables: readonly HTMLElement[], key: string | null): HTMLElement | null {
+  const from = findByFocusKey(focusables, key);
+  if (nav.route.name !== "library" || !lastGame.id) return from;
+  if (from && !from.closest("nav, header")) return from;
+  return focusables.find((el) => el.dataset.id === lastGame.id) ?? focusables.find((el) => el.hasAttribute("data-pad-default")) ?? from;
 }
 
 function pickDefaultFocus(layer: HTMLElement, focusables: readonly HTMLElement[]): HTMLElement | null {
@@ -282,16 +295,19 @@ class SpatialNav {
       }
       this.#lastLayer = layer;
       const focusables = getFocusables(layer);
-      const target = findByFocusKey(focusables, restoredKey) ?? pickDefaultFocus(layer, focusables);
+      const target = findReturn(focusables, restoredKey) ?? pickDefaultFocus(layer, focusables);
       this.#focus(target, false);
       this.#refreshHints(layer);
     });
   }
 
-  /** Back by keyboard lands on the control that led away, unless the page chose one. */
+  /** Back by keyboard lands on the control that led away, or on the last game, unless the page chose one. */
   #returnKeyboardFocus(key: string): void {
-    if (document.activeElement && document.activeElement !== document.body) return;
-    findByFocusKey(getFocusables(findActiveLayer()), key)?.focus({ preventScroll: true });
+    const active = document.activeElement;
+    // The sidebar stays through the change and keeps the button that led away.
+    const stayed = nav.route.name === "library" && !!lastGame.id && !!active?.closest("nav");
+    if (active && active !== document.body && !stayed) return;
+    findReturn(getFocusables(findActiveLayer()), key)?.focus({ preventScroll: true });
   }
 
   /** Installs global host and pointer listeners; call once from App.svelte. */

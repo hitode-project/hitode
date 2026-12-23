@@ -7,6 +7,8 @@
       return `${50 + r * Math.cos(a)}% ${50 + r * Math.sin(a)}%`;
     }).join(",") +
     ")";
+  /** The shapes of the covers, kept so that the shelf comes back as it was. */
+  const ratios = new SvelteMap<string, number>();
 </script>
 
 <script lang="ts">
@@ -31,6 +33,7 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { hapticTick } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
+  import { lastGame, showLastGame } from "../lib/last-game.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs, type Accent } from "../lib/prefs.svelte";
@@ -73,7 +76,6 @@
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
   const dark = $derived(theme.dark);
   const snow = $derived(prefs.accent === "blue" && dark);
-  const ratios = new SvelteMap<string, number>();
   let board = $state<HTMLElement>();
   let scroller = $state<HTMLElement>();
   let available = $state(0),
@@ -115,6 +117,9 @@
   let art = $state.raw<typeof import("../lib/collage-art.js")>();
   onMount(() => {
     void import("../lib/collage-art.js").then((module) => (art = module));
+    // Going back to its place is no browsing: the player stays.
+    if (selected) reveal();
+    showLastGame(scroller);
   });
   let compactLayout = $state(untrack(() => small.current));
   // Instantiate only the active breakpoint's illustration cache so mobile and
@@ -335,7 +340,7 @@
       return;
     if (e.key.startsWith("Arrow")) {
       const focus = document.activeElement?.closest<HTMLElement>("[data-id]")?.dataset.id;
-      const start = items.findIndex((item) => item.id === (focus ?? selected?.id));
+      const start = items.findIndex((item) => item.id === (focus ?? selected?.id ?? lastGame.id));
       const index = start < 0 ? 0 : adjacentCard(board, start, e.key);
       const card = board.children[index] as HTMLElement | undefined;
       if (!card) return;

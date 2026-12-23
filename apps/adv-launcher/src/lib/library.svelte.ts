@@ -17,6 +17,7 @@ import {
   type PlayRecord,
 } from "./host";
 import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { lastGame } from "./last-game.svelte";
 import { workFacts } from "./metadata";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
@@ -471,20 +472,34 @@ export const library = new Library();
 /** One visit to the library. Swapping the layout must not reopen a dismissed
  * capsule or depend on the order in which the two layouts mount and unmount. */
 export class LibraryView {
-  selectedId = $state<string | null>(null);
-  detailOpen = $state(false);
+  #selectedId = $state<string | null>(null);
+  #detailOpen = $state(false);
   compactId = $state<string | null>(null);
   dismissed = $state(false);
 
   constructor() {
     const focus = library.takeFocus();
-    if (!focus) return;
-    if (focus.afterPlay && appearance.floatingLibrary) {
-      this.compactId = focus.id;
-      return;
+    if (focus) {
+      lastGame.id = focus.id;
+      lastGame.open = !(focus.afterPlay && appearance.floatingLibrary);
     }
-    this.selectedId = focus.id;
-    this.detailOpen = true;
+    if (lastGame.open) {
+      this.#selectedId = lastGame.id;
+      this.#detailOpen = true;
+    } else this.compactId = lastGame.id;
+  }
+
+  get selectedId() { return this.#selectedId; }
+  /** Clearing the selection keeps the last game. */
+  set selectedId(id: string | null) {
+    this.#selectedId = id;
+    if (id) lastGame.id = id;
+  }
+
+  get detailOpen() { return this.#detailOpen; }
+  set detailOpen(open: boolean) {
+    this.#detailOpen = open;
+    lastGame.open = open;
   }
 
   clearSelection() {

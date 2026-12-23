@@ -198,6 +198,7 @@
       return true;
     });
   });
+  let placed = false;
   $effect(() => {
     const id = game.id;
     void tick().then(() => {
@@ -206,8 +207,9 @@
       if (tile)
         strip.scrollTo({
           left: tile.offsetLeft - (strip.clientWidth - tile.offsetWidth) / 2,
-          behavior: reduced.current ? "instant" : "smooth",
+          behavior: reduced.current || !placed ? "instant" : "smooth",
         });
+      placed = true;
     });
   });
   function key(event: KeyboardEvent) {

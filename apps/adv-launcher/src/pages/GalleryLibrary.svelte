@@ -1,6 +1,6 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
-  import { onDestroy, tick } from "svelte";
+  import { tick } from "svelte";
   import { fade, fly, scale } from "svelte/transition";
   import AddGameButton from "../components/AddGameButton.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
@@ -23,7 +23,8 @@
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { device } from "../lib/device.svelte";
   import { dialogFocus } from "../lib/dialog-focus";
-  import { library, type LibraryView } from "../lib/library.svelte";
+  import { lastGame } from "../lib/last-game.svelte";
+import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
@@ -61,12 +62,6 @@
   }
   let palette = $state(false);
   let shelf = $state<CollageLibrary>();
-  onDestroy(() => {
-    // Preserve explicit picks across settings and import visits, never
-    // turning the initial featured cover into a grid selection or carrying
-    // a gallery pick into another skin on the library route.
-    if (nav.route.name !== "library" && !library.focus && view.detailOpen) library.focus = view.selectedId;
-  });
   let sorting = $state(false);
   let inspector = $state(false);
   let manageId = $state<string | null>(null);
@@ -85,7 +80,7 @@
   const items = $derived(library.visible(filter, query, preview));
   const selected = $derived(items.find((g) => g.id === view.selectedId));
   // A featured cover is a preview, not an implicit selection in the grid.
-  const feature = $derived(!collage && !overview ? (selected ?? items[0]) : undefined);
+  const feature = $derived(!collage && !overview ? (selected ?? items.find((g) => g.id === lastGame.id) ?? items[0]) : undefined);
   const current = $derived(feature ?? selected);
   const paused = $derived(!!manage || inspector || sorting || palette);
   const canClose = $derived(

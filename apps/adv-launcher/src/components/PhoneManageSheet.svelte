@@ -11,6 +11,7 @@
   import EditTitle from "./EditTitle.svelte";
   let editing = $state(false);
   import Icon from "./Icon.svelte";
+  import { lastGame } from "../lib/last-game.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav, type Route } from "../lib/nav.svelte";
@@ -114,6 +115,7 @@
 
   function go(route: Route) {
     library.focus = returnTo;
+    lastGame.id = game.id;
     nav.go(route);
     onclose();
   }

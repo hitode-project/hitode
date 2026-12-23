@@ -7,6 +7,9 @@ import { resize } from "./reflow";
 
 type Point = { x: number; y: number };
 
+/** The covers known to be wide, kept so that a library shown again has its rows at once. */
+const wideCovers = new SvelteSet<string>();
+
 /**
  * Cover size of one library grid. The grid fills its width with whole
  * columns of at least `prefs[key]` px; the slider, ⌘± and the 排列 sheet step
@@ -26,7 +29,7 @@ export class CardSize {
   width = $state(0);
   grid = $state<HTMLElement>();
   scroller = $state<HTMLElement>();
-  readonly wide = new SvelteSet<string>();
+  readonly wide = wideCovers;
 
   /** The image may change when a game is linked to a different entry. */
   measureCover = (url: string, ratio: number) => {

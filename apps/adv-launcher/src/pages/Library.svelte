@@ -1,10 +1,10 @@
 <script lang="ts" module>
-  let rememberedScroll: { id: string | null; top: number } = { id: null, top: 0 };
+  let rememberedScroll = 0;
 </script>
 
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
-  import { flushSync, onDestroy, onMount } from "svelte";
+  import { flushSync, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
@@ -31,6 +31,7 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { appearance, prefs, savePrefs } from "../lib/prefs.svelte";
   import { bylineLabel } from "../lib/format";
+  import { lastGame, showLastGame } from "../lib/last-game.svelte";
   import { LIBRARY_FILTERS, library, type LibraryView } from "../lib/library.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -257,13 +258,13 @@
   });
 
   onMount(() => {
-    if (size.scroller && (view.selectedId ? rememberedScroll.id === view.selectedId : !floating)) {
-      size.scroller.scrollTop = rememberedScroll.top;
+    if (size.grid && size.scroller) {
+      // Lay the cards out at their real width first, or the place is that of another row.
+      const { grid, scroller } = size;
+      flushSync(() => { size.width = grid.clientWidth; });
+      scroller.scrollTop = rememberedScroll;
     }
-  });
-
-  onDestroy(() => {
-    rememberedScroll = { id: view.selectedId, top: size.scroller?.scrollTop ?? 0 };
+    showLastGame(size.scroller);
   });
 
   /** A press outside the menu and its button closes the menu. */
@@ -354,7 +355,7 @@
       if (size.grid && event.key.startsWith("Arrow")) {
         event.preventDefault();
         const focusedId = document.activeElement?.closest<HTMLElement>(".card[data-id]")?.dataset.id;
-        const idx = items.findIndex((g) => g.id === (focusedId ?? current?.id));
+        const idx = items.findIndex((g) => g.id === (focusedId ?? current?.id ?? lastGame.id));
         const first = idx < 0 && size.scroller ? anchorAt(size.grid, size.scroller) : null;
         const next = idx >= 0
           ? items[adjacentCard(size.grid, idx, event.key)]
@@ -422,7 +423,7 @@
       </header>
 
       <div class="grid-stage">
-        <main class="scroll grid-wrap" bind:this={size.scroller}
+        <main class="scroll grid-wrap" bind:this={size.scroller} onscroll={(event) => (rememberedScroll = event.currentTarget.scrollTop)}
           use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
           <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}
             onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}

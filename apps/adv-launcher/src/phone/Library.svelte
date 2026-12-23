@@ -29,6 +29,7 @@
   import { watchOverlap } from "../lib/reflow";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { bylineLabel } from "../lib/format";
+  import { showLastGame } from "../lib/last-game.svelte";
   import { library, type LibraryView } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
@@ -123,12 +124,13 @@
     undoToast = !deletedFiles;
   }
 
-  onMount(() => { if (grid) grid.scrollTop = scrollTop; });
+  onMount(() => {
+    if (grid) grid.scrollTop = scrollTop;
+    showLastGame(grid);
+  });
 
   onDestroy(() => {
     remembered = { searching, query, scrollTop };
-    if (!device.phone) return;
-    if (!library.focus && view.detailOpen) library.focus = view.selectedId;
   });
 
   // The back gesture closes the detail page, then the search field; the
