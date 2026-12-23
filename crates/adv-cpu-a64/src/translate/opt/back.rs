@@ -1617,12 +1617,19 @@ impl<'a> Emitter<'a> {
     }
 
     fn count(&mut self, head: u32, counter: Counter) {
+        self.count_many(head, counter, 1);
+    }
+
+    fn count_many(&mut self, head: u32, counter: Counter, amount: u32) {
         if self.count_entries {
             let address = self.asm.label();
             self.counters.push((head, counter, address));
             self.asm.ldr_literal(U, address);
-            self.asm
-                .emit_all(&[ldr(X, T, U, 0), add_imm(X, T, T, 1, false), str(X, T, U, 0)]);
+            self.asm.emit_all(&[
+                ldr(X, T, U, 0),
+                add_imm(X, T, T, amount, false),
+                str(X, T, U, 0),
+            ]);
         }
     }
 

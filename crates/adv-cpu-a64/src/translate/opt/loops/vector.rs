@@ -91,11 +91,10 @@ fn float_op(op: FpOp) -> Float {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Unary {
     Not,
     Shift(ShiftImm, Arr, u32),
-    ShuffleWords(u8),
     FpNeg(bool),
     FpAbs(bool),
     FpToInt(bool, u8),
@@ -104,22 +103,24 @@ enum Unary {
     Widen2sTo2d,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Binary {
     Same(Same, Arr),
     Logic(Logic),
     UnsignedGt(Arr),
+    Table,
     Unpack(Permute, u8),
     Pack(Narrowing, u8),
     Fp(FpOp, bool),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Memory {
     stream: Stream,
     count: usize,
 }
 
+#[derive(PartialEq, Eq)]
 enum OpCode {
     Load(Memory),
     Store(Memory),
@@ -206,6 +207,7 @@ impl Transfer {
 enum Step {
     Word(u32),
     Address(Stream, Transfer),
+    Cursor(Address, Reg),
     AddressShift(Stream, u32, Transfer),
     Gp(Value, VReg, Arr),
     Vector(Value, VReg),
@@ -226,6 +228,7 @@ enum Step {
     BailNonZero(Reg),
     BailNonZeroX(Reg),
     Imm(u64),
+    ClassTest(Reg, VReg),
     LaneStore(Stream, u32, VReg),
     RetainLast {
         value: Value,
@@ -265,6 +268,7 @@ impl Program {
         for &step in steps {
             match step {
                 Step::Word(word) => emitter.asm().emit(word),
+                Step::Cursor(addr, reg) => emitter.address_in(reg, addr),
                 Step::Address(stream, transfer) => {
                     let extra = if self.shape.repeat() {
                         iteration
@@ -411,6 +415,13 @@ impl Program {
                     emitter.asm().cbz(Size::X, true, reg, bail);
                 }
                 Step::Imm(bits) => emitter.immediate(SCALAR, bits),
+                Step::ClassTest(dst, mask) => {
+                    let tmp = VReg::new(28);
+                    emitter.asm().emit_all(&[
+                        vpermute(Permute::Uzp1, Arr::S4, tmp, mask, mask),
+                        vumov(3, dst, tmp, 0),
+                    ]);
+                }
                 Step::LaneStore(stream, lane, value) => {
                     emitter.address(stream.addr.shifted(lane.wrapping_mul(stream.stride as u32)));
                     let physical = lane ^ u32::from(stream.stride < 0);
@@ -456,6 +467,14 @@ impl BatchBody for Program {
         }
     }
 
+    fn advances_pointers(&self) -> bool {
+        self.preheader.iter().any(|s| matches!(s, Step::Cursor(..)))
+            && self
+                .code
+                .iter()
+                .all(|s| matches!(s, Step::Word(_) | Step::Debit(_)))
+    }
+
     fn has_unroll2(&self) -> bool {
         self.unroll2.is_some()
     }
@@ -480,7 +499,6 @@ impl LoopKernel for Vector {
         let groups = loop_.groups();
         let has_write = loop_.streams.iter().any(|s| s.write());
         if has_write
-            && func.resident
             && loop_.streams.iter().any(|s| s.write() && s.width == 8)
             && let Some(plan) = conditional::recognize(func, loop_, &defs, &groups)
         {
@@ -1053,6 +1071,8 @@ struct Builder<'a> {
     mapped: BTreeMap<(Value, u32), usize>,
     checked: BTreeSet<usize>,
     insts: Vec<Inst>,
+    memory_order: bool,
+    cursors: Vec<Stream>,
     next: usize,
     bindings: BTreeMap<Value, Value>,
     conditions: BTreeMap<Value, Mask>,
@@ -1067,6 +1087,8 @@ impl<'a> Builder<'a> {
             mapped: BTreeMap::new(),
             checked: BTreeSet::new(),
             insts: Vec::new(),
+            memory_order: false,
+            cursors: Vec::new(),
             next: 0,
             bindings: BTreeMap::new(),
             conditions: BTreeMap::new(),
@@ -1076,6 +1098,11 @@ impl<'a> Builder<'a> {
 
     /// Starts expressions over with other values for block parameters.
     fn bind(&mut self, bindings: &BTreeMap<Value, Value>, mapped: &BTreeMap<(Value, u32), usize>) {
+        // Consecutive tests on the same edge bindings see the same SSA
+        // values, including any expressions already reduced to lane masks.
+        if self.bindings == *bindings {
+            return;
+        }
         self.bindings.clone_from(bindings);
         self.mapped.clone_from(mapped);
         self.conditions.clear();
@@ -1258,6 +1285,8 @@ impl<'a> Builder<'a> {
             }
             self.defer_loads(at);
         }
+        self.retain_live();
+        self.memory_order = self.preserves_memory_order();
         self.allocate()
     }
 
@@ -1292,7 +1321,69 @@ impl<'a> Builder<'a> {
         });
     }
 
-    fn live_code(&mut self) -> Option<AllocatedCode> {
+    /// A transpose at the loads cancels the inverse transpose at the stores
+    /// if every column follows the same lane-local expression. Walk the live
+    /// operands together, including their order, back to complete input groups.
+    fn preserves_memory_order(&self) -> bool {
+        let width = match self.shape {
+            Shape::Scalar(w) | Shape::Packed(w @ 8) => w,
+            _ => return false,
+        };
+        if !self
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, OpCode::Store(m) if m.count > 1))
+        {
+            return false;
+        }
+        let mut producer = vec![0; self.next];
+        let mut pending = Vec::new();
+        for (n, inst) in self.insts.iter().enumerate() {
+            for &id in &inst.outputs {
+                producer[id] = n;
+            }
+            match inst.op {
+                OpCode::Store(m) if m.stream.width == width => pending.push(inst.inputs.clone()),
+                OpCode::Charge(_) => (),
+                _ if inst.outputs.is_empty() => return false,
+                _ => (),
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(group) = pending.pop() {
+            if seen.contains(&group) {
+                continue;
+            }
+            let source = |id: usize| &self.insts[producer[id]];
+            let first = source(group[0]);
+            if group.iter().any(|&id| source(id).op != first.op) {
+                return false;
+            }
+            match first.op {
+                OpCode::Load(m) if m.stream.stride != 0 => {
+                    if m.stream.width != width || first.outputs != group {
+                        return false;
+                    }
+                }
+                OpCode::Load(m) if m.count == 1 && m.stream.width <= width => (),
+                OpCode::Broadcast(_) => (),
+                OpCode::Constant(bits) if width < 8 || bits.rotate_left(64) == bits => (),
+                OpCode::Unary(Unary::Not) | OpCode::Binary(Binary::Logic(_)) | OpCode::Blend => (),
+                OpCode::Binary(Binary::Same(Same::Addp, _)) => return false,
+                OpCode::Unary(Unary::Shift(_, arr, _))
+                | OpCode::Binary(Binary::Same(_, arr) | Binary::UnsignedGt(arr))
+                    if arr.bits() <= u32::from(width) * 8 => {}
+                _ => return false,
+            }
+            for i in 0..first.inputs.len() {
+                pending.push(group.iter().map(|&id| source(id).inputs[i]).collect());
+            }
+            seen.insert(group);
+        }
+        true
+    }
+
+    fn retain_live(&mut self) {
         let mut live = vec![false; self.next];
         self.insts = std::mem::take(&mut self.insts)
             .into_iter()
@@ -1308,7 +1399,6 @@ impl<'a> Builder<'a> {
             })
             .collect();
         self.insts.reverse();
-        self.allocate()
     }
 
     fn memory_shape(&self, stream: Stream, count: usize) -> Option<()> {
@@ -1349,6 +1439,21 @@ impl<'a> Builder<'a> {
     }
 
     fn emit(&mut self, op: OpCode, inputs: Vec<usize>) -> usize {
+        // Key packed arithmetic by the actual vector operands. Guest values
+        // from different arms or different dwords can name the same work.
+        if self.shape == Shape::Packed(8)
+            && matches!(
+                op,
+                OpCode::Unary(_) | OpCode::Binary(_) | OpCode::Constant(_) | OpCode::Broadcast(_)
+            )
+            && let Some(prior) = self
+                .insts
+                .iter()
+                .rev()
+                .find(|i| i.op == op && i.inputs == inputs)
+        {
+            return prior.outputs[0];
+        }
         let id = self.next;
         self.next += 1;
         self.insts.push(Inst {
@@ -1359,8 +1464,56 @@ impl<'a> Builder<'a> {
         id
     }
 
+    fn defining(&self, id: usize) -> Option<&Inst> {
+        self.insts.iter().rev().find(|i| i.outputs == [id])
+    }
+
+    /// The unshifted source of a high dword, including a broadcast that
+    /// already provides the same value in both halves.
+    fn high_dword(&self, id: usize) -> Option<usize> {
+        let def = self.defining(id)?;
+        match def.op {
+            OpCode::Unary(Unary::Shift(ShiftImm::Ushr, Arr::D2, 32)) => Some(def.inputs[0]),
+            OpCode::Constant(n) if n.rotate_left(32) == n => Some(id),
+            OpCode::Broadcast(v) if self.values.func.ty(v) == Type::I32 => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Keep lane-wise integer expressions in their original dwords until
+    /// a consumer needs a particular one. This lets both projections share
+    /// the arithmetic, even when the guest computed them independently.
+    fn dword(&mut self, op: OpCode, mut inputs: Vec<usize>) -> usize {
+        if self.shape != Shape::Packed(8) {
+            return self.emit(op, inputs);
+        }
+        if inputs.iter().all(|&v| self.high_dword(v).is_some()) {
+            let mut shifted = false;
+            for input in &mut inputs {
+                let full = self.high_dword(*input).unwrap();
+                shifted |= full != *input;
+                *input = full;
+            }
+            if shifted {
+                let value = self.emit(op, inputs);
+                return self.emit(
+                    OpCode::Unary(Unary::Shift(ShiftImm::Ushr, Arr::D2, 32)),
+                    vec![value],
+                );
+            }
+        }
+        self.emit(op, inputs)
+    }
+
     fn constant(&mut self, n: u128) -> usize {
-        self.emit(OpCode::Constant(n), vec![])
+        // Packed constants describe the whole register, so a table with
+        // different indices in each half can use the same allocator.
+        let bits = if self.shape == Shape::Packed(8) {
+            u128::from(n as u64) | (n << 64)
+        } else {
+            n
+        };
+        self.emit(OpCode::Constant(bits), vec![])
     }
 
     fn binary(&mut self, op: Binary, a: usize, b: usize) -> usize {
@@ -1371,7 +1524,7 @@ impl<'a> Builder<'a> {
         if bits == 0 {
             a
         } else {
-            self.emit(
+            self.dword(
                 OpCode::Unary(Unary::Shift(op, self.shape.integers(), bits)),
                 vec![a],
             )
@@ -1396,6 +1549,10 @@ impl<'a> Builder<'a> {
         let arr = self.shape.integers();
         let bits = arr.bits();
         if let Some(n) = defs.constant(v) {
+            if self.shape == Shape::Packed(8) && self.values.func.ty(v) == Type::I32 {
+                let word = u128::from(n as u32);
+                return Some(self.constant(word | word << 32));
+            }
             return Some(self.constant(n));
         }
         // Each dword holds independent byte, word or dword lanes. Combine
@@ -1456,7 +1613,7 @@ impl<'a> Builder<'a> {
                         IntOp::Or => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Orr),
                         _ => (self.scalar(a, mask)?, self.scalar(b, mask)?, Logic::Eor),
                     };
-                    self.binary(Binary::Logic(kind), a, b)
+                    self.dword(OpCode::Binary(Binary::Logic(kind)), vec![a, b])
                 }
                 IntOp::Add | IntOp::Sub | IntOp::Mul => {
                     let kind = match op {
@@ -1467,7 +1624,7 @@ impl<'a> Builder<'a> {
                     let demand = u32::MAX >> mask.leading_zeros();
                     let a = self.scalar(a, demand)?;
                     let b = self.scalar(b, demand)?;
-                    self.binary(Binary::Same(kind, arr), a, b)
+                    self.dword(OpCode::Binary(Binary::Same(kind, arr)), vec![a, b])
                 }
                 IntOp::Shl => {
                     let shift = defs.constant(b)? as u32 & 31;
@@ -1502,7 +1659,7 @@ impl<'a> Builder<'a> {
             Op::IntUnary(op, a) => match op {
                 IntUnary::Not => {
                     let a = self.scalar(a, mask)?;
-                    self.emit(OpCode::Unary(Unary::Not), vec![a])
+                    self.dword(OpCode::Unary(Unary::Not), vec![a])
                 }
                 IntUnary::ZeroExtend8
                 | IntUnary::ZeroExtend16
@@ -1849,8 +2006,33 @@ impl<'a> Builder<'a> {
                     self.binary(Binary::Logic(Logic::And), input, low)
                 }
                 Op::VecUnary(VecUnary::Shuffle(1, imm, false), a) if !full => {
-                    let a = self.packed(a)?;
-                    self.emit(OpCode::Unary(Unary::ShuffleWords(imm)), vec![a])
+                    let mut a = self.packed(a)?;
+                    // The table can select bytes in either dword directly
+                    // and supplies zero for out-of-range indices.
+                    let mut mask = [0xff; 16];
+                    if let Some(and) = self.defining(a)
+                        && and.op == OpCode::Binary(Binary::Logic(Logic::And))
+                        && let Some(bits) = self.defining(and.inputs[1])
+                        && let OpCode::Constant(bits) = bits.op
+                        && bits.to_le_bytes().iter().all(|&b| b == 0 || b == 0xff)
+                    {
+                        mask = bits.to_le_bytes();
+                        a = and.inputs[0];
+                    }
+                    let source = self.high_dword(a).unwrap_or(a);
+                    let offset = if source != a { 4 } else { 0 };
+                    let indices = std::array::from_fn(|i| {
+                        let word = (i % 8) / 2;
+                        let byte = i % 2 + 2 * usize::from((imm >> (2 * word)) & 3);
+                        let index = i / 8 * 8 + byte;
+                        if mask[index] == 0 || byte + offset >= 8 {
+                            0xff
+                        } else {
+                            (index + offset) as u8
+                        }
+                    });
+                    let table = self.emit(OpCode::Constant(u128::from_le_bytes(indices)), vec![]);
+                    self.binary(Binary::Table, source, table)
                 }
                 Op::Load { .. } if !full => self.scalar(v, u32::MAX)?,
                 Op::VecUnary(VecUnary::ShiftImm(op, log, n, q), a) if q == full && log <= 2 => {
@@ -2379,9 +2561,14 @@ impl<'a> Builder<'a> {
                 if bits == 0 {
                     code.push(Step::Word(vzero(true, target())));
                 } else {
-                    code.push(Step::Imm(bits as u64));
-                    code.push(Step::Word(vdup(self.shape.arr(), target(), SCALAR)));
-                    if self.shape == Shape::Packed(16) {
+                    if matches!(self.shape, Shape::Packed(_)) && bits.rotate_left(32) == bits {
+                        code.push(Step::Imm(bits as u32 as u64));
+                        code.push(Step::Word(vdup(Arr::S4, target(), SCALAR)));
+                    } else {
+                        code.push(Step::Imm(bits as u64));
+                        code.push(Step::Word(vdup(self.shape.arr(), target(), SCALAR)));
+                    }
+                    if matches!(self.shape, Shape::Packed(_)) {
                         let high = (bits >> 64) as u64;
                         if high != bits as u64 {
                             code.push(Step::Imm(high));
@@ -2394,24 +2581,6 @@ impl<'a> Builder<'a> {
                 Unary::Not => code.push(Step::Word(vnot(true, target(), read(0)))),
                 Unary::Shift(op, arr, n) => {
                     code.push(Step::Word(vshift(op, arr, target(), read(0), n)));
-                }
-                Unary::ShuffleWords(imm) => {
-                    let mut index = 0u64;
-                    for word in 0..4 {
-                        let byte = u64::from(2 * (imm >> (2 * word) & 3));
-                        index |= (byte | ((byte + 1) << 8)) << (16 * word);
-                    }
-                    let table = VReg::new(28);
-                    code.push(Step::Imm(index));
-                    code.push(Step::Word(fmov_to_v(Size::X, table, SCALAR)));
-                    code.push(Step::Imm(index + 0x0808_0808_0808_0808));
-                    code.push(Step::Word(vins_general(3, table, 1, SCALAR)));
-                    code.push(Step::Word(
-                        0x4e00_0000
-                            | (table.number() << 16)
-                            | (read(0).number() << 5)
-                            | target().number(),
-                    ));
                 }
                 Unary::FpNeg(double) | Unary::FpAbs(double) => {
                     let logic = if matches!(op, Unary::FpNeg(_)) {
@@ -2459,6 +2628,7 @@ impl<'a> Builder<'a> {
                 let word = match op {
                     Binary::Same(op, arr) => vsame(op, arr, target(), read(0), read(1)),
                     Binary::Logic(op) => vlogic(op, true, target(), read(0), read(1)),
+                    Binary::Table => vtbl(true, 1, target(), read(0), read(1)),
                     Binary::UnsignedGt(arr) => {
                         vsame(Same::Cmgt, arr, target(), read(0), read(1)) | 1 << 29
                     }
@@ -2619,18 +2789,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            OpCode::ClassTest(test) => {
-                let r = Reg::new(test);
-                let tmp = VReg::new(28);
-                code.push(Step::Word(vpermute(
-                    Permute::Uzp1,
-                    Arr::S4,
-                    tmp,
-                    read(0),
-                    read(0),
-                )));
-                code.push(Step::Word(vumov(3, r, tmp, 0)));
-            }
+            OpCode::ClassTest(test) => code.push(Step::ClassTest(Reg::new(test), read(0))),
             OpCode::LaneStore(stream, lane) => code.push(Step::LaneStore(stream, lane, read(0))),
             OpCode::Publish(v, lane, ty) => code.push(Step::Publish(v, lane, ty, read(0))),
             OpCode::Update(v, keep, set) => code.push(Step::Update(v, keep, set)),
@@ -2706,7 +2865,11 @@ impl<'a> Builder<'a> {
         Some(slots)
     }
 
-    fn try_allocate(&self, hoist_limit: usize) -> Option<AllocatedCode> {
+    fn try_allocate(
+        &self,
+        hoist_limit: usize,
+        shared: &[conditional::Input],
+    ) -> Option<AllocatedCode> {
         let mut last = vec![0; self.next];
         for (i, inst) in self.insts.iter().enumerate() {
             for &v in inst.inputs.iter().chain(&inst.outputs) {
@@ -2719,6 +2882,8 @@ impl<'a> Builder<'a> {
         let mut preheader = Vec::new();
         let mut epilogue = Vec::new();
         let mut pinned = vec![false; 12];
+        owners[..shared.len()].fill(Some(usize::MAX));
+        pinned[..shared.len()].fill(true);
 
         // Reserve dedicated register for exact-integer FP reduction accumulator.
         let acc_reg = if let Some(red) = self.values.reduction {
@@ -2790,6 +2955,14 @@ impl<'a> Builder<'a> {
         let mut hoisted = vec![false; self.insts.len()];
         let mut hoisted_count = 0usize;
         for (i, inst) in self.insts.iter().enumerate() {
+            if !shared.is_empty()
+                && let Some(input) = conditional::Input::of(inst)
+                && let Some(slot) = shared.iter().position(|&key| key == input)
+            {
+                locations[inst.outputs[0]] = VReg::new(16 + slot as u8);
+                hoisted[i] = true;
+                continue;
+            }
             if hoisted_count >= hoist_limit
                 || !self.is_hoistable(&inst.op)
                 || inst.outputs.len() != 1
@@ -3064,40 +3237,23 @@ impl<'a> Builder<'a> {
         Some(code)
     }
 
-    fn allocate(&self) -> Option<AllocatedCode> {
-        // For a plain forward copy the checked pointers advance in lockstep
-        // with the IVs. Keep them in batch scratch registers across strips.
-        if self.shape == Shape::Packed(16)
-            && let [load, store] = self.insts.as_slice()
-            && let (OpCode::Load(src), OpCode::Store(dst)) = (&load.op, &store.op)
-            && load.outputs == store.inputs
-            && src.count.is_multiple_of(4)
-            && src.stream.stride > 0
-            && dst.stream.stride > 0
-        {
-            use crate::translate::lower::{X0, X1};
-            let mut preheader = Vec::new();
-            let mut body = Vec::new();
-            for (stream, ptr) in [(src.stream, X0), (dst.stream, X1)] {
-                preheader.push(Step::Address(
-                    stream,
-                    Transfer::Host(mov(Size::X, ptr, ADDRESS)),
-                ));
-                for i in (0..src.count).step_by(4) {
-                    body.push(Step::Word(vtransfer_four_post(
-                        stream.write(),
-                        VReg::new(16 + i as u8),
-                        ptr,
-                    )));
-                }
-            }
-            return Some(AllocatedCode {
-                preheader,
-                body,
-                unroll2: None,
-                epilogue: Vec::new(),
-                stored: None,
-            });
+    fn allocate(&mut self) -> Option<AllocatedCode> {
+        // Each complete forward stream can carry its checked host pointer in
+        // batch scratch instead of rebuilding a guest address at each access.
+        if self.shape == Shape::Packed(16) || self.memory_order {
+            self.cursors.extend(
+                self.insts
+                    .iter()
+                    .filter_map(|inst| match inst.op {
+                        OpCode::Load(m) | OpCode::Store(m)
+                            if m.stream.stride > 0 && m.count.is_multiple_of(2) =>
+                        {
+                            Some(m.stream)
+                        }
+                        _ => None,
+                    })
+                    .take(3),
+            );
         }
         let max_hoist = self
             .insts
@@ -3105,7 +3261,12 @@ impl<'a> Builder<'a> {
             .filter(|i| self.is_hoistable(&i.op) && i.outputs.len() == 1)
             .count();
         for limit in (0..=max_hoist).rev() {
-            if let Some(allocated) = self.try_allocate(limit) {
+            if let Some(mut allocated) = self.try_allocate(limit, &[]) {
+                for (slot, stream) in self.cursors.iter().enumerate() {
+                    allocated
+                        .preheader
+                        .push(Step::Cursor(stream.addr, Reg::new(slot as u8)));
+                }
                 return Some(allocated);
             }
         }
@@ -3151,8 +3312,27 @@ impl<'a> Builder<'a> {
         }
         // Adjacent full vectors are already packed. Use the allocated registers
         // directly, without interleaving lanes or moving through temporaries.
-        if self.shape == Shape::Packed(16) && regs.len() > 1 {
+        if (self.shape == Shape::Packed(16) || self.memory_order) && regs.len() > 1 {
             let pair = if write { stp_v } else { ldp_v };
+            if let Some(slot) = self.cursors.iter().position(|&stream| stream == s) {
+                let ptr = Reg::new(slot as u8);
+                let mut rest = regs;
+                while let [a, b, tail @ ..] = rest {
+                    if rest.len() >= 4
+                        && rest[..4]
+                            .iter()
+                            .enumerate()
+                            .all(|(i, r)| r.number() == a.number() + i as u32)
+                    {
+                        code.push(Step::Word(vtransfer_four_post(write, *a, ptr)));
+                        rest = &rest[4..];
+                    } else {
+                        code.push(Step::Word(pair(VSize::Q, Index::Post, *a, *b, ptr, 32)));
+                        rest = tail;
+                    }
+                }
+                return;
+            }
             for (i, chunk) in regs.chunks(2).enumerate() {
                 let offset = (i * 32) as i32;
                 let word = if let &[a, b] = chunk {
@@ -3162,9 +3342,7 @@ impl<'a> Builder<'a> {
                 } else {
                     vldr(VMem::Q, chunk[0], ADDRESS, offset as u32)
                 };
-                if regs.len() == 1 {
-                    emit_addr(code, Transfer::One(VMem::Q, chunk[0], write));
-                } else if i == 0 {
+                if i == 0 {
                     emit_addr(code, Transfer::Host(word));
                 } else {
                     code.push(Step::Word(word));

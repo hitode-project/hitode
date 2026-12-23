@@ -217,9 +217,9 @@ fn whole_unit_emission_matches_baseline() {
             "scalar" => (24, 0x7ced329c2d703d35),
             "checked" => (104, 0x20f24b50de03f256),
             "switch" => (48, 0x1b76e4b83d612bcd),
-            "loop" => (119, 0x648442f8babf1b84),
-            "worker" => (175, 0x1942ef657b4607c9),
-            "resident" => (615, 0xc077c8b17aaac2d9),
+            "loop" => (119, 0xc9d1325febae744c),
+            "worker" => (175, 0x58210d70e0f22c25),
+            "resident" => (615, 0xb2fd712c90299623),
             _ => unreachable!(),
         };
         assert_eq!((words.len(), digest), baseline, "{name}");
