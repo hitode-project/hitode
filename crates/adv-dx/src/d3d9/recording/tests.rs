@@ -2107,6 +2107,44 @@ fn d3d9_package_b_query_support_metadata_com_and_device_ownership() {
     assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
 }
 
+// spec: GFX-QUERY-1, GFX-REC-1, GFX-REC-5
+#[test]
+fn event_tracks_its_prefix_across_selective_and_busy_handoffs() {
+    let mut f = fixture();
+    let owner = id(&mut f);
+    let other = f.render_target(16, 12, 21);
+    let first = package_b_query(&mut f, 8);
+    let second = package_b_query(&mut f, 8);
+    let poll = |f: &mut Fixture, q, flags| {
+        package_b_call(f, "IDirect3DQuery9::GetData", &[q, 0, 0, flags])
+    };
+    let target = |f: &mut Fixture| {
+        let e = env(f);
+        let Some(Payload::Device(d)) = com(&e).get_identity(&e.sys.objects, owner) else {
+            unreachable!()
+        };
+        outputs(&e, d)[0].unwrap()
+    };
+    clear(&mut f, 0xff112233);
+    let a = target(&mut f);
+    f.okay("IDirect3DQuery9::Issue", &[first, 1]);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, other]);
+    clear(&mut f, 0xffabcdef);
+    let b = target(&mut f);
+    f.okay("IDirect3DQuery9::Issue", &[second, 1]);
+    submit_prefix(&mut env(&mut f), owner, (a, Handoff::Encode));
+    assert_eq!(poll(&mut f, first, 0), 0);
+    assert_eq!(poll(&mut f, second, 0), 1);
+    let pause =
+        test_support::pause_submissions(f.m.ext.get::<State>().gpu.as_ref().unwrap()).unwrap();
+    submit_prefix(&mut env(&mut f), owner, (b, Handoff::Submit));
+    assert_eq!(poll(&mut f, second, 1), 1);
+    drop(pause);
+    assert_eq!(poll(&mut f, second, 0), 1);
+    assert_eq!(poll(&mut f, second, 1), 0);
+    assert_eq!(f.m.ext.get::<State>().frames.submissions, 2);
+}
+
 // spec: GFX-QUERY-1, GFX-REC-1
 #[test]
 fn d3d9_package_b_event_tracks_issue_boundary_and_flushes_without_guest_waits() {

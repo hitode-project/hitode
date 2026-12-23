@@ -494,7 +494,7 @@ Windowed presentation accepts source and destination rectangles independently of
 
 | Query | Issue flags | Result |
 |---|---|---|
-| EVENT | END | BOOL TRUE after submission of work recorded through Issue. |
+| EVENT | END | BOOL TRUE after submission of all work recorded through Issue, including work deferred by selective readbacks. |
 | OCCLUSION | BEGIN, END | DWORD sum of render-target pixel areas for accepted draws inside the bracket, rather than depth-tested fragment counts. Clears and copies do not contribute. |
 | TIMESTAMP | END | UINT64 host monotonic nanoseconds, sampled at Issue. |
 | TIMESTAMPFREQ | END | UINT64 frequency of 1,000,000,000 Hz. |

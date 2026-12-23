@@ -111,6 +111,7 @@ impl crate::record::Front for Payload {
 struct Recorded {
     operation: Operation,
     vertices: Option<std::ops::Range<usize>>,
+    prior_queries: u64,
 }
 
 struct ReadbackTarget {
@@ -615,6 +616,7 @@ fn append(
         payload: Recorded {
             operation,
             vertices,
+            prior_queries: d.queries.issued,
         },
         effects: record::damage::Input {
             reads,
@@ -927,6 +929,7 @@ pub(super) fn flush(
                 });
             if original.is_some() {
                 f.core.commands[head] = Some(Recorded {
+                    prior_queries: command.prior_queries,
                     operation: Operation::Clear {
                         target: target.clone(),
                         outputs: *outputs,
@@ -1186,11 +1189,18 @@ pub(super) fn unlock(env: &mut Env<'_>, owner: Id, token: u64) {
         if d.queries.active != 0 {
             query_pixels(&d.frame, &mut d.queries);
         }
-        d.queries.submissions += 1;
         let f = &mut d.frame;
         let held = std::mem::take(&mut f.held_uploads);
         f.active = None;
         f.core.end(f.plan.take());
+        // A selective flush (including a Busy handoff) can leave earlier
+        // writes queued. Only queries before the oldest survivor are ready.
+        d.queries.submitted = f
+            .core
+            .commands
+            .first()
+            .and_then(Option::as_ref)
+            .map_or(d.queries.issued, |command| command.prior_queries);
         d.queries.scanned = f.core.commands.len();
         if f.core.commands.is_empty() {
             f.vertices.clear();
