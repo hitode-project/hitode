@@ -339,7 +339,20 @@ fn k_security() {
 // spec: NT-SYS-1, NT-SYS-2, NT-SYS-3, NT-SYS-4, WINE-SYS-3, WINE-SRC-4, WINE-SRC-5, A64-MEM-13
 #[test]
 fn m_system() {
-    let Some((stop, text)) = probe("m_system", "nt_m_system.exe", |_, _| {}) else {
+    let Some((stop, text)) = probe("m_system", "nt_m_system.exe", |_, game| {
+        use adv_pe::{scn, write::DllWriter};
+        let mut writer = DllWriter::new("views.dll", 0x2000_0000);
+        let rw = scn::MEM_READ | scn::MEM_WRITE;
+        let shared = rw | 0x1000_0000;
+        for (name, value, flags) in [
+            (".first", 1, shared),
+            (".second", 2, shared),
+            (".private", 3, rw),
+        ] {
+            writer.section(name, vec![value], 4096, flags).unwrap();
+        }
+        std::fs::write(game.join("views.dll"), writer.finish().unwrap()).unwrap();
+    }) else {
         return;
     };
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
@@ -349,6 +362,7 @@ fn m_system() {
         &[
             "displaced-image-base",
             "legacy-image-base",
+            "shared-image-views",
             "restore-unprotected-thunk",
             "nx-processor-feature",
             "hook-five-bytes",

@@ -129,7 +129,7 @@ Descriptors that remain ready MUST remain observable on later steps.
 ### WINE-SYS-3 Section views
 
 **Rule**: A read-only or read-write view of a data section MUST share the file's pages with every other mapping, the server's included. A view MUST start at the requested offset, which MUST be a multiple of 64 KiB.
-Writable PE sections marked shared MUST retain shared backing across image views.
+Writable shared PE sections MUST retain shared backing across image views and report read-write protection with their original execute permission.
 A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.

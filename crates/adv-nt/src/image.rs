@@ -74,6 +74,7 @@ pub fn map_with_shared(
             let first = (range.rva / PAGE) as usize;
             let count = (align_up(range.size, PAGE) / PAGE) as usize;
             if page == first {
+                pages[first..first + count].fill(Some(range.protection));
                 let protection = memory::guest_protection(memory, range.protection);
                 cpu.map_shared_file(
                     address,
@@ -81,7 +82,7 @@ pub fn map_with_shared(
                     *fd,
                     range.offset,
                     protection,
-                    true,
+                    false,
                 )?;
             }
             page = first + count;
@@ -97,7 +98,7 @@ pub fn map_with_shared(
                     .iter()
                     .filter_map(|range| {
                         let first = (range.rva / PAGE) as usize;
-                        (first > page).then_some(first - page)
+                        (first > page).then(|| first - page)
                     })
                     .min()
                     .unwrap_or(usize::MAX),

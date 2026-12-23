@@ -730,7 +730,7 @@ fn ir_compute_uses_workgroup_dimensions_and_runtime_slice_lengths() {
         .join()
         .unwrap();
     let loaded = crate::pipeline::PipelineCache::load(&data);
-    // A fresh backend has no in-memory pipeline object and must consult the archive.
+    // A fresh Metal backend must compile successfully with an empty driver cache.
     let (another, _) = gpu!();
     another
         .create_compute_pipeline(&desc, Some(&loaded))

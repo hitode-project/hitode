@@ -198,33 +198,27 @@ fn update(env: &mut Env<'_>, graph: u32) -> Result<u64, u32> {
             Err(E_NOINTERFACE)
         };
     };
-    {
-        let diagnostics = env.ext.get_or_default::<super::VideoDiagnostics>();
-        diagnostics.layer_updates += 1;
-        if let Some(layer) = &layer {
-            diagnostics.visible_updates += 1;
-            diagnostics.last_visible_layer = Some(super::VideoLayerDiagnostics {
-                frame_width: layer.frame.width,
-                frame_height: layer.frame.height,
-                source: [
-                    layer.source.x,
-                    layer.source.y,
-                    layer.source.w,
-                    layer.source.h,
-                ],
-                destination: [
-                    layer.destination.x,
-                    layer.destination.y,
-                    i64::from(layer.destination.w),
-                    i64::from(layer.destination.h),
-                ],
-                clip: [layer.clip.x, layer.clip.y, layer.clip.w, layer.clip.h],
-                canvas: [layer.canvas.0, layer.canvas.1],
-            });
-        } else {
-            diagnostics.empty_updates += 1;
-        }
-    }
+    let visible = layer.as_ref().map(|layer| super::VideoLayerDiagnostics {
+        frame_width: layer.frame.width,
+        frame_height: layer.frame.height,
+        source: [
+            layer.source.x,
+            layer.source.y,
+            layer.source.w,
+            layer.source.h,
+        ],
+        destination: [
+            layer.destination.x,
+            layer.destination.y,
+            i64::from(layer.destination.w),
+            i64::from(layer.destination.h),
+        ],
+        clip: [layer.clip.x, layer.clip.y, layer.clip.w, layer.clip.h],
+        canvas: [layer.canvas.0, layer.canvas.1],
+    });
+    env.ext
+        .get_or_default::<super::VideoDiagnostics>()
+        .layer_updates += 1;
     let serial = match (provider.update)(env.ext, env.cpu, key(graph), layer) {
         Ok(serial) => serial,
         Err(error) => {
@@ -235,6 +229,13 @@ fn update(env: &mut Env<'_>, graph: u32) -> Result<u64, u32> {
             return Err(0x8000_4005u32);
         }
     };
+    let diagnostics = env.ext.get_or_default::<super::VideoDiagnostics>();
+    if let Some(visible) = visible {
+        diagnostics.visible_updates += 1;
+        diagnostics.last_visible_layer = Some(visible);
+    } else {
+        diagnostics.empty_updates += 1;
+    }
     if let Some(g) = state(env).graphs.get_mut(&graph) {
         g.video_geometry = geometry;
     }

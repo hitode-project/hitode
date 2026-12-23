@@ -235,13 +235,30 @@ struct Reader {
 
 const MAX_READER_EVENTS: usize = 512;
 
-fn reader_event(env: &mut Env<'_>, this: u32, event: u64, first: u64, second: u64) {
+// Keep the numeric codes stable for existing report readers.
+#[repr(u64)]
+enum ReaderEvent {
+    Open = 0,
+    Stream = 1,
+    OutputMapping = 2,
+    FormatCount = 3,
+    Selection = 5,
+    CompressedMode = 6,
+    Close = 8,
+    ClosingStream = 9,
+    OutputFormat = 10,
+    CloseCaller = 11,
+}
+
+fn reader_event(env: &mut Env<'_>, this: u32, event: ReaderEvent, first: u64, second: u64) {
     let Some(id) = reader(env, this).map(|reader| reader.diagnostic_id) else {
         return;
     };
     let diagnostics = env.ext.get_or_default::<NativeSamples>();
     if diagnostics.reader_events.len() < MAX_READER_EVENTS {
-        diagnostics.reader_events.push([id, event, first, second]);
+        diagnostics
+            .reader_events
+            .push([id, event as u64, first, second]);
     } else {
         diagnostics.reader_event_drops += 1;
     }
@@ -667,19 +684,25 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             }
             let caller = env.caller();
             let context = env.context;
-            reader_event(env, this, 11, u64::from(caller), u64::from(context));
+            reader_event(
+                env,
+                this,
+                ReaderEvent::CloseCaller,
+                u64::from(caller),
+                u64::from(context),
+            );
             let stream_states: Vec<(u16, bool, bool)> = reader(env, this)
                 .unwrap()
                 .streams
                 .iter()
                 .map(|stream| (stream.number, stream.selected, stream.compressed))
                 .collect();
-            reader_event(env, this, 8, stream_states.len() as u64, 0);
+            reader_event(env, this, ReaderEvent::Close, stream_states.len() as u64, 0);
             for (number, selected, compressed) in stream_states {
                 reader_event(
                     env,
                     this,
-                    9,
+                    ReaderEvent::ClosingStream,
                     u64::from(number),
                     u64::from(selected) | (u64::from(compressed) << 1),
                 );
@@ -726,7 +749,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 let Some(index) = stream_index(env, this, number) else {
                     return r(NS_E_INVALID_REQUEST);
                 };
-                reader_event(env, this, 5, u64::from(number), u64::from(selection));
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::Selection,
+                    u64::from(number),
+                    u64::from(selection),
+                );
                 chosen.push((index, selection != 0));
             }
             let reader = reader(env, this)?;
@@ -751,7 +780,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 return r(E_INVALIDARG);
             };
             let compressed = a2 != 0;
-            reader_event(env, this, 6, u64::from(a1 as u16), u64::from(compressed));
+            reader_event(
+                env,
+                this,
+                ReaderEvent::CompressedMode,
+                u64::from(a1 as u16),
+                u64::from(compressed),
+            );
             let stream = &mut reader(env, this)?.streams[index];
             if stream.compressed != compressed {
                 stream.compressed = compressed;
@@ -781,7 +816,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             let subtypes = output_subtypes(source);
             if method == "GetOutputFormatCount" {
                 let count = subtypes.len() as u32;
-                reader_event(env, this, 3, u64::from(a1), u64::from(count));
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::FormatCount,
+                    u64::from(a1),
+                    u64::from(count),
+                );
                 return r(if write_u32(env, a2, count) {
                     S_OK
                 } else {
@@ -836,35 +877,20 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                     return r(NS_E_INVALID_OUTPUT_FORMAT);
                 };
                 let mt = output_type(source, subtype);
-                reader_event(env, this, 4, u64::from(a1), u64::from(a2));
-                mt
-            };
-            if method == "GetOutputFormat" {
-                let selected = reader(env, this)?;
-                let stream_number = selected.streams[index].number;
-                let stream_format = &selected.media.as_ref()?.streams[index].format;
-                let (first, second) = match stream_format {
+                let (first, second) = match source {
                     CodecFormat::Audio { rate, channels, .. } => (*rate, u32::from(*channels)),
                     CodecFormat::Video { width, height, .. } => (*width, *height),
                 };
-                let selected_format = if method == "GetOutputFormat" {
-                    u64::from(a2)
-                } else {
-                    u64::from(
-                        subtypes
-                            .iter()
-                            .position(|subtype| *subtype == selected.streams[index].output_type.sub)
-                            .unwrap_or(0) as u32,
-                    )
-                };
+                let stream_number = reader(env, this)?.streams[index].number;
                 reader_event(
                     env,
                     this,
-                    10,
-                    u64::from(stream_number) | (selected_format << 32),
+                    ReaderEvent::OutputFormat,
+                    u64::from(stream_number) | (u64::from(a2) << 32),
                     (u64::from(first) << 32) | u64::from(second),
                 );
-            }
+                mt
+            };
             r(match create(env, &[Face::OutputProps], Obj::Output(mt)) {
                 Ok(pointer) => {
                     if write_u32(env, output, pointer) {
@@ -889,7 +915,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 return r(NS_E_INVALID_STREAM);
             };
             let output = output_number(reader(env, this)?, index);
-            reader_event(env, this, 2, u64::from(a1 as u16), u64::from(output));
+            reader_event(
+                env,
+                this,
+                ReaderEvent::OutputMapping,
+                u64::from(a1 as u16),
+                u64::from(output),
+            );
             r(if write_u32(env, a2, output) {
                 S_OK
             } else {
@@ -1244,8 +1276,6 @@ pub struct NativeSamples {
 pub struct DecodeStats {
     pub decoded_frames: AtomicU64,
     pub decoded_video_frames: AtomicU64,
-    pub decoded_video_pixels: AtomicU64,
-    pub decoded_video_non_black_pixels: AtomicU64,
     pub decode_errors: AtomicU64,
 }
 
@@ -1458,13 +1488,6 @@ fn spawn_decoded(
                 .clone();
             let item = decoded_item(frame, &input.format, &mt, &mut buf);
             let video = item.video_layout.is_some();
-            let (pixel_count, non_black_pixels) = if video {
-                mt.video_geometry().map_or((0, 0), |(width, height, bits)| {
-                    count_video_pixels(&item.data, width, height, bits)
-                })
-            } else {
-                (0, 0)
-            };
             if item.time_100ns < start_100ns {
                 if let Ok(vec) = Arc::try_unwrap(item.data) {
                     spare = vec;
@@ -1477,12 +1500,6 @@ fn spawn_decoded(
             stats.decoded_frames.fetch_add(1, Ordering::Relaxed);
             if video {
                 stats.decoded_video_frames.fetch_add(1, Ordering::Relaxed);
-                stats
-                    .decoded_video_pixels
-                    .fetch_add(pixel_count, Ordering::Relaxed);
-                stats
-                    .decoded_video_non_black_pixels
-                    .fetch_add(non_black_pixels, Ordering::Relaxed);
             }
             notifier.signal();
             true
@@ -1570,29 +1587,6 @@ fn decoded_item(
     }
 }
 
-fn count_video_pixels(data: &[u8], width: u32, height: i32, bits: u16) -> (u64, u64) {
-    let bytes_per_pixel = match bits {
-        16 => 2usize,
-        24 => 3,
-        32 => 4,
-        _ => return (0, 0),
-    };
-    let width = width as usize;
-    let height = height.unsigned_abs() as usize;
-    let row_bytes = width.saturating_mul(bytes_per_pixel);
-    let stride = row_bytes.saturating_add(3) & !3;
-    if stride == 0 || data.len() < stride.saturating_mul(height) {
-        return (0, 0);
-    }
-    let non_black = data
-        .chunks(stride)
-        .take(height)
-        .flat_map(|row| row[..row_bytes].chunks_exact(bytes_per_pixel))
-        .filter(|pixel| pixel.iter().any(|channel| *channel != 0))
-        .count() as u64;
-    (width.saturating_mul(height) as u64, non_black)
-}
-
 type Prepared = mpsc::Receiver<Result<Demuxed, u32>>;
 fn prepared_native(
     env: &mut Env<'_>,
@@ -1632,9 +1626,9 @@ fn prepared_native(
                     (stream.number, kind)
                 })
                 .collect();
-            reader_event(env, this, 0, stream_types.len() as u64, 0);
+            reader_event(env, this, ReaderEvent::Open, stream_types.len() as u64, 0);
             for (number, kind) in stream_types {
-                reader_event(env, this, 1, u64::from(number), kind);
+                reader_event(env, this, ReaderEvent::Stream, u64::from(number), kind);
             }
             Outcome::Return(S_OK)
         }
@@ -1666,7 +1660,6 @@ fn prepared_native(
 fn next_sample(env: &mut Env<'_>, this: u32) -> Outcome {
     env.ext.get_or_default::<NativeSamples>().next_sample_calls += 1;
     let number = env.arg(1) as u16;
-    reader_event(env, this, 7, u64::from(number), 0);
     let outputs: [u32; 6] = std::array::from_fn(|i| env.arg(2 + i as u32));
     let [sample_out, time_out, duration_out, flags_out, _, _] = outputs;
     if number == 0 && outputs[4] == 0 && outputs[5] == 0 {
@@ -2103,17 +2096,7 @@ fn output_type(format: &CodecFormat, subtype: Iid) -> MediaType {
             ..
         } => {
             let mut mt = MediaType::video_rgb(subtype, width, height, frame_100ns as i64);
-            for (at, value) in [
-                (0, 0),
-                (4, 0),
-                (8, width),
-                (12, height),
-                (16, 0),
-                (20, 0),
-                (24, width),
-                (28, height),
-                (32, 0),
-            ] {
+            for (at, value) in [(8, width), (12, height), (24, width), (28, height), (32, 0)] {
                 mt.format[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }
             mt

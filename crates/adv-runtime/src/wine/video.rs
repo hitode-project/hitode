@@ -28,84 +28,21 @@ const ORIGINAL_QUARTZ: &str = adv_dx::dshow::WINE_QUARTZ;
 const ORIGINAL_WMVCORE: &str = "winewmvcore.dll";
 const ORIGINAL_QASF: &str = "wineqasf.dll";
 
-#[derive(Default)]
-pub struct NativeMediaDiagnostics {
-    pub wmv_readers: u64,
-    pub wmv_stream_seek_calls: u64,
-    pub wmv_stream_seek_failures: u64,
-    pub wmv_stream_read_calls: u64,
-    pub wmv_stream_read_failures: u64,
-    pub wmv_stream_read_bytes: u64,
-    pub wmv_stream_read_empty: u64,
-    pub wmv_stream_read_streams_finished: u64,
-    pub wmv_reader_events: Vec<[u64; 4]>,
-    pub wmv_reader_event_drops: u64,
-    pub wmv_samples: u64,
-    pub wmv_compressed_samples: u64,
-    pub wmv_decoded_samples: u64,
-    pub wmv_sample_bytes: u64,
-    pub wmv_decoded_frames: u64,
-    pub wmv_decoded_video_frames: u64,
-    pub wmv_decoded_video_pixels: u64,
-    pub wmv_decoded_video_non_black_pixels: u64,
-    pub wmv_decode_errors: u64,
-    pub wmv_next_sample_calls: u64,
-    pub wmv_next_sample_polls: u64,
-    pub wmv_next_sample_waits: u64,
-    pub wmv_next_sample_invalid_args: u64,
-    pub wmv_next_sample_no_stream: u64,
-    pub wmv_next_sample_no_data: u64,
-    pub video_published_frames: u64,
-    pub video_layer_updates: u64,
-    pub video_visible_updates: u64,
-    pub video_empty_updates: u64,
-    pub video_layer_errors: u64,
-    pub last_frame_size: [u32; 2],
-    pub last_visible_layer: Option<adv_dx::dshow::VideoLayerDiagnostics>,
+pub fn media_diagnostics(
+    ext: &Ext,
+) -> (
+    &adv_dx::wmvcore::NativeSamples,
+    &adv_dx::dshow::VideoDiagnostics,
+) {
+    use std::sync::LazyLock;
+    static EMPTY_WMV: LazyLock<adv_dx::wmvcore::NativeSamples> = LazyLock::new(Default::default);
+    static EMPTY_VIDEO: LazyLock<adv_dx::dshow::VideoDiagnostics> = LazyLock::new(Default::default);
+    (
+        ext.try_get().unwrap_or(&*EMPTY_WMV),
+        ext.try_get().unwrap_or(&*EMPTY_VIDEO),
+    )
 }
 
-pub fn media_diagnostics(ext: &Ext) -> NativeMediaDiagnostics {
-    let mut diagnostics = NativeMediaDiagnostics::default();
-    if let Some(samples) = ext.try_get::<adv_dx::wmvcore::NativeSamples>() {
-        diagnostics.wmv_readers = samples.readers;
-        diagnostics.wmv_stream_seek_calls = samples.stream_seek_calls;
-        diagnostics.wmv_stream_seek_failures = samples.stream_seek_failures;
-        diagnostics.wmv_stream_read_calls = samples.stream_read_calls;
-        diagnostics.wmv_stream_read_failures = samples.stream_read_failures;
-        diagnostics.wmv_stream_read_bytes = samples.stream_read_bytes;
-        diagnostics.wmv_stream_read_empty = samples.stream_read_empty;
-        diagnostics.wmv_stream_read_streams_finished = samples.stream_read_streams_finished;
-        diagnostics.wmv_reader_events = samples.reader_events.clone();
-        diagnostics.wmv_reader_event_drops = samples.reader_event_drops;
-        diagnostics.wmv_samples = samples.samples;
-        diagnostics.wmv_compressed_samples = samples.compressed_samples;
-        diagnostics.wmv_decoded_samples = samples.decoded_samples;
-        diagnostics.wmv_sample_bytes = samples.sample_bytes;
-        let stats = &samples.decode_stats;
-        diagnostics.wmv_decoded_frames = stats.decoded_frames.load(Ordering::Relaxed);
-        diagnostics.wmv_decoded_video_frames = stats.decoded_video_frames.load(Ordering::Relaxed);
-        diagnostics.wmv_decoded_video_pixels = stats.decoded_video_pixels.load(Ordering::Relaxed);
-        diagnostics.wmv_decoded_video_non_black_pixels =
-            stats.decoded_video_non_black_pixels.load(Ordering::Relaxed);
-        diagnostics.wmv_decode_errors = stats.decode_errors.load(Ordering::Relaxed);
-        diagnostics.wmv_next_sample_calls = samples.next_sample_calls;
-        diagnostics.wmv_next_sample_polls = samples.next_sample_polls;
-        diagnostics.wmv_next_sample_waits = samples.next_sample_waits;
-        diagnostics.wmv_next_sample_invalid_args = samples.next_sample_invalid_args;
-        diagnostics.wmv_next_sample_no_stream = samples.next_sample_no_stream;
-        diagnostics.wmv_next_sample_no_data = samples.next_sample_no_data;
-    }
-    if let Some(video) = ext.try_get::<adv_dx::dshow::VideoDiagnostics>() {
-        diagnostics.video_published_frames = video.published_frames;
-        diagnostics.video_layer_updates = video.layer_updates;
-        diagnostics.video_visible_updates = video.visible_updates;
-        diagnostics.video_empty_updates = video.empty_updates;
-        diagnostics.video_layer_errors = video.layer_errors;
-        diagnostics.last_frame_size = [video.last_frame_width, video.last_frame_height];
-        diagnostics.last_visible_layer = video.last_visible_layer;
-    }
-    diagnostics
-}
 // Wine 11.0's spec files, including the explicitly assigned wmvcore ordinals.
 type ExportSpec = (&'static str, u16, u8);
 const QUARTZ_EXPORTS: &[ExportSpec] = &[

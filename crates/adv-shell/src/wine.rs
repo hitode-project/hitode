@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Host as WineHost, Session, SessionOptions, Stop};
@@ -1066,8 +1067,8 @@ fn report(
         ));
     }
     fields.push(format!("\"codec\": {codec}"));
-    let media = adv_runtime::wine::media_diagnostics(&session.machine.ext);
-    let last_visible_layer = media.last_visible_layer.map_or_else(
+    let (wmv, video) = adv_runtime::wine::media_diagnostics(&session.machine.ext);
+    let last_visible_layer = video.last_visible_layer.map_or_else(
         || "null".into(),
         |layer| {
             format!(
@@ -1095,8 +1096,8 @@ fn report(
             )
         },
     );
-    let wmv_reader_events = media
-        .wmv_reader_events
+    let wmv_reader_events = wmv
+        .reader_events
         .iter()
         .map(|[reader, event, first, second]| format!("[{reader},{event},{first},{second}]"))
         .collect::<Vec<_>>()
@@ -1110,7 +1111,6 @@ fn report(
             "\"stream_read_streams_finished\": {}, \"samples\": {}, ",
             "\"compressed_samples\": {}, \"decoded_samples\": {}, \"sample_bytes\": {}, ",
             "\"decoded_frames\": {}, \"decoded_video_frames\": {}, ",
-            "\"decoded_video_pixels\": {}, \"decoded_video_non_black_pixels\": {}, ",
             "\"decode_errors\": {}, \"next_sample_calls\": {}, ",
             "\"next_sample_polls\": {}, \"next_sample_waits\": {}, ",
             "\"next_sample_invalid_args\": {}, \"next_sample_no_stream\": {}, ",
@@ -1120,38 +1120,38 @@ fn report(
             "\"visible_updates\": {}, \"empty_updates\": {}, \"layer_errors\": {}, ",
             "\"last_frame_size\": [{},{}], \"last_visible_layer\": {}}}}}"
         ),
-        media.wmv_readers,
-        media.wmv_stream_seek_calls,
-        media.wmv_stream_seek_failures,
-        media.wmv_stream_read_calls,
-        media.wmv_stream_read_failures,
-        media.wmv_stream_read_bytes,
-        media.wmv_stream_read_empty,
-        media.wmv_stream_read_streams_finished,
-        media.wmv_samples,
-        media.wmv_compressed_samples,
-        media.wmv_decoded_samples,
-        media.wmv_sample_bytes,
-        media.wmv_decoded_frames,
-        media.wmv_decoded_video_frames,
-        media.wmv_decoded_video_pixels,
-        media.wmv_decoded_video_non_black_pixels,
-        media.wmv_decode_errors,
-        media.wmv_next_sample_calls,
-        media.wmv_next_sample_polls,
-        media.wmv_next_sample_waits,
-        media.wmv_next_sample_invalid_args,
-        media.wmv_next_sample_no_stream,
-        media.wmv_next_sample_no_data,
+        wmv.readers,
+        wmv.stream_seek_calls,
+        wmv.stream_seek_failures,
+        wmv.stream_read_calls,
+        wmv.stream_read_failures,
+        wmv.stream_read_bytes,
+        wmv.stream_read_empty,
+        wmv.stream_read_streams_finished,
+        wmv.samples,
+        wmv.compressed_samples,
+        wmv.decoded_samples,
+        wmv.sample_bytes,
+        wmv.decode_stats.decoded_frames.load(Ordering::Relaxed),
+        wmv.decode_stats
+            .decoded_video_frames
+            .load(Ordering::Relaxed),
+        wmv.decode_stats.decode_errors.load(Ordering::Relaxed),
+        wmv.next_sample_calls,
+        wmv.next_sample_polls,
+        wmv.next_sample_waits,
+        wmv.next_sample_invalid_args,
+        wmv.next_sample_no_stream,
+        wmv.next_sample_no_data,
         wmv_reader_events,
-        media.wmv_reader_event_drops,
-        media.video_published_frames,
-        media.video_layer_updates,
-        media.video_visible_updates,
-        media.video_empty_updates,
-        media.video_layer_errors,
-        media.last_frame_size[0],
-        media.last_frame_size[1],
+        wmv.reader_event_drops,
+        video.published_frames,
+        video.layer_updates,
+        video.visible_updates,
+        video.empty_updates,
+        video.layer_errors,
+        video.last_frame_width,
+        video.last_frame_height,
         last_visible_layer,
     ));
     if let Some(diagnostics) = &sys.stats.wait_diagnostics {
