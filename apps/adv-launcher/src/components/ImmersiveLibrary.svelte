@@ -668,10 +668,10 @@
     font-size: clamp(26px, min(3.4vw, 5.6vh), 56px);
     font-weight: 850;
     letter-spacing: -0.02em;
-    line-height: 1.12;
-    /* Room for descenders, which the clamp would cut off. */
-    padding-bottom: 0.14em;
-    margin-bottom: calc(12px - 0.14em);
+    /* Keep room for descenders in line-height rather than bottom padding,
+       which would expose the top edge of a clamped next line. */
+    line-height: 1.22;
+    margin-bottom: 12px;
     display: -webkit-box;
     line-clamp: 3;
     -webkit-line-clamp: 3;
