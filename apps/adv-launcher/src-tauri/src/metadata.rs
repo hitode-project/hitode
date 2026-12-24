@@ -455,7 +455,7 @@ mod nextmoe {
         }
         let mut all = Vec::new();
         let mut cursor: Option<String> = None;
-        for _ in 0..4 {
+        for _ in 0..2 {
             let mut url = Url::parse(&format!(
                 "https://api.nextmoe.dev/v2/catalog/works/{id}/{kind}"
             ))
@@ -532,12 +532,15 @@ mod nextmoe {
             )
         {
             let nsfw_work = item["content_limit"] == "nsfw";
+            let hash = text(&item["banner"]["hash"]);
+            let thumbhash = text(&item["banner"]["thumbhash"]);
             out.push(ArtworkOption {
                 id: format!("nextmoe-banner-{id}"),
                 kind: "banner".into(),
                 title: "NextMoe Banner".into(),
                 origin: text(&item["banner"]["source"]),
-                hash: text(&item["banner"]["hash"]).or_else(|| text(&item["banner"]["thumbhash"])),
+                hash: hash.or_else(|| thumbhash.clone()),
+                thumbhash,
                 dims: dims(&item["banner"]),
                 image: Image {
                     url: None,
@@ -568,7 +571,8 @@ mod nextmoe {
                         .or_else(|| origin.clone())
                         .unwrap_or_else(|| "CG".into()),
                     origin,
-                    hash: hash.or(thumbhash),
+                    hash: hash.or_else(|| thumbhash.clone()),
+                    thumbhash,
                     dims: dims(item),
                     image: Image {
                         url: None,
@@ -609,7 +613,8 @@ mod nextmoe {
                     kind: kind.into(),
                     title: label,
                     origin,
-                    hash: hash.or(thumbhash),
+                    hash: hash.or_else(|| thumbhash.clone()),
+                    thumbhash,
                     dims: size,
                     image: Image {
                         url: None,
@@ -898,6 +903,8 @@ pub struct ArtworkOption {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub thumbhash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dims: Option<[u32; 2]>,
     pub image: Image,
 }
@@ -956,6 +963,7 @@ pub async fn metadata_artworks(
                     title: source.name().into(),
                     origin: Some("bangumi".into()),
                     hash: None,
+                    thumbhash: None,
                     dims: None,
                     image,
                 })

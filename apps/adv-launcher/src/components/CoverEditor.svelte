@@ -14,6 +14,7 @@
   } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
   import { idealImmersiveRatio } from "../lib/cover-light";
+  import { thumbHashDataUrl } from "../lib/thumbhash";
   import { coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
   import type { CoverUpscaleMode } from "../lib/cover-upscale-policy";
   import { sourceOrder, workKey, type Source } from "../lib/metadata";
@@ -145,6 +146,8 @@
       ? [t("推荐 {0}", recommendedLabel), t("原比例"), t("竖版"), t("方形"), "16:9", t("自由")]
       : [t("原比例"), t("竖版"), t("方形"), t("横版"), t("自由")],
   );
+  const batchSize = $derived(prefs.coverQuality === "low" ? 12 : 18);
+  let shownCount = $state(untrack(() => (prefs.coverQuality === "low" ? 12 : 18)));
   const visibleChoices = $derived.by(() => {
     switch (tab) {
       case "wide":
@@ -167,6 +170,15 @@
         return choices;
     }
   });
+  const pagedChoices = $derived(visibleChoices.slice(0, shownCount));
+  const hasMoreLocal = $derived(shownCount < visibleChoices.length);
+  function showMore() {
+    if (hasMoreLocal) {
+      shownCount += batchSize;
+      return;
+    }
+    void load();
+  }
   function appendUnique(items: Choice[]) {
     if (!items.length) return;
     const seenUrls = new Set(choices.map((c) => c.image.thumbnail));
@@ -189,6 +201,7 @@
     const wasCurrent = choice?.kind === "current";
     slot = next;
     tab = next === "immersive" ? "wide" : "all";
+    shownCount = batchSize;
     mode = next === "immersive" ? recommendedRatio : 0;
     zoom = 1;
     cx = cy = 0.5;
@@ -517,24 +530,32 @@
               disabled={!ready || hidden || saving}
             >
               <span class="media">
-                <img
-                  src={choice.image.thumbnail}
-                  referrerpolicy="no-referrer"
-                  alt=""
-                  draggable="false"
-                  class:blur={hidden}
-                  onload={(e) => {
-                    const img = e.currentTarget as HTMLImageElement;
-                    const natural = img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1;
-                    source = choice?.dims && choice.dims[1] > 0 ? choice.dims[0] / choice.dims[1] : natural;
-                    ready = true;
-                    if (mode !== -1) free = clamp(source, 0.3, 3);
-                  }}
-                  onerror={() => {
-                    ready = false;
-                    error = t("图片过大或无法读取");
-                  }}
-                />
+                {#if hidden}
+                  {@const placeholder = thumbHashDataUrl(choice.thumbhash)}
+                  {#if placeholder}
+                    <img src={placeholder} alt="" draggable="false" class="blur" />
+                  {:else}
+                    <span class="masked-stage" aria-hidden="true"><Icon name="eye-off" size={28} /></span>
+                  {/if}
+                {:else}
+                  <img
+                    src={choice.image.thumbnail}
+                    referrerpolicy="no-referrer"
+                    alt=""
+                    draggable="false"
+                    onload={(e) => {
+                      const img = e.currentTarget as HTMLImageElement;
+                      const natural = img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1;
+                      source = choice?.dims && choice.dims[1] > 0 ? choice.dims[0] / choice.dims[1] : natural;
+                      ready = true;
+                      if (mode !== -1) free = clamp(source, 0.3, 3);
+                    }}
+                    onerror={() => {
+                      ready = false;
+                      error = t("图片过大或无法读取");
+                    }}
+                  />
+                {/if}
                 {#if ready && !hidden}
                   <span
                     class="mask"
@@ -636,12 +657,17 @@
             type="button"
             aria-pressed={tab === value}
             disabled={saving}
-            onclick={() => (tab = value)}>{t(label)}</button
+            onclick={() => {
+              tab = value;
+              shownCount = batchSize;
+            }}>{t(label)}</button
           >
         {/each}
       </div>
       <div class="choices">
-        {#each visibleChoices as c (c.image.thumbnail + c.kind + (c.work?.source ?? "") + (c.localShot ?? ""))}
+        {#each pagedChoices as c (c.image.thumbnail + c.kind + (c.work?.source ?? "") + (c.localShot ?? ""))}
+          {@const masked = prefs.blurAdult && c.image.sexual >= 1}
+          {@const thumbPreview = masked ? thumbHashDataUrl(c.thumbhash) : null}
           <button
             class="option"
             aria-pressed={choice === c}
@@ -650,13 +676,15 @@
             title={c.title}
           >
             <span class="thumb"
-              ><img
-                loading="lazy"
-                alt=""
-                referrerpolicy="no-referrer"
-                src={c.image.thumbnail}
-                class:blur={prefs.blurAdult && c.image.sexual >= 1}
-              /></span
+              >{#if masked}
+                {#if thumbPreview}<img alt="" src={thumbPreview} class="blur" />{:else}<span class="masked-thumb" aria-hidden="true"><Icon name="eye-off" size={16} /></span>{/if}
+              {:else}<img
+                  loading="lazy"
+                  decoding="async"
+                  alt=""
+                  referrerpolicy="no-referrer"
+                  src={c.image.thumbnail}
+                />{/if}</span
             >
             <strong
               >{c.kind === "banner"
@@ -679,7 +707,7 @@
         {/each}
       </div>
       {#if loading || loadingExtras}<small role="status">{t("正在获取资料…")}</small>
-      {:else if vn && more && (tab === "all" || tab === "cover" || tab === "wide")}<button class="quiet" onclick={load}>{loadError ? t("重试") : t("加载更多")}</button>{/if}
+      {:else if hasMoreLocal || (vn && more && (tab === "all" || tab === "cover" || tab === "wide"))}<button class="quiet" onclick={showMore}>{loadError ? t("重试") : t("加载更多")}</button>{/if}
       {#if loadError}<small role="alert">{loadError}</small>{/if}
     </section>
   </div>
@@ -820,6 +848,15 @@
   .blur {
     filter: blur(16px);
     transform: scale(1.15);
+  }
+  .masked-stage,
+  .masked-thumb {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    background: var(--field);
+    color: var(--fg3);
   }
   .reveal {
     position: absolute;

@@ -23,6 +23,8 @@ export type Choice = {
   origin?: string;
   /** Content or perceptual hash reported by a source for cross-item deduplication. */
   hash?: string;
+  /** Compact base64 ThumbHash for zero-network blurred previews before downloading. */
+  thumbhash?: string;
   kind: "main" | "banner" | "cg" | "dig" | "pkgfront" | "screenshot" | "local" | "current";
   title: string;
   dims?: [number, number];
@@ -122,6 +124,7 @@ export async function workArtworks(
       title: string;
       origin?: string;
       hash?: string;
+      thumbhash?: string;
       dims?: [number, number];
       image: NonNullable<Novel["image"]>;
     }[];
@@ -139,6 +142,7 @@ export async function workArtworks(
     title: row.title,
     ...(row.origin ? { origin: row.origin } : {}),
     ...(row.hash ? { hash: row.hash } : {}),
+    ...(row.thumbhash ? { thumbhash: row.thumbhash } : {}),
     ...(row.dims ? { dims: row.dims } : {}),
     image: row.image,
     work,
