@@ -17,7 +17,10 @@
 
   const dotTone = $derived.by((): "none" | "ok" | "warn" | "danger" | "muted" => {
     if (cloudSync.enabled) {
-      if (cloudSync.health === "auth_error" || cloudSync.pending.some((p) => p.reason === "auth")) {
+      if (
+        cloudSync.health === "auth_error" ||
+        cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")
+      ) {
         return "danger";
       }
       if (cloudSync.pending.length > 0) return "warn";
@@ -39,11 +42,14 @@
       }
     }
     if (cloudSync.enabled && cloudSync.backendLabel) {
-      if (cloudSync.pending.length > 0) {
+      if (cloudSync.health === "auth_error") {
+        parts.push(`${cloudSync.backendLabel} ${t("凭据异常")}`);
+      } else if (cloudSync.pending.some((p) => p.reason === "conflict")) {
+        parts.push(cloudSync.backendLabel);
+        parts.push(t("处理"));
+      } else if (cloudSync.pending.length > 0) {
         parts.push(cloudSync.backendLabel);
         parts.push(t("{0} 项待上传", cloudSync.pending.length));
-      } else if (cloudSync.health === "auth_error") {
-        parts.push(`${cloudSync.backendLabel} ${t("凭据异常")}`);
       } else if (cloudSync.health === "offline") {
         parts.push(`${cloudSync.backendLabel} ${t("离线")}`);
       } else {

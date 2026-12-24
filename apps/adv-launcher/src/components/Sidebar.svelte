@@ -33,7 +33,14 @@
     <Icon name="chart" /><span>{floating ? t("统计") : t("游玩统计")}</span>
   </button>
   <div class="spacer"></div>
-  <button class="nav settings-nav" aria-label={t("设置")} class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
+  <button
+    class="nav settings-nav"
+    aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+    title={cloudSync.attentionTone === "danger" ? t("凭据异常") : cloudSync.attentionTone === "warn" ? t("待上传") : undefined}
+    class:on={inSettings}
+    aria-current={inSettings ? "page" : undefined}
+    onclick={() => nav.go({ name: "settings" })}
+  >
     <Icon name="sliders" /><span>{t("设置")}</span>
     {#if cloudSync.attentionTone !== "none"}
       <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>

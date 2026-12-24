@@ -213,17 +213,22 @@ pub(crate) fn finished(
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
             }
-            // Hold the Activity lease across local save settlement and temporary-set
-            // revert so a fast relaunch cannot race them, then release before sync.
+            // Hold the Activity lease across local save settlement, temporary-set
+            // revert, active-head capture, and durable Outbox enqueue so neither a
+            // rapid relaunch nor an abrupt app quit can race or drop pending uploads.
+            let cloud_queued = if save_mode != crate::saves::MergeMode::Disabled {
+                crate::sync_lan::capture_head_after_run(&app, &save_id);
+                crate::sync_lan::mark_all_peers_pending_for_game(&app, &save_id);
+                crate::sync_cloud::enqueue_after_game_exit(&app, &save_id)
+            } else {
+                None
+            };
             drop(lease.take());
             if save_mode != crate::saves::MergeMode::Disabled {
-                // Capture the active save revision once so LAN and Cloud share it.
-                crate::sync_lan::capture_head_after_run(&app, &save_id);
                 if exit_code.is_some() {
-                    // Whole-app quit: record LAN pending immediately without waiting, and give
-                    // Cloud a brief bounded flush (persisting pending on timeout/error).
-                    crate::sync_lan::mark_all_peers_pending_for_game(&app, &save_id);
-                    crate::sync_cloud::push_after_game_exit(&app, &save_id, true);
+                    // Whole-app quit: LAN outbox is already persisted above; give
+                    // Cloud a bounded flush (persisting pending on timeout/error).
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, true, cloud_queued);
                 } else {
                     // Normal game exit: push LAN in its own thread so sleeping peers never delay
                     // WebDAV/S3 upload or post-exit feedback.
@@ -232,7 +237,7 @@ pub(crate) fn finished(
                     std::thread::spawn(move || {
                         crate::sync_lan::push_after_game_exit(&lan_app, &lan_id);
                     });
-                    crate::sync_cloud::push_after_game_exit(&app, &save_id, false);
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, false, cloud_queued);
                 }
             }
             if let Some(code) = exit_code {

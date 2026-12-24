@@ -192,7 +192,7 @@
         type="button"
         class="quiet sync-toast-act"
         disabled={cloudSync.retrying}
-        onclick={() => void cloudSync.retryPending(false)}
+        onclick={() => void cloudSync.retryPending(false, toast.gameId)}
       >
         {t("重试")}
       </button>

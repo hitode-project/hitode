@@ -6,6 +6,7 @@
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
   import {
     clearCloudConfig,
@@ -16,6 +17,7 @@
     exportCloudPassphrase,
     formatPlatform,
     generateCloudPassphrase,
+    hasRetryablePending,
     importCloudBundle,
     lanSync,
     pairLanPeer,
@@ -35,6 +37,7 @@
 
   let statusView = $state<LanStatusView | null>(null);
   let cloudView = $state<CloudStatusView | null>(null);
+  const liveCloudView = $derived(cloudSync.status ?? cloudView);
   let loading = $state(true);
   let busy = $state(false);
   let discovering = $state(false);
@@ -220,6 +223,18 @@
     if (lanSync.status) statusView = lanSync.status;
   }
 
+  // Refresh automatically when an active pairing session reaches its TTL so
+  // expired pairing codes never stay visible on screen.
+  $effect(() => {
+    const expiresAt = statusView?.pairing?.expiresAt;
+    if (!expiresAt) return;
+    const waitMs = Math.max(250, expiresAt - Date.now() + 250);
+    const timer = setTimeout(() => {
+      void refresh();
+    }, waitMs);
+    return () => clearTimeout(timer);
+  });
+
   onMount(() => {
     void refresh().then(() => {
       if (cloudSync.enabled) void cloudSync.probe(false);
@@ -368,6 +383,7 @@
       return;
     }
     await run(async () => {
+      cloudSync.notifyConfigChanged();
       const updated = await configureCloud(buildCloudInput());
       cloudView = updated;
       hydrateCloudForm(updated);
@@ -379,9 +395,9 @@
       editingPassphrase = false;
       exportedBundle = "";
     }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
-    if (cloudView?.enabled) {
+    if (liveCloudView?.enabled) {
       const res = await cloudSync.probe(true);
-      if (res?.status === "connected" && cloudSync.pending.length > 0) {
+      if (res?.status === "connected" && hasRetryablePending(cloudSync.pending, true)) {
         await cloudSync.retryPending(true);
       }
     }
@@ -480,6 +496,7 @@
     const raw = importBundleText.trim();
     if (!raw) return;
     await run(async () => {
+      cloudSync.notifyConfigChanged();
       const updated = await importCloudBundle(raw, importProtectCode);
       cloudView = updated;
       hydrateCloudForm(updated);
@@ -491,9 +508,9 @@
       editingPassphrase = false;
       closeImportCloud();
     }, t("已导入云端同步配置"));
-    if (cloudView?.enabled) {
+    if (liveCloudView?.enabled) {
       const res = await cloudSync.probe(true);
-      if (res?.status === "connected" && cloudSync.pending.length > 0) {
+      if (res?.status === "connected" && hasRetryablePending(cloudSync.pending, true)) {
         await cloudSync.retryPending(true);
       }
     }
@@ -506,8 +523,8 @@
     notice = "";
     try {
       const res = await testCloudConnection(buildCloudInput());
-      if (sameSavedCloudBackend && cloudView?.enabled) {
-        cloudSync.markSynced();
+      if (sameSavedCloudBackend && liveCloudView?.enabled) {
+        cloudSync.markHealthy();
       }
       if (!res.repoExisted) {
         notice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
@@ -533,6 +550,7 @@
       label: t("清除"),
       act: () =>
         run(async () => {
+          cloudSync.notifyConfigChanged();
           const cleared = await clearCloudConfig();
           cloudView = cleared;
           davUrl = "";
@@ -852,27 +870,39 @@
           </button>
         {/if}
       </div>
-      {#if cloudView?.enabled && cloudSync.pending.length > 0}
-        {@const hasAuthPending = cloudSync.pending.some((p) => p.reason === "auth")}
+      {#if liveCloudView?.enabled && cloudSync.pending.length > 0}
+        {@const hasDangerPending = cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")}
+        {@const canRetryNow = hasRetryablePending(cloudSync.pending, true)}
+        {@const firstConflict = cloudSync.pending.find((p) => p.reason === "conflict")}
         <div class="row pending-row" transition:unfold>
           <span class="t pending-label">
-            <span class="status-dot" class:danger={hasAuthPending} class:warn={!hasAuthPending} aria-hidden="true"></span>
+            <span class="status-dot" class:danger={hasDangerPending} class:warn={!hasDangerPending} aria-hidden="true"></span>
             <span>{t("{0} 项待上传", cloudSync.pending.length)}</span>
           </span>
-          <button
-            class="quiet"
-            disabled={busy || cloudSync.retrying}
-            onclick={() => void retryAllPending()}
-          >
-            {cloudSync.retrying ? t("正在上传存档…") : t("立即上传")}
-          </button>
+          {#if canRetryNow}
+            <button
+              class="quiet"
+              disabled={busy || cloudSync.retrying}
+              onclick={() => void retryAllPending()}
+            >
+              {cloudSync.retrying ? t("正在上传存档…") : t("立即上传")}
+            </button>
+          {:else if firstConflict}
+            <button
+              class="quiet"
+              disabled={busy}
+              onclick={() => nav.go({ name: "game-saves", gameId: firstConflict.gameId })}
+            >
+              {t("处理")}
+            </button>
+          {/if}
         </div>
       {/if}
       <div class="row">
-        {#if cloudView?.enabled && cloudView.lastSyncedAt}
+        {#if liveCloudView?.enabled && liveCloudView.lastSyncedAt}
           <span class="t two">
             <span>{t("云端服务")}</span>
-            <span class="meta">{t("最近同步 {0}", formatSaveTime(cloudView.lastSyncedAt))}</span>
+            <span class="meta">{t("最近同步 {0}", formatSaveTime(liveCloudView.lastSyncedAt))}</span>
           </span>
         {:else}
           <span class="t">{t("云端服务")}</span>

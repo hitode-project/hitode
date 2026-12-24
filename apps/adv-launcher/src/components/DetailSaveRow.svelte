@@ -86,8 +86,21 @@
           {/each}
         </select>
       </label>
-      <button class="save-link" onclick={openSaves}>
-        {t("管理")} ›
+      <button
+        class="save-link"
+        class:warn={pendingCloud?.reason === "auth" || pendingCloud?.reason === "conflict"}
+        onclick={openSaves}
+      >
+        {#if pendingCloud}
+          <span
+            class="pending-dot"
+            class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+            aria-hidden="true"
+          ></span>
+          <span>{t("待上传")}</span>
+        {:else}
+          {t("管理")}
+        {/if} ›
       </button>
     </span>
     {#if error}
@@ -97,10 +110,21 @@
     {/if}
   {:else if view?.temporaryRevertTo && activeSet}
     <button class="save-link" onclick={openSaves}>
+      {#if pendingCloud}
+        <span
+          class="pending-dot"
+          class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+          aria-hidden="true"
+        ></span>
+      {/if}
       {formatSetName(activeSet.name)} ({t("仅本次游玩")}) ›
     </button>
   {:else}
-    <button class="save-link" onclick={openSaves}>
+    <button
+      class="save-link"
+      class:warn={pendingCloud?.reason === "auth" || pendingCloud?.reason === "conflict"}
+      onclick={openSaves}
+    >
       {#if pendingCloud}
         <span
           class="pending-dot"
@@ -111,20 +135,6 @@
       {:else}
         {t("管理")}
       {/if} ›
-    </button>
-  {/if}
-  {#if pendingCloud && !view?.hasPendingTx && ((view && activeSet && view.sets.length > 1) || (view?.temporaryRevertTo && activeSet))}
-    <button
-      class="save-link"
-      class:warn={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
-      onclick={openSaves}
-    >
-      <span
-        class="pending-dot"
-        class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
-        aria-hidden="true"
-      ></span>
-      <span>{t("待上传")}</span> ›
     </button>
   {/if}
 </dd>

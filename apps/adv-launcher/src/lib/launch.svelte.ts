@@ -51,6 +51,7 @@ import {
   firstCompatMismatch,
   firstSyncConflict,
   getGameSyncInfo,
+  isCloudReportConfirmed,
   resolveSyncCompat as resolveSyncCompatApi,
   resolveSyncCompatCloud as resolveSyncCompatCloudApi,
   resolveSyncConflict as resolveSyncConflictApi,
@@ -524,7 +525,11 @@ export class LaunchFlow {
             this.#fail("failed", t("远端主程序版本与本机不同"));
             return;
           }
-          cloudSync.markSynced(id);
+          if (isCloudReportConfirmed(cloudReport)) {
+            cloudSync.markSynced(id);
+          } else {
+            void cloudSync.refreshPending();
+          }
         } catch (err) {
           if (!this.#alive || this.view !== "prepare") return;
           const msg = String(err);

@@ -207,7 +207,11 @@
     <button class="icon-btn" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}>
       <Icon name="chart" size={20} stroke={1.5} />
     </button>
-    <button class="icon-btn settings-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+    <button
+      class="icon-btn settings-btn"
+      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+      onclick={() => nav.go({ name: "settings" })}
+    >
       <Icon name="sliders" size={20} stroke={1.5} />
       {#if cloudSync.attentionTone !== "none"}
         <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
@@ -250,7 +254,11 @@
         <Icon name="chart" size={20} stroke={1.5} />
       </button>
       <AddGameButton compact />
-      <button class="icon-btn settings-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+      <button
+      class="icon-btn settings-btn"
+      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+      onclick={() => nav.go({ name: "settings" })}
+    >
         <Icon name="sliders" size={20} stroke={1.5} />
         {#if cloudSync.attentionTone !== "none"}
           <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>

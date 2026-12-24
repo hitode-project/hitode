@@ -13,6 +13,7 @@
     firstCompatMismatch,
     firstSyncConflict,
     getGameSyncInfo,
+    isCloudReportConfirmed,
     resolveSyncCompat,
     resolveSyncCompatCloud,
     resolveSyncConflict,
@@ -291,7 +292,11 @@
         void cloudSync.refreshPending();
         return;
       }
-      cloudSync.markSynced(gameId);
+      if (isCloudReportConfirmed(report)) {
+        cloudSync.markSynced(gameId);
+      } else {
+        void cloudSync.refreshPending();
+      }
       await refresh();
       const skipped = report.outcomes.find((o) => o.action === "skipped");
       const pulled = report.outcomes.some(
