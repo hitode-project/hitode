@@ -113,6 +113,20 @@ fn invoke(machine: &mut Machine<JitCpu>, data: u32, name: &str, args: &[u32]) ->
     }
 }
 
+// spec: WIN32-GDI-10
+#[test]
+fn ansi_text_metrics_preserves_trailing_padding() {
+    let (mut machine, data, dc) = fixture();
+    machine.cpu.write(data, &[0xcd; 56]).unwrap();
+    assert_eq!(
+        invoke(&mut machine, data, "GetTextMetricsA", &[dc, data]),
+        1
+    );
+    let mut tail = [0; 4];
+    machine.cpu.read(data + 52, &mut tail).unwrap();
+    assert_eq!(tail, [0, 0xcd, 0xcd, 0xcd]);
+}
+
 // spec: WIN32-GDI-12
 #[test]
 fn empty_glyph_reports_a_black_box_without_a_bitmap() {

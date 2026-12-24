@@ -309,6 +309,8 @@ fn ansi_character(env: &Env<'_>, font: &FontRequest, character: u32) -> Characte
 
 #[win32(gdi32, name = "GetTextMetricsA", level = implement)]
 fn metrics_a(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> Outcome {
+    // Write through tmCharSet and preserve the caller's trailing padding.
+    const FIELD_BYTES: usize = 53;
     if reject_dc(env, dc.0) {
         return Outcome::Return(0);
     }
@@ -318,13 +320,13 @@ fn metrics_a(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> Outcome {
             if adv_abi::guest::check_range(
                 env.cpu,
                 output.addr(),
-                56,
+                FIELD_BYTES as u32,
                 adv_cpu::backend::Prot::WRITE,
             )
             .is_ok()
                 && env
                     .cpu
-                    .write(output.addr(), &pack_metrics(&metrics))
+                    .write(output.addr(), &pack_metrics(&metrics)[..FIELD_BYTES])
                     .is_ok() =>
         {
             Outcome::Return(1)

@@ -57,6 +57,8 @@ the same. Blending into a palette also cost a nearest-color search per pixel.
 **Rule**: Glyph widths, ABC spacing, Unicode coverage and legacy/Point32 A/W text extents MUST share selected device fonts and validation of counted text. Windows MUST preserve native fallback and bitmap-font outcomes; portable measurements MUST use outline advances, hinted bounds, and primary-face coverage.
 **Verification**: Test
 
+`GetTextMetricsA` writes the 53 bytes through `tmCharSet` and preserves the three trailing padding bytes in `TEXTMETRICA`.
+
 ### WIN32-GDI-12 Encoded font metrics
 
 **Rule**: ANSI widths and kerning MUST use the selected charset and device-provided default glyph. Wide outline metrics MUST preserve their own native short-buffer rules. Portable wide metrics MUST take first and last characters from the Unicode cmap, and break and default characters from OS/2 usFirstCharIndex.
