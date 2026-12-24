@@ -35,9 +35,14 @@ export const encode = (v: number) => 255 * (v <= .0031308 ? 12.92 * Math.max(0, 
 /** The color for an sRGB screen: out of its reach it gets duller rather than turning into another hue. */
 export function reachable(l: number, chroma: number, hue: number): Lab {
   const angle = hue * Math.PI / 180, x = Math.cos(angle), y = Math.sin(angle);
-  let c = chroma;
-  while (c > .005 && !shown([l, c * x, c * y])) c -= .004;
-  return [l, c * x, c * y];
+  if (shown([l, chroma * x, chroma * y])) return [l, chroma * x, chroma * y];
+  let lo = 0, hi = chroma;
+  for (let i = 0; i < 12; i++) {
+    const mid = (lo + hi) * .5;
+    if (shown([l, mid * x, mid * y])) lo = mid;
+    else hi = mid;
+  }
+  return [l, lo * x, lo * y];
 }
 
 // Exact 8-bit sRGB transfer curve, shared by all cover samples.

@@ -3,7 +3,6 @@
 // works where the web view denies access to those.
 
 import { rayPixels, type Ray } from "./scene-field.ts";
-import { glowPixels, resolveColors, type Glow, type Rgb } from "./smooth-field.ts";
 
 export interface Box { x: number; y: number; width: number; height: number }
 
@@ -70,7 +69,9 @@ export function coverBox(width: number, height: number, ratio: number, natural =
 /** The canvas reaches this far beyond the stage on each side, where its light runs out. */
 export const BLEED = .12;
 const COLUMNS = 200;
-const RAYS = [{ sigma: 7, share: .3 }, { sigma: 15, share: .45 }, { sigma: 30, share: .25 }];
+const MELT_RAYS = [{ sigma: 7, share: .3 }, { sigma: 15, share: .45 }, { sigma: 30, share: .25 }];
+/** Cards keep crisp edges; a broader, gentler aura guides the eye without forming a hard outline. */
+const CARD_RAYS = [{ sigma: 8, share: .22 }, { sigma: 18, share: .46 }, { sigma: 32, share: .32 }];
 
 type Surface = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D };
 function surface(canvas: HTMLCanvasElement, width: number, height: number): Surface | null {
@@ -100,24 +101,17 @@ function blur(target: Surface, steps: number[]): void {
   spare.canvas.width = 0;
 }
 
-function shine({ canvas, ctx }: Surface, tones: readonly Rgb[], area: Omit<Glow, "width" | "height">): void {
-  const { width, height } = canvas;
-  const image = ctx.createImageData(width, height);
-  image.data.set(glowPixels(tones, { width, height, ...area }));
-  ctx.putImageData(image, 0, 0);
-}
-
 export interface Light {
   stage: { width: number; height: number };
   box: CoverBox;
-  /** Nine colors, row by row, as `CoverPalette.glow` gives them. */
-  colors: string[];
-  /** Under the sunbeams: eight by eight parts of the cover, each with its own strength. */
-  rays?: readonly Ray[] | undefined;
+  /** Eight by eight parts of the cover in OKLab, each with its own strength. */
+  rays: readonly Ray[];
+  /** Quiet the glow behind giant rolling typography. */
+  calm?: boolean;
   image: HTMLImageElement | undefined;
 }
 
-export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, rays, image }: Light): void {
+export function paintLight(canvas: HTMLCanvasElement, { stage, box, rays, calm, image }: Light): void {
   const scale = COLUMNS / (stage.width * (1 + 2 * BLEED));
   const rows = Math.round(stage.height * (1 + 2 * BLEED) * scale);
   const out = surface(canvas, COLUMNS, rows);
@@ -125,15 +119,15 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, rays
   const x = (box.x + stage.width * BLEED) * scale, y = (box.y + stage.height * BLEED) * scale;
   const w = box.width * scale, h = box.height * scale;
 
-  // Each ninth of the cover lights its own side.
-  const grow = 5;
-  const tones = rays ? null : resolveColors(colors);
-  if (rays) {
-    // Close by, the light has the color of the nearest part. Further out the parts run into each other.
-    const picture = out.ctx.createImageData(COLUMNS, rows);
-    picture.data.set(rayPixels(rays, { width: COLUMNS, height: rows, x: x - 8, y: y - 8, w: w + 16, h: h + 16, falloff: RAYS, gain: 2.6 }));
-    out.ctx.putImageData(picture, 0, 0);
-  } else if (tones) shine(out, tones, { x: x - grow, y: y - grow, w: w + 2 * grow, h: h + 2 * grow, sigma: 10.5 });
+  // Close by, the light has the color of the nearest part. Further out the parts run into each other.
+  const pad = box.melts ? 8 : 3;
+  const picture = out.ctx.createImageData(COLUMNS, rows);
+  picture.data.set(rayPixels(rays, {
+    width: COLUMNS, height: rows, x: x - pad, y: y - pad, w: w + 2 * pad, h: h + 2 * pad,
+    falloff: box.melts ? MELT_RAYS : CARD_RAYS,
+    gain: box.melts ? 2.6 : calm ? .95 : 1.55,
+  }));
+  out.ctx.putImageData(picture, 0, 0);
   if (!box.melts || !image?.naturalWidth) return;
 
   // Wide art goes on past its edges as its own mirror image, ever softer.
@@ -148,7 +142,12 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, rays
   }
   spill.ctx.resetTransform();
   blur(spill, [.6, 1.2, 1.8, 2.4]);
-  shine(mask, Array<Rgb>(9).fill([0, 0, 0]), { x: x + 1, y: -60, w: w + 80, h: y + h + 60 + rows * reach, sigma: 9 });
+  const fade = mask.ctx.createImageData(COLUMNS, rows);
+  fade.data.set(rayPixels([{ color: [0, 0, 0], strength: 1 }], {
+    width: COLUMNS, height: rows, x: x + 1, y: -60, w: w + 80, h: y + h + 60 + rows * reach,
+    falloff: [{ sigma: 9, share: 1 }],
+  }));
+  mask.ctx.putImageData(fade, 0, 0);
   spill.ctx.globalCompositeOperation = "destination-in";
   spill.ctx.drawImage(mask.canvas, 0, 0);
   out.ctx.drawImage(spill.canvas, 0, 0);

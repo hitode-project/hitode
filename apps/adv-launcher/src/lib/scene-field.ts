@@ -1,5 +1,7 @@
-// The ground under the sunbeams, worked out in floating point for a small canvas that
-// the page stretches. See smooth-field.ts for why.
+// Soft color fields for small canvases the page stretches many times over.
+// Layering gradients or blur steps on such a canvas rounds each of them to 8
+// bits, and stretched, those errors are visible stripes. Here the whole field
+// is worked out in floating point in OKLab/OKLCH and rounded once.
 
 import type { Scheme } from "./cover-scheme.ts";
 import { clamp, ease, encode, mix, reachable, toLinear, turnTo, type Lab } from "./oklab.ts";
@@ -44,6 +46,53 @@ export function slantPixels(scheme: Scheme, upright: boolean, width: number, hei
     // Halfway between two colors far apart lies a third one, which stays quiet.
     const vivid = mix(top.c, bottom.c, down) * (1 - 1.1 * down * (1 - down) * clamp((Math.abs(turn) - 40) / 50));
     paint(mix(night ? .2 : .965, mix(top.l, bottom.l, down), over), gray ? .008 : mix(night ? Math.min(.04, top.c) : .018, vivid, over ** .85), top.h + turn * down);
+  });
+}
+
+/**
+ * The soft ambient ground for Glow, Type and the launch backdrop: full color
+ * blooms around the cover and softens towards the words, without the hard
+ * diagonal cut of the sunbeams. Hue turns along the short arc in OKLCH and
+ * every pixel is gamut-mapped so wide hue pairs never go gray or clip.
+ */
+export function ambientPixels(scheme: Scheme, upright: boolean, calm: boolean, width: number, height: number): Uint8ClampedArray {
+  const { night, gray, main, other, two, above, deep } = scheme;
+  const turn = turnTo(main.h, other.h);
+  const aspect = clamp(upright ? height / width : width / height, .75, 2.1);
+  const xScale = Math.min(1.35, aspect * .72);
+  const wordL = night ? .21 : .96;
+  const wordC = gray ? .008 : night ? Math.min(.045, main.c * .4) : Math.min(.024, main.c * .18);
+  const auraU = two ? (above ? .62 : .9) : .84;
+  const auraV = two ? (above ? .08 : .94) : .16;
+  return each(width, height, (x, y, paint) => {
+    const u = upright ? 1 - y : x, v = upright ? x : y;
+    const flow = ease(clamp((u - .06) / .88));
+    const bloom = Math.exp(-((((u - .84) * xScale) ** 2 + (v - .46) ** 2) / (.74 ** 2)));
+    const over = clamp(.62 * flow + .38 * bloom);
+    if (deep) {
+      // By day a dark cover goes from clean pale behind the words, through its pure highlight
+      // (such as gold or deep crimson), down to its own dark floor so dark red never turns salmon pink.
+      const t = clamp((over - .26) / .7);
+      const first = ease(clamp(t / .56)), then = ease(clamp((t - .36) / .64));
+      const floorL = calm ? .24 : .2;
+      paint(
+        mix(mix(.965, deep.peak.l, first), floorL, then),
+        gray ? .008 : mix(mix(.014, deep.peak.c * (calm ? .86 : 1), first ** .9), deep.floor.c, then),
+        deep.peak.h + turnTo(deep.peak.h, deep.floor.h) * Math.min(1, then * 2.2) ** .8,
+      );
+      return;
+    }
+    const vy = two ? (above ? 1 - v : v) : 1 - v;
+    const side = ease(clamp((vy - .12) / .82));
+    const aura = Math.exp(-((((u - auraU) * xScale) ** 2 + (v - auraV) ** 2) / (.64 ** 2)));
+    const mixOther = clamp((calm ? .55 : .84) * (.45 * side * over + .55 * aura));
+    const hue = main.h + turn * mixOther;
+    const targetL = mix(main.l, other.l, mixOther);
+    const quiet = 1 - .9 * mixOther * (1 - mixOther) * clamp((Math.abs(turn) - 40) / 50);
+    const targetC = mix(main.c, other.c, mixOther) * quiet;
+    const coverL = night ? targetL : mix(targetL, .88, calm ? .22 : .12);
+    const coverC = gray ? .008 : targetC * (calm ? .82 : .94);
+    paint(mix(wordL, coverL, over), gray ? .008 : mix(wordC, coverC, over ** .88), hue);
   });
 }
 

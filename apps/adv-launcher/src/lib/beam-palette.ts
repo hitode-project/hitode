@@ -1,8 +1,8 @@
-// What the sunbeams of Immersive take from a cover. They read it in more detail
-// than the other backgrounds, and have their own rules for its colors.
+// What Immersive takes from a cover: clean color scheme, UI accents, sunbeam
+// tint and eight-by-eight spatial light regions.
 
 import { coverScheme, readColors, redHair } from "./cover-scheme.ts";
-import { clamp, mix, pixelLab, shown, sideOf, turnTo, type Lab } from "./oklab.ts";
+import { clamp, mix, pixelLab, reachable, sideOf, turnTo, type Lab } from "./oklab.ts";
 import type { Ray } from "./scene-field.ts";
 
 const hueBin = (x: number, y: number) => (Math.round(Math.atan2(y, x) * 18 / Math.PI) + 36) % 36;
@@ -16,7 +16,6 @@ interface Tone {
   down: number;
 }
 
-const SIDE = 48;
 const LIGHTS = 8;
 
 /** The main color of a thumbnail, then up to two others well apart from it. */
@@ -68,24 +67,6 @@ function coverTones(pixels: Uint8ClampedArray): Tone[] {
   return tones;
 }
 
-/** The cover as a small square, or nothing where the web view denies access to its pixels. */
-export function beamThumbnail(image: HTMLImageElement): Uint8ClampedArray | undefined {
-  const canvas = document.createElement("canvas");
-  canvas.width = canvas.height = SIDE;
-  try {
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    if (!ctx) return;
-    // Otherwise a large cover is read at a few scattered points only.
-    ctx.imageSmoothingQuality = "high";
-    ctx.drawImage(image, 0, 0, SIDE, SIDE);
-    return ctx.getImageData(0, 0, SIDE, SIDE).data;
-  } catch {
-    return;
-  } finally {
-    canvas.width = canvas.height = 0;
-  }
-}
-
 function nightHue(hue: number): number {
   return ((hue >= 150 || hue <= 30 ? hue : hue < 100 ? 30 + (hue - 30) * .2 : 150 - (150 - hue) * .3) + 360) % 360;
 }
@@ -117,20 +98,26 @@ function paperShare(pixels: Uint8ClampedArray, hue: number): number {
   return smooth(clamp((neutral / all - .28) / .22)) * (1 - smooth(clamp((colored / neutral - .72) / .23)));
 }
 
-/** The light of eight by eight regions of the cover. What is vivid in one leads: the plain mean of all is gray. */
-function lights(pixels: Uint8ClampedArray) {
+/** The light of eight by eight regions inside `frame`. What is vivid in one leads: the plain mean of all is gray. */
+function lights(pixels: Uint8ClampedArray, frame = 0) {
   const size = sideOf(pixels);
+  const inner = Math.max(LIGHTS, size - 2 * frame);
+  const offset = Math.floor((size - inner) / 2);
   const sums = Array.from({ length: LIGHTS * LIGHTS }, () => ({ l: 0, x: 0, y: 0, c: 0, n: 0 }));
-  for (let i = 0; i < size * size; i++) {
-    if (pixels[i * 4 + 3]! < 128) continue;
-    const { lightness, x, y } = pixelLab(pixels, i * 4);
-    const sum = sums[Math.floor(Math.floor(i / size) * LIGHTS / size) * LIGHTS + Math.floor(i % size * LIGHTS / size)]!;
-    const chroma = Math.hypot(x, y), weight = .01 + .05 * lightness * lightness + 8 * chroma * chroma;
-    sum.l += lightness * weight;
-    sum.x += x * weight;
-    sum.y += y * weight;
-    sum.c += chroma * weight;
-    sum.n += weight;
+  for (let row = offset; row < offset + inner; row++) {
+    const gy = Math.floor((row - offset) * LIGHTS / inner);
+    for (let col = offset; col < offset + inner; col++) {
+      const i = row * size + col;
+      if (pixels[i * 4 + 3]! < 128) continue;
+      const { lightness, x, y } = pixelLab(pixels, i * 4);
+      const sum = sums[gy * LIGHTS + Math.floor((col - offset) * LIGHTS / inner)]!;
+      const chroma = Math.hypot(x, y), weight = .01 + .05 * lightness * lightness + 8 * chroma * chroma;
+      sum.l += lightness * weight;
+      sum.x += x * weight;
+      sum.y += y * weight;
+      sum.c += chroma * weight;
+      sum.n += weight;
+    }
   }
   return sums.map(({ l, x, y, c, n }) => ({
     light: n ? l / n : 0, chroma: n ? mix(Math.hypot(x, y), c, .6) / n : 0, hue: (Math.atan2(y, x) * 180 / Math.PI + 360) % 360,
@@ -180,31 +167,31 @@ function read(pixels: Uint8ClampedArray) {
   const lab = (night: boolean, l: number, c: number, h: number): Lab => {
     const turned = (h % 360 + 360) % 360;
     const wanted = gray ? .01 : c * (!night && turned > 75 && turned < 135 ? .7 : 1);
-    const angle = turned * Math.PI / 180, x = Math.cos(angle), y = Math.sin(angle);
-    // A screen has no dark teal as vivid as a dark blue.
-    let chroma = wanted;
-    while (chroma > .01 && !shown([l, chroma * x, chroma * y])) chroma -= .004;
-    return [l, chroma * x, chroma * y];
+    return reachable(l, wanted, turned);
   };
+  const colors = readColors(pixels, { hue: main.hue, gray, light: cells.reduce((sum, c) => sum + c.light, 0) / 9, fromLeft: left > right });
+  const mainHue = Math.round(colors.swatches[0]?.h ?? hue);
   /**
    * The light the cover gives off, region by region. Light makes the ground
    * brighter or more vivid, never both darker and duller: that looks like dirt.
    * So black gives none, and gray, hair and skin only a little white.
    */
   const glow = (night: boolean): Ray[] => {
-    const regions = lights(pixels);
+    const regions = lights(pixels, colors.frame);
     // A pale cover shines in its own colors too, by the most vivid of them.
     const full = clamp(Math.max(...regions.map((region) => region.chroma)), .055, .1);
     const rays = regions.map(({ light, chroma, hue: own }): Ray => {
-      const skin = own > 25 && own < 90 ? clamp((chroma - full * .55) / (full * .6)) : 1;
+      const skin = own > 25 && own < 90 ? clamp((chroma - full * .55) / (full * .6)) : redHair(light, chroma, own, .25);
       const vivid = gray ? 0 : clamp((chroma - .02) / (full - .02)) * skin;
       // Yellow light is gold at night, and never the green of mustard.
       const at = own > 60 && own < 125 ? (night ? 60 + (own - 60) * .25 : 70 + (own - 60) * .4) : own;
+      // Sunlit gold needs extra lightness by day so it stays brighter than a pale gold ground.
+      const sunny = !night ? clamp(1 - Math.abs(at - 88) / 34) : 0;
       const color = night
-        ? lab(night, .5 + .22 * light, vivid ? .07 + .13 * vivid : .02, vivid ? at : hue)
-        : lab(night, mix(.94, .765 + .1 * light, vivid), vivid ? .03 + .13 * vivid : .012, vivid ? at : hue);
+        ? lab(night, .5 + .22 * light, vivid ? .07 + .13 * vivid : .02, vivid ? at : mainHue)
+        : lab(night, mix(.94, .765 + .1 * light + .075 * sunny, vivid), vivid ? .03 + .13 * vivid : .012, vivid ? at : mainHue);
       // On its opposite a color makes gray or a third one that the cover does not have.
-      const apart = gray ? 0 : clamp((Math.abs(turnTo(hue, own)) - 80) / 70);
+      const apart = gray ? 0 : clamp((Math.abs(turnTo(mainHue, own)) - 80) / 70);
       const shines = vivid * clamp((light - .1) / .2) * (1 - .6 * apart);
       return { color, strength: clamp(.05 + (night ? .22 : .4) * light * light + .9 * shines) };
     });
@@ -213,19 +200,15 @@ function read(pixels: Uint8ClampedArray) {
     return rays.map(({ color, strength }) => ({ color, strength: strength / most }));
   };
   /** The beams of the night, in the color of the ground they cross. */
-  const beam = gray ? undefined : plain > .5 ? `oklch(0.800 0.040 ${hue})` : `oklch(0.800 0.110 ${Math.round(nightHue(hue))})`;
-  const colors = readColors(pixels, { hue: main.hue, gray, light: cells.reduce((sum, c) => sum + c.light, 0) / 9, fromLeft: left > right });
+  const beam = gray ? undefined : plain > .5 ? `oklch(0.800 0.040 ${mainHue})` : `oklch(0.800 0.110 ${Math.round(nightHue(mainHue))})`;
   /** The colors of the ground. */
   const scheme = (night: boolean) => coverScheme(colors, night);
   // Words and controls share the main color with that ground.
-  return { hue: Math.round(colors.swatches[0]?.h ?? hue), second, tint, scheme, glow, beam, gray, fromLeft: left > right };
+  return { hue: mainHue, second, tint, scheme, glow, beam, gray, fromLeft: left > right };
 }
 
 export type BeamPalette = ReturnType<typeof read>;
-const known = new WeakMap<Uint8ClampedArray, BeamPalette>();
-/** The colors of the beams and all that stands among them, from a thumbnail of the cover. */
+/** The colors of Immersive and all that stands among them, from a thumbnail of the cover. */
 export function beamPalette(pixels: Uint8ClampedArray): BeamPalette {
-  let palette = known.get(pixels);
-  if (!palette) known.set(pixels, palette = read(pixels));
-  return palette;
+  return read(pixels);
 }

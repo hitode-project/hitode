@@ -3,7 +3,7 @@ import test from "node:test";
 import { beamPalette } from "./beam-palette.ts";
 import { cleanShade, coverScheme, type CoverColors } from "./cover-scheme.ts";
 import { encode, reachable, shown, toLinear, turnTo } from "./oklab.ts";
-import { rayPixels, slantPixels } from "./scene-field.ts";
+import { rayPixels, slantPixels, ambientPixels } from "./scene-field.ts";
 
 const size = 48;
 type Paint = readonly [l: number, c: number, h: number];
@@ -102,4 +102,60 @@ test("the ground turns with an upright screen", () => {
   const beside = slantPixels(scheme, false, 80, 50), above = slantPixels(scheme, true, 80, 50);
   assert.ok(at(beside, 78, 25)[0]! < at(beside, 2, 25)[0]! - 40);
   assert.ok(at(above, 40, 1)[0]! < at(above, 40, 48)[0]! - 40);
+});
+
+/** How often a run of pixels turns between rising and falling. */
+function turns(values: number[]): number {
+  let last = 0, count = 0;
+  for (let i = 1; i < values.length; i++) {
+    const step = Math.sign(values[i]! - values[i - 1]!);
+    if (step && last && step !== last) count++;
+    if (step) last = step;
+  }
+  return count;
+}
+
+test("the ambient ground runs smoothly, stays light by day and dark by night, and turns upright", () => {
+  const duo = cover((_, y) => (y < .5 ? BLUE : [.6, .18, 320]));
+  for (const night of [false, true]) {
+    const scheme = duo.scheme(night);
+    const data = ambientPixels(scheme, false, false, 64, 64);
+    assert.ok(data.every((v, i) => i % 4 !== 3 || v === 255));
+    for (let line = 0; line < 64; line++) for (let c = 0; c < 3; c++) {
+      assert.ok(turns(Array.from({ length: 64 }, (_, i) => data[(line * 64 + i) * 4 + c]!)) <= 8, `row ${line}`);
+      assert.ok(turns(Array.from({ length: 64 }, (_, i) => data[(i * 64 + line) * 4 + c]!)) <= 8, `col ${line}`);
+    }
+    const words = at(ambientPixels(scheme, false, false, 80, 50), 4, 25);
+    assert.ok(night ? Math.max(...words) < 90 : Math.min(...words) > 200, `${words}`);
+  }
+  // By day a dark cover stays pale behind the words and deepens behind the cover, never turning pastel pink.
+  const darkDay = ambientPixels(cover((x) => (x < .3 ? RED : [.12, .01, 20])).scheme(false), false, false, 80, 50);
+  assert.ok(Math.min(...at(darkDay, 4, 25)) > 220);
+  assert.ok(Math.max(...at(darkDay, 72, 25)) < 90);
+  // Upright rotates the richer cover side from right to top.
+  const scheme = cover(() => BLUE).scheme(false);
+  const beside = ambientPixels(scheme, false, false, 80, 50), above = ambientPixels(scheme, true, false, 80, 50);
+  assert.ok(at(beside, 74, 25)[0]! < at(beside, 4, 25)[0]! - 25);
+  assert.ok(at(above, 40, 4)[0]! < at(above, 40, 46)[0]! - 25);
+});
+
+test("a plain border does not dull the cover's glow, and sunlit gold stays bright by day", () => {
+  const framed = cover((x, y) => (x < .08 || x > .92 || y < .08 || y > .92 ? [.05, 0, 0] : BLUE));
+  const rays = framed.glow(false);
+  // Outer ring of the 8x8 glow should still carry blue chroma, not black border gray.
+  const edgeChroma = Math.hypot(rays[0]!.color[1], rays[0]!.color[2]);
+  assert.ok(edgeChroma > .08, String(edgeChroma));
+  // Daytime gold glow stays luminous rather than dipping darker than a pale gold ground.
+  const goldRays = cover(() => GOLD).glow(false);
+  assert.ok(goldRays[0]!.color[0] > .86, String(goldRays[0]!.color[0]));
+});
+
+test("card ray falloff fades smoothly and is gentler than wide art", () => {
+  const width = 200, rays = Array.from({ length: 64 }, () => ({ color: reachable(.8, .1, 250), strength: 1 }));
+  const card = rayPixels(rays, { width, height: 118, x: 117, y: 20, w: 56, h: 74, falloff: [{ sigma: 8, share: .22 }, { sigma: 18, share: .46 }, { sigma: 32, share: .32 }], gain: 1.25 });
+  const calm = rayPixels(rays, { width, height: 118, x: 117, y: 20, w: 56, h: 74, falloff: [{ sigma: 8, share: .22 }, { sigma: 18, share: .46 }, { sigma: 32, share: .32 }], gain: .8 });
+  const alpha = (data: Uint8ClampedArray, x: number) => data[(59 * width + x) * 4 + 3]!;
+  for (let x = 1; x < 117; x++) assert.ok(alpha(card, x) >= alpha(card, x - 1), `${x}`);
+  assert.ok(alpha(card, 110) > alpha(calm, 110));
+  assert.ok(alpha(card, 110) < 220);
 });

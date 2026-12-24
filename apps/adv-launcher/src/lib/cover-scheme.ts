@@ -60,6 +60,8 @@ export interface CoverColors {
   slant: 1 | -1;
   /** How light the edge of the cover is, where it meets the page. */
   rim: number;
+  /** Plain uniform border width stripped from the edges. */
+  frame: number;
   swatches: Swatch[];
   /** Every vivid color that fills enough of the cover for the button. */
   vivid: (Shade & { area: number })[];
@@ -84,19 +86,22 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
   const lightness = (of: { lightness: number }[]) => of.reduce((sum, p) => sum + p.lightness, 0) / of.length;
   // A plain frame around the picture is no part of it.
   let frame = 0;
-  for (; frame < 5; frame++) {
+  const maxFrame = Math.min(5, Math.floor(size / 8));
+  for (; frame < maxFrame; frame++) {
     const edge = ring(frame), mean = lightness(edge);
     if (edge.some((p) => Math.abs(p.lightness - mean) > .09 || Math.hypot(p.x, p.y) > .05)) break;
   }
-  const rim = lightness([0, 1, 2, 3, 4].flatMap((d) => ring(frame + d)));
+  const rimRings = Math.min(5, Math.max(1, Math.floor((size - 2 * frame) / 4)));
+  const rim = lightness(Array.from({ length: rimRings }, (_, d) => d).flatMap((d) => ring(frame + d)));
   const colors: CoverColors = {
-    hue: cover.hue, gray: cover.gray, dark: cover.light <= .44, slant: cover.fromLeft ? -1 : 1, rim,
+    hue: cover.hue, gray: cover.gray, dark: cover.light <= .44, slant: cover.fromLeft ? -1 : 1, rim, frame,
     swatches: [], vivid: [], gold: undefined,
   };
   if (cover.gray) return colors;
 
   type Point = Shade & { weight: number; part: number };
   const all: Point[] = [];
+  const edgeBand = Math.max(3, Math.round(size * 7 / 48));
   for (let i = 0; i < count; i++) {
     if (pixels[i * 4 + 3]! < 128) continue;
     const { lightness: l, x, y } = pixelLab(pixels, i * 4), c = Math.hypot(x, y), h = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
@@ -104,7 +109,7 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
     if (c < .045 || l < .16) continue;
     // The rim, where the cover meets the page, counts for more than the middle.
     const depth = Math.min(col, row, size - 1 - col, size - 1 - row) - frame;
-    const weight = c * c * (skin({ h, l, c }) ? .12 : redHair(l, c, h, .12)) * (depth < 0 ? 0 : depth < 7 ? 1 : .3);
+    const weight = c * c * (skin({ h, l, c }) ? .12 : redHair(l, c, h, .12)) * (depth < 0 ? 0 : depth < edgeBand ? 1 : .3);
     all.push({ l, c, h, weight, part });
   }
   const byChroma = (a: Shade, b: Shade) => a.c - b.c;
@@ -134,6 +139,7 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
     for (const p of points) counts[p.part]!++;
     return counts;
   };
+  const cellMin = Math.floor(count / (PARTS * PARTS) * 5 / 36);
   colors.swatches = found.map((tone) => {
     const own = within(all, tone.h, 26);
     let y = 0, n = 1e-9;
@@ -141,7 +147,7 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
       y += (Math.floor(p.part / PARTS) + .5) / PARTS * p.weight;
       n += p.weight;
     }
-    return { ...tone, area: own.length / count, wide: own.length > count * .045 && spread(own).filter((v) => v > 5).length > 5, y: y / n };
+    return { ...tone, area: own.length / count, wide: own.length > count * .045 && spread(own).filter((v) => v > cellMin).length > 5, y: y / n };
   });
   for (let k = 0; k < 36; k++) {
     const middle = k * 10 + 5;

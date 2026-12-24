@@ -11,8 +11,7 @@
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
-  import { beamPalette } from "../lib/beam-palette";
-  import { imagePalette, groundGradient, groundSurface, nightColor, slantSurface } from "../lib/cover-hue";
+  import { ambientSurface, imagePalette, slantSurface, solidSurface } from "../lib/cover-hue";
   import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -68,18 +67,16 @@
     prevBackground = background;
   });
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
-  /** The beams read the cover in their own way; the other backgrounds go by the palette. */
-  const slant = $derived(background === "beam" && palette?.fine ? beamPalette(palette.fine) : undefined);
-  const tones = $derived(slant ?? palette);
-  const hue = $derived(tones?.hue ?? "var(--hue)");
+  const hue = $derived(palette?.hue ?? "var(--hue)");
   // The theme sets light or dark, the cover the colors.
   const dark = $derived(theme.dark);
-  const scheme = $derived(slant?.scheme(dark));
+  const scheme = $derived(palette?.scheme(dark));
   const gradient = $derived.by(() => {
-    if (!palette) return `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
-    if (background === "solid") return groundGradient({ ...palette.ground(dark), spots: [] });
-    if (scheme) return slantSurface(scheme, large.current ? isUpright(width, height) : height > width && width <= 620);
-    return groundSurface(palette.ground(dark));
+    if (!scheme) return `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
+    const above = large.current ? isUpright(width, height) : height > width && width <= 620;
+    if (background === "solid") return solidSurface(scheme, above);
+    if (background === "beam") return slantSurface(scheme, above);
+    return ambientSurface(scheme, above, background === "type");
   });
   const beams = [
     [
@@ -161,9 +158,11 @@
   /** The game whose whole introduction is open. */
   let reading = $state("");
   const light = $derived<Light | null>(
-    // A card stands in the light of the slanted ground; only wide art goes over into its own.
-    large.current && (!slant || box.melts) && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
-      ? { stage, box, colors: palette.glow(dark), rays: slant?.glow(dark), image: painted.image }
+    // Under Sunbeams, the slanted light guides a card on its own; only wide art melts into its own rays.
+    // Under Glow and Type, the card's own soft ambient light guides it into the ground.
+    // A dark cover in daytime sits over a deep dark floor, so its glow uses dark-ground light rather than pale fog.
+    large.current && (background !== "beam" || box.melts) && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
+      ? { stage, box, rays: palette.glow(dark || !!scheme?.deep), calm: background === "type", image: painted.image }
       : null,
   );
   function shine(canvas: HTMLCanvasElement) {
@@ -283,10 +282,10 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:slant={!!slant} class:deep={!!scheme?.deep} class:reading={reading === game.id}
+<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:deep={background !== "solid" && !!scheme?.deep} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
-  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={tones?.tint} style:--second-hue={tones?.second}
+  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={palette?.tint} style:--second-hue={palette?.second}
   style:--accent-fill={scheme?.accent?.fill} style:--on-accent={scheme?.accent?.ink} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
@@ -295,9 +294,9 @@
         {#if background === "beam"}
           <div
             class="beams"
-            class:reverse={tones?.fromLeft}
-            style:opacity={dark ? 0.17 : tones?.gray ? 0.62 : 0.46}
-            style:--beam={!dark ? undefined : slant ? slant.beam : palette && !palette.gray ? nightColor(0.8, 0.11, palette.hue) : undefined}
+            class:reverse={palette?.fromLeft}
+            style:opacity={dark ? 0.17 : palette?.gray ? 0.62 : 0.46}
+            style:--beam={dark ? palette?.beam : undefined}
           >
             {#each rays as ray, i}<i
                 style:left={ray[0] + "%"}
@@ -310,7 +309,7 @@
         {:else if background === "type"}
           <div class="type">{painted.title}　{painted.title}　{painted.title}　{painted.title}　</div>
         {/if}
-        {#if large.current && (!slant || box.melts) && painted.image && background !== "solid"}
+        {#if large.current && (background !== "beam" || box.melts) && painted.image && background !== "solid"}
           <canvas class="light" {@attach shine} style:inset="{-BLEED * 100}%"
             style:--bleed="{BLEED / (1 + 2 * BLEED) * 100}%"></canvas>
         {/if}
@@ -401,7 +400,7 @@
     --fg: var(--ink);
     /* Three steps of the one color. */
     --fg2: oklch(0.36 calc(0.075 * var(--tint, 1)) var(--ink-hue));
-    --fg3: oklch(0.41 calc(0.075 * var(--tint, 1)) var(--ink-hue));
+    --fg3: oklch(0.37 calc(0.075 * var(--tint, 1)) var(--ink-hue));
     color: var(--ink);
     transition: color calc(var(--duration) * 0.26) ease calc(var(--duration) * 0.3);
   }
@@ -410,17 +409,11 @@
     --accent-fill: oklch(0.87 calc(0.085 * var(--tint, 1)) var(--ink-hue));
     --second: oklch(0.84 calc(0.12 * var(--tint, 1)) var(--second-hue, var(--ink-hue)));
     --fg2: oklch(0.93 calc(0.03 * var(--tint, 1)) var(--ink-hue));
-    --fg3: oklch(0.86 calc(0.05 * var(--tint, 1)) var(--ink-hue));
+    --fg3: oklch(0.9 calc(0.04 * var(--tint, 1)) var(--ink-hue));
     --on-accent: #152337;
     --float: #ffffff24;
     --float-hover: #ffffff3d;
     --float-ink: white;
-  }
-  .slant {
-    --fg3: oklch(0.37 calc(0.075 * var(--tint, 1)) var(--ink-hue));
-  }
-  .dark.slant {
-    --fg3: oklch(0.9 calc(0.04 * var(--tint, 1)) var(--ink-hue));
   }
   .sky,
   .wash,
@@ -433,8 +426,6 @@
   .sky,
   .wash {
     contain: strict;
-  }
-  .sky {
     isolation: isolate;
   }
   .sky.paused .colors,
@@ -462,9 +453,16 @@
   .solid .colors {
     inset: 0;
   }
-  /* At night the light of a wide cover would reach behind the white words. */
+  /* Framed card glow is pure light: screen blending only brightens and never muddies complementary hues. */
+  .large:not(.melts) .light {
+    mix-blend-mode: screen;
+  }
+  /* At night keep the cover's glow from washing into the white words beside it. */
   .dark.melts:not(.upright) .light {
     mask-image: linear-gradient(to right, #0004 calc(var(--bleed) + var(--from) - 40px), #000 calc(var(--bleed) + var(--from) + 180px));
+  }
+  .dark.large:not(.melts):not(.upright) .light {
+    mask-image: linear-gradient(to right, #0004 calc(var(--bleed) + var(--from) - 140px), #000 calc(var(--bleed) + var(--from) + 20px));
   }
   .wash:not(:last-child) {
     z-index: 1;
@@ -490,10 +488,10 @@
     font-weight: 900;
     line-height: 1.35;
     white-space: pre;
-    color: #fff5;
+    color: oklch(0.45 calc(0.08 * var(--tint, 1)) var(--ink-hue) / 0.085);
   }
   .dark .type {
-    color: #ffffff16;
+    color: oklch(0.92 calc(0.06 * var(--tint, 1)) var(--ink-hue) / 0.08);
   }
   @media (prefers-reduced-motion: no-preference) {
     .type {
@@ -617,9 +615,6 @@
   .art :global(.cv.hero) {
     width: 100%;
     border-radius: clamp(9px, 1.6vh, 18px);
-    box-shadow: 0 20px 36px -14px #10234670;
-  }
-  .slant .art :global(.cv.hero) {
     /* Black or blue would look dirty on a warm ground. */
     box-shadow: 0 20px 36px -14px oklch(0.24 calc(0.06 * var(--tint, 1)) var(--ink-hue) / 0.42);
   }
@@ -806,11 +801,7 @@
   .large .art {
     pointer-events: auto;
   }
-  .large .art :global(.cv.hero) {
-    border-radius: clamp(14px, 2.2vh, 26px);
-    box-shadow: 0 30px 60px -22px #10234673;
-  }
-  .slant.large:not(.melts) .art :global(.cv.hero) {
+  .large:not(.melts) .art :global(.cv.hero) {
     border-radius: clamp(8px, 1.4vh, 14px);
     --lift: calc(0.08 * var(--tint, 1)) var(--ink-hue);
     box-shadow:
@@ -818,7 +809,7 @@
       0 8px 18px -6px oklch(0.4 var(--lift) / 0.16),
       0 34px 60px -24px oklch(0.4 var(--lift) / 0.3);
   }
-  .slant.dark.large:not(.melts) .art :global(.cv.hero) {
+  .dark.large:not(.melts) .art :global(.cv.hero) {
     box-shadow:
       0 2px 6px #00000040,
       0 30px 60px -22px #00000080;
