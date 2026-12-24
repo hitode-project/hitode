@@ -790,7 +790,7 @@ fn loader_retries_static_imports_after_a_search_miss() {
         let mut offsets = image
             .windows(from.len())
             .enumerate()
-            .filter_map(|(i, bytes)| (bytes == from).then_some(i));
+            .filter_map(|(i, bytes)| bytes.eq_ignore_ascii_case(from).then_some(i));
         let offset = offsets.next().expect("probe name placeholder");
         assert!(
             offsets.next().is_none(),
@@ -861,7 +861,7 @@ fn loader_retries_static_imports_after_a_search_miss() {
     drop(session);
     std::fs::remove_dir_all(&root).unwrap();
     assert!(
-        matches!(stop, Stop::Exited(code) if code as u32 == expected),
+        matches!(stop, Stop::Exited(code) if code == expected),
         "expected {expected:#x}, got {stop:?}"
     );
 }
