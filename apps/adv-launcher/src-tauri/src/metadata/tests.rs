@@ -94,6 +94,11 @@ fn a_nextmoe_work_keeps_every_language_and_only_certain_identifiers() {
     let mut shot_banner = item();
     shot_banner["banner"]["origin"] = json!("screenshot");
     assert!(nextmoe::work(&shot_banner).unwrap().banner_image.is_none());
+    let mut tiny_banner = item();
+    tiny_banner["banner"]["origin"] = json!("cover");
+    tiny_banner["banner"]["width"] = json!(499);
+    tiny_banner["banner"]["height"] = json!(353);
+    assert!(nextmoe::work(&tiny_banner).unwrap().banner_image.is_none());
     let langs: Vec<_> = work
         .intros
         .iter()

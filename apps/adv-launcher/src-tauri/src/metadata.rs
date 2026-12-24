@@ -524,7 +524,7 @@ mod nextmoe {
         if let Ok(found) = works(&[("ids", id)])
             && let Some(item) =
                 list(&found["items"]).find(|it| text(&it["id"]).as_deref() == Some(id))
-            && item["banner"]["origin"].as_str() != Some("screenshot")
+            && usable_auto_banner(&item["banner"])
             && let Some(url) = text(&item["banner"]["url"])
             && accept(
                 &url,
@@ -690,6 +690,23 @@ mod nextmoe {
             .collect()
     }
 
+    const MIN_AUTO_BANNER_WIDTH: u32 = 800;
+    const MIN_AUTO_BANNER_HEIGHT: u32 = 450;
+
+    fn usable_auto_banner(banner: &Value) -> bool {
+        if !matches!(banner["origin"].as_str(), Some("cover") | None) {
+            return false;
+        }
+        match dims(banner) {
+            Some([w, h]) => {
+                w >= MIN_AUTO_BANNER_WIDTH
+                    && h >= MIN_AUTO_BANNER_HEIGHT
+                    && (w as f64) > (h as f64) * 1.2
+            }
+            None => true,
+        }
+    }
+
     pub(super) fn work(item: &Value) -> Option<Work> {
         let named = |lang: &str| text(&item["localized"][lang]["value"]);
         let title = item["olang"]
@@ -713,8 +730,9 @@ mod nextmoe {
             sexual: sexual_score(&item["cover"]["sexual"], nsfw_work),
         });
         // NextMoe falls back `banner` to a random in-game screenshot (complete with
-        // dialogue boxes and UI) when no widescreen cover exists; only accept real covers.
-        let banner_image = (item["banner"]["origin"].as_str() != Some("screenshot"))
+        // dialogue boxes and UI) when no widescreen cover exists, and some works
+        // only have tiny web thumbnails that even 2x upscaling cannot salvage.
+        let banner_image = usable_auto_banner(&item["banner"])
             .then(|| text(&item["banner"]["url"]))
             .flatten()
             .map(|thumbnail| Image {
@@ -1006,7 +1024,8 @@ fn store_cover<T>(
     Some(guard)
 }
 
-/// Caches a source's widescreen banner into `covers/` when present.
+/// Caches a source's widescreen banner into `covers/` when present and sharp
+/// enough to look good at full stage size (at least 800×450 and wider than 1.2:1).
 fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
     let Some(image) = work.banner_image.as_ref() else {
         return;
@@ -1014,7 +1033,13 @@ fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
     let host = work.source.image_host();
     let prefix = format!("{}{}b", work.source.key(), work.id);
     if let Ok(((), name)) = crate::vndb::store_cover(image, host, &prefix, dir, quality, || ()) {
-        work.banner = Some(name);
+        let ok = crate::covers::dimensions(dir, &name)
+            .is_some_and(|[w, h]| w >= 800 && h >= 450 && (w as f64) > (h as f64) * 1.2);
+        if ok {
+            work.banner = Some(name);
+        } else {
+            let _ = crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
+        }
     }
 }
 
