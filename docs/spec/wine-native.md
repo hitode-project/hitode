@@ -24,7 +24,7 @@ A family of bodies whose data symbols the table lacks keeps Wine's code.
 
 ### NAT-BODY-1 Body semantics
 
-**Rule**: A body bound to a Windows API MUST leave the state the function leaves on Windows, including results, output bytes, errors and the last-error value. Other bodies MUST leave the state their bound guest code leaves. Registers and flags the calling convention does not keep are exempt.
+**Rule**: A body bound to a Windows API MUST leave the state the function leaves on Windows, including results, output bytes, errors and the last-error value. Other bodies MUST leave the state their bound guest code leaves, except for the static import retry specified by NAT-BODY-22. Registers and flags the calling convention does not keep are exempt.
 **Verification**: Test
 
 Windows behavior is measured on Windows 11 with the ACP and locale under test.
@@ -136,6 +136,11 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 ### NAT-BODY-21 Registry create_key recursion guard
 
 **Rule**: When bound to Wine's `kernelbase.dll!create_key`, the guard MUST run as a required redirect across translated, interpreted and traced execution. Direct self-recursion matching the immediate live caller frame's handle and subkey slice MUST zero `*retkey` and return `STATUS_OBJECT_NAME_NOT_FOUND` without heap allocation. Every other call MUST decline to the original function's trampoline without changing guest memory.
+**Verification**: Test
+
+### NAT-BODY-22 Static import search retry
+
+**Rule**: The `ntdll.dll!find_dll_file` wrapper MUST restrict WINE-SYS-18 to calls from `load_dll` made by `import_dll`. It MUST apply in interpreted and translated execution. Dynamic loads and missing dependencies of a found module MUST retain Wine's behavior.
 **Verification**: Test
 
 ## Static codec kernels

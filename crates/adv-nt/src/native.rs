@@ -97,6 +97,7 @@ mod dib;
 mod fonts;
 pub use fonts::FontFrontend;
 mod imm;
+mod imports;
 mod input;
 pub use input::{
     UserServices, WINDOW_SURFACE_ALPHA_MASK, WINDOW_SURFACE_BOUNDS, WINDOW_SURFACE_COLOR_KEY,
@@ -470,6 +471,7 @@ static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
     bodies.extend(imm::bodies());
+    bodies.push(imports::body());
     bodies.extend(profile::bodies());
     bodies
 });
@@ -808,6 +810,12 @@ pub(crate) fn bind_relocated(
             log::debug!("{}: bytes differ from the distribution", body.name);
             continue;
         }
+        if body.name == imports::NAME {
+            let Some(loader) = imports::loader(cpu, base, &table, relocated) else {
+                continue;
+            };
+            ext.insert(loader);
+        }
         if let Err(error) = bind_one(cpu, sys, ext, &body.name, entry, function.size) {
             log::warn!("{}: no native body: {error}", body.name);
         }
@@ -934,6 +942,7 @@ fn bind_one(
     } else if d3dx_frame::is_required_wrap(name)
         || d3dcompiler::is_required_wrap(name)
         || imm::is_required_wrap(name)
+        || name == imports::NAME
     {
         sys.required_redirects.insert(entry);
     }

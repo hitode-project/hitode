@@ -204,19 +204,14 @@ A name whose directory exists as written MUST resolve by looking up its last com
 **Rule**: Attribute queries by name MUST repeat their last result until invalidated, which opening and closing alone MUST NOT do. Name mutations, flushes, mappings and information changes MUST end the revision, while regular file writes MUST invalidate matching file identities. Unrelated cached probes MAY survive a regular file write, and a probe overtaken by any invalidation MUST NOT be kept.
 **Verification**: Test
 
-Caches hold at most 16384 names per process. File-identity invalidations apply
-across the process family. Host changes made outside the process family may stay
-unseen until the revision ends.
+Caches hold at most 16384 names per process. File-identity invalidations apply across the process family. Host changes made outside the process family may stay unseen until the revision ends.
 
 ### WINE-SYS-15 Directory listings for absent names
 
 **Rule**: Path lookups MUST remember known directories, and list a directory once after 32 absent-name lookups. An ASCII name without `~` that matches no listed name MUST then resolve as missing without a host lookup. Server name changes, NT mutations of a directory and links the runtime changes in the prefix MUST end what is remembered.
 **Verification**: Test
 
-Listed names include every name the host may fold to an ASCII one. Directories
-over 65536 names, or unreadable ones, keep host lookups. File writes and
-metadata changes leave listings intact. Lookups remember a drive by its link, so
-relinking the game drive for the next session ends them.
+Listed names include every name the host may fold to an ASCII one. Directories over 65536 names, or unreadable ones, keep host lookups. File writes and metadata changes leave listings intact. Lookups remember a drive by its link, so relinking the game drive for the next session ends them.
 
 ### WINE-SYS-16 Heap blocks shrink in place
 
@@ -231,6 +226,11 @@ relinking the game drive for the next session ends them.
 **Verification**: Test
 
 > Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
+### WINE-SYS-18 Static imports in double-byte code pages
+
+**Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
+**Verification**: Test
 
 ### NT-SOCK-1 Wine socket I/O
 
