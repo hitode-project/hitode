@@ -39,13 +39,15 @@ A dynamic media build needs the FFmpeg libraries next to the runner or on the li
 For an Android arm64 CLI build, run `python tools/dev.py build runner` with
 cargo-ndk, the `aarch64-linux-android` Rust target and `ANDROID_NDK_HOME`.
 The executable is `target/aarch64-linux-android/debug/adv-run` by default.
-This build skips FFmpeg, the APK and launcher assets. In an adb shell use
+This build skips the APK and launcher assets. Set `FFMPEG_DIR` to an Android
+FFmpeg prefix, as for the [Android launcher](#android-launcher), to play movies. In an adb shell use
 `--headless` with device paths for `--wine`, the executable and a writable
 per-run `--data-dir`.
 
 `python tools/dev.py build screen` builds the same runner as a library, with
 the small APK that gives it a window and a frame rate display. It also needs
-the Android SDK and JDK 21. It skips FFmpeg, Tauri, the frontend and Gradle.
+the Android SDK and JDK 21. It skips Tauri, the frontend and Gradle, and
+includes FFmpeg under the same condition.
 The build creates an Android debug signing key if one is missing. Run it
 with `up --runner`, described in
 [Development sessions](investigation.md#development-sessions).
@@ -279,7 +281,7 @@ python3 tools/macos/package.py
 - `build.py` downloads the FFmpeg source pinned in `tools/macos/ffmpeg.json`, checks its SHA-256 and builds only the listed demuxers, decoders and parsers. It writes `target/macos/adv-run` and `build.json`, with the log under `target/scratch/macos-package/`.
 - `package.py` writes `target/macos/ADV.app`, or another new folder under `target` given with `--output`. It checks the load commands and the build record, signs with Hardened Runtime and the `allow-jit` entitlement only, and adds licenses, source locations and checksums.
 - The default signature is ad hoc. For distribution, set `ADV_CODESIGN_IDENTITY` to a Developer ID and pass `--notary-profile` with a notarytool profile stored in the keychain. Keep both out of the repository.
-- To add a format, update `ffmpeg.json` and the decode tests together. Release builds never fall back to Homebrew libraries.
+- To add a format, update `ffmpeg.json` and the decode tests together, rebuild FFmpeg and build with `tools/dev.py`, which relinks a changed `FFMPEG_DIR`. Release builds never fall back to Homebrew libraries.
 - `python3 -m unittest discover -s tools/macos` tests the scripts without building FFmpeg.
 
 The runner inside the bundle takes the usual arguments:
