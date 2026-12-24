@@ -48,12 +48,13 @@ impl From<Stop> for Error {
 
 // Offsets checked against the pinned modules' DWARF.
 #[allow(non_upper_case_globals)]
-mod cp {
+pub(super) mod cp {
     pub const SIZE: u32 = 0x2c;
     pub const CodePage: u32 = 0;
     pub const UniDefaultChar: u32 = 6;
     pub const DBCSCodePage: u32 = 12;
     pub const MultiByteTable: u32 = 28;
+    pub const WideCharTable: u32 = 32;
     pub const DBCSOffsets: u32 = 40;
 }
 data_layout! {
