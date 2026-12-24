@@ -427,6 +427,11 @@ pub enum TextInput<'a> {
     Encoded(&'a [u8]),
     Unicode(&'a [u16]),
 }
+/// The characters of counted UTF-16, each unpaired surrogate as one of its own.
+pub fn characters(units: &[u16]) -> impl Iterator<Item = u32> + '_ {
+    char::decode_utf16(units.iter().copied())
+        .map(|character| character.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from))
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextExtent {
     pub width: i32,

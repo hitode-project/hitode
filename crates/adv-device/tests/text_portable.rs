@@ -643,7 +643,18 @@ fn em_cell_sizing_counted_encoding_and_font_width_use_one_selected_font() {
         .unwrap();
     assert_eq!(space_metrics.required_bytes, 20);
     assert_eq!(space_metrics.data, GlyphData::None);
-    assert!(text.extent(&font, TextInput::Unicode(&[0xd800])).is_err());
+    let default = text
+        .glyph(&font, glyph(Character::Unicode(0), GlyphFormat::Metrics))
+        .unwrap()
+        .metrics
+        .advance_x;
+    assert_eq!(
+        text.extent(&font, TextInput::Unicode(&[0xdc00, 32, 0xd800]))
+            .unwrap()
+            .width,
+        2 * i32::from(default) + 6,
+        "an unpaired surrogate is a character with the default glyph"
+    );
     font.encoding = Encoding::Japanese;
     assert!(
         text.extent(&font, TextInput::Encoded(&[0x82])).is_err(),

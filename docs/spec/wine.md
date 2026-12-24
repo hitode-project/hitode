@@ -308,7 +308,7 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
 When importing extended x86 context registers, reserved x87 control-word bits

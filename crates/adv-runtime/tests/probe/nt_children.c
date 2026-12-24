@@ -72,6 +72,7 @@ int main(void) {
     CloseHandle(sections[0]);CloseHandle(sections[1]);
     check("create_suspended",CreateProcessA(NULL,command,NULL,NULL,TRUE,CREATE_SUSPENDED,NULL,NULL,&startup,&child));
     CloseHandle(sections[2]);CloseHandle(sections[3]);
+    check("child_session",ProcessIdToSessionId(GetCurrentProcessId(),&old)&&ProcessIdToSessionId(child.dwProcessId,&code)&&code==old);
     context.ContextFlags=CONTEXT_INTEGER|CONTEXT_CONTROL;
     check("get_context",GetThreadContext(child.hThread,&context)&&context.Eax!=0);
     check("set_context",SetThreadContext(child.hThread,&context));

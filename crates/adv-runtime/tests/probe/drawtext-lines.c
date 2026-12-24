@@ -16,5 +16,14 @@ int main(void){
   put(front?DrawTextW(dc,w[n],-1,&r,flags):DrawTextA(dc,a[n],-1,&r,flags));GdiFlush();put(r.left);put(r.top);put(r.right);put(r.bottom);
   DWORD hash=2166136261u,changed=0;for(UINT p=0;p<96*64;p++){DWORD rgb=pixels[p]&0xffffff;hash=(hash^rgb)*16777619u;if(rgb!=0x00335577)changed++;}put(hash);put(changed);
  }
+ /* spec: WIN32-GDI-10 */
+ const WCHAR lone[]={0xdda5,'A',0xd840};SIZE all,first,letter,last;RECT box={0,0,96,64};INT ends[3];
+ if(!GetTextExtentPoint32W(dc,lone,3,&all)||!GetTextExtentPoint32W(dc,lone,1,&first)||!GetTextExtentPoint32W(dc,L"A",1,&letter)||!GetTextExtentPoint32W(dc,lone+2,1,&last))ExitProcess(3);
+ if(first.cx<=0||first.cx!=last.cx||all.cx!=first.cx+letter.cx+last.cx)ExitProcess(4);
+ if(!GetTextExtentExPointW(dc,lone,3,0,NULL,ends,&all)||ends[0]!=first.cx||ends[1]!=first.cx+letter.cx||ends[2]!=all.cx)ExitProcess(5);
+ if(!DrawTextW(dc,lone,3,&box,DT_SINGLELINE|DT_NOPREFIX|DT_CALCRECT)||box.right<letter.cx)ExitProcess(6);
+ for(UINT p=0;p<96*64;p++)pixels[p]=0;
+ if(!ExtTextOutW(dc,0,0,0,NULL,lone,3,NULL)||!GdiFlush())ExitProcess(7);
+ for(UINT p=0;p<96*64&&!pixels[p];p++)if(p==96*64-1)ExitProcess(8);
  SelectObject(dc,previous);DeleteObject(font);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);HANDLE file=CreateFileA("drawtext-lines.bin",GENERIC_WRITE,0,0,CREATE_ALWAYS,0,0);DWORD bytes;if(file==INVALID_HANDLE_VALUE||!WriteFile(file,values,used*4,&bytes,0)||bytes!=used*4)ExitProcess(2);CloseHandle(file);ExitProcess(0);
 }

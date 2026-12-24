@@ -21,7 +21,7 @@ impl Font {
         acp: u32,
     ) -> Result<Placement, TextError> {
         let (string, encoded) = match input {
-            TextInput::Unicode(units) => (String::from_utf16(units).map_err(font_error)?, false),
+            TextInput::Unicode(units) => (String::from_utf16_lossy(units), false),
             TextInput::Encoded(bytes) => {
                 let encoding = match self.request.encoding {
                     Encoding::Automatic | Encoding::Latin | Encoding::Oem => match acp {
@@ -74,11 +74,7 @@ impl Font {
         let mut glyphs = self.glyph_indices(&visual, 0)?;
         let mut advances = Vec::with_capacity(visual.len());
         for &code in &visual {
-            let (face, glyph) = if (0xd800..=0xdfff).contains(&code) {
-                self.default_glyph()?
-            } else {
-                self.resolve(u32::from(code))?
-            };
+            let (face, glyph) = self.resolve(u32::from(code))?;
             advances.push(self.advance(&face, glyph, Some(u32::from(code)))? as i32);
         }
         if flags & (0x10 | 0x20) != 0

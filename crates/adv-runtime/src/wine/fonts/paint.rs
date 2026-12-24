@@ -106,12 +106,9 @@ pub(super) fn render(
         codes.extend(units.iter().enumerate().map(|(i, &u)| (i, u32::from(u))));
     } else {
         let mut i = 0;
-        for scalar in char::decode_utf16(units.iter().copied()) {
-            let Ok(c) = scalar else {
-                return Outcome::Return(0);
-            };
-            codes.push((i, u32::from(c)));
-            i += c.len_utf16();
+        for code in adv_device::text::characters(units) {
+            codes.push((i, code));
+            i += if code > 0xffff { 2 } else { 1 };
         }
     }
     let escapement = request.baseline_angle.rem_euclid(3600);
