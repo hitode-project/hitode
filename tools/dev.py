@@ -105,14 +105,38 @@ def gate(android):
     return {'passed': ['dev_tests', *scope], 'skipped': skipped, 'logs': logs}
 
 
+def refresh_ffmpeg(tools, triple=None):
+    """Make Cargo link the FFmpeg of FFMPEG_DIR.
+
+    ffmpeg-sys-next bundles the static libraries into its rlib, and its build
+    script does not watch the prefix, so Cargo keeps an earlier FFmpeg.
+    """
+    libraries = Path(tools['FFMPEG_DIR']) / 'lib'
+    root = ROOT / tools.get('CARGO_TARGET_DIR', 'target') / (triple or '')
+    newest = max((path.stat().st_mtime for path in libraries.glob('*.a')), default=0)
+    for output in root.glob('debug/build/ffmpeg-sys-next/*/run/stdout'):
+        linked = [Path(line.split('native=', 1)[1]) for line in output.read_text(encoding='utf-8', errors='replace').splitlines()
+                  if line.startswith('cargo:rustc-link-search=native=')]
+        if libraries not in linked or output.stat().st_mtime < newest:
+            command = ['cargo', 'clean', '-p', 'ffmpeg-sys-next']
+            run(command + (['--target', triple] if triple else []), tools=tools, stage='clean_ffmpeg')
+            return
+
+
 def build_runner(target, screen=False):
     tools = dict(os.environ)
     command = ['cargo']
+    # Homebrew's prefix for Mac builds has no build record.
+    media = target == 'mac' or (Path(tools.get('FFMPEG_DIR', '')) / 'build.json').is_file()
     if target == 'android':
+        if media:
+            tools = env.cargo('android')
         paths, _ = env.android(tools)
         if not paths['ANDROID_NDK_HOME']:
             raise env.Missing(['set ANDROID_NDK_HOME to the Android NDK directory'])
         tools['ANDROID_NDK_HOME'] = paths['ANDROID_NDK_HOME']
+        if not media:
+            print('media  off: movies will not play; set FFMPEG_DIR to an Android FFmpeg prefix', file=sys.stderr)
         command += ['ndk', '-t', 'arm64-v8a', '--platform', env.android_api()]
     else:
         if not env.apple():
@@ -120,7 +144,8 @@ def build_runner(target, screen=False):
         tools = env.cargo('mac')
     tools.setdefault('CARGO_PROFILE_DEV_OPT_LEVEL', '2')
     command += ['build', '--locked', '-p', 'adv-run']
-    if target == 'mac':
+    if media:
+        refresh_ffmpeg(tools, 'aarch64-linux-android' if target == 'android' else None)
         command += ['--features', 'adv-shell/media']
     if screen:
         command += ['--example', 'adv_run_screen']
@@ -130,8 +155,8 @@ def build_runner(target, screen=False):
         root /= 'aarch64-linux-android'
     if screen:
         library = (ROOT / root / 'debug/examples/libadv_run_screen.so').resolve()
-        return {'binary': str(library), **screen_window(), 'log': log}
-    return {'binary': str((ROOT / root / 'debug/adv-run').resolve()), 'log': log}
+        return {'binary': str(library), **screen_window(), 'media': media, 'log': log}
+    return {'binary': str((ROOT / root / 'debug/adv-run').resolve()), 'media': media, 'log': log}
 
 
 def screen_window():
@@ -155,6 +180,7 @@ def launcher(command, target, serial=None):
     if target == 'mac' and not env.apple():
         raise env.Missing(['ui mac needs an Apple silicon Mac'])
     tools = env.cargo(target)
+    refresh_ffmpeg(tools, 'aarch64-linux-android' if target == 'android' else None)
     tools['ADV_WINE_DIST'] = str(env.wine_dist(tools))
     if target == 'mac':
         run([pnpm, 'tauri', 'dev'], cwd=LAUNCHER, tools=tools, interactive=True)

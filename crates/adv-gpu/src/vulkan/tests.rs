@@ -2751,3 +2751,31 @@ fn shader_copies_move_the_same_bytes_as_native_ones() {
         }
     }
 }
+
+#[test]
+fn mali_granularity_covers_the_largest_tile_of_its_architecture() {
+    let reported = |side| open::TileGranularity {
+        tile: (side, side),
+        render_area: (side, side),
+    };
+    // Device IDs from user reports.
+    for (name, device, side) in [
+        ("Mali-G72", 0x6221_0030, 16),
+        ("Mali-G57", 0x9093_0010, 16),
+        ("Mali-G610", 0xa867_0000, 32),
+        ("Mali-G720", 0xc870_0000, 64),
+        ("Mali-G925", 0xd830_0010, 64),
+    ] {
+        for driver in [1, 16, side] {
+            assert_eq!(
+                reported(driver).cover_mali_tile(ARM, device),
+                reported(side),
+                "{name} reporting {driver}"
+            );
+        }
+    }
+    assert_eq!(
+        reported(1).cover_mali_tile(QUALCOMM, 0xa867_0000),
+        reported(1)
+    );
+}

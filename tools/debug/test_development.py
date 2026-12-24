@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -161,7 +162,7 @@ class Development(unittest.TestCase):
         self.assertIn(str((self.run_dir / 'library.so').resolve()), strip.call_args.args[0])
         start = next(words[1] for words in calls if words[1].startswith('am start'))
         self.assertIn(f'{name}/.RunnerActivity', start)
-        self.assertIn(r"'/games/a\, b/Game.exe,--wine,/wine,--debug'", start)
+        self.assertIn(r"'/games/a\, b/Game.exe,--wine,/wine,--audio,--debug'", start)
         pushed = next(words for words in calls if words[0] == 'push')[2]
         self.assertIn(('shell', 'rm', '-f', pushed), calls)
         session = sessions.read(sessions.STATE / 'session.json')
@@ -181,6 +182,37 @@ class Development(unittest.TestCase):
         self.cli('use', 'android', '--exe', '/games/a/Game.exe', '--wine', '/wine')
         _, calls, _ = self.runner_up(installed=f'    versionName={sessions.screen_runner.version()}')
         self.assertNotIn('install', [words[0] for words in calls])
+
+    def test_changed_ffmpeg_is_linked_again(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(dev, 'run') as run:
+            root = Path(folder)
+            prefix, output = root / 'ffmpeg', root / 'triple/debug/build/ffmpeg-sys-next/1/run/stdout'
+            archive = prefix / 'lib/libavcodec.a'
+            archive.parent.mkdir(parents=True)
+            archive.touch()
+            tools = {'FFMPEG_DIR': str(prefix), 'CARGO_TARGET_DIR': str(root)}
+            dev.refresh_ffmpeg(tools, 'triple')
+            run.assert_not_called()
+            output.parent.mkdir(parents=True)
+            # The compiler probe may print in the system's code page.
+            output.write_bytes(b'\xa1\xa1\n' + f'cargo:rustc-link-search=native={archive.parent}\n'.encode())
+            os.utime(archive, (1, 1))
+            # Cleaning the development profile would leave this one stale.
+            release = root / 'triple/release/build/ffmpeg-sys-next/1/run/stdout'
+            release.parent.mkdir(parents=True)
+            release.write_text('cargo:rustc-link-search=native=/other/lib\n', encoding='utf-8')
+            dev.refresh_ffmpeg(tools, 'triple')
+            run.assert_not_called()
+            later = output.stat().st_mtime + 10
+            os.utime(archive, (later, later))
+            dev.refresh_ffmpeg(tools, 'triple')
+            self.assertEqual(run.call_args.args[0],
+                             ['cargo', 'clean', '-p', 'ffmpeg-sys-next', '--target', 'triple'])
+            run.reset_mock()
+            os.utime(archive, (1, 1))
+            output.write_text('cargo:rustc-link-search=native=/other/lib\n', encoding='utf-8')
+            dev.refresh_ffmpeg(tools, 'triple')
+            run.assert_called_once()
 
     def test_runner_needs_a_game_and_wine(self):
         self.cli('use', 'android', '--exe', '/games/a/Game.exe')

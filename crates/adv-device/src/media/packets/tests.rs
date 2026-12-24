@@ -144,6 +144,40 @@ fn asf_samples_round_trip_through_the_decoders() {
     assert!(samples >= RATE as usize * 9 / 10, "{samples}");
 }
 
+/// The authored clip `media_decode.rs` describes.
+#[test]
+fn lossless_audio_starts_at_its_first_packet() {
+    let demuxed = demux(include_bytes!("../../../tests/fixtures/lossless.wma").to_vec()).unwrap();
+    let stream = &demuxed.streams[0];
+    let mut decoder = PacketDecoder::open(&stream.format).unwrap();
+    // The second pass follows a drain, which forgets the held packet.
+    for _ in 0..2 {
+        let mut decoded = Vec::new();
+        for packet in &stream.packets {
+            decoded.extend(
+                decoder
+                    .decode(&packet.data, Some(packet.time_100ns))
+                    .unwrap(),
+            );
+        }
+        decoded.extend(decoder.drain().unwrap());
+        let mut position = 0u64;
+        for frame in decoded {
+            let Decoded::Audio(frame) = frame else {
+                panic!("video from an audio decoder")
+            };
+            let expected = position * 1_000_000 / 44_100;
+            assert!(
+                frame.pts_us.abs_diff(expected) <= 2_000,
+                "{} at sample {position}",
+                frame.pts_us
+            );
+            position += frame.samples.len() as u64 / 2;
+        }
+        assert_eq!(position, 88_200);
+    }
+}
+
 #[test]
 fn unknown_codecs_are_refused() {
     let format = CodecFormat::Video {

@@ -297,7 +297,7 @@ def start_screen_runner(config, library, run):
         adb(serial, 'shell', shlex.join(['run-as', name, 'cp', remote, 'files/' + stripped.name]), timeout=60)
     finally:
         adb(serial, 'shell', 'rm', '-f', remote, check=False)
-    words = [config['exe'], '--wine', config['wine'], '--debug']
+    words = [config['exe'], '--wine', config['wine'], '--audio', '--debug']
     adb(serial, 'shell', shlex.join(['am', 'start', '-W', '-n', f'{name}/.RunnerActivity', '--esa', 'arguments',
                                      ','.join(word.replace(',', '\\,') for word in words)]), timeout=60)
     pid = app_pid(serial, name=name)

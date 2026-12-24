@@ -24,6 +24,35 @@ impl AudioClock {
     }
 }
 
+/// FFmpeg's WMA Lossless decoder outputs the frames of a packet only when the
+/// next one arrives, stamped with the time of that next packet. Silence packs
+/// more than a second into one packet, so the sound would start that late.
+#[cfg(feature = "media")]
+#[derive(Default)]
+pub(crate) struct PacketDelay {
+    previous: Option<Option<i64>>,
+}
+
+#[cfg(feature = "media")]
+impl PacketDelay {
+    pub fn of(id: ffmpeg_next::codec::Id) -> Option<Self> {
+        (id == ffmpeg_next::codec::Id::WMALOSSLESS).then(Self::default)
+    }
+
+    /// Give `packet` the time of the frames that sending it outputs.
+    pub fn stamp(&mut self, packet: &mut ffmpeg_next::Packet) {
+        let time = packet.pts();
+        let time = self.previous.replace(time).unwrap_or(time);
+        packet.set_pts(time);
+        packet.set_dts(time);
+    }
+
+    /// Forget the held packet, as a decoder flush does.
+    pub fn reset(&mut self) {
+        self.previous = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

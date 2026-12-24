@@ -150,6 +150,7 @@ enum Kind {
         decoder: ff::decoder::Audio,
         converter: Option<software::resampling::Context>,
         clock: Option<super::audio_clock::AudioClock>,
+        delay: Option<super::audio_clock::PacketDelay>,
     },
 }
 
@@ -264,8 +265,15 @@ impl Decoder {
             CodecFormat::Audio { .. } => Kind::Audio {
                 decoder: decoder.audio()?,
                 converter: None,
-                clock: matches!(id, codec::Id::WMAV1 | codec::Id::WMAV2 | codec::Id::WMAPRO)
-                    .then(super::audio_clock::AudioClock::default),
+                clock: matches!(
+                    id,
+                    codec::Id::WMAV1
+                        | codec::Id::WMAV2
+                        | codec::Id::WMAPRO
+                        | codec::Id::WMALOSSLESS
+                )
+                .then(super::audio_clock::AudioClock::default),
+                delay: super::audio_clock::PacketDelay::of(id),
             },
         };
         #[cfg(not(feature = "gpu"))]
@@ -287,7 +295,12 @@ impl Decoder {
         packet.set_dts(None);
         let sent = match &mut self.kind {
             Kind::Video { decoder, .. } => decoder.send_packet(&packet),
-            Kind::Audio { decoder, .. } => decoder.send_packet(&packet),
+            Kind::Audio { decoder, delay, .. } => {
+                if let Some(delay) = delay {
+                    delay.stamp(&mut packet);
+                }
+                decoder.send_packet(&packet)
+            }
         };
         match sent {
             // A damaged sample is dropped, as a Windows decoder would.
@@ -314,8 +327,16 @@ impl Decoder {
     pub fn reset(&mut self) {
         match &mut self.kind {
             Kind::Video { decoder, .. } => decoder.flush(),
-            Kind::Audio { decoder, clock, .. } => {
+            Kind::Audio {
+                decoder,
+                clock,
+                delay,
+                ..
+            } => {
                 decoder.flush();
+                if let Some(delay) = delay {
+                    delay.reset();
+                }
                 if clock.is_some() {
                     *clock = Some(super::audio_clock::AudioClock::default());
                 }
@@ -374,7 +395,11 @@ impl Decoder {
                                         width,
                                         height,
                                         picture: None,
-                                        cpu: Some(super::CpuFrame { frame, color }),
+                                        cpu: Some(super::CpuFrame {
+                                            frame,
+                                            color,
+                                            rgb: None,
+                                        }),
                                     })
                                 };
                             result.map(|f| Some(Decoded::Video(f)))
@@ -386,6 +411,7 @@ impl Decoder {
                     decoder,
                     converter,
                     clock,
+                    ..
                 } => {
                     let mut decoded = frame::Audio::empty();
                     match decoder.receive_frame(&mut decoded) {
