@@ -6,6 +6,7 @@
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { textLang } from "../lib/text-lang";
 
   interface Props {
     thumb?: number;
@@ -38,7 +39,7 @@
             <Cover game={rec} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
             <span class="body">
               <span class="head">
-                <span class="title" lang="ja">{rec.title}</span>
+                <span class="title" lang={textLang(rec.title)}>{rec.title}</span>
                 <span class="v">{playTimeLabel(rec.playMinutes)}</span>
               </span>
               {#if rec.lastPlayed !== null}

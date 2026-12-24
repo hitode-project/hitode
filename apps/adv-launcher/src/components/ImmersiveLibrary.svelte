@@ -24,6 +24,7 @@
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game } from "../lib/types";
   import { motionMs, reduced } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import DetailCover from "./DetailCover.svelte";
   import GameActions from "./GameActions.svelte";
@@ -341,7 +342,7 @@
       <button class="title" onclick={inspect} aria-label={t("游戏详情")}>
         {#key game.id}
           <span class="words"
-            ><strong lang="ja" data-title={game.id}>{game.title}</strong>
+            ><strong lang={textLang(game.title)} data-title={game.id}>{game.title}</strong>
             <span>{bylineLabel(game.brand, game.year)}</span>
             <span>{lastPlayedLabel(game.lastPlayed, library.now)} · {playTimeLabel(game.playMinutes)}</span></span
           >
@@ -663,6 +664,12 @@
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
+  }
+  /* Chinese system fonts end at semibold; Japanese ones have the weight asked for. */
+  strong:lang(zh) {
+    -webkit-text-stroke: 0.018em currentColor;
+    paint-order: stroke fill;
+    letter-spacing: 0;
   }
   .copy :global(.game-actions.immersive) {
     display: flex;

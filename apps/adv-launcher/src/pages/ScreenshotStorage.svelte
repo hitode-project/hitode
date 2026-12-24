@@ -11,6 +11,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { storageSize } from "../lib/storage";
+  import { textLang } from "../lib/text-lang";
 
   /**
    * Settings › Storage › Screenshots (HOST-SES-14). Lists each game's
@@ -182,7 +183,7 @@
           <div class="row" animate:flip={{ duration: motionMs("medium") }} out:fade={{ duration: motionMs("fast") }}>
             <Cover {game} style="width: 44px; flex: none; border-radius: 5px" />
             <div class="info">
-              <strong lang="ja">{game.title}</strong>
+              <strong lang={textLang(game.title)}>{game.title}</strong>
               <span class="sub">{t("{0} 张", folder.count)}</span>
             </div>
             <span class="size">{storageSize(folder.bytes)}</span>

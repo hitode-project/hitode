@@ -3,6 +3,7 @@
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -16,7 +17,7 @@
   <div class="thumb"><Cover {game} style="width: 100%; border-radius: inherit" /></div>
   <div class="titles">
     <h1 id="{prefix}-title">{title}</h1>
-    <div id="{prefix}-game" class="name" lang="ja">{game.title}</div>
+    <div id="{prefix}-game" class="name" lang={textLang(game.title)}>{game.title}</div>
   </div>
   {#if !appearance.cardPanels}
     <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>

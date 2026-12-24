@@ -9,6 +9,7 @@
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
   import { segGlide } from "../lib/seg-glide";
+  import { textLang } from "../lib/text-lang";
 
   const scan = new ScanPick();
   void scan.begin();
@@ -61,7 +62,7 @@
               <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
               <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
               <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
-                <span lang="ja" class="ell" style="font-size: 14px">{g.name}</span>
+                <span lang={textLang(g.name)} class="ell" style="font-size: 14px">{g.name}</span>
                 <span class="mono ell" lang="ja">{g.path}</span>
               </span>
             </label>

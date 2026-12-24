@@ -28,6 +28,7 @@
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
@@ -189,7 +190,7 @@
           {@const gone = !!general.withdrawn[r.id]}
           <div class="row">
             <span class="t two">
-              <span lang="ja" class="ellipsis">{r.title}</span>
+              <span lang={textLang(r.title)} class="ellipsis">{r.title}</span>
               <span class="meta">{r.date} · {r.kind}</span>
             </span>
             <button

@@ -7,6 +7,7 @@
   import { prefs } from "../lib/prefs.svelte";
   import { PERF_ISSUES } from "../lib/report";
   import { ISSUE_LABELS, ReportForm, SITUATIONS } from "../lib/report-form.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -90,7 +91,7 @@
               <div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div>
             </div>
             <div class="names">
-              <span lang="ja" class="title">{game.title}</span>
+              <span lang={textLang(game.title)} class="title">{game.title}</span>
               <span class="mono build">{ctx.build}</span>
             </div>
           </div>

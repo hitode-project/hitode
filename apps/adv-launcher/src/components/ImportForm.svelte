@@ -2,6 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
   import ImportEncoding from "./ImportEncoding.svelte";
   import PhoneImportEncoding from "./PhoneImportEncoding.svelte";
   import ImportOption from "./ImportOption.svelte";
@@ -30,7 +31,7 @@
     {/if}
     <header>
       {#if !floating}
-        <h1 lang="ja">{pick.title.trim() || pick.inspection.title}</h1>
+        <h1 lang={textLang(pick.title.trim() || pick.inspection.title)}>{pick.title.trim() || pick.inspection.title}</h1>
       {:else if !phone}
         <h1>{t("添加游戏")}</h1>
       {/if}
@@ -55,7 +56,7 @@
         <fieldset>
           <legend class="lbl">{t("标题")}</legend>
           <label class="linkf">
-            <input type="text" lang="ja" aria-label={t("标题")} value={pick.title} oninput={(e) => pick.setTitle(e.currentTarget.value)} />
+            <input type="text" lang={textLang(pick.title)} aria-label={t("标题")} value={pick.title} oninput={(e) => pick.setTitle(e.currentTarget.value)} />
           </label>
         </fieldset>
       </div>

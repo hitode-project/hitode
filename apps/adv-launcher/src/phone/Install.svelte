@@ -8,6 +8,7 @@
   import PhoneImportSwitch from "../components/PhoneImportSwitch.svelte";
   import { InstallFlow } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId?: string | undefined } = $props();
   // svelte-ignore state_referenced_locally
@@ -74,7 +75,7 @@
       <PhoneImportEncoding choices={flow.encs} value={flow.enc} compact onpick={(v) => flow.pickEnc(v)} />
     {:else if flow.step === "完成"}
       <div>
-        <h1 lang="ja">{flow.title}</h1>
+        <h1 lang={textLang(flow.title)}>{flow.title}</h1>
         <div class="hint" style="margin-top: 6px">{t("安装程序已结束")}</div>
       </div>
       {#if flow.exes.length}

@@ -4,6 +4,7 @@
   import type { CardSize } from "../lib/card-size.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -54,8 +55,8 @@
   </Cover>
   {#if prefs.cardText !== "hidden"}
     <span class="names" style:text-align={prefs.cardText}>
-      <span class="ttl" lang="ja">{game.title}</span>
-      {#if game.brand}<span class="sub" lang="ja">{game.brand}</span>{/if}
+      <span class="ttl" lang={textLang(game.title)}>{game.title}</span>
+      {#if game.brand}<span class="sub" lang={textLang(game.brand)}>{game.brand}</span>{/if}
     </span>
   {/if}
 </button>

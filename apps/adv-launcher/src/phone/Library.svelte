@@ -36,6 +36,7 @@
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
@@ -304,8 +305,8 @@
       <div class="detail-grid" class:cover-wash={floating} class:theme-panel={floating}>
         <div class="hero">
           <DetailCover {game} ontint={(hue) => { tint = hue; }} />
-          <h2 lang="ja" data-title={game.id}>{game.title}</h2>
-          {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+          <h2 lang={textLang(game.title)} data-title={game.id}>{game.title}</h2>
+          {#if bylineLabel(game.brand, game.year)}<div class="byline" lang={textLang(game.brand)}>{bylineLabel(game.brand, game.year)}</div>{/if}
         </div>
 
         <div class="detail-col">

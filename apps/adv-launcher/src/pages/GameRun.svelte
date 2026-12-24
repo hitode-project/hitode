@@ -10,6 +10,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -299,7 +300,7 @@
               class:blur={hidden}
             ></span>
           </span>
-          <span lang="ja" class="ellipsis">{game.title}</span>
+          <span lang={textLang(game.title)} class="ellipsis">{game.title}</span>
         </div>
       </div>
       {@render content()}

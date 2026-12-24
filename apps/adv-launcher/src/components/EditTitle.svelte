@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
   import { dialogFocus } from "../lib/dialog-focus";
+  import { textLang } from "../lib/text-lang";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
@@ -68,7 +69,7 @@
         <label class="label">
           <span>{t("标题")}</span>
           <span class="field input-wrap">
-            <input bind:this={input} lang="ja" bind:value={title} disabled={saving} required />
+            <input bind:this={input} lang={textLang(title)} bind:value={title} disabled={saving} required />
           </span>
         </label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}

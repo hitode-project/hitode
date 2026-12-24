@@ -7,6 +7,7 @@
   import { device } from "../lib/device.svelte";
   import { InstallFlow } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId?: string | undefined } = $props();
   // svelte-ignore state_referenced_locally
@@ -94,7 +95,7 @@
             <span class="badge" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"></path></svg></span>
             <span style="font-size: 13px; color: var(--fg2)">{t("安装程序已结束")}</span>
           </div>
-          <h1 lang="ja">{flow.title}</h1>
+          <h1 lang={textLang(flow.title)}>{flow.title}</h1>
           <div class="mono" lang="ja" style="margin-top: 8px">{flow.target}</div>
         </header>
         {#if flow.exes.length}

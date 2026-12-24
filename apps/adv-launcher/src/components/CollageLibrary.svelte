@@ -42,6 +42,7 @@
   import { fadeOnFilter } from "../lib/reflow";
   import type { Game, LibraryFilter } from "../lib/types";
   import { motionMs, reduced } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import GameActions from "./GameActions.svelte";
   import Icon from "./Icon.svelte";
@@ -781,7 +782,7 @@
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
                 {#if captions}
-                  <span class="caption" class:left={prefs.cardText === "left"} lang="ja">{game.title}</span>
+                  <span class="caption" class:left={prefs.cardText === "left"} lang={textLang(game.title)}>{game.title}</span>
                 {/if}
                 {#if snow && draw}<span class="cap" style:background-image={draw.cap(game.id, p.w + layout.border * 2, 5)}
                   ></span>{/if}
@@ -829,7 +830,7 @@
         {#key game.id}
           <Cover {game} hero />
           <span class="info"
-            ><b lang="ja" data-title={game.id}>{game.title}</b>
+            ><b lang={textLang(game.title)} data-title={game.id}>{game.title}</b>
             <small>
               {#if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}

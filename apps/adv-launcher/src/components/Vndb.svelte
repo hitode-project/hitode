@@ -18,6 +18,7 @@
   import SettingsSeg from "./SettingsSeg.svelte";
   import type { Game } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
   const candidates = untrack(() => initial);
@@ -289,7 +290,7 @@
                 </span>
               {/if}
               <span class="info">
-                <strong class="vn-title" lang="ja">{vn.title}</strong>
+                <strong class="vn-title" lang={textLang(vn.title)}>{vn.title}</strong>
                 {#if vn.translated}
                   <span class="vn-orig">{vn.translated}</span>
                 {/if}
@@ -332,7 +333,7 @@
             </div>
           {/if}
           <div class="detail-head">
-            <h3 lang="ja">{selected.title}</h3>
+            <h3 lang={textLang(selected.title)}>{selected.title}</h3>
             <a class="ext-link mono" href={SOURCES[selected.source].page(selected.id)} target="_blank" rel="noreferrer">
               {SOURCES[selected.source].name} · {selected.id}
             </a>
@@ -349,7 +350,7 @@
             <label class="name-label">
               <span>{t("游戏库显示名称")}</span>
               <span class="field name-field">
-                <input lang="ja" bind:value={title} disabled={busy} />
+                <input lang={textLang(title)} bind:value={title} disabled={busy} />
               </span>
             </label>
             <button

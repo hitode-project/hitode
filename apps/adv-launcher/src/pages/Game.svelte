@@ -46,6 +46,7 @@
     keyProfiles,
     setGameKeyProfile,
   } from "../lib/key-layouts.svelte";
+  import { textLang } from "../lib/text-lang";
 
   /**
    * The in-game overlay. The native game view is under this transparent page;
@@ -843,7 +844,7 @@
         >
           <div class="head">
             <div class="title">
-              <h2 id="pz-title" lang="ja">{game?.title ?? t("游戏")}</h2>
+              <h2 id="pz-title" lang={textLang(game?.title ?? t("游戏"))}>{game?.title ?? t("游戏")}</h2>
               <div class="sub">{t("本次")} {sessionMinutes} {t("分钟")}</div>
             </div>
             {#if !phone && !floatingMenu}

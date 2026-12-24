@@ -16,6 +16,7 @@
     type PendingTransaction,
     type RecoveryAction,
   } from "../lib/saves.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let loading = $state(true);
   let busy = $state(false);
@@ -230,7 +231,7 @@
                 <Cover {game} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
               {/if}
               <div class="info">
-                <div class="title ellipsis" lang="ja">{game?.title ?? row.gameId}</div>
+                <div class="title ellipsis" lang={textLang(game?.title ?? row.gameId)}>{game?.title ?? row.gameId}</div>
                 <div class="sub tabular">
                   {t("{0} 个存档集 · {1} 份备份", row.setCount, row.backupCount)}{#if row.bytes > 0} · {storageSize(row.bytes)}{/if}
                 </div>
@@ -265,7 +266,7 @@
                 {/if}
                 <div class="info">
                   {#if record}
-                    <div class="title ellipsis" lang="ja">{record.title}</div>
+                    <div class="title ellipsis" lang={textLang(record.title)}>{record.title}</div>
                   {:else}
                     <div class="mono ellipsis">{orphan.gameId}</div>
                   {/if}

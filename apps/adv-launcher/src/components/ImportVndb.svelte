@@ -9,6 +9,7 @@
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import MetadataGuide from "./MetadataGuide.svelte";
@@ -122,7 +123,7 @@
           {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
-          <span class="name" lang="ja">{vn.title}</span>
+          <span class="name" lang={textLang(vn.title)}>{vn.title}</span>
           <span class="meta" lang="ja">{[SOURCES[vn.source].name, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
       </ImportOption>

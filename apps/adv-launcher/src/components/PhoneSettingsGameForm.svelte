@@ -27,6 +27,7 @@
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
   import type { Game } from "../lib/types";
+  import { textLang } from "../lib/text-lang";
 
   let { game }: { game: Game } = $props();
 
@@ -57,7 +58,7 @@
       {#if !floating}<h1>{t("此游戏的设置")}</h1>{/if}
       <div class="game">
         <Cover {game} style="width: {floating ? 52 : 20}px; flex: none; border-radius: {floating ? 12 : 3}px" />
-        <span lang="ja" class="ellipsis">{game.title}</span>
+        <span lang={textLang(game.title)} class="ellipsis">{game.title}</span>
       </div>
     </div>
 

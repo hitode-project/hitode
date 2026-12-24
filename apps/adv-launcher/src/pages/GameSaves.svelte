@@ -66,6 +66,7 @@
     type SaveProfileView,
     type SaveRevisionSummary,
   } from "../lib/saves.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -498,7 +499,7 @@
         {#if device.phone}
           <div class="phone-title">
             <h1>{t("存档")}</h1>
-            <div lang="ja" class="sub ellipsis">{game.title}</div>
+            <div lang={textLang(game.title)} class="sub ellipsis">{game.title}</div>
           </div>
         {/if}
 

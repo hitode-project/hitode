@@ -14,6 +14,7 @@
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
   import { pop, veil } from "../lib/transitions";
+  import { textLang } from "../lib/text-lang";
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
   const work = $derived(workKey(record));
@@ -107,9 +108,9 @@
           {/snippet}
         </Cover>
         <div class="titles">
-          <h3 lang="ja">{record.title}</h3>
+          <h3 lang={textLang(record.title)}>{record.title}</h3>
           {#if bylineLabel(record.brand, record.year)}
-            <div class="byline" lang="ja">{bylineLabel(record.brand, record.year)}</div>
+            <div class="byline" lang={textLang(record.brand)}>{bylineLabel(record.brand, record.year)}</div>
           {/if}
         </div>
       </div>

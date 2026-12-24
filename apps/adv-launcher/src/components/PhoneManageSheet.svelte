@@ -17,6 +17,7 @@
   import { nav, type Route } from "../lib/nav.svelte";
   import type { Game } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   // The phone "更多操作" sheet over the game detail page.
   interface Props {
@@ -164,7 +165,7 @@
         <div class="grab"></div>
       </div>
       {#if view === "menu"}
-        <div lang="ja" class="name">{game.title}</div>
+        <div lang={textLang(game.title)} class="name">{game.title}</div>
         <div role="menu" aria-label={t("更多操作")} class="items">
           {#if !inDetail}
             <button class="si" role="menuitem" onclick={() => go({ name: "game-settings", gameId: game.id })}>

@@ -135,6 +135,7 @@ body {
 :root[data-screen="game"], :root[data-screen="game"] body { background: transparent; }
 #app { height: 100%; }
 [lang="ja"] { font-family: var(--font-ja); }
+[lang^="zh-Han"] { font-family: var(--font-ui); }
 button, input, select, textarea { font: inherit; color: inherit; }
 input, textarea { user-select: text; -webkit-user-select: text; }
 

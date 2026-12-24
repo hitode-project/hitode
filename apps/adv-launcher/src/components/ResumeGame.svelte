@@ -7,6 +7,7 @@
   import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -51,7 +52,7 @@
     <button class="expand" onclick={() => onexpand(game)} aria-label={t("展开详情") + " · " + game.title}>
       <Cover {game} style="width: 44px; flex: none; border-radius: 16px" />
       <span class="summary">
-        <span class="ttl" lang="ja">{game.title}</span>
+        <span class="ttl" lang={textLang(game.title)}>{game.title}</span>
         <span class="sub">{(prefs.dimOfflineCards ? unavailable : undefined) ??
           lastPlayedLabel(game.lastPlayed, now) + " · " + playTimeLabel(game.playMinutes)}</span>
       </span>

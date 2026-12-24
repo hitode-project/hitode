@@ -4,6 +4,7 @@
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import type { RangeStats } from "../lib/stats";
+  import { textLang } from "../lib/text-lang";
 
   // The range's total play time, its comparison, and a note while tracking is off.
   let { data }: { data: RangeStats } = $props();
@@ -32,7 +33,7 @@
     <div class="leader">
       <h2>{t("游玩最多")}</h2>
       <Cover game={top.game} hero ontint={(hue) => { tint = hue; }} />
-      <strong lang="ja">{top.title}</strong>
+      <strong lang={textLang(top.title)}>{top.title}</strong>
       <span>{top.hours.toFixed(1)} {t("小时")}</span>
     </div>
   {/if}

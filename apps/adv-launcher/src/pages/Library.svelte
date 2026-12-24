@@ -40,6 +40,7 @@
   import type { Game, LibraryFilter } from "../lib/types";
   import { EASE, MOTION } from "../lib/motion";
   import { motionMs, reduced } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
@@ -456,8 +457,8 @@
             <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
             <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
               {#key game.id}
-                <h2 lang="ja" data-title={game.id}>{game.title}</h2>
-                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+                <h2 lang={textLang(game.title)} data-title={game.id}>{game.title}</h2>
+                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang={textLang(game.brand)}>{bylineLabel(game.brand, game.year)}</div>{/if}
               {/key}
 
               <GameActions {game}>
@@ -545,7 +546,7 @@
     <span class="undo-text">
       <span class="undo-msg">{t("已从游戏库移除")}</span>
       <span class="undo-sep" aria-hidden="true">·</span>
-      <span class="undo-title" lang="ja">{undoToast.title}</span>
+      <span class="undo-title" lang={textLang(undoToast.title)}>{undoToast.title}</span>
     </span>
     <button type="button" class="undo-btn" disabled={undoing} onclick={() => void undoRemoval()}>
       {t("撤销")}

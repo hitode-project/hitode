@@ -8,6 +8,7 @@
   import { dissolve } from "../lib/cover-flight";
   import { nav } from "../lib/nav.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -36,7 +37,7 @@
     <div class="center">
       {#if game}
         <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={blurred}></div></div>
-        <h1 lang="ja" data-title={game.id}>{game.title}</h1>
+        <h1 lang={textLang(game.title)} data-title={game.id}>{game.title}</h1>
 
         {#if flow.view === "prepare"}
           <div class="state fade">
