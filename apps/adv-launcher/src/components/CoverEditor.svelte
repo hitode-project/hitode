@@ -153,6 +153,7 @@
       case "wide":
         return choices.filter(
           (c) =>
+            (c.kind === "current" && slot === "immersive") ||
             c.kind === "banner" ||
             c.kind === "cg" ||
             c.kind === "screenshot" ||
@@ -385,6 +386,16 @@
   }
   async function save(item: Choice | null) {
     if (saving) return;
+    if (
+      game &&
+      item?.kind === "current" &&
+      box.w === 1 &&
+      box.h === 1 &&
+      (slot === "cover" ? !!game.customCover : !!game.immersiveCover)
+    ) {
+      onclose();
+      return;
+    }
     saving = true;
     error = "";
     try {
@@ -721,7 +732,7 @@
     <button
       class="primary"
       onclick={() => choice && save(choice)}
-      disabled={!ready || saving || hidden || !choice || (choice.kind === "current" && box.w === 1 && box.h === 1)}
+      disabled={!ready || saving || hidden || !choice}
       >{saving ? t("保存中…") : game ? (slot === "immersive" ? t("保存沉浸主图") : t("保存封面")) : t("使用此封面")}</button
     >
   </footer>
