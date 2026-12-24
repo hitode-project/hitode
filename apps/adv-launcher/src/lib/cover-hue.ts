@@ -1,3 +1,6 @@
+import { beamThumbnail } from "./beam-palette.ts";
+import type { Scheme } from "./cover-scheme.ts";
+import { slantPixels } from "./scene-field.ts";
 import { groundPixels, shown, SPOTS, type Ground, type Lab } from "./smooth-field.ts";
 
 // Exact 8-bit sRGB transfer curve, shared by all cover samples.
@@ -260,7 +263,8 @@ export function coverPalette(pixels: Uint8ClampedArray) {
 }
 
 const MAX_PALETTES = 48;
-const palettes = new Map<string, ReturnType<typeof coverPalette>>();
+type ImagePalette = ReturnType<typeof coverPalette> & { fine: Uint8ClampedArray | undefined };
+const palettes = new Map<string, ImagePalette>();
 export function imagePalette(image: HTMLImageElement, key = image.currentSrc || image.src) {
   const slot = cacheKey(key);
   const cached = palettes.get(slot);
@@ -271,7 +275,7 @@ export function imagePalette(image: HTMLImageElement, key = image.currentSrc || 
   }
   const pixels = sample(image);
   if (!pixels) return;
-  const palette = coverPalette(pixels);
+  const palette: ImagePalette = { ...coverPalette(pixels), fine: beamThumbnail(image) };
   if (palettes.size >= MAX_PALETTES) palettes.delete(palettes.keys().next().value!);
   palettes.set(slot, palette);
   return palette;
@@ -309,12 +313,23 @@ export function groundGradient({ from, to, spots }: Ground): string {
 
 /** The ground as a small picture that the page stretches; it is kept for the next visit. */
 export function groundSurface(ground: Ground): string {
-  const key = JSON.stringify(ground);
+  return kept(JSON.stringify(ground), (width, height) => groundPixels(ground, width, height)) ?? groundGradient(ground);
+}
+
+/** The ground under the sunbeams. `above`: the cover stands above the words, not beside them. */
+export function slantSurface(scheme: Scheme, above: boolean): string {
+  const { main, night } = scheme;
+  return kept(JSON.stringify([scheme, above]), (width, height) => slantPixels(scheme, above, width, height))
+    ?? `linear-gradient(to ${above ? "top" : "right"}, oklch(${night ? .2 : .965} .018 ${main.h.toFixed(1)}) 25%, oklch(${main.l.toFixed(3)} ${main.c.toFixed(3)} ${main.h.toFixed(1)}))`;
+}
+
+type Painter = (width: number, height: number) => Uint8ClampedArray;
+function kept(key: string, paint: Painter): string | null {
   let surface = surfaces.get(key);
   if (surface) surfaces.delete(key);
   else {
-    const painted = paintSurface(ground);
-    if (!painted) return groundGradient(ground);
+    const painted = paintSurface(paint);
+    if (!painted) return null;
     surface = painted;
     if (surfaces.size >= MAX_SURFACES) surfaces.delete(surfaces.keys().next().value!);
   }
@@ -322,7 +337,7 @@ export function groundSurface(ground: Ground): string {
   return surface;
 }
 
-function paintSurface(ground: Ground): string | null {
+function paintSurface(paint: Painter): string | null {
   if (typeof document === "undefined") return null;
   try {
     const { width, height } = SURFACE;
@@ -335,7 +350,7 @@ function paintSurface(ground: Ground): string | null {
       surfaceCanvas = canvas;
     }
     const image = surfaceCtx.createImageData(width, height);
-    image.data.set(groundPixels(ground, width, height));
+    image.data.set(paint(width, height));
     surfaceCtx.putImageData(image, 0, 0);
     const url = surfaceCanvas.toDataURL("image/png");
     return url.startsWith("data:image/png;base64,") ? `url("${url}") 0 0 / 100% 100% no-repeat` : null;

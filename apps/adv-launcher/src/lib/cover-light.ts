@@ -2,6 +2,7 @@
 // that the page stretches. It never reads a pixel of the cover, so it also
 // works where the web view denies access to those.
 
+import { rayPixels, type Ray } from "./scene-field.ts";
 import { glowPixels, resolveColors, type Glow, type Rgb } from "./smooth-field.ts";
 
 export interface Box { x: number; y: number; width: number; height: number }
@@ -69,6 +70,7 @@ export function coverBox(width: number, height: number, ratio: number, natural =
 /** The canvas reaches this far beyond the stage on each side, where its light runs out. */
 export const BLEED = .12;
 const COLUMNS = 200;
+const RAYS = [{ sigma: 7, share: .3 }, { sigma: 15, share: .45 }, { sigma: 30, share: .25 }];
 
 type Surface = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D };
 function surface(canvas: HTMLCanvasElement, width: number, height: number): Surface | null {
@@ -110,10 +112,12 @@ export interface Light {
   box: CoverBox;
   /** Nine colors, row by row, as `CoverPalette.glow` gives them. */
   colors: string[];
+  /** Under the sunbeams: eight by eight parts of the cover, each with its own strength. */
+  rays?: readonly Ray[] | undefined;
   image: HTMLImageElement | undefined;
 }
 
-export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, image }: Light): void {
+export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, rays, image }: Light): void {
   const scale = COLUMNS / (stage.width * (1 + 2 * BLEED));
   const rows = Math.round(stage.height * (1 + 2 * BLEED) * scale);
   const out = surface(canvas, COLUMNS, rows);
@@ -123,8 +127,13 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, colors, imag
 
   // Each ninth of the cover lights its own side.
   const grow = 5;
-  const tones = resolveColors(colors);
-  if (tones) shine(out, tones, { x: x - grow, y: y - grow, w: w + 2 * grow, h: h + 2 * grow, sigma: 10.5 });
+  const tones = rays ? null : resolveColors(colors);
+  if (rays) {
+    // Close by, the light has the color of the nearest part. Further out the parts run into each other.
+    const picture = out.ctx.createImageData(COLUMNS, rows);
+    picture.data.set(rayPixels(rays, { width: COLUMNS, height: rows, x: x - 8, y: y - 8, w: w + 16, h: h + 16, falloff: RAYS, gain: 2.6 }));
+    out.ctx.putImageData(picture, 0, 0);
+  } else if (tones) shine(out, tones, { x: x - grow, y: y - grow, w: w + 2 * grow, h: h + 2 * grow, sigma: 10.5 });
   if (!box.melts || !image?.naturalWidth) return;
 
   // Wide art goes on past its edges as its own mirror image, ever softer.

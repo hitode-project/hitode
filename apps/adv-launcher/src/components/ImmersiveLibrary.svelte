@@ -11,7 +11,8 @@
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
-  import { imagePalette, groundGradient, groundSurface, nightColor } from "../lib/cover-hue";
+  import { beamPalette } from "../lib/beam-palette";
+  import { imagePalette, groundGradient, groundSurface, nightColor, slantSurface } from "../lib/cover-hue";
   import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -67,12 +68,17 @@
     prevBackground = background;
   });
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
-  const hue = $derived(palette?.hue ?? "var(--hue)");
+  /** The beams read the cover in their own way; the other backgrounds go by the palette. */
+  const slant = $derived(background === "beam" && palette?.fine ? beamPalette(palette.fine) : undefined);
+  const tones = $derived(slant ?? palette);
+  const hue = $derived(tones?.hue ?? "var(--hue)");
   // The theme sets light or dark, the cover the colors.
   const dark = $derived(theme.dark);
+  const scheme = $derived(slant?.scheme(dark));
   const gradient = $derived.by(() => {
     if (!palette) return `linear-gradient(oklch(${dark ? 0.32 : 0.79} .09 ${hue}), oklch(${dark ? 0.24 : 0.92} .045 ${hue}))`;
     if (background === "solid") return groundGradient({ ...palette.ground(dark), spots: [] });
+    if (scheme) return slantSurface(scheme, large.current ? isUpright(width, height) : height > width && width <= 620);
     return groundSurface(palette.ground(dark));
   });
   const beams = [
@@ -155,8 +161,9 @@
   /** The game whose whole introduction is open. */
   let reading = $state("");
   const light = $derived<Light | null>(
-    large.current && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
-      ? { stage, box, colors: palette.glow(dark), image: painted.image }
+    // A card stands in the light of the slanted ground; only wide art goes over into its own.
+    large.current && (!slant || box.melts) && palette && painted.image && painted.id === game.id && stage.width && background !== "solid"
+      ? { stage, box, colors: palette.glow(dark), rays: slant?.glow(dark), image: painted.image }
       : null,
   );
   function shine(canvas: HTMLCanvasElement) {
@@ -276,10 +283,11 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:reading={reading === game.id}
+<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:slant={!!slant} class:deep={!!scheme?.deep} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
-  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={palette?.tint} style:--second-hue={palette?.second} style:--duration={washDuration + "ms"}>
+  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={tones?.tint} style:--second-hue={tones?.second}
+  style:--accent-fill={scheme?.accent?.fill} style:--on-accent={scheme?.accent?.ink} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
       <div class="wash" class:solid={background === "solid"} out:fade={{ duration: washDuration, easing: cubicInOut }}>
@@ -287,9 +295,9 @@
         {#if background === "beam"}
           <div
             class="beams"
-            class:reverse={palette?.fromLeft}
-            style:opacity={dark ? 0.17 : palette?.gray ? 0.62 : 0.46}
-            style:--beam={dark && palette && !palette.gray ? nightColor(0.8, 0.11, palette.hue) : undefined}
+            class:reverse={tones?.fromLeft}
+            style:opacity={dark ? 0.17 : tones?.gray ? 0.62 : 0.46}
+            style:--beam={!dark ? undefined : slant ? slant.beam : palette && !palette.gray ? nightColor(0.8, 0.11, palette.hue) : undefined}
           >
             {#each rays as ray, i}<i
                 style:left={ray[0] + "%"}
@@ -302,7 +310,7 @@
         {:else if background === "type"}
           <div class="type">{painted.title}　{painted.title}　{painted.title}　{painted.title}　</div>
         {/if}
-        {#if large.current && painted.image && background !== "solid"}
+        {#if large.current && (!slant || box.melts) && painted.image && background !== "solid"}
           <canvas class="light" {@attach shine} style:inset="{-BLEED * 100}%"
             style:--bleed="{BLEED / (1 + 2 * BLEED) * 100}%"></canvas>
         {/if}
@@ -407,6 +415,12 @@
     --float: #ffffff24;
     --float-hover: #ffffff3d;
     --float-ink: white;
+  }
+  .slant {
+    --fg3: oklch(0.37 calc(0.075 * var(--tint, 1)) var(--ink-hue));
+  }
+  .dark.slant {
+    --fg3: oklch(0.9 calc(0.04 * var(--tint, 1)) var(--ink-hue));
   }
   .sky,
   .wash,
@@ -605,6 +619,10 @@
     border-radius: clamp(9px, 1.6vh, 18px);
     box-shadow: 0 20px 36px -14px #10234670;
   }
+  .slant .art :global(.cv.hero) {
+    /* Black or blue would look dirty on a warm ground. */
+    box-shadow: 0 20px 36px -14px oklch(0.24 calc(0.06 * var(--tint, 1)) var(--ink-hue) / 0.42);
+  }
   button {
     font: inherit;
     background: none;
@@ -792,6 +810,19 @@
     border-radius: clamp(14px, 2.2vh, 26px);
     box-shadow: 0 30px 60px -22px #10234673;
   }
+  .slant.large:not(.melts) .art :global(.cv.hero) {
+    border-radius: clamp(8px, 1.4vh, 14px);
+    --lift: calc(0.08 * var(--tint, 1)) var(--ink-hue);
+    box-shadow:
+      0 1px 2px oklch(0.4 var(--lift) / 0.14),
+      0 8px 18px -6px oklch(0.4 var(--lift) / 0.16),
+      0 34px 60px -24px oklch(0.4 var(--lift) / 0.3);
+  }
+  .slant.dark.large:not(.melts) .art :global(.cv.hero) {
+    box-shadow:
+      0 2px 6px #00000040,
+      0 30px 60px -22px #00000080;
+  }
   /* Wide art has no edge: it goes over into the light. The mask is on the
      cover itself, so it stays on while the cover flies to the launch screen. */
   .melts .art :global(.cv.hero) {
@@ -882,6 +913,12 @@
     padding: 0 40px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
     background: none;
     mask-image: linear-gradient(to right, transparent, #000 calc(var(--edge) * .8), #000 calc(100% - 56px), transparent);
+  }
+  /* By day the ground of a dark cover ends nearly black, under the arrows too. */
+  .deep.large .prev,
+  .deep.large .next {
+    background: #fff3;
+    color: white;
   }
   .shelved .strip {
     width: max-content;
