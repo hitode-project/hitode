@@ -42,6 +42,25 @@
     ["cover", "封面"],
     ["immersive", "沉浸主图"],
   ];
+  const originNames: Record<string, string> = {
+    vndb: "VNDB",
+    getchu: "Getchu",
+    dlsite: "DLsite",
+    fanza: "FANZA",
+    dmm: "DMM",
+    steam: "Steam",
+    bangumi: "Bangumi",
+    ymgal: "YMGal",
+    nextmoe: "NextMoe",
+    ai_redraw: "AI",
+  };
+  function cgLabel(item: Choice): string {
+    if (item.origin) {
+      const key = item.origin.toLowerCase();
+      return `${originNames[key] ?? item.origin} CG`;
+    }
+    return item.screenshot ? "VNDB CG" : "CG";
+  }
 
   let {
     game,
@@ -643,7 +662,7 @@
               >{c.kind === "banner"
                 ? t("横幅")
                 : c.kind === "cg"
-                  ? "CG"
+                  ? cgLabel(c)
                   : c.kind === "screenshot"
                     ? t("游戏截图")
                     : c.release

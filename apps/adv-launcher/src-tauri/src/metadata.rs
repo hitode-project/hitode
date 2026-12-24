@@ -449,16 +449,37 @@ mod nextmoe {
         Ok(get(url, Source::Nextmoe)?.unwrap_or_default())
     }
 
-    fn subresource(id: &str, kind: &str) -> Result<Value, String> {
+    fn subresource_items(id: &str, kind: &str) -> Result<Vec<Value>, String> {
         if !digits(id) {
             return Err("Invalid NextMoe identifier".into());
         }
-        let mut url = Url::parse(&format!(
-            "https://api.nextmoe.dev/v2/catalog/works/{id}/{kind}"
-        ))
-        .unwrap();
-        url.query_pairs_mut().append_pair("nsfw", "true");
-        Ok(get(url, Source::Nextmoe)?.unwrap_or_default())
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..4 {
+            let mut url = Url::parse(&format!(
+                "https://api.nextmoe.dev/v2/catalog/works/{id}/{kind}"
+            ))
+            .unwrap();
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("nsfw", "true");
+                pairs.append_pair("limit", "100");
+                if let Some(c) = cursor.as_deref() {
+                    pairs.append_pair("cursor", c);
+                }
+            }
+            let page = get(url, Source::Nextmoe)?.unwrap_or_default();
+            let items: Vec<Value> = list(&page["items"]).cloned().collect();
+            if items.is_empty() {
+                break;
+            }
+            all.extend(items);
+            cursor = text(&page["next_cursor"]);
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub(super) fn sexual_score(value: &Value, nsfw_work: bool) -> f64 {
@@ -525,8 +546,8 @@ mod nextmoe {
                 },
             });
         }
-        if let Ok(shots) = subresource(id, "screenshots") {
-            for (index, item) in list(&shots["items"]).enumerate() {
+        if let Ok(shots) = subresource_items(id, "screenshots") {
+            for (index, item) in shots.iter().enumerate() {
                 let Some(url) = text(&item["url"]) else {
                     continue;
                 };
@@ -539,11 +560,14 @@ mod nextmoe {
                     .clone()
                     .or_else(|| text(&item["identity"]))
                     .unwrap_or_else(|| format!("shot-{index}"));
+                let origin = text(&item["source"]);
                 out.push(ArtworkOption {
                     id: item_id,
                     kind: "cg".into(),
-                    title: text(&item["caption"]).unwrap_or_else(|| "CG".into()),
-                    origin: text(&item["source"]),
+                    title: text(&item["caption"])
+                        .or_else(|| origin.clone())
+                        .unwrap_or_else(|| "CG".into()),
+                    origin,
                     hash: hash.or(thumbhash),
                     dims: dims(item),
                     image: Image {
@@ -554,8 +578,8 @@ mod nextmoe {
                 });
             }
         }
-        if let Ok(covers) = subresource(id, "covers") {
-            for (index, item) in list(&covers["items"]).enumerate() {
+        if let Ok(covers) = subresource_items(id, "covers") {
+            for (index, item) in covers.iter().enumerate() {
                 let kind = match item["cover_kind"].as_str() {
                     Some("pkgfront") => "pkgfront",
                     Some("dig") => "dig",
