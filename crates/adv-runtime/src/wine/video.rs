@@ -175,15 +175,13 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
                 // Video can supply the first frame before the top-level window paints.
                 let canvas_hwnd = adv_drv::user::input::presented_window(ext)
                     .unwrap_or_else(|| adv_drv::user::input::top_level(ext, hwnd));
-                let canvas_origin = adv_drv::user::client_geometry(ext, canvas_hwnd)?.0;
-                let canvas = adv_drv::user::window(ext, canvas_hwnd)?;
+                let (canvas_origin, canvas) = adv_drv::user::input::canvas(ext, canvas_hwnd)?;
                 let [left, top, right, bottom] = window.client;
-                let [x, y, r, b] = canvas.client;
                 Some(adv_dx::dshow::VideoWindowGeometry {
                     width: (right - left) as u32,
                     height: (bottom - top) as u32,
                     origin: (origin.0 - canvas_origin.0, origin.1 - canvas_origin.1),
-                    canvas: ((r - x) as u32, (b - y) as u32),
+                    canvas: (canvas.0 as u32, canvas.1 as u32),
                     visible,
                 })
             },

@@ -515,7 +515,7 @@ fn choose_base(ext: &Ext, include: Option<u32>) -> Option<u32> {
         .max_by_key(|&hwnd| {
             let window = window(ext, hwnd).unwrap();
             let disabled = window.style & WS_DISABLED != 0;
-            (disabled, area(window.client), Some(hwnd) == current)
+            (disabled, area(window.front_rect()), Some(hwnd) == current)
         })
 }
 
@@ -539,10 +539,10 @@ pub fn prepare_base(env: &mut Env<'_>, hwnd: u32) -> Result<(), String> {
     let base = super::input::top_level(env.ext, hwnd);
     if super::input::frame_window(env.ext)
         .is_none_or(|(old, _)| super::input::top_level(env.ext, old) != base)
-        && window(env.ext, base).is_some()
+        && let Some(window) = window(env.ext, base)
     {
         env.ext.get_or_default::<Surfaces>();
-        place_planes(env, base, None)?;
+        place_planes(env, base, window.front_rect(), None)?;
     }
     Ok(())
 }
@@ -601,8 +601,9 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         super::input::front_released(env.ext, front.source);
         base_front = None;
     }
+    let base_window = window(env.ext, base).ok_or("base window is unknown")?;
     if let Some(front) = base_front {
-        place_planes(env, base, drawn)?;
+        place_planes(env, base, base_window.front_rect(), drawn)?;
         let provider = *env.ext.get::<Provider>();
         let memory = (provider.memory)(env.cpu);
         if source != Some(front.source) {
@@ -643,7 +644,7 @@ pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Resu
         } else {
             None
         };
-        place_planes(env, base, drawn)?;
+        place_planes(env, base, base_window.client, drawn)?;
         let provider = *env.ext.get::<Provider>();
         let memory = (provider.memory)(env.cpu);
         let store = env.ext.get_mut::<SurfaceStore>();
@@ -774,10 +775,9 @@ fn attach(env: &mut Env<'_>, address: u32, dirty: [i32; 4]) -> Result<Option<(u3
 fn place_planes(
     env: &mut Env<'_>,
     base: u32,
+    [base_left, base_top, base_right, base_bottom]: [i32; 4],
     drawn: Option<(u32, [i32; 4])>,
 ) -> Result<(), String> {
-    let base_window = window(env.ext, base).ok_or("base window is unknown")?;
-    let [base_left, base_top, base_right, base_bottom] = base_window.client;
     let canvas = (
         (base_right - base_left).max(0) as u32,
         (base_bottom - base_top).max(0) as u32,

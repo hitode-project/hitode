@@ -86,6 +86,11 @@ pub struct Window {
     parent: u32,
     /// A top-level window's style.
     style: u32,
+    /// The display mode's size while the window's Direct3D 9 device is in
+    /// exclusive fullscreen.
+    exclusive: Option<(u32, u32)>,
+    /// The next size the guest gives the exclusive window is undone.
+    undo_size: bool,
     /// The guest context that owns the window.
     context: adv_machine::CtxId,
 }
@@ -304,10 +309,85 @@ impl Window {
         self.style & 0x2000_0000 != 0
     }
 
+    /// The rectangle a front's frames for this window cover, in the same
+    /// coordinates as `client`. Exclusive fullscreen scans out over the whole
+    /// screen, whatever size the guest gives the window (WINE-IN-1).
+    pub fn front_rect(self) -> [i32; 4] {
+        self.exclusive.map_or(self.client, |(width, height)| {
+            [0, 0, width as i32, height as i32]
+        })
+    }
+
+    /// The display mode's size while the window is in exclusive fullscreen.
+    pub fn exclusive(self) -> Option<(u32, u32)> {
+        self.exclusive
+    }
+
+    /// Whether the window is in exclusive fullscreen and fills the screen.
+    pub fn covers_screen(self) -> bool {
+        self.exclusive.is_some() && self.client == self.front_rect()
+    }
+
     /// The outer rectangle that gives this window the specified client area.
     pub fn outer_for_client(self, client: [i32; 4]) -> [i32; 4] {
         std::array::from_fn(|i| client[i] + (self.outer[i] - self.client[i]))
     }
+}
+
+/// Cover the screen with `hwnd` as a Direct3D 9 device enters exclusive
+/// fullscreen on it, in a display mode of `size`.
+pub fn enter_exclusive(
+    env: &mut Env<'_>,
+    hwnd: u32,
+    size: (u32, u32),
+    then: adv_machine::Continuation,
+) -> Outcome {
+    if let Some(window) = env.ext.get_or_default::<Windows>().0.get_mut(&hwnd) {
+        window.exclusive = Some(size);
+        window.undo_size = false;
+    }
+    let armed = move |env: &mut Env<'_>, resume| {
+        if let Some(window) = env.ext.get_or_default::<Windows>().0.get_mut(&hwnd) {
+            window.undo_size = window.exclusive.is_some();
+        }
+        then(env, resume)
+    };
+    // The first move applies a style the guest changed before, which can
+    // change the frame's size.
+    cover_screen(
+        env,
+        hwnd,
+        Box::new(move |env, _| cover_screen(env, hwnd, Box::new(armed))),
+    )
+}
+
+/// Record that no Direct3D 9 device is in exclusive fullscreen on `hwnd`.
+pub fn leave_exclusive(ext: &mut adv_machine::Ext, hwnd: u32) {
+    if let Some(window) = ext.get_or_default::<Windows>().0.get_mut(&hwnd) {
+        window.exclusive = None;
+        window.undo_size = false;
+    }
+}
+
+fn cover_screen(env: &mut Env<'_>, hwnd: u32, then: adv_machine::Continuation) -> Outcome {
+    match window(env.ext, hwnd) {
+        Some(window) if !window.covers_screen() => {
+            let rect = window.outer_for_client(window.front_rect());
+            set_window_rect(env, hwnd, rect, then)
+        }
+        _ => then(env, adv_machine::Resume::Returned(0)),
+    }
+}
+
+/// Direct3D 9 undoes the first size the guest gives its window in exclusive
+/// fullscreen, once the window's thread handles messages (WINE-IN-1).
+fn undo_guest_size(env: &mut Env<'_>, hwnd: u32, done: input::Done) -> Outcome {
+    let window = env.ext.get_mut::<Windows>().0.get_mut(&hwnd);
+    let Some(window) = window.filter(|window| window.undo_size && !window.minimized()) else {
+        return done(env);
+    };
+    window.undo_size = false;
+    cover_screen(env, hwnd, Box::new(move |env, _| done(env)))
 }
 
 fn set_window_pos(
@@ -664,12 +744,20 @@ fn position_changed(env: &mut Env<'_>) -> Outcome {
         && window.surface != surface
         && flags & SWP_NOREDRAW == 0;
     window.surface = surface;
+    let undo_size = window.undo_size && !window.covers_screen();
     if flags & SWP_SHOWWINDOW != 0 {
         window.visible = true;
     }
     if flags & SWP_HIDEWINDOW != 0 {
         window.visible = false;
         project::hidden(env.ext, hwnd);
+    }
+    if undo_size {
+        input::schedule(
+            env.ext,
+            hwnd,
+            Box::new(move |env, done| undo_guest_size(env, hwnd, done)),
+        );
     }
     let user32 = adv_nt::process::module_base(env.cpu, env.sys.peb, "user32.dll");
     let target = |name| user32.and_then(|base| adv_nt::process::module_export(env.cpu, base, name));

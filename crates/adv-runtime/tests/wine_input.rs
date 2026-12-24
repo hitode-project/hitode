@@ -151,10 +151,27 @@ fn run(probe: &str, gpu: bool) {
         expect_input(&mut session, &mut output, &mut text, event);
     }
     if gpu {
-        for mode in ["mode=fullscreen", "mode=windowed"] {
-            session.input(0x100, 0x7a, 0x00570001).unwrap();
-            session.input(0x101, 0x7a, 0xc0570001).unwrap();
+        for (vk, scan, mode) in [
+            (0x7a, 0x57, "mode=fullscreen"),
+            (0x78, 0x43, "mode=small"),
+            (0x78, 0x43, "mode=full"),
+            (0x7a, 0x57, "mode=windowed"),
+        ] {
+            session.input(0x100, vk, scan << 16 | 1).unwrap();
+            session.input(0x101, vk, 0xc000_0001 | scan << 16).unwrap();
             expect_frame(&mut session, &mut output, &mut text, mode);
+            // The window covers the screen again, past the size the probe gave
+            // it first; the size it gives next stays.
+            let (x, y) = match mode {
+                "mode=small" => (200, 150),
+                "mode=windowed" => (20, 30),
+                _ => (600, 450),
+            };
+            for (message, wparam) in [(0x200, 0), (0x201, 1), (0x202, 0)] {
+                let expected = format!("mouse={message:x} point={x},{y} data=0");
+                let event = (message, wparam, y << 16 | x, expected.as_str());
+                expect_input(&mut session, &mut output, &mut text, event);
+            }
             let start = text.len();
             for event in events[..3].iter().copied() {
                 expect_input(&mut session, &mut output, &mut text, event);
