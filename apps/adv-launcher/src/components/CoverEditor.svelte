@@ -35,7 +35,7 @@
   type ChoiceTab = "all" | "wide" | "cover" | "shots";
   const choiceTabs: readonly [ChoiceTab, string][] = [
     ["all", "全部"],
-    ["wide", "横图与 CG"],
+    ["wide", "横图与截图"],
     ["cover", "封面"],
     ["shots", "游戏截图"],
   ];
@@ -55,12 +55,12 @@
     nextmoe: "NextMoe",
     ai_redraw: "AI",
   };
-  function cgLabel(item: Choice): string {
+  function screenshotLabel(item: Choice): string {
     if (item.origin) {
       const key = item.origin.toLowerCase();
-      return `${originNames[key] ?? item.origin} CG`;
+      return `${originNames[key] ?? item.origin} ${t("截图")}`;
     }
-    return item.screenshot ? "VNDB CG" : "CG";
+    return item.screenshot ? `VNDB ${t("截图")}` : t("截图");
   }
 
   let {
@@ -690,7 +690,7 @@
               >{c.kind === "banner"
                 ? t("横幅")
                 : c.kind === "cg"
-                  ? cgLabel(c)
+                  ? screenshotLabel(c)
                   : c.kind === "screenshot"
                     ? t("游戏截图")
                     : c.release

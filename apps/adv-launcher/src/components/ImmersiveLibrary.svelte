@@ -17,7 +17,8 @@
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { locale, t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
-  import { gameIntro } from "../lib/metadata";
+  import { introChoice, setIntroChoice } from "../lib/intro-choice.svelte";
+  import { introductions } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { theme } from "../lib/theme.svelte";
@@ -175,7 +176,7 @@
       if (light) paintLight(canvas, light);
     });
   }
-  const intro = $derived(large.current ? gameIntro(game, locale(), prefs.sourceOrder) : null);
+  const intros = $derived(large.current ? introductions(game, locale(), prefs.sourceOrder) : []);
   let coverClick: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(coverClick));
   function clickCover(e: MouseEvent, target: Game) {
@@ -359,7 +360,7 @@
           >
         {/key}
       </button>
-      {#if intro}{#key game.id}<Introduction {intro} ontoggle={(open) => (reading = open ? game.id : "")} />{/key}{/if}
+      {#if intros.length}{#key game.id}<Introduction {intros} selected={introChoice(game.id)} onselect={(key) => setIntroChoice(game.id, key)} ontoggle={(open) => (reading = open ? game.id : "")} />{/key}{/if}
       <div bind:this={actions}>
         <GameActions {game} variant="immersive">
           <button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}>

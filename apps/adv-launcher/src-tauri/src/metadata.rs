@@ -570,7 +570,7 @@ mod nextmoe {
                     kind: "cg".into(),
                     title: text(&item["caption"])
                         .or_else(|| origin.clone())
-                        .unwrap_or_else(|| "CG".into()),
+                        .unwrap_or_else(|| "Screenshot".into()),
                     origin,
                     hash: hash.or_else(|| thumbhash.clone()),
                     thumbhash,

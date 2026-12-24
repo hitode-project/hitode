@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Novel, Work } from "./host";
-import { automaticSources, fromNovel, gameIntro, introductions, plainText, sourceOrder, workFacts, workKey } from "./metadata.ts";
+import { automaticSources, fromNovel, gameIntro, introKey, introductions, pickIntro, plainText, sourceOrder, workFacts, workKey } from "./metadata.ts";
 
 const novel = (id: string, description: string | null): Novel => ({
   id, title: "Hoshi no Minato", alttitle: "星の港", aliases: [], released: "2011-03-25", description, developers: [], image: null,
@@ -28,6 +28,10 @@ test("the introduction follows the launcher's language, then people before machi
   assert.equal(gameIntro({}, "zh"), null);
   assert.equal(introductions({ vndb, works: [nextmoe, bangumi] }, "zh").length, 5);
   assert.equal(gameIntro({ works: [bangumi] }, "zh")!.url, "https://bgm.tv/subject/41");
+  const all = introductions({ vndb, works: [nextmoe, bangumi] }, "zh");
+  assert.equal(pickIntro(all, introKey(all[2]!))?.text, all[2]!.text);
+  assert.equal(pickIntro(all, "vndb")?.source, "vndb");
+  assert.equal(pickIntro(all, "missing:xx")?.source, all[0]!.source);
 });
 
 test("the player's order decides between sources in the same language", () => {

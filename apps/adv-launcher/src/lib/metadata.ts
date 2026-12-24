@@ -180,7 +180,24 @@ export function introductions({ vndb, works = [] }: Linked, locale: string, save
     );
 }
 
+/** Stable identifier for one introduction entry across refreshes. */
+export function introKey(intro: Pick<Intro, "source" | "lang">): string {
+  return `${intro.source}:${intro.lang}`;
+}
+
+/** Picks the user's remembered introduction when still available, else the default first. */
+export function pickIntro(list: readonly Intro[], preferred?: string | null): Intro | null {
+  if (!list.length) return null;
+  if (preferred) {
+    const exact = list.find((intro) => introKey(intro) === preferred);
+    if (exact) return exact;
+    const bySource = list.find((intro) => intro.source === preferred);
+    if (bySource) return bySource;
+  }
+  return list[0] ?? null;
+}
+
 /** The introduction that suits the launcher's language best; null without one. */
-export function gameIntro(game: Linked, locale: string, saved?: readonly Source[] | null): Intro | null {
-  return introductions(game, locale, saved)[0] ?? null;
+export function gameIntro(game: Linked, locale: string, saved?: readonly Source[] | null, preferred?: string | null): Intro | null {
+  return pickIntro(introductions(game, locale, saved), preferred);
 }
