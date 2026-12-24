@@ -32,7 +32,7 @@
   {#if floating && top?.game}
     <div class="leader">
       <h2>{t("游玩最多")}</h2>
-      <Cover game={top.game} hero ontint={(hue) => { tint = hue; }} />
+      <Cover game={top.game} hero upscale ontint={(hue) => { tint = hue; }} />
       <strong lang={textLang(top.title)}>{top.title}</strong>
       <span>{top.hours.toFixed(1)} {t("小时")}</span>
     </div>

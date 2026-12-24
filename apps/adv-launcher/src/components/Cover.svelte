@@ -56,6 +56,12 @@
   import { untrack } from "svelte";
   import { fade } from "svelte/transition";
   import { coverHue, peekCoverHue } from "../lib/cover-hue";
+  import {
+    coverUpscaleMode,
+    knownCoverDimensions,
+    requestCoverUpscale,
+    resolvedCoverUrl,
+  } from "../lib/cover-upscale.svelte";
   import { library } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
@@ -67,6 +73,8 @@
     style?: string;
     measure?: (url: string, ratio: number) => void;
     hero?: boolean;
+    /** Allow on-demand 2x super-resolution when the cover is shown large. */
+    upscale?: boolean;
     lazy?: boolean;
     /** Unmount far-offscreen `<img>` elements to release decoded cover bitmaps. */
     windowed?: boolean;
@@ -77,7 +85,7 @@
 
   let {
     game, children, style = "", measure, ontint, onart,
-    hero = false, blend = false, lazy = false, windowed = false,
+    hero = false, upscale = false, blend = false, lazy = false, windowed = false,
   }: Props = $props();
 
   let host = $state<HTMLElement>();
@@ -117,6 +125,20 @@
 
   /** Adult covers stay blurred until revealed in the detail panel. */
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
+  const displayUrl = $derived(upscale && !hidden ? resolvedCoverUrl(game.id, game.coverUrl) : game.coverUrl);
+
+  // Re-evaluate when cover upscaling preferences or per-game overrides change while mounted.
+  $effect(() => {
+    if (!upscale || hidden || !inWindow) return;
+    const rawUrl = game.coverUrl;
+    const _mode = coverUpscaleMode(game.id);
+    const _filter = prefs.coverFilter;
+    const _global = prefs.filter;
+    const _threshold = prefs.coverUpscaleThreshold;
+    void [_mode, _filter, _global, _threshold];
+    const dims = knownCoverDimensions(rawUrl);
+    if (dims) requestCoverUpscale(game.id, rawUrl, dims[0], dims[1]);
+  });
 
   let deferredHue = $state.raw<{ url: string; value: number | undefined }>();
   let pendingHueImage: { url: string; image: HTMLImageElement } | undefined;
@@ -161,30 +183,33 @@
   });
 </script>
 
-{#snippet photo(url: string)}
+{#snippet photo(rawUrl: string, srcUrl: string)}
   <img
     {@attach develop}
-    loading={lazy ? "lazy" : "eager"} decoding="async" src={url} alt="" draggable="false"
+    loading={lazy ? "lazy" : "eager"} decoding="async" src={srcUrl} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
-      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || url !== game.coverUrl) return;
-      const aspect = img.naturalWidth / img.naturalHeight;
-      if (measure || hero) aspects.set(game, { url, ratio: aspect });
-      if (ontint || onart) {
-        loaded = { url, ratio: aspect, image: img };
-      } else if (hero || measure) {
-        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url, image: img };
-        loaded = { url, ratio: aspect };
+      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || rawUrl !== game.coverUrl) return;
+      if (upscale && !hidden && srcUrl === rawUrl) {
+        requestCoverUpscale(game.id, rawUrl, img.naturalWidth, img.naturalHeight);
       }
-      measure?.(url, aspect);
+      const aspect = img.naturalWidth / img.naturalHeight;
+      if (measure || hero) aspects.set(game, { url: rawUrl, ratio: aspect });
+      if (ontint || onart) {
+        loaded = { url: rawUrl, ratio: aspect, image: img };
+      } else if (hero || measure) {
+        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url: rawUrl, image: img };
+        loaded = { url: rawUrl, ratio: aspect };
+      }
+      measure?.(rawUrl, aspect);
     }}
     onerror={(event) => {
       if (event.currentTarget instanceof HTMLImageElement) event.currentTarget.hidden = true;
-      if (url !== game.coverUrl) return;
+      if (rawUrl !== game.coverUrl) return;
       if (blend || onart) loaded = undefined;
       pendingHueImage = undefined;
       onart?.(undefined);
-      measure?.(url, 0);
+      measure?.(rawUrl, 0);
     }}
   />
 {/snippet}
@@ -208,17 +233,18 @@
   >
     {#if game.coverUrl && inWindow}
       {@const url = game.coverUrl}
+      {@const shownUrl = displayUrl ?? url}
       {#if blend && !hidden}
         <!-- A new key even on A → B → A: resuming an outgoing image would
              skip its load event and leave B's dimensions on A. -->
         {@const frame = { url }}
         {#key frame}
           <div class="frame" out:fade={{ duration: 210 }}>
-            {@render photo(frame.url)}
+            {@render photo(frame.url, shownUrl)}
           </div>
         {/key}
       {:else}
-        {#key url}{@render photo(url)}{/key}
+        {#key url}{@render photo(url, shownUrl)}{/key}
       {/if}
     {/if}
   </div>

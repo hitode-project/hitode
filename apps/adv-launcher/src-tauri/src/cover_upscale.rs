@@ -1,0 +1,606 @@
+//! On-demand 2x super-resolution for low-resolution library covers.
+//!
+//! Original covers in `<app_data_dir>/covers/` stay untouched; upscaled copies
+//! are cached under `<app_data_dir>/covers/upscaled/<filter>/` and served via
+//! the `cover` protocol. A single background worker shares the display models
+//! and drops its GPU device after an idle timeout or while a game runs.
+
+use crate::covers;
+use crate::game_storage::Activity;
+use adv_display::plan::Upscaler;
+use adv_display::stages::upscale::StillUpscaler;
+use adv_gpu::queue::DeviceOptions;
+use std::collections::HashMap;
+use std::fs;
+use std::io::{self, Cursor};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, mpsc};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, State};
+
+/// Resolution thresholds below which automatic cover upscaling runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Threshold {
+    P720,
+    P1080,
+    P1440,
+    All,
+}
+
+const MIN_EDGE: u32 = 16;
+/// Safety ceiling on input longest edge (2x output stays <= 5120px).
+const MAX_INPUT_EDGE: u32 = 2560;
+const MAX_PENDING: usize = 16;
+const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+const JPEG_QUALITIES: &[u8] = &[92, 85, 78];
+
+pub(crate) fn parse_threshold(name: Option<&str>) -> Result<Threshold, String> {
+    match name.unwrap_or("1080p") {
+        "720p" => Ok(Threshold::P720),
+        "1080p" => Ok(Threshold::P1080),
+        "1440p" => Ok(Threshold::P1440),
+        "all" | "force" => Ok(Threshold::All),
+        other => Err(format!("unknown cover upscaling threshold: {other}")),
+    }
+}
+
+pub(crate) fn needs_upscale(width: u32, height: u32, threshold: Threshold) -> bool {
+    let short = width.min(height);
+    let long = width.max(height);
+    if short < MIN_EDGE || long > MAX_INPUT_EDGE {
+        return false;
+    }
+    match threshold {
+        Threshold::P720 => short < 720 && long < 1280,
+        Threshold::P1080 => short < 1080 && long < 1920,
+        Threshold::P1440 => short < 1440 && long < 2560,
+        Threshold::All => true,
+    }
+}
+
+fn parse_filter(name: &str) -> Result<(&'static str, Upscaler), String> {
+    match name {
+        "anime4k" => Ok(("anime4k", Upscaler::Anime4k)),
+        "cunny" => Ok(("cunny", Upscaler::Cunny)),
+        "artcnn" => Ok(("artcnn", Upscaler::Artcnn)),
+        "k7" => Ok(("k7", Upscaler::K7)),
+        _ => Err(format!("unknown cover upscaling filter: {name}")),
+    }
+}
+
+fn white(value: u8, alpha: u8) -> u8 {
+    (255 - ((255 - u32::from(value)) * u32::from(alpha) + 127) / 255) as u8
+}
+
+fn pixels_to_rgb8(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    channels: usize,
+) -> Result<Vec<u8>, String> {
+    if pixels.len() != width * height * channels {
+        return Err("Invalid cover image data".into());
+    }
+    if channels == 3 {
+        return Ok(pixels.to_vec());
+    }
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for px in pixels.chunks_exact(channels) {
+        match *px {
+            [g] => rgb.extend_from_slice(&[g, g, g]),
+            [g, a] => {
+                let c = white(g, a);
+                rgb.extend_from_slice(&[c, c, c]);
+            }
+            [r, g, b, a] => rgb.extend_from_slice(&[white(r, a), white(g, a), white(b, a)]),
+            _ => return Err("Unsupported cover pixel format".into()),
+        }
+    }
+    Ok(rgb)
+}
+
+fn decode_rgb8(
+    mime: &str,
+    bytes: &[u8],
+    threshold: Threshold,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    match mime {
+        "image/jpeg" => {
+            use jpeg_decoder::{CodingProcess, Decoder, PixelFormat};
+            let mut decoder = Decoder::new(bytes);
+            decoder.read_info().map_err(|e| e.to_string())?;
+            let info = decoder.info().ok_or("Invalid JPEG cover")?;
+            let (w, h) = (u32::from(info.width), u32::from(info.height));
+            if !needs_upscale(w, h, threshold) {
+                return Err("Cover does not require upscaling".into());
+            }
+            if !matches!(info.pixel_format, PixelFormat::RGB24 | PixelFormat::L8)
+                || info.coding_process == CodingProcess::Lossless
+            {
+                return Err("Unsupported JPEG cover format".into());
+            }
+            decoder.set_max_decoding_buffer_size(32 * 1024 * 1024);
+            let pixels = decoder.decode().map_err(|e| e.to_string())?;
+            let rgb = pixels_to_rgb8(
+                &pixels,
+                w as usize,
+                h as usize,
+                info.pixel_format.pixel_bytes(),
+            )?;
+            Ok((w, h, rgb))
+        }
+        "image/png" => {
+            let mut decoder = png::Decoder::new_with_limits(
+                Cursor::new(bytes),
+                png::Limits {
+                    bytes: 12 * 1024 * 1024,
+                },
+            );
+            decoder.set_ignore_iccp_chunk(true);
+            decoder.set_ignore_text_chunk(true);
+            decoder.set_transformations(png::Transformations::normalize_to_color8());
+            let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
+            let info = reader.info();
+            if info.animation_control.is_some() {
+                return Err("Animated PNG covers are not upscaled".into());
+            }
+            let (w, h) = (info.width, info.height);
+            if !needs_upscale(w, h, threshold) {
+                return Err("Cover does not require upscaling".into());
+            }
+            let channels = reader.output_color_type().0.samples();
+            let len = reader
+                .output_buffer_size()
+                .filter(|&n| n <= 32 * 1024 * 1024)
+                .ok_or("Cover exceeds decoder budget")?;
+            let mut pixels = vec![0u8; len];
+            let frame = reader.next_frame(&mut pixels).map_err(|e| e.to_string())?;
+            let rgb = pixels_to_rgb8(
+                &pixels[..frame.buffer_size()],
+                w as usize,
+                h as usize,
+                channels,
+            )?;
+            Ok((w, h, rgb))
+        }
+        "image/webp" => {
+            let mut decoder =
+                image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+            if decoder.is_animated() {
+                return Err("Animated WebP covers are not upscaled".into());
+            }
+            let (w, h) = decoder.dimensions();
+            if !needs_upscale(w, h, threshold) {
+                return Err("Cover does not require upscaling".into());
+            }
+            let channels = if decoder.has_alpha() { 4 } else { 3 };
+            let mut pixels = vec![0u8; (w as usize) * (h as usize) * channels];
+            decoder.read_image(&mut pixels).map_err(|e| e.to_string())?;
+            let rgb = pixels_to_rgb8(&pixels, w as usize, h as usize, channels)?;
+            Ok((w, h, rgb))
+        }
+        _ => Err("Unsupported cover format".into()),
+    }
+}
+
+fn encode_jpeg(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, String> {
+    let w = u16::try_from(width).map_err(|_| "Upscaled cover width overflow")?;
+    let h = u16::try_from(height).map_err(|_| "Upscaled cover height overflow")?;
+    for &quality in JPEG_QUALITIES {
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, quality)
+            .encode(rgb, w, h, jpeg_encoder::ColorType::Rgb)
+            .map_err(|e| e.to_string())?;
+        if out.len() <= covers::MAX_COVER_BYTES {
+            covers::validate("image/jpeg", &out)?;
+            return Ok(out);
+        }
+    }
+    Err("Upscaled cover exceeds size limit".into())
+}
+
+fn store_upscaled(
+    app_data_dir: &Path,
+    filter: &str,
+    cache_name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let Some(target) = covers::upscaled_path(app_data_dir, filter, cache_name) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid upscaled cover path",
+        ));
+    };
+    let dir = target
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing cache directory"))?;
+    fs::create_dir_all(dir)?;
+    #[cfg(target_os = "ios")]
+    if let Some(root) = dir.parent() {
+        crate::game_storage::exclude_from_backup(root);
+    }
+    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let tmp = dir.join(format!(
+        ".{cache_name}.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target));
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write
+}
+
+fn cached_url(app_data_dir: &Path, original_name: &str, filter: &str) -> Option<String> {
+    let cache_name = covers::upscaled_cache_name(original_name)?;
+    let path = covers::upscaled_path(app_data_dir, filter, &cache_name)?;
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.is_file() && meta.len() > 0 && meta.len() <= covers::MAX_COVER_BYTES as u64 {
+        covers::upscaled_url_for(filter, &cache_name)
+    } else {
+        None
+    }
+}
+
+fn process_one(
+    upscaler: &mut Option<StillUpscaler>,
+    app_data_dir: &Path,
+    original_name: &str,
+    filter_name: &str,
+    filter: Upscaler,
+    threshold: Threshold,
+) -> Result<Option<String>, String> {
+    let Some(cache_name) = covers::upscaled_cache_name(original_name) else {
+        return Ok(None);
+    };
+    let Some((mime, bytes)) = covers::read_for_protocol(app_data_dir, original_name) else {
+        return Ok(None);
+    };
+    let Ok(size) = imagesize::blob_size(&bytes) else {
+        return Ok(None);
+    };
+    let (Ok(w), Ok(h)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+        return Ok(None);
+    };
+    if !needs_upscale(w, h, threshold) {
+        return Ok(None);
+    }
+    if let Some(url) = cached_url(app_data_dir, original_name, filter_name) {
+        return Ok(Some(url));
+    }
+    let (w, h, rgb) = decode_rgb8(mime, &bytes, threshold)?;
+    if upscaler.is_none() {
+        *upscaler = Some(
+            StillUpscaler::open(&DeviceOptions::default())
+                .map_err(|e| format!("failed to open GPU for cover upscaling: {e}"))?,
+        );
+    }
+    let scaled = match upscaler.as_mut().unwrap().upscale_rgb8(filter, w, h, &rgb) {
+        Ok(pixels) => pixels,
+        Err(error) => {
+            *upscaler = None;
+            return Err(format!("cover upscaling failed: {error}"));
+        }
+    };
+    let encoded = encode_jpeg(w * 2, h * 2, &scaled)?;
+    store_upscaled(app_data_dir, filter_name, &cache_name, &encoded).map_err(|e| e.to_string())?;
+    Ok(covers::upscaled_url_for(filter_name, &cache_name))
+}
+
+type Key = (String, &'static str);
+type Reply = Result<Option<String>, String>;
+
+struct Waiters {
+    app_data_dir: PathBuf,
+    filter: Upscaler,
+    threshold: Threshold,
+    activity: Activity,
+    senders: Vec<mpsc::Sender<Reply>>,
+}
+
+struct WorkerState {
+    pending: Vec<Key>,
+    waiters: HashMap<Key, Waiters>,
+    running: bool,
+}
+
+struct Worker {
+    state: Mutex<WorkerState>,
+    wake: Condvar,
+}
+
+static WORKER: OnceLock<Worker> = OnceLock::new();
+
+fn worker() -> &'static Worker {
+    WORKER.get_or_init(|| Worker {
+        state: Mutex::new(WorkerState {
+            pending: Vec::new(),
+            waiters: HashMap::new(),
+            running: false,
+        }),
+        wake: Condvar::new(),
+    })
+}
+
+impl Worker {
+    fn enqueue(
+        &'static self,
+        app_data_dir: PathBuf,
+        original_name: String,
+        filter_name: &'static str,
+        filter: Upscaler,
+        threshold: Threshold,
+        activity: Activity,
+    ) -> mpsc::Receiver<Reply> {
+        let (tx, rx) = mpsc::channel();
+        let key = (original_name, filter_name);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = state.waiters.get_mut(&key) {
+            entry.threshold = widen(entry.threshold, threshold);
+            entry.senders.push(tx);
+            if let Some(pos) = state.pending.iter().position(|k| k == &key) {
+                let item = state.pending.remove(pos);
+                state.pending.push(item);
+            }
+            return rx;
+        }
+        while state.pending.len() >= MAX_PENDING {
+            let dropped = state.pending.remove(0);
+            if let Some(entry) = state.waiters.remove(&dropped) {
+                for sender in entry.senders {
+                    let _ = sender.send(Ok(None));
+                }
+            }
+        }
+        state.pending.push(key.clone());
+        state.waiters.insert(
+            key,
+            Waiters {
+                app_data_dir,
+                filter,
+                threshold,
+                activity,
+                senders: vec![tx],
+            },
+        );
+        if !state.running {
+            state.running = true;
+            std::thread::Builder::new()
+                .name("cover-upscale".into())
+                .spawn(move || self.run())
+                .expect("spawn cover-upscale worker");
+        } else {
+            self.wake.notify_one();
+        }
+        rx
+    }
+
+    fn run(&'static self) {
+        let mut upscaler: Option<StillUpscaler> = None;
+        loop {
+            let next = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.pending.is_empty() {
+                    let (guard, _) = self
+                        .wake
+                        .wait_timeout(state, IDLE_TIMEOUT)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                    if state.pending.is_empty() {
+                        state.running = false;
+                        return;
+                    }
+                }
+                let key = state.pending.pop().unwrap();
+                let entry = state.waiters.get(&key).unwrap();
+                (
+                    key,
+                    entry.app_data_dir.clone(),
+                    entry.filter,
+                    entry.threshold,
+                    entry.activity.clone(),
+                )
+            };
+            let (key, app_data_dir, filter, threshold, activity) = next;
+            let reply = if activity.is_busy() {
+                upscaler = None;
+                Ok(None)
+            } else {
+                process_one(
+                    &mut upscaler,
+                    &app_data_dir,
+                    &key.0,
+                    key.1,
+                    filter,
+                    threshold,
+                )
+            };
+            let senders = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state
+                    .waiters
+                    .remove(&key)
+                    .map(|e| e.senders)
+                    .unwrap_or_default()
+            };
+            for sender in senders {
+                let _ = sender.send(reply.clone());
+            }
+        }
+    }
+}
+
+fn widen(a: Threshold, b: Threshold) -> Threshold {
+    let rank = |t| match t {
+        Threshold::P720 => 0,
+        Threshold::P1080 => 1,
+        Threshold::P1440 => 2,
+        Threshold::All => 3,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
+#[tauri::command]
+pub(crate) async fn cover_upscale(
+    app: AppHandle,
+    activity: State<'_, Activity>,
+    cover: String,
+    filter: String,
+    threshold: Option<String>,
+) -> Result<Option<String>, String> {
+    let (filter_name, parsed_filter) = parse_filter(&filter)?;
+    let parsed_threshold = parse_threshold(threshold.as_deref())?;
+    let original_name = covers::normalize_stored(&cover);
+    if !covers::valid_name(&original_name) {
+        return Ok(None);
+    }
+    let app_data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let activity = activity.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let orig_path = covers::directory(&app_data_dir).join(&original_name);
+        let Ok(meta) = fs::symlink_metadata(&orig_path) else {
+            return Ok(None);
+        };
+        if !meta.is_file() || meta.len() > covers::MAX_COVER_BYTES as u64 {
+            return Ok(None);
+        }
+        let Ok(size) = imagesize::size(&orig_path) else {
+            return Ok(None);
+        };
+        let (Ok(w), Ok(h)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+            return Ok(None);
+        };
+        if !needs_upscale(w, h, parsed_threshold) {
+            return Ok(None);
+        }
+        if let Some(url) = cached_url(&app_data_dir, &original_name, filter_name) {
+            return Ok(Some(url));
+        }
+        if activity.is_busy() {
+            return Ok(None);
+        }
+        let rx = worker().enqueue(
+            app_data_dir,
+            original_name,
+            filter_name,
+            parsed_filter,
+            parsed_threshold,
+            activity,
+        );
+        rx.recv().unwrap_or(Ok(None))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hitode-cover-upscale-{}-{label}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn resolution_thresholds_check_both_edges() {
+        assert!(!needs_upscale(15, 20, Threshold::All));
+        assert!(!needs_upscale(3000, 1000, Threshold::All));
+
+        assert!(needs_upscale(800, 600, Threshold::P720));
+        assert!(!needs_upscale(1280, 720, Threshold::P720));
+
+        assert!(needs_upscale(400, 560, Threshold::P1080));
+        assert!(needs_upscale(1280, 720, Threshold::P1080));
+        assert!(needs_upscale(1600, 900, Threshold::P1080));
+        assert!(needs_upscale(1000, 1440, Threshold::P1080));
+        assert!(needs_upscale(1079, 1919, Threshold::P1080));
+        assert!(!needs_upscale(1920, 1080, Threshold::P1080));
+        assert!(!needs_upscale(1080, 1500, Threshold::P1080));
+        assert!(!needs_upscale(1920, 900, Threshold::P1080));
+
+        assert!(needs_upscale(1920, 1080, Threshold::P1440));
+        assert!(!needs_upscale(2560, 1440, Threshold::P1440));
+
+        assert!(needs_upscale(2560, 1440, Threshold::All));
+    }
+
+    #[test]
+    fn upscales_caches_and_serves_low_res_cover() {
+        let dir = temp_dir("cache");
+        let (w, h) = (32u32, 24u32);
+        let rgb: Vec<u8> = (0..(w * h) as usize)
+            .flat_map(|i| {
+                [
+                    (i % 256) as u8,
+                    ((i * 3) % 256) as u8,
+                    ((i * 7) % 256) as u8,
+                ]
+            })
+            .collect();
+        let mut src_jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut src_jpeg, 92)
+            .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .unwrap();
+        let name = covers::store(&dir, "v17", "image/jpeg", &src_jpeg).unwrap();
+        let mut upscaler = Some(
+            StillUpscaler::open(&DeviceOptions {
+                software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+                validation: !cfg!(target_os = "android"),
+                disable: adv_gpu::Modern::from_test_env(),
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let url = process_one(
+            &mut upscaler,
+            &dir,
+            &name,
+            "anime4k",
+            Upscaler::Anime4k,
+            Threshold::P1080,
+        )
+        .unwrap()
+        .expect("low-res cover should produce upscaled url");
+        assert!(url.contains("/upscaled/anime4k/"));
+
+        let req_path = url.split("localhost").nth(1).unwrap();
+        let (mime, bytes) = covers::read_for_protocol(&dir, req_path).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        let out_size = imagesize::blob_size(&bytes).unwrap();
+        assert_eq!(
+            (out_size.width, out_size.height),
+            (w as usize * 2, h as usize * 2)
+        );
+
+        // Second call hits cache without touching GPU.
+        let mut none = None;
+        let cached = process_one(
+            &mut none,
+            &dir,
+            &name,
+            "anime4k",
+            Upscaler::Anime4k,
+            Threshold::P1080,
+        )
+        .unwrap();
+        assert_eq!(cached.as_deref(), Some(url.as_str()));
+        assert!(none.is_none());
+
+        // Removing the original cover also deletes its upscaled cache.
+        covers::remove_if_unused(&dir, &name, &std::collections::HashSet::new());
+        assert!(covers::read_for_protocol(&dir, req_path).is_none());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

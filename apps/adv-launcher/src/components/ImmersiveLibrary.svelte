@@ -111,6 +111,10 @@
       if (ratios.size >= 128) ratios.delete(ratios.keys().next().value!);
       ratios.set(id, image.naturalWidth / image.naturalHeight);
     }
+    if (image && painted.id === id && palette) {
+      painted = { id, title: game.title, image };
+      return;
+    }
     const serial = ++request;
     let next = image && imagePalette(image);
     if (image && !next) {

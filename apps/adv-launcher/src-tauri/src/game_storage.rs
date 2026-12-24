@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 type Reply<T> = Result<T, String>;
 
 /// An import directory cannot be deleted or exported while a game can use it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Activity(Arc<AtomicBool>);
 
 pub(crate) struct Lease(Arc<AtomicBool>);
@@ -27,7 +27,6 @@ impl Activity {
         Ok(Lease(self.0.clone()))
     }
 
-    #[cfg(not(windows))]
     pub(crate) fn is_busy(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }

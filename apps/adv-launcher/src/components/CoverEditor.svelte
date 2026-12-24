@@ -2,7 +2,15 @@
   import { onMount, untrack } from "svelte";
   import { changeCover, versions, workCovers, type Choice, type CoverDraft } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
+  import { coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
+  import type { CoverUpscaleMode } from "../lib/cover-upscale-policy";
   import { workKey } from "../lib/metadata";
+
+  const upscaleModes: readonly [CoverUpscaleMode, string][] = [
+    ["auto", "自动"],
+    ["on", "超分"],
+    ["off", "不超分"],
+  ];
   import { prefs } from "../lib/prefs.svelte";
   import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
@@ -356,6 +364,22 @@
           >{t("重置")}</button
         >
       </div>
+      {#if game}
+        {@const upscaleMode = coverUpscaleMode(game.id)}
+        <div class="upscale-row">
+          <span>{t("封面超分辨率")}</span>
+          <div class="ratios" role="group" aria-label={t("封面超分辨率")}>
+            {#each upscaleModes as [value, label]}
+              <button
+                type="button"
+                disabled={saving}
+                aria-pressed={upscaleMode === value}
+                onclick={() => setCoverUpscaleMode(game.id, value)}>{t(label)}</button
+              >
+            {/each}
+          </div>
+        </div>
+      {/if}
     </section>
     <section class="options">
       <input
@@ -654,6 +678,21 @@
   .ratios button[aria-pressed="true"] {
     background: var(--accent-fill);
     color: var(--on-accent);
+  }
+  .upscale-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    font-size: 13px;
+  }
+  .upscale-row .ratios {
+    flex: 0 0 auto;
+    min-width: 174px;
+  }
+  .upscale-row .ratios button {
+    padding: 6px 10px;
+    white-space: nowrap;
   }
   label {
     font-size: 13px;

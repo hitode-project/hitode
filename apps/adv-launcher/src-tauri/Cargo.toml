@@ -23,6 +23,7 @@ sha2 = "0.10.9"
 
 [dependencies]
 adv-codepage.workspace = true
+adv-display = { path = "../../../crates/adv-display" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"

@@ -13,11 +13,13 @@
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
+  import UpscalingSelect from "./UpscalingSelect.svelte";
   import Vndb from "./Vndb.svelte";
   import Icon from "./Icon.svelte";
   import { segGlide } from "../lib/seg-glide";
 
   const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
+  const thresholds = [["720p", "720p"], ["1080p", "1080p"], ["1440p", "1440p"], ["all", "全部"]] as const;
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -143,6 +145,23 @@
       {#each qualities as [value, label]}
         <button class:on={prefs.coverQuality === value} aria-pressed={prefs.coverQuality === value} disabled={running}
           onclick={() => setPref("coverQuality", value)}>{t(label)}</button>
+      {/each}
+    </div>
+  </div>
+  <div class="quality">
+    <strong>{t("封面超分辨率")}</strong>
+    <UpscalingSelect
+      value={prefs.coverFilter}
+      inherit={prefs.filter}
+      onpick={(value) => setPref("coverFilter", value)}
+    />
+  </div>
+  <div class="quality">
+    <strong>{t("自动超分阈值")}</strong>
+    <div class="seg" role="group" aria-label={t("自动超分阈值")} {@attach segGlide}>
+      {#each thresholds as [value, label]}
+        <button class:on={prefs.coverUpscaleThreshold === value} aria-pressed={prefs.coverUpscaleThreshold === value}
+          onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
       {/each}
     </div>
   </div>

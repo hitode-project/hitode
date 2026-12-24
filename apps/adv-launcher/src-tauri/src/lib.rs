@@ -5,6 +5,7 @@
 pub mod android;
 #[cfg(any(target_os = "macos", test))]
 mod close;
+mod cover_upscale;
 mod covers;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
@@ -234,6 +235,7 @@ pub fn run() {
                 vndb::vndb_cover_source,
                 vndb::cover_set,
                 vndb::cover_current,
+                cover_upscale::cover_upscale,
                 vndb::vndb_refresh_cover,
                 metadata::metadata_search,
                 metadata::metadata_apply,
@@ -374,6 +376,7 @@ pub fn run() {
         vndb::vndb_cover_source,
         vndb::cover_set,
         vndb::cover_current,
+        cover_upscale::cover_upscale,
         vndb::vndb_refresh_cover,
         metadata::metadata_search,
         metadata::metadata_apply,
@@ -430,6 +433,7 @@ pub fn run() {
         vndb::vndb_cover_source,
         vndb::cover_set,
         vndb::cover_current,
+        cover_upscale::cover_upscale,
         vndb::vndb_refresh_cover,
         metadata::metadata_search,
         metadata::metadata_apply,
@@ -579,6 +583,7 @@ pub fn run() {
         vndb::vndb_cover_source,
         vndb::cover_set,
         vndb::cover_current,
+        cover_upscale::cover_upscale,
         vndb::vndb_refresh_cover,
         metadata::metadata_search,
         metadata::metadata_apply,
@@ -742,6 +747,7 @@ pub fn run() {
         vndb::vndb_cover_source,
         vndb::cover_set,
         vndb::cover_current,
+        cover_upscale::cover_upscale,
         vndb::vndb_refresh_cover,
         metadata::metadata_search,
         metadata::metadata_apply,

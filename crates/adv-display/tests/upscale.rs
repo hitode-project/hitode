@@ -1,6 +1,6 @@
 use adv_display::Rect;
 use adv_display::plan::Upscaler;
-use adv_display::stages::upscale::{Check, Input, Model, Upscaling, model, models};
+use adv_display::stages::upscale::{Check, Input, Model, StillUpscaler, Upscaling, model, models};
 use adv_gpu::encode::{BufferCopy, ImageCopy};
 use adv_gpu::queue::DeviceOptions;
 use adv_gpu::resource::{BufferDesc, BufferUsage, Dimension, ImageDesc, Memory, Usage};
@@ -765,5 +765,110 @@ fn constant_inputs_have_one_exact_two_by_two_output_pattern() {
                 assert_eq!(mismatches, 0, "{choice:?} half={half} colour={colour:?}");
             }
         }
+    }
+}
+
+#[test]
+fn still_upscaler_matches_display_upscaling() {
+    let mut gpu = gpu();
+    let mut still = StillUpscaler::open(&DeviceOptions {
+        software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+        validation: !cfg!(target_os = "android"),
+        disable: adv_gpu::Modern::from_test_env(),
+        ..Default::default()
+    })
+    .unwrap();
+    let (w, h) = (67u32, 43u32);
+    let mut seed = 0x1357_9bdfu32;
+    let rgb: Vec<u8> = (0..(w * h * 3) as usize)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            ((seed >> 16) & 0xff) as u8
+        })
+        .collect();
+    // Use channel levels that are exact multiples of 1/255 = 1/256 only at 0 and 255,
+    // or compare against `Upscaling` fed the exact same u8/255 values via `half_u8`.
+    let pixels_u8_f16: Vec<u8> = rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|c| {
+            let f = |v: u8| -> [u8; 2] {
+                if v == 0 {
+                    return [0, 0];
+                }
+                if v == 255 {
+                    return 0x3c00u16.to_le_bytes();
+                }
+                let bits = (f32::from(v) / 255.0).to_bits();
+                let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                let mantissa = bits & 0x7f_ffff;
+                let mut h = ((exp as u32) << 10) | (mantissa >> 13);
+                let rem = mantissa & 0x1fff;
+                if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+                    h += 1;
+                }
+                (h as u16).to_le_bytes()
+            };
+            [f(c[0]), f(c[1]), f(c[2]), [0x00, 0x3c]]
+        })
+        .flatten()
+        .collect();
+    let upload = gpu.buffer(
+        pixels_u8_f16.len() as u64,
+        BufferUsage::COPY_SRC,
+        Memory::Upload,
+    );
+    let mapped = unsafe { upload.mapped().unwrap().as_mut() };
+    mapped[..pixels_u8_f16.len()].copy_from_slice(&pixels_u8_f16);
+    for choice in CHOICES {
+        let half = gpu.precision(choice);
+        let scaler = gpu.scaler(model(&gpu.device, choice, half), (w, h), half);
+        let input = scaler.upscaling.input();
+        let mut encoder = gpu.queue.encoder("still parity ref");
+        encoder.copy_buffer_to_image(
+            BufferCopy {
+                buffer: &upload,
+                offset: 0,
+                row_pitch: 0,
+                rows: 0,
+            },
+            ImageCopy {
+                image: input,
+                mip: 0,
+                layer: 0,
+                origin: (0, 0, 0),
+            },
+            input.desc().size,
+        );
+        scaler
+            .upscaling
+            .encode((&mut encoder, &mut gpu.ring), None, Input::Exact, None)
+            .unwrap();
+        let token = gpu.queue.submit(encoder).unwrap();
+        assert!(gpu.queue.wait(token, Duration::from_secs(60)).unwrap());
+        let reference: Vec<u8> = gpu
+            .read(scaler.upscaling.output())
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|px| &px[..3])
+            .copied()
+            .collect();
+        let actual = still.upscale_rgb8(choice, w, h, &rgb).unwrap();
+        assert_eq!(actual.len(), (w * 2 * h * 2 * 3) as usize);
+        let max_delta = reference
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert_eq!(
+            max_delta, 0,
+            "still upscaler diverged for {choice:?}: max_delta={max_delta}"
+        );
     }
 }

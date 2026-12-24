@@ -11,6 +11,7 @@ export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
+export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
@@ -47,6 +48,8 @@ export interface Prefs {
   /** Whether the user has answered the guide about all sources. */
   sourcesAsked: boolean;
   coverQuality: "high" | "medium" | "low";
+  coverFilter: Filter | "inherit";
+  coverUpscaleThreshold: CoverThreshold;
   /** Whether the user has chosen automatic or manual VNDB lookup. */
   vndbAsked: boolean;
   trackPlayTime: boolean;
@@ -104,6 +107,8 @@ const defaults: Prefs = {
   sourceOrder: null,
   sourcesAsked: false,
   coverQuality: "high",
+  coverFilter: "inherit",
+  coverUpscaleThreshold: "1080p",
   vndbAsked: false,
   trackPlayTime: true,
   autoCheckUpdates: true,
@@ -137,6 +142,12 @@ function load(): Prefs {
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
+      if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7"].includes(values.coverFilter)) {
+        values.coverFilter = defaults.coverFilter;
+      }
+      if (!["720p", "1080p", "1440p", "all"].includes(values.coverUpscaleThreshold)) {
+        values.coverUpscaleThreshold = defaults.coverUpscaleThreshold;
+      }
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;
       else values.stickerScale = snapCollageScale(values.stickerScale);

@@ -33,18 +33,20 @@ static SHADERS: &[(&str, Option<Compiled>, Option<Compiled>)] =
 
 use crate::Rect;
 use crate::plan::Upscaler;
-use adv_gpu::encode::{Bind, ComputePassDesc};
+use adv_gpu::encode::{Bind, BufferCopy, ComputePassDesc, ImageCopy};
 use adv_gpu::pipeline::{ComputePipelineDesc, PipelineCache};
+use adv_gpu::queue::DeviceOptions;
 use adv_gpu::resource::{
     Address, BorderColor, BufferDesc, BufferUsage, Dimension, Filter, ImageDesc, Memory,
     SamplerDesc, Usage,
 };
 use adv_gpu::shader::{ShaderDesc, Source, Stage};
 use adv_gpu::{
-    Buffer, ComputePipeline, Device, Encoder, Extent, Features, Format, Image, Region, Ring,
+    Buffer, ComputePipeline, Device, Encoder, Extent, Features, Format, Image, Queue, Region, Ring,
     Sampler,
 };
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 /// Workgroups per dispatch, below the portable 65535 per dimension. Larger
 /// lists split into dispatches over aligned slices.
@@ -1273,6 +1275,333 @@ impl Check {
         let bytes = unsafe { self.readback.mapped().expect("readback memory").as_ref() };
         let (half, single) = bytes[..2 * Self::BYTES as usize].split_at(Self::BYTES as usize);
         half.iter().zip(single).all(|(a, b)| a.abs_diff(*b) <= 8)
+    }
+}
+
+/// Converts an 8-bit normalized channel `v / 255.0` to IEEE-754 binary16 bytes.
+fn u8_to_f16(v: u8) -> [u8; 2] {
+    if v == 0 {
+        return [0, 0];
+    }
+    if v == 255 {
+        return 0x3c00u16.to_le_bytes();
+    }
+    let bits = (f32::from(v) / 255.0).to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x7f_ffff;
+    let mut half = ((exp as u32) << 10) | (mantissa >> 13);
+    let rem = mantissa & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (half & 1) != 0) {
+        half += 1;
+    }
+    (half as u16).to_le_bytes()
+}
+
+struct CompiledModel {
+    model: Model,
+    pipelines: Vec<ComputePipeline>,
+}
+
+/// One-shot 2x image upscaler sharing the precompiled display models without
+/// allocating frame-to-frame temporal or motion bookkeeping buffers.
+pub struct StillUpscaler {
+    device: Device,
+    queue: Queue,
+    nearest: Sampler,
+    linear: Sampler,
+    compiled: [Option<CompiledModel>; 4],
+}
+
+impl StillUpscaler {
+    /// Opens a standalone GPU device and queue for still-image upscaling.
+    pub fn open(options: &DeviceOptions) -> adv_gpu::Result<Self> {
+        let (device, queue) = Device::open(options)?;
+        Self::new(device, queue)
+    }
+
+    /// Creates a still-image upscaler over an existing device and queue.
+    pub fn new(device: Device, queue: Queue) -> adv_gpu::Result<Self> {
+        let sampler = |filter| {
+            device.sampler(&SamplerDesc {
+                min: filter,
+                mag: filter,
+                mip: Filter::Nearest,
+                address: [Address::Clamp; 3],
+                border: BorderColor::TransparentBlack,
+                lod_bias: 0,
+                lod_min: 0,
+                lod_max: 0,
+                anisotropy: 1,
+                compare: None,
+            })
+        };
+        Ok(Self {
+            nearest: sampler(Filter::Nearest)?,
+            linear: sampler(Filter::Linear)?,
+            device,
+            queue,
+            compiled: [const { None }; 4],
+        })
+    }
+
+    fn precision(&mut self, choice: Upscaler) -> adv_gpu::Result<bool> {
+        if !self.device.caps().features.contains(Features::SHADER_F16) {
+            return Ok(false);
+        }
+        let Some(check) = Check::new(&self.device, model(&self.device, choice, true))? else {
+            return Ok(true);
+        };
+        let mut ring = self.device.ring(1 << 18)?;
+        let mut encoder = self.queue.encoder("still upscale check");
+        check.encode(&mut encoder, &mut ring)?;
+        let token = self.queue.submit(encoder)?;
+        if !self.queue.wait(token, Duration::from_secs(60))? {
+            return Err(adv_gpu::Error::DeviceLost(
+                "still upscale precision check timed out".into(),
+            ));
+        }
+        // SAFETY: `queue.wait` returned true, so the readback has completed.
+        Ok(unsafe { check.agrees() })
+    }
+
+    fn ensure_model(&mut self, choice: Upscaler) -> adv_gpu::Result<()> {
+        let slot = index(choice);
+        if self.compiled[slot].is_some() {
+            return Ok(());
+        }
+        let half = self.precision(choice)?;
+        let selected = model(&self.device, choice, half);
+        let pipelines = selected
+            .passes
+            .iter()
+            .map(|pass| pipeline(&self.device, &selected, pass, half, None))
+            .collect::<adv_gpu::Result<Vec<_>>>()?;
+        self.compiled[slot] = Some(CompiledModel {
+            model: selected,
+            pipelines,
+        });
+        Ok(())
+    }
+
+    /// Runs `choice` once on packed RGB8 pixels of size `width` × `height`,
+    /// returning packed RGB8 pixels of size `(width * 2)` × `(height * 2)`.
+    pub fn upscale_rgb8(
+        &mut self,
+        choice: Upscaler,
+        width: u32,
+        height: u32,
+        rgb: &[u8],
+    ) -> adv_gpu::Result<Vec<u8>> {
+        if choice == Upscaler::Off {
+            return Err(adv_gpu::Error::Invalid(
+                "still upscaling requires an active filter".into(),
+            ));
+        }
+        let max = self.device.caps().limits.max_image_2d;
+        if width == 0 || height == 0 || width > max / 2 || height > max / 2 {
+            return Err(adv_gpu::Error::Invalid(
+                "upscaled image exceeds the device image limit".into(),
+            ));
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| adv_gpu::Error::Invalid("image dimensions overflow".into()))?;
+        if rgb.len() != expected {
+            return Err(adv_gpu::Error::Invalid("RGB8 byte length mismatch".into()));
+        }
+        self.ensure_model(choice)?;
+        let compiled = self.compiled[index(choice)].as_ref().unwrap();
+        let image = |size: (u32, u32), format, usage, label| {
+            self.device.create_image(&ImageDesc {
+                dimension: Dimension::D2,
+                size: Extent {
+                    width: size.0,
+                    height: size.1,
+                    depth_or_layers: 1,
+                },
+                format,
+                mips: 1,
+                samples: 1,
+                usage,
+                view_formats: &[],
+                label,
+            })
+        };
+        let input = image(
+            (width, height),
+            INPUT,
+            Usage::SAMPLED | Usage::COPY_DST,
+            "still upscale input",
+        )?;
+        let output = image(
+            (width * 2, height * 2),
+            OUTPUT,
+            Usage::STORAGE | Usage::COPY_SRC,
+            "still upscale output",
+        )?;
+        let tensors = compiled
+            .model
+            .tensors
+            .iter()
+            .map(|&format| {
+                image(
+                    (width, height),
+                    format,
+                    Usage::SAMPLED | Usage::STORAGE,
+                    "still upscale tensor",
+                )
+            })
+            .collect::<adv_gpu::Result<Vec<_>>>()?;
+        let upload_bytes = |bytes: &[u8], usage, label| {
+            let buffer = self.device.create_buffer(&BufferDesc {
+                size: bytes.len() as u64,
+                usage,
+                memory: Memory::Upload,
+                label,
+            })?;
+            // SAFETY: the buffer is new and no GPU work refers to it yet.
+            let mapped = unsafe { buffer.mapped().expect("upload memory").as_mut() };
+            mapped[..bytes.len()].copy_from_slice(bytes);
+            Ok::<_, adv_gpu::Error>(buffer)
+        };
+        let dimensions = upload_bytes(
+            &words([width, height, width * 2, height * 2]),
+            BufferUsage::UNIFORM,
+            "still upscale dimensions",
+        )?;
+        let table: [[u8; 2]; 256] = std::array::from_fn(|i| u8_to_f16(i as u8));
+        let upload = self.device.create_buffer(&BufferDesc {
+            size: u64::from(width) * u64::from(height) * 8,
+            usage: BufferUsage::COPY_SRC,
+            memory: Memory::Upload,
+            label: "still upscale upload",
+        })?;
+        {
+            // SAFETY: the buffer is new and no GPU work refers to it yet.
+            let mapped = unsafe { upload.mapped().expect("upload memory").as_mut() };
+            for (src, dst) in rgb
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(mapped.as_chunks_mut::<8>().0)
+            {
+                dst[0..2].copy_from_slice(&table[usize::from(src[0])]);
+                dst[2..4].copy_from_slice(&table[usize::from(src[1])]);
+                dst[4..6].copy_from_slice(&table[usize::from(src[2])]);
+                dst[6..8].copy_from_slice(&[0x00, 0x3c]);
+            }
+        }
+        let align = self.device.caps().limits.storage_offset_alignment.max(4) / 4;
+        let chunk = DISPATCH / align * align;
+        let mut cell_words: Vec<u32> = Vec::new();
+        let mut unit_ranges: Vec<(u32, u64, u64)> = Vec::new();
+        for pass in compiled.model.passes {
+            let unit = pass.unit();
+            if unit_ranges.iter().any(|&(u, _, _)| u == unit) {
+                continue;
+            }
+            let start = cell_words.len() as u64;
+            let columns = width.div_ceil(unit);
+            let rows = height.div_ceil(unit);
+            let count = u64::from(columns) * u64::from(rows);
+            cell_words.reserve(count as usize);
+            for y in 0..rows {
+                for x in 0..columns {
+                    cell_words.push(x | (y << 16));
+                }
+            }
+            let padded = cell_words.len().next_multiple_of(align as usize);
+            cell_words.resize(padded, 0);
+            unit_ranges.push((unit, start, count));
+        }
+        let cells = upload_bytes(
+            &words(cell_words),
+            BufferUsage::STORAGE,
+            "still upscale cells",
+        )?;
+        let out_bytes = u64::from(width * 2) * u64::from(height * 2) * 4;
+        let readback = self.device.create_buffer(&BufferDesc {
+            size: out_bytes,
+            usage: BufferUsage::COPY_DST,
+            memory: Memory::Readback,
+            label: "still upscale readback",
+        })?;
+        let mut encoder = self.queue.encoder("still upscale");
+        encoder.copy_buffer_to_image(
+            BufferCopy {
+                buffer: &upload,
+                offset: 0,
+                row_pitch: 0,
+                rows: 0,
+            },
+            ImageCopy {
+                image: &input,
+                mip: 0,
+                layer: 0,
+                origin: (0, 0, 0),
+            },
+            input.desc().size,
+        );
+        {
+            let mut compute = encoder.compute_pass(&ComputePassDesc {
+                timestamps: None,
+                label: "still upscale",
+            });
+            for (pass, pipeline) in compiled.model.passes.iter().zip(&compiled.pipelines) {
+                compute.set_pipeline(pipeline);
+                for &(slot, role) in pass.bindings {
+                    let resource = match role {
+                        Role::Uniform => Bind::Uniform(dimensions.slice(0..16)),
+                        Role::Cells => continue,
+                        Role::Source => Bind::Sampled(input.view()),
+                        Role::Tensor(t) => Bind::Sampled(tensors[t].view()),
+                        Role::Store(t) => Bind::StorageImage(tensors[t].view()),
+                        Role::Output => Bind::StorageImage(output.view()),
+                        Role::Nearest => Bind::Sampler(&self.nearest),
+                        Role::Linear if pass.scale == 1 => Bind::Sampler(&self.nearest),
+                        Role::Linear => Bind::Sampler(&self.linear),
+                    };
+                    compute.bind(slot, resource);
+                }
+                let &(_, base, count) = unit_ranges
+                    .iter()
+                    .find(|&&(u, _, _)| u == pass.unit())
+                    .unwrap();
+                for first in (0..count).step_by(chunk as usize) {
+                    let n = u64::from(chunk).min(count - first);
+                    let start = (base + first) * 4;
+                    compute.bind(0, Bind::StorageBuffer(cells.slice(start..start + n * 4)));
+                    compute.dispatch(n as u32, 1, 1);
+                }
+            }
+        }
+        encoder.copy_image_to_buffer(
+            ImageCopy {
+                image: &output,
+                mip: 0,
+                layer: 0,
+                origin: (0, 0, 0),
+            },
+            BufferCopy {
+                buffer: &readback,
+                offset: 0,
+                row_pitch: 0,
+                rows: 0,
+            },
+            output.desc().size,
+        );
+        let token = self.queue.submit(encoder)?;
+        if !self.queue.wait(token, Duration::from_secs(60))? {
+            return Err(adv_gpu::Error::DeviceLost("still upscale timed out".into()));
+        }
+        // SAFETY: `queue.wait` returned true, so the readback has completed.
+        let rgba = unsafe { readback.mapped().expect("readback memory").as_ref() };
+        let mut out = Vec::with_capacity((width as usize * 2) * (height as usize * 2) * 3);
+        for px in rgba[..out_bytes as usize].as_chunks::<4>().0 {
+            out.extend_from_slice(&px[..3]);
+        }
+        Ok(out)
     }
 }
 

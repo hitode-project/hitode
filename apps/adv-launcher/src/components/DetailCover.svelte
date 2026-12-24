@@ -14,7 +14,7 @@
   } = $props();
 </script>
 
-<Cover {game} hero {blend} {ontint} {onart}>
+<Cover {game} hero upscale {blend} {ontint} {onart}>
   {#snippet children({ hidden })}
     {#if hidden}
       <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
