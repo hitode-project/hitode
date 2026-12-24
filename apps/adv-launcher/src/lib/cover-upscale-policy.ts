@@ -5,7 +5,7 @@ export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
 export type ActiveFilter = Exclude<Filter, "off">;
 
 /** Fallback filter when a user manually forces upscaling on a cover while all filters are off. */
-export const MANUAL_FALLBACK_FILTER: ActiveFilter = "artcnn";
+export const MANUAL_FALLBACK_FILTER: ActiveFilter = "cunny";
 
 const MIN_EDGE = 16;
 const MAX_INPUT_EDGE = 2560;
