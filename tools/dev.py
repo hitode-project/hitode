@@ -114,7 +114,7 @@ def refresh_ffmpeg(tools, triple=None):
     libraries = Path(tools['FFMPEG_DIR']) / 'lib'
     root = ROOT / tools.get('CARGO_TARGET_DIR', 'target') / (triple or '')
     newest = max((path.stat().st_mtime for path in libraries.glob('*.a')), default=0)
-    for output in root.glob('*/build/ffmpeg-sys-next-*/output'):
+    for output in root.glob('*/build/ffmpeg-sys-next/*/run/stdout'):
         linked = [line.split('native=', 1)[1] for line in output.read_text(encoding='utf-8', errors='replace').splitlines()
                   if line.startswith('cargo:rustc-link-search=native=')]
         if str(libraries) not in linked or output.stat().st_mtime < newest:

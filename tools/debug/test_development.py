@@ -186,7 +186,7 @@ class Development(unittest.TestCase):
     def test_changed_ffmpeg_is_linked_again(self):
         with tempfile.TemporaryDirectory() as folder, patch.object(dev, 'run') as run:
             root = Path(folder)
-            prefix, output = root / 'ffmpeg', root / 'triple/debug/build/ffmpeg-sys-next-1/output'
+            prefix, output = root / 'ffmpeg', root / 'triple/debug/build/ffmpeg-sys-next/1/run/stdout'
             archive = prefix / 'lib/libavcodec.a'
             archive.parent.mkdir(parents=True)
             archive.touch()
