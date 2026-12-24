@@ -17,6 +17,16 @@ static void check(const char *name, BOOL ok) {
     printf("%s=%s\n",name,ok?"ok":"FAIL"); fflush(stdout);
     if(!ok){printf("error=%lu\n",GetLastError());ExitProcess(1);}
 }
+/* spec: NT-PROC-2 */
+static BOOL session_query(HANDLE process, DWORD session)
+{
+    typedef LONG (WINAPI *Query)(HANDLE,ULONG,void *,ULONG,ULONG *);
+    Query query=(Query)GetProcAddress(GetModuleHandleA("ntdll.dll"),"NtQueryInformationProcess");
+    ULONG found[2]={~0u,~0u},length=0;
+    if(query(process,24,found,2,NULL)!=(LONG)0xc0000004||query(process,24,found,8,NULL)!=(LONG)0xc0000004) return FALSE;
+    if(query((HANDLE)0x7ffc,24,found,4,NULL)!=(LONG)0xc0000008||found[0]!=~0u) return FALSE;
+    return query(process,24,found,4,&length)==0&&length==4&&found[0]==session&&found[1]==~0u;
+}
 /* spec: A64-MEM-13 */
 static HANDLE executable_section(void *address, BOOL inherit)
 {
@@ -72,6 +82,8 @@ int main(void) {
     CloseHandle(sections[0]);CloseHandle(sections[1]);
     check("create_suspended",CreateProcessA(NULL,command,NULL,NULL,TRUE,CREATE_SUSPENDED,NULL,NULL,&startup,&child));
     CloseHandle(sections[2]);CloseHandle(sections[3]);
+    check("child_session",ProcessIdToSessionId(GetCurrentProcessId(),&old)&&ProcessIdToSessionId(child.dwProcessId,&code)&&code==old);
+    check("session_query",session_query(child.hProcess,old));
     context.ContextFlags=CONTEXT_INTEGER|CONTEXT_CONTROL;
     check("get_context",GetThreadContext(child.hThread,&context)&&context.Eax!=0);
     check("set_context",SetThreadContext(child.hThread,&context));

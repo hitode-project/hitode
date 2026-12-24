@@ -536,7 +536,10 @@ fn extent(env: &mut Env<'_>, a: &[u32]) -> Outcome {
             .height
     };
     if a[4] != 0 {
-        let fit = dx.iter().take_while(|&&x| x <= a[3] as i32).count();
+        let mut fit = dx.iter().take_while(|&&x| x <= a[3] as i32).count();
+        if a[7] == 0 && text::splits_pair(&units, fit) {
+            fit -= 1;
+        }
         let _ = env.cpu.write_u32(a[4], fit as u32);
     }
     if a[5] != 0 {

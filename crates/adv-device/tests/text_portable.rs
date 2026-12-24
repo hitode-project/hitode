@@ -643,7 +643,49 @@ fn em_cell_sizing_counted_encoding_and_font_width_use_one_selected_font() {
         .unwrap();
     assert_eq!(space_metrics.required_bytes, 20);
     assert_eq!(space_metrics.data, GlyphData::None);
-    assert!(text.extent(&font, TextInput::Unicode(&[0xd800])).is_err());
+    let default = text
+        .glyph(&font, glyph(Character::Unicode(0), GlyphFormat::Metrics))
+        .unwrap()
+        .metrics
+        .advance_x;
+    assert_eq!(
+        text.extent(&font, TextInput::Unicode(&[0xdc00, 32, 0xd800]))
+            .unwrap()
+            .width,
+        2 * i32::from(default) + 6,
+        "an unpaired surrogate is a character with the default glyph"
+    );
+    for flags in [0, 2, 0x10] {
+        let units = [0xdc00, 65, 0xd800];
+        let placed = text
+            .placement(
+                &font,
+                TextInput::Unicode(&units),
+                i32::MAX,
+                flags,
+                Some(PlacementBuffers {
+                    text: Some(vec![0; 3]),
+                    encoded_text: None,
+                    order: Some(vec![9; 3]),
+                    advances: Some(vec![0; 3]),
+                    caret: None,
+                    classes: None,
+                    glyphs: Some(vec![9; 3]),
+                    capacity: 3,
+                    max_fit: 0,
+                }),
+                1252,
+            )
+            .unwrap()
+            .buffers
+            .unwrap();
+        assert_eq!(placed.text.unwrap(), units, "flags {flags:#x}");
+        assert_eq!(placed.order.unwrap(), [0, 1, 2]);
+        let glyphs = placed.glyphs.unwrap();
+        assert_eq!([glyphs[0], glyphs[2]], [0, 0]);
+        let advances = placed.advances.unwrap();
+        assert_eq!([advances[0], advances[2]], [i32::from(default); 2]);
+    }
     font.encoding = Encoding::Japanese;
     assert!(
         text.extent(&font, TextInput::Encoded(&[0x82])).is_err(),
@@ -2259,6 +2301,15 @@ fn vertical_faces_place_rotated_glyphs_inside_the_cell_and_keep_ascii_upright() 
             v_kana.origin_y - v_kana.height as i32 >= -descent,
             "{family}: bottom below -descent"
         );
+        let [h_lone, v_lone] = [&horizontal, &vertical].map(|request| {
+            text.glyph(
+                request,
+                glyph(Character::Unicode(0xd840), GlyphFormat::Gray8),
+            )
+            .unwrap()
+            .metrics
+        });
+        assert_eq!(v_lone, h_lone, "{family}: an unpaired surrogate is upright");
         // Expected Windows translation: x' = -y + typo_ascent, y' = x - typo_descent.
         assert!((v_kana.origin_x - (ascent - h_kana.origin_y)).abs() <= 1);
         assert!((v_kana.origin_y - (h_kana.origin_x + h_kana.width as i32 - descent)).abs() <= 1);

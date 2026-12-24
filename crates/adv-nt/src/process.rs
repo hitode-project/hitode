@@ -72,6 +72,7 @@ mod peb {
     pub const IMAGE_SUBSYSTEM_MAJOR: u32 = 0xb8;
     pub const IMAGE_SUBSYSTEM_MINOR: u32 = 0xbc;
     pub const ACTIVE_PROCESS_AFFINITY_MASK: u32 = 0xc0;
+    pub const SESSION_ID: u32 = 0x1d4;
 }
 
 /// PEB_LDR_DATA and LDR_DATA_TABLE_ENTRY fields (i386) that ntdll's loader keeps.
@@ -465,6 +466,7 @@ pub fn start_connected<B: Backend>(
         (peb::OS_MINOR_VERSION, minor),
         (peb::OS_BUILD_NUMBER, build),
         (peb::OS_PLATFORM_ID, VER_PLATFORM_WIN32_NT),
+        (peb::SESSION_ID, registered.session_id),
     ] {
         machine.cpu.write_u32(peb + offset, value)?;
     }

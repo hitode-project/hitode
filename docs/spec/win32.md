@@ -70,7 +70,7 @@ with a nonempty buffer fails without writing metrics or payload.
 
 ### WIN32-GDI-11 Character placement
 
-**Rule**: Character placement MUST validate bounded output arrays and preserve partial-result behavior. ANSI placement MUST use the guest ACP and retain explicit-charset conversion. Placement arrays MUST use the same realized fonts as measurement and drawing.
+**Rule**: Character placement MUST validate bounded output arrays and preserve partial-result behavior. ANSI placement MUST use the guest ACP and retain explicit-charset conversion. Placement arrays MUST use the same realized fonts, and the same default glyph for an unpaired surrogate, as measurement and drawing.
 **Verification**: Test
 
 ### WIN32-GDI-14 Paragraph drawing

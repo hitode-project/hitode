@@ -2863,8 +2863,9 @@ impl Font {
     }
     fn resolve(&self, code: u32) -> Result<(Arc<Face>, GlyphId), TextError> {
         // Counted runs retain NUL, including the selected face's default
-        // glyph advance and outline rather than terminating the run.
-        if code == 0 {
+        // glyph advance and outline rather than terminating the run. An
+        // unpaired surrogate is an unmapped character of its own.
+        if code == 0 || matches!(code, 0xd800..=0xdfff) {
             return self.default_glyph();
         }
         {
@@ -3004,7 +3005,8 @@ impl Font {
             Some(
                 0x2010..=0x206f
                 | 0x2100..=0x27bf
-                | 0x3000..=0xfaff
+                | 0x3000..=0xd7ff
+                | 0xe000..=0xfaff
                 | 0xfe10..=0xfe6f
                 | 0xff01..=0xff60
                 | 0xffe0..=0xffe6
@@ -3118,8 +3120,17 @@ impl Font {
             .ok_or_else(|| TextError::Glyph("invalid glyph advance".into()))
     }
     pub(super) fn run(&self, input: TextInput<'_>) -> Result<Vec<u32>, TextError> {
-        let decoded = decode(input, self.request.encoding)?;
-        Ok(decoded.chars().map(u32::from).collect())
+        match input {
+            TextInput::Unicode(units) => Ok(characters(units).collect()),
+            TextInput::Encoded(bytes) => {
+                let (decoded, errors) =
+                    codec(self.request.encoding)?.decode_without_bom_handling(bytes);
+                if errors {
+                    return Err(TextError::Font("invalid counted encoded text".into()));
+                }
+                Ok(decoded.chars().map(u32::from).collect())
+            }
+        }
     }
     pub(super) fn extent(&self, input: TextInput<'_>) -> Result<TextExtent, TextError> {
         let run = self.run(input)?;
@@ -3142,12 +3153,10 @@ impl Font {
     }
     pub(super) fn unit_widths(&self, units: &[u16]) -> Result<Vec<i32>, TextError> {
         let mut widths = Vec::with_capacity(units.len());
-        for scalar in char::decode_utf16(units.iter().copied()) {
-            let scalar = scalar.map_err(|e| TextError::Font(e.to_string()))?;
-            if scalar.len_utf16() == 2 {
+        for code in characters(units) {
+            if code > 0xffff {
                 widths.push(0);
             }
-            let code = u32::from(scalar);
             let (face, glyph) = self.resolve(code)?;
             let advance = self.advance(&face, glyph, Some(code))? as i64;
             let w = i32::try_from(advance)
@@ -3585,19 +3594,6 @@ impl Font {
     }
 }
 
-fn decode(input: TextInput<'_>, encoding: Encoding) -> Result<String, TextError> {
-    match input {
-        TextInput::Unicode(units) => String::from_utf16(units)
-            .map_err(|_| TextError::Font("invalid counted UTF-16 text".into())),
-        TextInput::Encoded(bytes) => {
-            let (decoded, errors) = codec(encoding)?.decode_without_bom_handling(bytes);
-            if errors {
-                return Err(TextError::Font("invalid counted encoded text".into()));
-            }
-            Ok(decoded.into_owned())
-        }
-    }
-}
 fn codec(encoding: Encoding) -> Result<&'static encoding_rs::Encoding, TextError> {
     use encoding_rs::{
         BIG5, EUC_KR, GBK, MACINTOSH, SHIFT_JIS, WINDOWS_874, WINDOWS_1250, WINDOWS_1251,

@@ -39,14 +39,6 @@ impl Text {
             horizontal.glyph_angle = 0;
             (first..=last)
                 .map(|unit| {
-                    // A surrogate unit is an unmapped individual character,
-                    // not half of a shaped run. NUL resolves the default glyph
-                    // in the portable provider, without font fallback search.
-                    let unit = if (0xd800..=0xdfff).contains(&unit) {
-                        0
-                    } else {
-                        unit
-                    };
                     self.extent(&horizontal, TextInput::Unicode(&[unit]))
                         .map(|extent| extent.width)
                 })

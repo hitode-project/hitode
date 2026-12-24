@@ -14,6 +14,7 @@ use crate::status::{self, Error};
 const PROCESS_DEBUG_PORT: u32 = 7;
 const PROCESS_ACCESS_TOKEN: u32 = 9;
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;
+const PROCESS_SESSION_INFORMATION: u32 = 24;
 const PROCESS_WOW64_INFORMATION: u32 = 26;
 const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
 const PROCESS_IMAGE_INFORMATION: u32 = 37;
@@ -103,6 +104,22 @@ pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
             status::check(reply.header.error)?;
             write_bytes(env, info, &[0, reply.priority as u8])?;
+            return Ok(());
+        }
+        if class == PROCESS_SESSION_INFORMATION {
+            if result_size != 0 {
+                write_u32(env, result_size, 4)?;
+            }
+            if size != 4 {
+                return Err(status::INFO_LENGTH_MISMATCH.into());
+            }
+            let mut request = GetProcessInfoRequest {
+                handle: process,
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)?;
+            write_u32(env, info, reply.session_id)?;
             return Ok(());
         }
         if class == u32::MAX {
