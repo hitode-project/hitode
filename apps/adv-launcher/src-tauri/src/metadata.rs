@@ -133,6 +133,8 @@ pub struct Work {
     pub vndb: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bangumi: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steam: Option<String>,
 }
 
 impl Work {
@@ -412,6 +414,7 @@ mod bangumi {
             banner: None,
             vndb: (linked.len() == 1).then(|| linked.remove(0)),
             bangumi: None,
+            steam: None,
         })
     }
 }
@@ -501,6 +504,39 @@ mod nextmoe {
         (w > 0 && h > 0).then_some([w, h])
     }
 
+    const MIN_AUTO_BANNER_WIDTH: u32 = 800;
+    const MIN_AUTO_BANNER_HEIGHT: u32 = 450;
+    const MIN_COVER_LONG: u32 = 600;
+    const MIN_COVER_SHORT: u32 = 400;
+
+    fn usable_auto_banner(banner: &Value) -> bool {
+        if !matches!(banner["origin"].as_str(), Some("cover") | None) {
+            return false;
+        }
+        match dims(banner) {
+            Some([w, h]) => {
+                w >= MIN_AUTO_BANNER_WIDTH
+                    && h >= MIN_AUTO_BANNER_HEIGHT
+                    && (w as f64) > (h as f64) * 1.2
+            }
+            None => true,
+        }
+    }
+
+    fn hd_banner(banner: &Value) -> bool {
+        usable_auto_banner(banner)
+            && dims(banner)
+                .is_some_and(|[w, h]| w >= 1280 && h >= 720 && (w as f64) <= (h as f64) * 2.2)
+    }
+
+    fn first_steam_ref(item: &Value) -> Option<String> {
+        list(&item["refs"])
+            .filter(|entry| entry["source"] == "steam")
+            .filter_map(|entry| entry["external_id"].as_str())
+            .find(|id| digits(id))
+            .map(str::to_owned)
+    }
+
     pub(super) fn artworks(id: &str) -> Result<Vec<ArtworkOption>, String> {
         let mut seen_urls = std::collections::HashSet::new();
         let mut seen_hashes = std::collections::HashSet::new();
@@ -524,35 +560,50 @@ mod nextmoe {
         if let Ok(found) = works(&[("ids", id)])
             && let Some(item) =
                 list(&found["items"]).find(|it| text(&it["id"]).as_deref() == Some(id))
-            && usable_auto_banner(&item["banner"])
-            && let Some(url) = text(&item["banner"]["url"])
-            && accept(
-                &url,
-                text(&item["banner"]["hash"]).as_deref(),
-                text(&item["banner"]["thumbhash"]).as_deref(),
-            )
         {
-            let nsfw_work = item["content_limit"] == "nsfw";
-            let hash = text(&item["banner"]["hash"]);
-            let thumbhash = text(&item["banner"]["thumbhash"]);
-            out.push(ArtworkOption {
-                id: format!("nextmoe-banner-{id}"),
-                kind: "banner".into(),
-                title: "NextMoe Banner".into(),
-                origin: text(&item["banner"]["source"]),
-                hash: hash.or_else(|| thumbhash.clone()),
-                thumbhash,
-                dims: dims(&item["banner"]),
-                image: Image {
-                    url: None,
-                    thumbnail: url,
-                    sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
-                },
-            });
+            if let Some(app_id) = first_steam_ref(item) {
+                for art in steam::artworks(&app_id) {
+                    if accept(&art.image.thumbnail, None, None) {
+                        out.push(art);
+                    }
+                }
+            }
+            if usable_auto_banner(&item["banner"])
+                && let Some(url) = text(&item["banner"]["url"])
+                && accept(
+                    &url,
+                    text(&item["banner"]["hash"]).as_deref(),
+                    text(&item["banner"]["thumbhash"]).as_deref(),
+                )
+            {
+                let nsfw_work = item["content_limit"] == "nsfw";
+                let hash = text(&item["banner"]["hash"]);
+                let thumbhash = text(&item["banner"]["thumbhash"]);
+                out.push(ArtworkOption {
+                    id: format!("nextmoe-banner-{id}"),
+                    kind: "banner".into(),
+                    title: "NextMoe Banner".into(),
+                    origin: text(&item["banner"]["source"]),
+                    hash: hash.or_else(|| thumbhash.clone()),
+                    thumbhash,
+                    dims: dims(&item["banner"]),
+                    image: Image {
+                        url: None,
+                        thumbnail: url,
+                        sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
+                    },
+                });
+            }
         }
         if let Ok(shots) = subresource_items(id, "screenshots") {
             let mut cg_items = Vec::new();
             for (index, item) in shots.iter().enumerate() {
+                let size = dims(item);
+                if size
+                    .is_some_and(|[w, h]| w < MIN_AUTO_BANNER_WIDTH || h < MIN_AUTO_BANNER_HEIGHT)
+                {
+                    continue;
+                }
                 let Some(url) = text(&item["url"]) else {
                     continue;
                 };
@@ -575,7 +626,7 @@ mod nextmoe {
                     origin,
                     hash: hash.or_else(|| thumbhash.clone()),
                     thumbhash,
-                    dims: dims(item),
+                    dims: size,
                     image: Image {
                         url: None,
                         thumbnail: url,
@@ -583,8 +634,7 @@ mod nextmoe {
                     },
                 });
             }
-            // Show safe CGs ahead of suggestive/explicit ones so clear Getchu/DLsite
-            // CGs appear in the first page before blurred items.
+            // Show safe screenshots ahead of suggestive/explicit ones.
             cg_items.sort_by(|a, b| {
                 a.image
                     .sexual
@@ -603,7 +653,9 @@ mod nextmoe {
                     Some(_) => continue,
                 };
                 let size = dims(item);
-                if size.is_some_and(|[w, h]| w < 300 && h < 300) {
+                if size
+                    .is_some_and(|[w, h]| w.max(h) < MIN_COVER_LONG || w.min(h) < MIN_COVER_SHORT)
+                {
                     continue;
                 }
                 let Some(url) = text(&item["url"]) else {
@@ -690,23 +742,6 @@ mod nextmoe {
             .collect()
     }
 
-    const MIN_AUTO_BANNER_WIDTH: u32 = 800;
-    const MIN_AUTO_BANNER_HEIGHT: u32 = 450;
-
-    fn usable_auto_banner(banner: &Value) -> bool {
-        if !matches!(banner["origin"].as_str(), Some("cover") | None) {
-            return false;
-        }
-        match dims(banner) {
-            Some([w, h]) => {
-                w >= MIN_AUTO_BANNER_WIDTH
-                    && h >= MIN_AUTO_BANNER_HEIGHT
-                    && (w as f64) > (h as f64) * 1.2
-            }
-            None => true,
-        }
-    }
-
     pub(super) fn work(item: &Value) -> Option<Work> {
         let named = |lang: &str| text(&item["localized"][lang]["value"]);
         let title = item["olang"]
@@ -732,14 +767,23 @@ mod nextmoe {
         // NextMoe falls back `banner` to a random in-game screenshot (complete with
         // dialogue boxes and UI) when no widescreen cover exists, and some works
         // only have tiny web thumbnails that even 2x upscaling cannot salvage.
-        let banner_image = usable_auto_banner(&item["banner"])
-            .then(|| text(&item["banner"]["url"]))
-            .flatten()
-            .map(|thumbnail| Image {
+        let steam_id = first_steam_ref(item);
+        let banner_image = if hd_banner(&item["banner"]) {
+            text(&item["banner"]["url"]).map(|thumbnail| Image {
                 url: None,
                 thumbnail,
                 sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
-            });
+            })
+        } else {
+            usable_auto_banner(&item["banner"])
+                .then(|| text(&item["banner"]["url"]))
+                .flatten()
+                .map(|thumbnail| Image {
+                    url: None,
+                    thumbnail,
+                    sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
+                })
+        };
         Some(Work {
             source: Source::Nextmoe,
             id: text(&item["id"]).filter(|id| digits(id))?,
@@ -777,7 +821,126 @@ mod nextmoe {
             banner: None,
             vndb: refs("vndb", |id| id.strip_prefix('v').is_some_and(digits)),
             bangumi: refs("bangumi", digits),
+            steam: steam_id,
         })
+    }
+}
+
+mod steam {
+    use super::*;
+
+    pub(super) const IMAGE_HOST: &str = "shared.fastly.steamstatic.com";
+
+    pub(super) fn asset_url(app_id: &str, file: &str) -> String {
+        format!("https://{IMAGE_HOST}/store_item_assets/steam/apps/{app_id}/{file}")
+    }
+
+    pub(super) fn is_steam_url(url: &str) -> bool {
+        url.starts_with(&format!(
+            "https://{IMAGE_HOST}/store_item_assets/steam/apps/"
+        ))
+    }
+
+    fn exists(url: &str) -> bool {
+        let Ok(client) = crate::vndb::shared_client() else {
+            return false;
+        };
+        client
+            .head(url)
+            .timeout(std::time::Duration::from_secs(5))
+            .send()
+            .is_ok_and(|res| res.status().is_success())
+    }
+
+    /// Official 16:9 (`1438×810`) textless Steam store background key art.
+    pub(super) fn banner_image(app_id: &str) -> Option<Image> {
+        if !digits(app_id) {
+            return None;
+        }
+        let url = asset_url(app_id, "page_bg_raw.jpg");
+        exists(&url).then_some(Image {
+            url: None,
+            thumbnail: url,
+            sexual: 0.0,
+        })
+    }
+
+    /// High-resolution official Steam CDN art options for the cover editor.
+    pub(super) fn artworks(app_id: &str) -> Vec<ArtworkOption> {
+        if !digits(app_id) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let bg = asset_url(app_id, "page_bg_raw.jpg");
+        if exists(&bg) {
+            out.push(ArtworkOption {
+                id: format!("steam-{app_id}-bg"),
+                kind: "banner".into(),
+                title: "Steam Banner".into(),
+                origin: Some("steam".into()),
+                hash: None,
+                thumbhash: None,
+                dims: Some([1438, 810]),
+                image: Image {
+                    url: None,
+                    thumbnail: bg,
+                    sexual: 0.0,
+                },
+            });
+        }
+        let hero2x = asset_url(app_id, "library_hero_2x.jpg");
+        if exists(&hero2x) {
+            out.push(ArtworkOption {
+                id: format!("steam-{app_id}-hero2x"),
+                kind: "banner".into(),
+                title: "Steam Hero 4K".into(),
+                origin: Some("steam".into()),
+                hash: None,
+                thumbhash: None,
+                dims: Some([3840, 1240]),
+                image: Image {
+                    url: None,
+                    thumbnail: hero2x,
+                    sexual: 0.0,
+                },
+            });
+        } else {
+            let hero = asset_url(app_id, "library_hero.jpg");
+            if exists(&hero) {
+                out.push(ArtworkOption {
+                    id: format!("steam-{app_id}-hero"),
+                    kind: "banner".into(),
+                    title: "Steam Hero".into(),
+                    origin: Some("steam".into()),
+                    hash: None,
+                    thumbhash: None,
+                    dims: Some([1920, 620]),
+                    image: Image {
+                        url: None,
+                        thumbnail: hero,
+                        sexual: 0.0,
+                    },
+                });
+            }
+        }
+        let portrait = asset_url(app_id, "library_600x900_2x.jpg");
+        if exists(&portrait) {
+            out.push(ArtworkOption {
+                id: format!("steam-{app_id}-portrait"),
+                kind: "dig".into(),
+                title: "Steam".into(),
+                origin: Some("steam".into()),
+                hash: None,
+                thumbhash: None,
+                dims: Some([600, 900]),
+                image: Image {
+                    url: None,
+                    thumbnail: portrait,
+                    sexual: 0.0,
+                },
+            });
+        }
+        out
     }
 }
 
@@ -1024,17 +1187,54 @@ fn store_cover<T>(
     Some(guard)
 }
 
+fn host_for_image(source: Source, thumbnail: &str) -> &'static str {
+    if steam::is_steam_url(thumbnail) {
+        steam::IMAGE_HOST
+    } else {
+        source.image_host()
+    }
+}
+
 /// Caches a source's widescreen banner into `covers/` when present and sharp
 /// enough to look good at full stage size (at least 800×450 and wider than 1.2:1).
+/// Prefers Steam's official 16:9 `page_bg_raw.jpg` when NextMoe lacks a high-res
+/// 16:9 cover banner.
 fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
+    let prefix = format!("{}{}b", work.source.key(), work.id);
+    // Try Steam's official 1438×810 textless 16:9 key art when the work has no
+    // NextMoe cover banner (e.g. screenshot-only or low-res fallback).
+    if work.banner_image.is_none()
+        && let Some(app_id) = work.steam.as_deref()
+        && let Some(steam_img) = steam::banner_image(app_id)
+    {
+        work.banner_image = Some(steam_img);
+    }
     let Some(image) = work.banner_image.as_ref() else {
         return;
     };
-    let host = work.source.image_host();
-    let prefix = format!("{}{}b", work.source.key(), work.id);
+    let host = host_for_image(work.source, &image.thumbnail);
     if let Ok(((), name)) = crate::vndb::store_cover(image, host, &prefix, dir, quality, || ()) {
-        let ok = crate::covers::dimensions(dir, &name)
-            .is_some_and(|[w, h]| w >= 800 && h >= 450 && (w as f64) > (h as f64) * 1.2);
+        let dims = crate::covers::dimensions(dir, &name);
+        let ok = dims.is_some_and(|[w, h]| w >= 800 && h >= 450 && (w as f64) > (h as f64) * 1.2);
+        let needs_steam_upgrade = !steam::is_steam_url(&image.thumbnail)
+            && dims.is_some_and(|[w, h]| w < 1280 || h < 720 || (w as f64) > (h as f64) * 2.2);
+        if needs_steam_upgrade
+            && let Some(app_id) = work.steam.as_deref()
+            && let Some(steam_img) = steam::banner_image(app_id)
+            && let Ok(((), steam_name)) = crate::vndb::store_cover(
+                &steam_img,
+                steam::IMAGE_HOST,
+                &prefix,
+                dir,
+                quality,
+                || (),
+            )
+        {
+            let _ = crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
+            work.banner_image = Some(steam_img);
+            work.banner = Some(steam_name);
+            return;
+        }
         if ok {
             work.banner = Some(name);
         } else {
@@ -1058,7 +1258,14 @@ pub async fn metadata_cover_source(
             (Source::Nextmoe, Some("banner")) => source
                 .entry(&work)?
                 .banner_image
-                .filter(|image| image.thumbnail == thumbnail),
+                .filter(|image| image.thumbnail == thumbnail)
+                .or_else(|| {
+                    nextmoe::artworks(&work)
+                        .ok()?
+                        .into_iter()
+                        .find(|item| item.image.thumbnail == thumbnail)
+                        .map(|item| item.image)
+                }),
             (Source::Nextmoe, Some("cg" | "pkgfront" | "dig")) => nextmoe::artworks(&work)?
                 .into_iter()
                 .find(|item| item.image.thumbnail == thumbnail)
@@ -1080,7 +1287,8 @@ pub async fn metadata_cover_source(
                 }),
         }
         .ok_or("Cover changed. Reload the selection.")?;
-        crate::vndb::cover_data(&image, source.image_host(), quality)
+        let host = host_for_image(source, &image.thumbnail);
+        crate::vndb::cover_data(&image, host, quality)
     })
     .await
 }

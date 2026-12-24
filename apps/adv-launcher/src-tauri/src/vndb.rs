@@ -452,6 +452,10 @@ impl Releases {
             for item in release.images {
                 if !matches!(item.kind.as_str(), "pkgfront" | "dig")
                     || item.vn.as_deref().is_some_and(|id| id != vn)
+                    || (item.dims[0] > 0
+                        && item.dims[1] > 0
+                        && (item.dims[0].max(item.dims[1]) < 600
+                            || item.dims[0].min(item.dims[1]) < 400))
                     || !seen.insert(item.id.clone())
                 {
                     continue;
@@ -543,7 +547,7 @@ fn screenshots(vn: &str, with_url: bool) -> Result<Vec<CoverOption>, String> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for item in entry.screenshots {
-        if !seen.insert(item.id.clone()) {
+        if item.dims[0] < 800 || item.dims[1] < 450 || !seen.insert(item.id.clone()) {
             continue;
         }
         out.push(CoverOption {

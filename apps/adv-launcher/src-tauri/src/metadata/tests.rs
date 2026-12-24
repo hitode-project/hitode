@@ -26,7 +26,8 @@ fn item() -> Value {
         "refs": [
             {"source": "vndb", "external_id": "r5"},
             {"source": "vndb", "external_id": "v900001"},
-            {"source": "bangumi", "external_id": "41"}],
+            {"source": "bangumi", "external_id": "41"},
+            {"source": "steam", "external_id": "2052410"}],
         "companies": [
             {"display_name": "A Publisher", "attribution_role": "publisher"},
             {"display_name": "Example Soft", "attribution_role": "developer"}],
@@ -83,6 +84,7 @@ fn a_nextmoe_work_keeps_every_language_and_only_certain_identifiers() {
     assert_eq!(work.released.as_deref(), Some("2011-03"));
     assert_eq!(work.vndb.as_deref(), Some("v900001"));
     assert_eq!(work.bangumi.as_deref(), Some("41"));
+    assert_eq!(work.steam.as_deref(), Some("2052410"));
     assert_eq!(work.developers.len(), 1);
     assert_eq!(work.image.unwrap().sexual, 2.0);
     let banner = work.banner_image.unwrap();

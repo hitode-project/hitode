@@ -23,7 +23,7 @@ export interface Work {
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
   bannerImage?: { thumbnail: string; sexual: number } | null; banner?: string | null;
   /** Entries this source names for the same work elsewhere. */
-  vndb?: string; bangumi?: string;
+  vndb?: string; bangumi?: string; steam?: string;
 }
 export interface LibraryGame {
   customCover?: string | null;

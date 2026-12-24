@@ -699,7 +699,9 @@
             >
             <strong
               >{c.kind === "banner"
-                ? t("横幅")
+                ? c.origin === "steam"
+                  ? c.title
+                  : t("横幅")
                 : c.kind === "cg"
                   ? screenshotLabel(c)
                   : c.kind === "screenshot"
