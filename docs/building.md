@@ -216,7 +216,8 @@ runs `tools/check.py --all`, Clippy and tests for `adv-pe`, `adv-report`,
 `tools/check.py --ci`. Use `gate android` to include Android Clippy for the
 launcher and runner. On macOS, CI skips the frontend when it is unchanged
 and dependencies are absent. Check both `passed` and `skipped` in `gate --json`.
-Use the same current stable Rust version as CI.
+Use the Rust version CI pins as `CI_TOOLCHAIN` in
+`.github/workflows/core-performance.yml`.
 See [development sessions](investigation.md#development-sessions) for
 `devices`, `use`, `up`, live controls, recording, triage and JSON output.
 
