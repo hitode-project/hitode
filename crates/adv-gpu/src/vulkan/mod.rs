@@ -84,6 +84,7 @@ impl Device {
 }
 
 const QUALCOMM: u32 = 0x5143;
+const ARM: u32 = 0x13b5;
 
 pub(crate) struct Context {
     #[cfg(feature = "counters")]

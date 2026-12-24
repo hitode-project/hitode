@@ -1167,6 +1167,8 @@ impl Device {
                     render_area: (1, 1),
                 })
             };
+            let tile_info =
+                tile_info.cover_mali_tile(adapter.props.vendor_id, adapter.props.device_id);
             let tile = tile_info.tile;
             let render_area_granularity = options
                 .render_area_granularity
@@ -1434,9 +1436,32 @@ unsafe fn query_nv_8x8_f16(
     })
 }
 
-struct TileGranularity {
-    tile: (u32, u32),
-    render_area: (u32, u32),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TileGranularity {
+    pub(super) tile: (u32, u32),
+    pub(super) render_area: (u32, u32),
+}
+impl TileGranularity {
+    /// Widens both to the largest tile of the Mali architecture, which the
+    /// driver's granularity may understate. A pass ending inside a tile loses
+    /// the rest of that tile: Mali-G610 r32p1 left black bars half a 32-pixel
+    /// tile high beside passes aligned to 16. The architecture is the top
+    /// nibble of the device ID.
+    pub(super) fn cover_mali_tile(self, vendor: u32, device: u32) -> Self {
+        if vendor != ARM {
+            return self;
+        }
+        let side = match device >> 28 {
+            ..=9 => 16,
+            10 | 11 => 32, // From Mali-G710.
+            _ => 64,       // From Mali-G720.
+        };
+        let cover = |(w, h)| (crate::region::lcm(w, side), crate::region::lcm(h, side));
+        Self {
+            tile: cover(self.tile),
+            render_area: cover(self.render_area),
+        }
+    }
 }
 
 /// The bin size of one full-HD RGBA8 color target and the render-pass render
@@ -1444,7 +1469,8 @@ struct TileGranularity {
 /// `vkGetRenderAreaGranularity` on a single-attachment 1920x1080 RGBA8 pass
 /// (matching `vkGetRenderingAreaGranularityKHR` on Mali). Damage tiles and
 /// partial render passes align to them so tiled drivers keep optimal render
-/// areas (Mali drivers lose pixels beside unaligned ones).
+/// areas (Mali drivers lose pixels beside unaligned ones, see
+/// [`TileGranularity::cover_mali_tile`]).
 unsafe fn query_tile(
     instance: &ash::Instance,
     device: &ash::Device,

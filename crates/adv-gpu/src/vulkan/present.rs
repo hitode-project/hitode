@@ -7,7 +7,6 @@ use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::ptr::NonNull;
 
 pub(super) const FORMAT: Format = Format::Rgba8Unorm;
-const ARM: u32 = 0x13b5;
 const CPU_WRITE_OFTEN: u64 = 3 << 4;
 const GPU_SAMPLED_IMAGE: u64 = 1 << 8;
 const GPU_FRAMEBUFFER: u64 = 1 << 9;
