@@ -142,6 +142,25 @@ pub(crate) fn normalize_stored(value: &str) -> String {
     value.to_owned()
 }
 
+/// Reads the pixel dimensions of a stored cover from its header without decoding.
+pub(crate) fn dimensions(app_data_dir: &Path, stored: &str) -> Option<[u32; 2]> {
+    let name = normalize_stored(stored);
+    if !valid_name(&name) {
+        return None;
+    }
+    let size = imagesize::size(directory(app_data_dir).join(name)).ok()?;
+    Some([
+        u32::try_from(size.width).ok()?,
+        u32::try_from(size.height).ok()?,
+    ])
+}
+
+/// Matches frontend `MELT_RATIO` (1.2): a default cover wider than 1.2:1
+/// already melts naturally in Immersive mode and does not need a fallback banner.
+pub(crate) fn is_wide_file(app_data_dir: &Path, stored: &str) -> bool {
+    dimensions(app_data_dir, stored).is_some_and(|[w, h]| h > 0 && (w as f64) > (h as f64) * 1.2)
+}
+
 /// Stores raw image bytes under `<app_data_dir>/covers/` and returns the filename.
 pub(crate) fn store(
     app_data_dir: &Path,

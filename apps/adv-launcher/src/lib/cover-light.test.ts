@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverBox, shelfHeight } from "./cover-light.ts";
+import { coverBox, idealImmersiveRatio, shelfHeight } from "./cover-light.ts";
 
 const screens = [
   [1920, 1080], [3440, 1440], [5120, 1440], // monitors and televisions
@@ -13,9 +13,14 @@ const ratios = [.5, 5 / 7, 1, 1.2, 1.34, 1.42, 1.78, 2.4];
 test("a cover keeps its shape, and leaves room for the words and the row", () => {
   for (const [w, h] of screens) for (const ratio of ratios) {
     const box = coverBox(w, h, ratio), at = `${w}x${h} ${ratio}`;
-    assert.ok(Math.abs(box.width / box.height - ratio) < 1e-6, at);
-    assert.ok(box.x + box.width <= w + 1e-6 && box.words >= Math.min(399, w * .37), at);
-    assert.ok(box.y >= 0 && box.y + box.height <= h - shelfHeight(w, h) * .84 + 1e-6, at);
+    const boxRatio = box.width / box.height;
+    if (box.melts) {
+      assert.ok(boxRatio <= ratio + 1e-6 && ratio / boxRatio <= 1.38 + 1e-6, at);
+    } else {
+      assert.ok(Math.abs(boxRatio - ratio) < 1e-6, at);
+    }
+    assert.ok(box.x >= w * .31 - 1e-6 && box.x + box.width <= w + 1e-6 && box.words >= Math.min(399, w * .31), at);
+    assert.ok(box.y >= 0 && box.y + box.height <= h - shelfHeight(w, h) * .85 + 1e-6, at);
     assert.equal(box.melts, ratio > 1.2);
   }
 });
@@ -37,6 +42,15 @@ test("the row of covers depends on the window alone", () => {
 
 test("a small picture is not blown up", () => {
   assert.equal(coverBox(1920, 1080, 5 / 7, 256).width, 384);
-  assert.equal(coverBox(1920, 1080, 1.5, 400).width, 800);
+  assert.equal(coverBox(1920, 1080, 1.5, 400).width, 1000);
   assert.equal(coverBox(1920, 1080, 1.5).y, 0);
+});
+
+test("recommended Immersive ratio matches the stage without runtime crop", () => {
+  for (const [w, h] of [[1920, 1080], [2560, 1440], [1440, 900], [1512, 982], [3440, 1440], [820, 1180]] as const) {
+    const ratio = idealImmersiveRatio(w, h);
+    assert.ok(ratio >= 1.25 && ratio <= 2, `${w}x${h} -> ${ratio}`);
+    const box = coverBox(w, h, ratio);
+    assert.ok(Math.abs(box.width / box.height - ratio) < 0.03, `${w}x${h} -> ${ratio} vs ${box.width / box.height}`);
+  }
 });

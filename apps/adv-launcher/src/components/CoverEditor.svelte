@@ -13,9 +13,10 @@
     type CoverSlot,
   } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
+  import { idealImmersiveRatio } from "../lib/cover-light";
   import { coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
   import type { CoverUpscaleMode } from "../lib/cover-upscale-policy";
-  import { workKey } from "../lib/metadata";
+  import { sourceOrder, workKey, type Source } from "../lib/metadata";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
@@ -80,15 +81,29 @@
   const startCurrent = currentChoice(untrack(() => slot));
   if (startCurrent) first.push(startCurrent);
   if (initial && initial.choice.kind !== "main") first.push(initial.choice);
-  first.push(...untrack(() => (game ? workCovers(game) : [])));
-  if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+  const initialOrder = untrack(() => sourceOrder(prefs.sourceOrder));
+  const linkedCovers = untrack(() => (game ? workCovers(game) : []));
+  for (const src of initialOrder) {
+    if (src === "vndb") {
+      if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+    } else {
+      first.push(...linkedCovers.filter((c) => c.work?.source === src));
+    }
+  }
   let choices = $state.raw<Choice[]>(first);
   let choice = $state.raw<Choice | undefined>(first[0]);
+  let viewportW = $state(typeof window !== "undefined" ? (window.innerWidth || window.screen.width || 1920) : 1920);
+  let viewportH = $state(typeof window !== "undefined" ? (window.innerHeight || window.screen.height || 1080) : 1080);
+  const recommendedRatio = $derived(idealImmersiveRatio(viewportW, viewportH));
+  const recommendedLabel = $derived(`${recommendedRatio.toFixed(2)}:1`);
+  const defaultMode = $derived(slot === "immersive" ? recommendedRatio : 0);
   let zoom = $state(initial?.zoom ?? 1),
     cx = $state(initial ? initial.box.x + initial.box.w / 2 : 0.5),
     cy = $state(initial ? initial.box.y + initial.box.h / 2 : 0.5),
     source = $state(1),
-    mode = $state(initial?.mode ?? 0),
+    mode = $state(
+      initial?.mode ?? (untrack(() => slot) === "immersive" ? untrack(() => recommendedRatio) : 0),
+    ),
     free = $state(initial?.ratio ?? 1);
   let saving = $state(false),
     loading = $state(false),
@@ -105,8 +120,12 @@
   const ratio = $derived(mode === 0 ? source : mode < 0 ? free : mode);
   const box = $derived(cropBox(source, ratio, zoom, cx, cy));
   const hidden = $derived(!reveal && prefs.blurAdult && (choice?.image.sexual ?? 0) >= 1);
-  const presets = [0, 5 / 7, 1, 16 / 9, -1];
-  const labels = $derived([t("原比例"), t("竖版"), t("方形"), t("横版"), t("自由")]);
+  const presets = $derived(slot === "immersive" ? [recommendedRatio, 0, 5 / 7, 1, 16 / 9, -1] : [0, 5 / 7, 1, 16 / 9, -1]);
+  const labels = $derived(
+    slot === "immersive"
+      ? [t("推荐 {0}", recommendedLabel), t("原比例"), t("竖版"), t("方形"), "16:9", t("自由")]
+      : [t("原比例"), t("竖版"), t("方形"), t("横版"), t("自由")],
+  );
   const visibleChoices = $derived.by(() => {
     switch (tab) {
       case "wide":
@@ -131,8 +150,17 @@
   });
   function appendUnique(items: Choice[]) {
     if (!items.length) return;
-    const seen = new Set(choices.map((c) => c.image.thumbnail));
-    const fresh = items.filter((c) => !seen.has(c.image.thumbnail) && seen.add(c.image.thumbnail));
+    const seenUrls = new Set(choices.map((c) => c.image.thumbnail));
+    const seenHashes = new Set(choices.map((c) => c.hash).filter((h): h is string => !!h));
+    const fresh = items.filter((c) => {
+      if (seenUrls.has(c.image.thumbnail)) return false;
+      seenUrls.add(c.image.thumbnail);
+      if (c.hash) {
+        if (seenHashes.has(c.hash)) return false;
+        seenHashes.add(c.hash);
+      }
+      return true;
+    });
     if (!fresh.length) return;
     choices = [...choices, ...fresh];
     if (!choice && choices[0]) pick(choices[0]);
@@ -142,6 +170,9 @@
     const wasCurrent = choice?.kind === "current";
     slot = next;
     tab = next === "immersive" ? "wide" : "all";
+    mode = next === "immersive" ? recommendedRatio : 0;
+    zoom = 1;
+    cx = cy = 0.5;
     const updated = currentChoice(next);
     const rest = choices.filter((c) => c.kind !== "current");
     choices = updated ? [updated, ...rest] : rest;
@@ -151,6 +182,13 @@
     if (!saving) onclose();
   }
   onMount(() => {
+    const syncViewport = () => {
+      const prev = recommendedRatio;
+      viewportW = window.innerWidth || window.screen.width || 1920;
+      viewportH = window.innerHeight || window.screen.height || 1080;
+      if (slot === "immersive" && mode === prev) mode = idealImmersiveRatio(viewportW, viewportH);
+    };
+    window.addEventListener("resize", syncViewport);
     const release = returnFocus(dialog);
     dialog.showModal();
     const off = nav.onBack(() => {
@@ -161,6 +199,7 @@
     void loadExtras();
     return () => {
       alive = false;
+      window.removeEventListener("resize", syncViewport);
       off();
       dialog?.close();
       release();
@@ -169,26 +208,39 @@
   });
   async function loadExtras() {
     loadingExtras = true;
+    const order = sourceOrder(prefs.sourceOrder);
+    const bySource: Partial<Record<Source, Choice[]>> = {};
     const tasks: Promise<void>[] = [];
     if (vn) {
       tasks.push(
         vndbScreenshots(vn)
           .then((items) => {
-            if (alive) appendUnique(items);
+            bySource.vndb = items;
           })
           .catch(() => {}),
       );
     }
     const nextmoe = game?.works?.find((w) => w.source === "nextmoe");
-    if (nextmoe) {
+    if (nextmoe || vn) {
       tasks.push(
-        workArtworks({ source: nextmoe.source, id: nextmoe.id })
+        workArtworks("nextmoe", nextmoe?.id, vn?.id)
           .then((items) => {
-            if (alive) appendUnique(items);
+            bySource.nextmoe = items;
           })
           .catch(() => {}),
       );
     }
+    const bangumi = game?.works?.find((w) => w.source === "bangumi");
+    if (bangumi) {
+      tasks.push(
+        workArtworks("bangumi", bangumi.id)
+          .then((items) => {
+            bySource.bangumi = items;
+          })
+          .catch(() => {}),
+      );
+    }
+    const localShots: Choice[] = [];
     if (game) {
       const gameId = game.id;
       tasks.push(
@@ -198,27 +250,55 @@
               if (!alive) return;
               const thumb = await readGameScreenshot(gameId, shot.name, 320).catch(() => "");
               if (!alive || !thumb) continue;
-              appendUnique([
-                {
-                  kind: "screenshot",
-                  title: shot.name.replace(/\.png$/i, ""),
-                  localShot: shot.name,
-                  dims: [shot.width, shot.height],
-                  image: { thumbnail: thumb, sexual: 0 },
-                },
-              ]);
+              localShots.push({
+                kind: "screenshot",
+                title: shot.name.replace(/\.png$/i, ""),
+                localShot: shot.name,
+                dims: [shot.width, shot.height],
+                image: { thumbnail: thumb, sexual: 0 },
+              });
             }
           })
           .catch(() => {}),
       );
     }
     await Promise.allSettled(tasks);
-    if (alive) loadingExtras = false;
+    if (alive) {
+      const vndbShotCount = bySource.vndb?.length ?? 0;
+      const vndbPreferred = order.indexOf("vndb") < order.indexOf("nextmoe");
+      const ordered: Choice[] = [];
+      for (const src of order) {
+        const items = bySource[src];
+        if (!items?.length) continue;
+        if (src === "nextmoe") {
+          // Deduplicate NextMoe mirrors of VNDB covers and screenshots when direct VNDB
+          // entries are already loaded; keep them as fallback if VNDB returned none.
+          ordered.push(
+            ...items.filter((item) => {
+              if (item.kind === "banner") return true;
+              if (item.origin?.toLowerCase() !== "vndb") return true;
+              if (item.kind === "cg") return vndbShotCount === 0;
+              return !vn || !vndbPreferred;
+            }),
+          );
+        } else if (src === "vndb") {
+          // If NextMoe outranks VNDB and already supplied mirrored VNDB CGs, skip duplicates.
+          const nmHasVndbCgs =
+            !vndbPreferred && (bySource.nextmoe ?? []).some((i) => i.kind === "cg" && i.origin?.toLowerCase() === "vndb");
+          if (!nmHasVndbCgs) ordered.push(...items);
+        } else {
+          ordered.push(...items);
+        }
+      }
+      ordered.push(...localShots);
+      appendUnique(ordered);
+      loadingExtras = false;
+    }
   }
   function reset() {
     zoom = 1;
     cx = cy = 0.5;
-    mode = 0;
+    mode = defaultMode;
     free = clamp(source, 0.3, 3);
   }
   function pick(item: Choice) {
@@ -501,7 +581,7 @@
         />{Math.round(zoom * 100)}%</label
       >
       <div class="hint">
-        <small>{t("拖动边角缩放，拖动框内移动")}</small><button class="quiet" disabled={!ready || saving || hidden || (mode === 0 && zoom === 1 && cx === 0.5 && cy === 0.5)} onclick={reset}
+        <small>{t("拖动边角缩放，拖动框内移动")}</small><button class="quiet" disabled={!ready || saving || hidden || (mode === defaultMode && zoom === 1 && cx === 0.5 && cy === 0.5)} onclick={reset}
           >{t("重置")}</button
         >
       </div>

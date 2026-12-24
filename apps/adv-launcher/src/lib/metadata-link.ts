@@ -31,7 +31,7 @@ function put(entry: LibraryGame | null): void {
 
 /** In the preview: shows what is linked now. */
 export function refreshPreview(game: Game): void {
-  const { brand, year, cover, banner } = workFacts(game);
+  const { brand, year, cover, banner } = workFacts(game, prefs.sourceOrder);
   game.brand = brand;
   game.year = year;
   game.coverUrl = game.customCover ?? cover;
@@ -99,7 +99,7 @@ export async function fillFromNextmoe(): Promise<number> {
 }
 
 export function lacksNextmoe(game: Game): boolean {
-  return !!game.vndb && !game.works?.some((work) => work.source === "nextmoe" && work.banner);
+  return !!game.vndb && !game.works?.some((work) => work.source === "nextmoe" && !!(work.banner || work.bannerImage));
 }
 
 /** Removes one source, or the whole link. */

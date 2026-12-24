@@ -42,7 +42,7 @@ export function placeholderCover(id: string): string {
 
 /** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
-  const facts = workFacts(g);
+  const facts = workFacts(g, prefs.sourceOrder);
   return {
     id: g.id,
     title: g.title,
@@ -73,7 +73,7 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
 
 /** Converts an archived host play record into the shared Game shape for stats and save labels. */
 export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0, 30)): Game {
-  const facts = workFacts(r);
+  const facts = workFacts(r, prefs.sourceOrder);
   return {
     id: r.id,
     title: r.title,
@@ -261,6 +261,19 @@ class Library {
 
   count(filter: LibraryFilter): number {
     return this.#counts[filter];
+  }
+
+  /** Re-applies source priority (`prefs.sourceOrder`) to loaded games and archived records. */
+  applySourceOrder(): void {
+    const apply = (game: Game) => {
+      const facts = workFacts(game, prefs.sourceOrder);
+      game.brand = facts.brand;
+      game.year = facts.year;
+      game.coverUrl = game.customCover ?? facts.cover;
+      game.immersiveUrl = game.immersiveCover ?? facts.banner ?? game.coverUrl;
+    };
+    for (const game of this.games) apply(game);
+    for (const record of this.records) apply(record);
   }
 
   /** Puts an entry the host returned in place of the one with its id (or appends it). */

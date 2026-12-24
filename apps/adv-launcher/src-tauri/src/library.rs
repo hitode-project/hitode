@@ -214,6 +214,17 @@ impl LibraryGame {
             || self.vndb.as_ref().is_some_and(|v| v.cover.is_some())
             || self.works.iter().any(|w| w.cover.is_some())
     }
+
+    /// True when the active default cover is already wider than 1.2:1, so
+    /// Immersive mode should keep it instead of substituting a scraped banner.
+    pub(crate) fn has_wide_cover(&self, data_dir: &Path) -> bool {
+        let active = self
+            .custom_cover
+            .as_deref()
+            .or_else(|| self.vndb.as_ref().and_then(|v| v.cover.as_deref()))
+            .or_else(|| self.works.iter().find_map(|w| w.cover.as_deref()));
+        active.is_some_and(|name| crate::covers::is_wide_file(data_dir, name))
+    }
 }
 
 fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
@@ -601,6 +612,11 @@ impl Library {
             game.vndb = novel;
             if let Some(title) = title {
                 game.title = title;
+            }
+            if game.has_wide_cover(&dir) {
+                for work in &mut game.works {
+                    work.banner = None;
+                }
             }
         })
     }

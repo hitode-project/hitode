@@ -37,12 +37,14 @@ export const SOURCE_PREF = { vndb: "fetchVndb", nextmoe: "fetchNextmoe", bangumi
 /** The sources beside VNDB that a player can allow, in lookup order. */
 export const OTHER_SOURCES = ["nextmoe", "bangumi"] as const;
 
-/** The player's order of the sources; without one, what suits the language. */
-export function sourceOrder(saved: readonly Source[] | null | undefined, locale: string): Source[] {
-  const usual: Source[] = locale === "en" ? ["vndb", "nextmoe", "bangumi"] : ["nextmoe", "bangumi", "vndb"];
+/** Default priority across the three metadata sources. */
+export const DEFAULT_SOURCE_ORDER: readonly Source[] = ["vndb", "nextmoe", "bangumi"];
+
+/** The player's order of the sources; defaults to VNDB, NextMoe, Bangumi. */
+export function sourceOrder(saved: readonly Source[] | null | undefined, _locale = ""): Source[] {
   // Stored settings may be damaged or older than a source.
-  const known = Array.isArray(saved) ? saved.filter((source) => usual.includes(source)) : [];
-  return [...new Set([...known, ...usual])];
+  const known = Array.isArray(saved) ? saved.filter((source) => DEFAULT_SOURCE_ORDER.includes(source)) : [];
+  return [...new Set([...known, ...DEFAULT_SOURCE_ORDER])];
 }
 
 /**
@@ -75,11 +77,21 @@ export function workKey({ vndb, works = [] }: Linked): { source: Source; id: str
   return id && named.size === 1 ? { source: "vndb", id } : { source: linked.source, id: linked.id };
 }
 
-/** What the library shows of the linked work beside its own title. */
-export function workFacts({ vndb, works = [] }: Linked) {
-  const facts = [...(vndb ? [vndb] : []), ...works];
+/** What the library shows of the linked work beside its own title, following `sourceOrder`. */
+export function workFacts({ vndb, works = [] }: Linked, saved?: readonly Source[] | null) {
+  const order = sourceOrder(saved);
+  const facts: Array<{
+    source: Source;
+    developers: { name: string }[];
+    released: string | null;
+    cover?: string | null | undefined;
+    banner?: string | null | undefined;
+  }> = [
+    ...(vndb ? [{ source: "vndb" as const, developers: vndb.developers, released: vndb.released, cover: vndb.cover }] : []),
+    ...works,
+  ].sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source));
   const developers = facts.find((fact) => fact.developers.length > 0)?.developers ?? [];
-  const banner = works.find((work) => work.banner)?.banner ?? undefined;
+  const banner = facts.find((fact) => fact.banner)?.banner ?? undefined;
   return {
     brand: developers.map((developer) => developer.name).join(" / "),
     year: Number(facts.find((fact) => fact.released)?.released?.slice(0, 4)) || 0,

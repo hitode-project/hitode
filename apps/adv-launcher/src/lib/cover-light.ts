@@ -34,9 +34,31 @@ export const isUpright = (width: number, height: number) => height >= width * 1.
 const WORDS_WIDTH = 400, WORDS_HEIGHT = 400;
 
 /**
- * Where the cover goes on a stage of `width` by `height`. Art is never cropped.
- * It may grow to one and a half times its own pixels, wide art to twice, as it
- * has no clear edge to give the softness away.
+ * Ideal aspect ratio for a wide Immersive hero artwork on a screen of `width`
+ * by `height`, filling the right-side hero stage down to the cover strip with
+ * zero cropping and zero intrusion into the left copy column.
+ */
+export function idealImmersiveRatio(width: number, height: number): number {
+  const w = Math.max(width || 1920, 860);
+  const h = Math.max(height || 1080, 560);
+  const shelf = shelfHeight(w, h);
+  if (isUpright(w, h)) {
+    const room = Math.max(240, Math.min(h * .56, h - shelf - WORDS_HEIGHT));
+    return Math.round(Math.min(2, Math.max(1.25, w / room)) * 100) / 100;
+  }
+  const floor = h - shelf;
+  const hMax = shelf ? floor + shelf * .15 : h;
+  const artW = Math.min(w * (shelf ? .68 : .64), (w - WORDS_WIDTH) / .95);
+  return Math.round(Math.min(2, Math.max(1.25, artW / hMax)) * 100) / 100;
+}
+
+/**
+ * Where the cover goes on a stage of `width` by `height`.
+ * Framed covers never crop and grow at most 1.5× their natural pixels.
+ * Wide melting art (`ratio > MELT_RATIO`) fills the right-side hero stage down
+ * to the cover strip — matching 4:3/3:2 key art without cropping and gently
+ * center-cropping wider 16:9 banners horizontally (at most ~14% per side) so
+ * they never hang in the top-right corner or intrude into the left copy column.
  */
 export function coverBox(width: number, height: number, ratio: number, natural = Infinity): CoverBox {
   const melts = ratio > MELT_RATIO;
@@ -50,17 +72,27 @@ export function coverBox(width: number, height: number, ratio: number, natural =
     const w = Math.min(natural * (melts ? 2 : 1.5), melts ? width : width * .62, room * ratio);
     return { x: melts ? width - w : (width - w) / 2, y: top, width: w, height: w / ratio, melts, words: width };
   }
+  if (melts) {
+    const hMax = shelf ? floor + shelf * .15 : height;
+    const w = Math.min(
+      natural * 2.5,
+      width * (shelf ? .68 : .64),
+      (width - WORDS_WIDTH) / .95,
+      hMax * ratio,
+    );
+    const h = Math.min(hMax, (w / ratio) * 1.38);
+    // Wide art fills the right side down to the strip and melts softly at its left
+    // and bottom edges; words stay cleanly on the left without art intruding.
+    return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * (shelf ? .95 : 1) };
+  }
   const side = Math.max(margin, width * .075);
   const w = Math.min(
-    natural * (melts ? 2 : 1.5),
-    melts
-      ? Math.min(width * (shelf ? .66 : .62), (width - WORDS_WIDTH) / .95, (floor + shelf * .15) * ratio)
-      : Math.min(width * .42, width - side - WORDS_WIDTH - 80, (floor - (shelf ? margin : 2 * margin)) * ratio),
+    natural * 1.5,
+    width * .42,
+    width - side - WORDS_WIDTH - 80,
+    (floor - (shelf ? margin : 2 * margin)) * ratio,
   );
   const h = w / ratio;
-  // Wide art fills the top right corner and is mirrored below, as by water.
-  // Beside a row it is a little wider, and the words reach into its soft edge.
-  if (melts) return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * (shelf ? .95 : 1) };
   const x = width - side - w;
   const y = shelf ? Math.max(margin, (floor + margin - h) / 2) : (height - h) / 2;
   return { x, y, width: w, height: h, melts, words: x };
@@ -136,9 +168,19 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, rays, calm, 
   const spill = surface(document.createElement("canvas"), COLUMNS, rows);
   const mask = surface(document.createElement("canvas"), COLUMNS, rows);
   if (!spill || !mask) return;
+  const imgRatio = image.naturalWidth / image.naturalHeight;
+  const boxRatio = box.width / box.height;
+  let sx = 0, sy = 0, sw = image.naturalWidth, sh = image.naturalHeight;
+  if (imgRatio > boxRatio * 1.001) {
+    sw = image.naturalHeight * boxRatio;
+    sx = (image.naturalWidth - sw) / 2;
+  } else if (boxRatio > imgRatio * 1.001) {
+    sh = image.naturalWidth / boxRatio;
+    sy = (image.naturalHeight - sh) / 2;
+  }
   for (const i of [-1, 0, 1]) for (const j of [-1, 0, 1]) {
     spill.ctx.setTransform(i ? -1 : 1, 0, 0, j ? -1 : 1, x + i * w + (i ? w : 0), y + j * h + (j ? h : 0));
-    spill.ctx.drawImage(image, 0, 0, w, h);
+    spill.ctx.drawImage(image, sx, sy, sw, sh, 0, 0, w, h);
   }
   spill.ctx.resetTransform();
   blur(spill, [.6, 1.2, 1.8, 2.4]);

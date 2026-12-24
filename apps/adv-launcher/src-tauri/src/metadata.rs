@@ -481,18 +481,48 @@ mod nextmoe {
     }
 
     pub(super) fn artworks(id: &str) -> Result<Vec<ArtworkOption>, String> {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen_urls = std::collections::HashSet::new();
+        let mut seen_hashes = std::collections::HashSet::new();
         let mut out = Vec::new();
-        if let Some(work) = entry(id)?
-            && let Some(banner) = work.banner_image
-            && seen.insert(banner.thumbnail.clone())
+        let mut accept = |url: &str, hash: Option<&str>, thumbhash: Option<&str>| -> bool {
+            if !seen_urls.insert(url.to_owned()) {
+                return false;
+            }
+            if let Some(h) = hash.filter(|s| !s.is_empty())
+                && !seen_hashes.insert(format!("h:{h}"))
+            {
+                return false;
+            }
+            if let Some(th) = thumbhash.filter(|s| !s.is_empty())
+                && !seen_hashes.insert(format!("t:{th}"))
+            {
+                return false;
+            }
+            true
+        };
+        if let Ok(found) = works(&[("ids", id)])
+            && let Some(item) =
+                list(&found["items"]).find(|it| text(&it["id"]).as_deref() == Some(id))
+            && let Some(url) = text(&item["banner"]["url"])
+            && accept(
+                &url,
+                text(&item["banner"]["hash"]).as_deref(),
+                text(&item["banner"]["thumbhash"]).as_deref(),
+            )
         {
+            let nsfw_work = item["content_limit"] == "nsfw";
             out.push(ArtworkOption {
                 id: format!("nextmoe-banner-{id}"),
                 kind: "banner".into(),
                 title: "NextMoe Banner".into(),
-                dims: None,
-                image: banner,
+                origin: text(&item["banner"]["source"]),
+                hash: text(&item["banner"]["hash"]).or_else(|| text(&item["banner"]["thumbhash"])),
+                dims: dims(&item["banner"]),
+                image: Image {
+                    url: None,
+                    thumbnail: url,
+                    sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
+                },
             });
         }
         if let Ok(shots) = subresource(id, "screenshots") {
@@ -500,16 +530,21 @@ mod nextmoe {
                 let Some(url) = text(&item["url"]) else {
                     continue;
                 };
-                if !seen.insert(url.clone()) {
+                let hash = text(&item["hash"]);
+                let thumbhash = text(&item["thumbhash"]);
+                if !accept(&url, hash.as_deref(), thumbhash.as_deref()) {
                     continue;
                 }
-                let item_id = text(&item["hash"])
+                let item_id = hash
+                    .clone()
                     .or_else(|| text(&item["identity"]))
                     .unwrap_or_else(|| format!("shot-{index}"));
                 out.push(ArtworkOption {
                     id: item_id,
                     kind: "cg".into(),
                     title: text(&item["caption"]).unwrap_or_else(|| "CG".into()),
+                    origin: text(&item["source"]),
+                    hash: hash.or(thumbhash),
                     dims: dims(item),
                     image: Image {
                         url: None,
@@ -521,26 +556,37 @@ mod nextmoe {
         }
         if let Ok(covers) = subresource(id, "covers") {
             for (index, item) in list(&covers["items"]).enumerate() {
-                let Some(url) = text(&item["url"]) else {
-                    continue;
-                };
-                if !seen.insert(url.clone()) {
-                    continue;
-                }
                 let kind = match item["cover_kind"].as_str() {
                     Some("pkgfront") => "pkgfront",
                     Some("dig") => "dig",
-                    _ => "main",
+                    Some("main") | None => "main",
+                    // Skip box backs, spines, discs, and packaging inserts.
+                    Some(_) => continue,
                 };
+                let size = dims(item);
+                if size.is_some_and(|[w, h]| w < 300 && h < 300) {
+                    continue;
+                }
+                let Some(url) = text(&item["url"]) else {
+                    continue;
+                };
+                let hash = text(&item["hash"]);
+                let thumbhash = text(&item["thumbhash"]);
+                if !accept(&url, hash.as_deref(), thumbhash.as_deref()) {
+                    continue;
+                }
                 let item_id = text(&item["id"])
-                    .or_else(|| text(&item["hash"]))
+                    .or_else(|| hash.clone())
                     .unwrap_or_else(|| format!("cover-{index}"));
-                let label = text(&item["source"]).unwrap_or_else(|| "NextMoe".into());
+                let origin = text(&item["source"]);
+                let label = origin.clone().unwrap_or_else(|| "NextMoe".into());
                 out.push(ArtworkOption {
                     id: item_id,
                     kind: kind.into(),
                     title: label,
-                    dims: dims(item),
+                    origin,
+                    hash: hash.or(thumbhash),
+                    dims: size,
                     image: Image {
                         url: None,
                         thumbnail: url,
@@ -824,26 +870,75 @@ pub struct ArtworkOption {
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub dims: Option<[u32; 2]>,
     pub image: Image,
 }
 
+#[derive(Serialize)]
+pub struct ArtworkList {
+    pub work_id: String,
+    pub items: Vec<ArtworkOption>,
+}
+
 #[tauri::command]
-pub async fn metadata_artworks(source: Source, work: String) -> Result<Vec<ArtworkOption>, String> {
+pub async fn metadata_artworks(
+    source: Source,
+    work: Option<String>,
+    vndb: Option<String>,
+) -> Result<ArtworkList, String> {
     blocking(move || match source {
-        Source::Nextmoe => nextmoe::artworks(&work),
-        Source::Bangumi => Ok(source
-            .entry(&work)?
-            .image
-            .map(|image| ArtworkOption {
-                id: format!("bangumi-{work}"),
-                kind: "main".into(),
-                title: source.name().into(),
-                dims: None,
-                image,
+        Source::Nextmoe => {
+            let resolved_id = match work.filter(|id| !id.is_empty()) {
+                Some(id) => id,
+                None => {
+                    let Some(vn) = vndb.filter(|id| !id.is_empty()) else {
+                        return Ok(ArtworkList {
+                            work_id: String::new(),
+                            items: Vec::new(),
+                        });
+                    };
+                    let Some(found) = nextmoe::find("vndb", &vn)? else {
+                        return Ok(ArtworkList {
+                            work_id: String::new(),
+                            items: Vec::new(),
+                        });
+                    };
+                    found.id
+                }
+            };
+            let items = nextmoe::artworks(&resolved_id)?;
+            Ok(ArtworkList {
+                work_id: resolved_id,
+                items,
             })
-            .into_iter()
-            .collect()),
+        }
+        Source::Bangumi => {
+            let Some(id) = work.filter(|id| !id.is_empty()) else {
+                return Ok(ArtworkList {
+                    work_id: String::new(),
+                    items: Vec::new(),
+                });
+            };
+            let items = source
+                .entry(&id)?
+                .image
+                .map(|image| ArtworkOption {
+                    id: format!("bangumi-{id}"),
+                    kind: "main".into(),
+                    title: source.name().into(),
+                    origin: Some("bangumi".into()),
+                    hash: None,
+                    dims: None,
+                    image,
+                })
+                .into_iter()
+                .collect();
+            Ok(ArtworkList { work_id: id, items })
+        }
     })
     .await
 }
@@ -935,7 +1030,6 @@ pub async fn metadata_apply(
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     crate::vndb::cover_job(quality, move |quality| {
         let mut work = source.entry(&work)?;
-        store_banner(&mut work, &dir, quality);
         let mut novel: Option<Novel> = match &work.vndb {
             Some(vn) => crate::vndb::lookup(vn, 1, quality.lookup())?
                 .results
@@ -950,6 +1044,20 @@ pub async fn metadata_apply(
         } else {
             store_cover(&mut work, &dir, quality, || state.lock().unwrap())
         };
+        let wide_cover = novel
+            .as_ref()
+            .and_then(|n| n.cover.as_deref())
+            .or(work.cover.as_deref())
+            .is_some_and(|name| crate::covers::is_wide_file(&dir, name));
+        if !wide_cover {
+            drop(guard);
+            store_banner(&mut work, &dir, quality);
+            let mut library = state.lock().unwrap();
+            return library
+                .link_work(&id, novel, work, title)
+                .map(present_game)
+                .map_err(|e| e.to_string());
+        }
         let mut library = guard.unwrap_or_else(|| state.lock().unwrap());
         library
             .link_work(&id, novel, work, title)
@@ -960,8 +1068,8 @@ pub async fn metadata_apply(
 }
 
 /// Adds what the given sources know about the linked work: a cover when the
-/// game has none, any widescreen banner, and the VNDB entry when they name one
-/// it lacks.
+/// game has none, any widescreen banner when its default cover is not already
+/// horizontal, and the VNDB entry when they name one it lacks.
 #[tauri::command]
 pub async fn metadata_enrich(
     app: tauri::AppHandle,
@@ -978,9 +1086,6 @@ pub async fn metadata_enrich(
         };
         let key = Key::of(&game).ok_or("Link a work first")?;
         let mut found = gather(&game, &sources)?;
-        for work in &mut found {
-            store_banner(work, &dir, quality);
-        }
         // VNDB may list the work by now. Without an answer the next refresh asks again.
         let mut novel = if game.vndb.is_none() {
             named_vndb(&game, &found).and_then(|vn| {
@@ -1003,6 +1108,23 @@ pub async fn metadata_enrich(
                         .find_map(|work| store_cover(work, &dir, quality, lock))
                 })
         };
+        let wide_cover = game.has_wide_cover(&dir)
+            || novel
+                .as_ref()
+                .and_then(|n| n.cover.as_deref())
+                .or_else(|| found.iter().find_map(|w| w.cover.as_deref()))
+                .is_some_and(|name| crate::covers::is_wide_file(&dir, name));
+        if !wide_cover {
+            drop(guard);
+            for work in &mut found {
+                store_banner(work, &dir, quality);
+            }
+            let mut library = state.lock().unwrap();
+            return library
+                .add_works(&id, &key, novel, found)
+                .map(present_game)
+                .map_err(|e| e.to_string());
+        }
         let mut library = guard.unwrap_or_else(|| state.lock().unwrap());
         library
             .add_works(&id, &key, novel, found)
@@ -1012,9 +1134,10 @@ pub async fn metadata_enrich(
     .await
 }
 
-/// Fetches NextMoe's entries (including introductions and widescreen banners)
-/// for all games linked to VNDB that lack one, and returns the games that
-/// changed. Only VNDB identifiers are sent.
+/// Fetches NextMoe's entries (including introductions, and widescreen banners
+/// for games without a horizontal default cover) for all games linked to VNDB
+/// that lack one, and returns the games that changed. Only VNDB identifiers are
+/// sent.
 #[tauri::command]
 pub async fn metadata_fill(
     app: tauri::AppHandle,
@@ -1024,28 +1147,36 @@ pub async fn metadata_fill(
     let quality = quality.unwrap_or_default();
     blocking(move || {
         let state = app.state::<Mutex<Library>>();
-        let wanted: Vec<(String, String)> = state
+        let wanted: Vec<(String, String, bool)> = state
             .lock()
             .unwrap()
             .games
             .iter()
-            .filter(|game| {
-                !game
-                    .works
-                    .iter()
-                    .any(|w| w.source == Source::Nextmoe && w.banner.is_some())
+            .filter_map(|game| {
+                let vn = game.vndb.as_ref()?.id.clone();
+                let needs_banner = !game.has_wide_cover(&dir);
+                let satisfied = game.works.iter().any(|w| {
+                    w.source == Source::Nextmoe
+                        && if needs_banner {
+                            w.banner.is_some()
+                        } else {
+                            w.banner_image.is_some()
+                        }
+                });
+                (!satisfied).then_some((game.id.clone(), vn, needs_banner))
             })
-            .filter_map(|game| Some((game.id.clone(), game.vndb.as_ref()?.id.clone())))
             .collect();
         let mut changed = Vec::new();
         for batch in wanted.chunks(BATCH) {
-            let ids: Vec<_> = batch.iter().map(|(_, vn)| vn.clone()).collect();
+            let ids: Vec<_> = batch.iter().map(|(_, vn, _)| vn.clone()).collect();
             let mut found = nextmoe::find_all(&ids)?;
-            for work in found.values_mut() {
-                store_banner(work, &dir, quality);
+            for (_, vn, needs_banner) in batch {
+                if *needs_banner && let Some(work) = found.get_mut(vn) {
+                    store_banner(work, &dir, quality);
+                }
             }
             let mut library = state.lock().unwrap();
-            for (id, vn) in batch {
+            for (id, vn, _) in batch {
                 let Some(work) = found.get(vn) else { continue };
                 let key = Key(format!("vndb:{vn}"));
                 // The game may be gone or linked elsewhere by now.

@@ -821,10 +821,16 @@
   /* Wide art has no edge: it goes over into the light. The mask is on the
      cover itself, so it stays on while the cover flies to the launch screen. */
   .melts .art :global(.cv.hero) {
+    height: 100%;
+    aspect-ratio: auto;
     border-radius: 0;
     box-shadow: none;
     mask-image: linear-gradient(to right, transparent 1%, #000 16%), linear-gradient(#000 90%, transparent 99.5%);
     mask-composite: intersect;
+  }
+  .melts .art :global(.cv.hero img) {
+    object-fit: cover;
+    object-position: center;
   }
   .shelved.melts .art :global(.cv.hero) {
     mask-image: linear-gradient(to right, transparent 1%, #0003 6%, #000c 13%, #000 19%), linear-gradient(#000 86%, transparent 99.5%);

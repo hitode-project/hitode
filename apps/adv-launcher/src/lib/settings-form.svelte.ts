@@ -28,6 +28,7 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
   // Changing a switch answers the guide's question too.
   if (key === "fetchVndb") prefs.vndbAsked = true;
   if (key === "fetchVndb" || key === "fetchNextmoe" || key === "fetchBangumi") prefs.sourcesAsked = true;
+  if (key === "sourceOrder") library.applySourceOrder();
   savePrefs();
 }
 

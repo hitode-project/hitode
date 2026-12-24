@@ -40,7 +40,17 @@ test("the player's order decides between sources in the same language", () => {
   assert.equal(gameIntro(game, "zh", ["vndb", "bangumi", "nextmoe"])!.source, "bangumi");
   assert.deepEqual(automaticSources({ fetchNextmoe: true, fetchBangumi: true, sourceOrder: ["bangumi", "vndb", "nextmoe"] }), ["bangumi", "nextmoe"]);
   assert.deepEqual(sourceOrder(["bangumi", "bangumi", "gone" as "vndb"], "en"), ["bangumi", "vndb", "nextmoe"]);
-  assert.deepEqual(sourceOrder("x" as unknown as null, "zh"), ["nextmoe", "bangumi", "vndb"]);
+  assert.deepEqual(sourceOrder("x" as unknown as null, "zh"), ["vndb", "nextmoe", "bangumi"]);
+  const multi = {
+    vndb: { ...novel("v1", null), cover: "vndb.jpg" },
+    works: [
+      work("nextmoe", "7", [], { cover: "nm.jpg", banner: "nm-b.jpg" }),
+      work("bangumi", "41", [], { cover: "bgm.jpg" }),
+    ],
+  };
+  assert.equal(workFacts(multi).cover, "vndb.jpg");
+  assert.equal(workFacts(multi, ["bangumi", "nextmoe", "vndb"]).cover, "bgm.jpg");
+  assert.equal(workFacts(multi, ["nextmoe", "vndb", "bangumi"]).cover, "nm.jpg");
 });
 
 // spec: HOST-VNDB-3

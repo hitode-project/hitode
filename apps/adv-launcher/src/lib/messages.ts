@@ -978,6 +978,7 @@ export const messages: Record<string, [string, string]> = {
   "调整画面宽度": ["Adjust frame width", "画面幅を調整"],
   "调整画面高度": ["Adjust frame height", "画面高さを調整"],
   "原比例": ["Original", "元の比率"],
+  "推荐 {0}": ["Best {0}", "推奨 {0}"],
   "满屏": ["Fill", "全画面"],
   "目标比例": ["Aspect ratio", "アスペクト比"],
   "画面大小": ["Frame size", "画面サイズ"],

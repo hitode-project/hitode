@@ -5,7 +5,7 @@ import type { LibraryGame, Novel, Work } from "./host";
 import { library } from "./library.svelte";
 import { previewNovels } from "./fake-import";
 import { t } from "./i18n.svelte";
-import { SOURCES, sourceOrder, workFacts } from "./metadata";
+import { OTHER_SOURCES, SOURCES, sourceOrder, workFacts } from "./metadata";
 import { coverQuery, cropBox, type Crop } from "./cover-crop";
 
 export type CoverSlot = "cover" | "immersive";
@@ -19,6 +19,10 @@ export type Choice = {
   localShot?: string;
   /** The entry of another source that has this picture; VNDB without one. */
   work?: Pick<Work, "source" | "id">;
+  /** Upstream mirror origin reported by a source (e.g. `"vndb"` inside NextMoe). */
+  origin?: string;
+  /** Content or perceptual hash reported by a source for cross-item deduplication. */
+  hash?: string;
   kind: "main" | "banner" | "cg" | "dig" | "pkgfront" | "screenshot" | "local" | "current";
   title: string;
   dims?: [number, number];
@@ -104,16 +108,37 @@ export async function vndbScreenshots(vn: Novel): Promise<Choice[]> {
   }));
 }
 
-export async function workArtworks(work: Pick<Work, "source" | "id">): Promise<Choice[]> {
+export async function workArtworks(
+  source: Work["source"],
+  workId?: string,
+  vndbId?: string,
+): Promise<Choice[]> {
   if (!inTauri) return [];
-  const rows = await call<
-    { id: string; kind: string; title: string; dims?: [number, number]; image: NonNullable<Novel["image"]> }[]
-  >("metadata_artworks", { source: work.source, work: work.id }, []);
-  return rows.map((row) => ({
+  const res = await call<{
+    work_id: string;
+    items: {
+      id: string;
+      kind: string;
+      title: string;
+      origin?: string;
+      hash?: string;
+      dims?: [number, number];
+      image: NonNullable<Novel["image"]>;
+    }[];
+  }>(
+    "metadata_artworks",
+    { source, work: workId ?? null, vndb: vndbId ?? null },
+    { work_id: "", items: [] },
+  );
+  if (!res.work_id) return [];
+  const work = { source, id: res.work_id };
+  return res.items.map((row) => ({
     kind: (row.kind === "banner" || row.kind === "cg" || row.kind === "pkgfront" || row.kind === "dig"
       ? row.kind
       : "main") as Choice["kind"],
     title: row.title,
+    ...(row.origin ? { origin: row.origin } : {}),
+    ...(row.hash ? { hash: row.hash } : {}),
     ...(row.dims ? { dims: row.dims } : {}),
     image: row.image,
     work,
@@ -258,12 +283,12 @@ export async function changeCover(
     library.put(result);
   } else if (slot === "immersive") {
     game.immersiveCover = data;
-    game.immersiveUrl = data ?? workFacts(game).banner ?? game.coverUrl;
+    game.immersiveUrl = data ?? workFacts(game, prefs.sourceOrder).banner ?? game.coverUrl;
     game.nsfw ||= adult;
   } else {
     game.customCover = data;
-    game.coverUrl = data ?? workFacts(game).cover ?? game.vndb?.image?.thumbnail;
-    game.immersiveUrl = game.immersiveCover ?? workFacts(game).banner ?? game.coverUrl;
+    game.coverUrl = data ?? workFacts(game, prefs.sourceOrder).cover ?? game.vndb?.image?.thumbnail;
+    game.immersiveUrl = game.immersiveCover ?? workFacts(game, prefs.sourceOrder).banner ?? game.coverUrl;
     game.nsfw ||= adult;
   }
   delete library.revealed[game.id];
@@ -279,10 +304,12 @@ export async function refreshCover(game: Game, replace: boolean) {
     );
     if (!entry) throw Error(t("保存失败"));
     library.put(entry);
-    if (prefs.fetchNextmoe) {
+    const order = sourceOrder(prefs.sourceOrder);
+    const extras = [...OTHER_SOURCES].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    for (const source of extras) {
       const enriched = await call<LibraryGame | null>(
         "metadata_enrich",
-        { id: game.id, sources: ["nextmoe"], quality: prefs.coverQuality },
+        { id: game.id, sources: [source], quality: prefs.coverQuality },
         null,
       ).catch(() => null);
       if (enriched) library.put(enriched);
@@ -294,7 +321,7 @@ export async function refreshCover(game: Game, replace: boolean) {
     await decodeImage(src);
     game.customCover = null;
     game.coverUrl = src;
-    game.immersiveUrl = game.immersiveCover ?? workFacts(game).banner ?? src;
+    game.immersiveUrl = game.immersiveCover ?? workFacts(game, prefs.sourceOrder).banner ?? src;
   }
   delete library.revealed[game.id];
 }
