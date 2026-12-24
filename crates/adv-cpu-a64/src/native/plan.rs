@@ -42,6 +42,9 @@ fn split_ticks(ns: u64) -> u64 {
 
 const NO_LIMIT: u32 = i32::MAX as u32;
 const SHORT_JOB: Duration = Duration::from_nanos(WAKE_NS);
+/// How long a short job keeps its loop from offering: twice as long after
+/// each trial, up to a frame. A trial costs every peer a scheduler turn.
+const SHORT_PAUSE_NS: std::ops::RangeInclusive<u64> = 1_000_000..=16_000_000;
 
 /// Accumulated AArch64 instruction words. Settled row forms keep their
 /// measured credit while successful-work sampling is patched out.
@@ -126,8 +129,16 @@ pub(super) struct JobPlan {
     forms: Cell<u8>,
     building: Cell<bool>,
     pub reoffer: Cell<u32>,
-    /// Eligible offers to skip after a refused or short job.
+    /// Eligible offers to skip after a refused job.
     backoff: Cell<u32>,
+    /// The ns of the last pause after a short job, and the tick it ends.
+    pause: Cell<u64>,
+    resume: Cell<u64>,
+    /// Jobs a round of this loop holds; one straggler only halves it.
+    round: Cell<u32>,
+    /// The jobs since the last offer, their total ns, and how many jobs of
+    /// any loop their round started.
+    trial: Cell<(u32, u64, u32)>,
     pub mode: Cell<Mode>,
     /// Instructions and time per outer iteration, once a job showed them.
     pub per_iteration: Cell<Option<(u64, f64)>>,
@@ -200,6 +211,10 @@ impl JobPlan {
             building: Cell::new(false),
             reoffer: Cell::new(1),
             backoff: Cell::new(0),
+            pause: Cell::new(0),
+            resume: Cell::new(0),
+            round: Cell::new(0),
+            trial: Cell::default(),
             mode: Cell::new(mode),
             per_iteration: Cell::new(None),
             sampled_work: Cell::new(0),
@@ -278,6 +293,9 @@ impl JobPlan {
     pub fn offer_due(&self, gate: &OfferGate, now: fn() -> u64, cost: u64) -> bool {
         use std::sync::atomic::Ordering::Relaxed;
 
+        if self.trial.get().0 != 0 {
+            self.settle(now());
+        }
         let due = gate.stale.load(Relaxed) != 0
             || cost != 0
                 && (gate.split_over.load(Relaxed) != 0
@@ -290,7 +308,7 @@ impl JobPlan {
             self.backoff.set(skip - 1);
             return false;
         }
-        true
+        self.pause.get() == 0 || now() >= self.resume.get()
     }
 
     pub fn iteration(&self) -> bool {
@@ -331,7 +349,7 @@ impl JobPlan {
         iteration: bool,
         deadline_recall: bool,
         completion: &adv_cpu_core::backend::Completion<Option<crate::ExecutionContext>>,
-        slice: u32,
+        round: u32,
     ) {
         if iteration {
             if self.mode.get() == Mode::Trial
@@ -359,14 +377,36 @@ impl JobPlan {
         if completion.requires_owner || matches!(self.mode.get(), Mode::Trial | Mode::Iteration) {
             return;
         }
-        // Short jobs do not amortize admission and queueing. Give them
-        // another trial after about one ordinary slice. A deadline recall
-        // ended early because the slice closed, not because the job was short.
-        if !deadline_recall && completion.elapsed < SHORT_JOB {
-            let skip = (u64::from(slice) / completion.retired.max(1)) as u32;
-            self.back_off(skip.max(REOFFER));
+        // A deadline recall ended early because the slice closed, not because
+        // the job was short.
+        if !deadline_recall || completion.elapsed >= SHORT_JOB {
+            let (jobs, ns, started) = self.trial.get();
+            let ns = ns + completion.elapsed.as_nanos() as u64;
+            self.trial.set((jobs + 1, ns, started.max(round)));
         }
         self.defer_offer();
+    }
+
+    /// Judges the jobs since the last offer together, in whatever order they
+    /// ended. Short jobs do not amortize admission and queueing: a wake pays
+    /// if a round of them takes twice as long. Contexts spread over several
+    /// loops share one round, so its size counts the jobs of all of them.
+    fn settle(&self, now: u64) {
+        let (jobs, ns, started) = self.trial.take();
+        if jobs == 0 {
+            return;
+        }
+        let team = started
+            .min(adv_cpu_core::PROCESSORS)
+            .max(self.round.get() / 2);
+        self.round.set(team);
+        if ns / u64::from(jobs) * u64::from(team.max(2)) >= SHORT_JOB.as_nanos() as u64 * 2 {
+            self.pause.set(0);
+            return;
+        }
+        let pause = (self.pause.get() * 2).clamp(*SHORT_PAUSE_NS.start(), *SHORT_PAUSE_NS.end());
+        self.pause.set(pause);
+        self.resume.set(now.saturating_add(split_ticks(pause)));
     }
 }
 
@@ -1135,13 +1175,59 @@ mod tests {
             helpers: Duration::ZERO,
             requires_owner: false,
         };
-        plan.observe(0x1000, false, true, &completion, COMPUTATION_SLICE);
+        plan.observe(0x1000, false, true, &completion, 1);
         let gate = OfferGate {
             stale: AtomicU32::new(1),
             split_over: AtomicU32::new(0),
             split_deadline: AtomicU64::new(u64::MAX),
         };
         assert!(plan.offer_due(&gate, || 0, 0));
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn a_round_is_short_only_if_it_does_not_repay_a_wake() {
+        let gate = OfferGate {
+            stale: AtomicU32::new(1),
+            split_over: AtomicU32::new(0),
+            split_deadline: AtomicU64::new(u64::MAX),
+        };
+        let run = |plan: &JobPlan, jobs: &[f64]| {
+            for &wakes in jobs {
+                let completion = Completion {
+                    id: 0,
+                    context: None,
+                    retired: 1,
+                    optimized: 0,
+                    elapsed: SHORT_JOB.mul_f64(wakes),
+                    helpers: Duration::ZERO,
+                    requires_owner: false,
+                };
+                plan.observe(0x1000, false, false, &completion, jobs.len() as u32);
+            }
+            plan.offer_due(&gate, || 0, 0)
+        };
+        let new = || JobPlan::new(false, false);
+        assert!(run(&new(), &[1.0]) && run(&new(), &[1.0, 1.0]));
+        assert!(!run(&new(), &[0.9]) && !run(&new(), &[0.9, 0.9]));
+        assert!(run(&new(), &[0.9; 8]) && !run(&new(), &[0.1; 8]));
+        // Many tiny jobs in one scope stay tiny, and the order is no matter.
+        assert!(!run(&new(), &[0.1; 80]));
+        assert!(run(&new(), &[0.6, 1.6]) && run(&new(), &[1.6, 0.6]));
+        assert!(!run(&new(), &[0.2, 1.2]) && !run(&new(), &[1.2, 0.2]));
+
+        // Each short trial pauses for longer; a straggler of a full round
+        // pauses nothing, and a long round starts over.
+        let plan = new();
+        assert!(run(&plan, &[0.9; 8]) && run(&plan, &[0.9]));
+        run(&plan, &[0.01; 8]);
+        assert_eq!(plan.pause.get(), *SHORT_PAUSE_NS.start());
+        for _ in 0..8 {
+            run(&plan, &[0.01; 8]);
+        }
+        assert_eq!(plan.pause.get(), *SHORT_PAUSE_NS.end());
+        assert!(run(&plan, &[2.0; 8]));
+        assert_eq!(plan.pause.get(), 0);
     }
 
     // spec: A64-TR-9

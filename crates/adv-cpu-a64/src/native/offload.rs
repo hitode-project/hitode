@@ -1329,6 +1329,8 @@ pub(super) struct Session<'a, U, R> {
     forms: &'a mut Option<[u64; 5]>,
     pool: &'static Pool,
     active: Vec<ActiveTask>,
+    /// Whole jobs this round has started, here or on workers.
+    started: u32,
     signals: Signals,
     wake: Option<WakeEvent>,
     send: SyncSender<Done>,
@@ -1381,6 +1383,7 @@ impl<'a, U, R> Session<'a, U, R> {
             send,
             recv,
             active: Vec::with_capacity(pool.limit),
+            started: 0,
             signals: Signals {
                 recall: Arc::new(AtomicU32::new(0)),
                 pending: notifications.pending,
@@ -1659,7 +1662,7 @@ impl<'a, U, R> Session<'a, U, R> {
             iteration,
             done.deadline_recall,
             &done.completion,
-            COMPUTATION_SLICE,
+            self.started,
         );
         if let Some(admitted) = done.admitted {
             policy.admitted(admitted);
@@ -1765,6 +1768,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
             done: self.send.clone(),
             wake: self.wake.clone(),
         }))) {
+            self.started += 1;
             self.active.push(ActiveTask {
                 id,
                 entry: key,
@@ -1833,6 +1837,7 @@ impl<U, R> Computation<Option<ExecutionContext>> for Session<'_, U, R> {
         if policy.scoped {
             return None;
         }
+        self.started += 1;
         let mut execution = Duration::ZERO;
         let timing = if plan.is_some() {
             Timing::Sample(&mut execution)
@@ -5301,13 +5306,7 @@ mod tests {
                 (&mut ExecuteScratch::default(), Timing::Whole),
             );
             assert!(done.deadline_recall);
-            prepared.observe(
-                CODE,
-                false,
-                done.deadline_recall,
-                &done.completion,
-                COMPUTATION_SLICE,
-            );
+            prepared.observe(CODE, false, done.deadline_recall, &done.completion, 1);
         }
         assert!(prepared.mode.get() == Mode::Trial);
 
@@ -5376,31 +5375,13 @@ mod tests {
             fp: crate::runtime::FpCounters::default(),
             speculation: crate::native::RegionSpeculation::default(),
         };
-        prepared.observe(
-            CODE,
-            false,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, false, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::Trial);
-        prepared.observe(
-            CODE,
-            true,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, true, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::WholeOnly);
         prepared.mode.set(Mode::Trial);
         sample.completion.elapsed = Duration::from_micros(100);
-        prepared.observe(
-            CODE,
-            true,
-            sample.deadline_recall,
-            &sample.completion,
-            COMPUTATION_SLICE,
-        );
+        prepared.observe(CODE, true, sample.deadline_recall, &sample.completion, 1);
         assert!(prepared.mode.get() == Mode::Iteration);
     }
 

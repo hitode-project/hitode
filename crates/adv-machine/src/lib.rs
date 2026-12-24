@@ -3157,7 +3157,9 @@ impl<B: Backend> Machine<B> {
             budget.enter_scheduler();
         }
         let result = self.run_scheduler_inner(slice, started, hard_budget);
-        self.computation.release(&self.sys);
+        if !matches!(result, SliceResult::Yielded) {
+            self.computation.release(&self.sys);
+        }
         self.restore_computation_current();
         if let Some(budget) = &mut self.sys.stats.frame_budget {
             budget.leave_scheduler();
@@ -3219,13 +3221,9 @@ impl<B: Backend> Machine<B> {
                 self.sys.scheduling.external_interrupts += 1;
                 return SliceResult::Yielded;
             }
-            let deadline = self.computation.real_deadline(&self.sys);
+            self.computation.begin_turn(&self.sys);
             self.sys.wake();
-            if deadline.is_some_and(|at| at <= self.sys.clock.now_us())
-                || self.computation.delivery_changed(&self.sys)
-            {
-                self.computation.release(&self.sys);
-            } else if self.computation.collected(&self.sys) {
+            if self.computation.collected(&self.sys) {
                 self.run_computation_round(slice, started, hard_budget);
                 continue;
             }
@@ -3323,7 +3321,7 @@ impl<B: Backend> Machine<B> {
                 return SliceResult::Complete(RunResult::Idle { next_deadline });
             };
             let id = selection.id;
-            self.computation.select(id, &self.sys);
+            self.computation.select(id);
             self.sys
                 .wakes
                 .mark_turn(id, self.sys.contexts[id as usize].yielded);

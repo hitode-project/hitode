@@ -17,6 +17,12 @@ that reached one in the same frame or the one before. Otherwise the owner runs
 it in place in its optimized form (A64-OPT-1). A peer doing other work holds the
 owner too briefly to repay the job layer's round trip.
 
+An offered context waits until each other ready context has had a turn to join
+its round. A context that wakes meanwhile runs first, once a round, and the
+offers stay held.
+A timer, a host delivery or owner work closes a running round. The offers it had
+not started wait for the next one; only a refused offer runs in place.
+
 A single context may offer a loop whose blocks split (A64-TR-9). The owner
 decides when it reaches the loop. Owner work is the time since the last frame
 outside host sleeps with no ready context, with split loops at their serial cost,

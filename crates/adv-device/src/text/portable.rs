@@ -2544,6 +2544,9 @@ fn enumeration_request(info: &FaceInfo, face: String) -> FontRequest {
     }
 }
 
+/// A face, a glyph and the character it stands for, if known.
+type AdvanceKey = (ID, u32, Option<u32>);
+
 pub(super) struct Font {
     request: FontRequest,
     database: Arc<Database>,
@@ -2552,6 +2555,9 @@ pub(super) struct Font {
     primary: Arc<Face>,
     profile: Option<Arc<profile::Loaded>>,
     resolved: Mutex<LruCache<u32, (Arc<Face>, GlyphId)>>,
+    /// Advances by face, glyph and character: games measure the same text
+    /// every frame, and each measurement parses the font's tables.
+    advances: Mutex<LruCache<AdvanceKey, f32>>,
     hints: Mutex<BTreeMap<(ID, bool), HintingInstance>>,
     #[cfg(target_vendor = "apple")]
     core_fonts: Mutex<BTreeMap<ID, apple::CoreFont>>,
@@ -2609,6 +2615,7 @@ impl Font {
             primary,
             profile,
             resolved: Mutex::default(),
+            advances: Mutex::default(),
             hints: Mutex::default(),
             #[cfg(target_vendor = "apple")]
             core_fonts: Mutex::default(),
@@ -3083,9 +3090,22 @@ impl Font {
         Some((raw * self.xscale, cell_width))
     }
     fn advance(&self, face: &Face, glyph: GlyphId, code: Option<u32>) -> Result<f32, TextError> {
+        let key = (face.info.id, glyph.to_u32(), code);
+        let mut advances = self
+            .advances
+            .lock()
+            .map_err(|_| TextError::Glyph("glyph advance lock poisoned".into()))?;
+        if let Some(&advance) = advances.get(&key) {
+            return Ok(advance);
+        }
         let font = face.font()?;
         let vertical = self.vertical_glyph(&font, glyph, code, false);
-        self.advance_in_font(face, &font, glyph, code, vertical)
+        let advance = self.advance_in_font(face, &font, glyph, code, vertical)?;
+        while advances.len() >= RESOLVED_CACHE_CAPACITY {
+            advances.pop_lru();
+        }
+        advances.insert(key, advance);
+        Ok(advance)
     }
     fn advance_in_font(
         &self,

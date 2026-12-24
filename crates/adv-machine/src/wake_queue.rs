@@ -64,6 +64,14 @@ impl WakeQueue {
         stamp.priority = stamp.priority.min(priority);
     }
 
+    /// Whether a context this accepts was woken and has not run since.
+    pub fn waiting(&self, ready: impl Fn(u32) -> bool) -> bool {
+        self.pending
+            .iter()
+            .enumerate()
+            .any(|(id, stamp)| stamp.is_some() && ready(id as u32))
+    }
+
     pub fn pick(
         &mut self,
         after: &mut Option<u32>,

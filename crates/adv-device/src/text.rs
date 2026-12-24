@@ -3,9 +3,11 @@
 //! Windows uses owned GDI fonts; other hosts use system or guest supplied OpenType
 //! fonts through skrifa and zeno, with fontdb providing discovery.
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 mod monochrome;
 mod spacing;
@@ -486,9 +488,9 @@ impl std::fmt::Display for TextError {
     }
 }
 
-/// O(1) amortized LRU map backed by an indexed doubly-linked list and a HashMap.
+/// O(1) amortized LRU map backed by an indexed doubly-linked list and a hash map.
 pub(crate) struct LruCache<K, V> {
-    index: HashMap<K, usize>,
+    index: FxHashMap<K, usize>,
     nodes: Vec<LruSlot<K, V>>,
     head: Option<usize>,
     tail: Option<usize>,
@@ -510,7 +512,7 @@ enum LruSlot<K, V> {
 impl<K, V> Default for LruCache<K, V> {
     fn default() -> Self {
         Self {
-            index: HashMap::new(),
+            index: FxHashMap::default(),
             nodes: Vec::new(),
             head: None,
             tail: None,
