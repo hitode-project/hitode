@@ -395,7 +395,11 @@ impl Decoder {
                                         width,
                                         height,
                                         picture: None,
-                                        cpu: Some(super::CpuFrame { frame, color }),
+                                        cpu: Some(super::CpuFrame {
+                                            frame,
+                                            color,
+                                            rgb: None,
+                                        }),
                                     })
                                 };
                             result.map(|f| Some(Decoded::Video(f)))

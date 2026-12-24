@@ -480,6 +480,68 @@ pub(crate) fn write_rgb(
     ok
 }
 
+type RgbPool = std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+/// Converts pictures on the decode thread for a renderer that takes RGB.
+/// Buffers return to the pool with their pictures.
+pub(crate) struct RgbOutput {
+    layout: super::RgbLayout,
+    pool: RgbPool,
+}
+
+impl RgbOutput {
+    pub fn new(layout: super::RgbLayout) -> Self {
+        Self {
+            layout,
+            pool: RgbPool::default(),
+        }
+    }
+
+    pub fn convert(&self, source: &frame::Video, color: YuvColor) -> Option<ReadyRgb> {
+        let super::RgbLayout {
+            format,
+            bottom_up,
+            stride,
+        } = self.layout;
+        let recycled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut ready = ReadyRgb {
+            layout: self.layout,
+            bytes: recycled.unwrap_or_default(),
+            pool: self.pool.clone(),
+        };
+        ready.bytes.resize(stride * source.height() as usize, 0);
+        write_rgb(source, color, format, bottom_up, stride, &mut ready.bytes).then_some(ready)
+    }
+}
+
+/// One picture in the layout its renderer negotiated.
+pub(crate) struct ReadyRgb {
+    layout: super::RgbLayout,
+    bytes: Vec<u8>,
+    pool: RgbPool,
+}
+
+impl ReadyRgb {
+    /// `false` when the renderer has since negotiated another layout.
+    pub fn copy(&self, layout: super::RgbLayout, out: &mut [u8]) -> bool {
+        if layout != self.layout || out.len() < self.bytes.len() {
+            return false;
+        }
+        out[..self.bytes.len()].copy_from_slice(&self.bytes);
+        true
+    }
+}
+
+impl Drop for ReadyRgb {
+    fn drop(&mut self) {
+        let bytes = std::mem::take(&mut self.bytes);
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(bytes);
+    }
+}
+
 /// Pack BT.601 limited-range decoder planes without an intermediate RGB frame.
 /// Other colorimetry must go through the caller's color-aware BGRA fallback:
 /// a YUV-to-YUV repack need not transform the matrix or range.
@@ -651,6 +713,55 @@ mod tests {
 #[cfg(test)]
 mod conversion_tests {
     use super::*;
+    #[test]
+    // spec: MEDIA-STREAM-4, MEDIA-VIDEO-7
+    fn rgb_converted_ahead_matches_conversion_on_demand() {
+        use crate::media::{RgbFormat, RgbLayout};
+        let movie =
+            include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg");
+        let open = |rgb| {
+            let mut decoder = crate::media::Decoder::open_memory(movie.to_vec()).unwrap();
+            decoder.set_cpu_only(true, rgb).unwrap();
+            decoder
+        };
+        let width = open(None).info().video.as_ref().unwrap().width as usize;
+        let layout = |format: RgbFormat, bottom_up| RgbLayout {
+            format,
+            bottom_up,
+            stride: (width * format.bytes_per_pixel() + 3) & !3,
+        };
+        let negotiated = layout(RgbFormat::Bgrx, true);
+        let (mut on_demand, mut ahead) = (open(None), open(Some(negotiated)));
+        // Several pictures, so that recycled buffers are compared too.
+        let mut compared = 0;
+        for time in (0..400_000).step_by(20_000) {
+            let expected = on_demand.frame_at(time).unwrap().video;
+            let actual = ahead.frame_at(time).unwrap().video;
+            assert_eq!(expected.is_some(), actual.is_some());
+            let (Some(expected), Some(actual)) = (expected, actual) else {
+                continue;
+            };
+            assert!(expected.cpu.as_ref().unwrap().rgb.is_none());
+            assert!(actual.cpu.as_ref().unwrap().rgb.is_some());
+            // The second layout was not negotiated and converts on demand.
+            for layout in [negotiated, layout(RgbFormat::Bgr24, false)] {
+                let pixels = |frame: &crate::media::VideoFrame| {
+                    let mut out = vec![0; layout.stride * frame.height as usize];
+                    assert!(frame.write_rgb(
+                        layout.format,
+                        layout.bottom_up,
+                        layout.stride,
+                        &mut out
+                    ));
+                    out
+                };
+                assert!(pixels(&actual) == pixels(&expected), "{layout:?} at {time}");
+            }
+            compared += 1;
+        }
+        assert!(compared >= 5, "{compared}");
+    }
+
     #[test]
     // spec: MEDIA-VIDEO-7
     fn guest_uyvy_repackages_limited_601_only() {
@@ -997,7 +1108,7 @@ mod packet_tests {
             include_bytes!("../../../adv-dx/src/dshow/graph/render/fixtures/guest_movie.mpg");
         let mut gpu = crate::media::Decoder::open_memory(movie.to_vec()).unwrap();
         let mut cpu = crate::media::Decoder::open_memory(movie.to_vec()).unwrap();
-        cpu.set_cpu_only(true).unwrap();
+        cpu.set_cpu_only(true, None).unwrap();
         let gpu_frame = gpu.frame_at(100_000).unwrap().video.unwrap();
         let cpu_frame = cpu.frame_at(100_000).unwrap().video.unwrap();
         assert!(gpu_frame.picture.is_some());

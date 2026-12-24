@@ -8,7 +8,7 @@
 //! finish pausing.
 use std::collections::VecDeque;
 
-use adv_device::media::{AudioFrame, VideoFrame};
+use adv_device::media::{AudioFrame, RgbFormat, RgbLayout, VideoFrame};
 use adv_device::mixer::PcmBlock;
 use adv_machine::{Env, Handle, Object, Outcome, Wait};
 
@@ -185,13 +185,18 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
         return 0;
     }
     let poll_wake = env.sys.poll_wake.clone();
+    let guest_video = match video {
+        Some(VideoTarget::Guest(pin)) => Some(pin),
+        _ => None,
+    };
+    let rgb = guest_video.and_then(|pin| rgb_layout(state(env).pins[&pin].mt.as_ref()?));
     if let Some(decoder) = state(env)
         .filters
         .get_mut(&filter)
         .and_then(|f| f.source.as_mut()?.decoder.as_mut())
     {
         decoder.set_wake(poll_wake);
-        let _ = decoder.set_cpu_only(matches!(video, Some(VideoTarget::Guest(_))));
+        let _ = decoder.set_cpu_only(guest_video.is_some(), rgb);
     }
     let audio = audio_renderer
         .then(|| env.ext.try_get_mut::<Sound>())
@@ -1288,13 +1293,31 @@ pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>
     }
 }
 
+/// The RGB layout of a media type; `None` for UYVY and other depths.
+fn rgb_layout(mt: &MediaType) -> Option<RgbLayout> {
+    let (width, height, bits) = mt.video_geometry()?;
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        return None;
+    }
+    let format = match bits {
+        32 => RgbFormat::Bgrx,
+        24 => RgbFormat::Bgr24,
+        16 if mt.sub == MEDIASUBTYPE_RGB565 => RgbFormat::Rgb565,
+        16 => RgbFormat::Rgb555,
+        _ => return None,
+    };
+    Some(RgbLayout {
+        format,
+        bottom_up: height > 0,
+        stride: (width as usize * format.bytes_per_pixel() + 3) & !3,
+    })
+}
+
 fn convert_rgb<'a>(
     frame: &VideoFrame,
     mt: &MediaType,
     buffer: impl FnOnce(usize) -> Option<&'a mut [u8]>,
 ) -> Option<usize> {
-    use adv_device::media::RgbFormat;
-
     let (width, height, bits) = mt.video_geometry()?;
     if width != frame.width || height.unsigned_abs() != frame.height {
         return None;
@@ -1311,18 +1334,15 @@ fn convert_rgb<'a>(
         }
         return Some(total);
     }
-    let format = match bits {
-        32 => RgbFormat::Bgrx,
-        24 => RgbFormat::Bgr24,
-        16 if mt.sub == MEDIASUBTYPE_RGB565 => RgbFormat::Rgb565,
-        16 => RgbFormat::Rgb555,
-        _ => return None,
-    };
+    let RgbLayout {
+        format,
+        bottom_up,
+        stride,
+    } = rgb_layout(mt)?;
     let row_bytes = width as usize * format.bytes_per_pixel();
-    let stride = (row_bytes + 3) & !3;
     let total = stride * frame.height as usize;
     let out = buffer(total)?;
-    if !frame.write_rgb(format, height > 0, stride, out) {
+    if !frame.write_rgb(format, bottom_up, stride, out) {
         return None;
     }
     if stride > row_bytes {

@@ -7,7 +7,8 @@ use ff::{Rational, codec, format, frame, media, software};
 use ffmpeg_next as ff;
 
 use super::{
-    AudioFrame, AudioInfo, Error, ReadSeek, Stats, StreamInfo, Update, VideoFrame, VideoInfo,
+    AudioFrame, AudioInfo, Error, ReadSeek, RgbLayout, Stats, StreamInfo, Update, VideoFrame,
+    VideoInfo,
 };
 
 impl From<ff::Error> for Error {
@@ -224,6 +225,9 @@ struct Video {
     output: Option<super::planes::Output>,
     #[cfg(feature = "gpu")]
     device: adv_gpu::Device,
+    /// Set while a guest renderer takes RGB pictures.
+    #[cfg(feature = "gpu")]
+    rgb: Option<super::planes::RgbOutput>,
     frame_duration_us: u64,
 }
 
@@ -443,12 +447,16 @@ fn convert(
         let height = decoded.height();
         let color = super::planes::color(video.decoder.color_space(), video.decoder.color_range());
         let frame = std::mem::replace(decoded, frame::Video::empty());
+        let rgb = video
+            .rgb
+            .as_ref()
+            .and_then(|output| output.convert(&frame, color));
         return Ok(VideoFrame {
             pts_us,
             width,
             height,
             picture: None,
-            cpu: Some(super::CpuFrame { frame, color }),
+            cpu: Some(super::CpuFrame { frame, color, rgb }),
         });
     }
     if video.output.is_none() {
@@ -496,6 +504,8 @@ fn open_video(
         output: None,
         #[cfg(feature = "gpu")]
         device,
+        #[cfg(feature = "gpu")]
+        rgb: None,
         frame_duration_us,
     })
 }
@@ -907,7 +917,13 @@ impl Native {
         Ok(())
     }
 
-    pub fn set_cpu_only(&mut self, cpu_only: bool) {
+    pub fn set_cpu_only(&mut self, cpu_only: bool, rgb: Option<RgbLayout>) {
+        #[cfg(feature = "gpu")]
+        if let Some(video) = self.video.as_mut() {
+            video.rgb = rgb.filter(|_| cpu_only).map(super::planes::RgbOutput::new);
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = rgb;
         if self.cpu_only == cpu_only {
             return;
         }
