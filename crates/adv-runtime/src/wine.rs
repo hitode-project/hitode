@@ -488,9 +488,7 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
         dc: memory_dc::<D3D9>(),
         mode_changed: d3d9_window_mode,
         device_released: |env, device| {
-            if let Some(windows) = env.ext.try_get_mut::<D3d9Fullscreen>() {
-                windows.0.remove(&device);
-            }
+            leave_exclusive(env.ext, device);
         },
         display: |_| {
             let (width, height) = adv_drv::user::DESKTOP;
@@ -505,6 +503,10 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             {
                 let [left, top, right, bottom] = saved.windowed.client;
                 return Some(((right - left) as u32, (bottom - top) as u32));
+            }
+            let window = adv_drv::user::window(ext, hwnd)?;
+            if windowed_reset.is_none() && window.exclusive().is_some() {
+                return window.exclusive();
             }
             geometry(ext, objects, hwnd).map(|window| (window.width, window.height))
         },
@@ -567,14 +569,24 @@ struct D3d9Fullscreen(HashMap<u32, FullscreenWindow>);
 struct FullscreenWindow {
     hwnd: u32,
     windowed: adv_drv::user::Window,
-    fullscreen: [i32; 4],
 }
 
 #[cfg(feature = "gpu")]
 impl FullscreenWindow {
     fn needs_restore(self, ext: &adv_machine::Ext) -> bool {
         // Keep any geometry the guest has already set for the window.
-        adv_drv::user::window(ext, self.hwnd).is_some_and(|window| window.outer == self.fullscreen)
+        adv_drv::user::window(ext, self.hwnd).is_some_and(|window| window.covers_screen())
+    }
+}
+
+/// End `device`'s exclusive mode, unless another device holds its window.
+#[cfg(feature = "gpu")]
+fn leave_exclusive(ext: &mut adv_machine::Ext, device: u32) {
+    let windows = &mut ext.get_or_default::<D3d9Fullscreen>().0;
+    if let Some(saved) = windows.remove(&device)
+        && !windows.values().any(|other| other.hwnd == saved.hwnd)
+    {
+        adv_drv::user::leave_exclusive(ext, saved.hwnd);
     }
 }
 
@@ -586,7 +598,11 @@ fn d3d9_window_mode(
 ) -> Outcome {
     let hwnd = parameters.hDeviceWindow;
     let windowed = parameters.Windowed != 0;
-    let previous = env.ext.get_or_default::<D3d9Fullscreen>().0.remove(&device);
+    let saved = env.ext.get_or_default::<D3d9Fullscreen>().0.get(&device);
+    let previous = saved.copied();
+    let restore =
+        previous.filter(|saved| (windowed || saved.hwnd != hwnd) && saved.needs_restore(env.ext));
+    leave_exclusive(env.ext, device);
     let enter = move |env: &mut Env<'_>, _| {
         if windowed {
             return Outcome::Return(0);
@@ -594,28 +610,17 @@ fn d3d9_window_mode(
         let Some(window) = adv_drv::user::window(env.ext, hwnd) else {
             return Outcome::Return(0);
         };
-        let fullscreen = window.outer_for_client([
-            0,
-            0,
-            parameters.BackBufferWidth as i32,
-            parameters.BackBufferHeight as i32,
-        ]);
         let windowed = previous
             .filter(|saved| saved.hwnd == hwnd)
             .map_or(window, |saved| saved.windowed);
-        env.ext.get_mut::<D3d9Fullscreen>().0.insert(
-            device,
-            FullscreenWindow {
-                hwnd,
-                windowed,
-                fullscreen,
-            },
-        );
-        adv_drv::user::set_window_rect(env, hwnd, fullscreen, Box::new(|_, _| Outcome::Return(0)))
+        env.ext
+            .get_mut::<D3d9Fullscreen>()
+            .0
+            .insert(device, FullscreenWindow { hwnd, windowed });
+        let size = (parameters.BackBufferWidth, parameters.BackBufferHeight);
+        adv_drv::user::enter_exclusive(env, hwnd, size, Box::new(|_, _| Outcome::Return(0)))
     };
-    if let Some(saved) =
-        previous.filter(|saved| (windowed || saved.hwnd != hwnd) && saved.needs_restore(env.ext))
-    {
+    if let Some(saved) = restore {
         adv_drv::user::set_window_rect(env, saved.hwnd, saved.windowed.outer, Box::new(enter))
     } else {
         enter(env, adv_machine::Resume::Returned(0))

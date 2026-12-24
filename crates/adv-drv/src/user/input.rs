@@ -82,17 +82,36 @@ pub fn front_frame(ext: &Ext, hwnd: u32, source: u32) {
     submit_front(ext, hwnd, source, None, false);
 }
 
-/// A D3D9 front fills the client even when its back buffer has a different size.
+/// A D3D9 front fills the client, or the screen in exclusive fullscreen, even
+/// when its back buffer has a different size.
 pub fn scaled_front_frame(ext: &Ext, hwnd: u32, source: u32, size: (u32, u32)) {
     submit_front(ext, hwnd, source, Some(size), false);
 }
 
+/// The screen origin and size of what `hwnd`'s frames show: its front's
+/// rectangle while one presents it, else its client area.
+pub fn canvas(ext: &Ext, hwnd: u32) -> Option<((i32, i32), (i32, i32))> {
+    if front_for(ext, top_level(ext, hwnd)).is_some() {
+        return front_geometry(ext, hwnd);
+    }
+    let [l, t, r, b] = window(ext, hwnd)?.client;
+    Some((super::client_geometry(ext, hwnd)?.0, (r - l, b - t)))
+}
+
+fn front_geometry(ext: &Ext, hwnd: u32) -> Option<((i32, i32), (i32, i32))> {
+    let window = window(ext, hwnd)?;
+    let [l, t, r, b] = window.front_rect();
+    let origin = match window.exclusive {
+        Some(_) => (l, t),
+        None => super::client_geometry(ext, hwnd)?.0,
+    };
+    Some((origin, (r - l, b - t)))
+}
+
 fn build_frame(ext: &Ext, hwnd: u32, size: Option<(u32, u32)>) -> Option<Frame> {
-    let (origin, _) = super::client_geometry(ext, hwnd)?;
-    let scale = size.and_then(|(w, h)| {
-        let [l, t, r, b] = window(ext, hwnd)?.client;
-        (r > l && b > t).then_some([(r - l, w), (b - t, h)])
-    });
+    let (origin, (width, height)) = front_geometry(ext, hwnd)?;
+    let scale =
+        size.and_then(|(w, h)| (width > 0 && height > 0).then_some([(width, w), (height, h)]));
     Some(Frame {
         hwnd,
         origin,
@@ -748,6 +767,13 @@ mod tests {
             panic!("no mouse input queued");
         };
         assert_eq!((input.words[1], input.words[2]), (125 + 960, 72 + 540));
+
+        // Exclusive fullscreen covers the screen past a smaller window.
+        let window = ext.get_mut::<Windows>().0.get_mut(&2).unwrap();
+        window.exclusive = Some((2560, 1440));
+        scaled_front_frame(&ext, 2, 8, (2560, 1440));
+        presented(&ext);
+        assert_eq!(screen_point(&ext, 2000, 1200), Some((2000, 1200)));
     }
 
     // spec: HOST-LIFE-1
