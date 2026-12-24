@@ -3,6 +3,7 @@
   import LibraryFilters from "./LibraryFilters.svelte";
   import Icon from "./Icon.svelte";
   import { appearance } from "../lib/prefs.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   const floating = $derived(appearance.floatingLibrary || appearance.gallery);
   const route = $derived(nav.route);
@@ -32,8 +33,11 @@
     <Icon name="chart" /><span>{floating ? t("统计") : t("游玩统计")}</span>
   </button>
   <div class="spacer"></div>
-  <button class="nav" aria-label={t("设置")} class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
+  <button class="nav settings-nav" aria-label={t("设置")} class:on={inSettings} aria-current={inSettings ? "page" : undefined} onclick={() => nav.go({ name: "settings" })}>
     <Icon name="sliders" /><span>{t("设置")}</span>
+    {#if cloudSync.attentionTone !== "none"}
+      <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
+    {/if}
   </button>
 </nav>
 
@@ -101,6 +105,33 @@
     background: var(--line);
   }
   .floating .nav { flex: none; }
+  .settings-nav { position: relative; }
+  .sync-dot {
+    position: absolute;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    right: 10px;
+    top: 50%;
+    transform: translateY(-50%);
+    pointer-events: none;
+  }
+  .sync-dot.danger {
+    background: var(--danger);
+  }
+  .floating .sync-dot {
+    top: 8px;
+    right: 12px;
+    transform: none;
+  }
+  @media (max-width: 680px) {
+    .side:not(.floating) .sync-dot {
+      top: 7px;
+      right: 7px;
+      transform: none;
+    }
+  }
   @media (max-width: 900px) {
     .side:not(.floating) { flex-basis: 162px; }
   }

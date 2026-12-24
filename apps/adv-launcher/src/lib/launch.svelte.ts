@@ -47,6 +47,7 @@ import {
   type RecoveryAction,
 } from "./saves.svelte";
 import {
+  cloudSync,
   firstCompatMismatch,
   firstSyncConflict,
   getGameSyncInfo,
@@ -523,9 +524,11 @@ export class LaunchFlow {
             this.#fail("failed", t("远端主程序版本与本机不同"));
             return;
           }
+          cloudSync.markSynced(id);
         } catch (err) {
           if (!this.#alive || this.view !== "prepare") return;
           const msg = String(err);
+          cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
             this.recovery = "sync-error";
             this.installError = msg;
@@ -705,6 +708,7 @@ export class LaunchFlow {
     try {
       if (this.#syncSource === "cloud") {
         await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
+        cloudSync.markSynced(this.#gameId());
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
       }
@@ -724,6 +728,7 @@ export class LaunchFlow {
     try {
       if (this.#syncSource === "cloud") {
         await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
+        cloudSync.markSynced(this.#gameId());
       } else {
         await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
       }

@@ -3,6 +3,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import {
     formatSetName,
     listSaveSetNames,
@@ -40,6 +41,7 @@
   const activeSet = $derived(
     view?.sets.find((s) => s.setId === view?.activeSetId) ?? view?.sets[0] ?? null,
   );
+  const pendingCloud = $derived(cloudSync.pendingFor(gameId));
 
   async function onPick(nextSetId: string) {
     if (!view || nextSetId === view.activeSetId || switching) return;
@@ -99,7 +101,30 @@
     </button>
   {:else}
     <button class="save-link" onclick={openSaves}>
-      {t("管理")} ›
+      {#if pendingCloud}
+        <span
+          class="pending-dot"
+          class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+          aria-hidden="true"
+        ></span>
+        <span>{t("待上传")}</span>
+      {:else}
+        {t("管理")}
+      {/if} ›
+    </button>
+  {/if}
+  {#if pendingCloud && !view?.hasPendingTx && ((view && activeSet && view.sets.length > 1) || (view?.temporaryRevertTo && activeSet))}
+    <button
+      class="save-link"
+      class:warn={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+      onclick={openSaves}
+    >
+      <span
+        class="pending-dot"
+        class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+        aria-hidden="true"
+      ></span>
+      <span>{t("待上传")}</span> ›
     </button>
   {/if}
 </dd>
@@ -187,5 +212,16 @@
   .save-link.warn {
     color: var(--danger);
     font-weight: 500;
+  }
+  .pending-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    margin-right: 5px;
+    flex: 0 0 auto;
+  }
+  .pending-dot.danger {
+    background: var(--danger);
   }
 </style>

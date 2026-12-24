@@ -26,6 +26,7 @@
   import { lastGame } from "../lib/last-game.svelte";
 import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -271,9 +272,12 @@ import { library, type LibraryView } from "../lib/library.svelte";
           <button class="tool" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}
             ><Icon name="chart" size={18} /></button
           >
-          <button class="tool" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}
-            ><Icon name="sliders" size={18} /></button
-          >
+          <button class="tool settings-tool" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+            <Icon name="sliders" size={18} />
+            {#if cloudSync.attentionTone !== "none"}
+              <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
+            {/if}
+          </button>
           {#if library.games.length}<AddGameButton compact />{/if}
         {/if}
       </div>
@@ -505,6 +509,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   .tool,
   .search,
   .tools :global(.add-game > .icon-btn) {
+    position: relative;
     border: 0;
     padding: 0;
     border-radius: 99px;
@@ -521,6 +526,19 @@ import { library, type LibraryView } from "../lib/library.svelte";
     font-size: 14px;
     box-sizing: border-box;
     flex: none;
+  }
+  .settings-tool .sync-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .settings-tool .sync-dot.danger {
+    background: var(--danger);
   }
   .tool:hover,
   .tool[aria-pressed="true"] {

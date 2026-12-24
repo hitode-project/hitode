@@ -32,6 +32,7 @@
   import { bylineLabel } from "../lib/format";
   import { showLastGame } from "../lib/last-game.svelte";
   import { library, type LibraryView } from "../lib/library.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
@@ -206,8 +207,11 @@
     <button class="icon-btn" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}>
       <Icon name="chart" size={20} stroke={1.5} />
     </button>
-    <button class="icon-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+    <button class="icon-btn settings-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
       <Icon name="sliders" size={20} stroke={1.5} />
+      {#if cloudSync.attentionTone !== "none"}
+        <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
+      {/if}
     </button>
   </header>
   <JitBanner />
@@ -246,8 +250,11 @@
         <Icon name="chart" size={20} stroke={1.5} />
       </button>
       <AddGameButton compact />
-      <button class="icon-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
+      <button class="icon-btn settings-btn" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}>
         <Icon name="sliders" size={20} stroke={1.5} />
+        {#if cloudSync.attentionTone !== "none"}
+          <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
+        {/if}
       </button>
     </div>
     {#if floating}
@@ -726,5 +733,21 @@
     .top.floating .search-pill.active-search {
       animation: none;
     }
+  }
+  .settings-btn {
+    position: relative;
+  }
+  .settings-btn .sync-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .settings-btn .sync-dot.danger {
+    background: var(--danger);
   }
 </style>

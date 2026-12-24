@@ -216,9 +216,24 @@ pub(crate) fn finished(
             // Hold the Activity lease across local save settlement and temporary-set
             // revert so a fast relaunch cannot race them, then release before sync.
             drop(lease.take());
-            if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
-                crate::sync_lan::push_after_game_exit(&app, &save_id);
-                crate::sync_cloud::push_after_game_exit(&app, &save_id);
+            if save_mode != crate::saves::MergeMode::Disabled {
+                // Capture the active save revision once so LAN and Cloud share it.
+                crate::sync_lan::capture_head_after_run(&app, &save_id);
+                if exit_code.is_some() {
+                    // Whole-app quit: record LAN pending immediately without waiting, and give
+                    // Cloud a brief bounded flush (persisting pending on timeout/error).
+                    crate::sync_lan::mark_all_peers_pending_for_game(&app, &save_id);
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, true);
+                } else {
+                    // Normal game exit: push LAN in its own thread so sleeping peers never delay
+                    // WebDAV/S3 upload or post-exit feedback.
+                    let lan_app = app.clone();
+                    let lan_id = save_id.clone();
+                    std::thread::spawn(move || {
+                        crate::sync_lan::push_after_game_exit(&lan_app, &lan_id);
+                    });
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, false);
+                }
             }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();

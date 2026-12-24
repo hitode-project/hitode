@@ -191,8 +191,44 @@
     }
   }
 
+  async function refreshCloudHealth() {
+    if (!cloudView?.enabled || cloudSync.probing || busy) return;
+    error = "";
+    notice = "";
+    const res = await cloudSync.probe(true);
+    if (res?.status === "connected" && cloudSync.pending.length > 0) {
+      await cloudSync.retryPending(false);
+    }
+  }
+
+  async function retryAllPending() {
+    if (busy || cloudSync.retrying) return;
+    error = "";
+    notice = "";
+    const res = await cloudSync.retryPending(true);
+    if (res && res.synced > 0 && res.remaining.length === 0) {
+      notice = t("已同步到云端");
+    } else if (res?.health.error) {
+      error = res.health.error;
+    }
+  }
+
+  async function refreshLanPresence() {
+    if (!statusView?.enabled || statusView.peers.length === 0 || lanSync.probing || busy) return;
+    error = "";
+    await lanSync.probe(true);
+    if (lanSync.status) statusView = lanSync.status;
+  }
+
   onMount(() => {
-    void refresh();
+    void refresh().then(() => {
+      if (cloudSync.enabled) void cloudSync.probe(false);
+      if (lanSync.enabled && lanSync.peerCount > 0) {
+        void lanSync.probe(true).then(() => {
+          if (lanSync.status) statusView = lanSync.status;
+        });
+      }
+    });
     const onVisible = () => {
       if (document.visibilityState === "visible") void refresh();
     };
@@ -343,6 +379,12 @@
       editingPassphrase = false;
       exportedBundle = "";
     }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
+    if (cloudView?.enabled) {
+      const res = await cloudSync.probe(true);
+      if (res?.status === "connected" && cloudSync.pending.length > 0) {
+        await cloudSync.retryPending(true);
+      }
+    }
   }
 
   async function generateKey() {
@@ -449,6 +491,12 @@
       editingPassphrase = false;
       closeImportCloud();
     }, t("已导入云端同步配置"));
+    if (cloudView?.enabled) {
+      const res = await cloudSync.probe(true);
+      if (res?.status === "connected" && cloudSync.pending.length > 0) {
+        await cloudSync.retryPending(true);
+      }
+    }
   }
 
   async function testCloud() {
@@ -458,6 +506,9 @@
     notice = "";
     try {
       const res = await testCloudConnection(buildCloudInput());
+      if (sameSavedCloudBackend && cloudView?.enabled) {
+        cloudSync.markSynced();
+      }
       if (!res.repoExisted) {
         notice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
       } else if (res.repoEncrypted) {
@@ -466,7 +517,11 @@
         notice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
       }
     } catch (e) {
-      error = String(e);
+      const msg = String(e);
+      if (sameSavedCloudBackend && cloudView?.enabled) {
+        cloudSync.markError(msg);
+      }
+      error = msg;
     } finally {
       testingCloud = false;
     }
@@ -705,17 +760,39 @@
     </section>
 
     <section class="sec" aria-labelledby="sync-peers">
-      <h2 id="sync-peers">{t("已配对设备")}</h2>
+      <div class="sec-head">
+        <h2 id="sync-peers">{t("已配对设备")}</h2>
+        {#if statusView.enabled && statusView.peers.length > 0}
+          <button
+            class="head-action"
+            type="button"
+            disabled={lanSync.probing || busy}
+            onclick={() => void refreshLanPresence()}
+          >
+            {lanSync.probing ? t("检测中…") : t("刷新")}
+          </button>
+        {/if}
+      </div>
       {#if statusView.peers.length === 0}
         <p class="empty">{t("暂无已配对设备")}</p>
       {:else}
         {#each statusView.peers as peer (peer.deviceId)}
+          {@const online = lanSync.isOnline(peer.deviceId)}
           <div class="row" transition:unfold>
             <span class="t two">
-              <span>{peer.deviceName}</span>
+              <span class="peer-title">
+                <span class="status-dot" class:ok={online} class:muted={!online} aria-hidden="true"></span>
+                <span>{peer.deviceName}</span>
+              </span>
               <span class="meta">
                 {formatPlatform(peer.platform)} · <span class="mono">{peer.fingerprint}</span>
-                {#if peer.lastSeenAt} · {t("最近连接 {0}", formatSaveTime(peer.lastSeenAt))}{/if}
+                {#if online}
+                  · {t("在线")}
+                {:else if peer.lastSeenAt}
+                  · {t("最近连接 {0}", formatSaveTime(peer.lastSeenAt))}
+                {:else if lanSync.probed}
+                  · {t("离线")}
+                {/if}
               </span>
             </span>
             <button
@@ -731,7 +808,66 @@
     </section>
 
     <section class="sec" aria-labelledby="sync-cloud">
-      <h2 id="sync-cloud">{t("云端同步")}</h2>
+      <div class="sec-head">
+        <div class="sec-title-group">
+          <h2 id="sync-cloud">{t("云端同步")}</h2>
+          {#if cloudView?.enabled && cloudSync.health !== "unknown" && cloudSync.health !== "disabled"}
+            <span
+              class="health-badge"
+              class:ok={cloudSync.health === "connected"}
+              class:warn={cloudSync.health === "offline" && cloudSync.pending.length > 0}
+              class:danger={cloudSync.health === "auth_error"}
+              title={cloudSync.lastError ?? undefined}
+            >
+              <span
+                class="status-dot"
+                class:ok={cloudSync.health === "connected"}
+                class:warn={cloudSync.health === "offline" && cloudSync.pending.length > 0}
+                class:danger={cloudSync.health === "auth_error"}
+                class:muted={cloudSync.health === "checking" || (cloudSync.health === "offline" && cloudSync.pending.length === 0)}
+                aria-hidden="true"
+              ></span>
+              <span>
+                {#if cloudSync.health === "checking"}
+                  {t("检测中…")}
+                {:else if cloudSync.health === "connected"}
+                  {t("已连接")}
+                {:else if cloudSync.health === "auth_error"}
+                  {t("凭据异常")}
+                {:else}
+                  {t("离线")}
+                {/if}
+              </span>
+            </span>
+          {/if}
+        </div>
+        {#if cloudView?.enabled}
+          <button
+            class="head-action"
+            type="button"
+            disabled={cloudSync.probing || busy}
+            onclick={() => void refreshCloudHealth()}
+          >
+            {cloudSync.probing ? t("检测中…") : t("刷新")}
+          </button>
+        {/if}
+      </div>
+      {#if cloudView?.enabled && cloudSync.pending.length > 0}
+        {@const hasAuthPending = cloudSync.pending.some((p) => p.reason === "auth")}
+        <div class="row pending-row" transition:unfold>
+          <span class="t pending-label">
+            <span class="status-dot" class:danger={hasAuthPending} class:warn={!hasAuthPending} aria-hidden="true"></span>
+            <span>{t("{0} 项待上传", cloudSync.pending.length)}</span>
+          </span>
+          <button
+            class="quiet"
+            disabled={busy || cloudSync.retrying}
+            onclick={() => void retryAllPending()}
+          >
+            {cloudSync.retrying ? t("正在上传存档…") : t("立即上传")}
+          </button>
+        </div>
+      {/if}
       <div class="row">
         {#if cloudView?.enabled && cloudView.lastSyncedAt}
           <span class="t two">
@@ -1123,6 +1259,75 @@
   .sec {
     display: flex;
     flex-direction: column;
+  }
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 4px;
+  }
+  .sec-head h2 {
+    margin: 0;
+  }
+  .sec-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .head-action {
+    all: unset;
+    font-size: 12px;
+    color: var(--fg3);
+    cursor: pointer;
+    padding: 2px 6px;
+    margin: -2px -6px;
+    border-radius: 6px;
+    white-space: nowrap;
+  }
+  .head-action:hover:not(:disabled) {
+    color: var(--fg);
+    background: var(--hover);
+  }
+  .head-action:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+  .head-action:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .health-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--fg3);
+    white-space: nowrap;
+  }
+  .health-badge.ok { color: var(--ok); }
+  .health-badge.warn { color: var(--warn); }
+  .health-badge.danger { color: var(--danger); }
+  .status-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex: 0 0 auto;
+    background: var(--fg3);
+  }
+  .status-dot.ok { background: var(--ok); }
+  .status-dot.warn { background: var(--warn); }
+  .status-dot.danger { background: var(--danger); }
+  .status-dot.muted { background: var(--fg3); opacity: 0.38; }
+  .peer-title,
+  .pending-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+  .pending-row {
+    min-height: 46px;
   }
   .row {
     min-height: 54px;

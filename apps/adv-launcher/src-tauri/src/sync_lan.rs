@@ -137,6 +137,100 @@ fn lan_inbox_dir(data_dir: &Path) -> PathBuf {
     save_sync::sync_dir(data_dir).join("lan-inbox")
 }
 
+fn lan_pending_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("pending-lan.json")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingLanEntry {
+    pub game_id: String,
+    pub peer_ids: Vec<String>,
+    pub updated_at: u64,
+}
+
+fn load_pending_lan_unlocked(data_dir: &Path) -> Vec<PendingLanEntry> {
+    let path = lan_pending_path(data_dir);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<Vec<PendingLanEntry>>(&bytes).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn save_pending_lan_unlocked(data_dir: &Path, list: &[PendingLanEntry]) {
+    let path = lan_pending_path(data_dir);
+    if list.is_empty() {
+        let _ = fs::remove_file(path);
+    } else {
+        let _ = write_json_atomic(&path, &list);
+    }
+}
+
+pub fn list_pending_lan(data_dir: &Path) -> Vec<PendingLanEntry> {
+    let _guard = lock_lan_state();
+    load_pending_lan_unlocked(data_dir)
+}
+
+pub fn mark_pending_lan(data_dir: &Path, game_id: &str, peer_ids: &[String]) {
+    if peer_ids.is_empty() {
+        return;
+    }
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let now = library::now();
+    if let Some(existing) = list.iter_mut().find(|e| e.game_id == game_id) {
+        for pid in peer_ids {
+            if !existing.peer_ids.contains(pid) {
+                existing.peer_ids.push(pid.clone());
+            }
+        }
+        existing.updated_at = now;
+    } else {
+        list.push(PendingLanEntry {
+            game_id: game_id.to_owned(),
+            peer_ids: peer_ids.to_vec(),
+            updated_at: now,
+        });
+    }
+    save_pending_lan_unlocked(data_dir, &list);
+}
+
+pub fn clear_pending_lan_for_peer(data_dir: &Path, game_id: &str, peer_id: &str) {
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let mut changed = false;
+    for entry in &mut list {
+        if entry.game_id == game_id {
+            let before = entry.peer_ids.len();
+            entry.peer_ids.retain(|p| p != peer_id);
+            if entry.peer_ids.len() != before {
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        list.retain(|e| !e.peer_ids.is_empty());
+        save_pending_lan_unlocked(data_dir, &list);
+    }
+}
+
+fn clear_pending_lan_for_removed_peer(data_dir: &Path, peer_id: &str) {
+    let _guard = lock_lan_state();
+    let mut list = load_pending_lan_unlocked(data_dir);
+    let mut changed = false;
+    for entry in &mut list {
+        let before = entry.peer_ids.len();
+        entry.peer_ids.retain(|p| p != peer_id);
+        if entry.peer_ids.len() != before {
+            changed = true;
+        }
+    }
+    if changed {
+        list.retain(|e| !e.peer_ids.is_empty());
+        save_pending_lan_unlocked(data_dir, &list);
+    }
+}
+
 fn lan_inbox_head_path(data_dir: &Path, peer_id: &str) -> Result<PathBuf, String> {
     if !valid_id(peer_id) {
         return Err(format!("invalid peer device id: {peer_id}"));
@@ -421,6 +515,7 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
         let inbox = lan_inbox_dir(data_dir).join(device_id);
         let _ = fs::remove_dir_all(inbox);
     }
+    clear_pending_lan_for_removed_peer(data_dir, device_id);
     Ok(removed)
 }
 
@@ -4392,6 +4487,9 @@ fn sync_game_over_lan_with_activity(
                 Ok(peer_report) => {
                     synced_peers.push(transport.peer_device_name().to_owned());
                     let blocked = report_has_blocker(&peer_report);
+                    if !blocked {
+                        clear_pending_lan_for_peer(data_dir, &game.id, &peer.device_id);
+                    }
                     final_report = peer_report;
                     if blocked {
                         break;
@@ -4528,6 +4626,32 @@ pub fn resolve_compat_over_lan(
 // Managed Tauri LAN Runtime & Commands
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Debug, Default)]
+struct PeerPresenceState {
+    online: bool,
+    last_seen_at: Option<u64>,
+    addr: Option<String>,
+    last_etag: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanPeerPresenceView {
+    pub device_id: String,
+    pub online: bool,
+    pub last_seen_at: Option<u64>,
+    pub addr: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LanProbeResult {
+    pub peers: Vec<LanPeerPresenceView>,
+    pub pulled_games: usize,
+    pub pushed_games: usize,
+    pub pending_games: usize,
+}
+
 #[derive(Default)]
 pub struct LanRuntime {
     server: Mutex<Option<LanServerHandle>>,
@@ -4535,6 +4659,8 @@ pub struct LanRuntime {
     in_background: AtomicBool,
     /// Set by `on_wake` or foreground return after background so stale sockets/Bonjour rebuild.
     needs_restart: AtomicBool,
+    /// Live reachability and last-fetched heads ETag per paired peer.
+    presence: Mutex<std::collections::HashMap<String, PeerPresenceState>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -4772,7 +4898,8 @@ pub fn on_wake(app: &tauri::AppHandle) {
     });
 }
 
-pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+/// Captures the local game's active save revision once after a play session ends.
+pub fn capture_head_after_run(app: &tauri::AppHandle, game_id: &str) {
     use tauri::Manager;
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
@@ -4784,12 +4911,42 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
         save_sync::capture_active_head_after_run(&data_dir, &drive_c, &game, reg_io);
     });
+}
+
+/// Marks all currently paired LAN peers as needing a push for `game_id` without
+/// blocking whole-app shutdown.
+pub fn mark_all_peers_pending_for_game(app: &tauri::AppHandle, game_id: &str) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
     let Ok(cfg) = load_lan_config(&data_dir) else {
         return;
     };
     if !cfg.enabled || cfg.peers.is_empty() {
         return;
     }
+    let peer_ids: Vec<String> = cfg.peers.iter().map(|p| p.device_id.clone()).collect();
+    mark_pending_lan(&data_dir, game_id, &peer_ids);
+}
+
+pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+    use tauri::Manager;
+    let Ok(data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let Ok(game) = crate::save_sets::lookup_game(app, game_id) else {
+        return;
+    };
+    let Ok(cfg) = load_lan_config(&data_dir) else {
+        return;
+    };
+    if !cfg.enabled || cfg.peers.is_empty() {
+        return;
+    }
+    let all_peer_ids: Vec<String> = cfg.peers.iter().map(|p| p.device_id.clone()).collect();
+    mark_pending_lan(&data_dir, &game.id, &all_peer_ids);
+    let drive_c = crate::save_sets::drive_c_for(app);
     let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
@@ -4800,10 +4957,261 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
             reg_io,
             &is_running,
             Some(&activity),
-            Duration::from_millis(1200),
-            Duration::from_millis(600),
+            Duration::from_millis(900),
+            Duration::from_millis(500),
         );
     });
+}
+
+/// Fetches a paired peer's signed heads, missing revisions, and verified CAS
+/// blobs into `lan-inbox/` without ever touching live game directories (HOST-SAVE-9).
+fn prefetch_peer_to_inbox(
+    data_dir: &Path,
+    transport: &LanPeerTransport,
+    peer_id: &str,
+    prev_etag: Option<&str>,
+) -> Result<(Option<String>, bool), String> {
+    let fetched = transport.get_device_heads(peer_id, prev_etag)?;
+    match fetched {
+        HeadFetchResult::NotModified => Ok((prev_etag.map(str::to_owned), false)),
+        HeadFetchResult::NotFound => Ok((None, false)),
+        HeadFetchResult::Fetched { doc, etag } => {
+            save_sync::validate_device_heads(&doc, peer_id)?;
+            let cas = CasStore::new(data_dir);
+            for sets in doc.works.values() {
+                for rhead in sets.values() {
+                    if rhead.deleted_at.is_some()
+                        || rhead.head_rev.is_empty()
+                        || !valid_id(&rhead.head_rev)
+                    {
+                        continue;
+                    }
+                    if save_sync::load_cached_remote_revision(data_dir, &rhead.head_rev).is_some() {
+                        continue;
+                    }
+                    let Some(rev) = transport.get_revision(&rhead.head_rev)? else {
+                        continue;
+                    };
+                    let mut blobs_ok = true;
+                    for g in &rev.groups {
+                        for f in &g.files {
+                            if !save_sync::valid_sha256(&f.sha256) {
+                                blobs_ok = false;
+                                break;
+                            }
+                            if !cas.has_valid_blob(&f.sha256) {
+                                let raw = transport.get_blob(&f.sha256)?;
+                                cas.put_raw_blob(&f.sha256, &raw)?;
+                            }
+                        }
+                        if !blobs_ok {
+                            break;
+                        }
+                    }
+                    if blobs_ok {
+                        let _ = save_sync::store_cached_remote_revision(data_dir, &rev);
+                    }
+                }
+            }
+            let stored_etag = store_inbox_heads(data_dir, peer_id, &doc)?;
+            Ok((etag.or(Some(stored_etag)), true))
+        }
+    }
+}
+
+/// Lightweight LAN presence probe and opportunistic reunion:
+/// - `full = false`: pure UDP probe (~60B packet, 400ms window, zero Bonjour churn).
+/// - `full = true`: UDP + platform mDNS/Bonjour/NSD (used on startup, foreground, manual refresh).
+/// When an online peer transitions from offline to online, `full` is set, or
+/// locally pending LAN pushes exist for that peer (and no game is running),
+/// opens one authenticated session to pre-pull newer saves into `lan-inbox/`
+/// and flush pending local pushes.
+pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbeResult, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let cfg = load_lan_config(&data_dir)?;
+    let runtime = app.state::<LanRuntime>();
+    if !cfg.enabled || cfg.peers.is_empty() || runtime.in_background.load(Ordering::Acquire) {
+        return Ok(LanProbeResult {
+            peers: Vec::new(),
+            pulled_games: 0,
+            pushed_games: 0,
+            pending_games: 0,
+        });
+    }
+
+    let self_fp_prefix = load_or_create_signing_key(&data_dir)
+        .map(|sk| sk.fingerprint_128()[..8].to_owned())
+        .unwrap_or_default();
+
+    let mut discovered_addrs: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if full {
+        let (_, paired) = discover_lan_peer_candidates(&data_dir, Duration::from_millis(600));
+        discovered_addrs = paired;
+    } else {
+        let udp = lan_udp::probe_peers(
+            &self_fp_prefix,
+            Duration::from_millis(400),
+            LAN_DISCOVERY_UDP_PORT,
+            &[],
+        );
+        for item in udp {
+            let short_fp = short_fingerprint(&item.fingerprint);
+            if let Some(trusted) = cfg.peers.iter().find(|p| p.fingerprint == short_fp)
+                && item.addr.contains(':')
+            {
+                let list = discovered_addrs
+                    .entry(trusted.device_id.clone())
+                    .or_default();
+                if !list.contains(&item.addr) {
+                    list.push(item.addr);
+                }
+            }
+        }
+    }
+
+    let now = library::now();
+    let pending_list = list_pending_lan(&data_dir);
+    let mut to_reconcile: Vec<(TrustedPeer, Vec<String>, Option<String>)> = Vec::new();
+    let mut views: Vec<LanPeerPresenceView> = Vec::with_capacity(cfg.peers.len());
+
+    {
+        let mut map = runtime
+            .presence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for peer in &cfg.peers {
+            let addrs = discovered_addrs
+                .get(&peer.device_id)
+                .cloned()
+                .unwrap_or_default();
+            let online_now = !addrs.is_empty();
+            let prev = map.entry(peer.device_id.clone()).or_default();
+            let became_online = online_now && !prev.online;
+            prev.online = online_now;
+            if online_now {
+                prev.last_seen_at = Some(now);
+                prev.addr = addrs.first().cloned();
+            }
+            let has_pending_for_peer = pending_list
+                .iter()
+                .any(|e| e.peer_ids.contains(&peer.device_id));
+            let mut candidate_addrs = addrs;
+            if let Some(last) = &peer.last_addr
+                && !candidate_addrs.contains(last)
+                && (online_now || (full && has_pending_for_peer))
+            {
+                candidate_addrs.push(last.clone());
+            }
+            if !candidate_addrs.is_empty() && (became_online || full || has_pending_for_peer) {
+                to_reconcile.push((peer.clone(), candidate_addrs, prev.last_etag.clone()));
+            }
+            views.push(LanPeerPresenceView {
+                device_id: peer.device_id.clone(),
+                online: prev.online,
+                last_seen_at: prev.last_seen_at.or(peer.last_seen_at),
+                addr: prev.addr.clone().or_else(|| peer.last_addr.clone()),
+            });
+        }
+    }
+
+    let activity = app.state::<crate::game_storage::Activity>();
+    let is_running = || activity.is_busy();
+    let mut pulled_games = 0usize;
+    let mut pushed_games = 0usize;
+
+    if !is_running() && !to_reconcile.is_empty() {
+        let drive_c = crate::save_sets::drive_c_for(app);
+        for (peer, addrs, prev_etag) in to_reconcile {
+            if is_running() {
+                break;
+            }
+            let mut connected = None;
+            for addr in &addrs {
+                if let Ok(t) = LanPeerTransport::connect(
+                    &data_dir,
+                    addr,
+                    Some(&peer.device_id),
+                    Duration::from_millis(850),
+                ) {
+                    connected = Some((t, addr.clone()));
+                    break;
+                }
+            }
+            let Some((transport, connected_addr)) = connected else {
+                continue;
+            };
+            // Connected successfully: ensure presence reflects online even if discovered via last_addr.
+            {
+                let mut map = runtime
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let entry = map.entry(peer.device_id.clone()).or_default();
+                entry.online = true;
+                entry.last_seen_at = Some(now);
+                entry.addr = Some(connected_addr.clone());
+            }
+            if let Some(v) = views.iter_mut().find(|v| v.device_id == peer.device_id) {
+                v.online = true;
+                v.last_seen_at = Some(now);
+                v.addr = Some(connected_addr);
+            }
+
+            if let Ok((next_etag, updated)) =
+                prefetch_peer_to_inbox(&data_dir, &transport, &peer.device_id, prev_etag.as_deref())
+            {
+                if updated {
+                    pulled_games += 1;
+                }
+                let mut map = runtime
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(entry) = map.get_mut(&peer.device_id) {
+                    entry.last_etag = next_etag;
+                }
+            }
+
+            // Flush any locally queued LAN pushes waiting for this peer over the same session.
+            for entry in list_pending_lan(&data_dir) {
+                if !entry.peer_ids.contains(&peer.device_id) {
+                    continue;
+                }
+                if is_running() {
+                    break;
+                }
+                let Ok(game) = crate::save_sets::lookup_game(app, &entry.game_id) else {
+                    clear_pending_lan_for_peer(&data_dir, &entry.game_id, &peer.device_id);
+                    continue;
+                };
+                let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+                let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+                    save_sync::sync_game_core_with_activity(
+                        &game,
+                        &roots,
+                        reg_io,
+                        &transport,
+                        &is_running,
+                        Some(&activity),
+                    )
+                });
+                if let Ok(report) = res
+                    && !report_has_blocker(&report)
+                {
+                    clear_pending_lan_for_peer(&data_dir, &game.id, &peer.device_id);
+                    pushed_games += 1;
+                }
+            }
+        }
+    }
+
+    Ok(LanProbeResult {
+        peers: views,
+        pulled_games,
+        pushed_games,
+        pending_games: list_pending_lan(&data_dir).len(),
+    })
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -5006,6 +5414,18 @@ pub async fn save_sync_set_work_key(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_lan_probe(
+    app: tauri::AppHandle,
+    full: Option<bool>,
+) -> Result<LanProbeResult, String> {
+    let is_full = full.unwrap_or(false);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || probe_lan_presence(&app_clone, is_full))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -5830,5 +6250,27 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(server.current_pairing(&host.data_dir).is_none());
+    }
+
+    #[test]
+    fn lan_pending_outbox_persists_and_prunes_per_peer() {
+        let dev = TestPeerEnv::new("lan_pending_outbox", "PeerMac", "v17");
+        mark_pending_lan(
+            &dev.data_dir,
+            "g1",
+            &["peer_a".to_owned(), "peer_b".to_owned()],
+        );
+        mark_pending_lan(&dev.data_dir, "g1", &["peer_b".to_owned()]);
+        let list = list_pending_lan(&dev.data_dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].peer_ids, vec!["peer_a", "peer_b"]);
+
+        clear_pending_lan_for_peer(&dev.data_dir, "g1", "peer_a");
+        let list = list_pending_lan(&dev.data_dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].peer_ids, vec!["peer_b"]);
+
+        clear_pending_lan_for_removed_peer(&dev.data_dir, "peer_b");
+        assert!(list_pending_lan(&dev.data_dir).is_empty());
     }
 }
