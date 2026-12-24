@@ -197,6 +197,10 @@ class Development(unittest.TestCase):
             # The compiler probe may print in the system's code page.
             output.write_bytes(b'\xa1\xa1\n' + f'cargo:rustc-link-search=native={archive.parent}\n'.encode())
             os.utime(archive, (1, 1))
+            # Cleaning the development profile would leave this one stale.
+            release = root / 'triple/release/build/ffmpeg-sys-next/1/run/stdout'
+            release.parent.mkdir(parents=True)
+            release.write_text('cargo:rustc-link-search=native=/other/lib\n', encoding='utf-8')
             dev.refresh_ffmpeg(tools, 'triple')
             run.assert_not_called()
             later = output.stat().st_mtime + 10

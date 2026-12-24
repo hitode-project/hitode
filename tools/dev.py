@@ -114,10 +114,10 @@ def refresh_ffmpeg(tools, triple=None):
     libraries = Path(tools['FFMPEG_DIR']) / 'lib'
     root = ROOT / tools.get('CARGO_TARGET_DIR', 'target') / (triple or '')
     newest = max((path.stat().st_mtime for path in libraries.glob('*.a')), default=0)
-    for output in root.glob('*/build/ffmpeg-sys-next/*/run/stdout'):
-        linked = [line.split('native=', 1)[1] for line in output.read_text(encoding='utf-8', errors='replace').splitlines()
+    for output in root.glob('debug/build/ffmpeg-sys-next/*/run/stdout'):
+        linked = [Path(line.split('native=', 1)[1]) for line in output.read_text(encoding='utf-8', errors='replace').splitlines()
                   if line.startswith('cargo:rustc-link-search=native=')]
-        if str(libraries) not in linked or output.stat().st_mtime < newest:
+        if libraries not in linked or output.stat().st_mtime < newest:
             command = ['cargo', 'clean', '-p', 'ffmpeg-sys-next']
             run(command + (['--target', triple] if triple else []), tools=tools, stage='clean_ffmpeg')
             return
@@ -126,7 +126,8 @@ def refresh_ffmpeg(tools, triple=None):
 def build_runner(target, screen=False):
     tools = dict(os.environ)
     command = ['cargo']
-    media = target == 'mac' or bool(tools.get('FFMPEG_DIR'))
+    # Homebrew's prefix for Mac builds has no build record.
+    media = target == 'mac' or (Path(tools.get('FFMPEG_DIR', '')) / 'build.json').is_file()
     if target == 'android':
         if media:
             tools = env.cargo('android')
@@ -135,7 +136,7 @@ def build_runner(target, screen=False):
             raise env.Missing(['set ANDROID_NDK_HOME to the Android NDK directory'])
         tools['ANDROID_NDK_HOME'] = paths['ANDROID_NDK_HOME']
         if not media:
-            print('media  off: movies will not play; set FFMPEG_DIR to include FFmpeg', file=sys.stderr)
+            print('media  off: movies will not play; set FFMPEG_DIR to an Android FFmpeg prefix', file=sys.stderr)
         command += ['ndk', '-t', 'arm64-v8a', '--platform', env.android_api()]
     else:
         if not env.apple():
