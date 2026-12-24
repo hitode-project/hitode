@@ -8,6 +8,7 @@ use adv_sync::WakeEvent;
 use ff::{codec, format, frame, media};
 use ffmpeg_next as ff;
 
+use super::super::audio_clock::PacketDelay;
 use super::super::native::{Input, configure_video_context, transfer_hardware};
 use super::super::{CodecFormat, Error};
 use super::{Command, Event, Info, Output, Track};
@@ -567,7 +568,7 @@ impl Sample {
 
 enum Decode {
     Video(ff::decoder::Video),
-    Audio(ff::decoder::Audio),
+    Audio(ff::decoder::Audio, Option<PacketDelay>),
 }
 impl Decode {
     fn open(parameters: codec::Parameters, tb: ff::Rational) -> Result<Self, Error> {
@@ -582,7 +583,11 @@ impl Decode {
         decoder.set_packet_time_base(tb);
         match medium {
             media::Type::Video => Ok(Self::Video(decoder.video()?)),
-            media::Type::Audio => Ok(Self::Audio(decoder.audio()?)),
+            media::Type::Audio => {
+                let decoder = decoder.audio()?;
+                let delay = PacketDelay::of(decoder.id());
+                Ok(Self::Audio(decoder, delay))
+            }
             _ => Err(ff::Error::StreamNotFound.into()),
         }
     }
@@ -683,8 +688,15 @@ impl Decode {
                 Some(p) => decoder.send_packet(p)?,
                 None => decoder.send_eof()?,
             },
-            Self::Audio(decoder) => match packet {
-                Some(p) => decoder.send_packet(p)?,
+            Self::Audio(decoder, delay) => match packet {
+                Some(p) => match delay {
+                    Some(delay) => {
+                        let mut packet = p.clone();
+                        delay.stamp(&mut packet);
+                        decoder.send_packet(&packet)?;
+                    }
+                    None => decoder.send_packet(p)?,
+                },
                 None => decoder.send_eof()?,
             },
         }
@@ -696,7 +708,7 @@ impl Decode {
                     let result = decoder.receive_frame(&mut frame);
                     (Data::Video(frame), result)
                 }
-                Self::Audio(decoder) => {
+                Self::Audio(decoder, _) => {
                     let mut frame = frame::Audio::empty();
                     let result = decoder.receive_frame(&mut frame);
                     (Data::Audio(frame), result)
@@ -734,7 +746,12 @@ impl Decode {
     fn flush(&mut self) {
         match self {
             Self::Video(d) => d.flush(),
-            Self::Audio(d) => d.flush(),
+            Self::Audio(d, delay) => {
+                d.flush();
+                if let Some(delay) = delay {
+                    delay.reset();
+                }
+            }
         }
     }
 }
@@ -962,6 +979,34 @@ mod tests {
             assert!(!remaining.is_zero(), "media worker did not answer");
             wake.wait(Some(remaining)).unwrap();
         }
+    }
+
+    // spec: WINE-MEDIA-1
+    #[test]
+    fn lossless_audio_starts_at_its_first_packet() {
+        let clip: &[u8] = include_bytes!("../../../tests/fixtures/lossless.wma");
+        let wake = WakeEvent::new().unwrap();
+        let worker = Worker::parser(clip.len() as u64, wake.clone()).unwrap();
+        assert!(matches!(receive(&worker, &wake, clip), Event::Ready(Ok(_))));
+        let mut position = 0;
+        loop {
+            worker.send(Command::Next(0, false)).unwrap();
+            let Event::Sample(0, sample) = receive(&worker, &wake, clip) else {
+                panic!("expected sample")
+            };
+            let Some(sample) = sample.unwrap() else { break };
+            let Data::Audio(frame) = &sample.data else {
+                panic!("expected audio")
+            };
+            let expected = position * 10_000_000 / 44_100;
+            assert!(
+                (sample.pts - expected).abs() <= 20_000,
+                "{} at sample {position}",
+                sample.pts
+            );
+            position += frame.samples() as i64;
+        }
+        assert_eq!(position, 88_200);
     }
 
     // spec: WINE-MEDIA-3, WINE-MEDIA-6

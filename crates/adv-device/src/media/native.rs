@@ -210,6 +210,7 @@ struct Audio {
     next_us: u64,
     pcm_next_us: u64,
     sample_clock: Option<super::audio_clock::AudioClock>,
+    packet_delay: Option<super::audio_clock::PacketDelay>,
 }
 
 struct Video {
@@ -521,8 +522,13 @@ fn open_audio(stream: &format::stream::Stream<'_>, asf: bool) -> Result<Audio, E
         layout,
         decoder.rate(),
     )?;
-    let sample_clock = (asf && matches!(decoder.id(), codec::Id::WMAV1 | codec::Id::WMAV2))
-        .then(super::audio_clock::AudioClock::default);
+    let sample_clock = (asf
+        && matches!(
+            decoder.id(),
+            codec::Id::WMAV1 | codec::Id::WMAV2 | codec::Id::WMALOSSLESS
+        ))
+    .then(super::audio_clock::AudioClock::default);
+    let packet_delay = super::audio_clock::PacketDelay::of(decoder.id());
     Ok(Audio {
         decoder,
         stream: stream.index(),
@@ -531,6 +537,7 @@ fn open_audio(stream: &format::stream::Stream<'_>, asf: bool) -> Result<Audio, E
         next_us: 0,
         pcm_next_us: 0,
         sample_clock,
+        packet_delay,
     })
 }
 
@@ -825,8 +832,12 @@ impl Native {
         }
     }
 
-    fn send_audio_packet(&mut self, packet: &ff::Packet) -> Result<(), Error> {
-        match self.audio.as_mut().unwrap().decoder.send_packet(packet) {
+    fn send_audio_packet(&mut self, mut packet: ff::Packet) -> Result<(), Error> {
+        let audio = self.audio.as_mut().unwrap();
+        if let Some(delay) = &mut audio.packet_delay {
+            delay.stamp(&mut packet);
+        }
+        match audio.decoder.send_packet(&packet) {
             Ok(()) => self.receive_audio(),
             // Seeking MPEG-PS can expose a partial audio PES packet.
             Err(ff::Error::InvalidData) => {
@@ -867,7 +878,7 @@ impl Native {
         {
             if let Some(packet) = self.audio_packets.pop_front() {
                 self.audio_packet_bytes -= packet.size();
-                self.send_audio_packet(&packet)?;
+                self.send_audio_packet(packet)?;
                 continue;
             }
             let Some(packet) = self.read_source_packet()? else {
@@ -890,7 +901,7 @@ impl Native {
                 .as_ref()
                 .is_some_and(|audio| audio.stream == packet.stream())
             {
-                self.send_audio_packet(&packet)?;
+                self.send_audio_packet(packet)?;
             }
         }
         Ok(())
@@ -943,6 +954,9 @@ impl Native {
             a.pcm_next_us = media_us;
             if let Some(clock) = &mut a.sample_clock {
                 *clock = super::audio_clock::AudioClock::default();
+            }
+            if let Some(delay) = &mut a.packet_delay {
+                delay.reset();
             }
         }
         #[cfg(feature = "gpu")]
