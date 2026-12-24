@@ -406,7 +406,7 @@ The host owns text services under WINE-UNIX-6.
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
-Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows.
+Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows. The host raises caption and menu heights to what their fonts need, from the metrics it keeps. Wine creates and measures three fonts for each query of one.
 
 ### WINE-UNIX-7 DirectWrite glyph bitmaps
 

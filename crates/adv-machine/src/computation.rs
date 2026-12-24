@@ -22,6 +22,8 @@ pub(super) struct Round {
     offered: Vec<CtxId>,
     remaining: Vec<CtxId>,
     decline: Vec<CtxId>,
+    /// The contexts that ran while this round was held.
+    served: Vec<CtxId>,
     delivery: Option<u64>,
 }
 
@@ -40,47 +42,56 @@ impl Round {
             })
     }
 
-    pub(super) fn select(&mut self, id: CtxId, sys: &Sys) {
-        if self.offered.is_empty() {
-            return;
-        }
+    /// A new arrival, such as an expired timer, runs beside the held offers.
+    pub(super) fn select(&mut self, id: CtxId) {
         if let Some(index) = self.remaining.iter().position(|&peer| peer == id) {
             self.remaining.swap_remove(index);
-        } else {
-            // An urgent new arrival or a second ordinary turn takes precedence.
-            self.release(sys);
+        }
+        if !self.offered.is_empty() && !self.served.contains(&id) {
+            self.served.push(id);
         }
     }
 
     pub(super) fn offer(&mut self, id: CtxId, sys: &Sys) {
-        if self.offered.is_empty() {
-            self.remaining.extend(
-                sys.active_contexts()
-                    .filter(|peer| peer.id != id && peer.is_ready())
-                    .map(|peer| peer.id),
-            );
-            self.delivery = sys.poll_wake.as_ref().map(WakeEvent::generation);
+        if self.offered.len() == TEAM {
+            // A context woken after the round filled runs its loop itself.
+            self.decline.push(id);
+            return;
         }
         self.offered.push(id);
+        if self.offered.len() == 1 {
+            self.await_peers(sys);
+        }
     }
 
+    /// Gives every other ready context a turn to join the round.
+    fn await_peers(&mut self, sys: &Sys) {
+        self.served.clear();
+        self.remaining.clear();
+        self.remaining.extend(
+            sys.active_contexts()
+                .filter(|peer| peer.is_ready() && !self.offered.contains(&peer.id))
+                .map(|peer| peer.id),
+        );
+    }
+
+    /// Notes the host deliveries that the scheduler is about to serve; a
+    /// later one closes admission to the round.
+    pub(super) fn begin_turn(&mut self, sys: &Sys) {
+        if !self.offered.is_empty() {
+            self.delivery = sys.poll_wake.as_ref().map(WakeEvent::generation);
+        }
+    }
+
+    /// Whether every context due a turn before the round has had it. One that
+    /// wakes again waits, so contexts that wake each other cannot starve it.
     pub(super) fn collected(&self, sys: &Sys) -> bool {
         !self.offered.is_empty()
             && (self.offered.len() == TEAM
                 || !self.remaining.iter().any(|&id| sys.context(id).is_ready()))
-    }
-
-    pub(super) fn delivery_changed(&self, sys: &Sys) -> bool {
-        !self.offered.is_empty()
-            && self.delivery != sys.poll_wake.as_ref().map(WakeEvent::generation)
-    }
-
-    pub(super) fn real_deadline(&self, sys: &Sys) -> Option<u64> {
-        if self.offered.is_empty() || sys.clock.is_virtual() {
-            None
-        } else {
-            sys.next_deadline()
-        }
+            && !sys.wakes.waiting(|id| {
+                sys.context(id).is_ready() && !self.holds(id) && !self.served.contains(&id)
+            })
     }
 
     pub(super) fn release(&mut self, sys: &Sys) {
@@ -93,15 +104,19 @@ impl Round {
         self.decline.retain(|&id| !sys.context(id).is_done());
     }
 
-    fn finish(&mut self, sys: &Sys, admitted: u32) {
-        // Only offers that ran no job need a turn with offering disabled.
+    fn finish(&mut self, sys: &Sys, (admitted, open): (u32, bool)) {
         let mut index = 0;
         self.offered.retain(|_| {
             let unsubmitted = admitted & (1 << index) == 0;
             index += 1;
             unsubmitted
         });
-        self.release(sys);
+        if open {
+            // Offers that admission refused need a turn with offering disabled.
+            self.release(sys);
+        } else {
+            self.await_peers(sys);
+        }
     }
 }
 
@@ -122,7 +137,10 @@ impl<B: Backend> Machine<B> {
         started: Instant,
         hard_budget: Option<Duration>,
     ) {
-        let mut admitted = 0;
+        // A held context may be loaded again since it offered; its job must not
+        // leave the registers it started from there.
+        self.save_loaded();
+        let mut result = (0, true);
         self.computation
             .offered
             .retain(|&id| self.sys.context(id).is_ready());
@@ -153,7 +171,7 @@ impl<B: Backend> Machine<B> {
             unsafe {
                 self.cpu
                     .with_computation(wake.clone(), deadline, &mut |jobs| {
-                        admitted = run_batch(
+                        result = run_batch(
                             jobs,
                             sys,
                             regs,
@@ -170,15 +188,17 @@ impl<B: Backend> Machine<B> {
                     sys.current,
                     round.offered.len() as u64,
                     started.elapsed().as_nanos() as u64,
-                    u64::from(admitted.count_ones()),
+                    u64::from(result.0.count_ones()),
                 );
             }
         }
-        self.computation.finish(&self.sys, admitted);
+        self.computation.finish(&self.sys, result);
         self.restore_computation_current();
     }
 }
 
+/// The offers that ran a job, as bits, and whether admission stayed open to
+/// the others: a timer, a host delivery or owner work closes it.
 fn run_batch<C>(
     jobs: &mut dyn Computation<C>,
     sys: &mut Sys,
@@ -187,23 +207,23 @@ fn run_batch<C>(
     wake: Option<&WakeEvent>,
     delivery: Option<u64>,
     deadline: Option<Instant>,
-) -> u32 {
+) -> (u32, bool) {
     let closed = || {
         deadline.is_some_and(|at| Instant::now() >= at)
             || delivery != wake.map(WakeEvent::generation)
     };
     if let [id] = *offered {
         if closed() {
-            return 0;
+            return (0, false);
         }
         // A single context may split its loop (A64-TR-9).
         let context = regs[id as usize].as_ref().expect("held snapshot");
         return match jobs.run_local(id, context) {
             Some(done) => {
                 complete(sys, regs, done, true);
-                1
+                (1, true)
             }
-            None => 0,
+            None => (0, true),
         };
     }
     let mut pending = [true; TEAM];
@@ -211,6 +231,7 @@ fn run_batch<C>(
     let mut active = 0;
     let mut admitted = 0;
     let mut owner_needed = false;
+    let mut open = true;
     loop {
         while let Some(done) = jobs.poll() {
             active -= 1;
@@ -218,6 +239,7 @@ fn run_batch<C>(
             owner_needed |= complete(sys, regs, done, false);
         }
         if owner_needed || closed() {
+            open = false;
             break;
         }
         let local = pending.iter().rposition(|&ready| ready);
@@ -276,7 +298,7 @@ fn run_batch<C>(
         active -= 1;
         complete(sys, regs, done, false);
     }
-    admitted
+    (admitted, open)
 }
 
 fn complete<C>(sys: &mut Sys, regs: &mut [Option<C>], done: Completion<C>, local: bool) -> bool {
@@ -329,6 +351,8 @@ mod tests {
     };
 
     const CODE: u32 = 0x0040_0000;
+    /// Tests that need free workers share the process's pool in turn.
+    static WORKERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     struct TestHost;
 
@@ -518,16 +542,27 @@ mod tests {
         m.sys.contexts[1].yielded = true;
         let mut round = Round::default();
         round.offer(7, &m.sys);
-        round.select(1, &m.sys);
+        round.select(1);
         assert!(round.holds(7));
         for peer in [11, 8, 9, 10, 6, 5, 4] {
             assert!(!round.collected(&m.sys));
-            round.select(peer, &m.sys);
+            round.select(peer);
             round.offer(peer, &m.sys);
         }
         assert_eq!(round.offered, [7, 11, 8, 9, 10, 6, 5, 4]);
         assert!(round.collected(&m.sys));
         assert!(round.remaining.contains(&0));
+        // A context woken meanwhile runs first and leaves the offers held.
+        m.sys.wakes.wake(3, 0, None);
+        assert!(!round.collected(&m.sys));
+        let woken = m.sys.wakes.pick(&mut None, 12, |id| id == 3, true).unwrap();
+        round.select(woken.id);
+        assert!(round.collected(&m.sys));
+        // It gets one turn, however often it wakes.
+        m.sys.wakes.wake(3, 0, None);
+        assert!(round.collected(&m.sys));
+        round.offer(3, &m.sys);
+        assert_eq!((round.offered.len(), &round.decline[..]), (TEAM, &[3][..]));
     }
 
     struct FakeJobs {
@@ -604,7 +639,7 @@ mod tests {
             offered: vec![0, 1, 2, 3],
             ..Round::default()
         };
-        let admitted = run_batch(
+        let result = run_batch(
             &mut jobs,
             &mut machine.sys,
             &mut regs,
@@ -613,8 +648,10 @@ mod tests {
             Some(wake.generation()),
             None,
         );
-        round.finish(&machine.sys, admitted);
-        assert_eq!(round.decline, [3]);
+        round.finish(&machine.sys, result);
+        // The offer that no job took stays for the next round.
+        assert!(round.decline.is_empty() && round.offered == [3]);
+        assert_eq!(round.remaining, [0, 1, 2]);
         assert!(jobs.recalled && jobs.submitted.is_empty());
         assert_eq!(jobs.local, Some(2));
         assert_eq!(regs, [Some(1), Some(2), Some(3), Some(3)]);
@@ -651,7 +688,7 @@ mod tests {
                     Some(delivery),
                     deadline,
                 );
-                assert_eq!(admitted, 0);
+                assert_eq!(admitted, (0, false));
                 assert_eq!(regs, [Some(0), Some(1)]);
             }
         }
@@ -737,7 +774,7 @@ mod tests {
         assert_eq!(jobs.remote, [0, 1, 2]);
         assert_eq!(jobs.local, [0, 1, 2]);
         assert_eq!(regs, [Some(3), Some(3)]);
-        assert_eq!(admitted, 3);
+        assert_eq!(admitted, (3, false));
         assert!(jobs.recalled && jobs.queued.is_none());
         assert_eq!(machine.sys.stats.total.cpu_runs, 3);
     }
@@ -759,6 +796,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "aarch64")]
     fn prepared_contexts_compute_disjoint_outputs_and_resume_their_own_tails() {
+        let _workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
         if !std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
             return;
         }
@@ -837,6 +875,53 @@ mod tests {
             .collect();
         assert!(done.iter().any(|line| line.ends_with("\t0")), "{trace}");
         assert!(done.iter().any(|line| line.ends_with("\t1")), "{trace}");
+    }
+
+    // spec: PROC-MACH-1 A64-TR-9
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn offers_held_across_slices_compute_once() {
+        let _workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        const OUTPUT: u32 = 0x0060_0000;
+        const SPACE: u32 = 0x10_0000;
+        const COUNT: u32 = 160_000;
+        const CONTEXTS: u32 = 3;
+        let mut m = machine(true);
+        m.cpu.set_async_compilation(false);
+        m.cpu.map(CODE, 4096, Prot::RX).unwrap();
+        m.cpu.map(OUTPUT, SPACE * CONTEXTS, Prot::RW).unwrap();
+        let mut code = Asm::new(CODE);
+        // nop; head: add [edi],eax; add edi,4
+        code.bytes
+            .extend_from_slice(&[0x90, 0x01, 0x07, 0x83, 0xc7, 4]);
+        code.dec_ecx().jnz(CODE + 1).ret();
+        m.cpu.write(CODE, &code.bytes).unwrap();
+        for id in 0..CONTEXTS {
+            let context = m.spawn("test", CODE, &[], 0x1_0000).unwrap();
+            assert!(m.sys.set_initial_registers(
+                context,
+                &[
+                    (Reg::Eax, id + 1),
+                    (Reg::Ecx, COUNT),
+                    (Reg::Edi, OUTPUT + id * SPACE)
+                ]
+            ));
+        }
+        let mut held = 0;
+        while let crate::SliceResult::Yielded = m.run_slice(Duration::from_micros(5)) {
+            held += usize::from(!m.computation.offered.is_empty());
+        }
+        assert!(held != 0, "no slice ended with an offer held");
+        for id in 0..CONTEXTS {
+            let mut data = vec![0; COUNT as usize * 4];
+            m.cpu.read(OUTPUT + id * SPACE, &mut data).unwrap();
+            assert!(
+                data.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&word| u32::from_le_bytes(word) == id + 1)
+            );
+        }
     }
 
     // spec: PROC-MACH-1 A64-OPT-9 A64-TR-9

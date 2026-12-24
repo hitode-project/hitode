@@ -1,0 +1,10 @@
+{
+  "spec": ["A64-TR-9"],
+  "exe": "threaded_texture_tiles.exe",
+  "args": ["--sync-compilation"],
+  "seconds": 60,
+  "outputs": ["threaded-texture-tiles.bin"],
+  "min": {
+    "whole_worker_jobs": 1
+  }
+}
