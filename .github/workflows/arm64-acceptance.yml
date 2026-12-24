@@ -17,11 +17,6 @@ on:
 permissions:
   contents: read
 
-env:
-  # A new stable brings new lints; raise this on purpose. The name avoids the
-  # RUST prefix, which rust-cache would hash into its keys.
-  CI_TOOLCHAIN: '1.100.1'
-
 concurrency:
   group: arm64-acceptance-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -38,8 +33,7 @@ jobs:
           persist-credentials: false
       - name: Record source and environment
         run: |
-          rustup toolchain install "$CI_TOOLCHAIN" --profile minimal --component clippy,rustfmt --no-self-update
-          rustup default "$CI_TOOLCHAIN"
+          rustup toolchain install --no-self-update
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; echo "page size: $(getconf PAGESIZE)"; lscpu; } > "$RUNNER_TEMP/environment.txt"
           cat "$RUNNER_TEMP/environment.txt"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
