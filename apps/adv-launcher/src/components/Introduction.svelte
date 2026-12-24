@@ -83,20 +83,17 @@
             type="button"
             class="src"
             aria-pressed={key === activeKey}
-            title={item.machine ? `${SOURCES[item.source].name} · ${t("机器翻译")}` : SOURCES[item.source].name}
+            title={SOURCES[item.source].name}
             onclick={() => choose(item)}
           >{optionLabel(item)}</button>
         {/each}
       </span>
     {/if}
     <!-- Who wrote it matters once the whole text is there, not beside three lines of it. -->
-    {#if intro.machine || open || !more}
+    {#if open || !more}
       <span class="origin">
-        {#if intro.machine}<span>{t("机器翻译")}</span>{/if}
-        {#if open || !more}
-          <a href={intro.url} target="_blank" rel="noreferrer" aria-label={t("简介来自 {0}", SOURCES[intro.source].name)}>{SOURCES[intro.source].name}</a>
-          {#if intro.credit}<span class="credit" lang="en" title={intro.credit}>{intro.credit}</span>{/if}
-        {/if}
+        <a href={intro.url} target="_blank" rel="noreferrer" aria-label={t("简介来自 {0}", SOURCES[intro.source].name)}>{SOURCES[intro.source].name}</a>
+        {#if intro.credit}<span class="credit" lang="en" title={intro.credit}>{intro.credit}</span>{/if}
       </span>
     {/if}
   </div>
