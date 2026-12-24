@@ -550,6 +550,7 @@ mod nextmoe {
             });
         }
         if let Ok(shots) = subresource_items(id, "screenshots") {
+            let mut cg_items = Vec::new();
             for (index, item) in shots.iter().enumerate() {
                 let Some(url) = text(&item["url"]) else {
                     continue;
@@ -564,7 +565,7 @@ mod nextmoe {
                     .or_else(|| text(&item["identity"]))
                     .unwrap_or_else(|| format!("shot-{index}"));
                 let origin = text(&item["source"]);
-                out.push(ArtworkOption {
+                cg_items.push(ArtworkOption {
                     id: item_id,
                     kind: "cg".into(),
                     title: text(&item["caption"])
@@ -581,6 +582,15 @@ mod nextmoe {
                     },
                 });
             }
+            // Show safe CGs ahead of suggestive/explicit ones so clear Getchu/DLsite
+            // CGs appear in the first page before blurred items.
+            cg_items.sort_by(|a, b| {
+                a.image
+                    .sexual
+                    .partial_cmp(&b.image.sexual)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            out.extend(cg_items);
         }
         if let Ok(covers) = subresource_items(id, "covers") {
             for (index, item) in covers.iter().enumerate() {
