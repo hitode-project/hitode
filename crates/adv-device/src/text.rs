@@ -432,6 +432,14 @@ pub fn characters(units: &[u16]) -> impl Iterator<Item = u32> + '_ {
     char::decode_utf16(units.iter().copied())
         .map(|character| character.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from))
 }
+/// Whether cutting `units` before index `at` separates a surrogate pair.
+pub fn splits_pair(units: &[u16], at: usize) -> bool {
+    at > 0
+        && matches!(
+            units.get(at - 1..=at),
+            Some([0xd800..=0xdbff, 0xdc00..=0xdfff])
+        )
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextExtent {
     pub width: i32,

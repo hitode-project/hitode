@@ -20,8 +20,15 @@ impl Font {
         mut buffers: Option<PlacementBuffers>,
         acp: u32,
     ) -> Result<Placement, TextError> {
-        let (string, encoded) = match input {
-            TextInput::Unicode(units) => (String::from_utf16_lossy(units), false),
+        let (string, logical, encoded) = match input {
+            TextInput::Unicode(units) => {
+                // Bidi and shaping take scalars. The noncharacter that stands
+                // for an unpaired surrogate is one unit and has no glyph.
+                let string: String = characters(units)
+                    .map(|code| char::from_u32(code).unwrap_or('\u{ffff}'))
+                    .collect();
+                (string, units.to_vec(), false)
+            }
             TextInput::Encoded(bytes) => {
                 let encoding = match self.request.encoding {
                     Encoding::Automatic | Encoding::Latin | Encoding::Oem => match acp {
@@ -32,19 +39,16 @@ impl Font {
                     },
                     other => codec(other)?,
                 };
-                (
-                    encoding.decode_without_bom_handling(bytes).0.into_owned(),
-                    true,
-                )
+                let string = encoding.decode_without_bom_handling(bytes).0.into_owned();
+                let logical = string.encode_utf16().collect();
+                (string, logical, true)
             }
         };
-        let logical: Vec<_> = string.encode_utf16().collect();
         let mut visual = logical.clone();
         let mut order: Vec<u32> = (0..logical.len() as u32).collect();
         if flags & 2 != 0 && !string.is_empty() {
             let bidi = unicode_bidi::BidiInfo::new(&string, Some(unicode_bidi::Level::ltr()));
             visual.clear();
-            let mut visual_index = 0;
             for para in &bidi.paragraphs {
                 let levels = bidi.reordered_levels_per_char(para, para.range.clone());
                 let map = unicode_bidi::BidiInfo::reorder_visual(&levels);
@@ -61,13 +65,10 @@ impl Font {
                     )
                     .collect();
                 for index in map {
-                    let c = chars[index];
-                    for i in 0..c.len_utf16() {
-                        order[starts[index] + i] = visual_index + i as u32;
+                    for i in starts[index]..starts[index] + chars[index].len_utf16() {
+                        order[i] = visual.len() as u32;
+                        visual.push(logical[i]);
                     }
-                    let mut units = [0; 2];
-                    visual.extend_from_slice(c.encode_utf16(&mut units));
-                    visual_index += c.len_utf16() as u32;
                 }
             }
         }

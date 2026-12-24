@@ -68,11 +68,11 @@ mod peb {
     /// With OSCSDVersion, zero, in its high half.
     pub const OS_BUILD_NUMBER: u32 = 0xac;
     pub const OS_PLATFORM_ID: u32 = 0xb0;
-    pub const SESSION_ID: u32 = 0x1d4;
     pub const IMAGE_SUBSYSTEM: u32 = 0xb4;
     pub const IMAGE_SUBSYSTEM_MAJOR: u32 = 0xb8;
     pub const IMAGE_SUBSYSTEM_MINOR: u32 = 0xbc;
     pub const ACTIVE_PROCESS_AFFINITY_MASK: u32 = 0xc0;
+    pub const SESSION_ID: u32 = 0x1d4;
 }
 
 /// PEB_LDR_DATA and LDR_DATA_TABLE_ENTRY fields (i386) that ntdll's loader keeps.

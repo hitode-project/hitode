@@ -98,6 +98,18 @@ fn cum_widths(units: &[u16], unit_widths: &[i32], tab: i32, expand: bool) -> Vec
     out
 }
 
+/// Drop trailing characters until the rest is at most `room` wide.
+fn shorten(line: &mut Vec<u16>, line_w: &mut Vec<i32>, room: i32) {
+    let mut width: i32 = line_w.iter().sum();
+    let mut end = line.len();
+    while end > 0 && (width > room || text::splits_pair(line, end)) {
+        end -= 1;
+        width -= line_w[end];
+    }
+    line.truncate(end);
+    line_w.truncate(end);
+}
+
 fn total_width(units: &[u16], unit_widths: &[i32], tab: i32, expand: bool) -> i32 {
     let mut cursor = 0;
     for (&unit, &w) in units.iter().zip(unit_widths) {
@@ -275,11 +287,7 @@ fn format_paragraphs(
                         .map_or(tail.len(), |n| from + n);
                     skip = end + usize::from(tail.get(end) == Some(&32));
                 }
-                if end > 0
-                    && end < tail.len()
-                    && (0xd800..=0xdbff).contains(&tail[end - 1])
-                    && (0xdc00..=0xdfff).contains(&tail[end])
-                {
+                if text::splits_pair(tail, end) {
                     end += 1;
                     skip = skip.max(end);
                 }
@@ -303,30 +311,14 @@ fn format_paragraphs(
                         let sw: i32 = suffix_w.iter().sum();
                         line.truncate(last);
                         line_w.truncate(last);
-                        let mut pw: i32 = line_w.iter().sum();
-                        while let Some(&w) = line_w.last() {
-                            if pw + ew + sw <= max_width {
-                                break;
-                            }
-                            line.pop();
-                            line_w.pop();
-                            pw -= w;
-                        }
+                        shorten(&mut line, &mut line_w, max_width - ew - sw);
                         line.extend(dots);
                         line_w.extend([dot_width; 3]);
                         line.extend(suffix);
                         line_w.extend(suffix_w);
                     }
                     if flags & (0x8000 | 0x40000) != 0 {
-                        let mut lw: i32 = line_w.iter().sum();
-                        while let Some(&w) = line_w.last() {
-                            if lw + ew <= max_width {
-                                break;
-                            }
-                            line.pop();
-                            line_w.pop();
-                            lw -= w;
-                        }
+                        shorten(&mut line, &mut line_w, max_width - ew);
                         line.extend(dots);
                         line_w.extend([dot_width; 3]);
                     }
@@ -359,12 +351,13 @@ fn format_paragraphs(
         {
             let dots = [46u16; 3];
             let ew = dot_width * 3;
-            let mut cum = cum_widths(line, line_w, tab, expand);
-            while !line.is_empty() && cum.last().copied().unwrap_or(0) + ew > max_width {
-                line.pop();
-                line_w.pop();
-                cum.pop();
+            let cum = cum_widths(line, line_w, tab, expand);
+            let mut end = line.len();
+            while end > 0 && (cum[end - 1] + ew > max_width || text::splits_pair(line, end)) {
+                end -= 1;
             }
+            line.truncate(end);
+            line_w.truncate(end);
             line.extend(dots);
             line_w.extend([dot_width; 3]);
         }

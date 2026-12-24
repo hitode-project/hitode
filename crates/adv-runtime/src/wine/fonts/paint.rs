@@ -101,16 +101,7 @@ pub(super) fn render(
         return Outcome::Return(0);
     };
     let indices = flags & 0x10 != 0;
-    let mut codes = Vec::with_capacity(units.len());
-    if indices {
-        codes.extend(units.iter().enumerate().map(|(i, &u)| (i, u32::from(u))));
-    } else {
-        let mut i = 0;
-        for code in adv_device::text::characters(units) {
-            codes.push((i, code));
-            i += if code > 0xffff { 2 } else { 1 };
-        }
-    }
+    let codes = codes(units, indices);
     let escapement = request.baseline_angle.rem_euclid(3600);
     let angle = f64::from(escapement) / 1800.0 * std::f64::consts::PI;
     let (sin, cos) = angle.sin_cos();
@@ -458,6 +449,20 @@ pub(super) fn output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         dx.as_deref(),
     )
 }
+/// The glyph indices or characters of `units`, each with its first unit.
+fn codes(units: &[u16], indices: bool) -> Vec<(usize, u32)> {
+    if indices {
+        return units.iter().map(|&u| u32::from(u)).enumerate().collect();
+    }
+    let mut at = 0;
+    text::characters(units)
+        .map(|code| {
+            let first = at;
+            at += if code > 0xffff { 2 } else { 1 };
+            (first, code)
+        })
+        .collect()
+}
 pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
     let hdc = env.cpu.read_u32(a[0] + layout::physdev::hdc).unwrap();
     let units = placement::units(placement::read(env, a[5], a[6] * 2, false).unwrap());
@@ -494,14 +499,16 @@ pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
         }
     }
     let mut point = [a[1] as i32, a[2] as i32];
-    for (i, &unit) in units.iter().enumerate() {
+    let indices = a[3] & 16 != 0;
+    let codes = codes(&units, indices);
+    for (n, &(first, code)) in codes.iter().enumerate() {
         let Ok(glyph) = env.ext.get_mut::<Fonts>().text.glyph(
             &request,
             GlyphRequest {
-                character: if a[3] & 16 != 0 {
-                    Character::GlyphIndex(u32::from(unit))
+                character: if indices {
+                    Character::GlyphIndex(code)
                 } else {
-                    Character::Unicode(u32::from(unit))
+                    Character::Unicode(code)
                 },
                 format: if run.mono {
                     GlyphFormat::Monochrome
@@ -515,15 +522,16 @@ pub(super) fn driver_output(env: &mut Env<'_>, a: &[u32]) -> Outcome {
             return Outcome::Return(0);
         };
         let advance = if a[7] != 0 {
-            let at = a[7] + i as u32 * if a[3] & 0x2000 != 0 { 8 } else { 4 };
-            [
-                env.cpu.read_u32(at).unwrap() as i32,
+            let end = codes.get(n + 1).map_or(units.len(), |next| next.0);
+            let mut sum = [0; 2];
+            for unit in first..end {
+                let at = a[7] + unit as u32 * if a[3] & 0x2000 != 0 { 8 } else { 4 };
+                sum[0] += env.cpu.read_u32(at).unwrap() as i32;
                 if a[3] & 0x2000 != 0 {
-                    env.cpu.read_u32(at + 4).unwrap() as i32
-                } else {
-                    0
-                },
-            ]
+                    sum[1] += env.cpu.read_u32(at + 4).unwrap() as i32;
+                }
+            }
+            sum
         } else {
             [
                 i32::from(glyph.metrics.advance_x),

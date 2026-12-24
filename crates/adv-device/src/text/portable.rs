@@ -3005,7 +3005,8 @@ impl Font {
             Some(
                 0x2010..=0x206f
                 | 0x2100..=0x27bf
-                | 0x3000..=0xfaff
+                | 0x3000..=0xd7ff
+                | 0xe000..=0xfaff
                 | 0xfe10..=0xfe6f
                 | 0xff01..=0xff60
                 | 0xffe0..=0xffe6

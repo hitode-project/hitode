@@ -14,10 +14,10 @@ use crate::status::{self, Error};
 const PROCESS_DEBUG_PORT: u32 = 7;
 const PROCESS_ACCESS_TOKEN: u32 = 9;
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;
+const PROCESS_SESSION_INFORMATION: u32 = 24;
 const PROCESS_WOW64_INFORMATION: u32 = 26;
 const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
 const PROCESS_IMAGE_INFORMATION: u32 = 37;
-const PROCESS_SESSION_INFORMATION: u32 = 24;
 const PROCESS_THREAD_STACK_ALLOCATION: u32 = 41;
 
 /// NtQueryInformationProcess(process, class, *info, size, *result_size)

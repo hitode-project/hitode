@@ -510,7 +510,7 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-// spec: WINE-SYS-4, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-CREATE-5, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
+// spec: WINE-SYS-4, NT-PROC-2, PROC-ISO-1, PROC-HANDLE-1, PROC-CREATE-2, PROC-CREATE-5, PROC-MEM-1, SRV-SYNC-3, A64-MEM-13
 #[test]
 fn children() {
     let Some((stop, text)) = probe_inspect(
@@ -547,6 +547,8 @@ fn children() {
             "wait_child",
             "child_exit",
             "create_suspended",
+            "child_session",
+            "session_query",
             "get_context",
             "set_context",
             "remote_allocate",
