@@ -524,6 +524,7 @@ mod nextmoe {
         if let Ok(found) = works(&[("ids", id)])
             && let Some(item) =
                 list(&found["items"]).find(|it| text(&it["id"]).as_deref() == Some(id))
+            && item["banner"]["origin"].as_str() != Some("screenshot")
             && let Some(url) = text(&item["banner"]["url"])
             && accept(
                 &url,
@@ -711,11 +712,16 @@ mod nextmoe {
             thumbnail,
             sexual: sexual_score(&item["cover"]["sexual"], nsfw_work),
         });
-        let banner_image = text(&item["banner"]["url"]).map(|thumbnail| Image {
-            url: None,
-            thumbnail,
-            sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
-        });
+        // NextMoe falls back `banner` to a random in-game screenshot (complete with
+        // dialogue boxes and UI) when no widescreen cover exists; only accept real covers.
+        let banner_image = (item["banner"]["origin"].as_str() != Some("screenshot"))
+            .then(|| text(&item["banner"]["url"]))
+            .flatten()
+            .map(|thumbnail| Image {
+                url: None,
+                thumbnail,
+                sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
+            });
         Some(Work {
             source: Source::Nextmoe,
             id: text(&item["id"]).filter(|id| digits(id))?,

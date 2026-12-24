@@ -91,6 +91,9 @@ fn a_nextmoe_work_keeps_every_language_and_only_certain_identifiers() {
         "https://image.kungal.iloveren.link/b.webp"
     );
     assert_eq!(banner.sexual, 0.0);
+    let mut shot_banner = item();
+    shot_banner["banner"]["origin"] = json!("screenshot");
+    assert!(nextmoe::work(&shot_banner).unwrap().banner_image.is_none());
     let langs: Vec<_> = work
         .intros
         .iter()
