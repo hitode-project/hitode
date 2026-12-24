@@ -188,6 +188,10 @@ fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
     env.cpu
         .read(pointer + layout::font::logfont, &mut raw)
         .unwrap();
+    request_for_logfont(env, raw)
+}
+/// The request a LOGFONTW makes, whether or not a font object holds it.
+fn request_for_logfont(env: &Env<'_>, raw: [u8; 92]) -> FontRequest {
     if let Some(fonts) = env.ext.try_get::<Fonts>() {
         let mut cache = fonts.logfont_cache.borrow_mut();
         if let Some(pos) = cache.iter().position(|(cached, _)| *cached == raw) {
