@@ -727,6 +727,145 @@ fn loader_reads_counted_names() {
     );
 }
 
+// spec: WINE-SYS-18, NAT-BODY-22
+#[test]
+fn loader_retries_static_imports_after_a_search_miss() {
+    const TEST: &str = "loader_retries_static_imports_after_a_search_miss";
+    const CASE: &str = "ADV_STATIC_IMPORT_PROBE_CASE";
+    const NOT_FOUND: u32 = 0xc000_0135;
+    let names = [
+        (932, "あ.dll", b"\x82\xa0.dll"),
+        (936, "中.dll", b"\xd6\xd0.dll"),
+        (950, "字.dll", b"\xa6\x72.dll"),
+        (932, "ｶﾅ.dll", b"\xb6\xc5.dll"),
+        (932, "表.dll", b"\x95\x5c.dll"),
+    ];
+    let cases = [
+        ("fallback", 11),
+        ("original", 22),
+        ("broken", NOT_FOUND),
+        ("absent", NOT_FOUND),
+        ("interpreter", 11),
+        ("dynamic", 0),
+        ("later", 22),
+    ];
+    let Some(index) = std::env::var_os(CASE) else {
+        if wine::dist().is_none() {
+            return;
+        }
+        // The in-process Wine server is global. Give each launch its own process.
+        for (i, &(cp, name, _)) in names.iter().enumerate() {
+            for (j, &(case, _)) in cases.iter().enumerate() {
+                if i >= 3 && j != 0 {
+                    continue;
+                }
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CASE, (i * cases.len() + j).to_string())
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "CP{cp} {name} {case}:\n{}\n{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+        return;
+    };
+    let index: usize = index.to_str().unwrap().parse().unwrap();
+    let (cp, name, raw) = names[index / cases.len()];
+    let (case, expected) = cases[index % cases.len()];
+    let wine::Wine { dist, probes } =
+        wine::wine().expect("the parent checked the Wine distribution");
+    let root = std::env::temp_dir().join(format!("adv-nt-static-import-{}", std::process::id()));
+    let game = root.join("game");
+    std::fs::create_dir_all(&game).unwrap();
+    let exe = game.join("probe.exe");
+    let original: String = raw.iter().copied().map(char::from).collect();
+    let copy = |source: &str, target: &Path| std::fs::copy(probes.join(source), target).unwrap();
+    let patch = |source: &str, target: &Path, from: &[u8], to: &[u8]| {
+        let mut image = std::fs::read(probes.join(source)).unwrap();
+        let mut offsets = image
+            .windows(from.len())
+            .enumerate()
+            .filter_map(|(i, bytes)| (bytes == from).then_some(i));
+        let offset = offsets.next().expect("probe name placeholder");
+        assert!(
+            offsets.next().is_none(),
+            "duplicate name placeholder in {source}"
+        );
+        assert!(to.len() <= from.len());
+        image[offset..offset + from.len()].fill(0);
+        image[offset..offset + to.len()].copy_from_slice(to);
+        std::fs::write(target, image).unwrap();
+    };
+    let import = b"version.dll\0";
+    match case {
+        "later" => {
+            // The original name later in Wine's path beats the decoded app-local name.
+            let later = game.join("later");
+            std::fs::create_dir(&later).unwrap();
+            copy("static_import_widened.dll", &later.join(&original));
+            patch(
+                "static_import_parent.dll",
+                &game.join("static_import_parent.dll"),
+                import,
+                raw,
+            );
+            copy("static_import_search.exe", &exe);
+        }
+        "dynamic" => {
+            let widened: Vec<_> = raw.iter().flat_map(|&b| [b, 0]).collect();
+            patch(
+                "static_import_dynamic.exe",
+                &exe,
+                b"a\0b\0.\0d\0l\0l\0\0\0",
+                &widened,
+            );
+        }
+        _ => patch("static_import.exe", &exe, import, raw),
+    }
+    if case != "absent" {
+        copy("static_import_decoded.dll", &game.join(name));
+    }
+    match case {
+        "original" => {
+            copy("static_import_widened.dll", &game.join(&original));
+        }
+        "broken" => patch(
+            "static_import_broken.dll",
+            &game.join(&original),
+            import,
+            b"missing.dll",
+        ),
+        _ => {}
+    }
+    let config = Config {
+        dist: &dist,
+        prefix: &root.join("session"),
+        drive: None,
+        locale: adv_runtime::wine::session::locale(cp),
+        fonts: "",
+        exe: Some(&exe),
+        width: 640,
+        height: 480,
+        jit: case != "interpreter",
+        debug: "",
+        stdout: None,
+    };
+    let wake = adv_sync::WakeEvent::new().unwrap();
+    let mut session = Session::start(&config, wake, |_| Ok(())).unwrap();
+    let stop = session.run(Instant::now() + Duration::from_secs(30));
+    drop(session);
+    std::fs::remove_dir_all(&root).unwrap();
+    assert!(
+        matches!(stop, Stop::Exited(code) if code as u32 == expected),
+        "expected {expected:#x}, got {stop:?}"
+    );
+}
+
 // spec: PROC-CLOCK-1, PROC-CLOCK-2
 #[test]
 fn time_skip_respects_external_waits_and_process_families() {

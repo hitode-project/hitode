@@ -227,9 +227,9 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 
 > Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
 
-### WINE-SYS-18 Multibyte static imports
+### WINE-SYS-18 Static imports in double-byte code pages
 
-**Rule**: The loader MUST search for the byte-widened static import first. Only a search miss MAY trigger a retry with the process ANSI code page. It MUST retry losslessly decoded multibyte basenames and MUST preserve the original error if the retry fails.
+**Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
 **Verification**: Test
 
 ### NT-SOCK-1 Wine socket I/O

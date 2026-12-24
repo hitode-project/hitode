@@ -117,7 +117,7 @@ fn decode(cpu: &dyn Guest, nls: u32, bytes: &[u8]) -> Option<Vec<u8>> {
         }
         out.extend(unit.to_le_bytes());
     }
-    if out.len() >= bytes.len() * 2 {
+    if out.iter().copied().eq(bytes.iter().flat_map(|&b| [b, 0])) {
         return None;
     }
     out.extend([0, 0]);
