@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { SOURCES, type Intro } from "../lib/metadata";
+  import Icon from "./Icon.svelte";
 
   // The story of the game on the main screen: a few lines, and all of it on request.
   let { intro, ontoggle }: { intro: Intro; ontoggle?: (open: boolean) => void } = $props();
@@ -24,12 +25,19 @@
   <div class="foot">
     {#if more || open}
       <button data-unfold aria-expanded={open} onclick={() => { open = !open; if (!open) text?.scrollTo({ top: 0 }); ontoggle?.(open); }}>
-        {open ? t("收起") : t("展开全文")}
+        {open ? t("收起") : t("展开全文")}<Icon name="chevron-down" size={12} stroke={1.8} />
       </button>
     {/if}
-    <a href={intro.url} target="_blank" rel="noreferrer">{t("简介来自 {0}", SOURCES[intro.source].name)}</a>
-    {#if intro.machine}<span>{t("机器翻译")}</span>{/if}
-    {#if intro.credit}<span class="credit" lang="en" title={intro.credit}>{intro.credit}</span>{/if}
+    <!-- Who wrote it matters once the whole text is there, not beside three lines of it. -->
+    {#if intro.machine || open || !more}
+      <span class="origin">
+        {#if intro.machine}<span>{t("机器翻译")}</span>{/if}
+        {#if open || !more}
+          <a href={intro.url} target="_blank" rel="noreferrer" aria-label={t("简介来自 {0}", SOURCES[intro.source].name)}>{SOURCES[intro.source].name}</a>
+          {#if intro.credit}<span class="credit" lang="en" title={intro.credit}>{intro.credit}</span>{/if}
+        {/if}
+      </span>
+    {/if}
   </div>
 </div>
 
@@ -74,7 +82,8 @@
     flex: none;
     display: flex;
     gap: 14px;
-    align-items: baseline;
+    align-items: center;
+    min-height: 26px;
     margin-top: 6px;
     font-size: 13px;
   }
@@ -88,11 +97,14 @@
     cursor: pointer;
     text-decoration: none;
   }
-  button { font-weight: 650; }
-  a, span { color: var(--fg3); }
-  a, button, span { flex: none; }
-  .credit { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  button { display: flex; flex: none; align-items: center; gap: 4px; font-weight: 650; }
+  button :global(svg) { transition: transform var(--motion-panel) var(--ease-glide); }
+  .open button :global(svg) { transform: rotate(180deg); }
+  .origin { display: flex; min-width: 0; align-items: center; font-size: 12px; color: var(--fg3); white-space: nowrap; }
+  .origin > * { flex: none; }
+  .origin > * + *::before { content: "·"; display: inline-block; margin: 0 6px; }
+  .origin .credit { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   a:hover, button:hover { text-decoration: underline; text-underline-offset: 3px; }
   button:focus-visible, a:focus-visible { outline: 2px solid var(--fg); outline-offset: 3px; }
-  @media (prefers-reduced-motion: reduce) { p { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { p, button :global(svg) { transition: none; } }
 </style>
