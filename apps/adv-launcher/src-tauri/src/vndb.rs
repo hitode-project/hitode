@@ -496,9 +496,82 @@ fn releases(vn: &str, page: u32, release: Option<&str>) -> Result<CoverPage, Str
     Ok(data.covers(vn))
 }
 
+#[derive(Deserialize)]
+struct ScreenshotResult {
+    results: Vec<ScreenshotEntry>,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotEntry {
+    title: String,
+    #[serde(default)]
+    screenshots: Vec<VndbScreenshot>,
+}
+
+#[derive(Deserialize)]
+struct VndbScreenshot {
+    id: String,
+    dims: [u32; 2],
+    #[serde(default)]
+    release: Option<ScreenshotRelease>,
+    #[serde(flatten)]
+    image: Image,
+}
+
+#[derive(Deserialize)]
+struct ScreenshotRelease {
+    title: String,
+}
+
+fn screenshots(vn: &str, with_url: bool) -> Result<Vec<CoverOption>, String> {
+    if identifier(vn)?.as_deref() != Some(vn) {
+        return Err("Select a VNDB entry".into());
+    }
+    let mut fields =
+        "title,screenshots.id,screenshots.dims,screenshots.thumbnail,screenshots.sexual,screenshots.release.title"
+            .to_string();
+    if with_url {
+        fields.push_str(",screenshots.url");
+    }
+    let data: ScreenshotResult = kana(
+        "vn",
+        &json!({"filters": ["id", "=", vn], "fields": fields, "results": 1}),
+    )?;
+    let Some(entry) = data.results.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for item in entry.screenshots {
+        if !seen.insert(item.id.clone()) {
+            continue;
+        }
+        out.push(CoverOption {
+            release: String::new(),
+            title: item
+                .release
+                .map(|r| r.title)
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| entry.title.clone()),
+            id: item.id,
+            kind: "cg".into(),
+            dims: item.dims,
+            image: item.image,
+        });
+    }
+    Ok(out)
+}
+
 #[tauri::command]
 pub async fn vndb_covers(vn: String, page: u32) -> Result<CoverPage, String> {
     tauri::async_runtime::spawn_blocking(move || releases(&vn, page, None))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn vndb_screenshots(vn: String) -> Result<Vec<CoverOption>, String> {
+    tauri::async_runtime::spawn_blocking(move || screenshots(&vn, false))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -508,13 +581,19 @@ pub async fn vndb_covers(vn: String, page: u32) -> Result<CoverPage, String> {
 fn source(
     vn: &str,
     release: Option<&str>,
+    screenshot: Option<&str>,
     thumbnail: &str,
     quality: CoverQuality,
 ) -> Result<String, String> {
     if identifier(vn)?.as_deref() != Some(vn) {
         return Err("Select a VNDB entry".into());
     }
-    let image = if let Some(id) = release {
+    let image = if let Some(sid) = screenshot {
+        screenshots(vn, true)?
+            .into_iter()
+            .find(|c| c.id == sid && c.image.thumbnail == thumbnail)
+            .map(|c| c.image)
+    } else if let Some(id) = release {
         releases(vn, 1, Some(id))?
             .results
             .into_iter()
@@ -573,11 +652,18 @@ pub(crate) async fn cover_job<T: Send + 'static>(
 pub async fn vndb_cover_source(
     vn: String,
     release: Option<String>,
+    screenshot: Option<String>,
     thumbnail: String,
     quality: Option<CoverQuality>,
 ) -> Result<String, String> {
     cover_job(quality, move |quality| {
-        source(&vn, release.as_deref(), &thumbnail, quality)
+        source(
+            &vn,
+            release.as_deref(),
+            screenshot.as_deref(),
+            &thumbnail,
+            quality,
+        )
     })
     .await
 }
@@ -598,18 +684,31 @@ fn decode_cover(value: &str) -> Result<(&str, Vec<u8>), String> {
 }
 
 #[tauri::command]
-pub async fn cover_current(app: tauri::AppHandle, id: String) -> Result<String, String> {
+pub async fn cover_current(
+    app: tauri::AppHandle,
+    id: String,
+    slot: Option<String>,
+) -> Result<String, String> {
+    let immersive = slot.as_deref() == Some("immersive");
     tauri::async_runtime::spawn_blocking(move || {
         let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = &library.games[library.game(&id).map_err(|e| e.to_string())?];
-        let name = game
-            .custom_cover
-            .as_ref()
-            .or_else(|| game.vndb.as_ref()?.cover.as_ref())
-            .or_else(|| game.works.iter().find_map(|work| work.cover.as_ref()))
-            .ok_or("Missing cover")?;
+        let name = if immersive {
+            game.immersive_cover
+                .as_ref()
+                .or_else(|| game.works.iter().find_map(|work| work.banner.as_ref()))
+                .or(game.custom_cover.as_ref())
+                .or_else(|| game.vndb.as_ref()?.cover.as_ref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_ref()))
+        } else {
+            game.custom_cover
+                .as_ref()
+                .or_else(|| game.vndb.as_ref()?.cover.as_ref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_ref()))
+        }
+        .ok_or("Missing cover")?;
         let (mime, bytes) = crate::covers::read_for_protocol(&dir, name).ok_or("Missing cover")?;
         drop(library);
         Ok(format!(
@@ -627,22 +726,27 @@ pub async fn cover_set(
     id: String,
     data: Option<String>,
     adult: bool,
+    slot: Option<String>,
 ) -> Result<LibraryGame, String> {
+    let immersive = slot.as_deref() == Some("immersive");
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Mutex<Library>>();
         let decoded = data.as_deref().map(decode_cover).transpose()?;
         let mut library = state.lock().unwrap();
         library.game(&id).map_err(|e| e.to_string())?;
+        let prefix = if immersive { "immersive" } else { "custom" };
         let name = if let Some((mime, bytes)) = decoded {
             let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-            Some(crate::covers::store(&dir, "custom", mime, &bytes).map_err(|e| e.to_string())?)
+            Some(crate::covers::store(&dir, prefix, mime, &bytes).map_err(|e| e.to_string())?)
         } else {
             None
         };
-        library
-            .set_custom_cover(&id, name, adult)
-            .map(present_game)
-            .map_err(|e| e.to_string())
+        let result = if immersive {
+            library.set_immersive_cover(&id, name, adult)
+        } else {
+            library.set_custom_cover(&id, name, adult)
+        };
+        result.map(present_game).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { ambientSurface, imagePalette } from "../lib/cover-hue";
   import { readPalette } from "../lib/cover-palette";
+  import { appearance } from "../lib/prefs.svelte";
   import { theme } from "../lib/theme.svelte";
   import type { Game } from "../lib/types";
 
@@ -9,9 +10,11 @@
   // every cover, and none turns gray as a blurred picture does.
   let { game }: { game: Game } = $props();
 
+  const artUrl = $derived(appearance.skin.layout === "immersive" ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl);
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
   $effect.pre(() => {
-    const { id, coverUrl } = game;
+    const { id } = game;
+    const coverUrl = artUrl;
     if (!coverUrl) {
       palette = undefined;
       return;
@@ -32,7 +35,7 @@
 <div class="ground" aria-hidden="true">
   {#if palette}
     <div class="tones" style:background={ambientSurface(palette.scheme(theme.dark), false)}></div>
-  {:else if !game.coverUrl}
+  {:else if !artUrl}
     <div class="art {game.cover}"></div>
   {/if}
   <div class="veil"></div>

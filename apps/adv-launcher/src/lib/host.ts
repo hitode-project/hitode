@@ -21,11 +21,13 @@ export interface Work {
   developers: { name: string }[];
   intros: { lang: string; text: string; machine?: boolean }[];
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
+  bannerImage?: { thumbnail: string; sexual: number } | null; banner?: string | null;
   /** Entries this source names for the same work elsewhere. */
   vndb?: string; bangumi?: string;
 }
 export interface LibraryGame {
   customCover?: string | null;
+  immersiveCover?: string | null;
   vndb: Novel | null;
   /** The same work at other sources, or all there is without a VNDB entry. */
   works?: Work[];
@@ -41,6 +43,7 @@ export interface LibraryGame {
 }
 export interface PlayRecord {
   customCover?: string | null;
+  immersiveCover?: string | null;
   id: string; title: string; vndb: Novel | null; works?: Work[]; exe: string; codepage: Codepage;
   lastPlayed: number | null; playSeconds: number; favorite: boolean; nsfw: boolean;
   sessions: PlaySession[]; daily: Record<string, number>; archivedAt: number;

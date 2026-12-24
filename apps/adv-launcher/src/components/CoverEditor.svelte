@@ -1,17 +1,22 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import { changeCover, versions, workCovers, type Choice, type CoverDraft } from "../lib/cover-art";
+  import {
+    changeCover,
+    gameScreenshots,
+    readGameScreenshot,
+    versions,
+    vndbScreenshots,
+    workArtworks,
+    workCovers,
+    type Choice,
+    type CoverDraft,
+    type CoverSlot,
+  } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
   import { coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
   import type { CoverUpscaleMode } from "../lib/cover-upscale-policy";
   import { workKey } from "../lib/metadata";
-
-  const upscaleModes: readonly [CoverUpscaleMode, string][] = [
-    ["auto", "自动"],
-    ["on", "超分"],
-    ["off", "不超分"],
-  ];
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
   import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -20,16 +25,35 @@
   import { pop } from "../lib/transitions";
   import Icon from "./Icon.svelte";
 
+  const upscaleModes: readonly [CoverUpscaleMode, string][] = [
+    ["auto", "自动"],
+    ["on", "超分"],
+    ["off", "不超分"],
+  ];
+  type ChoiceTab = "all" | "wide" | "cover" | "shots";
+  const choiceTabs: readonly [ChoiceTab, string][] = [
+    ["all", "全部"],
+    ["wide", "横图与 CG"],
+    ["cover", "封面"],
+    ["shots", "游戏截图"],
+  ];
+  const slots: readonly [CoverSlot, string][] = [
+    ["cover", "封面"],
+    ["immersive", "沉浸主图"],
+  ];
+
   let {
     game,
     novel,
     draft = null,
+    initialSlot,
     onpick,
     onclose,
   }: {
     game?: Game;
     novel?: Novel;
     draft?: CoverDraft | null;
+    initialSlot?: CoverSlot;
     onpick?: (draft: CoverDraft | null) => void;
     onclose: () => void;
   } = $props();
@@ -37,14 +61,27 @@
   let input: HTMLInputElement;
   const vn = untrack(() => game?.vndb ?? novel);
   const key = untrack(() => (game ? workKey(game) : vn));
-  const { coverUrl, nsfw } = untrack(() => game ?? { coverUrl: null, nsfw: false });
+  const { coverUrl, immersiveUrl, nsfw } = untrack(() => game ?? { coverUrl: null, immersiveUrl: null, nsfw: false });
   const initial = untrack(() => draft);
+  let slot = $state<CoverSlot>(
+    untrack(() => initialSlot ?? (game && appearance.skin.layout === "immersive" ? "immersive" : "cover")),
+  );
+  let tab = $state<ChoiceTab>(untrack(() => (slot === "immersive" ? "wide" : "all")));
+  function currentChoice(forSlot: CoverSlot): Choice | null {
+    const src = forSlot === "immersive" ? (immersiveUrl ?? coverUrl) : coverUrl;
+    if (!src) return null;
+    return {
+      kind: "current",
+      title: forSlot === "immersive" ? t("当前沉浸主图") : t("当前封面"),
+      image: { thumbnail: src, sexual: nsfw ? 1 : 0 },
+    };
+  }
   const first: Choice[] = [];
-  if (coverUrl)
-    first.push({ kind: "current", title: t("当前封面"), image: { thumbnail: coverUrl, sexual: nsfw ? 1 : 0 } });
+  const startCurrent = currentChoice(untrack(() => slot));
+  if (startCurrent) first.push(startCurrent);
   if (initial && initial.choice.kind !== "main") first.push(initial.choice);
-  if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
   first.push(...untrack(() => (game ? workCovers(game) : [])));
+  if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
   let choices = $state.raw<Choice[]>(first);
   let choice = $state.raw<Choice | undefined>(first[0]);
   let zoom = $state(initial?.zoom ?? 1),
@@ -55,19 +92,61 @@
     free = $state(initial?.ratio ?? 1);
   let saving = $state(false),
     loading = $state(false),
+    loadingExtras = $state(false),
     more = $state(true),
     ready = $state(false),
     reveal = $state(false);
   let error = $state(""),
     loadError = $state("");
   let page = 0,
-    blob = "";
+    blob = "",
+    alive = true;
   let file: File | undefined;
   const ratio = $derived(mode === 0 ? source : mode < 0 ? free : mode);
   const box = $derived(cropBox(source, ratio, zoom, cx, cy));
   const hidden = $derived(!reveal && prefs.blurAdult && (choice?.image.sexual ?? 0) >= 1);
   const presets = [0, 5 / 7, 1, 16 / 9, -1];
   const labels = $derived([t("原比例"), t("竖版"), t("方形"), t("横版"), t("自由")]);
+  const visibleChoices = $derived.by(() => {
+    switch (tab) {
+      case "wide":
+        return choices.filter(
+          (c) =>
+            c.kind === "banner" ||
+            c.kind === "cg" ||
+            c.kind === "screenshot" ||
+            c.kind === "local" ||
+            (c.dims ? c.dims[0] / c.dims[1] > 1.2 : false),
+        );
+      case "cover":
+        return choices.filter(
+          (c) =>
+            c.kind === "current" || c.kind === "main" || c.kind === "pkgfront" || c.kind === "dig" || c.kind === "local",
+        );
+      case "shots":
+        return choices.filter((c) => c.kind === "screenshot");
+      default:
+        return choices;
+    }
+  });
+  function appendUnique(items: Choice[]) {
+    if (!items.length) return;
+    const seen = new Set(choices.map((c) => c.image.thumbnail));
+    const fresh = items.filter((c) => !seen.has(c.image.thumbnail) && seen.add(c.image.thumbnail));
+    if (!fresh.length) return;
+    choices = [...choices, ...fresh];
+    if (!choice && choices[0]) pick(choices[0]);
+  }
+  function switchSlot(next: CoverSlot) {
+    if (slot === next || saving) return;
+    const wasCurrent = choice?.kind === "current";
+    slot = next;
+    tab = next === "immersive" ? "wide" : "all";
+    const updated = currentChoice(next);
+    const rest = choices.filter((c) => c.kind !== "current");
+    choices = updated ? [updated, ...rest] : rest;
+    if (wasCurrent && updated) pick(updated);
+  }
   function dismiss() {
     if (!saving) onclose();
   }
@@ -79,13 +158,63 @@
       return true;
     }, () => dialog);
     if (vn) void load();
+    void loadExtras();
     return () => {
+      alive = false;
       off();
       dialog?.close();
       release();
       if (blob) URL.revokeObjectURL(blob);
     };
   });
+  async function loadExtras() {
+    loadingExtras = true;
+    const tasks: Promise<void>[] = [];
+    if (vn) {
+      tasks.push(
+        vndbScreenshots(vn)
+          .then((items) => {
+            if (alive) appendUnique(items);
+          })
+          .catch(() => {}),
+      );
+    }
+    const nextmoe = game?.works?.find((w) => w.source === "nextmoe");
+    if (nextmoe) {
+      tasks.push(
+        workArtworks({ source: nextmoe.source, id: nextmoe.id })
+          .then((items) => {
+            if (alive) appendUnique(items);
+          })
+          .catch(() => {}),
+      );
+    }
+    if (game) {
+      const gameId = game.id;
+      tasks.push(
+        gameScreenshots(gameId)
+          .then(async (shots) => {
+            for (const shot of shots.slice(0, 24)) {
+              if (!alive) return;
+              const thumb = await readGameScreenshot(gameId, shot.name, 320).catch(() => "");
+              if (!alive || !thumb) continue;
+              appendUnique([
+                {
+                  kind: "screenshot",
+                  title: shot.name.replace(/\.png$/i, ""),
+                  localShot: shot.name,
+                  dims: [shot.width, shot.height],
+                  image: { thumbnail: thumb, sexual: 0 },
+                },
+              ]);
+            }
+          })
+          .catch(() => {}),
+      );
+    }
+    await Promise.allSettled(tasks);
+    if (alive) loadingExtras = false;
+  }
   function reset() {
     zoom = 1;
     cx = cy = 0.5;
@@ -147,7 +276,7 @@
     saving = true;
     error = "";
     try {
-      if (game) await changeCover(game, item, box);
+      if (game) await changeCover(game, item, box, slot);
       else if (item && onpick) {
         let selected = item;
         if (item.kind === "local" && file && item.image.thumbnail === blob) {
@@ -257,6 +386,18 @@
       <h2>{game ? t("更换封面") : t("选择封面")}</h2>
       <small>{vn?.title || game?.title}{key ? " · " + key.id : ""}</small>
     </div>
+    {#if game}
+      <div class="ratios slot-switch" role="group" aria-label={t("封面")}>
+        {#each slots as [value, label]}
+          <button
+            type="button"
+            aria-pressed={slot === value}
+            disabled={saving}
+            onclick={() => switchSlot(value)}>{t(label)}</button
+          >
+        {/each}
+      </div>
+    {/if}
     <button class="icon-btn" aria-label={t("关闭")} onclick={dismiss} disabled={saving}><Icon name="close" /></button>
   </header>
   <div class="body scroll">
@@ -390,8 +531,18 @@
         onchange={() => local(input.files?.[0])}
       />
       <button class="upload" disabled={saving} onclick={() => input.click()}>＋ {t("上传本地封面")}</button>
+      <div class="ratios filter-tabs" role="group" aria-label={t("素材来源")}>
+        {#each choiceTabs as [value, label]}
+          <button
+            type="button"
+            aria-pressed={tab === value}
+            disabled={saving}
+            onclick={() => (tab = value)}>{t(label)}</button
+          >
+        {/each}
+      </div>
       <div class="choices">
-        {#each choices as c (c.image.thumbnail + c.kind + (c.work?.source ?? ""))}
+        {#each visibleChoices as c (c.image.thumbnail + c.kind + (c.work?.source ?? "") + (c.localShot ?? ""))}
           <button
             class="option"
             aria-pressed={choice === c}
@@ -408,28 +559,43 @@
                 class:blur={prefs.blurAdult && c.image.sexual >= 1}
               /></span
             >
-            <strong>{c.release ? (c.kind === "dig" ? t("数字版") : t("包装正面")) : c.title}</strong>
-            {#if c.dims && c.release}<small>{c.dims.join(" × ")}</small><small
-                >{c.release.startsWith("preview-") ? t("预览") : c.release}</small
-              >{/if}
+            <strong
+              >{c.kind === "banner"
+                ? t("横幅")
+                : c.kind === "cg"
+                  ? "CG"
+                  : c.kind === "screenshot"
+                    ? t("游戏截图")
+                    : c.release
+                      ? c.kind === "dig"
+                        ? t("数字版")
+                        : t("包装正面")
+                      : c.title}</strong
+            >
+            {#if c.dims}<small>{c.dims.join(" × ")}</small>{/if}
+            {#if c.release}<small>{c.release.startsWith("preview-") ? t("预览") : c.release}</small>{/if}
           </button>
+        {:else}
+          <small class="empty-tab">{loading || loadingExtras ? t("正在获取资料…") : t("暂无此类素材")}</small>
         {/each}
       </div>
-      {#if loading}<small role="status">{t("正在获取资料…")}</small>
-      {:else if vn && more}<button class="quiet" onclick={load}>{loadError ? t("重试") : t("加载更多")}</button>{/if}
+      {#if loading || loadingExtras}<small role="status">{t("正在获取资料…")}</small>
+      {:else if vn && more && (tab === "all" || tab === "cover" || tab === "wide")}<button class="quiet" onclick={load}>{loadError ? t("重试") : t("加载更多")}</button>{/if}
       {#if loadError}<small role="alert">{loadError}</small>{/if}
     </section>
   </div>
   {#if error}<div class="error" role="alert">{error}</div>{/if}
   <footer>
-    {#if game?.customCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
+    {#if slot === "cover" && game?.customCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
         >{t("恢复默认封面")}</button
+      >{:else if slot === "immersive" && game?.immersiveCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
+        >{t("恢复默认沉浸主图")}</button
       >{/if}
     <button
       class="primary"
       onclick={() => choice && save(choice)}
       disabled={!ready || saving || hidden || !choice || (choice.kind === "current" && box.w === 1 && box.h === 1)}
-      >{saving ? t("保存中…") : game ? t("保存封面") : t("使用此封面")}</button
+      >{saving ? t("保存中…") : game ? (slot === "immersive" ? t("保存沉浸主图") : t("保存封面")) : t("使用此封面")}</button
     >
   </footer>
 </dialog>
@@ -693,6 +859,28 @@
   .upscale-row .ratios button {
     padding: 6px 10px;
     white-space: nowrap;
+  }
+  .slot-switch {
+    flex: 0 0 auto;
+    min-width: 152px;
+    margin-left: auto;
+  }
+  .slot-switch button {
+    padding: 6px 12px;
+    white-space: nowrap;
+  }
+  .filter-tabs {
+    flex: none;
+  }
+  .filter-tabs button {
+    padding: 6px 4px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+  .empty-tab {
+    grid-column: 1 / -1;
+    padding: 14px 4px;
+    text-align: center;
   }
   label {
     font-size: 13px;

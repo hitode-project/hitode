@@ -73,6 +73,8 @@
     style?: string;
     measure?: (url: string, ratio: number) => void;
     hero?: boolean;
+    /** Prefer the game's Immersive artwork (`immersiveUrl`) when available. */
+    immersive?: boolean;
     /** Allow on-demand 2x super-resolution when the cover is shown large. */
     upscale?: boolean;
     lazy?: boolean;
@@ -85,7 +87,7 @@
 
   let {
     game, children, style = "", measure, ontint, onart,
-    hero = false, upscale = false, blend = false, lazy = false, windowed = false,
+    hero = false, immersive = false, upscale = false, blend = false, lazy = false, windowed = false,
   }: Props = $props();
 
   let host = $state<HTMLElement>();
@@ -100,14 +102,16 @@
     });
   });
 
+  const baseUrl = $derived(immersive ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl);
+
   // Retain only lightweight metadata unless the caller needs the live image element.
   let loaded = $state.raw<{ url: string; ratio: number; image?: HTMLImageElement }>();
   // Hold the old dimensions until the incoming image has a natural size.
   const ratio = $derived.by(() => {
-    if (loaded && loaded.url === game.coverUrl) return loaded.ratio;
+    if (loaded && loaded.url === baseUrl) return loaded.ratio;
     const known = aspects.get(game);
-    if (known && known.url === game.coverUrl) return known.ratio;
-    return blend && game.coverUrl && loaded ? loaded.ratio : 5 / 7;
+    if (known && known.url === baseUrl) return known.ratio;
+    return blend && baseUrl && loaded ? loaded.ratio : 5 / 7;
   });
 
   /** An image that kept the user waiting fades in over the placeholder; one from the cache is just there. */
@@ -125,12 +129,12 @@
 
   /** Adult covers stay blurred until revealed in the detail panel. */
   const hidden = $derived(game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
-  const displayUrl = $derived(upscale && !hidden ? resolvedCoverUrl(game.id, game.coverUrl) : game.coverUrl);
+  const displayUrl = $derived(upscale && !hidden ? resolvedCoverUrl(game.id, baseUrl) : baseUrl);
 
   // Re-evaluate when cover upscaling preferences or per-game overrides change while mounted.
   $effect(() => {
     if (!upscale || hidden || !inWindow) return;
-    const rawUrl = game.coverUrl;
+    const rawUrl = baseUrl;
     const _mode = coverUpscaleMode(game.id);
     const _filter = prefs.coverFilter;
     const _global = prefs.filter;
@@ -143,14 +147,14 @@
   let deferredHue = $state.raw<{ url: string; value: number | undefined }>();
   let pendingHueImage: { url: string; image: HTMLImageElement } | undefined;
   const cachedTint = $derived.by(() => {
-    if (!ontint || hidden || !loaded || loaded.url !== game.coverUrl || !loaded.image) {
+    if (!ontint || hidden || !loaded || loaded.url !== baseUrl || !loaded.image) {
       return { hit: false, hue: undefined as number | undefined };
     }
     return peekCoverHue(loaded.image, game);
   });
   $effect(() => {
     const ready = loaded;
-    const url = game.coverUrl;
+    const url = baseUrl;
     const needsTileHue = !ontint && !!measure && appearance.floatingLibrary;
     const needsDetailHue = !!ontint && !cachedTint.hit;
     if (hidden || !ready || ready.url !== url || (!needsTileHue && !needsDetailHue)) {
@@ -162,7 +166,7 @@
     if (!img) return;
     let canceled = false;
     scheduleHue(() => {
-      if (canceled || ready.url !== game.coverUrl) return;
+      if (canceled || ready.url !== baseUrl) return;
       deferredHue = { url: ready.url, value: coverHue(img, game) };
       if (pendingHueImage?.image === img) pendingHueImage = undefined;
     });
@@ -170,15 +174,15 @@
   });
   const hue = $derived(
     ontint
-      ? (cachedTint.hit ? cachedTint.hue : deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined)
-      : (deferredHue && deferredHue.url === game.coverUrl ? deferredHue.value : undefined),
+      ? (cachedTint.hit ? cachedTint.hue : deferredHue && deferredHue.url === baseUrl ? deferredHue.value : undefined)
+      : (deferredHue && deferredHue.url === baseUrl ? deferredHue.value : undefined),
   );
   $effect(() => {
     const value = hue;
     untrack(() => ontint?.(value));
   });
   $effect(() => {
-    const next = !game.coverUrl || hidden ? undefined : loaded?.url === game.coverUrl ? loaded.image : null;
+    const next = !baseUrl || hidden ? undefined : loaded?.url === baseUrl ? loaded.image : null;
     if (next !== null) untrack(() => onart?.(next));
   });
 </script>
@@ -189,7 +193,7 @@
     loading={lazy ? "lazy" : "eager"} decoding="async" src={srcUrl} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
-      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || rawUrl !== game.coverUrl) return;
+      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || rawUrl !== baseUrl) return;
       if (upscale && !hidden && srcUrl === rawUrl) {
         requestCoverUpscale(game.id, rawUrl, img.naturalWidth, img.naturalHeight);
       }
@@ -205,7 +209,7 @@
     }}
     onerror={(event) => {
       if (event.currentTarget instanceof HTMLImageElement) event.currentTarget.hidden = true;
-      if (rawUrl !== game.coverUrl) return;
+      if (rawUrl !== baseUrl) return;
       if (blend || onart) loaded = undefined;
       pendingHueImage = undefined;
       onart?.(undefined);
@@ -228,11 +232,11 @@
 >
   <div
     class="art {game.cover}"
-    class:placeholder={!game.coverUrl}
+    class:placeholder={!baseUrl}
     class:blur={hidden}
   >
-    {#if game.coverUrl && inWindow}
-      {@const url = game.coverUrl}
+    {#if baseUrl && inWindow}
+      {@const url = baseUrl}
       {@const shownUrl = displayUrl ?? url}
       {#if blend && !hidden}
         <!-- A new key even on A → B → A: resuming an outgoing image would

@@ -6,15 +6,16 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, blend = false, ontint, onart }: {
+  let { game, blend = false, immersive = false, ontint, onart }: {
     game: Game;
     blend?: boolean;
+    immersive?: boolean;
     ontint?: (hue: number | undefined) => void;
     onart?: (image: HTMLImageElement | undefined) => void;
   } = $props();
 </script>
 
-<Cover {game} hero upscale {blend} {ontint} {onart}>
+<Cover {game} hero {immersive} upscale {blend} {ontint} {onart}>
   {#snippet children({ hidden })}
     {#if hidden}
       <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>

@@ -79,10 +79,12 @@ export function workKey({ vndb, works = [] }: Linked): { source: Source; id: str
 export function workFacts({ vndb, works = [] }: Linked) {
   const facts = [...(vndb ? [vndb] : []), ...works];
   const developers = facts.find((fact) => fact.developers.length > 0)?.developers ?? [];
+  const banner = works.find((work) => work.banner)?.banner ?? undefined;
   return {
     brand: developers.map((developer) => developer.name).join(" / "),
     year: Number(facts.find((fact) => fact.released)?.released?.slice(0, 4)) || 0,
     cover: facts.find((fact) => fact.cover)?.cover ?? undefined,
+    ...(banner ? { banner } : {}),
   };
 }
 

@@ -4966,6 +4966,7 @@ mod tests {
             let game = LibraryGame {
                 works: Vec::new(),
                 custom_cover: None,
+                immersive_cover: None,
                 id: game_id.to_owned(),
                 title: "Test VN".into(),
                 folder: game_dir.clone(),

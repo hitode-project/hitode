@@ -31,10 +31,11 @@ function put(entry: LibraryGame | null): void {
 
 /** In the preview: shows what is linked now. */
 export function refreshPreview(game: Game): void {
-  const { brand, year, cover } = workFacts(game);
+  const { brand, year, cover, banner } = workFacts(game);
   game.brand = brand;
   game.year = year;
   game.coverUrl = game.customCover ?? cover;
+  game.immersiveUrl = game.immersiveCover ?? banner ?? game.coverUrl;
 }
 
 /** Links an entry outside VNDB; its VNDB entry becomes the main link when it names one. */
@@ -85,10 +86,10 @@ export function enrichAllowed(id: string): void {
   void enrich(id, automaticSources(prefs)).catch(() => {});
 }
 
-/** Asks NextMoe about every game linked to VNDB that has no entry of it yet. */
+/** Asks NextMoe about every game linked to VNDB that lacks a NextMoe entry or banner. */
 export async function fillFromNextmoe(): Promise<number> {
   if (inTauri) {
-    const changed = await call<LibraryGame[]>("metadata_fill", {}, []);
+    const changed = await call<LibraryGame[]>("metadata_fill", { quality: prefs.coverQuality }, []);
     for (const entry of changed) library.put(entry);
     return changed.length;
   }
@@ -98,7 +99,7 @@ export async function fillFromNextmoe(): Promise<number> {
 }
 
 export function lacksNextmoe(game: Game): boolean {
-  return !!game.vndb && !game.works?.some((work) => work.source === "nextmoe");
+  return !!game.vndb && !game.works?.some((work) => work.source === "nextmoe" && work.banner);
 }
 
 /** Removes one source, or the whole link. */

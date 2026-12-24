@@ -122,6 +122,12 @@ pub struct Work {
     pub image: Option<Image>,
     #[serde(default)]
     pub cover: Option<String>,
+    /// Widescreen banner art from sources that supply one (such as NextMoe).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner_image: Option<Image>,
+    /// Cached local filename of `banner_image` in `covers/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
     /// The entries this source names for the same work elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vndb: Option<String>,
@@ -402,6 +408,8 @@ mod bangumi {
                 },
             }),
             cover: None,
+            banner_image: None,
+            banner: None,
             vndb: (linked.len() == 1).then(|| linked.remove(0)),
             bangumi: None,
         })
@@ -429,7 +437,7 @@ fn list(value: &Value) -> impl Iterator<Item = &Value> {
 mod nextmoe {
     use super::*;
 
-    const INCLUDE: &str = "titles,refs,companies,intros";
+    const INCLUDE: &str = "titles,refs,companies,intros,covers";
 
     /// NextMoe hides adult works unless asked. The launcher blurs their covers
     /// itself, and a hidden work would look like a missing one.
@@ -439,6 +447,109 @@ mod nextmoe {
             .extend_pairs(parameters)
             .extend_pairs([("include", INCLUDE), ("nsfw", "true")]);
         Ok(get(url, Source::Nextmoe)?.unwrap_or_default())
+    }
+
+    fn subresource(id: &str, kind: &str) -> Result<Value, String> {
+        if !digits(id) {
+            return Err("Invalid NextMoe identifier".into());
+        }
+        let mut url = Url::parse(&format!(
+            "https://api.nextmoe.dev/v2/catalog/works/{id}/{kind}"
+        ))
+        .unwrap();
+        url.query_pairs_mut().append_pair("nsfw", "true");
+        Ok(get(url, Source::Nextmoe)?.unwrap_or_default())
+    }
+
+    pub(super) fn sexual_score(value: &Value, nsfw_work: bool) -> f64 {
+        if let Some(score) = value.as_f64() {
+            return score;
+        }
+        match value.as_str() {
+            Some("explicit") => 2.0,
+            Some("suggestive") => 1.0,
+            Some("safe") => 0.0,
+            _ if nsfw_work => 2.0,
+            _ => 0.0,
+        }
+    }
+
+    fn dims(value: &Value) -> Option<[u32; 2]> {
+        let w = u32::try_from(value["width"].as_u64()?).ok()?;
+        let h = u32::try_from(value["height"].as_u64()?).ok()?;
+        (w > 0 && h > 0).then_some([w, h])
+    }
+
+    pub(super) fn artworks(id: &str) -> Result<Vec<ArtworkOption>, String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        if let Some(work) = entry(id)?
+            && let Some(banner) = work.banner_image
+            && seen.insert(banner.thumbnail.clone())
+        {
+            out.push(ArtworkOption {
+                id: format!("nextmoe-banner-{id}"),
+                kind: "banner".into(),
+                title: "NextMoe Banner".into(),
+                dims: None,
+                image: banner,
+            });
+        }
+        if let Ok(shots) = subresource(id, "screenshots") {
+            for (index, item) in list(&shots["items"]).enumerate() {
+                let Some(url) = text(&item["url"]) else {
+                    continue;
+                };
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                let item_id = text(&item["hash"])
+                    .or_else(|| text(&item["identity"]))
+                    .unwrap_or_else(|| format!("shot-{index}"));
+                out.push(ArtworkOption {
+                    id: item_id,
+                    kind: "cg".into(),
+                    title: text(&item["caption"]).unwrap_or_else(|| "CG".into()),
+                    dims: dims(item),
+                    image: Image {
+                        url: None,
+                        thumbnail: url,
+                        sexual: sexual_score(&item["sexual"], false),
+                    },
+                });
+            }
+        }
+        if let Ok(covers) = subresource(id, "covers") {
+            for (index, item) in list(&covers["items"]).enumerate() {
+                let Some(url) = text(&item["url"]) else {
+                    continue;
+                };
+                if !seen.insert(url.clone()) {
+                    continue;
+                }
+                let kind = match item["cover_kind"].as_str() {
+                    Some("pkgfront") => "pkgfront",
+                    Some("dig") => "dig",
+                    _ => "main",
+                };
+                let item_id = text(&item["id"])
+                    .or_else(|| text(&item["hash"]))
+                    .unwrap_or_else(|| format!("cover-{index}"));
+                let label = text(&item["source"]).unwrap_or_else(|| "NextMoe".into());
+                out.push(ArtworkOption {
+                    id: item_id,
+                    kind: kind.into(),
+                    title: label,
+                    dims: dims(item),
+                    image: Image {
+                        url: None,
+                        thumbnail: url,
+                        sexual: sexual_score(&item["sexual"], false),
+                    },
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub(super) fn search(query: &str, page: u32) -> Result<Works, String> {
@@ -509,7 +620,17 @@ mod nextmoe {
             )
         };
         let date = text(&item["release_date"]);
-        let sexual = item["cover"]["sexual"].as_f64().unwrap_or(0.0);
+        let nsfw_work = item["content_limit"] == "nsfw";
+        let image = text(&item["cover"]["url"]).map(|thumbnail| Image {
+            url: None,
+            thumbnail,
+            sexual: sexual_score(&item["cover"]["sexual"], nsfw_work),
+        });
+        let banner_image = text(&item["banner"]["url"]).map(|thumbnail| Image {
+            url: None,
+            thumbnail,
+            sexual: sexual_score(&item["banner"]["sexual"], nsfw_work),
+        });
         Some(Work {
             source: Source::Nextmoe,
             id: text(&item["id"]).filter(|id| digits(id))?,
@@ -541,16 +662,10 @@ mod nextmoe {
                     )
                 })
                 .collect(),
-            image: text(&item["cover"]["url"]).map(|thumbnail| Image {
-                url: None,
-                thumbnail,
-                sexual: if item["content_limit"] == "nsfw" {
-                    2.0
-                } else {
-                    sexual
-                },
-            }),
+            image,
             cover: None,
+            banner_image,
+            banner: None,
             vndb: refs("vndb", |id| id.strip_prefix('v').is_some_and(digits)),
             bangumi: refs("bangumi", digits),
         })
@@ -703,6 +818,36 @@ pub async fn metadata_search(source: Source, query: String, page: u32) -> Result
     blocking(move || source.search(&query, page)).await
 }
 
+#[derive(Serialize)]
+pub struct ArtworkOption {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dims: Option<[u32; 2]>,
+    pub image: Image,
+}
+
+#[tauri::command]
+pub async fn metadata_artworks(source: Source, work: String) -> Result<Vec<ArtworkOption>, String> {
+    blocking(move || match source {
+        Source::Nextmoe => nextmoe::artworks(&work),
+        Source::Bangumi => Ok(source
+            .entry(&work)?
+            .image
+            .map(|image| ArtworkOption {
+                id: format!("bangumi-{work}"),
+                kind: "main".into(),
+                title: source.name().into(),
+                dims: None,
+                image,
+            })
+            .into_iter()
+            .collect()),
+    })
+    .await
+}
+
 /// Keeps the picture of an entry; none when it has none or it cannot be fetched.
 fn store_cover<T>(
     work: &mut Work,
@@ -718,6 +863,18 @@ fn store_cover<T>(
     Some(guard)
 }
 
+/// Caches a source's widescreen banner into `covers/` when present.
+fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
+    let Some(image) = work.banner_image.as_ref() else {
+        return;
+    };
+    let host = work.source.image_host();
+    let prefix = format!("{}{}b", work.source.key(), work.id);
+    if let Ok(((), name)) = crate::vndb::store_cover(image, host, &prefix, dir, quality, || ()) {
+        work.banner = Some(name);
+    }
+}
+
 /// The picture of an entry for the cover editor. The entry is read again: the
 /// webview never names a download, and saved entries keep only the thumbnail.
 #[tauri::command]
@@ -725,14 +882,36 @@ pub async fn metadata_cover_source(
     source: Source,
     work: String,
     thumbnail: String,
+    kind: Option<String>,
     quality: Option<CoverQuality>,
 ) -> Result<String, String> {
     crate::vndb::cover_job(quality, move |quality| {
-        let image = source
-            .entry(&work)?
-            .image
-            .filter(|image| image.thumbnail == thumbnail)
-            .ok_or("Cover changed. Reload the selection.")?;
+        let image = match (source, kind.as_deref()) {
+            (Source::Nextmoe, Some("banner")) => source
+                .entry(&work)?
+                .banner_image
+                .filter(|image| image.thumbnail == thumbnail),
+            (Source::Nextmoe, Some("cg" | "pkgfront" | "dig")) => nextmoe::artworks(&work)?
+                .into_iter()
+                .find(|item| item.image.thumbnail == thumbnail)
+                .map(|item| item.image),
+            _ => source
+                .entry(&work)?
+                .image
+                .filter(|image| image.thumbnail == thumbnail)
+                .or_else(|| {
+                    if source == Source::Nextmoe {
+                        nextmoe::artworks(&work)
+                            .ok()?
+                            .into_iter()
+                            .find(|item| item.image.thumbnail == thumbnail)
+                            .map(|item| item.image)
+                    } else {
+                        None
+                    }
+                }),
+        }
+        .ok_or("Cover changed. Reload the selection.")?;
         crate::vndb::cover_data(&image, source.image_host(), quality)
     })
     .await
@@ -756,6 +935,7 @@ pub async fn metadata_apply(
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     crate::vndb::cover_job(quality, move |quality| {
         let mut work = source.entry(&work)?;
+        store_banner(&mut work, &dir, quality);
         let mut novel: Option<Novel> = match &work.vndb {
             Some(vn) => crate::vndb::lookup(vn, 1, quality.lookup())?
                 .results
@@ -780,7 +960,8 @@ pub async fn metadata_apply(
 }
 
 /// Adds what the given sources know about the linked work: a cover when the
-/// game has none, and the VNDB entry when they name one it lacks.
+/// game has none, any widescreen banner, and the VNDB entry when they name one
+/// it lacks.
 #[tauri::command]
 pub async fn metadata_enrich(
     app: tauri::AppHandle,
@@ -797,6 +978,9 @@ pub async fn metadata_enrich(
         };
         let key = Key::of(&game).ok_or("Link a work first")?;
         let mut found = gather(&game, &sources)?;
+        for work in &mut found {
+            store_banner(work, &dir, quality);
+        }
         // VNDB may list the work by now. Without an answer the next refresh asks again.
         let mut novel = if game.vndb.is_none() {
             named_vndb(&game, &found).and_then(|vn| {
@@ -828,10 +1012,16 @@ pub async fn metadata_enrich(
     .await
 }
 
-/// Fetches NextMoe's entries for all games linked to VNDB that lack one, and
-/// returns the games that changed. Only VNDB identifiers are sent.
+/// Fetches NextMoe's entries (including introductions and widescreen banners)
+/// for all games linked to VNDB that lack one, and returns the games that
+/// changed. Only VNDB identifiers are sent.
 #[tauri::command]
-pub async fn metadata_fill(app: tauri::AppHandle) -> Result<Vec<LibraryGame>, String> {
+pub async fn metadata_fill(
+    app: tauri::AppHandle,
+    quality: Option<CoverQuality>,
+) -> Result<Vec<LibraryGame>, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let quality = quality.unwrap_or_default();
     blocking(move || {
         let state = app.state::<Mutex<Library>>();
         let wanted: Vec<(String, String)> = state
@@ -839,13 +1029,21 @@ pub async fn metadata_fill(app: tauri::AppHandle) -> Result<Vec<LibraryGame>, St
             .unwrap()
             .games
             .iter()
-            .filter(|game| !game.works.iter().any(|w| w.source == Source::Nextmoe))
+            .filter(|game| {
+                !game
+                    .works
+                    .iter()
+                    .any(|w| w.source == Source::Nextmoe && w.banner.is_some())
+            })
             .filter_map(|game| Some((game.id.clone(), game.vndb.as_ref()?.id.clone())))
             .collect();
         let mut changed = Vec::new();
         for batch in wanted.chunks(BATCH) {
             let ids: Vec<_> = batch.iter().map(|(_, vn)| vn.clone()).collect();
-            let found = nextmoe::find_all(&ids)?;
+            let mut found = nextmoe::find_all(&ids)?;
+            for work in found.values_mut() {
+                store_banner(work, &dir, quality);
+            }
             let mut library = state.lock().unwrap();
             for (id, vn) in batch {
                 let Some(work) = found.get(vn) else { continue };

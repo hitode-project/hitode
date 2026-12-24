@@ -3913,6 +3913,7 @@ mod tests {
             let game = LibraryGame {
                 works: Vec::new(),
                 custom_cover: None,
+                immersive_cover: None,
                 id: format!("g_{tag}"),
                 title: "Cloud Game".into(),
                 folder: game_dir.clone(),

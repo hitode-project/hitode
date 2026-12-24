@@ -14,7 +14,10 @@
   let { gameId }: { gameId: string } = $props();
 
   const game = $derived(library.get(gameId));
-  const coverUrl = $derived(game ? resolvedCoverUrl(game.id, game.coverUrl) : undefined);
+  const rawCover = $derived(
+    game ? (appearance.skin.layout === "immersive" ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl) : undefined,
+  );
+  const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
   const flow = new LaunchFlow(() => gameId);
   const tinted = $derived(appearance.skin.layout !== "split");
 

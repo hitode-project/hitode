@@ -100,7 +100,7 @@
       [96, 3],
     ],
   ] as const;
-  let painted = $state.raw<{ id: string; title: string; image?: HTMLImageElement | undefined }>({ id: "", title: "" });
+  let painted = $state.raw<{ id: string; url?: string | undefined; title: string; image?: HTMLImageElement | undefined }>({ id: "", title: "" });
   const rays = $derived(beams[Array.from(painted.id).reduce((v, c) => (v * 31 + c.charCodeAt(0)) >>> 0, 7) % 4]!);
   let request = 0;
   async function loaded(image: HTMLImageElement | undefined, id: string) {
@@ -111,15 +111,15 @@
       if (ratios.size >= 128) ratios.delete(ratios.keys().next().value!);
       ratios.set(id, image.naturalWidth / image.naturalHeight);
     }
-    if (image && painted.id === id && palette) {
-      painted = { id, title: game.title, image };
+    const url = game.immersiveUrl ?? game.coverUrl;
+    if (image && painted.id === id && painted.url === url && palette) {
+      painted = { id, url, title: game.title, image };
       return;
     }
     const serial = ++request;
     let next = image && imagePalette(image);
     if (image && !next) {
-      const url = game.coverUrl;
-      const current = () => serial === request && game.id === id && game.coverUrl === url;
+      const current = () => serial === request && game.id === id && (game.immersiveUrl ?? game.coverUrl) === url;
       next = await readPalette(image, id, current);
       if (!current()) return;
     }
@@ -127,7 +127,7 @@
     const angle = Math.abs((next?.hue ?? 0) - (prev?.hue ?? 0));
     duration =
       !prev || reduced.current ? 0 : 560 + Math.min(angle, 360 - angle) * 2;
-    painted = { id, title: game.title, image };
+    painted = { id, url, title: game.title, image };
     palette = next;
   }
   let w = $state(0),
@@ -337,7 +337,7 @@
           in:fly={{ x: direction * (large.current ? 56 : 90), duration: motionMs(380) }}
           out:fly={{ x: -direction * (large.current ? 32 : 46), duration: motionMs(360) }}
         >
-          <DetailCover {game} onart={(image) => loaded(image, id)} />
+          <DetailCover {game} immersive onart={(image) => loaded(image, id)} />
         </div>
       {/key}
       {#if items.length > 1}

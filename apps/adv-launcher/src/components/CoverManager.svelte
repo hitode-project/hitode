@@ -189,7 +189,7 @@
   {#if includeNames}<small>{t("确认作品后才会关联")}</small>{/if}
   {#if unfilled || filled !== null}
     <div class="fill">
-      <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介 · {0}", unfilled)}</button>
+      <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介与横图 · {0}", unfilled)}</button>
       <small role="status">{filled === null ? "" : t("已补充 {0} 部作品的资料", filled)}</small>
     </div>
   {/if}
@@ -221,7 +221,9 @@
             <small
               >{workKey(game)?.id ?? t("未关联")}{game.vndb && game.vndb.title !== game.title
                 ? " · " + game.title
-                : ""}{game.customCover ? " · " + t("自定义") : ""}</small
+                : ""}{game.customCover ? " · " + t("自定义") : ""}{game.immersiveCover || game.works?.some((w) => w.banner)
+                ? " · " + t("沉浸主图")
+                : ""}</small
             >
             {#if result?.state === "failed"}<small role="alert">{result.error}</small>
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}

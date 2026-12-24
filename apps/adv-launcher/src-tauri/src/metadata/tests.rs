@@ -22,6 +22,7 @@ fn item() -> Value {
         "release_date": "2011-03-00", "release_date_precision": "month",
         "content_limit": "nsfw",
         "cover": {"url": "https://image.kungal.iloveren.link/a.webp", "sexual": null},
+        "banner": {"url": "https://image.kungal.iloveren.link/b.webp", "width": 1920, "height": 1080, "sexual": "safe"},
         "refs": [
             {"source": "vndb", "external_id": "r5"},
             {"source": "vndb", "external_id": "v900001"},
@@ -84,6 +85,12 @@ fn a_nextmoe_work_keeps_every_language_and_only_certain_identifiers() {
     assert_eq!(work.bangumi.as_deref(), Some("41"));
     assert_eq!(work.developers.len(), 1);
     assert_eq!(work.image.unwrap().sexual, 2.0);
+    let banner = work.banner_image.unwrap();
+    assert_eq!(
+        banner.thumbnail,
+        "https://image.kungal.iloveren.link/b.webp"
+    );
+    assert_eq!(banner.sexual, 0.0);
     let langs: Vec<_> = work
         .intros
         .iter()

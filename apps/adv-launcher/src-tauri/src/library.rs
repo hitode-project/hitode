@@ -41,6 +41,8 @@ pub struct LibraryGame {
     pub works: Vec<Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immersive_cover: Option<String>,
     pub folder: PathBuf,
     pub exe: String,
     pub codepage: u32,
@@ -104,6 +106,8 @@ pub struct PlayRecord {
     pub works: Vec<Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub immersive_cover: Option<String>,
     pub exe: String,
     pub codepage: u32,
     pub last_played: Option<u64>,
@@ -124,6 +128,7 @@ impl PlayRecord {
             vndb: game.vndb.clone(),
             works: game.works.clone(),
             custom_cover: game.custom_cover.clone(),
+            immersive_cover: game.immersive_cover.clone(),
             exe: game.exe.clone(),
             codepage: game.codepage,
             last_played: game.last_played,
@@ -149,6 +154,7 @@ pub struct Library {
 }
 pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
     game.custom_cover = game.custom_cover.as_deref().map(crate::covers::url_for);
+    game.immersive_cover = game.immersive_cover.as_deref().map(crate::covers::url_for);
     if let Some(vndb) = &mut game.vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -159,6 +165,10 @@ pub(crate) fn present_game(mut game: LibraryGame) -> LibraryGame {
 }
 pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
     record.custom_cover = record.custom_cover.as_deref().map(crate::covers::url_for);
+    record.immersive_cover = record
+        .immersive_cover
+        .as_deref()
+        .map(crate::covers::url_for);
     if let Some(vndb) = &mut record.vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -169,29 +179,40 @@ pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
 }
 
 fn present_works(works: &mut [Work]) {
-    for cover in works.iter_mut().filter_map(|work| work.cover.as_mut()) {
-        *cover = crate::covers::url_for(cover);
+    for work in works {
+        if let Some(cover) = &mut work.cover {
+            *cover = crate::covers::url_for(cover);
+        }
+        if let Some(banner) = &mut work.banner {
+            *banner = crate::covers::url_for(banner);
+        }
     }
 }
 
-/// The stored cover names an entry refers to.
+/// The stored cover names an entry refers to (main covers, banners, and immersive art).
 fn stored_covers<'a>(
     vndb: &'a Option<crate::vndb::Novel>,
     works: &'a [Work],
     custom: &'a Option<String>,
+    immersive: &'a Option<String>,
 ) -> impl Iterator<Item = &'a str> {
     vndb.iter()
         .filter_map(|vndb| vndb.cover.as_deref())
-        .chain(works.iter().filter_map(|work| work.cover.as_deref()))
+        .chain(
+            works
+                .iter()
+                .flat_map(|work| [work.cover.as_deref(), work.banner.as_deref()])
+                .flatten(),
+        )
         .chain(custom.as_deref())
+        .chain(immersive.as_deref())
 }
 
 impl LibraryGame {
     pub(crate) fn has_cover(&self) -> bool {
         self.custom_cover.is_some()
-            || stored_covers(&self.vndb, &self.works, &None)
-                .next()
-                .is_some()
+            || self.vndb.as_ref().is_some_and(|v| v.cover.is_some())
+            || self.works.iter().any(|w| w.cover.is_some())
     }
 }
 
@@ -205,11 +226,21 @@ fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
 
 fn normalize_game(game: &mut LibraryGame) {
     normalize_vndb_cover(&mut game.vndb);
-    for cover in game.works.iter_mut().filter_map(|work| work.cover.as_mut()) {
-        *cover = crate::covers::normalize_stored(cover);
+    for work in &mut game.works {
+        if let Some(cover) = &mut work.cover {
+            *cover = crate::covers::normalize_stored(cover);
+        }
+        if let Some(banner) = &mut work.banner {
+            *banner = crate::covers::normalize_stored(banner);
+        }
     }
     game.custom_cover = game
         .custom_cover
+        .as_deref()
+        .map(crate::covers::normalize_stored)
+        .filter(|name| crate::covers::valid_name(name));
+    game.immersive_cover = game
+        .immersive_cover
         .as_deref()
         .map(crate::covers::normalize_stored)
         .filter(|name| crate::covers::valid_name(name));
@@ -236,11 +267,16 @@ fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool
     }
 }
 
-/// One entry per source; the newest answer wins and keeps a cached cover.
+/// One entry per source; the newest answer wins and keeps cached artwork.
 fn merge(works: &mut Vec<Work>, mut work: Work) {
     if let Some(old) = works.iter_mut().find(|old| old.source == work.source) {
-        if old.id == work.id && work.cover.is_none() {
-            work.cover = old.cover.take();
+        if old.id == work.id {
+            if work.cover.is_none() {
+                work.cover = old.cover.take();
+            }
+            if work.banner.is_none() {
+                work.banner = old.banner.take();
+            }
         }
         *old = work;
     } else {
@@ -431,12 +467,10 @@ impl Library {
     pub(crate) fn referenced_covers(&self) -> HashSet<String> {
         self.games
             .iter()
-            .flat_map(|g| stored_covers(&g.vndb, &g.works, &g.custom_cover))
-            .chain(
-                self.records
-                    .iter()
-                    .flat_map(|r| stored_covers(&r.vndb, &r.works, &r.custom_cover)),
-            )
+            .flat_map(|g| stored_covers(&g.vndb, &g.works, &g.custom_cover, &g.immersive_cover))
+            .chain(self.records.iter().flat_map(|r| {
+                stored_covers(&r.vndb, &r.works, &r.custom_cover, &r.immersive_cover)
+            }))
             .map(crate::covers::normalize_stored)
             .filter(|name| crate::covers::valid_name(name))
             .collect()
@@ -492,6 +526,18 @@ impl Library {
     ) -> io::Result<LibraryGame> {
         let novel = self.games[self.game(id)?].vndb.clone();
         self.update_artwork(id, novel, None, Some((name, adult)))
+    }
+
+    pub(crate) fn set_immersive_cover(
+        &mut self,
+        id: &str,
+        name: Option<String>,
+        adult: bool,
+    ) -> io::Result<LibraryGame> {
+        self.edit(id, |game| {
+            game.immersive_cover = name;
+            game.nsfw |= adult;
+        })
     }
 
     pub(crate) fn refresh_cover(
@@ -659,7 +705,12 @@ impl Library {
         }
         let dir = self.data_dir().to_path_buf();
         let referenced = self.referenced_covers();
-        for cover in stored_covers(&before.vndb, &before.works, &before.custom_cover) {
+        for cover in stored_covers(
+            &before.vndb,
+            &before.works,
+            &before.custom_cover,
+            &before.immersive_cover,
+        ) {
             crate::covers::remove_if_unused(&dir, cover, &referenced);
         }
         self.metadata_target(id)
@@ -752,6 +803,7 @@ impl Library {
             vndb: record.vndb,
             works: record.works,
             custom_cover: record.custom_cover,
+            immersive_cover: record.immersive_cover,
             folder: dir,
             exe,
             codepage: cp,
@@ -892,7 +944,12 @@ impl Library {
         }
         let dir = self.data_dir().to_path_buf();
         let referenced = self.referenced_covers();
-        for cover in stored_covers(&removed.vndb, &removed.works, &removed.custom_cover) {
+        for cover in stored_covers(
+            &removed.vndb,
+            &removed.works,
+            &removed.custom_cover,
+            &removed.immersive_cover,
+        ) {
             crate::covers::remove_if_unused(&dir, cover, &referenced);
         }
         Ok(())
@@ -1471,6 +1528,55 @@ pub fn library_delete_record(state: Store<'_>, id: String) -> Reply<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn immersive_cover_and_work_banner_join_unified_cover_storage() {
+        let base =
+            std::env::temp_dir().join(format!("hitode-lib-immersive-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let app = base.join("app");
+        let game_dir = base.join("game");
+        fs::create_dir_all(&game_dir).unwrap();
+        fs::write(game_dir.join("game.exe"), b"MZ").unwrap();
+        let mut lib = Library::load(app.clone()).unwrap();
+        let game = lib.add(&game_dir, "game.exe", 932, "Display").unwrap();
+
+        let banner_file =
+            crate::covers::store(&app, "nm11b", "image/webp", b"RIFF1234WEBP").unwrap();
+        let mut nm: Work = serde_json::from_value(serde_json::json!({
+            "source": "nextmoe",
+            "id": "11",
+            "title": "Display"
+        }))
+        .unwrap();
+        nm.banner = Some(banner_file.clone());
+        lib.link_work(&game.id, None, nm, "Display".into()).unwrap();
+
+        let immersive_file =
+            crate::covers::store(&app, "immersive", "image/png", b"\x89PNG\r\n\x1a\nimg").unwrap();
+        let updated = lib
+            .set_immersive_cover(&game.id, Some(immersive_file.clone()), false)
+            .unwrap();
+        assert_eq!(
+            updated.immersive_cover.as_deref(),
+            Some(immersive_file.as_str())
+        );
+
+        let refs = lib.referenced_covers();
+        assert!(refs.contains(&banner_file));
+        assert!(refs.contains(&immersive_file));
+        assert_eq!(crate::covers::orphan_bytes(&app, &refs, false).unwrap(), 0);
+
+        lib.set_immersive_cover(&game.id, None, false).unwrap();
+        assert!(
+            !crate::covers::directory(&app)
+                .join(&immersive_file)
+                .exists()
+        );
+        assert!(crate::covers::directory(&app).join(&banner_file).exists());
+
+        fs::remove_dir_all(base).unwrap();
+    }
     fn fixture(name: &str) -> (PathBuf, Library) {
         let dir = std::env::temp_dir().join(format!("adv-library-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();

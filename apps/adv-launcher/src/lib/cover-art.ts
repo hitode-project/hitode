@@ -8,16 +8,23 @@ import { t } from "./i18n.svelte";
 import { SOURCES, sourceOrder, workFacts } from "./metadata";
 import { coverQuery, cropBox, type Crop } from "./cover-crop";
 
+export type CoverSlot = "cover" | "immersive";
+
 export type Choice = {
   image: NonNullable<Novel["image"]>;
   release?: string;
+  /** VNDB screenshot identifier when `kind === "cg"` from VNDB. */
+  screenshot?: string;
+  /** Local in-game screenshot filename when `kind === "screenshot"`. */
+  localShot?: string;
   /** The entry of another source that has this picture; VNDB without one. */
   work?: Pick<Work, "source" | "id">;
-  kind: "main" | "dig" | "pkgfront" | "local" | "current";
+  kind: "main" | "banner" | "cg" | "dig" | "pkgfront" | "screenshot" | "local" | "current";
   title: string;
   dims?: [number, number];
   original?: string;
 };
+export type GameScreenshot = { name: string; width: number; height: number; modified: number };
 type Choices = { results: Choice[]; more: boolean };
 export type CoverDraft = { choice: Choice; box: Crop; ratio: number; mode: number; zoom: number };
 export type Candidates = { results: Novel[]; more: boolean };
@@ -61,13 +68,66 @@ function render(image: HTMLImageElement, box: Crop, maxEdge: number) {
   return canvas;
 }
 
-/** The cover of every linked source beside VNDB, the preferred first. */
+/** The cover and widescreen banner of every linked source beside VNDB, the preferred first. */
 export function workCovers(game: Pick<Game, "works">): Choice[] {
   const order = sourceOrder(prefs.sourceOrder, "");
   return [...(game.works ?? [])]
     .sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source))
-    .flatMap(({ source, id, image }) =>
-      image ? [{ kind: "main" as const, title: SOURCES[source].name, image, work: { source, id } }] : []);
+    .flatMap(({ source, id, image, bannerImage }) => {
+      const list: Choice[] = [];
+      if (bannerImage) {
+        list.push({
+          kind: "banner",
+          title: `${SOURCES[source].name} Banner`,
+          image: bannerImage,
+          work: { source, id },
+        });
+      }
+      if (image) {
+        list.push({ kind: "main", title: SOURCES[source].name, image, work: { source, id } });
+      }
+      return list;
+    });
+}
+
+export async function vndbScreenshots(vn: Novel): Promise<Choice[]> {
+  if (!inTauri) return [];
+  const rows = await call<
+    { id: string; title: string; dims: [number, number]; image: NonNullable<Novel["image"]> }[]
+  >("vndb_screenshots", { vn: vn.id }, []);
+  return rows.map((row) => ({
+    kind: "cg",
+    title: row.title,
+    screenshot: row.id,
+    dims: row.dims,
+    image: row.image,
+  }));
+}
+
+export async function workArtworks(work: Pick<Work, "source" | "id">): Promise<Choice[]> {
+  if (!inTauri) return [];
+  const rows = await call<
+    { id: string; kind: string; title: string; dims?: [number, number]; image: NonNullable<Novel["image"]> }[]
+  >("metadata_artworks", { source: work.source, work: work.id }, []);
+  return rows.map((row) => ({
+    kind: (row.kind === "banner" || row.kind === "cg" || row.kind === "pkgfront" || row.kind === "dig"
+      ? row.kind
+      : "main") as Choice["kind"],
+    title: row.title,
+    ...(row.dims ? { dims: row.dims } : {}),
+    image: row.image,
+    work,
+  }));
+}
+
+export async function gameScreenshots(gameId: string): Promise<GameScreenshot[]> {
+  if (!inTauri || !gameId) return [];
+  return call<GameScreenshot[]>("list_game_screenshots", { gameId }, []);
+}
+
+export async function readGameScreenshot(gameId: string, name: string, maxEdge?: number): Promise<string> {
+  if (!inTauri) return "";
+  return call<string>("read_game_screenshot", { gameId, name, maxEdge: maxEdge ?? null }, "");
 }
 
 export async function versions(vn: Novel, page: number): Promise<Choices> {
@@ -101,17 +161,30 @@ export async function versions(vn: Novel, page: number): Promise<Choices> {
   }
 }
 
-async function source(game: Pick<Game, "id" | "vndb">, choice: Choice) {
+async function source(game: Pick<Game, "id" | "vndb">, choice: Choice, slot: CoverSlot = "cover") {
   if (choice.original) return choice.original;
   if (!inTauri) return choice.kind === "main" && !choice.work ? game.vndb?.cover || choice.image.thumbnail : choice.image.thumbnail;
-  if (choice.kind === "current") return call("cover_current", { id: game.id }, "");
+  if (choice.kind === "current") return call("cover_current", { id: game.id, slot }, "");
+  if (choice.kind === "screenshot" && choice.localShot) {
+    return readGameScreenshot(game.id, choice.localShot);
+  }
   if (choice.work) {
     const { source, id } = choice.work;
-    return call("metadata_cover_source", { source, work: id, thumbnail: choice.image.thumbnail, quality: prefs.coverQuality }, "");
+    return call(
+      "metadata_cover_source",
+      { source, work: id, thumbnail: choice.image.thumbnail, kind: choice.kind, quality: prefs.coverQuality },
+      "",
+    );
   }
   return call(
     "vndb_cover_source",
-    { vn: game.vndb?.id, release: choice.release ?? null, thumbnail: choice.image.thumbnail, quality: prefs.coverQuality },
+    {
+      vn: game.vndb?.id,
+      release: choice.release ?? null,
+      screenshot: choice.screenshot ?? null,
+      thumbnail: choice.image.thumbnail,
+      quality: prefs.coverQuality,
+    },
     "",
   );
 }
@@ -129,10 +202,17 @@ function asDataUrl(blob: Blob) {
   });
 }
 
-async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop) {
-  const original = await source(game, choice);
-  // The host already validated the VNDB bytes and their dimensions.
-  if (inTauri && box.w === 1 && box.h === 1 && choice.kind !== "local" && choice.kind !== "current")
+async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop, slot: CoverSlot = "cover") {
+  const original = await source(game, choice, slot);
+  // The host already validated the remote bytes and their dimensions.
+  if (
+    inTauri &&
+    box.w === 1 &&
+    box.h === 1 &&
+    choice.kind !== "local" &&
+    choice.kind !== "current" &&
+    choice.kind !== "screenshot"
+  )
     return original;
   const image = await decodeImage(original);
   try {
@@ -163,17 +243,27 @@ export async function prepareCover(vndb: Novel, draft: CoverDraft) {
   return { data, adult: draft.choice.image.sexual >= 1 };
 }
 
-export async function changeCover(game: Game, choice: Choice | null, box: Crop) {
-  if (!choice && game.vndb?.image && !game.vndb.cover && inTauri) return refreshCover(game, true);
-  const data = choice ? await encode(game, choice, box) : null;
+export async function changeCover(
+  game: Game,
+  choice: Choice | null,
+  box: Crop,
+  slot: CoverSlot = "cover",
+) {
+  if (slot === "cover" && !choice && game.vndb?.image && !game.vndb.cover && inTauri) return refreshCover(game, true);
+  const data = choice ? await encode(game, choice, box, slot) : null;
   const adult = (choice?.image.sexual ?? 0) >= 1;
   if (inTauri) {
-    const result = await call<LibraryGame | null>("cover_set", { id: game.id, data, adult }, null);
+    const result = await call<LibraryGame | null>("cover_set", { id: game.id, data, adult, slot }, null);
     if (!result) throw Error(t("保存失败"));
     library.put(result);
+  } else if (slot === "immersive") {
+    game.immersiveCover = data;
+    game.immersiveUrl = data ?? workFacts(game).banner ?? game.coverUrl;
+    game.nsfw ||= adult;
   } else {
     game.customCover = data;
     game.coverUrl = data ?? workFacts(game).cover ?? game.vndb?.image?.thumbnail;
+    game.immersiveUrl = game.immersiveCover ?? workFacts(game).banner ?? game.coverUrl;
     game.nsfw ||= adult;
   }
   delete library.revealed[game.id];
@@ -189,6 +279,14 @@ export async function refreshCover(game: Game, replace: boolean) {
     );
     if (!entry) throw Error(t("保存失败"));
     library.put(entry);
+    if (prefs.fetchNextmoe) {
+      const enriched = await call<LibraryGame | null>(
+        "metadata_enrich",
+        { id: game.id, sources: ["nextmoe"], quality: prefs.coverQuality },
+        null,
+      ).catch(() => null);
+      if (enriched) library.put(enriched);
+    }
   } else {
     await new Promise((resolve) => setTimeout(resolve, 180));
     const src = game.vndb.cover || game.vndb.image?.thumbnail;
@@ -196,6 +294,7 @@ export async function refreshCover(game: Game, replace: boolean) {
     await decodeImage(src);
     game.customCover = null;
     game.coverUrl = src;
+    game.immersiveUrl = game.immersiveCover ?? workFacts(game).banner ?? src;
   }
   delete library.revealed[game.id];
 }

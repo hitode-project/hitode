@@ -10,6 +10,9 @@ export interface Game {
   works?: Work[];
   coverUrl?: string | undefined;
   customCover?: string | null;
+  immersiveCover?: string | null;
+  /** Preferred large artwork for Immersive mode (custom immersive art, source banner, or cover). */
+  immersiveUrl?: string | undefined;
   title: string;
   brand: string;
   year: number;
