@@ -16,6 +16,7 @@ export type Route =
   | { name: "scan" }
   | { name: "install"; gameId?: string }
   | { name: "settings" }
+  | { name: "about" }
   | { name: "advanced" }
   | { name: "diagnostics" }
   | { name: "appearance" }
@@ -38,7 +39,7 @@ export type Route =
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "settings", "advanced", "diagnostics", "appearance", "covers", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PLAIN = ["stats", "import", "scan", "settings", "about", "advanced", "diagnostics", "appearance", "covers", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
 const PER_GAME = ["game-settings", "game-saves", "game-run", "game-files", "failure", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */

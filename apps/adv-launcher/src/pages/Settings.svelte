@@ -15,10 +15,10 @@
   import StorageUsage from "../components/StorageUsage.svelte";
   import { libraryOnly, preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
+  import AppMark from "../components/AppMark.svelte";
   import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
-  import UpdateSettings from "../components/UpdateSettings.svelte";
   import SourceSettings from "../components/SourceSettings.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import JitRow from "../components/JitRow.svelte";
@@ -29,11 +29,33 @@
   import { general, setPref as set } from "../lib/settings-form.svelte";
   import { motionMs } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
+  import { updates } from "../lib/updates.svelte";
 
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
   const touch = $derived(phone || device.touch);
+  const updateAvailable = $derived(typeof updates.status === "object" && Boolean(updates.status.latest));
+  const aboutMeta = $derived.by(() => {
+    if (updates.installing) return t("正在下载更新…");
+    if (typeof updates.status === "object" && updates.status.latest) return t("有新版本 {0}", updates.status.latest);
+    return `${t("版本")} ${device.version}`;
+  });
 </script>
+
+{#snippet aboutEntry()}
+  <section class="sec" aria-labelledby="g-about">
+    <h2 id="g-about">{t("关于")}</h2>
+    <button class="look about-entry" aria-label={t("关于")} onclick={() => nav.go({ name: "about" })}>
+      <AppMark size={38} />
+      <span class="about-copy">
+        <span class="about-name">Hitode</span>
+        <span class="meta" class:has-update={updateAvailable}>{aboutMeta}</span>
+      </span>
+      {#if updateAvailable}<span class="update-dot" aria-hidden="true"></span>{/if}
+      <Icon name="chevron-right" />
+    </button>
+  </section>
+{/snippet}
 
 {#snippet playback()}
   <section class="sec" aria-labelledby="g-play">
@@ -149,7 +171,7 @@
       </section>
     {/if}
 
-    {#if !phone}<UpdateSettings />{/if}
+    {#if !phone}{@render aboutEntry()}{/if}
   </div>
   <div class="stack">
     {#if !phone}{@render playback()}{/if}
@@ -236,8 +258,7 @@
       {/if}
     </section>
   </div>
-  {#if phone}<UpdateSettings />{/if}
-  <footer>hitode {device.version} · GPL-3.0-or-later</footer>
+  {#if phone}{@render aboutEntry()}{/if}
 </SectionPage>
 
 <style>
@@ -344,9 +365,33 @@
     color: var(--fg3);
   }
 
-  footer {
-    font-size: 12px;
-    color: var(--fg3);
+  .about-entry {
+    gap: 13px;
+    min-height: 54px;
+    padding: 4px 0;
+  }
+  .about-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .about-name {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .meta.has-update {
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-fill);
+    flex: none;
   }
 
   .credit {

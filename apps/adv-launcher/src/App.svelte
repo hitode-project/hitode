@@ -48,6 +48,7 @@
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
   import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
+  import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Settings from "./pages/Settings.svelte";
@@ -264,6 +265,8 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "about"}
+        <About />
       {:else if route.name === "advanced"}
         <Advanced />
       {:else if route.name === "diagnostics"}

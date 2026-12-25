@@ -47,7 +47,7 @@
   }
   :root[data-panels="cards"] .section-grid > .full-width,
   :root[data-panels="cards"] .section-grid > :not(.sec, .section-stack),
-  :root[data-panels="cards"] .section-grid > .sec:last-child:nth-child(odd of .sec),
+  :root[data-panels="cards"] .section-grid > .sec:last-child:nth-child(odd of .sec:not(.full-width)),
   :root[data-panels="cards"] .section-grid > .section-stack:only-of-type {
     grid-column: 1 / -1;
   }

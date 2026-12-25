@@ -9,6 +9,7 @@
   const route = $derived(nav.route);
   const inSettings = $derived(
     route.name === "settings" ||
+    route.name === "about" ||
     route.name === "advanced" ||
     route.name === "diagnostics" ||
     route.name === "appearance" ||
