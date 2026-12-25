@@ -1,8 +1,13 @@
 #sourceLocation(file: "tauri-plugin-storage/StoragePlugin.swift", line: 2)
 import Foundation
+import LocalAuthentication
 import Tauri
 import UIKit
 import UniformTypeIdentifiers
+
+private struct CredentialArgs: Decodable {
+  let text: String
+}
 
 struct FolderArgs: Decodable {
   let uri: String
@@ -84,6 +89,31 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
 
   deinit {
     for url in picked.values { url.stopAccessingSecurityScopedResource() }
+  }
+
+  @objc public func authorizeCredential(_ invoke: Invoke) {
+    guard let reason = try? invoke.parseArgs(CredentialArgs.self).text else {
+      invoke.reject("verification")
+      return
+    }
+    let context = LAContext()
+    context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+      if success { invoke.resolve() } else { invoke.reject("verification") }
+    }
+  }
+
+  @objc public func copyCredential(_ invoke: Invoke) {
+    guard let value = try? invoke.parseArgs(CredentialArgs.self).text else {
+      invoke.reject("clipboard")
+      return
+    }
+    DispatchQueue.main.async {
+      UIPasteboard.general.setItems(
+        [[UTType.utf8PlainText.identifier: value]],
+        options: [.localOnly: true, .expirationDate: Date(timeIntervalSinceNow: 60)]
+      )
+      invoke.resolve()
+    }
   }
 
   @objc public func shareFile(_ invoke: Invoke) {

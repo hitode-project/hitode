@@ -7,12 +7,12 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, title, prefix }: { game: Game; title: string; prefix: string } = $props();
+  let { game, title, prefix, onclose }: { game: Game; title: string; prefix: string; onclose?: () => void } = $props();
 </script>
 
 <header>
   {#if appearance.cardPanels}
-    <button class="round-back" aria-label={t("返回")} onclick={() => nav.back()}><Icon name="chevron-left" size={20} /></button>
+    <button class="round-back" aria-label={t("返回")} onclick={onclose ?? (() => nav.back())}><Icon name="chevron-left" size={20} /></button>
   {/if}
   <div class="thumb"><Cover {game} style="width: 100%; border-radius: inherit" /></div>
   <div class="titles">
@@ -20,7 +20,7 @@
     <div id="{prefix}-game" class="name" lang={textLang(game.title)}>{game.title}</div>
   </div>
   {#if !appearance.cardPanels}
-    <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>
+    <button class="icon-btn" aria-label={t("关闭")} onclick={onclose ?? (() => nav.back())}><Icon name="close" stroke={1.5} /></button>
   {/if}
 </header>
 

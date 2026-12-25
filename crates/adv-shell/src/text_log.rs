@@ -338,6 +338,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("adv-probe-log-{}", std::process::id()));
         let mut log = TextLog::open(Some(&path)).unwrap();
         let hit = ProbeHit {
+            payload: None,
             sequence: 1,
             thread: 9,
             probe: 3,

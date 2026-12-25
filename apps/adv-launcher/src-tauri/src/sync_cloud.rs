@@ -20,7 +20,7 @@
 //!    - Mixing encrypted and plaintext objects in the same repository is refused.
 //! 3. Secret hygiene & transport safety:
 //!    - Credentials and passphrases live only in `saves-sync/cloud-secrets.json`
-//!      (`0600` on Unix) and are never returned to the webview or logged.
+//!      using the shared device credential store. Status only exposes presence.
 //!    - Changing backend identity (kind, URL/endpoint, username, bucket, prefix,
 //!      or access key ID) clears stored server credentials so secrets are never
 //!      forwarded to a different host.
@@ -28,6 +28,11 @@
 //!      cross-origin/downgrade redirects are blocked; HTTP response bodies are
 //!      strictly size-bounded; connection testing is strictly read-only.
 
+use crate::credentials::transfer::{
+    self, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM,
+    argon2id_derive,
+};
+use crate::credentials::{CredentialStore, Protection, validate_endpoint_url};
 use crate::library::{self, LibraryGame};
 use crate::save_sets::{
     HostRoots, MAX_BLOB_BYTES, RegistryIo, new_random_id, valid_id, write_json_atomic,
@@ -36,9 +41,6 @@ use crate::save_sync::{
     self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
     DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
     RepoEncryptionMeta, SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
-};
-use argon2::{
-    Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
@@ -56,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, Sha512};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
@@ -70,14 +72,11 @@ const BUNDLE_AAD: &[u8] = b"hitode-cloud-bundle:v2";
 const MAX_BUNDLE_URI_BYTES: usize = 32 * 1024;
 const CROCKFORD_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const KDF_NAME: &str = "argon2id-v1";
-const DEFAULT_ARGON2_MEM_KIB: u32 = 32 * 1024;
 const MIN_ARGON2_MEM_KIB: u32 = 16 * 1024;
 const MAX_ARGON2_MEM_KIB: u32 = 128 * 1024;
-const DEFAULT_ARGON2_ITERATIONS: u32 = 3;
 const MIN_ARGON2_ITERATIONS: u32 = 2;
 const MAX_ARGON2_ITERATIONS: u32 = 10;
 const MAX_ARGON2_WORK_KIB_ITERS: u64 = 512 * 1024;
-const DEFAULT_ARGON2_PARALLELISM: u32 = 1;
 const MIN_ARGON2_PARALLELISM: u32 = 1;
 const MAX_ARGON2_PARALLELISM: u32 = 4;
 const MIN_SALT_LEN: usize = 16;
@@ -566,47 +565,12 @@ fn load_cloud_config_unlocked(data_dir: &Path) -> CloudConfig {
     CloudConfig::default()
 }
 
-fn load_cloud_secrets_unlocked(data_dir: &Path) -> CloudSecrets {
-    let path = cloud_secrets_path(data_dir);
-    if let Ok(mut bytes) = fs::read(&path) {
-        let parsed = serde_json::from_slice::<CloudSecrets>(&bytes).unwrap_or_default();
-        bytes.zeroize();
-        return parsed;
-    }
-    CloudSecrets::default()
-}
+const CLOUD_SECRETS: CredentialStore = CredentialStore("cloud-sync");
 
-/// Replaces a file only this app may read.
-pub(crate) fn write_private_json(path: &Path, secrets: &impl Serialize) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let json = Zeroizing::new(serde_json::to_vec(secrets).map_err(io::Error::other)?);
-    let tmp = path.with_extension("json.tmp");
-    let res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&json)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        crate::save_sets::sync_parent_dir(path);
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
+fn load_cloud_secrets_unlocked(data_dir: &Path) -> Result<(CloudSecrets, Protection), String> {
+    CLOUD_SECRETS
+        .read(&cloud_secrets_path(data_dir))
+        .map_err(|_| "Cannot read saved cloud credentials".to_owned())
 }
 
 fn record_known_repo_id(
@@ -647,16 +611,23 @@ pub struct CloudStatusView {
     pub has_password: bool,
     pub has_secret_key: bool,
     pub has_passphrase: bool,
+    pub plaintext_credentials: bool,
     pub known_repo_id: Option<String>,
     pub last_synced_at: Option<u64>,
 }
 
-pub fn get_cloud_status(data_dir: &Path) -> CloudStatusView {
+pub fn get_cloud_status(data_dir: &Path) -> Result<CloudStatusView, String> {
     let _guard = lock_cloud_state();
     let cfg = load_cloud_config_unlocked(data_dir);
-    let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir));
+    let (secrets, protection) = load_cloud_secrets_unlocked(data_dir)?;
+    let sec = secrets_for_backend(&cfg.backend, &secrets);
+    Ok(cloud_status(cfg, &sec, protection))
+}
+
+fn cloud_status(cfg: CloudConfig, sec: &CloudSecrets, protection: Protection) -> CloudStatusView {
     CloudStatusView {
         enabled: cfg.enabled,
+        plaintext_credentials: protection == Protection::Plaintext,
         backend: cfg.backend,
         encrypt: cfg.encrypt,
         auto_sync_on_launch: cfg.auto_sync_on_launch,
@@ -742,7 +713,7 @@ pub fn configure_cloud(
     let normalized_backend = validate_and_normalize_backend(input.backend.clone())?;
     let _guard = lock_cloud_state();
     let prev_cfg = load_cloud_config_unlocked(data_dir);
-    let prev_secrets = load_cloud_secrets_unlocked(data_dir);
+    let prev_secrets = load_cloud_secrets_unlocked(data_dir)?.0;
     let same_backend = backend_identity_matches(&prev_cfg.backend, &normalized_backend);
     let secrets = resolve_effective_secrets(
         &prev_cfg.backend,
@@ -783,7 +754,9 @@ pub fn configure_cloud(
             None
         },
     };
-    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    let protection = CLOUD_SECRETS
+        .write(&cloud_secrets_path(data_dir), &secrets)
+        .map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     if !same_backend || !cfg.enabled {
         let next_dest = if cfg.enabled {
@@ -794,24 +767,7 @@ pub fn configure_cloud(
         prune_pending_for_other_destinations_unlocked(data_dir, next_dest.as_deref());
     }
 
-    Ok(CloudStatusView {
-        enabled: cfg.enabled,
-        backend: cfg.backend,
-        encrypt: cfg.encrypt,
-        auto_sync_on_launch: cfg.auto_sync_on_launch,
-        auto_sync_on_exit: cfg.auto_sync_on_exit,
-        has_password: secrets
-            .webdav_password
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        has_secret_key: secrets
-            .s3_secret_access_key
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        has_passphrase: secrets.passphrase.as_deref().is_some_and(|s| !s.is_empty()),
-        known_repo_id: cfg.known_repo_id,
-        last_synced_at: cfg.last_synced_at,
-    })
+    Ok(cloud_status(cfg, &secrets, protection))
 }
 
 pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
@@ -820,18 +776,11 @@ pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(cloud_secrets_path(data_dir));
     let _ = fs::remove_file(cloud_pending_path(data_dir));
-    Ok(CloudStatusView {
-        enabled: false,
-        backend: CloudBackendConfig::None,
-        encrypt: true,
-        auto_sync_on_launch: true,
-        auto_sync_on_exit: true,
-        has_password: false,
-        has_secret_key: false,
-        has_passphrase: false,
-        known_repo_id: None,
-        last_synced_at: None,
-    })
+    Ok(cloud_status(
+        cfg,
+        &CloudSecrets::default(),
+        Protection::Empty,
+    ))
 }
 
 /// Generates a 120-bit CSPRNG recovery key formatted as six 4-character Crockford Base32 groups.
@@ -862,7 +811,7 @@ pub fn generate_cloud_passphrase() -> Result<String, String> {
 /// Explicitly reads the locally saved E2EE passphrase on user request (never exposed by status).
 pub fn export_cloud_passphrase(data_dir: &Path) -> Result<Option<String>, String> {
     let _guard = lock_cloud_state();
-    let sec = load_cloud_secrets_unlocked(data_dir);
+    let sec = load_cloud_secrets_unlocked(data_dir)?.0;
     Ok(sec.passphrase.clone().filter(|s| !s.is_empty()))
 }
 
@@ -905,7 +854,7 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
         let cfg = load_cloud_config_unlocked(data_dir);
-        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir));
+        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir)?.0);
         (cfg, sec)
     };
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
@@ -929,33 +878,10 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
     let json = Zeroizing::new(serde_json::to_vec(&bundle).map_err(|e| e.to_string())?);
     let code = protect_code.map(str::trim).filter(|s| !s.is_empty());
     let encoded = if let Some(pin) = code {
-        let mut salt = [0u8; 16];
-        let mut nonce_bytes = [0u8; XNONCE_LEN];
-        getrandom::fill(&mut salt).map_err(|e| format!("generate bundle salt: {e}"))?;
-        getrandom::fill(&mut nonce_bytes).map_err(|e| format!("generate bundle nonce: {e}"))?;
-        let key_bytes = Zeroizing::new(argon2id_derive(
-            pin.as_bytes(),
-            &salt,
-            DEFAULT_ARGON2_MEM_KIB,
-            DEFAULT_ARGON2_ITERATIONS,
-            DEFAULT_ARGON2_PARALLELISM,
-        )?);
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&*key_bytes));
-        drop(key_bytes);
-        let ct = cipher
-            .encrypt(
-                XNonce::from_slice(&nonce_bytes),
-                Payload {
-                    msg: &json,
-                    aad: BUNDLE_AAD,
-                },
-            )
-            .map_err(|_| "encrypt cloud config bundle failed".to_owned())?;
-        let mut blob = Vec::with_capacity(16 + XNONCE_LEN + ct.len());
-        blob.extend_from_slice(&salt);
-        blob.extend_from_slice(&nonce_bytes);
-        blob.extend_from_slice(&ct);
-        format!("hitode-cloud://v2e#{}", B64URL.encode(&blob))
+        format!(
+            "hitode-cloud://v2e#{}",
+            transfer::seal(pin, BUNDLE_AAD, &json)?
+        )
     } else {
         format!("hitode-cloud://v2#{}", B64URL.encode(&*json))
     };
@@ -981,33 +907,7 @@ pub fn import_cloud_bundle(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or("this config bundle requires a transfer protection code")?;
-        let raw = B64URL
-            .decode(rest)
-            .map_err(|_| "invalid Hitode cloud config string".to_owned())?;
-        if raw.len() < 16 + XNONCE_LEN + 16 {
-            return Err("invalid Hitode cloud config string".into());
-        }
-        let salt = &raw[..16];
-        let nonce_bytes = &raw[16..16 + XNONCE_LEN];
-        let ct = &raw[16 + XNONCE_LEN..];
-        let mut key_bytes = argon2id_derive(
-            pin.as_bytes(),
-            salt,
-            DEFAULT_ARGON2_MEM_KIB,
-            DEFAULT_ARGON2_ITERATIONS,
-            DEFAULT_ARGON2_PARALLELISM,
-        )?;
-        let cipher = XChaCha20Poly1305::new(Key::from_slice(&key_bytes));
-        key_bytes.zeroize();
-        cipher
-            .decrypt(
-                XNonce::from_slice(nonce_bytes),
-                Payload {
-                    msg: ct,
-                    aad: BUNDLE_AAD,
-                },
-            )
-            .map_err(|_| "invalid transfer protection code or corrupted config bundle".to_owned())?
+        transfer::open(pin, BUNDLE_AAD, rest)?
     } else if let Some(rest) = trimmed.strip_prefix("hitode-cloud://v2#") {
         B64URL
             .decode(rest)
@@ -1069,68 +969,16 @@ pub fn import_cloud_bundle(
     let _guard = lock_cloud_state();
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
-    write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
+    let protection = CLOUD_SECRETS
+        .write(&cloud_secrets_path(data_dir), &secrets)
+        .map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     if !same_backend {
         let next_dest = backend_identity_tag(&cfg.backend);
         prune_pending_for_other_destinations_unlocked(data_dir, next_dest.as_deref());
     }
 
-    Ok(CloudStatusView {
-        enabled: cfg.enabled,
-        backend: cfg.backend,
-        encrypt: cfg.encrypt,
-        auto_sync_on_launch: cfg.auto_sync_on_launch,
-        auto_sync_on_exit: cfg.auto_sync_on_exit,
-        has_password: secrets
-            .webdav_password
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        has_secret_key: secrets
-            .s3_secret_access_key
-            .as_deref()
-            .is_some_and(|s| !s.is_empty()),
-        has_passphrase: secrets.passphrase.as_deref().is_some_and(|s| !s.is_empty()),
-        known_repo_id: cfg.known_repo_id,
-        last_synced_at: cfg.last_synced_at,
-    })
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(
-        host.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1" | "[::1]" | "::1"
-    )
-}
-
-pub(crate) fn validate_endpoint_url(
-    raw: &str,
-    allow_insecure_http: bool,
-) -> Result<reqwest::Url, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("server URL cannot be empty".into());
-    }
-    let url = reqwest::Url::parse(trimmed).map_err(|e| format!("invalid URL: {e}"))?;
-    if !url.username().is_empty() || url.password().is_some() {
-        return Err(
-            "URL must not embed username or password; enter credentials in the dedicated fields"
-                .into(),
-        );
-    }
-    let host = url
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or("URL must include a host")?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http" if allow_insecure_http || is_loopback_host(host) => Ok(url),
-        "http" => Err(
-            "plain HTTP is blocked by default; use HTTPS or explicitly allow HTTP for LAN servers"
-                .into(),
-        ),
-        other => Err(format!("unsupported URL scheme: {other}")),
-    }
+    Ok(cloud_status(cfg, &secrets, protection))
 }
 
 fn validate_and_normalize_backend(
@@ -1203,24 +1051,6 @@ fn validate_and_normalize_backend(
 // ---------------------------------------------------------------------------
 // End-to-End Encryption (Argon2id + HKDF-SHA512 + XChaCha20-Poly1305)
 // ---------------------------------------------------------------------------
-
-/// RFC 9106 Argon2id v0x13 deriving a 32-byte key.
-fn argon2id_derive(
-    password: &[u8],
-    salt: &[u8],
-    memory_kib: u32,
-    iterations: u32,
-    parallelism: u32,
-) -> Result<[u8; 32], String> {
-    let params = Argon2Params::new(memory_kib, iterations, parallelism, Some(32))
-        .map_err(|e| format!("invalid Argon2id parameters: {e}"))?;
-    let argon2 = Argon2::new(Argon2Algorithm::Argon2id, Argon2Version::V0x13, params);
-    let mut dk = [0u8; 32];
-    argon2
-        .hash_password_into(password, salt, &mut dk)
-        .map_err(|e| format!("Argon2id key derivation failed: {e}"))?;
-    Ok(dk)
-}
 
 #[derive(Clone)]
 struct RepoCipher {
@@ -1717,6 +1547,10 @@ impl<S: CloudObjectStore> CloudSyncTransport<S> {
 }
 
 impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
+    fn protected(&self) -> bool {
+        self.current_cipher().is_some()
+    }
+
     fn transport_id(&self) -> &str {
         &self.effective_transport_id
     }
@@ -1979,7 +1813,7 @@ fn build_http_client(
         .timeout(request_timeout)
         .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
     #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(crate::vndb::system_certificates()?);
+    let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
     builder
         .build()
         .map_err(|e| format!("init HTTP client: {e}"))
@@ -2908,7 +2742,7 @@ fn build_active_cloud_transport(
         let _guard = lock_cloud_state();
         (
             load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir),
+            load_cloud_secrets_unlocked(data_dir)?.0,
         )
     };
     if !cfg.enabled {
@@ -3015,7 +2849,7 @@ pub fn test_cloud_connection(
     let (cfg, secrets) = {
         let _guard = lock_cloud_state();
         let prev_cfg = load_cloud_config_unlocked(data_dir);
-        let prev_sec = load_cloud_secrets_unlocked(data_dir);
+        let prev_sec = load_cloud_secrets_unlocked(data_dir)?.0;
         match override_input {
             Some(input) => {
                 let backend = validate_and_normalize_backend(input.backend.clone())?;
@@ -3118,13 +2952,15 @@ pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
             error: None,
         };
     }
-    let active = match build_transport_from(
-        &cfg,
-        &secrets,
-        None,
-        Duration::from_secs(3),
-        Duration::from_secs(6),
-    ) {
+    let active = match secrets.and_then(|(secrets, _)| {
+        build_transport_from(
+            &cfg,
+            &secrets,
+            None,
+            Duration::from_secs(3),
+            Duration::from_secs(6),
+        )
+    }) {
         Ok(t) => t,
         Err(err) => {
             return CloudProbeView {
@@ -3684,7 +3520,7 @@ pub async fn save_sync_cloud_status(app: tauri::AppHandle) -> Result<CloudStatus
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || get_cloud_status(&data_dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3936,7 +3772,7 @@ mod tests {
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
     use std::collections::BTreeMap;
-    use std::io::{BufRead, BufReader, Read};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
@@ -3969,6 +3805,7 @@ mod tests {
             let game = LibraryGame {
                 works: Vec::new(),
                 custom_cover: None,
+                immersive_cover: None,
                 id: format!("g_{tag}"),
                 title: "Cloud Game".into(),
                 folder: game_dir.clone(),
@@ -3979,7 +3816,7 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::vndb::Novel {
+                vndb: Some(crate::metadata::Novel {
                     id: vndb_id.into(),
                     title: "Cloud Game".into(),
                     alttitle: None,
@@ -4702,7 +4539,7 @@ mod tests {
         )
         .unwrap();
         assert!(report_a.head_published);
-        let status_a = get_cloud_status(&dev_a.data_dir);
+        let status_a = get_cloud_status(&dev_a.data_dir).unwrap();
         assert!(status_a.known_repo_id.is_some());
 
         // Export encrypted bundle with transfer PIN and verify wrong/missing PIN fails.
@@ -4826,6 +4663,7 @@ mod tests {
         );
         let cloud = CloudSyncTransport::new(store.unwrap(), None, None, false, None);
         let doc = |seq| DeviceHeadsDoc {
+            subtitles: Default::default(),
             version: SYNC_SCHEMA_VERSION,
             device_id: "phone".into(),
             device_name: "Phone".into(),

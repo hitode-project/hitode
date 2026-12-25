@@ -9,6 +9,7 @@ import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
+import { vndbId } from "./metadata";
 import { buildReport, issueDraft, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
 import type { Game } from "./types";
 
@@ -139,10 +140,12 @@ export async function loadReportContext(
   base.platform.settings = settings;
   const { app, platform } = base;
   const sha = base.game.exe_sha256;
+  const vndb = vndbId(game);
+  const titleName = game.vndb?.title ?? game.works?.[0]?.title ?? game.title;
   const platformName = `${OS_NAMES[platform.os] ?? platform.os} ${platform.os_major} · ${platform.model}`;
   return {
     base,
-    title: game.vndb ? { vndb: game.vndb.id, name: game.vndb.title, edition: base.game.file_version ?? "" } : null,
+    title: vndb ? { vndb, name: titleName, edition: base.game.file_version ?? "" } : null,
     run: summary?.run ?? null,
     timeline: summary?.timeline ?? null,
     build: `hitode ${app.version} · ${platformName}`,

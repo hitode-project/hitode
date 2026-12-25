@@ -417,7 +417,7 @@ The pinned Wine source carries both through `tools/wine/patches`.
 
 ### WINE-UNIX-8 Text records
 
-**Rule**: While text records are on, the host font, DIB and DirectX paths and text probes MUST keep exactly the records listed below, in one sequence. While records are off, they MUST NOT keep any. Records beyond capacity MUST be counted as dropped.
+**Rule**: Full recording MUST keep the font, DIB, DirectX and probe records listed below in one sequence. Live subtitle recording MUST keep only drawn lines without target DIBs and the probe records, in that same order. The host MUST count dropped records beyond capacity and MUST NOT keep any records while recording is off.
 **Verification**: Test
 
 - Each drawn line, before composition: its thread, DC, font, clip, target DIB, and each glyph's code and device origin. The target is also found beneath a forwarding driver, such as a window's. Glyph-index text keeps its indices.
@@ -425,11 +425,11 @@ The pinned Wine source carries both through `tools/wine/patches`.
 - Each completed copy_rect, blend_rects or convert_to whose source holds text: both DIBs, the destination rectangle and the source map. Its destination then holds text too.
 - Each Direct3D 9 or 11 upload, draw, device copy, present or readback whose source holds text. It names both stores, the destination rectangle and any affine source map. Its destination then holds text too.
 - Each DirectDraw blit, Direct3D 7 draw and primary present whose source holds text. DirectDraw surfaces are guest memory, so they are named as memory, and the screen as the window that shows the primary.
-- Each text probe installation with its bindings and generation, each hit of a bound probe, and each probe that went stale (EXEC-PROBE-1). A hit keeps its thread, registers and copied spans.
+- Each text probe installation with its bindings and generation, each hit of a bound probe, and each probe that went stale (EXEC-PROBE-1). A hit keeps its thread, registers, copied spans and any associated guest reader result.
 
-A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`.
+A DIB is identified by its bits, stride, depth and rectangle origin, so every record locates its pixels in guest memory; a source holds text when its bytes overlap bytes that do. A device resource is identified by its frontend's content key and a window by its handle. Each record's font is a session key, and `glyph_characters` maps a glyph index in that font back to its characters. Measurement keeps no record, and neither does a copy between DIBs that never held text. Text extraction reads these where characters lose their identity; the session takes them through `take_text_records` and maps window surfaces through `window_planes`. The queue keeps at most 4,096 records and 2 MiB of probe payloads in total. Longer strings share that budget.
 
-`set_text_probes` names each probe by image file name, RVA and expected bytes, and binds it in the image mapped under that name. A probe stays unbound outside the image, off executable pages and on other bytes. It also stays unbound where the machine runs something else: a redirected entry, a direct body or a host thunk. When the mapped images change, the session binds the probes again before the next slice. An image is probed from the slice after the one that mapped it. Turning records off removes the probes.
+`set_text_probes` matches the image name, RVA and expected bytes on executable pages within the image. It skips replaced code and host trampolines. An explicit entry observer can bind at a redirect's start. Wine instructions remain observable in sections that also carry thunks. The session rebinds after image changes before the next slice and removes probes when recording stops. The guest loader loads the bundled x86 text provider, which returns its registration table on attach. Attach and revision-changing reader callbacks return control to the execution owner before the guest resumes. Calls preserve the interrupted thread's last error. Only direct memory sources request periodic samples, which run in normal guest slices without a new thread.
 
 ## Threads
 

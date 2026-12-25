@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::Manager;
 
-mod medium;
+use super::medium;
 
 const PREVIEW_FIELDS: &str =
     "title,alttitle,aliases,released,description,developers.name,image.thumbnail,image.sexual";
@@ -40,7 +40,7 @@ impl CoverQuality {
     }
 
     // A JPEG under the file limit can still expand into a huge RGBA buffer.
-    fn check_dimensions(self, size: imagesize::ImageSize) -> Result<(), String> {
+    pub(super) fn check_dimensions(self, size: imagesize::ImageSize) -> Result<(), String> {
         let max_pixels = if self != Self::Low {
             16_000_000
         } else {
@@ -257,7 +257,7 @@ pub(crate) fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results,
     kana("vn", &body)
 }
 
-fn kana<T: serde::de::DeserializeOwned>(
+pub(crate) fn kana<T: serde::de::DeserializeOwned>(
     endpoint: &str,
     body: &serde_json::Value,
 ) -> Result<T, String> {
@@ -875,6 +875,35 @@ pub async fn vndb_apply(
     })
     .await
 }
+pub(super) fn characters(id: &str) -> Result<Vec<super::Character>, String> {
+    let data: serde_json::Value = kana(
+        "character",
+        &json!({
+            "filters": ["vn", "=", ["id", "=", id]],
+            "fields": "original,name,gender",
+            "results": 100
+        }),
+    )?;
+    let cast = data["results"].as_array().ok_or("Invalid VNDB roster")?;
+    Ok(cast
+        .iter()
+        .filter_map(|entry| {
+            let original = entry["original"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let name = entry["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            if original == name {
+                return None;
+            }
+            super::Character::pair(original, name, entry["gender"][0].as_str())
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

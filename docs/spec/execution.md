@@ -91,8 +91,12 @@ A product that rounds up to the smallest normal number therefore raises underflo
 
 ### EXEC-PROBE-1 Probed instructions
 
-**Rule**: While its bytes are in place, a probe MUST publish one hit per committed execution, before the owner handles what that execution causes. A faulting attempt MUST publish nothing, and a REP string instruction MUST publish once, on completion, with its first element's inputs. A hit MUST read at most 256 bytes per span, only from readable, ready guest memory, without faulting the guest or starting file reads.
+**Rule**: While its bytes are in place, a probe MUST publish one hit per committed execution, before the owner handles what that execution causes. A faulting attempt MUST publish nothing, and a REP string instruction MUST publish once, on completion, with its first element's inputs. A probe MUST stay within its read limits and use only readable, ready guest memory, without faulting the guest or starting file reads.
 **Verification**: Test
+
+Each span may first follow up to two 32-bit pointers, adding the corresponding displacement after each read. A word-pair span copies two 32-bit words in order without reading the gap between them. The payload limit is 256 bytes unless a zero-terminated or counted span explicitly sets a larger byte limit (at most 65,535). A counted span reads a signed 32-bit count from the stack. A value of -1 requests a terminated span. Other nonpositive counts give no bytes. A positive count gives that many code units up to the byte limit.
+
+An entry observer at an intact redirect commits when the executor takes the redirect, before the host handles the call. A guest reader can run as a separate continuation before an entry. The reader returns to the same PC with the guest architecture restored. The attempt takes the result when it begins and publishes it only at commit. Even an empty callback result takes precedence over a new recipe installed by that callback. The ready-memory rule applies to the probe's spans. The loader, binding of executable image bytes and guest code run under their ordinary memory rules.
 
 A hit holds the general registers and each span its probe's recipe names. They are read before the instruction runs or after it commits, as the probe asks. A span at the instruction's memory operand uses the address the instruction used. Each span records why it ends: complete, at its terminator, truncated at the bound, unreadable, or at an unread file page.
 

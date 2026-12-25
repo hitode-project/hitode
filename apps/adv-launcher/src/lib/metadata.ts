@@ -25,10 +25,28 @@ export interface Candidate extends Omit<Work, "source"> {
   novel?: Novel;
 }
 
-export const SOURCES: Record<Source, { name: string; about: string; page: (id: string) => string }> = {
-  vndb: { name: "VNDB", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}` },
-  nextmoe: { name: "NextMoe", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}` },
-  bangumi: { name: "Bangumi", about: "中文资料", page: (id) => `https://bgm.tv/subject/${id}` },
+export interface CharacterEntry {
+  original: string;
+  translated: string;
+  gender?: string;
+}
+
+export interface CharacterRoster {
+  names: CharacterEntry[];
+  missed: number;
+}
+
+export interface CharacterCatalog {
+  source: Source;
+  work: string;
+}
+
+export type Linked = Pick<Game, "vndb"> & Partial<Pick<Game, "works">>;
+
+export const SOURCES: Record<Source, { name: string; host: string; about: string; page: (id: string) => string }> = {
+  vndb: { name: "VNDB", host: "vndb.org", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}` },
+  nextmoe: { name: "NextMoe", host: "api.nextmoe.dev", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}` },
+  bangumi: { name: "Bangumi", host: "api.bgm.tv", about: "中文资料", page: (id) => `https://bgm.tv/subject/${id}` },
 };
 
 /** The setting that allows each source to be asked without a click. */
@@ -60,8 +78,6 @@ export function automaticSources(
     .sort((a, b) => order.indexOf(a) - order.indexOf(b));
 }
 
-type Linked = Pick<Game, "vndb"> & Partial<Pick<Game, "works">>;
-
 /** What identifies the linked work: VNDB, or another source when VNDB lacks it. */
 export function workKey({ vndb, works = [] }: Linked): { source: Source; id: string } | null {
   if (vndb) return { source: "vndb", id: vndb.id };
@@ -75,6 +91,48 @@ export function workKey({ vndb, works = [] }: Linked): { source: Source; id: str
   );
   const [id] = named;
   return id && named.size === 1 ? { source: "vndb", id } : { source: linked.source, id: linked.id };
+}
+
+/** Verified VNDB visual novel ID (`v<digits>`) when linked directly or unambiguously named by linked works. */
+export function vndbId(game: Linked | null | undefined): string | null {
+  if (!game) return null;
+  const key = workKey(game);
+  return key?.source === "vndb" && /^v[1-9]\d*$/.test(key.id) ? key.id : null;
+}
+
+/** True when `query` searches by title rather than a catalog ID or URL. */
+export function isTitleQuery(source: Source, query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (source === "bangumi") {
+    return !/^(?:bangumi:)?\d+$|^(?:https?:\/\/)?(?:www\.)?(?:bgm\.tv|bangumi\.tv|chii\.in)\//.test(trimmed);
+  }
+  if (source === "nextmoe") {
+    return !/^(?:nextmoe:)?\d+$|^v[1-9]\d*$|^(?:https?:\/\/)?(?:www\.)?kungal\.com\//.test(trimmed);
+  }
+  return !/^v[1-9]\d*$|^(?:https?:\/\/)?(?:www\.)?vndb\.org\//.test(trimmed);
+}
+
+/** Picks the catalog and work identifier to query when importing character names for `targetLang`. */
+export function characterCatalog(
+  game: Linked | null | undefined,
+  targetLang: string,
+  savedOrder?: readonly Source[] | null,
+): CharacterCatalog | undefined {
+  if (!game) return undefined;
+  const vn = vndbId(game);
+  if (targetLang.startsWith("en")) {
+    return vn ? { source: "vndb", work: vn } : undefined;
+  }
+  if (targetLang.startsWith("zh")) {
+    const order = sourceOrder(savedOrder);
+    const linked = [...(game.works ?? [])]
+      .filter((entry) => entry.source === "nextmoe" || entry.source === "bangumi")
+      .sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source))[0];
+    if (linked) return { source: linked.source, work: linked.id };
+    if (vn) return { source: "nextmoe", work: vn };
+  }
+  return undefined;
 }
 
 /** What the library shows of the linked work beside its own title, following `sourceOrder`. */

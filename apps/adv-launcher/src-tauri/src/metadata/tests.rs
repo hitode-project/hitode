@@ -286,9 +286,62 @@ fn public_sources_agree_on_one_work() {
     for work in &found {
         let image = work.image.as_ref().unwrap();
         let host = work.source.image_host();
-        let data = crate::vndb::cover_data(image, host, CoverQuality::High).unwrap();
+        let data = vndb::cover_data(image, host, CoverQuality::High).unwrap();
         assert!(data.starts_with("data:image/"));
     }
     let by_name = Source::Nextmoe.search("Summer Pockets", 1).unwrap();
     assert!(by_name.results.iter().any(|work| work.id == found[0].id));
+}
+
+#[test]
+fn a_failed_character_lookup_keeps_the_names_that_arrived() {
+    let detail = |id: u64| {
+        json!({
+            "name": format!("原{id}"),
+            "infobox": [{"key": "简体中文名", "value": format!("译{id}")}]
+        })
+    };
+    let ids: Vec<u64> = (1..=10).collect();
+    let roster = bangumi::details(&ids, |id| match id {
+        2 => Err("Bangumi unavailable: 500".into()),
+        3 => Ok(None),
+        _ => Ok(Some(detail(id))),
+    })
+    .unwrap();
+    let names: Vec<_> = roster.names.iter().map(|c| c.original.as_str()).collect();
+    assert_eq!(
+        names,
+        ["原1", "原4", "原5", "原6", "原7", "原8", "原9", "原10"]
+    );
+    assert_eq!(roster.missed, 1);
+
+    // A batch with no answer ends the import and leaves the rest missed.
+    let asked = std::sync::atomic::AtomicUsize::new(0);
+    let roster = bangumi::details(&ids, |id| {
+        asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if id > 4 {
+            Err("Bangumi rate limit reached".into())
+        } else {
+            Ok(Some(detail(id)))
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        (roster.names.len(), roster.missed, asked.into_inner()),
+        (4, 6, 8)
+    );
+    assert!(bangumi::details(&ids, |_| Err("offline".into())).is_err());
+    assert_eq!(bangumi::details(&[], |_| unreachable!()).unwrap().missed, 0);
+    assert_eq!(
+        work_ref(Source::Nextmoe, "42").unwrap(),
+        (Source::Nextmoe, "42")
+    );
+    assert_eq!(
+        work_ref(Source::Nextmoe, "v17").unwrap(),
+        (Source::Vndb, "v17")
+    );
+    assert_eq!(
+        work_ref(Source::Bangumi, "bangumi:42").unwrap(),
+        (Source::Bangumi, "42")
+    );
 }

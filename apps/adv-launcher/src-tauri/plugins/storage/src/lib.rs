@@ -69,6 +69,16 @@ impl<R: Runtime> Storage<R> {
             .map_err(|e| e.to_string())
     }
 
+    // Native-only calls. Neither carries a credential back to JavaScript.
+    pub async fn authorize_credential(&self, reason: &str) -> Reply<()> {
+        self.call("authorizeCredential", json!({ "text": reason }))
+            .await
+    }
+
+    pub async fn copy_credential(&self, text: &str) -> Reply<()> {
+        self.call("copyCredential", json!({ "text": text })).await
+    }
+
     pub async fn export_folder(&self, source: &Path, name: &str) -> Reply<Option<ExportedFolder>> {
         self.call("exportFolder", json!({ "source": source, "name": name }))
             .await

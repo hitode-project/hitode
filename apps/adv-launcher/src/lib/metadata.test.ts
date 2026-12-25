@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { Novel, Work } from "./host";
-import { automaticSources, fromNovel, gameIntro, introKey, introductions, pickIntro, plainText, sourceOrder, workFacts, workKey } from "./metadata.ts";
+import { automaticSources, characterCatalog, fromNovel, gameIntro, introKey, introductions, isTitleQuery, pickIntro, plainText, sourceOrder, vndbId, workFacts, workKey } from "./metadata.ts";
 
 const novel = (id: string, description: string | null): Novel => ({
   id, title: "Hoshi no Minato", alttitle: "星の港", aliases: [], released: "2011-03-25", description, developers: [], image: null,
@@ -88,4 +88,35 @@ test("introductions lose their markup and spoilers but keep their paragraphs", (
   assert.equal(plainText("　段落一\n\n　段落二[mask]剧透[/mask]\nhttps://example.org/a").text, "段落一\n\n段落二");
   assert.equal(plainText("He wrote [to nobody]").text, "He wrote [to nobody]");
   assert.equal(plainText("5 \\* 3 <b>x</b><br>y").text, "5 * 3 x\ny");
+});
+
+// spec: HOST-VNDB-1
+test("vndbId and characterCatalog unify catalog selection across languages and priority order", () => {
+  const vn = novel("v17", null);
+  const nextmoe = work("nextmoe", "77", [], { vndb: "v17" });
+  const bangumi = work("bangumi", "42", []);
+  assert.equal(vndbId(null), null);
+  assert.equal(vndbId({ works: [bangumi] }), null);
+  assert.equal(vndbId({ works: [nextmoe] }), "v17");
+  assert.equal(vndbId({ vndb: vn }), "v17");
+
+  // English imports character romanizations from VNDB whenever a verified VNDB ID is known.
+  assert.deepEqual(characterCatalog({ works: [nextmoe] }, "en"), { source: "vndb", work: "v17" });
+  assert.equal(characterCatalog({ works: [bangumi] }, "en"), undefined);
+
+  // Chinese respects sourceOrder across linked NextMoe / Bangumi works and falls back to NextMoe by VNDB ref.
+  assert.deepEqual(characterCatalog({ vndb: vn }, "zh-CN"), { source: "nextmoe", work: "v17" });
+  assert.deepEqual(characterCatalog({ vndb: vn, works: [nextmoe, bangumi] }, "zh-Hans"), { source: "nextmoe", work: "77" });
+  assert.deepEqual(
+    characterCatalog({ vndb: vn, works: [nextmoe, bangumi] }, "zh-Hans", ["bangumi", "nextmoe", "vndb"]),
+    { source: "bangumi", work: "42" },
+  );
+  assert.deepEqual(characterCatalog({ works: [bangumi] }, "zh-TW"), { source: "bangumi", work: "42" });
+  assert.equal(characterCatalog({ vndb: vn }, "ja"), undefined);
+
+  assert.equal(isTitleQuery("bangumi", "星の港"), true);
+  assert.equal(isTitleQuery("bangumi", "42"), false);
+  assert.equal(isTitleQuery("bangumi", "https://bgm.tv/subject/42"), false);
+  assert.equal(isTitleQuery("vndb", "v17"), false);
+  assert.equal(isTitleQuery("vndb", "Ever17"), true);
 });

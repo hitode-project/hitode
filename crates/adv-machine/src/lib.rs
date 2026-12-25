@@ -2300,6 +2300,34 @@ impl Dispatch<'_> {
 }
 
 impl TrapHandler for Dispatch<'_> {
+    fn on_probe(&mut self, cpu: &mut dyn Guest, id: u32) -> TrapAction {
+        let Some(callback) = self.ext.try_get::<probes::Callback>().map(|c| c.0) else {
+            return TrapAction::Continue;
+        };
+        let frame = self.sys.completed_frames;
+        let origin = Origin {
+            esp: cpu.reg(Reg::Esp),
+            ret_eip: cpu.reg(Reg::Eip),
+            thunk: thunk::EXCEPTION_DISPATCH,
+            trace_args: None,
+            interrupted: true,
+        };
+        let Some(out) = callback(
+            &mut Env {
+                context: self.sys.current,
+                cpu,
+                sys: self.sys,
+                ext: self.ext,
+                thunk: origin.thunk,
+            },
+            id,
+        ) else {
+            return TrapAction::Continue;
+        };
+        let applied = apply(cpu, self.sys, self.ext, out, origin, self.defer_work);
+        self.action(cpu, applied, frame)
+    }
+
     fn probe_sink(&self) -> Option<adv_cpu::probe::Sink> {
         text_records::probe_sink(self.sys, self.ext)
     }
@@ -2520,6 +2548,9 @@ pub struct Machine<B: Backend> {
     pub cpu: B,
     pub sys: Sys,
     pub ext: Ext,
+    /// One supervisor request at the next guest execution boundary. A guest
+    /// callback resumes the interrupted architecture through a checkpoint.
+    pub before_run: Option<outcome::DeferredContinuation>,
     regs: Vec<Option<B::Context>>,
     blank: B::Context,
     /// Context whose registers are currently in the CPU.
@@ -2657,6 +2688,7 @@ impl<B: Backend> Machine<B> {
             cpu,
             sys,
             ext: Ext::default(),
+            before_run: None,
             regs: Vec::new(),
             blank,
             loaded: None,
@@ -3508,6 +3540,35 @@ impl<B: Backend> Machine<B> {
                     ext: &mut self.ext,
                     thunk: 0,
                 });
+            }
+            if let Some(request) = self.before_run.take() {
+                let origin = Origin {
+                    esp: self.cpu.reg(Reg::Esp),
+                    ret_eip: self.cpu.reg(Reg::Eip),
+                    thunk: thunk::EXCEPTION_DISPATCH,
+                    trace_args: None,
+                    interrupted: true,
+                };
+                let out = request(&mut Env {
+                    context: id,
+                    cpu: &mut self.cpu,
+                    sys: &mut self.sys,
+                    ext: &mut self.ext,
+                    thunk: origin.thunk,
+                });
+                if let Err(parked) = apply(
+                    &mut self.cpu,
+                    &mut self.sys,
+                    &mut self.ext,
+                    out,
+                    origin,
+                    latency_mode,
+                ) {
+                    if let Some(result) = self.park(parked) {
+                        return SliceResult::Complete(result);
+                    }
+                    continue;
+                }
             }
             let run_started = Instant::now();
             let hook_before = self.sys.stats.total.hook_ns;

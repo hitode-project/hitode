@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.os.Build
 import android.util.SparseArray
 import android.util.SparseIntArray
+import android.view.ActionMode
 import android.view.MotionEvent
 import android.view.RoundedCorner
 import android.view.SurfaceHolder
@@ -54,6 +55,15 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
     private data class EdgeTouch(val x: Float, val y: Float, var moved: Boolean = false)
 
     private val surfaceView = SurfaceView(activity)
+    internal val subtitleMenu = SubtitleMenu(activity::nativeSubtitleMenu)
+
+    override fun startActionModeForChild(child: View, callback: ActionMode.Callback, type: Int): ActionMode? {
+        val wrapped = if (child === webView && type == ActionMode.TYPE_FLOATING) {
+            subtitleMenu.wrap(callback)
+        } else callback
+        return super.startActionModeForChild(child, wrapped, type)
+    }
+
     private val cursor = Cursor(activity)
     private val pointerTargets = SparseIntArray()
     private val edgeTouches = SparseArray<EdgeTouch>()

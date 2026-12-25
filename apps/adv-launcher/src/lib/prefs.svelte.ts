@@ -18,6 +18,39 @@ export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
 export type TouchMode = "direct" | "trackpad";
 
+export interface SubtitleStyle {
+  translationOnly: boolean;
+  align?: "left" | "center";
+  selectLocked?: boolean;
+  position: { x: number; y: number } | null;
+  locked: boolean;
+  scale: number;
+  width: number;
+  lines: number;
+  background: string;
+  transparency: number;
+  colorBy: "language" | "source";
+  original: string;
+  language: Record<string, string>;
+  source: Record<string, string>;
+}
+
+export const defaultSubtitleStyle: SubtitleStyle = {
+  // The game already shows the original in its own text box.
+  translationOnly: true,
+  position: null,
+  locked: false,
+  scale: 100,
+  width: 90,
+  lines: 3,
+  background: "#111824",
+  transparency: 24,
+  colorBy: "language",
+  original: "#ffffff",
+  language: { zh: "#ffe29a", en: "#99deff" },
+  source: { "1": "#9cf1cc" },
+};
+
 export interface Prefs {
   skin: SkinId;
   backdrop: Backdrop;
@@ -40,6 +73,7 @@ export interface Prefs {
   showFps: boolean;
   tuning: Tuning;
   system: GuestSystem;
+  subtitleStyle: SubtitleStyle;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   /** Ask these sources about linked works, and by name when VNDB lists nothing. */
@@ -108,6 +142,7 @@ const defaults: Prefs = {
   showFps: false,
   tuning: {},
   system: {},
+  subtitleStyle: structuredClone(defaultSubtitleStyle),
   fetchVndb: false,
   fetchNextmoe: false,
   fetchBangumi: false,
@@ -149,7 +184,7 @@ function load(): Prefs {
         saved.cardText = saved.showCardTitles === false ? "hidden" : defaults.cardText;
       }
       delete saved.showCardTitles;
-      const values = { ...defaults, ...saved };
+      const values = { ...defaults, ...saved, subtitleStyle: { ...defaultSubtitleStyle, ...saved.subtitleStyle } };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7", "fdat-denoise", "fdat-detail"].includes(values.coverFilter)) {
         values.coverFilter = defaults.coverFilter;
@@ -178,6 +213,17 @@ function load(): Prefs {
 export const debugging = $state({ enabled: false, damage: false });
 export const prefs = $state<Prefs>(load());
 
+export function translationColor(language: string, profile: string): string {
+  const style = prefs.subtitleStyle;
+  return style.colorBy === "source"
+    ? style.source[profile] ?? style.source["1"] ?? defaultSubtitleStyle.source["1"]!
+    : style.language[language] ?? defaultSubtitleStyle.language.zh!;
+}
+
+export function subtitleBackground(): string {
+  const { background, transparency } = prefs.subtitleStyle;
+  return background + Math.round((100 - transparency) * 255 / 100).toString(16).padStart(2, "0");
+}
 export const appearance = {
   get skin() { return resolveSkin(prefs.skin); },
   get gallery() { return this.skin.layout === "immersive" || this.skin.layout === "collage"; },

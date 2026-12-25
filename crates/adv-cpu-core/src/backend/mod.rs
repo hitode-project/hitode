@@ -583,6 +583,11 @@ pub trait TrapHandler {
         crate::body::Services::default()
     }
 
+    /// A probe which needs a guest callback before its input is consumed.
+    fn on_probe(&mut self, _cpu: &mut dyn Guest, _id: u32) -> TrapAction {
+        TrapAction::Continue
+    }
+
     /// Where probe hits go for this run (EXEC-PROBE-1).
     fn probe_sink(&self) -> Option<crate::probe::Sink> {
         None

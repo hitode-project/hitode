@@ -1,4 +1,5 @@
 import { call, inTauri, onHostEvent } from "./bridge";
+import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 import {
@@ -121,6 +122,7 @@ export type CloudStatusView = {
   hasPassword: boolean;
   hasSecretKey: boolean;
   hasPassphrase: boolean;
+  plaintextCredentials?: boolean;
   knownRepoId: string | null;
   lastSyncedAt: number | null;
 };
@@ -242,6 +244,7 @@ export type SetSyncOutcome =
   | { action: "skipped"; syncSetId: string; reason: string };
 
 export type GameSyncReport = {
+  subtitles?: SharedSubtitles[];
   gameId: string;
   workKey: string | null;
   outcomes: SetSyncOutcome[];
@@ -324,6 +327,7 @@ let mockStatus: LanStatusView = {
 };
 
 let mockWorkKeyOverrides: Record<string, string> = {};
+const previewWorkKey = (gameId: string) => mockWorkKeyOverrides[gameId] ?? "preview:" + gameId;
 let mockSyncCount = 0;
 let mockCloudStatus: CloudStatusView = {
   enabled: false,
@@ -524,7 +528,7 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
           : "none";
     return {
       gameId,
-      workKey: override ?? `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
+      workKey: previewWorkKey(gameId),
       workKeyOverride: override,
       lanEnabled: mockStatus.enabled,
       pairedPeerCount: mockStatus.peers.length,
@@ -576,7 +580,7 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
     const peer = mockStatus.peers[0];
     if (!peer || !mockStatus.enabled) {
       return {
-        report: { gameId, workKey: `vndb:v17`, outcomes: [], headPublished: false },
+        report: { gameId, workKey: previewWorkKey(gameId), outcomes: [], headPublished: false },
         syncedPeers: [],
         unreachablePeers: [],
         appliedFromInbox: false,
@@ -588,13 +592,13 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
       return {
         report: {
           gameId,
-          workKey: "vndb:v17",
+          workKey: previewWorkKey(gameId),
           headPublished: false,
           outcomes: [
             {
               action: "conflict",
               kind: "localVsRemote",
-              workKey: "vndb:v17",
+              workKey: previewWorkKey(gameId),
               gameId,
               localSetId: "set_default",
               syncSetId: "default",
@@ -625,7 +629,7 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
     return {
       report: {
         gameId,
-        workKey: "vndb:v17",
+        workKey: previewWorkKey(gameId),
         headPublished: true,
         outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_local_1" }],
       },
@@ -634,12 +638,15 @@ export async function syncGameLan(gameId: string, quick = false): Promise<LanSyn
       appliedFromInbox: false,
     };
   }
-  return call<LanSyncSummary>("save_sync_game_lan", { gameId, quick }, {
+  await prepareSubtitleSync();
+  const summary = await call<LanSyncSummary>("save_sync_game_lan", { gameId, quick }, {
     report: { gameId, workKey: null, outcomes: [], headPublished: false },
     syncedPeers: [],
     unreachablePeers: [],
     appliedFromInbox: false,
   });
+  mergeSubtitleSync(gameId, summary.report.subtitles);
+  return summary;
 }
 
 export async function resolveSyncConflict(
@@ -895,17 +902,20 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
     mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
     return {
       gameId,
-      workKey: `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
+      workKey: previewWorkKey(gameId),
       headPublished: true,
       outcomes: [{ action: "upToDate", syncSetId: "default", revId: "rev_cloud_1" }],
     };
   }
-  return call<GameSyncReport>("save_sync_game_cloud", { gameId, quick }, {
+  await prepareSubtitleSync();
+  const report = await call<GameSyncReport>("save_sync_game_cloud", { gameId, quick }, {
     gameId,
     workKey: null,
     outcomes: [],
     headPublished: false,
   });
+  mergeSubtitleSync(gameId, report.subtitles);
+  return report;
 }
 
 export async function probeCloudHealth(): Promise<CloudProbeView> {

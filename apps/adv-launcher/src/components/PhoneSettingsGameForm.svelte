@@ -2,6 +2,7 @@
   import FontOptions from "./FontOptions.svelte";
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
+  import GameSubtitles from "./GameSubtitles.svelte";
   import GameLaunchOptions from "./GameLaunchOptions.svelte";
   import { revealC } from "../lib/reveal";
   import { t } from "../lib/i18n.svelte";
@@ -131,6 +132,8 @@
       {/if}
       {#if floating}<GamePlaces {game} />{/if}
     </section>
+
+    {#if !game.setup}<GameSubtitles {form} />{/if}
 
     <section class="sec" aria-labelledby="pg-view">
       <h2 id="pg-view">{t("画面")}</h2>

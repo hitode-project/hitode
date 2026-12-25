@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { explainMetadata } from "../lib/metadata-link.svelte";
   import { onMount, untrack } from "svelte";
   import {
     changeCover,
@@ -418,7 +419,7 @@
       page++;
       if (!choice && choices[0]) pick(choices[0]);
     } catch (e) {
-      loadError = String(e);
+      loadError = explainMetadata(e);
     } finally {
       loading = false;
     }
@@ -477,7 +478,7 @@
       }
       onclose();
     } catch (e) {
-      error = String(e);
+      error = explainMetadata(e);
     } finally {
       saving = false;
     }

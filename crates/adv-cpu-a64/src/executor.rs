@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use adv_cpu_core::instruction_trace::Trace;
 use adv_cpu_core::interpreter::{Execution, Interpreter, Step};
-use adv_cpu_core::probe::Attempt;
+use adv_cpu_core::probe::{Attempt, Timing};
 use adv_cpu_core::tier_verify::VerifyStats;
 #[cfg(native)]
 use adv_cpu_core::tier_verify::{self, Check, Verifier};
@@ -216,6 +216,9 @@ impl Executor {
         #[cfg(native)]
         if self.native.is_some() {
             probes.retain(|probe| {
+                if matches!(probe.timing, Timing::Entry | Timing::Callback) {
+                    return true;
+                }
                 let reason = untranslatable(probe);
                 refused.extend(reason.map(|reason| Refusal::new(probe, reason)));
                 reason.is_none()
@@ -788,6 +791,26 @@ impl Executor {
                     }
                 }
             }
+            let entry = if self.interpreter.probes().is_empty() {
+                None
+            } else {
+                self.interpreter.probes().get(self.state.eip)
+            };
+            if let Some(probe) = entry
+                && probe.timing == Timing::Callback
+                && self.probe_sink.is_some()
+                && !self.interpreter.probes().attempting(self.state.eip)
+                && self.state.probe.is_none()
+                && self.memory.matches(probe.pc, &probe.bytes)
+                && let Some(handler) = bridge.handler.as_mut()
+            {
+                if handler.probe_callback(&mut self.state, &mut self.memory, probe.id)? {
+                    return Ok(RunOutcome::Parked);
+                }
+                if self.state.eip != probe.pc {
+                    continue;
+                }
+            }
             // Interpreted runs reach the owner's target too (A64-CTL-14).
             if let Some(handler) = bridge.handler.as_ref()
                 && let Some((target, original)) = handler
@@ -806,6 +829,15 @@ impl Executor {
                             .is_ok_and(|bytes| bytes.as_ref() == original.as_ref())
                     })
             {
+                // The intact redirect consumes the entry. Its inputs are
+                // final before the thunk sees the call.
+                if entry.is_some_and(|p| matches!(p.timing, Timing::Entry | Timing::Callback)) {
+                    let probes = self.interpreter.probes_mut();
+                    let sink = self.probe_sink.as_ref();
+                    if probes.begin(&mut self.state, &self.memory, sink) {
+                        probes.end(Attempt::Committed, &self.state, &self.memory, sink);
+                    }
+                }
                 self.state.eip = target;
                 continue;
             }
@@ -825,9 +857,12 @@ impl Executor {
             // The interpreter runs a probed instruction alone, so it is seen
             // to commit (EXEC-PROBE-1); translated code publishes its own.
             let mut pc = self.state.eip;
-            let mut probed = self.interpreter.probes().at(pc);
+            let mut probed = entry.is_some();
             let mut repeating = false;
-            let (execution, last_units) = if observed.is_some() {
+            // A guest callback has already returned to the owner. Complete
+            // its instruction precisely, even at an indirect call or return.
+            let owner = entry.is_some_and(|p| matches!(p.timing, Timing::Entry | Timing::Callback));
+            let (execution, last_units) = if observed.is_some() || owner {
                 let execution = if probed {
                     self.run_probed(1, &mut repeating)
                 } else {

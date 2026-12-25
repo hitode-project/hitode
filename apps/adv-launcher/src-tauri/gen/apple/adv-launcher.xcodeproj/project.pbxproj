@@ -22,6 +22,7 @@
 		7DA03F78CFF9D2C74F250893 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9388E2F289C8FCE1C91E1E86 /* Security.framework */; };
 		865BC026220F8EB73D2EA22D /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C3F1B56F26FB843DBEE62519 /* WebKit.framework */; };
 		97D59D793A3208B3D0DE9EB2 /* HitodeJIT.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 1BFDFEDE649BC4961C673A5E /* HitodeJIT.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		9B08D1626087CE359214AF6D /* InfoPlist.strings in Resources */ = {isa = PBXBuildFile; fileRef = 4BBD5BA3E274759048839220 /* InfoPlist.strings */; };
 		9FE26467E6FCB0A0FF02F821 /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = E71478F73955A71D4A28BECC /* main.mm */; };
 		B26B68E99F45BBF2E2EBFB96 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7F5BC548F208BE877054B4C6 /* UIKit.framework */; };
 		C3842419137855D88060F947 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6FB5FE4147259664F31E1061 /* AudioToolbox.framework */; };
@@ -64,7 +65,7 @@
 		36B525EE0578D940A58F42BD /* jit_ios.rs */ = {isa = PBXFileReference; path = jit_ios.rs; sourceTree = "<group>"; };
 		38DE7715B57EE448A55AFCBF /* library.rs */ = {isa = PBXFileReference; path = library.rs; sourceTree = "<group>"; };
 		4CD70B452A588C305FB52B34 /* overlay.rs */ = {isa = PBXFileReference; path = overlay.rs; sourceTree = "<group>"; };
-		536F92517564997B3B60F460 /* vndb.rs */ = {isa = PBXFileReference; path = vndb.rs; sourceTree = "<group>"; };
+		536F92517564997B3B60F460 /* metadata.rs */ = {isa = PBXFileReference; path = metadata.rs; sourceTree = "<group>"; };
 		54A678ED2B20ABBA4A0C78B7 /* lib.rs */ = {isa = PBXFileReference; path = lib.rs; sourceTree = "<group>"; };
 		57009CBD3E73D253F7DFCEC0 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		C0DEA1A1C0DEA1A1C0DEA106 /* CoreHaptics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreHaptics.framework; path = System/Library/Frameworks/CoreHaptics.framework; sourceTree = SDKROOT; };
@@ -97,6 +98,9 @@
 		C0307C1519F8FCB1114C6AD7 /* android.rs */ = {isa = PBXFileReference; path = android.rs; sourceTree = "<group>"; };
 		C3F1B56F26FB843DBEE62519 /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		E4E8ED01A3E2DB0D7C08F0CE /* menu.rs */ = {isa = PBXFileReference; path = menu.rs; sourceTree = "<group>"; };
+		34C44BDC83DC7DA96970A6B5 /* ja */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = ja; path = ja.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		513BB731A973718D36C0AFA2 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/InfoPlist.strings; sourceTree = "<group>"; };
+		EDE27293E583210F69EAC2A2 /* zh-Hans */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "zh-Hans"; path = "zh-Hans.lproj/InfoPlist.strings"; sourceTree = "<group>"; };
 		E71478F73955A71D4A28BECC /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
 		E988FB12330DB0B983F6248A /* saves.rs */ = {isa = PBXFileReference; path = saves.rs; sourceTree = "<group>"; };
 		F22BC2D6ED80A024DBAC2AFD /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
@@ -204,7 +208,7 @@
 				0CEE074886D854A127901F7E /* report.rs */,
 				E988FB12330DB0B983F6248A /* saves.rs */,
 				8A17A68163B6511E250CCFD5 /* settings.rs */,
-				536F92517564997B3B60F460 /* vndb.rs */,
+				536F92517564997B3B60F460 /* metadata.rs */,
 			);
 			name = src;
 			path = ../../src;
@@ -241,6 +245,7 @@
 			children = (
 				850A4B047966922FAB1553B6 /* adv-launcher_iOS.entitlements */,
 				F5A6E75F866FD4F1B094B13E /* Info.plist */,
+				4BBD5BA3E274759048839220 /* InfoPlist.strings */,
 			);
 			path = "adv-launcher_iOS";
 			sourceTree = "<group>";
@@ -322,6 +327,8 @@
 			knownRegions = (
 				Base,
 				en,
+				ja,
+				"zh-Hans",
 			);
 			mainGroup = E95E4B3272C0D61EA6F2EEDC;
 			minimizedProjectReferenceProxies = 1;
@@ -342,6 +349,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				4B59D89322B3EB4EC3032D6E /* Assets.xcassets in Resources */,
+				9B08D1626087CE359214AF6D /* InfoPlist.strings in Resources */,
 				D8BB09A53954B449E8BAE400 /* LaunchScreen.storyboard in Resources */,
 				019FAFEB2AFD2B109E57E2D8 /* assets in Resources */,
 			);
@@ -419,6 +427,19 @@
 			targetProxy = 55586B6438697B332CE8A397 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
+
+/* Begin PBXVariantGroup section */
+		4BBD5BA3E274759048839220 /* InfoPlist.strings */ = {
+			isa = PBXVariantGroup;
+			children = (
+				513BB731A973718D36C0AFA2 /* en */,
+				34C44BDC83DC7DA96970A6B5 /* ja */,
+				EDE27293E583210F69EAC2A2 /* zh-Hans */,
+			);
+			name = InfoPlist.strings;
+			sourceTree = "<group>";
+		};
+/* End PBXVariantGroup section */
 
 /* Begin XCBuildConfiguration section */
 		1323FF772CDE2CB3ECEF44ED /* debug */ = {

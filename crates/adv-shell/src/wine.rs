@@ -23,7 +23,7 @@ use super::{
 };
 
 /// How long the guest runs between looks at the host's events.
-const SLICE: Duration = Duration::from_millis(20);
+pub(super) const SLICE: Duration = Duration::from_millis(20);
 /// How long a closed window waits for the guest to exit by itself.
 const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// How often a headless run presses one dialog's default button.
@@ -1284,6 +1284,7 @@ fn drive(
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     let mut recorder = Recorder::open(options.record_input.as_deref(), started)
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
+    let mut subtitles = super::subtitles::Subtitles::default();
     let mut text_log = super::text_log::TextLog::open(options.text_log.as_deref())
         .map_err(|e| RunError::from_message(e, started.elapsed()))?;
     if text_log.is_some() {
@@ -1471,6 +1472,16 @@ fn drive(
                         });
                     }
 
+                    window::Event::Subtitles(sink) => {
+                        subtitles.subscribe(&mut session, sink, options.codepage.unwrap_or(932));
+                    }
+                    window::Event::TextHook(code, reply) => {
+                        let _ = reply.send(subtitles.set_hook(
+                            &mut session,
+                            &code,
+                            options.codepage.unwrap_or(932),
+                        ));
+                    }
                     window::Event::Volume(percent) => {
                         metrics.audio.set_volume(percent);
                     }
@@ -1671,7 +1682,7 @@ fn drive(
             if let Some(wait) = sequencer.next_wait(now) {
                 slice = slice.min(wait);
             }
-            let deadline = now + slice;
+            let deadline = subtitles.deadline(now + slice);
             let stop =
                 if metrics.gate.pending() || options.frames.is_some() || sequencer.has_pending() {
                     session.run_ui(deadline)
@@ -1711,6 +1722,7 @@ fn drive(
                 }
                 Stop::Failed(error) => return Err(error),
             }
+            subtitles.update(&mut session, serial, keys);
             if text_log.is_some() {
                 super::text_log::TextLog::write(
                     &mut text_log,

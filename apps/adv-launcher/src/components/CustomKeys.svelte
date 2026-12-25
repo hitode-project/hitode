@@ -14,6 +14,8 @@
     IDLE_DPAD,
     itemCenter,
     KEY_CATALOG,
+    SUBTITLE_BINDINGS,
+    type SubtitleAction,
     mouseButtonOf,
     pointToNormalized,
     safeBounds,
@@ -44,11 +46,12 @@
     editing: boolean;
     latchCtrl: boolean;
     onmenu: () => void;
+    onsubtitle?: (action: SubtitleAction) => void;
     onkeyboard: () => void;
     ondone: () => void;
   }
 
-  let { gameId, profile, layout, editing, latchCtrl, onmenu, onkeyboard, ondone }: Props = $props();
+  let { gameId, profile, layout, editing, latchCtrl, onmenu, onsubtitle, onkeyboard, ondone }: Props = $props();
 
   const android = $derived(device.platform === "android");
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 844);
@@ -268,6 +271,12 @@
         const next = !tempCollapsed;
         if (next) releaseAllActive();
         tempCollapsed = next;
+      } else {
+        const action = SUBTITLE_BINDINGS.find(key => key.sys === b.sys);
+        if (action) {
+          releaseAllActive();
+          onsubtitle?.(action.sys);
+        }
       }
       return;
     }
@@ -668,6 +677,8 @@
     <Icon name={tempCollapsed && !editing ? "eye-off" : "eye"} size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else if item.binding.kind === "sys" && item.binding.sys === "menu"}
     <Icon name="menu" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
+  {:else if item.binding.kind === "sys" && item.binding.sys.startsWith("subtitle-")}
+    <Icon name={item.binding.sys === "subtitle-hide" ? "eye" : item.binding.sys === "subtitle-history" ? "clock" : "translate"} size={18} />
   {:else if item.binding.kind === "sys" && item.binding.sys === "kbd"}
     <Icon name="keyboard" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else}

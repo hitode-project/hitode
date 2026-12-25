@@ -11,6 +11,6 @@
 		<string>_hitode-sync._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Discover and sync game saves with your other devices on the local network.</string>
+	<string>Use the local network to sync game saves and connect to translation services you configure.</string>
 </dict>
 </plist>

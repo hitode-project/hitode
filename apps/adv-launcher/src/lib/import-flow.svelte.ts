@@ -15,7 +15,7 @@ import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type ScanFound } from "./host";
 import { library } from "./library.svelte";
 import type { Candidate } from "./metadata";
-import { enrichAllowed, linkWork } from "./metadata-link";
+import { enrichAllowed, explainMetadata, linkWork } from "./metadata-link.svelte";
 import { nav } from "./nav.svelte";
 import { network } from "./network.svelte";
 import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
@@ -470,7 +470,7 @@ export class ImportPick {
         try {
           custom = await prepareCover(vn, this.cover);
         } catch (error) {
-          this.linkError = String(error);
+          this.linkError = explainMetadata(error);
           return;
         }
       }
@@ -488,7 +488,7 @@ export class ImportPick {
             if (linked) library.put(linked);
             enrichAllowed(added.id);
           } catch (error) {
-            this.linkError = String(error);
+            this.linkError = explainMetadata(error);
           }
         }
       } else {

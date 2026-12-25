@@ -143,6 +143,7 @@ pub(crate) fn finished(
     exit_code: Option<i32>,
     activity_lease: Option<crate::game_storage::Lease>,
 ) {
+    window.state::<crate::translation::Translations>().stop();
     let elapsed = started.elapsed();
     let played = match SCRIPT.lock().unwrap().take() {
         Some(script) => script.shown.map(|at| at.elapsed()),
@@ -520,6 +521,59 @@ impl Playback {
         options.font_smoothing = self.smoothing;
         Ok(options)
     }
+}
+
+/// Original readings stay in this game window. The presentation boundary
+/// carries no guest addresses, buffers, or references to the running game.
+pub(crate) fn subtitle_sink(window: WebviewWindow, subscription: u32) -> adv_shell::SubtitleSink {
+    #[derive(Clone, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reading {
+        source: String,
+        signature: String,
+        hook: bool,
+        manual: bool,
+        text: String,
+        settle_ms: u64,
+    }
+    #[derive(Clone, Serialize)]
+    struct Batch {
+        readings: Vec<Reading>,
+        skipping: bool,
+    }
+    let event = format!("game-subtitle-{subscription}");
+    Box::new(move |lines, skipping| {
+        let readings: Vec<_> = lines
+            .into_iter()
+            .map(|line| Reading {
+                signature: format!("{:016x}", line.signature),
+                source: if line.source == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        "{} {}",
+                        line.engine.as_deref().unwrap_or("GDI"),
+                        line.source
+                    )
+                },
+                hook: line.engine.is_some(),
+                manual: line.engine.as_deref() == Some("H-Code"),
+                text: line.text,
+                settle_ms: line.settle_delay.as_millis() as u64,
+            })
+            .collect();
+        let _ = window.emit_to(window.label(), &event, Batch { readings, skipping });
+    })
+}
+
+pub(crate) async fn hook_changed(
+    result: std::sync::mpsc::Receiver<Result<(), String>>,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        result.recv().map_err(|_| "The game stopped".to_string())?
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Waits off the UI thread until the game's thread has changed the disc.

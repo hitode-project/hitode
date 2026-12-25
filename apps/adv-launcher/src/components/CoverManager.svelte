@@ -9,7 +9,7 @@
   import { batchTargets, coverQuery } from "../lib/cover-crop";
   import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
   import { workKey } from "../lib/metadata";
-  import { fillFromNextmoe, lacksNextmoe } from "../lib/metadata-link";
+  import { fillFromNextmoe, explainMetadata, lacksNextmoe } from "../lib/metadata-link.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
@@ -71,7 +71,7 @@
       if (remove) await gameStorage.cleanUnusedCovers();
       else await Promise.all([gameStorage.measureUnusedCovers(), gameStorage.refreshSummary()]);
     } catch (e) {
-      error = String(e);
+      error = explainMetadata(e);
     } finally {
       cleaning = false;
     }
@@ -86,7 +86,7 @@
     try {
       filled = await fillFromNextmoe();
     } catch (e) {
-      error = String(e);
+      error = explainMetadata(e);
     } finally {
       running = false;
     }
@@ -111,10 +111,10 @@
           outcomes[game.id] = { state: "review", candidates };
         }
       } catch (e) {
-        outcomes[game.id] = { state: "failed", error: String(e) };
+        outcomes[game.id] = { state: "failed", error: explainMetadata(e) };
         if (String(e).includes("rate limit")) {
           stopping = true;
-          error = String(e);
+          error = explainMetadata(e);
           break;
         }
       }

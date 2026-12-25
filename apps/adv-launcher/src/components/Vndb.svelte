@@ -14,7 +14,8 @@
   import { prefs } from "../lib/prefs.svelte";
   import type { LibraryGame } from "../lib/host";
   import { SOURCES, fromNovel, introductions, plainText, workKey, type Candidate, type Source } from "../lib/metadata";
-  import { enrich, enrichAllowed, linkWork, refreshPreview, searchWorks, unlink } from "../lib/metadata-link";
+  import { WorkSearch, enrich, enrichAllowed, explainMetadata, linkWork, refreshPreview, unlink } from "../lib/metadata-link.svelte";
+  import AdultGap from "./AdultGap.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import type { Game } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
@@ -30,19 +31,19 @@
 
   const key = $derived(workKey(game));
   const works = $derived(game.works ?? []);
-  let source = $state<Source>(untrack(() => (candidates ? "vndb" : workKey(game)?.source ?? "vndb")));
   let note = $state("");
   let query = $state(untrack(() => game.vndb?.title || game.title));
   let title = $state(untrack(() => game.title));
   let selected = $state.raw<Candidate | null>(untrack(() => (game.vndb ? fromNovel(game.vndb) : null)));
-  let results = $state.raw<Candidate[]>((candidates?.results ?? []).map(fromNovel));
-  let more = $state(candidates?.more ?? false);
-  let page = $state(candidates ? 1 : 0);
-  let searched = $state(!!candidates);
-  let activeQuery = untrack(() => query);
-  let busy = $state(false);
+  const lookup = new WorkSearch(
+    untrack(() => (candidates ? "vndb" : workKey(game)?.source ?? "vndb")),
+    candidates ? { results: candidates.results.map(fromNovel), more: candidates.more } : undefined,
+    untrack(() => query),
+  );
   let saving = $state(false);
-  let error = $state("");
+  let saveError = $state("");
+  const busy = $derived(lookup.busy || saving);
+  const error = $derived(saveError || lookup.error);
 
   /** A search first lists its best few; after a pick only the choice stays. */
   const FIRST = 5;
@@ -50,10 +51,10 @@
   let collapsed = $state(false);
   const shown = $derived(
     collapsed && selected
-      ? results.filter((vn) => vn.id === selected!.id)
+      ? lookup.results.filter((vn) => vn.id === selected!.id)
       : expanded
-        ? results
-        : results.slice(0, FIRST),
+        ? lookup.results
+        : lookup.results.slice(0, FIRST),
   );
 
   function dismiss() {
@@ -65,52 +66,32 @@
 
   async function search(next = false) {
     if (!query.trim() || busy) return;
-    busy = true;
-    error = "";
+    saveError = "";
     note = "";
-    const text = next ? activeQuery : query.trim();
-    const number = next ? page + 1 : 1;
     collapsed = false;
     if (!next) {
-      results = [];
       selected = null;
       draft = undefined;
-      more = false;
-      searched = false;
       expanded = false;
     }
-    try {
-      const found = await searchWorks(source, text, number);
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-      if (!next) selected = found.results.length === 1 ? found.results[0]! : null;
-    } catch (e) {
-      error = String(e);
-    } finally {
-      busy = false;
-      saving = false;
-    }
+    const found = await lookup.search(query, next);
+    if (found && !next) selected = found.results.length === 1 ? found.results[0]! : null;
   }
 
   /** Another source starts a new search, which only a click sends. */
   function pickSource(next: Source) {
-    if (busy || next === source) return;
-    source = next;
-    results = [];
+    if (busy || next === lookup.source) return;
+    lookup.select(next);
     selected = null;
     draft = undefined;
-    more = searched = expanded = collapsed = false;
-    error = note = "";
+    expanded = collapsed = false;
+    saveError = note = "";
   }
 
   async function save() {
     if (!selected || busy || !title.trim()) return;
-    busy = true;
     saving = true;
-    error = "";
+    saveError = "";
     try {
       const novel = selected.novel;
       if (!novel) {
@@ -149,24 +130,21 @@
       onapplied?.();
       onclose();
     } catch (e) {
-      error = String(e);
+      saveError = explainMetadata(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
 
   /** Runs a change to the present link; the dialog stays open to show it. */
   async function change(apply: () => Promise<void>) {
-    busy = true;
     saving = true;
-    error = note = "";
+    saveError = note = "";
     try {
       await apply();
     } catch (e) {
-      error = String(e);
+      saveError = explainMetadata(e);
     } finally {
-      busy = false;
       saving = false;
     }
   }
@@ -197,16 +175,16 @@
     </header>
 
     <div class="body scroll">
-      <SettingsSeg label={t("资料来源")} variant="sheet" value={source} onpick={pickSource}
+      <SettingsSeg label={t("资料来源")} variant="sheet" value={lookup.source} onpick={pickSource}
         options={(["vndb", "nextmoe", "bangumi"] as const).map((value) => ({ value, label: SOURCES[value].name }))} />
       <form class="search-form" onsubmit={(e) => { e.preventDefault(); void search(); }}>
         <label class="field search-field">
           <Icon name="search" size={15} stroke={1.5} />
-          <span class="sr">{t("名称或 {0} 链接", SOURCES[source].name)}</span>
+          <span class="sr">{lookup.placeholder}</span>
           <input
             bind:this={searchInput}
             lang="ja"
-            placeholder={t("名称或 {0} 链接", SOURCES[source].name)}
+            placeholder={lookup.placeholder}
             bind:value={query}
             maxlength="200"
             disabled={busy}
@@ -305,24 +283,27 @@
         </div>
       {/if}
 
-      {#if searched && results.length === 0}
+      {#if lookup.searched && lookup.results.length === 0}
         <p class="empty-note">{t("没有找到作品")}</p>
       {/if}
+      {#if !collapsed}
+        <AdultGap {lookup} onswitch={() => { pickSource("vndb"); void search(); }} />
+      {/if}
 
-      {#if (collapsed && selected) || (!expanded && results.length > FIRST) || more}
+      {#if (collapsed && selected) || (!expanded && lookup.results.length > FIRST) || lookup.more}
         <div class="list-acts">
           {#if collapsed && selected}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => (collapsed = false)}>{t("更换作品")}</button>
-          {:else if !expanded && results.length > FIRST}
-            <button type="button" class="quiet sm" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", results.length)}</button>
-          {:else if more}
+          {:else if !expanded && lookup.results.length > FIRST}
+            <button type="button" class="quiet sm" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", lookup.results.length)}</button>
+          {:else if lookup.more}
             <button type="button" class="quiet sm" disabled={busy} onclick={() => search(true)}>{t("加载更多")}</button>
           {/if}
         </div>
       {/if}
 
       {#if selected}
-        {@const text = game.vndb?.id === selected.id && !searched ? introductions(game, locale(), prefs.sourceOrder)[0] : plainText(selected.intros.find((intro) => intro.lang.startsWith(locale()))?.text ?? selected.intros[0]?.text ?? "")}
+        {@const text = game.vndb?.id === selected.id && !lookup.searched ? introductions(game, locale(), prefs.sourceOrder)[0] : plainText(selected.intros.find((intro) => intro.lang.startsWith(locale()))?.text ?? selected.intros[0]?.text ?? "")}
         <section class="detail">
           {#if draft}
             <div class="preview" style:--ratio={draft.ratio}>

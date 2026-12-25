@@ -4,7 +4,7 @@
   import { locale, t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { SOURCES, SOURCE_PREF, sourceOrder, type Source } from "../lib/metadata";
-  import { fillFromNextmoe, lacksNextmoe } from "../lib/metadata-link";
+  import { fillFromNextmoe, lacksNextmoe } from "../lib/metadata-link.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";

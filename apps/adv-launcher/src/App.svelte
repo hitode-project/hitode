@@ -31,6 +31,7 @@
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
   import QuickControls from "./pages/QuickControls.svelte";
+  import SubtitleSettings from "./pages/SubtitleSettings.svelte";
   import GameSaves from "./pages/GameSaves.svelte";
   import GameStorage from "./pages/GameStorage.svelte";
   import GameRun from "./pages/GameRun.svelte";
@@ -285,6 +286,8 @@
         <Gamepad />
       {:else if route.name === "radial"}
         <QuickControls />
+      {:else if route.name === "subtitles"}
+        <SubtitleSettings />
       {:else if route.name === "game-storage" || route.name === "game-files"}
         <GameStorage gameId={route.name === "game-files" ? route.gameId : undefined} />
       {:else if route.name === "screenshot-storage"}

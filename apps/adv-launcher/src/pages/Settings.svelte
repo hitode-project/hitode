@@ -66,6 +66,9 @@
     {/if}
     <GamepadSettingRow />
     <RadialSettingRow />
+    <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
+      {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+    </button>
     {#if device.gameView || preview}
       <div class="row">
         <span class="t">{t("缩放")}</span>
@@ -290,6 +293,7 @@
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }
   :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
+  .credit { margin: 6px 0 4px; font-size: 11px; line-height: 1.5; color: var(--fg3); }
   .row.open {
     border-bottom-color: transparent;
   }
@@ -394,10 +398,4 @@
     flex: none;
   }
 
-  .credit {
-    margin: 6px 0 4px;
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--fg3);
-  }
 </style>

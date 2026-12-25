@@ -575,6 +575,21 @@ impl ExecutionTrap for Raw<'_> {
         self.handler.body_services()
     }
 
+    fn probe_callback(
+        &mut self,
+        state: &mut CpuState,
+        memory: &mut Memory,
+        id: u32,
+    ) -> Result<bool, String> {
+        state.commit_mmx();
+        let mut view = View {
+            state,
+            memory,
+            images: self.images,
+        };
+        Ok(self.handler.on_probe(&mut view, id) == TrapAction::Park)
+    }
+
     fn probe_sink(&self) -> Option<adv_cpu_core::probe::Sink> {
         self.handler.probe_sink()
     }

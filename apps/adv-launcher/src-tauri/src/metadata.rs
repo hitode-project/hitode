@@ -1,19 +1,25 @@
-//! One shape for what Bangumi and NextMoe know about a work.
+//! Unified catalog metadata interface across VNDB, NextMoe and Bangumi.
 //!
-//! A VNDB identifier is the main key of a work and its entry stays in
-//! [`crate::vndb`]. The other sources add names and introductions in more
-//! languages, and stand in for games VNDB does not list. Entries are joined
-//! by the identifiers the sources publish: NextMoe names the VNDB and Bangumi
-//! entries of a work, and a Bangumi entry may link to VNDB. Without one, only
-//! an exact name with the same year or developer counts; anything less is left
-//! to the user.
+//! A VNDB identifier is the main key of a work (`LibraryGame::vndb`), while
+//! other catalogs (`LibraryGame::works`) add names, introductions, widescreen
+//! banners and character rosters, and stand in for games VNDB does not list.
+//! Entries are joined by the identifiers the sources publish: NextMoe names the
+//! VNDB and Bangumi entries of a work, and a Bangumi entry may link to VNDB.
+//! Without one, only an exact name with the same year or developer counts;
+//! anything less is left to the user.
+mod medium;
+pub(crate) mod vndb;
+
 use crate::library::{Library, LibraryGame, present_game};
-use crate::vndb::{CoverQuality, Developer, Image, Novel, Pace, read_json, shared_client};
 use reqwest::{Url, header::USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, sync::Mutex};
 use tauri::Manager;
+#[cfg(target_os = "android")]
+pub(crate) use vndb::system_certificates;
+pub use vndb::{CoverQuality, Developer, Image, Novel};
+pub(crate) use vndb::{Pace, client, read_json, shared_client};
 
 /// Both services ask clients to name their developer and home page.
 const CLIENT: &str = concat!(
@@ -29,6 +35,7 @@ const MAX_INTRO: usize = 16_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Source {
+    Vndb,
     Bangumi,
     Nextmoe,
 }
@@ -36,6 +43,7 @@ pub enum Source {
 impl Source {
     fn name(self) -> &'static str {
         match self {
+            Self::Vndb => "VNDB",
             Self::Bangumi => "Bangumi",
             Self::Nextmoe => "NextMoe",
         }
@@ -43,6 +51,7 @@ impl Source {
 
     fn key(self) -> &'static str {
         match self {
+            Self::Vndb => "vndb",
             Self::Bangumi => "bangumi",
             Self::Nextmoe => "nextmoe",
         }
@@ -50,12 +59,20 @@ impl Source {
 
     fn image_host(self) -> &'static str {
         match self {
+            Self::Vndb => vndb::IMAGE_HOST,
             Self::Bangumi => "lain.bgm.tv",
             Self::Nextmoe => "image.kungal.iloveren.link",
         }
     }
 
     fn search(self, query: &str, page: u32) -> Result<Works, String> {
+        if self == Self::Vndb {
+            let found = vndb::lookup(query, page, vndb::Lookup::Preview)?;
+            return Ok(Works {
+                results: found.results.into_iter().map(Work::from_novel).collect(),
+                more: found.more,
+            });
+        }
         let query = query.trim();
         if query.is_empty() || query.chars().count() > 200 || page == 0 {
             return Err("Enter a name, ID or link (up to 200 characters)".into());
@@ -67,6 +84,7 @@ impl Source {
                 (Self::Nextmoe, Reference::Bangumi(id)) => nextmoe::find("bangumi", &id)?,
                 (Self::Nextmoe, Reference::Vndb(id)) => nextmoe::find("vndb", &id)?,
                 (Self::Bangumi, _) => return Err("Use a Bangumi link or a name".into()),
+                (Self::Vndb, _) => unreachable!(),
             };
             return Ok(Works {
                 results: work.into_iter().collect(),
@@ -76,16 +94,21 @@ impl Source {
         match self {
             Self::Bangumi => bangumi::search(query, page),
             Self::Nextmoe => nextmoe::search(query, page),
+            Self::Vndb => unreachable!(),
         }
     }
 
     fn entry(self, id: &str) -> Result<Work, String> {
+        if self == Self::Vndb {
+            return Err("Use vndb_apply for VNDB entries".into());
+        }
         if !digits(id) {
             return Err("Select an entry".into());
         }
         match self {
             Self::Bangumi => bangumi::entry(id),
             Self::Nextmoe => nextmoe::entry(id),
+            Self::Vndb => unreachable!(),
         }?
         .ok_or_else(|| format!("{} entry not found", self.name()))
     }
@@ -160,6 +183,40 @@ impl Work {
             .chain(self.translated.as_deref())
             .chain(self.aliases.iter().map(String::as_str))
     }
+
+    fn from_novel(novel: Novel) -> Self {
+        let title = novel
+            .alttitle
+            .clone()
+            .unwrap_or_else(|| novel.title.clone());
+        let translated = (novel.title != title).then(|| novel.title.clone());
+        let intros = novel
+            .description
+            .into_iter()
+            .map(|text| Intro {
+                lang: "en".into(),
+                text,
+                machine: false,
+            })
+            .collect();
+        Self {
+            source: Source::Vndb,
+            id: novel.id.clone(),
+            title,
+            translated,
+            aliases: novel.aliases,
+            released: novel.released,
+            developers: novel.developers,
+            intros,
+            image: novel.image,
+            cover: novel.cover,
+            banner_image: None,
+            banner: None,
+            vndb: Some(novel.id),
+            bangumi: None,
+            steam: None,
+        }
+    }
 }
 
 /// Reads saved works and skips any this version does not understand, so a
@@ -170,12 +227,13 @@ pub(crate) fn known_works<'de, D: serde::Deserializer<'de>>(
     let value = Value::deserialize(deserializer)?;
     Ok(list(&value)
         .filter_map(|work| Work::deserialize(work).ok())
+        .filter(|work| work.source != Source::Vndb)
         .collect())
 }
 
 /// What identifies the work a game is linked to: its VNDB entry, or the entry
 /// of the source it was linked to when VNDB has none.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Key(String);
 
 impl Key {
@@ -186,6 +244,11 @@ impl Key {
         }
         let work = game.works.first()?;
         Some(Self(format!("{}:{}", work.source.key(), work.id)))
+    }
+
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn into_string(self) -> String {
+        self.0
     }
 }
 
@@ -296,7 +359,7 @@ fn reference(query: &str, source: Source) -> Result<Option<Reference>, String> {
         }
     }
     if link || source == Source::Nextmoe {
-        return Ok(crate::vndb::identifier(query)?.map(Reference::Vndb));
+        return Ok(vndb::identifier(query)?.map(Reference::Vndb));
     }
     Ok(None)
 }
@@ -305,6 +368,7 @@ fn get(url: Url, source: Source) -> Result<Option<Value>, String> {
     static BANGUMI: Pace = Pace::new(1000);
     static NEXTMOE: Pace = Pace::new(2000);
     match source {
+        Source::Vndb => {}
         Source::Bangumi => BANGUMI.wait(),
         Source::Nextmoe => NEXTMOE.wait(),
     }
@@ -377,7 +441,7 @@ mod bangumi {
             .chain(list(&subject["infobox"]).map(|field| &field["value"]))
             .filter_map(|item| item["v"].as_str().or(item.as_str()))
             .filter(|value| value.contains("vndb.org/v"))
-            .filter_map(|value| crate::vndb::identifier(value).ok().flatten())
+            .filter_map(|value| vndb::identifier(value).ok().flatten())
             .collect::<Vec<_>>();
         linked.dedup();
         let images = &subject["images"];
@@ -416,6 +480,85 @@ mod bangumi {
             bangumi: None,
             steam: None,
         })
+    }
+
+    pub(super) fn characters(id: &str) -> Result<Roster, String> {
+        let url = Url::parse(&format!("https://api.bgm.tv/v0/subjects/{id}/characters"))
+            .map_err(|e| e.to_string())?;
+        let cast = get(url, Source::Bangumi)?.unwrap_or_default();
+        // The roster has no localized names. Fetch details only on explicit
+        // import and bound the number of individual lookups.
+        let ids: Vec<u64> = ["主角", "配角"]
+            .into_iter()
+            .flat_map(|role| list(&cast).filter(move |c| c["relation"] == role))
+            .filter_map(|c| c["id"].as_u64())
+            .take(16)
+            .collect();
+        details(&ids, |cid| {
+            let url = Url::parse(&format!("https://api.bgm.tv/v0/characters/{cid}"))
+                .map_err(|e| e.to_string())?;
+            let request = shared_client()?.get(url).header(USER_AGENT, CLIENT);
+            read_json(request, "Bangumi")
+        })
+    }
+
+    /// Looks characters up four at a time and keeps the names that arrive. Four
+    /// failures at once mean the service refuses or is gone, so the rest wait for
+    /// the next import.
+    pub(super) fn details(
+        ids: &[u64],
+        fetch: impl Fn(u64) -> Result<Option<Value>, String> + Sync,
+    ) -> Result<Roster, String> {
+        let fetch = &fetch;
+        let mut names = Vec::new();
+        let mut answered = 0;
+        let mut error = None;
+        for batch in ids.chunks(4) {
+            let before = answered;
+            let replies: Vec<_> = std::thread::scope(|scope| {
+                let jobs: Vec<_> = batch
+                    .iter()
+                    .map(|&id| scope.spawn(move || fetch(id)))
+                    .collect();
+                jobs.into_iter().map(|job| job.join().unwrap()).collect()
+            });
+            for reply in replies {
+                match reply {
+                    Ok(detail) => {
+                        answered += 1;
+                        names.extend(detail.as_ref().and_then(character));
+                    }
+                    Err(e) => error = Some(e),
+                }
+            }
+            if answered == before {
+                break;
+            }
+        }
+        match error {
+            Some(e) if answered == 0 => Err(e),
+            _ => Ok(Roster {
+                names,
+                missed: ids.len() - answered,
+            }),
+        }
+    }
+
+    fn character(detail: &Value) -> Option<Character> {
+        let field = |key: &str| {
+            list(&detail["infobox"])
+                .filter(|row| row["key"] == key)
+                .flat_map(|row| {
+                    let value = &row["value"];
+                    text(value)
+                        .into_iter()
+                        .chain(list(value).filter_map(|v| text(&v["v"])))
+                })
+                .next()
+        };
+        let translated = field("简体中文名").or_else(|| field("中文名"))?;
+        let original = text(&detail["name"])?;
+        Character::pair(&original, &translated, detail["gender"].as_str())
     }
 }
 
@@ -824,6 +967,50 @@ mod nextmoe {
             steam: steam_id,
         })
     }
+
+    pub(super) fn characters_by_vndb(id: &str) -> Result<Vec<Character>, String> {
+        let mut url = Url::parse("https://api.nextmoe.dev/v2/catalog/works").unwrap();
+        url.query_pairs_mut().extend_pairs([
+            ("refs", format!("vndb:{id}").as_str()),
+            ("fields", "id"),
+            ("nsfw", "true"),
+        ]);
+        let data = get(url, Source::Nextmoe)?.unwrap_or_default();
+        let Some([item]) = data["items"].as_array().map(Vec::as_slice) else {
+            return Ok(Vec::new());
+        };
+        let key = text(&item["id"])
+            .filter(|s| digits(s))
+            .ok_or("Invalid NextMoe reference")?;
+        characters(&key)
+    }
+
+    pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
+        if !digits(id) {
+            return Err("Invalid NextMoe identifier".into());
+        }
+        let mut url =
+            Url::parse(&format!("https://api.nextmoe.dev/v2/catalog/works/{id}")).unwrap();
+        url.query_pairs_mut().extend_pairs([
+            ("include", "characters"),
+            ("fields", "id,characters"),
+            ("nsfw", "true"),
+        ]);
+        let data = get(url, Source::Nextmoe)?.unwrap_or_default();
+        let cast = data["characters"]
+            .as_array()
+            .ok_or("Invalid NextMoe roster")?;
+        Ok(cast
+            .iter()
+            .filter_map(|c| {
+                let original = text(&c["display_name"])?;
+                let translated = ["zh-Hans", "zh", "zh-Hant"]
+                    .into_iter()
+                    .find_map(|lang| text(&c["localized"][lang]["value"]))?;
+                Character::pair(&original, &translated, c["gender"].as_str())
+            })
+            .collect())
+    }
 }
 
 mod steam {
@@ -842,7 +1029,7 @@ mod steam {
     }
 
     fn exists(url: &str) -> bool {
-        let Ok(client) = crate::vndb::shared_client() else {
+        let Ok(client) = vndb::shared_client() else {
             return false;
         };
         client
@@ -1168,6 +1355,7 @@ pub async fn metadata_artworks(
                 .collect();
             Ok(ArtworkList { work_id: id, items })
         }
+        Source::Vndb => Err("Use vndb_covers or vndb_screenshots for VNDB entries".into()),
     })
     .await
 }
@@ -1182,7 +1370,7 @@ fn store_cover<T>(
     let host = work.source.image_host();
     let prefix = format!("{}{}", work.source.key(), work.id);
     let image = work.image.as_ref()?;
-    let (guard, name) = crate::vndb::store_cover(image, host, &prefix, dir, quality, lock).ok()?;
+    let (guard, name) = vndb::store_cover(image, host, &prefix, dir, quality, lock).ok()?;
     work.cover = Some(name);
     Some(guard)
 }
@@ -1213,7 +1401,7 @@ fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
         return;
     };
     let host = host_for_image(work.source, &image.thumbnail);
-    if let Ok(((), name)) = crate::vndb::store_cover(image, host, &prefix, dir, quality, || ()) {
+    if let Ok(((), name)) = vndb::store_cover(image, host, &prefix, dir, quality, || ()) {
         let dims = crate::covers::dimensions(dir, &name);
         let ok = dims.is_some_and(|[w, h]| w >= 800 && h >= 450 && (w as f64) > (h as f64) * 1.2);
         let needs_steam_upgrade = !steam::is_steam_url(&image.thumbnail)
@@ -1221,16 +1409,10 @@ fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
         if needs_steam_upgrade
             && let Some(app_id) = work.steam.as_deref()
             && let Some(steam_img) = steam::banner_image(app_id)
-            && let Ok(((), steam_name)) = crate::vndb::store_cover(
-                &steam_img,
-                steam::IMAGE_HOST,
-                &prefix,
-                dir,
-                quality,
-                || (),
-            )
+            && let Ok(((), steam_name)) =
+                vndb::store_cover(&steam_img, steam::IMAGE_HOST, &prefix, dir, quality, || ())
         {
-            let _ = crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
+            crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
             work.banner_image = Some(steam_img);
             work.banner = Some(steam_name);
             return;
@@ -1238,7 +1420,7 @@ fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
         if ok {
             work.banner = Some(name);
         } else {
-            let _ = crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
+            crate::covers::remove_if_unused(dir, &name, &std::collections::HashSet::new());
         }
     }
 }
@@ -1253,7 +1435,7 @@ pub async fn metadata_cover_source(
     kind: Option<String>,
     quality: Option<CoverQuality>,
 ) -> Result<String, String> {
-    crate::vndb::cover_job(quality, move |quality| {
+    vndb::cover_job(quality, move |quality| {
         let image = match (source, kind.as_deref()) {
             (Source::Nextmoe, Some("banner")) => source
                 .entry(&work)?
@@ -1288,7 +1470,7 @@ pub async fn metadata_cover_source(
         }
         .ok_or("Cover changed. Reload the selection.")?;
         let host = host_for_image(source, &image.thumbnail);
-        crate::vndb::cover_data(&image, host, quality)
+        vndb::cover_data(&image, host, quality)
     })
     .await
 }
@@ -1309,10 +1491,10 @@ pub async fn metadata_apply(
         return Err("Display name cannot be empty".into());
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    crate::vndb::cover_job(quality, move |quality| {
+    vndb::cover_job(quality, move |quality| {
         let mut work = source.entry(&work)?;
         let mut novel: Option<Novel> = match &work.vndb {
-            Some(vn) => crate::vndb::lookup(vn, 1, quality.lookup())?
+            Some(vn) => vndb::lookup(vn, 1, quality.lookup())?
                 .results
                 .into_iter()
                 .next(),
@@ -1321,7 +1503,7 @@ pub async fn metadata_apply(
         let state = app.state::<Mutex<Library>>();
         // The link is worth keeping when only its picture cannot be fetched.
         let guard = if let Some(novel) = &mut novel {
-            crate::vndb::cache_cover(novel, &dir, quality, || state.lock().unwrap()).ok()
+            vndb::cache_cover(novel, &dir, quality, || state.lock().unwrap()).ok()
         } else {
             store_cover(&mut work, &dir, quality, || state.lock().unwrap())
         };
@@ -1359,7 +1541,7 @@ pub async fn metadata_enrich(
     quality: Option<CoverQuality>,
 ) -> Result<LibraryGame, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    crate::vndb::cover_job(quality, move |quality| {
+    vndb::cover_job(quality, move |quality| {
         let state = app.state::<Mutex<Library>>();
         let game = {
             let library = state.lock().unwrap();
@@ -1370,7 +1552,7 @@ pub async fn metadata_enrich(
         // VNDB may list the work by now. Without an answer the next refresh asks again.
         let mut novel = if game.vndb.is_none() {
             named_vndb(&game, &found).and_then(|vn| {
-                let found = crate::vndb::lookup(&vn, 1, quality.lookup()).ok()?;
+                let found = vndb::lookup(&vn, 1, quality.lookup()).ok()?;
                 found.results.into_iter().find(|novel| novel.id == vn)
             })
         } else {
@@ -1382,7 +1564,7 @@ pub async fn metadata_enrich(
         } else {
             let lock = || state.lock().unwrap();
             let main = novel.as_mut().filter(|novel| novel.image.is_some());
-            main.and_then(|novel| crate::vndb::cache_cover(novel, &dir, quality, lock).ok())
+            main.and_then(|novel| vndb::cache_cover(novel, &dir, quality, lock).ok())
                 .or_else(|| {
                     found
                         .iter_mut()
@@ -1469,6 +1651,68 @@ pub async fn metadata_fill(
         Ok(changed)
     })
     .await
+}
+
+#[derive(Serialize)]
+pub struct Character {
+    pub(crate) original: String,
+    pub(crate) translated: String,
+    pub(crate) gender: Option<&'static str>,
+}
+
+/// The names a catalog supplied, and how many characters it failed to return.
+#[derive(Serialize)]
+pub struct Roster {
+    pub(crate) names: Vec<Character>,
+    pub(crate) missed: usize,
+}
+
+impl Character {
+    pub(crate) fn pair(original: &str, translated: &str, gender: Option<&str>) -> Option<Self> {
+        // A catalog value can only contribute a single editable name pair.
+        let name = |s: &str| {
+            s.chars().count() <= 100 && !s.contains(['=', '＝']) && !s.chars().any(char::is_control)
+        };
+        (name(original) && name(translated)).then(|| Self {
+            original: original.to_owned(),
+            translated: translated.to_owned(),
+            gender: match gender {
+                Some("male" | "m" | "男") => Some("m"),
+                Some("female" | "f" | "女") => Some("f"),
+                _ => None,
+            },
+        })
+    }
+}
+
+fn work_ref(source: Source, work: &str) -> Result<(Source, &str), String> {
+    match work.split_once(':') {
+        Some(("nextmoe", n)) if digits(n) => Ok((Source::Nextmoe, n)),
+        Some(("bangumi", n)) if digits(n) => Ok((Source::Bangumi, n)),
+        Some(("vndb", v)) if v.strip_prefix('v').is_some_and(digits) => Ok((Source::Vndb, v)),
+        None if work.strip_prefix('v').is_some_and(digits) => Ok((Source::Vndb, work)),
+        None if digits(work) && source != Source::Vndb => Ok((source, work)),
+        _ => Err("Invalid work identifier".into()),
+    }
+}
+
+impl Source {
+    fn characters(self, work: &str) -> Result<Roster, String> {
+        let (linked, key) = work_ref(self, work)?;
+        let names = match (self, linked) {
+            (Self::Bangumi, Self::Bangumi) => return bangumi::characters(key),
+            (Self::Vndb, Self::Vndb) => vndb::characters(key),
+            (Self::Nextmoe, Self::Nextmoe) => nextmoe::characters(key),
+            (Self::Nextmoe, Self::Vndb) => nextmoe::characters_by_vndb(key),
+            _ => Err("Incompatible catalog identifier".into()),
+        }?;
+        Ok(Roster { names, missed: 0 })
+    }
+}
+
+#[tauri::command]
+pub async fn metadata_characters(source: Source, work: String) -> Result<Roster, String> {
+    blocking(move || source.characters(&work)).await
 }
 
 #[tauri::command]

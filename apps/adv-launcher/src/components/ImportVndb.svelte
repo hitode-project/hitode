@@ -4,12 +4,13 @@
   import { t } from "../lib/i18n.svelte";
   import { inTauri } from "../lib/bridge";
   import { OTHER_SOURCES, SOURCES, automaticSources, fromNovel, type Candidate, type Source } from "../lib/metadata";
-  import { searchWorks } from "../lib/metadata-link";
+  import { WorkSearch } from "../lib/metadata-link.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { motionMs } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
+  import AdultGap from "./AdultGap.svelte";
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import MetadataGuide from "./MetadataGuide.svelte";
@@ -18,22 +19,13 @@
 
   const floating = $derived(appearance.cardPanels);
   let query = $state(untrack(() => inTauri ? pick.title : ""));
-  let results = $state.raw<Candidate[]>([]);
-  let source = $state<Source>("vndb");
-  let more = $state(false);
-  let page = 0;
-  let activeQuery = "";
-  let searched = $state(false);
-  let busy = $state(false);
-  let error = $state("");
+  const lookup = new WorkSearch("vndb");
   let asking = $state(false);
   let editingCover = $state(false);
-  /** Answers from an older search are dropped. */
-  let request = 0;
 
   const chosen = (work: Candidate) => work.source === pick.work?.source && work.id === pick.work.id;
   /** The chosen work stays listed even when a new search does not return it. */
-  const rows = $derived(pick.work && !results.some(chosen) ? [pick.work, ...results] : results);
+  const rows = $derived(pick.work && !lookup.results.some(chosen) ? [pick.work, ...lookup.results] : lookup.results);
   /** A search first lists its best few; the rest wait for "显示全部". */
   const FIRST = 5;
   let expanded = $state(false);
@@ -47,29 +39,11 @@
   }
 
   /** Asks one source; `at` names it, so a click decides who hears the name. */
-  async function search(next = false, at: Source = next ? source : "vndb"): Promise<void> {
-    const text = next ? activeQuery : query.trim();
-    if (inTauri && !text) return;
-    const id = ++request;
-    const number = next ? page + 1 : 1;
-    busy = true;
-    error = "";
+  async function search(next = false, at: Source = next ? lookup.source : "vndb"): Promise<void> {
+    if (inTauri && !next && !query.trim()) return;
     collapsed = false;
-    source = at;
     if (!next) expanded = false;
-    try {
-      const found = await searchWorks(at, text, number);
-      if (id !== request || !found) return;
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-    } catch (e) {
-      if (id === request) error = String(e);
-    } finally {
-      if (id === request) busy = false;
-    }
+    await lookup.search(query, next, at);
   }
 
   /** Sources the player allowed step in when VNDB lists nothing. */
@@ -77,7 +51,7 @@
     const name = query;
     await search();
     for (const other of automaticSources(prefs)) {
-      if (!searched || error || results.length || query !== name) return;
+      if (!lookup.searched || lookup.error || lookup.results.length || query !== name) return;
       await search(false, other);
     }
   }
@@ -89,7 +63,7 @@
 
   onMount(() => {
     if (!inTauri) {
-      results = previewNovels().slice(0, 3).map(fromNovel);
+      lookup.seed(previewNovels().slice(0, 3).map(fromNovel));
       return;
     }
     if (!prefs.sourcesAsked) asking = true;
@@ -103,11 +77,11 @@
   <legend class="lbl">{t("作品资料")}{#if !inTauri} · {t("本地预览")}{/if}</legend>
   {#if !collapsed || !floating || !pick.work}
     <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-      <input type="search" lang="ja" aria-label={t("名称或 {0} 链接", "VNDB")} placeholder={t("名称或 {0} 链接", "VNDB")} bind:value={query} maxlength="200" />
-      <button class="quiet" disabled={busy || (inTauri && !query.trim())}>{t("搜索")}</button>
+      <input type="search" lang="ja" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
+      <button class="quiet" disabled={lookup.busy || (inTauri && !query.trim())}>{t("搜索")}</button>
     </form>
   {/if}
-  <div class="stack" aria-busy={busy}>
+  <div class="stack" aria-busy={lookup.busy}>
     {#if !collapsed || pick.work === null}
       <div class="item" transition:slide={{ duration: motionMs("base") }}>
         <ImportOption name="vndb" checked={pick.work === null} onpick={() => pickWork(null)}>
@@ -135,20 +109,21 @@
   {/if}
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
-  {:else if busy}
+  {:else if lookup.busy}
     <div class="note" role="status">{t("正在搜索…")}</div>
-  {:else if error}
-    <div class="note err" role="alert">{error}</div>
-  {:else if searched && results.length === 0}
+  {:else if lookup.error}
+    <div class="note err" role="alert">{lookup.error}</div>
+  {:else if lookup.searched && lookup.results.length === 0}
     <div class="note" role="status">{t("没有找到作品")}</div>
   {:else if !expanded && rows.length > FIRST}
     <button class="quiet more" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", rows.length)}</button>
-  {:else if more}
+  {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
-  {#if !collapsed && !busy && (searched || !inTauri)}
+  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={() => void search(false, "vndb")} /></div>{/if}
+  {#if !collapsed && !lookup.busy && (lookup.searched || !inTauri)}
     <div class="others">
-      {#each OTHER_SOURCES.filter((other) => other !== source) as other (other)}
+      {#each (["vndb", ...OTHER_SOURCES] as const).filter((other) => other !== lookup.source) as other (other)}
         <button class="quiet" disabled={inTauri && !query.trim()} onclick={() => void search(false, other)}>{t("在 {0} 搜索", SOURCES[other].name)}</button>
       {/each}
     </div>

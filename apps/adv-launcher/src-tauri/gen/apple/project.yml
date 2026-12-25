@@ -50,7 +50,8 @@ targets:
         # LAN save sync advertises and discovers `_hitode-sync._tcp`;
         # network games discover servers by `_smb._tcp`.
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp, _smb._tcp]
-        NSLocalNetworkUsageDescription: Connect on the local network for LocalDevVPN JIT, LAN save sync and games on your own server.
+        NSFaceIDUsageDescription: Verify your identity before revealing, copying or exporting saved API keys.
+        NSLocalNetworkUsageDescription: Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.
         UIStatusBarHidden: true
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]

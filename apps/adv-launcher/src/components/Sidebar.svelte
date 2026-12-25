@@ -20,6 +20,7 @@
       route.name === "save-sync" ||
       route.name === "wine-env" ||
       route.name === "gamepad" ||
+      route.name === "subtitles" ||
       route.name === "radial",
   );
 </script>

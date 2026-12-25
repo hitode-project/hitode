@@ -113,7 +113,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         let native_window = container.window().unwrap();
         native_window.setAcceptsMouseMovedEvents(true);
         let center = NSNotificationCenter::defaultCenter();
-        let mut observers = Vec::new();
+        let mut observers = vec![(
+            center.clone(),
+            crate::subtitle_menu::mac::observe(&center, handle.clone(), mtm),
+        )];
         for name in unsafe {
             [
                 NSWindowDidMiniaturizeNotification,
@@ -515,6 +518,35 @@ pub async fn pause_game(window: WebviewWindow, paused: bool) -> Result<(), Strin
     })
     .await
     .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn game_set_subtitles(window: WebviewWindow, subscription: Option<u32>) -> Result<(), String> {
+    HOST.with_borrow(|host| {
+        let session = host
+            .as_ref()
+            .and_then(|h| h.session.as_ref())
+            .ok_or("no game is running")?;
+        session.set_subtitles(subscription.map(|id| crate::play::subtitle_sink(window, id)));
+        Ok(())
+    })
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let (reply, result) = std::sync::mpsc::sync_channel(1);
+    window
+        .run_on_main_thread(move || {
+            with_session(|session| {
+                let _ = reply.send(session.set_text_hook(code));
+            });
+        })
+        .map_err(|e| e.to_string())?;
+    let pending = tauri::async_runtime::spawn_blocking(move || result.recv())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|_| "no game is running")?;
+    crate::play::hook_changed(pending).await
 }
 
 #[tauri::command]

@@ -2,6 +2,7 @@
   import FontOptions from "./FontOptions.svelte";
   import GameFontFiles from "./GameFontFiles.svelte";
   import GameFontMap from "./GameFontMap.svelte";
+  import GameSubtitles from "./GameSubtitles.svelte";
   import GameLaunchOptions from "./GameLaunchOptions.svelte";
   import GameSheetHeader from "./GameSheetHeader.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -34,6 +35,9 @@
 
   // The parent re-creates this form when the game changes.
   const form = new GameForm(untrack(() => game));
+  function closeSettings() {
+    if (!nav.requestBack()) nav.back();
+  }
   const setup = $derived(form.setup);
   const fonts = GameForm.FONTS;
 </script>
@@ -42,7 +46,7 @@
   onkeydown={(e) => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
-      nav.back();
+      closeSettings();
     }
   }}
 />
@@ -56,7 +60,7 @@
 
 <main class="scroll" style="flex: 1 1 0; min-height: 0; overflow: auto">
   <div class="sheet game-sheet" role="region" aria-labelledby="gs-title" aria-describedby="gs-game">
-    <GameSheetHeader {game} title={t("此游戏的设置")} prefix="gs" />
+    <GameSheetHeader {game} title={t("此游戏的设置")} prefix="gs" onclose={closeSettings} />
 
     <div class="body settings-groups section-grid">
       {#if form.error}<p class="err" role="alert">{form.error}</p>{/if}
@@ -140,6 +144,8 @@
           {/if}
           {#if appearance.cardPanels}<GamePlaces {game} />{/if}
         </section>
+
+        {#if !game.setup}<GameSubtitles {form} />{/if}
 
         <section class="sec" aria-labelledby="gs-view">
           <h2 id="gs-view">{t("画面")}</h2>

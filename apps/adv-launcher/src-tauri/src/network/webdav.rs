@@ -41,7 +41,7 @@ impl WebDav {
         allow_http: bool,
     ) -> Result<Self, Failure> {
         let mut base =
-            crate::sync_cloud::validate_endpoint_url(address, true).map_err(Failure::Address)?;
+            crate::credentials::validate_endpoint_url(address, true).map_err(Failure::Address)?;
         if base.scheme() == "http" && !allow_http {
             return Err(Failure::Insecure);
         }
@@ -68,8 +68,9 @@ impl WebDav {
                 .timeout(Duration::from_secs(60))
                 .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")));
             #[cfg(target_os = "android")]
-            let client = client
-                .tls_certs_only(crate::vndb::system_certificates().map_err(Failure::Unreachable)?);
+            let client = client.tls_certs_only(
+                crate::metadata::system_certificates().map_err(Failure::Unreachable)?,
+            );
             client
                 .build()
                 .map_err(|error| Failure::Unreachable(error.to_string()))

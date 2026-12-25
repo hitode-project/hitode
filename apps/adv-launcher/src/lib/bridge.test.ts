@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createHostBridge, isAclError, type HostInfo } from "./bridge.ts";
+import { commandQueue, createHostBridge, isAclError, type HostInfo } from "./bridge.ts";
 
 const ANDROID_INFO: HostInfo = {
   version: "0.2.7",
@@ -104,6 +104,25 @@ test("hostInfo deduplicates concurrent calls, caches fulfillment, and never cach
   assert.equal(calls, 2);
 });
 
+// spec: HOST-OVL-10, HOST-OVL-11
+test("subtitle commands wait for the previous acknowledgement and recover from failure", async () => {
+  const enqueue = commandQueue();
+  const calls: string[] = [];
+  let acknowledge!: () => void;
+  const first = enqueue(async () => {
+    calls.push("start");
+    await new Promise<void>(resolve => { acknowledge = resolve; });
+    throw new Error("failed");
+  });
+  const second = enqueue(async () => { calls.push("stop"); });
+  await Promise.resolve();
+  assert.deepEqual(calls, ["start"]);
+  acknowledge();
+  await assert.rejects(first, /failed/);
+  await second;
+  assert.deepEqual(calls, ["start", "stop"]);
+});
+
 test("onHostEvent retries startup ACL rejections, cancels cleanly, and reports permanent failures", async () => {
   let listenAttempts = 0;
   let emit: ((payload: string) => void) | null = null;
@@ -171,11 +190,11 @@ test("onHostEvent retries startup ACL rejections, cancels cleanly, and reports p
 
   // Startup retry succeeds and delivers events until unsubscribed.
   const received: string[] = [];
-  const stop = bridge.onHostEvent<string>("game_finished", (payload) => received.push(payload));
-  await new Promise((resolve) => setImmediate(resolve));
+  const listener = bridge.subscribeHost<string>("game_finished", (payload) => received.push(payload));
+  await listener.ready;
   assert.equal(listenAttempts, 3);
   emit?.("g1");
-  stop();
+  listener.close();
   emit?.("g2");
   assert.deepEqual(received, ["g1"]);
   assert.equal(stopped, 1);

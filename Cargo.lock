@@ -228,6 +228,7 @@ dependencies = [
  "block2",
  "chacha20poly1305",
  "chrono",
+ "core-foundation",
  "curve25519-dalek",
  "ed25519-dalek",
  "fontdb",
@@ -253,6 +254,7 @@ dependencies = [
  "png 0.18.1",
  "quick-xml",
  "reqwest",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -404,6 +406,7 @@ dependencies = [
  "objc2-quartz-core",
  "objc2-ui-kit",
  "png 0.17.16",
+ "siphasher",
 ]
 
 [[package]]
