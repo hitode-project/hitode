@@ -115,7 +115,7 @@
       </div>
       <div class="mode">
         {t("仅显示译文")}
-        <SettingsSwitch touch={device.touch || device.phone} label={t("仅显示译文")} checked={!!style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
+        <SettingsSwitch touch={device.touch || device.phone} label={t("仅显示译文")} checked={style.translationOnly} onchange={translationOnly => change({ translationOnly })} />
       </div>
       <div class="mode">
         {t("译文颜色")}

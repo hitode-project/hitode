@@ -11,22 +11,30 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
+fn local_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| match ip {
+                std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+                std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+            })
+}
+
+/// Whether the service runs on this device or its private network.
+pub(super) fn is_local(config: &Config) -> bool {
+    base_url(config).is_ok_and(|url| local_host(&url))
+}
+
 fn base_url(config: &Config) -> Result<Url, Error> {
     let url =
         validate_endpoint_url(&config.base_url, config.allow_lan_http).map_err(|_| "address")?;
-    if url.scheme() == "http" && config.allow_lan_http {
-        let host = url.host_str().ok_or("address")?;
-        let local = host == "localhost"
-            || host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| match ip {
-                    std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-                    std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-                });
-        if !local {
-            return Err("address");
-        }
+    if url.scheme() == "http" && config.allow_lan_http && !local_host(&url) {
+        return Err("address");
     }
     let gemini_stream = config.protocol == Protocol::Gemini && url.query() == Some("alt=sse");
     if (url.query().is_some() && !gemini_stream) || url.fragment().is_some() {

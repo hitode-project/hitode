@@ -52,6 +52,8 @@
   let automatic = $state(false);
   let configuring = $state(false);
   let blocked = $state("");
+  // What an account error or a new connection paused, until the player resumes it.
+  let interrupted = $state.raw<{ always: boolean }>();
   let usage = $state<Usage>({ requests: 0, reported: 0, tokens: 0 });
   let service = $state.raw<TranslationConfig>();
   const always = $derived(!!service?.activationId && reader.options.autoService === service.activationId);
@@ -150,9 +152,11 @@
 
   function setAutomatic(value: boolean) {
     if (value && blocked) return configure();
+    const autoService = !value ? undefined : interrupted?.always ? service?.activationId : reader.options.autoService;
     automatic = value;
     offered = false;
-    reader.save({ suggestAuto: value, ...(!value ? { autoService: undefined } : {}) });
+    interrupted = undefined;
+    reader.save({ suggestAuto: value, autoService });
     if (value && reader.needsConfirmation && reader.candidates.size) {
       if (!panel) onopen();
       pickTab("streams");
@@ -184,13 +188,35 @@
   function applyConfig(next: TranslationConfig) {
     if (service && next.revision <= service.revision) return;
     if (service) pickTab(tab);
-    automatic = !service && enabled && !!next.model && !!next.activationId && reader.options.autoService === next.activationId;
-    blocked = "";
-    if (service || automatic) offered = false;
+    if (!service) {
+      automatic = enabled && !!next.model && !!next.activationId && reader.options.autoService === next.activationId;
+    } else if (service.activationId !== next.activationId) {
+      if (automatic || interrupted) {
+        // Permission for later sessions stays with the address it was given for.
+        const moved = service.protocol !== next.protocol || service.baseUrl !== next.baseUrl;
+        interrupted = { always: !moved && (interrupted?.always ?? always) };
+        offered = true;
+      }
+      automatic = false;
+      blocked = "";
+    }
+    if (automatic) offered = false;
     if (reader.options.autoService && reader.options.autoService !== next.activationId) reader.save({ autoService: undefined });
     if (live && service) live.translation = "";
     error = "";
     service = next;
+  }
+  function configured(next: TranslationConfig, start: boolean) {
+    applyConfig(next);
+    configuring = false;
+    blocked = "";
+    if (start) {
+      if (!enabled) {
+        enabled = true;
+        reader.save({ enabled });
+      }
+      setAutomatic(true);
+    } else if (interrupted) offered = true;
   }
   async function switchProfile(id: string) {
     if (!finishEditing()) return;
@@ -367,7 +393,8 @@
       }
       if (reason === "auth" || reason === "payment") {
         blocked = translationError(reason);
-        setAutomatic(false);
+        if (automatic) interrupted = { always };
+        automatic = false;
         request();
         return;
       }
@@ -396,12 +423,13 @@
       stream = undefined;
       trial = undefined;
       hidden = automatic = false;
+      interrupted = undefined;
     };
   });
 
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let retried = false;
-  function request(item?: Dialogue, manual = false, retry = false) {
+  function request(item?: Dialogue, manual = false, retry = false, finish?: Parameters<NonNullable<typeof stream>["submit"]>[2]) {
     clearTimeout(retryTimer);
     retried = retry;
     if (item && blocked) return configure();
@@ -410,13 +438,26 @@
     failed = undefined;
     pending = item;
     if (!item || !service || !instructions) {
-      stream?.submit();
+      stream?.submit(undefined, "normal", finish);
       return;
     }
     const mode = item !== live ? "history" : manual && item.translation ? "retry" : "normal";
     stream?.submit({
       text: item.text, readyAt: manual ? 0 : live?.readyAt ?? 0, revision: service.revision, instructions,
-    }, mode);
+    }, mode, finish);
+  }
+
+  // The service may charge for a request it already has. Let one for a line
+  // that moved into the history finish there.
+  function finishInHistory(entry: Dialogue | undefined) {
+    if (!entry || !history.includes(entry)) return;
+    const language = target?.lang ?? "";
+    return ({ text, error, usage: totals }: { text: string; error: string | null; usage?: Usage }) => {
+      if (totals) usage = totals;
+      if (error || entry.translation) return;
+      entry.translation = text;
+      entry.language = language;
+    };
   }
 
   let previousInstructions: typeof instructions;
@@ -424,14 +465,15 @@
   // must never be treated as a new request.
   $effect.pre(() => {
     const item = live;
-    const active = automatic && enabled && !configuring && !choosing && !needsConfirmation &&
-      !reader.skipping && stream && service?.model && instructions && !hidden;
+    const open = enabled && !configuring && !choosing && !reader.skipping &&
+      stream && service?.model && instructions && !hidden;
+    const active = open && automatic && !needsConfirmation;
     const context = instructions;
     untrack(() => {
       if (active && item && pending === item && context === previousInstructions) return;
       if (active && item && context !== previousInstructions) item.translation = "";
       previousInstructions = context;
-      request(active && !item?.translation ? item : undefined);
+      request(active && !item?.translation ? item : undefined, false, false, open ? finishInHistory(pending) : undefined);
     });
   });
   async function clearContext() {
@@ -602,7 +644,7 @@
       <h2>{t("字幕与翻译")}</h2>
     </header>
     <div class="inner scroll">
-      <TranslationService onconfigured={config => { applyConfig(config); configuring = false; }} />
+      <TranslationService onconfigured={configured} blocked={!!blocked} resuming={automatic || !!interrupted} />
     </div>
   </div>
 {:else if panel && quick}
@@ -711,7 +753,7 @@
               {/if}
               <div class="row">
                 {t("自动翻译")}
-                <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic} onchange={setAutomatic} />
+                <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic || (!!blocked && !!interrupted)} onchange={setAutomatic} />
               </div>
               {#if automatic}
                 <div class="row">
@@ -728,7 +770,7 @@
               {/if}
               <div class="row">
                 {t("仅显示译文")}
-                <SettingsSwitch {touch} label={t("仅显示译文")} checked={!!prefs.subtitleStyle.translationOnly}
+                <SettingsSwitch {touch} label={t("仅显示译文")} checked={prefs.subtitleStyle.translationOnly}
                   onchange={value => { prefs.subtitleStyle.translationOnly = value; savePrefs(); }} />
               </div>
               {#if service.profiles.length > 1}

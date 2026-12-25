@@ -17,7 +17,7 @@ export type FastForward = "hold" | "toggle";
 export type TouchMode = "direct" | "trackpad";
 
 export interface SubtitleStyle {
-  translationOnly?: boolean;
+  translationOnly: boolean;
   align?: "left" | "center";
   selectLocked?: boolean;
   position: { x: number; y: number } | null;
@@ -34,6 +34,8 @@ export interface SubtitleStyle {
 }
 
 export const defaultSubtitleStyle: SubtitleStyle = {
+  // The game already shows the original in its own text box.
+  translationOnly: true,
   position: null,
   locked: false,
   scale: 100,
@@ -167,7 +169,7 @@ function load(): Prefs {
         saved.cardText = saved.showCardTitles === false ? "hidden" : defaults.cardText;
       }
       delete saved.showCardTitles;
-      const values = { ...defaults, ...saved };
+      const values = { ...defaults, ...saved, subtitleStyle: { ...defaultSubtitleStyle, ...saved.subtitleStyle } };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;

@@ -222,9 +222,21 @@ impl Profiles {
 
     fn save(&mut self, mut config: Config) -> Result<(), Error> {
         config.prepare(&self.active)?;
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(|_| "storage")?;
-        config.activation_id = format!("{:032x}", u128::from_le_bytes(nonce));
+        // The player agreed to send dialogue over this connection. Settings
+        // such as the name, prompt or limits keep that consent.
+        let previous = &self.active;
+        config.activation_id = if !config.profile_id.is_empty()
+            && config.protocol == previous.protocol
+            && config.base_url == previous.base_url
+            && config.model == previous.model
+            && config.api_key == previous.api_key
+        {
+            previous.activation_id.clone()
+        } else {
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(|_| "storage")?;
+            format!("{:032x}", u128::from_le_bytes(nonce))
+        };
         if config.profile_id.is_empty() {
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).map_err(|_| "storage")?;
@@ -467,11 +479,22 @@ mod tests {
         assert!(restored.active.effort.is_none() && restored.active.skip_usage);
         assert_eq!(restored.active.activation_id, saved.activation_id);
         let mut next = restored.active;
+        next.profile_name = "renamed".into();
+        next.max_tokens = Some(2048);
+        let renamed = service
+            .update(|profiles| profiles.save(next.clone()))
+            .unwrap();
+        assert_eq!(renamed.activation_id, saved.activation_id);
+        next.api_key = Some("replaced".into());
+        let rekeyed = service
+            .update(|profiles| profiles.save(next.clone()))
+            .unwrap();
+        assert_ne!(rekeyed.activation_id, saved.activation_id);
         next.model = "other".into();
         next.effort = Some(Effort::Low);
         let changed = service.update(|profiles| profiles.save(next)).unwrap();
         service.remember_options(saved.revision, true, false);
-        assert_ne!(changed.activation_id, saved.activation_id);
+        assert_ne!(changed.activation_id, rekeyed.activation_id);
         assert_eq!(
             Profiles::load(&service.path).unwrap().active.effort,
             Some(Effort::Low)

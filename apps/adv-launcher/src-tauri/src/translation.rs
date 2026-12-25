@@ -11,7 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tauri::{Emitter, Manager, State, WebviewWindow, async_runtime};
@@ -85,10 +88,14 @@ pub(crate) enum Mode {
 
 type Turn = (Arc<str>, Arc<str>);
 
+/// Superseded requests that may finish at once behind a stalled service.
+const FINISHING: usize = 4;
+
 #[derive(Default)]
 struct Cache {
-    generation: u64,
-    recent: VecDeque<Turn>,
+    // Requests that may still commit, by their order in the dialogue.
+    open: Vec<u64>,
+    recent: VecDeque<(u64, Turn)>,
     // A suffix of completed network turns. Replaying a local hit doesn't
     // change the conversation the server has seen.
     context_len: usize,
@@ -96,7 +103,16 @@ struct Cache {
 
 impl Cache {
     fn context(&self) -> impl Iterator<Item = &Turn> {
-        self.recent.range(self.recent.len() - self.context_len..)
+        self.recent
+            .range(self.recent.len() - self.context_len..)
+            .map(|(_, turn)| turn)
+    }
+
+    /// Whether the request may commit. It never can again.
+    fn close(&mut self, order: u64) -> bool {
+        let open = self.open.len();
+        self.open.retain(|&o| o != order);
+        self.open.len() != open
     }
 
     fn previous(&self, mode: Mode, text: &str) -> Vec<Turn> {
@@ -109,7 +125,7 @@ impl Cache {
             .collect()
     }
 
-    fn remember(&mut self, mode: Mode, input: String, output: Arc<str>, turns: usize) {
+    fn remember(&mut self, order: u64, mode: Mode, input: String, output: Arc<str>, turns: usize) {
         const BYTES: usize = 4096;
         if mode == Mode::History {
             return;
@@ -120,7 +136,7 @@ impl Cache {
             && let Some(index) = self
                 .recent
                 .iter()
-                .rposition(|(text, _)| text.as_ref() == input)
+                .rposition(|(_, (text, _))| text.as_ref() == input)
         {
             if index >= self.recent.len() - self.context_len {
                 self.context_len -= 1;
@@ -130,9 +146,16 @@ impl Cache {
         if self.recent.len() == 64 {
             self.recent.pop_front();
         }
-        self.recent.push_back((input.into(), output));
+        // A superseded line can finish after its successor. Keep the dialogue
+        // in order, and leave out a line older than the rotated context.
+        let at = self.recent.partition_point(|&(o, _)| o < order);
+        let follows = at >= self.recent.len() - self.context_len;
+        self.recent.insert(at, (order, (input.into(), output)));
         if turns == 0 {
             self.context_len = 0;
+            return;
+        }
+        if !follows {
             return;
         }
         self.context_len += 1;
@@ -149,13 +172,20 @@ impl Cache {
                 .iter()
                 .rev()
                 .take(turns.div_ceil(2))
-                .take_while(|(a, b)| {
+                .take_while(|(_, (a, b))| {
                     bytes += a.len() + b.len();
                     bytes <= BYTES / 2
                 })
                 .count();
         }
     }
+}
+
+struct Job {
+    order: u64,
+    // Set once the request leaves for the service.
+    sent: Arc<AtomicBool>,
+    task: async_runtime::JoinHandle<()>,
 }
 
 #[derive(Default)]
@@ -165,7 +195,9 @@ struct Session {
     backoff: Arc<Mutex<Backoff>>,
     revision: u64,
     instructions: Arc<Instructions>,
-    task: Option<async_runtime::JoinHandle<()>>,
+    order: u64,
+    // The current request, after superseded ones that are still finishing.
+    jobs: VecDeque<Job>,
     // Only complete results for this game and this configuration.
     cache: Arc<Mutex<Cache>>,
 }
@@ -179,19 +211,40 @@ impl Session {
         self.cache = Default::default();
     }
 
-    fn cancel(&mut self) -> u64 {
+    fn cancel(&mut self) {
         // Aborting cannot interrupt an executing poll. Revoke its right to
         // commit under the same lock that protects completed turns.
-        let mut cache = self.cache.lock().unwrap();
-        cache.generation += 1;
-        if let Some(task) = self.task.take() {
-            task.abort();
+        self.cache.lock().unwrap().open.clear();
+        for job in self.jobs.drain(..) {
+            job.task.abort();
         }
-        cache.generation
+    }
+
+    /// Replace the current request and return the order of the next one. With
+    /// `keep`, a request the service already has finishes for its line in the
+    /// history, since it may be charged anyway.
+    fn supersede(&mut self, keep: bool) -> u64 {
+        let current = self.order;
+        self.order += 1;
+        let mut cache = self.cache.lock().unwrap();
+        self.jobs.retain(|job| cache.open.contains(&job.order));
+        let dropped = match self.jobs.back() {
+            Some(job) if job.order == current && !(keep && job.sent.load(Ordering::Relaxed)) => {
+                self.jobs.pop_back()
+            }
+            _ if self.jobs.len() > FINISHING => self.jobs.pop_front(),
+            _ => None,
+        };
+        if let Some(job) = dropped {
+            cache.close(job.order);
+            job.task.abort();
+        }
+        self.order
     }
 
     fn set_instructions(&mut self, instructions: Instructions) {
         if instructions != *self.instructions {
+            self.cancel();
             self.instructions = Arc::new(instructions);
             self.cache = Default::default();
         }
@@ -203,9 +256,10 @@ impl Session {
         text: String,
         settle: Duration,
         mode: Mode,
+        keep: bool,
         send: impl Fn(Update<'_>) + Send + Sync + 'static,
     ) {
-        let generation = self.cancel();
+        let order = self.supersede(keep);
         if text.trim().is_empty() || self.instructions.target.is_empty() {
             return;
         }
@@ -214,7 +268,10 @@ impl Session {
         let backoff = self.backoff.clone();
         let instructions = self.instructions.clone();
         let cache = self.cache.clone();
-        self.task = Some(async_runtime::spawn(async move {
+        cache.lock().unwrap().open.push(order);
+        let sent = Arc::new(AtomicBool::new(false));
+        let dispatched = sent.clone();
+        let task = async_runtime::spawn(async move {
             let publish =
                 |text: &str, done: bool, error, retry_after, learned: Option<&api::Call>| {
                     send(Update {
@@ -229,14 +286,19 @@ impl Session {
                     });
                 };
             if mode == Mode::Normal {
-                let cached = cache
-                    .lock()
-                    .unwrap()
-                    .recent
-                    .iter()
-                    .rev()
-                    .find(|(input, _)| input.as_ref() == text)
-                    .map(|(_, output)| output.clone());
+                let cached = {
+                    let mut cache = cache.lock().unwrap();
+                    let output = cache
+                        .recent
+                        .iter()
+                        .rev()
+                        .find(|(_, (input, _))| input.as_ref() == text)
+                        .map(|(_, (_, output))| output.clone());
+                    if output.is_some() {
+                        cache.close(order);
+                    }
+                    output
+                };
                 if let Some(output) = cached {
                     publish(&output, true, None, 0, None);
                     return;
@@ -245,6 +307,7 @@ impl Session {
             let until = backoff.lock().unwrap().until;
             let ready = tokio::time::Instant::now() + settle;
             tokio::time::sleep_until(until.map_or(ready, |limit| limit.max(ready))).await;
+            dispatched.store(true, Ordering::Relaxed);
             let context = cache.lock().unwrap().previous(mode, &text);
             let config = &profiles.active;
             let mut call = api::Call {
@@ -257,7 +320,12 @@ impl Session {
                 &context,
                 &text,
                 &mut call,
-                |partial| publish(partial, false, None, 0, None),
+                |partial| {
+                    // Only the current line shows a preview.
+                    if cache.lock().unwrap().open.last() == Some(&order) {
+                        publish(partial, false, None, 0, None);
+                    }
+                },
             )
             .await
             {
@@ -265,15 +333,16 @@ impl Session {
                     let output: Arc<str> = output.into();
                     {
                         let mut cache = cache.lock().unwrap();
-                        if generation != cache.generation {
+                        if !cache.close(order) {
                             return;
                         }
-                        cache.remember(mode, text, output.clone(), config.context_limit());
+                        cache.remember(order, mode, text, output.clone(), config.context_limit());
                     }
                     *backoff.lock().unwrap() = Backoff::default();
                     publish(&output, true, None, 0, Some(&call));
                 }
                 Err(error) => {
+                    cache.lock().unwrap().close(order);
                     let delay = if error == "rateLimit" {
                         backoff.lock().unwrap().limited(call.retry_after)
                     } else {
@@ -282,7 +351,8 @@ impl Session {
                     publish("", true, Some(error), delay, None);
                 }
             }
-        }));
+        });
+        self.jobs.push_back(Job { order, sent, task });
     }
 }
 
@@ -321,6 +391,7 @@ pub(crate) fn game_translate(
     window: WebviewWindow,
     state: State<'_, Translations>,
     mode: Mode,
+    keep: bool,
     request: String,
     text: String,
     settle_ms: u64,
@@ -336,11 +407,15 @@ pub(crate) fn game_translate(
     if let Some(instructions) = instructions {
         session.set_instructions(instructions);
     }
+    // A local model costs nothing and often serves one request at a time.
+    // Finishing an earlier line there would only delay the current one.
+    let keep = keep && !api::is_local(&session.profiles.active);
     session.translate(
         request,
         text,
         Duration::from_millis(settle_ms),
         mode,
+        keep,
         move |update| {
             if update.omitted_effort || update.omitted_usage {
                 let app = window.app_handle().clone();
@@ -370,42 +445,71 @@ mod tests {
     #[test]
     fn history_rotates_in_whole_turns_without_evicting_local_hits() {
         let mut cache = Cache::default();
+        let mut order = 0..;
+        let mut remember = |cache: &mut Cache, input: &str, output: &str, turns| {
+            let order = order.next().unwrap();
+            cache.remember(order, Mode::Normal, input.into(), output.into(), turns);
+        };
         for i in 1..=9 {
-            cache.remember(Mode::Normal, i.to_string(), "訳".into(), 8);
+            remember(&mut cache, &i.to_string(), "訳", 8);
         }
         assert_eq!(
             cache.context().map(|(s, _)| s.as_ref()).collect::<Vec<_>>(),
             ["6", "7", "8", "9"]
         );
         assert_eq!(cache.recent.len(), 9);
-        cache.remember(Mode::Normal, "あ".repeat(1400), "訳".into(), 8);
+        remember(&mut cache, &"あ".repeat(1400), "訳", 8);
         assert_eq!(cache.context().count(), 0);
-        cache.remember(Mode::Normal, "朝".into(), "morning".into(), 1);
-        cache.remember(Mode::Normal, "夜".into(), "night".into(), 1);
+        remember(&mut cache, "朝", "morning", 1);
+        remember(&mut cache, "夜", "night", 1);
         assert_eq!(cache.context().next().unwrap().0.as_ref(), "夜");
-        cache.remember(Mode::Normal, "雨".into(), "rain".into(), 0);
+        remember(&mut cache, "雨", "rain", 0);
         assert_eq!(cache.context().count(), 0);
-        assert_eq!(cache.recent.back().unwrap().1.as_ref(), "rain");
+        assert_eq!(cache.recent.back().unwrap().1.1.as_ref(), "rain");
+    }
+
+    // spec: HOST-OVL-11
+    #[test]
+    fn a_line_finishing_late_keeps_its_place_in_the_dialogue() {
+        let mut cache = Cache::default();
+        let lines = |cache: &Cache| {
+            cache
+                .context()
+                .map(|(input, _)| input.to_string())
+                .collect::<Vec<_>>()
+        };
+        cache.remember(1, Mode::Normal, "朝".into(), "morning".into(), 4);
+        cache.remember(3, Mode::Normal, "夜".into(), "night".into(), 4);
+        cache.remember(2, Mode::Normal, "昼".into(), "noon".into(), 4);
+        assert_eq!(lines(&cache), ["朝", "昼", "夜"]);
+        for (order, input) in [(5, "雨"), (6, "雪")] {
+            cache.remember(order, Mode::Normal, input.into(), "訳".into(), 4);
+        }
+        assert_eq!(lines(&cache), ["雨", "雪"]);
+        // A rotated context never grows backwards.
+        cache.remember(4, Mode::Normal, "風".into(), "wind".into(), 4);
+        cache.remember(2, Mode::Normal, "空".into(), "sky".into(), 4);
+        assert_eq!(lines(&cache), ["風", "雨", "雪"]);
     }
 
     // spec: HOST-OVL-11
     #[test]
     fn manual_translations_keep_the_live_dialogue_in_order() {
         let mut cache = Cache::default();
-        cache.remember(Mode::Normal, "風".into(), "wind".into(), 4);
-        cache.remember(Mode::Normal, "雨".into(), "shower".into(), 4);
+        cache.remember(1, Mode::Normal, "風".into(), "wind".into(), 4);
+        cache.remember(2, Mode::Normal, "雨".into(), "shower".into(), 4);
         let previous = cache.previous(Mode::Retry, "雨");
         assert_eq!(previous.len(), 1);
         assert_eq!(previous[0].0.as_ref(), "風");
-        cache.remember(Mode::Retry, "雨".into(), "rain".into(), 4);
+        cache.remember(3, Mode::Retry, "雨".into(), "rain".into(), 4);
         assert_eq!(cache.context_len, 2);
         assert_eq!(cache.recent.len(), 2);
-        assert_eq!(cache.recent.back().unwrap().1.as_ref(), "rain");
+        assert_eq!(cache.recent.back().unwrap().1.1.as_ref(), "rain");
         assert!(cache.previous(Mode::History, "風").is_empty());
-        cache.remember(Mode::History, "風".into(), "breeze".into(), 4);
+        cache.remember(4, Mode::History, "風".into(), "breeze".into(), 4);
         assert_eq!(cache.context_len, 2);
         assert_eq!(cache.recent.len(), 2);
-        assert_eq!(cache.recent.front().unwrap().1.as_ref(), "wind");
+        assert_eq!(cache.recent.front().unwrap().1.1.as_ref(), "wind");
     }
 
     // spec: HOST-OVL-11
@@ -487,6 +591,7 @@ mod tests {
             "風が".into(),
             timeout,
             Mode::Normal,
+            true,
             send.clone(),
         );
         session.translate(
@@ -494,6 +599,7 @@ mod tests {
             "風が吹く。".into(),
             Duration::ZERO,
             Mode::Normal,
+            true,
             send.clone(),
         );
         assert_eq!(
@@ -511,7 +617,14 @@ mod tests {
             ("2".into(), "AB".into(), true, None)
         );
         server.join().unwrap();
-        session.translate("3".into(), "風が吹く。".into(), timeout, Mode::Normal, send);
+        session.translate(
+            "3".into(),
+            "風が吹く。".into(),
+            timeout,
+            Mode::Normal,
+            true,
+            send,
+        );
         assert_eq!(
             rx.recv_timeout(timeout).unwrap(),
             ("3".into(), "AB".into(), true, None)
@@ -525,5 +638,111 @@ mod tests {
         assert_eq!(session.cache.lock().unwrap().context_len, 0);
         session.reset();
         assert!(session.instructions.target.is_empty());
+    }
+
+    // spec: HOST-OVL-11
+    #[test]
+    fn a_dispatched_line_finishes_for_the_history_after_the_next_one() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut session = Session {
+            profiles: Arc::new(Profiles {
+                active: Config {
+                    base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                    model: "sample".into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        session.set_instructions(Instructions {
+            target: "en".into(),
+            ..Default::default()
+        });
+        let timeout = Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel();
+        let translate = |session: &mut Session, text: &str, keep| {
+            let tx = tx.clone();
+            session.translate(
+                text.into(),
+                text.into(),
+                Duration::ZERO,
+                Mode::Normal,
+                keep,
+                move |update| {
+                    let text = update.text.to_owned();
+                    tx.send((update.request.to_owned(), text, update.done))
+                        .unwrap();
+                },
+            );
+        };
+        let receive = || {
+            let mut io = BufReader::new(listener.accept().unwrap().0);
+            io.get_ref().set_read_timeout(Some(timeout)).unwrap();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(io.read_line(&mut line).unwrap(), 0);
+                let line = line.to_lowercase();
+                if let Some(value) = line.strip_prefix("content-length: ") {
+                    length = value.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            io.read_exact(&mut vec![0; length]).unwrap();
+            io
+        };
+        let reply = |mut io: BufReader<std::net::TcpStream>, text: &str| {
+            let body = serde_json::json!({
+                "choices": [{ "message": { "content": text }, "finish_reason": "stop" }]
+            })
+            .to_string();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close";
+            let length = body.len();
+            // An aborted request has closed its end.
+            let _ = write!(
+                io.get_mut(),
+                "{head}\r\nContent-Length: {length}\r\n\r\n{body}"
+            );
+        };
+        let next = || rx.recv_timeout(timeout).unwrap();
+        translate(&mut session, "朝", false);
+        let first = receive();
+        translate(&mut session, "昼", true);
+        let second = receive();
+        reply(second, "noon");
+        assert_eq!(next(), ("昼".into(), "noon".into(), true));
+        // The next line replaces only the current request, which is done.
+        translate(&mut session, "夜", false);
+        let third = receive();
+        reply(first, "morning");
+        assert_eq!(next(), ("朝".into(), "morning".into(), true));
+        let context = |session: &Session| {
+            let cache = session.cache.lock().unwrap();
+            cache
+                .context()
+                .map(|(input, _)| input.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(context(&session), ["朝", "昼"]);
+        // Without a place in the history an unfinished request is dropped.
+        translate(&mut session, "雨", false);
+        reply(third, "night");
+        reply(receive(), "rain");
+        assert_eq!(next(), ("雨".into(), "rain".into(), true));
+        assert_eq!(context(&session), ["朝", "昼", "雨"]);
+        // A stalled service holds a bounded number of earlier lines.
+        let stalled: Vec<_> = (0..8)
+            .map(|i| {
+                translate(&mut session, &i.to_string(), true);
+                receive()
+            })
+            .collect();
+        assert_eq!(session.jobs.len(), FINISHING + 1);
+        drop(stalled);
+        session.cancel();
+        assert!(session.jobs.is_empty());
     }
 }

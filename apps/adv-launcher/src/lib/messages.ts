@@ -377,6 +377,13 @@ export const messages: Record<string, [string, string]> = {
   "请补全译文或删除未完成的词条。": ["Complete the translation or remove the unfinished entry.", "訳を入力するか、未完成の項目を削除してください。"],
   "放弃修改": ["Discard changes", "変更を破棄"],
   "保存并使用": ["Save & use", "保存して使用"],
+  "仅保存": ["Save only", "保存のみ"],
+  "保存并开始自动翻译": ["Save & start translating", "保存して自動翻訳を開始"],
+  "继续自动翻译": ["Resume auto-translation", "自動翻訳を再開"],
+  "开始后，新对白会自动发送给此提供方，可能产生费用。": [
+    "Once started, new dialogue is sent to this provider automatically. Charges may apply.",
+    "開始すると、新しい台詞がこのサービスへ自動送信されます。料金が発生する場合があります。",
+  ],
   "可保存多个提供方，在这里或游戏中切换。": [
     "Save multiple providers and switch here or in the game.",
     "複数のサービスを保存して、ここやゲーム中に切り替えられます。",

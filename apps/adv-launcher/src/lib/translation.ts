@@ -146,18 +146,34 @@ interface Update {
 // and may arrive after a newer line or cancellation.
 export function translationStream(show: (update: Update) => void) {
   let active = "";
+  // The last request the launcher received, which can lag behind `active`.
+  let latest = "";
+  const finishing = new Map<string, (update: Update) => void>();
   let revision = 0;
   let sent: Instructions | undefined;
   const listener = subscribeHost<Update>("game-translation", update => {
-    if (update.request !== active) return;
+    if (update.request !== active) {
+      const finish = finishing.get(update.request);
+      if (!update.done || !finish) return;
+      finishing.delete(update.request);
+      finish(update);
+      return;
+    }
     if (update.done) active = "";
     show(update);
   });
   const ready = listener.ready.then(() => true, () => false);
 
+  // `finish` receives the result of the request this one replaces, if the
+  // service already had it. Without it that request is cancelled.
   function submit(reading?: { text: string; readyAt: number; revision: number; instructions: Instructions },
-    mode: "normal" | "retry" | "history" = "normal") {
+    mode: "normal" | "retry" | "history" = "normal", finish?: (update: Update) => void) {
     if (!reading && !active) return;
+    if (active && finish) {
+      finishing.set(active, finish);
+      // An entry this old has left the history.
+      if (finishing.size > 64) finishing.delete(finishing.keys().next().value!);
+    }
     const request = crypto.getRandomValues(new Uint32Array(4)).join("-");
     active = reading ? request : "";
     void ordered(async () => {
@@ -168,7 +184,9 @@ export function translationStream(show: (update: Update) => void) {
       const instructions = reading && (reading.revision !== revision || reading.instructions !== sent)
         ? reading.instructions : null;
       const current = reading?.revision ?? revision;
-      await call("game_translate", { request, text, settleMs, revision: current, instructions, mode }, null);
+      const keep = finishing.has(latest);
+      await call("game_translate", { request, text, settleMs, revision: current, instructions, mode, keep }, null);
+      latest = request;
       revision = current;
       sent = reading?.instructions;
     }).catch((reason) => {

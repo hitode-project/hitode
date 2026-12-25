@@ -10,10 +10,14 @@
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
 
-  let { saved = $bindable(), language = $bindable(""), onconfigured }: {
+  // In a game the form can also start automatic translation, or resume it
+  // after an account error (`blocked`) or a new connection paused it.
+  let { saved = $bindable(), language = $bindable(""), onconfigured, blocked = false, resuming = false }: {
     saved?: TranslationConfig | undefined;
     language?: string;
-    onconfigured?: (config: TranslationConfig) => void;
+    onconfigured?: (config: TranslationConfig, start: boolean) => void;
+    blocked?: boolean;
+    resuming?: boolean;
   } = $props();
   let profileId = $state("");
   let profileName = $state("");
@@ -53,6 +57,9 @@
   const dirty = $derived(!sameEndpoint || profileName.trim() !== saved?.profileName || model.trim() !== saved?.model || target !== saved?.target
     || allowLanHttp !== saved?.allowLanHttp || effort !== saved?.effort || (maxTokens ?? null) !== saved?.maxTokens
     || contextTurns !== saved?.contextTurns || systemPrompt.trim() !== saved?.systemPrompt || !!apiKey || clearKey);
+
+  const reconnects = $derived(!sameEndpoint || model.trim() !== saved?.model || !!apiKey.trim() || clearKey);
+  const starts = $derived(!!onconfigured && (!saved?.profileId || (resuming && (blocked || reconnects))));
 
   function hideKey() {
     revealed = "";
@@ -120,7 +127,7 @@
     }, (reason) => error = translationError(reason));
   });
 
-  async function run(action: Action, id = profileId) {
+  async function run(action: Action, id = profileId, start = false) {
     busy = action;
     resetNotice();
     try {
@@ -144,7 +151,7 @@
       else if (action === "delete") saved = await invokeHost<TranslationConfig>("delete_translation_profile", { id });
       else saved = await invokeHost<TranslationConfig>("save_translation_config", { config });
       edit(saved);
-      if (action === "save") onconfigured?.(saved);
+      if (action === "save") onconfigured?.(saved, start);
     } catch (reason) {
       error = translationError(reason);
     } finally {
@@ -345,6 +352,7 @@
     <div>
       {t("已保存的密钥仅用于原接口格式和地址。")}
       {t("测试时仅翻译一句示例，可能产生费用。")}
+      {#if starts}<div>{t("开始后，新对白会自动发送给此提供方，可能产生费用。")}</div>{/if}
       {#if adapted}<div role="status">{t("服务不支持思考强度，已改为跟随服务。")}</div>{/if}
       {#if error}<div class="error" role="alert">{error}</div>{/if}
     </div>
@@ -352,9 +360,18 @@
       <button class="secondary" disabled={!ready} onclick={() => run("test")}>
         {busy === "test" ? t("正在测试…") : tested ? t("已连接") : t("测试连接")}
       </button>
-      <button class="primary" disabled={!dirty || !ready} onclick={() => run("save")}>
-        {profileId ? t("保存配置") : t("保存并使用")}
-      </button>
+      {#if blocked && !dirty}
+        <button class="primary" disabled={!ready} onclick={() => saved && onconfigured?.(saved, starts)}>
+          {starts ? t("继续自动翻译") : t("继续")}
+        </button>
+      {:else}
+        {#if starts}
+          <button class="secondary" disabled={!dirty || !ready} onclick={() => run("save")}>{t("仅保存")}</button>
+        {/if}
+        <button class="primary" class:wide={starts} disabled={!dirty || !ready} onclick={() => run("save", profileId, starts)}>
+          {starts ? t("保存并开始自动翻译") : profileId ? t("保存配置") : t("保存并使用")}
+        </button>
+      {/if}
     </div>
   </div>
 {/snippet}
@@ -457,7 +474,9 @@
   :global(:root) .save .actions .secondary:disabled { background: var(--field); color: var(--fg3); cursor: default; }
   @container (max-width: 540px) {
     .save { flex-direction: column; align-items: stretch; gap: 12px; }
+    .actions { flex-wrap: wrap; }
     .actions > button { flex: 1; padding-inline: 8px; }
+    .actions > .wide { flex-basis: 100%; }
   }
   @container (max-width: 370px) {
     .protocol :global(.seg) { display: flex; width: 100%; box-sizing: border-box; }
