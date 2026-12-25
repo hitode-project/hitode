@@ -51,6 +51,28 @@ pub const ILLUSTRATION_JANAI_V3_DETAIL: FdatModelSpec = FdatModelSpec {
     sha256: "8ff2ba0b970e6939f3711077f5260fcded16b8388a939a27f153c687ff5da3e0",
 };
 
+/// `IllustrationJaNai V3denoise` (`4x FDAT_M`): native 4× upscale for smaller covers
+/// where 2× would still fall short of 1080p/1440p.
+pub const ILLUSTRATION_JANAI_V3_DENOISE_4X: FdatModelSpec = FdatModelSpec {
+    filename: "4x_IllustrationJaNai_V3denoise_FDAT_M_47k_fp16.safetensors",
+    zip_url: "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3denoise.zip",
+    deflate_start: 65_806_331,
+    deflate_end: 80_808_895,
+    uncompressed_bytes: 16_160_075,
+    sha256: "a15dfc813b1f1138ca3da06c6cbf530dd1acbff0ba0d4eb97b5c021f3facbf6c",
+};
+
+/// `IllustrationJaNai V3detail` (`4x FDAT_M`): native 4× detail-preserving upscale
+/// for smaller covers where 2× would still fall short of 1080p/1440p.
+pub const ILLUSTRATION_JANAI_V3_DETAIL_4X: FdatModelSpec = FdatModelSpec {
+    filename: "4x_IllustrationJaNai_V3detail_FDAT_M_40k_fp16.safetensors",
+    zip_url: "https://github.com/the-database/MangaJaNai/releases/download/3.0.0/IllustrationJaNai_V3detail.zip",
+    deflate_start: 65_805_349,
+    deflate_end: 80_808_063,
+    uncompressed_bytes: 16_160_075,
+    sha256: "87badd2462ec4fe9a4d6a1e971d27cabb17540961ac588a534a7f6e0b9e135cd",
+};
+
 const NUM_GROUPS: usize = 4;
 const BLOCKS_PER_GROUP: usize = 6;
 const DIM: u32 = 120;
@@ -60,12 +82,14 @@ const NUM_HEADS: u32 = 4;
 const HEAD_DIM: u32 = DIM / NUM_HEADS; // 30
 const WINDOW_SIZE: u32 = 8;
 
-const TILE_IN: u32 = 272;
+const TILE_IN_2X: u32 = 272;
+const TILE_IN_4X: u32 = 120;
 const BLEND_IN: u32 = 8;
 const PAD_IN: u32 = 16;
-const MAX_IN: u32 = TILE_IN + PAD_IN * 2; // 304
-const MAX_LATENT: u32 = MAX_IN / 2; // 152 (exact multiple of 8)
-const MAX_OUT: u32 = MAX_IN * 2; // 608
+const MAX_IN_2X: u32 = TILE_IN_2X + PAD_IN * 2; // 304
+const MAX_LATENT: u32 = MAX_IN_2X / 2; // 152 (exact multiple of 8; also == TILE_IN_4X + PAD_IN * 2)
+const MAX_UP0: u32 = MAX_LATENT * 2; // 304
+const MAX_OUT: u32 = MAX_LATENT * 4; // 608
 
 const PARAM_STRIDE: u64 = 256;
 const MAX_PASSES: usize = 384;
@@ -125,6 +149,7 @@ struct GroupOff {
 }
 
 struct ModelOff {
+    scale: u32,
     conv_first: LayerOff,
     groups: [GroupOff; NUM_GROUPS],
     conv_after: u32,
@@ -270,9 +295,22 @@ impl PackedWeights {
         let nh = NUM_HEADS as usize;
         let ws2 = (WINDOW_SIZE * WINDOW_SIZE) as usize;
 
-        let conv_first = LayerOff {
-            w: push_conv3x3(&mut data, "conv_first.1.weight", dim, 12)?,
-            b: push_raw(&mut data, &read_f32("conv_first.1.bias", &[dim])?),
+        let (scale, conv_first) = if tensors.contains_key("conv_first.1.weight") {
+            (
+                2u32,
+                LayerOff {
+                    w: push_conv3x3(&mut data, "conv_first.1.weight", dim, 12)?,
+                    b: push_raw(&mut data, &read_f32("conv_first.1.bias", &[dim])?),
+                },
+            )
+        } else {
+            (
+                4u32,
+                LayerOff {
+                    w: push_conv3x3(&mut data, "conv_first.weight", dim, 3)?,
+                    b: push_raw(&mut data, &read_f32("conv_first.bias", &[dim])?),
+                },
+            )
         };
 
         let mut groups_vec = Vec::with_capacity(NUM_GROUPS);
@@ -384,6 +422,7 @@ impl PackedWeights {
         Ok(Self {
             data,
             off: ModelOff {
+                scale,
                 conv_first,
                 groups: groups_vec.try_into().ok().unwrap(),
                 conv_after,
@@ -542,7 +581,8 @@ impl FdatUpscaler {
             .map_err(|e| format!("failed to allocate FDAT uniform buffer: {e}"))?;
 
         let latent_px = (MAX_LATENT * MAX_LATENT) as usize;
-        let in_px = (MAX_IN * MAX_IN) as usize;
+        let in_px = (MAX_IN_2X * MAX_IN_2X) as usize;
+        let up0_px = (MAX_UP0 * MAX_UP0) as usize;
         let out_px = (MAX_OUT * MAX_OUT) as usize;
         let dim = DIM as usize;
 
@@ -558,7 +598,7 @@ impl FdatUpscaler {
         let buf_ffn = storage_buf("fdat_ffn", latent_px * FFN_MID as usize, Memory::Device)?;
         let buf_small_a = storage_buf("fdat_small_a", 4096, Memory::Device)?;
         let buf_small_b = storage_buf("fdat_small_b", 4096, Memory::Device)?;
-        let buf_up0 = storage_buf("fdat_up0", in_px * dim, Memory::Device)?;
+        let buf_up0 = storage_buf("fdat_up0", up0_px * dim, Memory::Device)?;
         let buf_up2 = storage_buf("fdat_up2", out_px * 3, Memory::Device)?;
         let buf_out = storage_buf("fdat_out", out_px * 3, Memory::Readback)?;
 
@@ -600,7 +640,12 @@ impl FdatUpscaler {
         })
     }
 
-    /// Upscale an RGB8 image (`w * h * 3` bytes) by 2× to `(w * 2, h * 2)` RGB8.
+    /// Native scale factor of the loaded checkpoint (`2` or `4`).
+    pub fn scale(&self) -> u32 {
+        self.off.scale
+    }
+
+    /// Upscale an RGB8 image (`w * h * 3` bytes) by `self.scale()` (`2×` or `4×`).
     pub fn upscale_rgb8(&mut self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         if w == 0 || h == 0 {
             return Err("empty input image".into());
@@ -608,27 +653,29 @@ impl FdatUpscaler {
         if rgb.len() != (w as usize) * (h as usize) * 3 {
             return Err("input RGB buffer length does not match dimensions".into());
         }
-        let out_w = w * 2;
-        let out_h = h * 2;
+        let scale = self.off.scale;
+        let tile_in = if scale == 2 { TILE_IN_2X } else { TILE_IN_4X };
+        let out_w = w * scale;
+        let out_h = h * scale;
         let out_pixels = (out_w as usize) * (out_h as usize);
         let mut accum = vec![0.0f32; out_pixels * 3];
         let mut weight_sum = vec![0.0f32; out_pixels];
 
-        let step = TILE_IN - BLEND_IN;
-        let xs = tile_starts(w, TILE_IN, step);
-        let ys = tile_starts(h, TILE_IN, step);
+        let step = tile_in - BLEND_IN;
+        let xs = tile_starts(w, tile_in, step);
+        let ys = tile_starts(h, tile_in, step);
 
         for &ty in &ys {
-            let tile_h = (h - ty).min(TILE_IN);
+            let tile_h = (h - ty).min(tile_in);
             for &tx in &xs {
-                let tile_w = (w - tx).min(TILE_IN);
+                let tile_w = (w - tx).min(tile_in);
 
                 let mut in_w = tile_w + PAD_IN * 2;
                 let mut in_h = tile_h + PAD_IN * 2;
-                let extra_r = in_w & 1;
-                let extra_b = in_h & 1;
-                in_w += extra_r;
-                in_h += extra_b;
+                if scale == 2 {
+                    in_w += in_w & 1;
+                    in_h += in_h & 1;
+                }
 
                 // Fill input tile HWC with reflect padding at image borders.
                 {
@@ -659,13 +706,13 @@ impl FdatUpscaler {
                     .mapped()
                     .ok_or("fdat output buffer not mappable")?;
                 let out_slice = unsafe { out_ptr.as_ref() };
-                let tile_out_w = in_w * 2;
-                let ox0 = tx * 2;
-                let oy0 = ty * 2;
-                let valid_w = tile_w * 2;
-                let valid_h = tile_h * 2;
-                let pad_out = PAD_IN * 2;
-                let blend_out = BLEND_IN * 2;
+                let tile_out_w = in_w * scale;
+                let ox0 = tx * scale;
+                let oy0 = ty * scale;
+                let valid_w = tile_w * scale;
+                let valid_h = tile_h * scale;
+                let pad_out = PAD_IN * scale;
+                let blend_out = BLEND_IN * scale;
                 let has_left = tx > 0;
                 let has_right = tx + tile_w < w;
                 let has_top = ty > 0;
@@ -708,8 +755,8 @@ impl FdatUpscaler {
         Ok(out)
     }
 
-    /// Upscale an RGBA8 image (`w * h * 4` bytes) by 2×, preserving opaque alpha or
-    /// bilinearly upscaling transparency.
+    /// Upscale an RGBA8 image (`w * h * 4` bytes) by `self.scale()`, preserving opaque
+    /// alpha or bilinearly upscaling transparency.
     pub fn upscale_rgba8(&mut self, rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         if rgba.len() != (w as usize) * (h as usize) * 4 {
             return Err("input RGBA buffer length does not match dimensions".into());
@@ -722,9 +769,10 @@ impl FdatUpscaler {
                 has_alpha = true;
             }
         }
+        let scale = self.off.scale;
         let up_rgb = self.upscale_rgb8(&rgb, w, h)?;
-        let out_w = (w * 2) as usize;
-        let out_h = (h * 2) as usize;
+        let out_w = (w * scale) as usize;
+        let out_h = (h * scale) as usize;
         let mut out = vec![255u8; out_w * out_h * 4];
         for i in 0..(out_w * out_h) {
             out[i * 4] = up_rgb[i * 3];
@@ -734,13 +782,14 @@ impl FdatUpscaler {
         if has_alpha {
             let w_us = w as usize;
             let h_us = h as usize;
+            let inv_scale = 1.0 / scale as f32;
             for oy in 0..out_h {
-                let fy = ((oy as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (h_us - 1) as f32);
+                let fy = ((oy as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (h_us - 1) as f32);
                 let y0 = fy.floor() as usize;
                 let y1 = (y0 + 1).min(h_us - 1);
                 let ty = fy - y0 as f32;
                 for ox in 0..out_w {
-                    let fx = ((ox as f32 + 0.5) * 0.5 - 0.5).clamp(0.0, (w_us - 1) as f32);
+                    let fx = ((ox as f32 + 0.5) * inv_scale - 0.5).clamp(0.0, (w_us - 1) as f32);
                     let x0 = fx.floor() as usize;
                     let x1 = (x0 + 1).min(w_us - 1);
                     let tx = fx - x0 as f32;
@@ -758,14 +807,17 @@ impl FdatUpscaler {
     }
 
     fn run_tile(&mut self, in_w: u32, in_h: u32) -> Result<(), String> {
-        let lw = in_w / 2;
-        let lh = in_h / 2;
-        let out_w = in_w * 2;
-        let out_h = in_h * 2;
+        let scale = self.off.scale;
+        let lw = if scale == 2 { in_w / 2 } else { in_w };
+        let lh = if scale == 2 { in_h / 2 } else { in_h };
+        let up0_w = lw * 2;
+        let up0_h = lh * 2;
+        let out_w = lw * 4;
+        let out_h = lh * 4;
         let l_pixels = lw * lh;
+        let up0_pixels = up0_w * up0_h;
+        let out_pixels = out_w * out_h;
         let wg_l = (lw.div_ceil(8), lh.div_ceil(8));
-        let wg_in = (in_w.div_ceil(8), in_h.div_ceil(8));
-        let wg_out = (out_w.div_ceil(8), out_h.div_ceil(8));
 
         let mut pass_params: Vec<Params> = Vec::with_capacity(300);
         let mut push_param = |p: Params| -> u64 {
@@ -869,6 +921,7 @@ impl FdatUpscaler {
 
         #[derive(Clone, Copy)]
         enum BufId {
+            In,
             Unshuffled,
             Shallow,
             GroupIn,
@@ -885,49 +938,75 @@ impl FdatUpscaler {
 
         let mut ops: Vec<Op> = Vec::with_capacity(300);
 
-        // 1. PixelUnshuffle(2): buf_in -> buf_unshuffled
-        ops.push(Op::Unshuffle(
-            push_param(Params {
-                w: lw,
-                h: lh,
-                in_ch: 3,
-                out_ch: 12,
-                p0: 0,
-                p1: 0,
-                w_off: 0,
-                b_off: 0,
-                c_off: 0,
-                flags: 0,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-            wg_l.0,
-            wg_l.1,
-        ));
+        if scale == 2 {
+            // 1. PixelUnshuffle(2): buf_in -> buf_unshuffled
+            ops.push(Op::Unshuffle(
+                push_param(Params {
+                    w: lw,
+                    h: lh,
+                    in_ch: 3,
+                    out_ch: 12,
+                    p0: 0,
+                    p1: 0,
+                    w_off: 0,
+                    b_off: 0,
+                    c_off: 0,
+                    flags: 0,
+                    _pad0: 0,
+                    _pad1: 0,
+                }),
+                wg_l.0,
+                wg_l.1,
+            ));
 
-        // 2. conv_first.1: buf_unshuffled [12] -> buf_shallow [120]
-        ops.push(Op::Conv3x3 {
-            off: push_param(Params {
-                w: lw,
-                h: lh,
-                in_ch: 12,
-                out_ch: DIM,
-                p0: 0,
-                p1: 0,
-                w_off: self.off.conv_first.w,
-                b_off: self.off.conv_first.b,
-                c_off: 0,
-                flags: FLAG_BIAS,
-                _pad0: 0,
-                _pad1: 0,
-            }),
-            s0: BufId::Unshuffled,
-            s2: BufId::Unshuffled,
-            out: BufId::Shallow,
-            gx: wg_l.0,
-            gy: wg_l.1,
-            gz: DIM,
-        });
+            // 2. conv_first.1: buf_unshuffled [12] -> buf_shallow [120]
+            ops.push(Op::Conv3x3 {
+                off: push_param(Params {
+                    w: lw,
+                    h: lh,
+                    in_ch: 12,
+                    out_ch: DIM,
+                    p0: 0,
+                    p1: 0,
+                    w_off: self.off.conv_first.w,
+                    b_off: self.off.conv_first.b,
+                    c_off: 0,
+                    flags: FLAG_BIAS,
+                    _pad0: 0,
+                    _pad1: 0,
+                }),
+                s0: BufId::Unshuffled,
+                s2: BufId::Unshuffled,
+                out: BufId::Shallow,
+                gx: DIM.div_ceil(16),
+                gy: l_pixels.div_ceil(16),
+                gz: 1,
+            });
+        } else {
+            // Direct 4x: conv_first on RGB input buf_in [3] -> buf_shallow [120]
+            ops.push(Op::Conv3x3 {
+                off: push_param(Params {
+                    w: lw,
+                    h: lh,
+                    in_ch: 3,
+                    out_ch: DIM,
+                    p0: 0,
+                    p1: 0,
+                    w_off: self.off.conv_first.w,
+                    b_off: self.off.conv_first.b,
+                    c_off: 0,
+                    flags: FLAG_BIAS,
+                    _pad0: 0,
+                    _pad1: 0,
+                }),
+                s0: BufId::In,
+                s2: BufId::In,
+                out: BufId::Shallow,
+                gx: DIM.div_ceil(16),
+                gy: l_pixels.div_ceil(16),
+                gz: 1,
+            });
+        }
 
         // Current group input starts at buf_shallow for group 0, then buf_group_in for groups 1..3.
         let mut cur_group_src = BufId::Shallow;
@@ -1353,9 +1432,9 @@ impl FdatUpscaler {
                 s0: BufId::X,
                 s2: cur_group_src,
                 out: grp_out,
-                gx: wg_l.0,
-                gy: wg_l.1,
-                gz: DIM,
+                gx: DIM.div_ceil(16),
+                gy: l_pixels.div_ceil(16),
+                gz: 1,
             });
             cur_group_src = grp_out;
         }
@@ -1379,16 +1458,16 @@ impl FdatUpscaler {
             s0: cur_group_src,
             s2: BufId::Shallow,
             out: BufId::X,
-            gx: wg_l.0,
-            gy: wg_l.1,
-            gz: DIM,
+            gx: DIM.div_ceil(16),
+            gy: l_pixels.div_ceil(16),
+            gz: 1,
         });
 
-        // upsampler.0 + GELU: ConvTranspose2d(120 -> 120, k=4, s=2): [lw, lh] -> [in_w, in_h] in buf_up0
+        // upsampler.0 + GELU: ConvTranspose2d(120 -> 120, k=4, s=2): [lw, lh] -> [up0_w, up0_h] in buf_up0
         ops.push(Op::Deconv {
             off: push_param(Params {
-                w: in_w,
-                h: in_h,
+                w: up0_w,
+                h: up0_h,
                 in_ch: DIM,
                 out_ch: DIM,
                 p0: 0,
@@ -1402,12 +1481,12 @@ impl FdatUpscaler {
             }),
             s0: BufId::X,
             out: BufId::Up0,
-            gx: wg_in.0,
-            gy: wg_in.1,
-            gz: DIM,
+            gx: DIM.div_ceil(16),
+            gy: l_pixels.div_ceil(16),
+            gz: 4,
         });
 
-        // upsampler.2: ConvTranspose2d(120 -> 3, k=4, s=2): [in_w, in_h] -> [out_w, out_h] in buf_up2
+        // upsampler.2: ConvTranspose2d(120 -> 3, k=4, s=2): [up0_w, up0_h] -> [out_w, out_h] in buf_up2
         ops.push(Op::Deconv {
             off: push_param(Params {
                 w: out_w,
@@ -1425,9 +1504,9 @@ impl FdatUpscaler {
             }),
             s0: BufId::Up0,
             out: BufId::Up2,
-            gx: wg_out.0,
-            gy: wg_out.1,
-            gz: 3,
+            gx: 1,
+            gy: up0_pixels.div_ceil(16),
+            gz: 4,
         });
 
         // upsampler.3: Conv2d(3 -> 3, k=3): buf_up2 -> buf_out
@@ -1449,9 +1528,9 @@ impl FdatUpscaler {
             s0: BufId::Up2,
             s2: BufId::Up2,
             out: BufId::Out,
-            gx: wg_out.0,
-            gy: wg_out.1,
-            gz: 3,
+            gx: 1,
+            gy: out_pixels.div_ceil(16),
+            gz: 1,
         });
 
         debug_assert!(pass_params.len() <= MAX_PASSES);
@@ -1475,6 +1554,7 @@ impl FdatUpscaler {
 
         let buf = |id: BufId| -> &Buffer {
             match id {
+                BufId::In => &self.buf_in,
                 BufId::Unshuffled => &self.buf_unshuffled,
                 BufId::Shallow => &self.buf_shallow,
                 BufId::GroupIn => &self.buf_group_in,

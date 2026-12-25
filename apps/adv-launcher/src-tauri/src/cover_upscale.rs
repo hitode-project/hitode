@@ -24,9 +24,15 @@ use tauri::{AppHandle, Manager, State};
 pub(crate) const MODELS_DIR: &str = "models";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FdatFamily {
+    Denoise,
+    Detail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CoverEngine {
     Display(Upscaler),
-    Fdat(FdatModelSpec),
+    Fdat(FdatFamily),
 }
 
 /// Resolution thresholds below which automatic cover upscaling runs.
@@ -43,7 +49,7 @@ const MIN_EDGE: u32 = 16;
 const MAX_INPUT_EDGE: u32 = 2560;
 const MAX_PENDING: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
-const JPEG_QUALITIES: &[u8] = &[92, 85, 78];
+const JPEG_QUALITIES: &[u8] = &[92, 85, 78, 72];
 
 pub(crate) fn parse_threshold(name: Option<&str>) -> Result<Threshold, String> {
     match name.unwrap_or("1080p") {
@@ -69,20 +75,37 @@ pub(crate) fn needs_upscale(width: u32, height: u32, threshold: Threshold) -> bo
     }
 }
 
+pub(crate) fn fdat_prefers_4x(width: u32, height: u32, threshold: Threshold) -> bool {
+    let long = width.max(height);
+    if long > 1024 {
+        return false;
+    }
+    let (w2, h2) = (width * 2, height * 2);
+    let (target_long, target_short) = match threshold {
+        Threshold::P720 => (1280, 720),
+        Threshold::P1080 => (1920, 1080),
+        Threshold::P1440 | Threshold::All => (2560, 1440),
+    };
+    w2.max(h2) < target_long || w2.min(h2) < target_short
+}
+
+fn fdat_spec(family: FdatFamily, use_4x: bool) -> FdatModelSpec {
+    match (family, use_4x) {
+        (FdatFamily::Denoise, false) => fdat::ILLUSTRATION_JANAI_V3_DENOISE,
+        (FdatFamily::Denoise, true) => fdat::ILLUSTRATION_JANAI_V3_DENOISE_4X,
+        (FdatFamily::Detail, false) => fdat::ILLUSTRATION_JANAI_V3_DETAIL,
+        (FdatFamily::Detail, true) => fdat::ILLUSTRATION_JANAI_V3_DETAIL_4X,
+    }
+}
+
 fn parse_filter(name: &str) -> Result<(&'static str, CoverEngine), String> {
     match name {
         "anime4k" => Ok(("anime4k", CoverEngine::Display(Upscaler::Anime4k))),
         "cunny" => Ok(("cunny", CoverEngine::Display(Upscaler::Cunny))),
         "artcnn" => Ok(("artcnn", CoverEngine::Display(Upscaler::Artcnn))),
         "k7" => Ok(("k7", CoverEngine::Display(Upscaler::K7))),
-        "fdat-denoise" => Ok((
-            "fdat-denoise",
-            CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DENOISE),
-        )),
-        "fdat-detail" => Ok((
-            "fdat-detail",
-            CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DETAIL),
-        )),
+        "fdat-denoise" => Ok(("fdat-denoise", CoverEngine::Fdat(FdatFamily::Denoise))),
+        "fdat-detail" => Ok(("fdat-detail", CoverEngine::Fdat(FdatFamily::Detail))),
         _ => Err(format!("unknown cover upscaling filter: {name}")),
     }
 }
@@ -318,9 +341,6 @@ fn store_upscaled(
     if let Some(root) = dir.parent() {
         crate::game_storage::exclude_from_backup(root);
     }
-    if fs::symlink_metadata(&target).is_ok_and(|meta| meta.is_file()) {
-        return Ok(());
-    }
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let tmp = dir.join(format!(
         ".{cache_name}.{}.{}.tmp",
@@ -334,14 +354,36 @@ fn store_upscaled(
     write
 }
 
-fn cached_url(app_data_dir: &Path, original_name: &str, filter: &str) -> Option<String> {
+fn cached_url(
+    app_data_dir: &Path,
+    original_name: &str,
+    filter: &str,
+    min_width: u32,
+    min_height: u32,
+) -> Option<String> {
     let cache_name = covers::upscaled_cache_name(original_name)?;
     let path = covers::upscaled_path(app_data_dir, filter, &cache_name)?;
     let meta = fs::symlink_metadata(&path).ok()?;
-    if meta.is_file() && meta.len() > 0 && meta.len() <= covers::MAX_COVER_BYTES as u64 {
-        covers::upscaled_url_for(filter, &cache_name)
-    } else {
-        None
+    if !meta.is_file() || meta.len() == 0 || meta.len() > covers::MAX_COVER_BYTES as u64 {
+        return None;
+    }
+    let size = imagesize::size(&path).ok()?;
+    if (size.width as u32) < min_width || (size.height as u32) < min_height {
+        return None;
+    }
+    covers::upscaled_url_for(filter, &cache_name)
+}
+
+fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold) -> u32 {
+    match engine {
+        CoverEngine::Display(_) => 2,
+        CoverEngine::Fdat(_) => {
+            if fdat_prefers_4x(w, h, threshold) {
+                4
+            } else {
+                2
+            }
+        }
     }
 }
 
@@ -369,11 +411,18 @@ fn process_one(
     if !needs_upscale(w, h, threshold) {
         return Ok(None);
     }
-    if let Some(url) = cached_url(app_data_dir, original_name, filter_name) {
+    let scale = desired_scale(engine, w, h, threshold);
+    if let Some(url) = cached_url(
+        app_data_dir,
+        original_name,
+        filter_name,
+        w * scale,
+        h * scale,
+    ) {
         return Ok(Some(url));
     }
     let (w, h, rgb) = decode_rgb8(mime, &bytes, threshold)?;
-    let scaled = match engine {
+    let (out_scale, scaled) = match engine {
         CoverEngine::Display(filter) => {
             if upscaler.is_none() {
                 *upscaler = Some(
@@ -382,25 +431,28 @@ fn process_one(
                 );
             }
             match upscaler.as_mut().unwrap().upscale_rgb8(filter, w, h, &rgb) {
-                Ok(pixels) => pixels,
+                Ok(pixels) => (2u32, pixels),
                 Err(error) => {
                     *upscaler = None;
                     return Err(format!("cover upscaling failed: {error}"));
                 }
             }
         }
-        CoverEngine::Fdat(spec) => {
+        CoverEngine::Fdat(family) => {
+            let spec = fdat_spec(family, scale == 4);
             let needs_init = fdat_runner
                 .as_ref()
-                .is_none_or(|(loaded, _)| *loaded != filter_name);
+                .is_none_or(|(loaded, _)| *loaded != spec.filename);
             if needs_init {
                 *fdat_runner = None;
                 let model_bytes = ensure_fdat_model(app_data_dir, spec)?;
                 let runner = FdatUpscaler::from_safetensors(&model_bytes)?;
-                *fdat_runner = Some((filter_name, runner));
+                *fdat_runner = Some((spec.filename, runner));
             }
-            match fdat_runner.as_mut().unwrap().1.upscale_rgb8(&rgb, w, h) {
-                Ok(pixels) => pixels,
+            let runner = &mut fdat_runner.as_mut().unwrap().1;
+            let runner_scale = runner.scale();
+            match runner.upscale_rgb8(&rgb, w, h) {
+                Ok(pixels) => (runner_scale, pixels),
                 Err(error) => {
                     *fdat_runner = None;
                     return Err(format!("FDAT cover upscaling failed: {error}"));
@@ -408,7 +460,7 @@ fn process_one(
             }
         }
     };
-    let encoded = encode_jpeg(w * 2, h * 2, &scaled)?;
+    let encoded = encode_jpeg(w * out_scale, h * out_scale, &scaled)?;
     store_upscaled(app_data_dir, filter_name, &cache_name, &encoded).map_err(|e| e.to_string())?;
     Ok(covers::upscaled_url_for(filter_name, &cache_name))
 }
@@ -602,7 +654,14 @@ pub(crate) async fn cover_upscale(
         if !needs_upscale(w, h, parsed_threshold) {
             return Ok(None);
         }
-        if let Some(url) = cached_url(&app_data_dir, &original_name, filter_name) {
+        let scale = desired_scale(parsed_filter, w, h, parsed_threshold);
+        if let Some(url) = cached_url(
+            &app_data_dir,
+            &original_name,
+            filter_name,
+            w * scale,
+            h * scale,
+        ) {
             return Ok(Some(url));
         }
         if activity.is_busy() {
@@ -735,21 +794,20 @@ mod tests {
     fn parses_fdat_cover_filters() {
         assert_eq!(
             parse_filter("fdat-denoise").unwrap(),
-            (
-                "fdat-denoise",
-                CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DENOISE)
-            )
+            ("fdat-denoise", CoverEngine::Fdat(FdatFamily::Denoise))
         );
         assert_eq!(
             parse_filter("fdat-detail").unwrap(),
-            (
-                "fdat-detail",
-                CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DETAIL)
-            )
+            ("fdat-detail", CoverEngine::Fdat(FdatFamily::Detail))
         );
+        assert!(fdat_prefers_4x(801, 560, Threshold::P1080));
+        assert!(fdat_prefers_4x(822, 509, Threshold::P1080));
+        assert!(fdat_prefers_4x(600, 423, Threshold::P1080));
+        assert!(!fdat_prefers_4x(1000, 708, Threshold::P1080));
+        assert!(!fdat_prefers_4x(1280, 720, Threshold::P1080));
         assert!(!verify_fdat_bytes(
             b"bad",
-            fdat::ILLUSTRATION_JANAI_V3_DENOISE
+            fdat::ILLUSTRATION_JANAI_V3_DENOISE_4X
         ));
     }
 }
