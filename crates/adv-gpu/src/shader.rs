@@ -16,7 +16,7 @@ pub(crate) mod blend;
 #[cfg(feature = "precompile")]
 pub(crate) mod compile;
 #[cfg(feature = "precompile")]
-pub use compile::{Precompiled, precompile};
+pub use compile::{PrecompileOptions, Precompiled, precompile, precompile_with};
 
 #[non_exhaustive]
 pub enum Source<'a> {

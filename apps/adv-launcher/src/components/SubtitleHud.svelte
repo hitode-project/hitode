@@ -3,7 +3,7 @@
   import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { dateEdits, globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
-  import type { Novel } from "../lib/host";
+  import type { Linked } from "../lib/metadata";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleAction } from "../lib/key-layouts";
@@ -29,7 +29,7 @@
 
   interface Props {
     gameId: string;
-    work: Novel | null | undefined;
+    game?: Linked | null | undefined;
     codepage: number;
     panel: boolean;
     playing: boolean;
@@ -40,7 +40,7 @@
     onback: (() => void) | undefined;
     onresume: () => void;
   }
-  let { gameId, work, codepage, panel, playing, compact, frame, inset, onopen, onback, onresume }: Props = $props();
+  let { gameId, game, codepage, panel, playing, compact, frame, inset, onopen, onback, onresume }: Props = $props();
 
   type Tab = "text" | "streams" | "vocabulary" | "style";
   const touch = $derived(device.touch || device.phone);
@@ -815,7 +815,7 @@
     {#if target && vocabulary}
       <div class="inner scroll" hidden={tab !== "vocabulary"}>
         {#key target.id}
-          <SubtitleGlossary bind:this={glossary} {target} {work} local={vocabulary} onsave={saveVocabulary} />
+          <SubtitleGlossary bind:this={glossary} {target} {game} local={vocabulary} onsave={saveVocabulary} />
         {/key}
       </div>
     {/if}

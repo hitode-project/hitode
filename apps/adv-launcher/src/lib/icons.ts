@@ -24,6 +24,7 @@ export const icons = {
   disk: '<rect x="2" y="4.5" width="12" height="7" rx="1.5"/><path d="M4.5 9h.01M7 9h.01" stroke-width="1.8"/>',
   sliders: '<path d="M3 4.5h6M12 4.5h1M3 11.5h1M7 11.5h6"/><circle cx="10.5" cy="4.5" r="1.5"/><circle cx="5.5" cy="11.5" r="1.5"/>',
   search: '<circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/>',
+  "chevron-up": '<path d="M4 10l4-4 4 4"/>',
   "chevron-down": '<path d="M4 6l4 4 4-4"/>',
   "chevron-left": '<path d="M10 3.5L5.5 8l4.5 4.5"/>',
   "chevron-right": '<path d="M6 3.5l4.5 4.5L6 12.5"/>',

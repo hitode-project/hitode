@@ -5,13 +5,15 @@
     coverUrl?: string | undefined;
     /** Extra dimmed, blurred layer under a dialog. */
     dim?: boolean;
+    /** The light spreads out as the screen opens. */
+    bloom?: boolean;
   }
 
-  let { cover, coverUrl, dim = false }: Props = $props();
+  let { cover, coverUrl, dim = false, bloom = false }: Props = $props();
 </script>
 
 <div class="backdrop" aria-hidden="true">
-  <div class="bd {cover}" style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined}></div>
+  <div class="bd {cover}" class:bloom style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined}></div>
   <div class="scrim"></div>
   {#if dim}
     <div class="dim"></div>
@@ -29,6 +31,13 @@
     inset: -20%;
     filter: blur(90px) saturate(1.1);
     opacity: 0.55;
+  }
+  .bloom { animation: bloom 0.9s var(--ease-glide) both; }
+  @keyframes bloom {
+    from { opacity: 0; transform: scale(0.6); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .bloom { animation: none; }
   }
   .scrim {
     position: absolute;

@@ -6,6 +6,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
+  import { popStar } from "../lib/star";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
 
@@ -53,7 +54,7 @@
     </button>
   {/if}
   {#if variant === "immersive" && !libraryOnly}
-    <button class="ghost saves" aria-label={t("存档")}
+    <button class="ghost saves" aria-label={t("存档")} title={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
       {#if pendingCloud}
@@ -71,9 +72,12 @@
     aria-label={t("收藏")}
     aria-pressed={game.favorite}
     title={t("收藏")}
-    onclick={() => void library.toggleFavorite(game.id)}
+    onclick={(event) => {
+      popStar(event.currentTarget.querySelector("svg"), !game.favorite);
+      void library.toggleFavorite(game.id);
+    }}
   >
-    <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
+    <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill="currentColor" fill-opacity={game.favorite ? 1 : 0} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
     {#if variant === "immersive"}<span>{t("收藏")}</span>{/if}
   </button>
   <button
@@ -108,6 +112,7 @@
   .saves .sync-dot.danger {
     background: var(--danger);
   }
+  .fav svg { overflow: visible; transition: fill-opacity var(--motion-fast) ease; }
   .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
   .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
   :global([data-layout="floating"]) .phone { margin-top: 18px; }

@@ -1,19 +1,18 @@
 <script lang="ts">
   import { flushSync } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { slide } from "svelte/transition";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
   import { BACKDROPS, IMMERSIVE_BACKGROUNDS, SKINS } from "../lib/skins";
   import { appearance, prefs, type Prefs } from "../lib/prefs.svelte";
   import { setPref as set } from "../lib/settings-form.svelte";
+  import { motionMs, reduced } from "../lib/reduced-motion";
   import SettingsAccent from "./SettingsAccent.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
 
   let { phone = false }: { phone?: boolean } = $props();
   const variant = $derived(phone ? "phone" : "page");
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
 
   function setVisual<K extends keyof Prefs>(key: K, value: Prefs[K]) {
     if (prefs[key] === value) return;
@@ -21,10 +20,11 @@
       set(key, value);
       return;
     }
-    document.startViewTransition(() => {
+    const transition = document.startViewTransition(() => {
       set(key, value);
       flushSync();
     });
+    void transition?.ready.catch(() => {});
   }
 </script>
 
@@ -73,20 +73,20 @@
     <SettingsAccent touch={phone || device.touch} />
   </div>
   {#if appearance.skin.layout === "immersive"}
-    <div class="row" transition:slide={{ duration: reduced.current ? 0 : 180 }}>
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("背景")}</span>
       <SettingsSeg {variant} label={t("背景")} value={prefs.immersiveBackground}
         options={IMMERSIVE_BACKGROUNDS.map(([value, label]) => ({ value, label: t(label) }))}
         onpick={(v) => set("immersiveBackground", v)} />
     </div>
   {:else if appearance.skin.layout === "collage"}
-    <div class="row" transition:slide={{ duration: reduced.current ? 0 : 180 }}>
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("摆整齐")}</span>
       <SettingsSwitch label={t("摆整齐")} checked={prefs.tidyCollage}
         touch={phone || device.touch} onchange={(v) => set("tidyCollage", v)} />
     </div>
   {:else if appearance.skin.backdrops}
-    <div class="row" transition:slide={{ duration: reduced.current ? 0 : 180 }}>
+    <div class="row" transition:slide={{ duration: motionMs("base") }}>
       <span>{t("背景")}</span>
       <div class="backgrounds" role="group" aria-label={t("背景")}>
         {#each BACKDROPS as [value, label] (value)}

@@ -9,6 +9,7 @@
   const route = $derived(nav.route);
   const inSettings = $derived(
     route.name === "settings" ||
+    route.name === "about" ||
     route.name === "advanced" ||
     route.name === "diagnostics" ||
     route.name === "appearance" ||
@@ -100,6 +101,9 @@
     --nav-height: clamp(46px, 7.6vh, 54px);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
+  }
+  .side.floating::-webkit-scrollbar {
+    display: none;
   }
   .floating .drag, .floating .navlabel, .floating .spacer { display: none; }
   .floating .rail-divider {

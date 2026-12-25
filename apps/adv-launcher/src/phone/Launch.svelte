@@ -1,28 +1,53 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import { t } from "../lib/i18n.svelte";
+  import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { jit } from "../lib/jit.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
+  import { dissolve } from "../lib/cover-flight";
+  import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
+  import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
+  const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
   const game = $derived(library.get(gameId));
+  const rawCover = $derived(
+    game
+      ? (appearance.skin.layout === "immersive" ? immersiveArtUrl(game, immersiveStage.current) : game.coverUrl)
+      : undefined,
+  );
+  const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
   const flow = new LaunchFlow(() => gameId);
+  const tinted = $derived(appearance.skin.layout !== "split");
+
+  let screen = $state<HTMLElement>();
+  $effect(() => {
+    const node = screen;
+    // While an effect is torn down, state still reads as it was.
+    return () => queueMicrotask(() => { if (node && nav.route.name === "game") dissolve(node); });
+  });
   const blurred = $derived(!!game && game.nsfw && prefs.blurAdult && !library.revealed[game.id]);
 </script>
 
-<div class="launch">
-  <div class="bd {game?.cover ?? 'cv1'}" aria-hidden="true"></div>
-  <div class="scrim" aria-hidden="true"></div>
+<div class="launch" class:tinted bind:this={screen}>
+  {#if tinted && game}
+    <LaunchBackdrop {game} />
+  {:else}
+    <div class="bd {game?.cover ?? 'cv1'}" aria-hidden="true"></div>
+    <div class="scrim" aria-hidden="true"></div>
+  {/if}
 
   <div class="body">
     <div class="center">
       {#if game}
-        <div class="cv"><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={blurred}></div></div>
-        <h1 lang="ja">{game.title}</h1>
+        <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined} class:blur={blurred}></div></div>
+        <h1 lang={textLang(game.title)} data-title={game.id}>{game.title}</h1>
 
         {#if flow.view === "prepare"}
           <div class="state fade">
@@ -110,7 +135,7 @@
     {#if !game}
       <div class="acts"><button class="btn primary" onclick={() => nav.home()}>{t("返回")}</button></div>
     {:else if flow.view === "prepare"}
-      <div class="acts"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
+      <div class="acts fade"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
     {:else if flow.view === "jit-wait"}
       <div class="acts fade">
         <button class="btn quiet" onclick={() => flow.withoutJit()}>{t("不等了，直接开始")}</button>
@@ -202,6 +227,10 @@
     height: 620px;
     filter: blur(70px) saturate(1.1);
     opacity: 0.6;
+    animation: bloom 0.9s var(--ease-glide) both;
+  }
+  @keyframes bloom {
+    from { opacity: 0; transform: scale(0.6); }
   }
   .scrim {
     position: absolute;
@@ -221,6 +250,9 @@
     display: flex;
     flex-direction: column;
     scrollbar-width: none;
+  }
+  .body::-webkit-scrollbar {
+    display: none;
   }
   .center {
     flex: 1 0 auto;
@@ -341,8 +373,13 @@
     outline-offset: 2px;
   }
   .fade {
-    animation: fade 0.24s ease;
+    animation: fade var(--motion-medium) ease;
   }
+  /* The words of the old screen are on their way out first. */
+  :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
+  /* Classic keeps its neutral ground. */
+  .launch.tinted { --fg2: color-mix(in oklab, var(--fg) 84%, transparent); --fg3: color-mix(in oklab, var(--fg) 76%, transparent); --field: color-mix(in srgb, var(--fg) 13%, transparent); }
+  .tinted .fill { background: var(--accent); }
   @keyframes fade {
     from {
       opacity: 0;
@@ -352,6 +389,7 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
+    .bd,
     .fade {
       animation: none;
     }

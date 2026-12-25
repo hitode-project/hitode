@@ -1,14 +1,16 @@
 <script lang="ts">
+  import { popStar } from "../lib/star";
   import { libraryOnly } from "../lib/bridge";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
+  import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The "更多操作" menu of the manage screen's detail panel, also used as the
   // desktop card context menu when `position` is given.
@@ -24,8 +26,8 @@
     position?: { x: number; y: number } | null;
     /** When provided, prepends launch / favorite / settings / reveal actions. */
     canLaunch?: boolean;
-    onlaunch?: () => void;
-    onsettings?: () => void;
+    onlaunch?: (game: Game) => void;
+    onsettings?: (game: Game) => void;
   }
 
   let {
@@ -41,7 +43,6 @@
     onsettings,
   }: Props = $props();
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let confirming = $state(false);
   let copyInfo = $state<RemovableCopy | null>(null);
   let deleteCopy = $state(false);
@@ -118,9 +119,11 @@
     }
   }
 
-  function go(run: () => void) {
+  function go(run: (game: Game) => void) {
+    // The game goes with the menu.
+    const target = game;
     onclose();
-    run();
+    run(target);
   }
 
   $effect(() =>
@@ -143,8 +146,9 @@
   aria-label={t("更多操作")}
   tabindex="-1"
   bind:this={menu}
+  {@attach returnFocus}
   {onkeydown}
-  transition:fly={{ y: -4, duration: reduced.current ? 0 : 140 }}
+  transition:fly={{ y: -4, duration: motionMs("fast") }}
 >
   {#if !confirming}
     {#if onlaunch}
@@ -154,7 +158,8 @@
           <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
         </button>
       {/if}
-      <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+      <button class="mi" role="menuitemcheckbox" aria-checked={game.favorite}
+              onclick={(event) => { popStar(event.currentTarget.querySelector("svg"), !game.favorite); void library.toggleFavorite(game.id); }}>
         <span class="ic">
           <svg width="15" height="15" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
         </span>
@@ -168,7 +173,7 @@
         </button>
       {/if}
       {#if canReveal(game.path)}
-        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(() => reveal(game.path))}>
+        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go((game) => reveal(game.path))}>
           <span class="ic"><Icon name="folder" size={15} /></span>
           <span>{t(revealLabel())}</span>
         </button>
@@ -192,7 +197,7 @@
       <span>{t("隐藏封面")}</span>
       <span class="r ck" class:on={game.nsfw}><Icon name="check" stroke={1.8} /></span>
     </button>
-    <button class="mi" role="menuitem" onclick={() => go(() => { library.focus = game.id; nav.go({ name: "report", gameId: game.id }); })}>
+    <button class="mi" role="menuitem" onclick={() => go((game) => nav.go({ name: "report", gameId: game.id }))}>
       <svg class="ic" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 14V2.5M3.5 3h8.2l-1.7 3 1.7 3H3.5"></path></svg>
       <span>{t("报告问题…")}</span>
     </button>
@@ -228,21 +233,19 @@
     z-index: 6;
     width: 256px;
     box-sizing: border-box;
-    padding: 6px;
-    border-radius: 12px;
-    background: var(--pop);
-    box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
+    padding: var(--menu-padding);
+    border-radius: var(--menu-radius);
+    background: var(--menu-bg);
+    box-shadow: var(--menu-shadow);
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     outline: none;
   }
   :global([data-layout="floating"]) .menu {
-    background: var(--panel);
     border-radius: 24px;
     padding: 10px;
-    max-height: calc(100vh - 28px);
-    overflow-y: auto;
-    box-shadow: var(--shadow);
   }
   :global([data-layout="floating"]) .menu:not(.fixed) {
     top: auto;
@@ -252,7 +255,7 @@
   .menu.fixed {
     position: fixed;
     right: auto;
-    z-index: 40;
+    z-index: var(--z-popover);
   }
   @keyframes pop {
     from {
@@ -309,7 +312,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;

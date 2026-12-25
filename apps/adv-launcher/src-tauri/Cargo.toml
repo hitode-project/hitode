@@ -23,6 +23,7 @@ sha2 = "0.10.9"
 
 [dependencies]
 adv-codepage.workspace = true
+adv-display = { path = "../../../crates/adv-display" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
@@ -34,6 +35,7 @@ jpeg-encoder = "0.6.1"
 png = "0.18.1"
 imagesize = { version = "0.15", default-features = false, features = ["jpeg", "png", "webp"] }
 sha2 = "0.10.9"
+miniz_oxide = "0.9"
 fontdb = { version = "0.24", default-features = false, features = ["fs"] }
 chrono = { version = "=0.4.45", default-features = false, features = ["clock"] }
 tauri = { version = "=2.12.3", features = ["macos-private-api"] }

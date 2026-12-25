@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { onMount } from "svelte";
   import Cover from "../components/Cover.svelte";
   import Subpage from "../components/Subpage.svelte";
@@ -15,6 +16,7 @@
     type PendingTransaction,
     type RecoveryAction,
   } from "../lib/saves.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let loading = $state(true);
   let busy = $state(false);
@@ -168,7 +170,7 @@
   {#if pendingTxs.length}
     <div class="tx-list">
       {#each pendingTxs as tx (tx.txId)}
-        <div class="notice tx-row" role="alert">
+        <div class="notice tx-row" transition:unfold role="alert">
           <div class="tx-info">
             <strong>{gameTitle(tx.gameId)}</strong>
             <span>{t("上次存档切换未完成")}</span>
@@ -229,7 +231,7 @@
                 <Cover {game} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
               {/if}
               <div class="info">
-                <div class="title ellipsis" lang="ja">{game?.title ?? row.gameId}</div>
+                <div class="title ellipsis" lang={textLang(game?.title ?? row.gameId)}>{game?.title ?? row.gameId}</div>
                 <div class="sub tabular">
                   {t("{0} 个存档集 · {1} 份备份", row.setCount, row.backupCount)}{#if row.bytes > 0} · {storageSize(row.bytes)}{/if}
                 </div>
@@ -257,14 +259,14 @@
         <div class="rows">
           {#each saveOverview.orphans as orphan (orphan.gameId)}
             {@const record = library.record(orphan.gameId)}
-            <div class="row">
+            <div class="row" transition:unfold>
               <div class="orphan-lead">
                 {#if record}
                   <Cover game={record} style="width: 32px; flex: 0 0 auto; border-radius: 4px" />
                 {/if}
                 <div class="info">
                   {#if record}
-                    <div class="title ellipsis" lang="ja">{record.title}</div>
+                    <div class="title ellipsis" lang={textLang(record.title)}>{record.title}</div>
                   {:else}
                     <div class="mono ellipsis">{orphan.gameId}</div>
                   {/if}

@@ -4,12 +4,13 @@
 
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
-  import { fade, fly } from "svelte/transition";
+  import { cubicOut } from "svelte/easing";
+  import { fly, type TransitionConfig } from "svelte/transition";
   import DetailExtras from "../components/DetailExtras.svelte";
   import DetailMetadata from "../components/DetailMetadata.svelte";
   import AddGameButton from "../components/AddGameButton.svelte";
   import { t } from "../lib/i18n.svelte";
+  import EmptyStack from "../components/EmptyStack.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
   import LibraryGrid from "../components/LibraryGrid.svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
@@ -30,15 +31,17 @@
   import { watchOverlap } from "../lib/reflow";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { bylineLabel } from "../lib/format";
+  import { showLastGame } from "../lib/last-game.svelte";
   import { library, type LibraryView } from "../lib/library.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const floating = $derived(appearance.floatingLibrary);
   let toolbar = $state<HTMLElement>();
   let overArt = $state(false);
@@ -103,18 +106,35 @@
     view.clearSelection();
   }
 
+  /**
+   * One transition both ways, so a page closed while it opens turns around
+   * where it is. The floating page moves only its content, by `--away`.
+   */
+  function detailPage(_node: Element) {
+    return ((options?: { direction: "in" | "out" }) => {
+      const leaving = options?.direction === "out";
+      const entrance = animateDetail ? motionMs(floating ? "slow" : "medium") : 0;
+      return {
+        duration: leaving ? motionMs("base") : entrance,
+        easing: cubicOut,
+        css: (t: number, u: number) => `opacity: ${t};` + (floating ? `--away: ${u}` : `transform: translateX(${u * 24}px)`),
+      };
+    }) as () => TransitionConfig;
+  }
+
   function removed(deletedFiles = false) {
     closeDetail();
     manageId = null;
     undoToast = !deletedFiles;
   }
 
-  onMount(() => { if (grid) grid.scrollTop = scrollTop; });
+  onMount(() => {
+    if (grid) grid.scrollTop = scrollTop;
+    showLastGame(grid);
+  });
 
   onDestroy(() => {
     remembered = { searching, query, scrollTop };
-    if (!device.phone) return;
-    if (!library.focus && view.detailOpen) library.focus = view.selectedId;
   });
 
   // The back gesture closes the detail page, then the search field; the
@@ -205,11 +225,7 @@
   <AndroidStorageBanner />
   {@render categories()}
   <main class="empty">
-    <div aria-hidden="true" class="stack">
-      <div class="ghost-card" style="transform: rotate(-6deg) translateY(6px); opacity: .6"></div>
-      <div class="ghost-card" style="width: 76px"></div>
-      <div class="ghost-card" style="transform: rotate(6deg) translateY(6px); opacity: .6"></div>
-    </div>
+    <EmptyStack />
     <h2>{t("添加游戏文件夹")}</h2>
     <div class="empty-actions">
       <AddGameButton />
@@ -264,7 +280,7 @@
   <AndroidStorageBanner />
 
   {#if searching && !floating}
-    <div class="search" transition:fly={{ y: -8, duration: reduced.current ? 0 : 160 }}>
+    <div class="search" transition:fly={{ y: -8, duration: motionMs("fast") }}>
       {@render searchField()}
       {@render cancelSearch()}
     </div>
@@ -294,11 +310,9 @@
     class:floating
     class:cover-wash={!floating}
     style:--cover-hue={tint}
-    class:animate={animateDetail}
     role="dialog"
     aria-label={t("游戏详情")}
-    in:fade={{ duration: reduced.current || !animateDetail ? 0 : floating ? 180 : 0 }}
-    out:fly={floating ? { y: 28, duration: reduced.current ? 0 : 200 } : { x: 24, duration: reduced.current ? 0 : 180 }}
+    transition:detailPage
   >
     <div class="page-body">
       <div class="back">
@@ -309,8 +323,8 @@
       <div class="detail-grid" class:cover-wash={floating} class:theme-panel={floating}>
         <div class="hero">
           <DetailCover {game} ontint={(hue) => { tint = hue; }} />
-          <h2 lang="ja">{game.title}</h2>
-          {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+          <h2 lang={textLang(game.title)} data-title={game.id}>{game.title}</h2>
+          {#if bylineLabel(game.brand, game.year)}<div class="byline" lang={textLang(game.brand)}>{bylineLabel(game.brand, game.year)}</div>{/if}
         </div>
 
         <div class="detail-col">
@@ -340,7 +354,7 @@
 {/if}
 
 {#if undoToast}
-  <div class="toast" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
+  <div class="toast" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
     <span style="flex: 1">{t("已从游戏库移除")}</span>
     <button onclick={() => { void library.undoRemove(); undoToast = false; }}>{t("撤销")}</button>
   </div>
@@ -377,10 +391,13 @@
     grid-area: 1 / 1 / 2 / 3;
     margin-right: 58px;
     z-index: 2;
-    animation: pill-in .2s cubic-bezier(.2, .8, .2, 1);
+    animation: pill-in var(--motion-base) var(--ease-enter);
   }
   @keyframes pill-in {
     from { opacity: 0.72; transform: translateX(-8px); }
+  }
+  input::-webkit-search-cancel-button {
+    display: none;
   }
   .clear-search {
     all: unset;
@@ -436,10 +453,10 @@
   }
   @media (prefers-reduced-motion: no-preference) {
     .top.floating :is(.tools, .quiet) {
-      transition: opacity .15s ease-out .06s, transform .18s ease-out .04s, visibility 0s .04s;
+      transition: opacity var(--motion-fast) ease-out .06s, transform var(--motion-base) ease-out .04s, visibility 0s .04s;
     }
     .top.floating :is(.tools, .quiet)[inert] {
-      transition: opacity .1s ease-in, transform .12s ease-in, visibility 0s .12s;
+      transition: opacity var(--motion-press) ease-in, transform var(--motion-fast) ease-in, visibility 0s var(--motion-fast);
     }
   }
   .floating .tools :global(.add-game > button) {
@@ -471,7 +488,7 @@
     mask-image: var(--fade);
   }
   @media (prefers-reduced-motion: no-preference) {
-    .dock { transition: translate .22s ease-out; }
+    .dock { transition: translate var(--motion-medium) ease-out; }
     .over-art .dock { translate: 0 -3px; }
   }
   .top {
@@ -518,7 +535,7 @@
     font-size: 13px;
     white-space: nowrap;
     cursor: pointer;
-    transition: background-color 0.18s ease, color 0.18s ease;
+    transition: background-color var(--motion-base) ease, color var(--motion-base) ease;
   }
   .chips :global(.chip.on) {
     background: var(--fg);
@@ -570,19 +587,6 @@
     text-align: center;
     padding: 0 24px calc(var(--safe-bottom) + 96px);
   }
-  .stack {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    margin-bottom: 32px;
-  }
-  .ghost-card {
-    width: 64px;
-    aspect-ratio: 5 / 7;
-    border-radius: 7px;
-    background: var(--field);
-    border: 1px solid var(--line);
-  }
   .empty h2 {
     margin: 0;
     font-size: 24px;
@@ -603,19 +607,6 @@
     z-index: 5;
     overflow: hidden;
   }
-  .page.animate:not(.floating) {
-    animation: in 0.24s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-  @keyframes in {
-    from {
-      transform: translateX(24px);
-      opacity: 0;
-    }
-    to {
-      transform: none;
-      opacity: 1;
-    }
-  }
   .page.floating {
     background-color: var(--bg);
     background-color: var(--glass-fill);
@@ -624,12 +615,7 @@
   }
   /* Keep the full-screen blur stationary. Only composite the detail content
      during entry, without sampling a different slice of the grid every frame. */
-  @media (prefers-reduced-motion: no-preference) {
-    .page.floating.animate .page-body {
-      animation: rise .26s cubic-bezier(.2, .8, .2, 1);
-    }
-  }
-  @keyframes rise { from { transform: translate3d(0, 36px, 0); opacity: 0; } }
+  .page.floating .page-body { translate: 0 calc(var(--away, 0) * 36px); }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
   .page-body, .grid-wrap.floating { scrollbar-width: none; }
   .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }
@@ -755,7 +741,6 @@
     }
   }
   @media (prefers-reduced-motion: reduce) {
-    .page.animate:not(.floating),
     .top.floating .search-pill.active-search {
       animation: none;
     }

@@ -1,14 +1,11 @@
 <script lang="ts">
   import AddGameButton from "./AddGameButton.svelte";
+  import EmptyStack from "./EmptyStack.svelte";
   import { t } from "../lib/i18n.svelte";
 </script>
 
 <main class="empty">
-  <div aria-hidden="true" class="stack">
-    <div class="ghost-card" style="transform: rotate(-6deg) translateY(6px); opacity: .6"></div>
-    <div class="ghost-card" style="width: 76px"></div>
-    <div class="ghost-card" style="transform: rotate(6deg) translateY(6px); opacity: .6"></div>
-  </div>
+  <EmptyStack />
   <h2>{t("添加游戏文件夹")}</h2>
   <div class="actions">
     <AddGameButton />
@@ -25,19 +22,6 @@
     justify-content: center;
     text-align: center;
     padding: 0 24px 96px;
-  }
-  .stack {
-    display: flex;
-    align-items: flex-end;
-    gap: 10px;
-    margin-bottom: 32px;
-  }
-  .ghost-card {
-    width: 64px;
-    aspect-ratio: 5 / 7;
-    border-radius: 7px;
-    background: var(--field);
-    border: 1px solid var(--line);
   }
   h2 {
     margin: 0;

@@ -1,10 +1,12 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import RecordDialog from "./RecordDialog.svelte";
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { textLang } from "../lib/text-lang";
 
   interface Props {
     thumb?: number;
@@ -27,7 +29,7 @@
     <h2 id="stats-archived">{t("已移出游戏库")}</h2>
     <ol>
       {#each records as rec (rec.id)}
-        <li>
+        <li transition:unfold>
           <button
             type="button"
             class="row-btn"
@@ -37,7 +39,7 @@
             <Cover game={rec} style="flex: 0 0 auto; width: {thumb}px; border-radius: 3px; box-shadow: 0 0 0 1px var(--line)" />
             <span class="body">
               <span class="head">
-                <span class="title" lang="ja">{rec.title}</span>
+                <span class="title" lang={textLang(rec.title)}>{rec.title}</span>
                 <span class="v">{playTimeLabel(rec.playMinutes)}</span>
               </span>
               {#if rec.lastPlayed !== null}
@@ -125,7 +127,7 @@
     display: grid;
     color: var(--fg3);
     opacity: 0.45;
-    transition: opacity 0.14s ease, transform 0.14s ease;
+    transition: opacity var(--motion-fast) ease, transform var(--motion-fast) ease;
   }
   .row-btn:hover .chev {
     opacity: 0.9;

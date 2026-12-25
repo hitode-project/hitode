@@ -22,6 +22,8 @@
     formatZoom,
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
+  import { appearance } from "../lib/prefs.svelte";
+  import GamePlaces from "./GamePlaces.svelte";
   import { canReveal, reveal, revealC, revealLabel } from "../lib/reveal";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
@@ -42,7 +44,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       closeSettings();
     }
@@ -101,7 +103,7 @@
           {#if !libraryOnly}
             <div class="row">
               <span class="t">{t("存档")}</span>
-              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+              <button class="quiet" style="margin-right: var(--outdent, -10px)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
                 {t("管理存档")}
               </button>
             </div>
@@ -119,7 +121,7 @@
               </div>
             {/each}
             <div class="row sm">
-              <button class="quiet" style="margin-left: -10px" onclick={() => form.addDisc()} disabled={form.discsFull}>
+              <button class="quiet" style="margin-left: var(--outdent, -10px)" onclick={() => form.addDisc()} disabled={form.discsFull}>
                 {t("添加光盘镜像…")}
               </button>
             </div>
@@ -128,7 +130,7 @@
               {#if form.otherRunHint}
                 <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
               {/if}
-              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+              <button class="quiet" style="margin-right: var(--outdent, -10px)" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
                 {t("打开…")}
               </button>
             </div>
@@ -140,6 +142,7 @@
               </button>
             </div>
           {/if}
+          {#if appearance.cardPanels}<GamePlaces {game} />{/if}
         </section>
 
         {#if !game.setup}<GameSubtitles {form} />{/if}
@@ -287,25 +290,27 @@
         </div>
       {/if}
 
-      <nav aria-label={t("更多")} style="display: flex; gap: 4px; margin: -8px 0 0 -10px">
-        {#if device.gameView || device.simulated}
-          <button class="quiet" onclick={revealC}>
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
-            <span>{t("打开 C 盘")}</span>
-          </button>
-        {/if}
-        {#if canReveal()}
-          <button class="quiet" title={game.path} disabled={game.offline !== null} onclick={() => reveal(game.path)}>
-            <Icon name="folder" size={15} />
-            <span>{t(revealLabel())}</span>
-          </button>
-        {:else}
-          <button class="quiet" onclick={() => revealFolder(game.path)}>
-            <Icon name="folder" size={15} />
-            <span>{t("打开所在文件夹")}</span>
-          </button>
-        {/if}
-      </nav>
+      {#if !appearance.cardPanels}
+        <nav aria-label={t("更多")} style="display: flex; gap: 4px; margin: -8px 0 0 -10px">
+          {#if device.gameView || device.simulated}
+            <button class="quiet" onclick={revealC}>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
+              <span>{t("打开 C 盘")}</span>
+            </button>
+          {/if}
+          {#if canReveal()}
+            <button class="quiet" title={game.path} disabled={game.offline !== null} onclick={() => reveal(game.path)}>
+              <Icon name="folder" size={15} />
+              <span>{t(revealLabel())}</span>
+            </button>
+          {:else}
+            <button class="quiet" onclick={() => revealFolder(game.path)}>
+              <Icon name="folder" size={15} />
+              <span>{t("打开所在文件夹")}</span>
+            </button>
+          {/if}
+        </nav>
+      {/if}
     </div>
 
     <div class="foot">
@@ -335,7 +340,7 @@
     background: var(--pop);
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.08);
   }
-  :global(:root[data-theme="dark"]) .sheet {
+  :global(:root[data-theme="dark"][data-panels="plain"]) .sheet {
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }
@@ -414,7 +419,7 @@
     border-radius: 3px;
     background: var(--mark);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .row.ov .dot {
     opacity: 1;
@@ -470,7 +475,7 @@
     color: var(--fg);
     font-size: 13px;
     cursor: pointer;
-    transition: background-color 0.15s ease;
+    transition: background-color var(--motion-fast) ease;
   }
   .selw.exe {
     font-family: var(--font-mono);

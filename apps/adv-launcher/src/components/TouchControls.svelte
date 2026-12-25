@@ -161,6 +161,8 @@
     ? Math.min(arrangement.left.height, arrangement.right.height)
     : (leftBar ?? rightBar)?.height ?? 0);
   const keyH = $derived(keyHeight(sideHeight, two ? 5 : keys.length, 50));
+  /** Wider than a key at full size, counting CJK characters as two. */
+  const long = (label: string) => label.replace(/[^\x00-\x7f]/g, "  ").length > 8;
   const style = (a: { x: number; y: number; width: number; height: number }) =>
     `left: ${a.x}px; top: ${a.y}px; width: ${a.width}px; height: ${a.height}px`;
 </script>
@@ -178,7 +180,7 @@
 {/snippet}
 
 {#snippet keyButton(key: Key, height: number)}
-  <button class="key" class:hold={key.action.kind === "ctrl" && ctrl} class:on={key.action.kind === "more" && more}
+  <button class="key" class:long={long(t(key.label))} class:hold={key.action.kind === "ctrl" && ctrl} class:on={key.action.kind === "more" && more}
     style="height: {height}px" {@attach keyControl(key.action)}>{t(key.label)}</button>
 {/snippet}
 
@@ -251,7 +253,7 @@
     <div class="row centre fade" style={style(arrangement.bottom)}>
       <div class="group across" {@attach region}>
         {#each trackpad ? [leftMouse, ...full] : full as key (key.label)}
-          <button class="key wide" class:hold={key.action.kind === "ctrl" && ctrl} {@attach keyControl(key.action)}>{t(key.label)}</button>
+          <button class="key wide" class:long={long(t(key.label))} class:hold={key.action.kind === "ctrl" && ctrl} {@attach keyControl(key.action)}>{t(key.label)}</button>
         {/each}
       </div>
     </div>
@@ -361,7 +363,7 @@
     user-select: none;
     -webkit-user-select: none;
     touch-action: none;
-    transition: background-color 0.12s ease, color 0.12s ease, transform 0.12s ease;
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) ease;
   }
   button:focus-visible {
     outline: 2px solid #8fb0f5;
@@ -381,8 +383,15 @@
     text-align: center;
     white-space: nowrap;
   }
-  .tight .key {
+  .tight .key,
+  .key.long {
     font-size: 11px;
+  }
+  .key.long {
+    line-height: 1.2;
+    text-wrap: balance;
+    white-space: normal;
+    overflow-wrap: anywhere;
   }
   .keys.two .key {
     max-width: none;
@@ -410,6 +419,20 @@
     border-radius: 10px;
     font-size: 13px;
     color: rgba(255, 255, 255, 0.86);
+  }
+  .row .side-btn {
+    flex: none;
+    gap: 6px;
+    padding: 0 8px;
+    white-space: nowrap;
+  }
+  @media (max-width: 340px) {
+    .row .side-btn {
+      flex-direction: column;
+      justify-content: center;
+      gap: 2px;
+      font-size: 11px;
+    }
   }
   .side-icon,
   .ico {
@@ -548,7 +571,7 @@
     pointer-events: auto;
   }
   .fade {
-    animation: fade 0.18s ease;
+    animation: fade var(--motion-base) ease;
   }
   @keyframes fade {
     from {

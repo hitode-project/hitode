@@ -1,10 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { navButtonsForDevice } from "../lib/gamepad";
   import { gamepad } from "../lib/gamepad.svelte";
   import { nav } from "../lib/nav.svelte";
   import { onOverlayInput } from "../lib/overlay";
+  import { motionMs } from "../lib/reduced-motion";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import GamepadGlyph from "./GamepadGlyph.svelte";
 
@@ -28,7 +30,7 @@
 </script>
 
 {#if visible}
-  <div class="gamepad-hint-bar" aria-hidden="true">
+  <div class="gamepad-hint-bar" transition:fly={{ y: 12, duration: motionMs("medium") }} aria-hidden="true">
     <span class="hint">
       <GamepadGlyph style={btns.style} button={btns.confirm} size="sm" />
       <span>{t("确认")}</span>

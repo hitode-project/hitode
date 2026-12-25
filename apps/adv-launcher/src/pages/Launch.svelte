@@ -1,25 +1,50 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
+  import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
+  import { dissolve } from "../lib/cover-flight";
+  import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
+  import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { prefs } from "../lib/prefs.svelte";
+  import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
+  const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
   const game = $derived(library.get(gameId));
+  const rawCover = $derived(
+    game
+      ? (appearance.skin.layout === "immersive" ? immersiveArtUrl(game, immersiveStage.current) : game.coverUrl)
+      : undefined,
+  );
+  const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
   const flow = new LaunchFlow(() => gameId);
+  const tinted = $derived(appearance.skin.layout !== "split");
+
+  let screen = $state<HTMLElement>();
+  $effect(() => {
+    const node = screen;
+    // While an effect is torn down, state still reads as it was.
+    return () => queueMicrotask(() => { if (node && nav.route.name === "game") dissolve(node); });
+  });
 </script>
 
-<div class="launch">
-  <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} />
+<div class="launch" class:tinted bind:this={screen}>
+  {#if tinted && game}
+    <LaunchBackdrop {game} />
+  {:else}
+    <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
+  {/if}
 
   <div class="body scroll">
     {#if game}
-      <div class="cv"><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
-      <h1 lang="ja">{game.title}</h1>
+      <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
+      <h1 lang={textLang(game.title)} data-title={game.id}>{game.title}</h1>
 
       {#if flow.view === "prepare"}
         <div class="state fade">
@@ -252,8 +277,13 @@
     }
   }
   .fade {
-    animation: fade 0.24s ease;
+    animation: fade var(--motion-medium) ease;
   }
+  /* The words of the old screen are on their way out first. */
+  :global(:root[data-motion="cover"]) .fade { animation-delay: 0.16s; animation-fill-mode: backwards; }
+  /* Classic keeps its neutral ground. */
+  .launch.tinted { --fg2: color-mix(in oklab, var(--fg) 84%, transparent); --fg3: color-mix(in oklab, var(--fg) 76%, transparent); --field: color-mix(in srgb, var(--fg) 13%, transparent); }
+  .tinted .fill { background: var(--accent); }
   @keyframes fade {
     from {
       opacity: 0;

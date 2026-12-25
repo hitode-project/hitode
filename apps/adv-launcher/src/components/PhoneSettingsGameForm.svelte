@@ -22,11 +22,13 @@
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
   import Cover from "./Cover.svelte";
+  import GamePlaces from "./GamePlaces.svelte";
   import { appearance } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
   import type { Game } from "../lib/types";
+  import { textLang } from "../lib/text-lang";
 
   let { game }: { game: Game } = $props();
 
@@ -57,7 +59,7 @@
       {#if !floating}<h1>{t("此游戏的设置")}</h1>{/if}
       <div class="game">
         <Cover {game} style="width: {floating ? 52 : 20}px; flex: none; border-radius: {floating ? 12 : 3}px" />
-        <span lang="ja" class="ellipsis">{game.title}</span>
+        <span lang={textLang(game.title)} class="ellipsis">{game.title}</span>
       </div>
     </div>
 
@@ -105,18 +107,18 @@
           <div class="row sm">
             <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
             <span class="disc ellipsis">{disc}</span>
-            <button class="quiet" style="margin-right: -12px" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
+            <button class="quiet" style="margin-right: var(--outdent, -12px)" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
           </div>
         {/each}
         <div class="row sm">
-          <button class="quiet" style="margin-left: -12px" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
         </div>
         <div class="row">
           <span class="t">{t("运行其他文件")}</span>
           {#if form.otherRunHint}
             <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
           {/if}
-          <button class="quiet" style="margin-right: -12px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+          <button class="quiet" style="margin-right: var(--outdent, -12px)" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
             {t("打开…")}
           </button>
         </div>
@@ -128,6 +130,7 @@
           </button>
         </div>
       {/if}
+      {#if floating}<GamePlaces {game} />{/if}
     </section>
 
     {#if !game.setup}<GameSubtitles {form} />{/if}
@@ -271,18 +274,20 @@
       </section>
     {/if}
 
-    <nav aria-label={t("更多")} class="more">
-      {#if device.gameView || device.simulated}
-        <button class="link" onclick={revealC}>
-          <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
-          <span>{t("打开 C 盘")}</span>
+    {#if !floating}
+      <nav aria-label={t("更多")} class="more">
+        {#if device.gameView || device.simulated}
+          <button class="link" onclick={revealC}>
+            <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.8" width="12" height="3.4" rx="1"></rect><path d="M3 6.2v6.3A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6.2M6.5 9h3"></path></svg>
+            <span>{t("打开 C 盘")}</span>
+          </button>
+        {/if}
+        <button class="link" onclick={() => revealFolder(game.path)}>
+          <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"></path></svg>
+          <span>{t("打开所在文件夹")}</span>
         </button>
-      {/if}
-      <button class="link" onclick={() => revealFolder(game.path)}>
-        <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"></path></svg>
-        <span>{t("打开所在文件夹")}</span>
-      </button>
-    </nav>
+      </nav>
+    {/if}
 
     {#if device.gameView || device.simulated}
       <div style="display: flex; justify-content: center; margin-top: -8px">
@@ -375,7 +380,7 @@
     border-radius: 3px;
     background: var(--mark);
     opacity: 0;
-    transition: opacity 0.15s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .row.ov .dot {
     opacity: 1;

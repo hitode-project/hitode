@@ -7,6 +7,7 @@
   import { device } from "../lib/device.svelte";
   import { InstallFlow } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId?: string | undefined } = $props();
   // svelte-ignore state_referenced_locally
@@ -49,11 +50,11 @@
           <div class="rw">
             <span class="k">{t("安装位置")}</span>
             <span class="v mono" style="flex: 1 1 auto; min-width: 0; text-align: right">{flow.target ?? t("Hitode 的游戏文件夹")}</span>
-            {#if !device.touch}<button class="quiet sm" style="margin-right: -12px" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
+            {#if !device.touch}<button class="quiet sm" style="margin-right: var(--outdent, -12px)" onclick={() => void flow.changeTarget()}>{t("更改…")}</button>{/if}
           </div>
           <div class="rw discs-head">
             <span class="k">{t("光盘")}</span>
-            <button class="quiet sm" style="margin-right: -12px" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+            <button class="quiet sm" style="margin-right: var(--outdent, -12px)" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
               {flow.addingDisc ? t("正在读取光盘镜像…") : t("添加光盘…")}
             </button>
           </div>
@@ -66,7 +67,7 @@
                   <span class="disc-sub">{flow.discSummary(item)}</span>
                 </div>
                 {#if i > 0}
-                  <button class="quiet sm" style="margin-right: -12px" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                  <button class="quiet sm" style="margin-right: var(--outdent, -12px)" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
                 {/if}
               </div>
             {/each}
@@ -94,7 +95,7 @@
             <span class="badge" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3.2 3L13 4.5"></path></svg></span>
             <span style="font-size: 13px; color: var(--fg2)">{t("安装程序已结束")}</span>
           </div>
-          <h1 lang="ja">{flow.title}</h1>
+          <h1 lang={textLang(flow.title)}>{flow.title}</h1>
           <div class="mono" lang="ja" style="margin-top: 8px">{flow.target}</div>
         </header>
         {#if flow.exes.length}
@@ -329,7 +330,7 @@
     --ok: rgba(91, 134, 232, 0.16);
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

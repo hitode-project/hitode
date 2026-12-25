@@ -95,7 +95,7 @@
   }
   .scenes button[aria-pressed=true] span { outline: 3px solid var(--swatch); outline-offset: 0; }
   @media (prefers-reduced-motion:no-preference) {
-    .scenes span {transition: transform .25s cubic-bezier(.2,1.5,.4,1);}
+    .scenes span {transition: transform var(--motion-slow) var(--ease-pop);}
     @media (hover:hover) {
       .scenes button:hover span {transform: translateY(-2px);}
     }

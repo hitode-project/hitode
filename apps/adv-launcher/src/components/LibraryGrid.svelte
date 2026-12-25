@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { tick, untrack } from "svelte";
+  import { fade } from "svelte/transition";
   import { libraryOnly } from "../lib/bridge";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { cardDrag } from "../lib/card-drag";
@@ -8,7 +10,8 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
-  import { fadeOnFilter } from "../lib/reflow";
+  import { motionMs, reduced } from "../lib/reduced-motion";
+  import { arrive, fadeOnFilter, measure, play } from "../lib/reflow";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
   import LibraryCard from "./LibraryCard.svelte";
@@ -32,12 +35,27 @@
   } = $props();
 
   let moved = $state("");
+
+  // While the user types in the search field, the cards that stay glide to
+  // their new places and those that come back fade in.
+  let searched = untrack(() => query);
+  $effect.pre(() => {
+    if (query === searched) return;
+    searched = query;
+    const grid = untrack(() => size.grid);
+    if (!grid || reduced.current) return;
+    const before = measure(grid);
+    void tick().then(() => {
+      play(grid, before);
+      arrive(grid, before);
+    });
+  });
 </script>
 
 <span class="sr" aria-live="polite">{moved}</span>
 <div class="grid-flow" use:fadeOnFilter={{ filter, axis: phone || appearance.gallery ? "x" : "y" }}>
   {#if items.length === 0}
-    <div class="none" class:phone>{t("没有匹配的游戏")}</div>
+    <div class="none" class:phone in:fade={{ duration: motionMs("base") }}>{t("没有匹配的游戏")}</div>
   {/if}
   <div
     class="grid" class:phone class:covers-only={prefs.cardText === "hidden"}

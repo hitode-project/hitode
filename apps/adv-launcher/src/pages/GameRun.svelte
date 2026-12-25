@@ -10,6 +10,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -164,7 +165,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented && !device.phone) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !device.phone) {
       e.preventDefault();
       nav.back();
     }
@@ -299,7 +300,7 @@
               class:blur={hidden}
             ></span>
           </span>
-          <span lang="ja" class="ellipsis">{game.title}</span>
+          <span lang={textLang(game.title)} class="ellipsis">{game.title}</span>
         </div>
       </div>
       {@render content()}
@@ -378,7 +379,7 @@
     background: var(--pop);
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.08);
   }
-  :global(:root[data-theme="dark"]) .sheet {
+  :global(:root[data-theme="dark"][data-panels="plain"]) .sheet {
     --pop: #222224;
     box-shadow: 0 0 0 1px var(--line), 0 12px 40px rgba(0, 0, 0, 0.3);
   }

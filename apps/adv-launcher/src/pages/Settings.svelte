@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { MediaQuery } from "svelte/reactivity";
+  import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
@@ -16,11 +16,11 @@
   import StorageUsage from "../components/StorageUsage.svelte";
   import { libraryOnly, preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
+  import AppMark from "../components/AppMark.svelte";
   import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
-  import UpdateSettings from "../components/UpdateSettings.svelte";
-  import { metadataSources, sourceInfo } from "../lib/metadata.svelte";
+  import SourceSettings from "../components/SourceSettings.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
@@ -28,14 +28,35 @@
   import { nav } from "../lib/nav.svelte";
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
+  import { updates } from "../lib/updates.svelte";
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
   const touch = $derived(phone || device.touch);
-  const catalog = $derived(sourceInfo(prefs.metadataSource));
-  const autoSearch = $derived(t("导入时自动搜索 {0}", catalog.label));
+  const updateAvailable = $derived(typeof updates.status === "object" && Boolean(updates.status.latest));
+  const aboutMeta = $derived.by(() => {
+    if (updates.installing) return t("正在下载更新…");
+    if (typeof updates.status === "object" && updates.status.latest) return t("有新版本 {0}", updates.status.latest);
+    return `${t("版本")} ${device.version}`;
+  });
 </script>
+
+{#snippet aboutEntry()}
+  <section class="sec" aria-labelledby="g-about">
+    <h2 id="g-about">{t("关于")}</h2>
+    <button class="look about-entry" aria-label={t("关于")} onclick={() => nav.go({ name: "about" })}>
+      <AppMark size={38} />
+      <span class="about-copy">
+        <span class="about-name">Hitode</span>
+        <span class="meta" class:has-update={updateAvailable}>{aboutMeta}</span>
+      </span>
+      {#if updateAvailable}<span class="update-dot" aria-hidden="true"></span>{/if}
+      <Icon name="chevron-right" />
+    </button>
+  </section>
+{/snippet}
 
 {#snippet playback()}
   <section class="sec" aria-labelledby="g-play">
@@ -112,22 +133,14 @@
       </button>
     </section>
 
-    {#if phone}{@render playback()}{/if}
+    {@render playback()}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
-        {t("封面刮削")}<span class="style-name">{catalog.label}</span><Icon name="chevron-right" />
+        {t("封面刮削")}<Icon name="chevron-right" />
       </button>
-      <div class="row catalog">
-        <span class="t">{t("资料来源")}</span>
-        <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={prefs.metadataSource}
-          options={metadataSources} onpick={(v) => set("metadataSource", v)} />
-      </div>
-      <div class="row">
-        <span class="t">{autoSearch}</span>
-        <SettingsSwitch {touch} label={autoSearch} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
-      </div>
-      <p class="credit">{t("自动搜索仅向 {0} 发送游戏名。封面版权属于原权利人。", catalog.host)}</p>
+      <SourceSettings {touch} />
+      <p class="credit">{t("资料来自 VNDB、NextMoe（鲲 Galgame 论坛）和 Bangumi")}</p>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
@@ -146,7 +159,7 @@
       <section class="sec" aria-labelledby="g-roots">
         <h2 id="g-roots">{t("游戏库文件夹")}</h2>
         {#each general.roots as f (f.id)}
-          <div class="row">
+          <div class="row" transition:unfold>
             <span class="t two">
               <span class="path">{f.path}</span>
               <span class="meta">{general.rootMeta(f)}</span>
@@ -157,15 +170,12 @@
           </div>
         {/each}
         <div class="row">
-          <button class="quiet" style="margin-left: -12px" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
         </div>
       </section>
     {/if}
-
-    {#if !phone}<UpdateSettings />{/if}
   </div>
   <div class="stack">
-    {#if !phone}{@render playback()}{/if}
     {#if !libraryOnly}
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档")}</h2>
@@ -204,7 +214,7 @@
           {@const gone = !!general.withdrawn[r.id]}
           <div class="row">
             <span class="t two">
-              <span lang="ja" class="ellipsis">{r.title}</span>
+              <span lang={textLang(r.title)} class="ellipsis">{r.title}</span>
               <span class="meta">{r.date} · {r.kind}</span>
             </span>
             <button
@@ -238,7 +248,7 @@
         </button>
       </div>
       {#if contentsOpen}
-        <div id="g-fb-contents" class="contents" transition:slide={{ duration: reduced.current ? 0 : 200 }}>
+        <div id="g-fb-contents" class="contents" transition:slide={{ duration: motionMs("base") }}>
           <dl>
             {#each reportContents as c (c.label)}
               <dt>{t(c.label)}</dt>
@@ -249,9 +259,9 @@
         </div>
       {/if}
     </section>
+
+    {@render aboutEntry()}
   </div>
-  {#if phone}<UpdateSettings />{/if}
-  <footer>hitode {device.version} · GPL-3.0-or-later</footer>
 </SectionPage>
 
 <style>
@@ -283,8 +293,6 @@
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }
   :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
-  .row.catalog { flex-wrap: wrap; gap: 8px; padding: 8px 0; box-sizing: border-box; }
-  .catalog .t { flex-basis: auto; }
   .credit { margin: 6px 0 4px; font-size: 11px; line-height: 1.5; color: var(--fg3); }
   .row.open {
     border-bottom-color: transparent;
@@ -361,9 +369,33 @@
     color: var(--fg3);
   }
 
-  footer {
-    font-size: 12px;
-    color: var(--fg3);
+  .about-entry {
+    gap: 13px;
+    min-height: 54px;
+    padding: 4px 0;
+  }
+  .about-copy {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .about-name {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.2;
+  }
+  .meta.has-update {
+    color: var(--accent);
+    font-weight: 500;
+  }
+  .update-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-fill);
+    flex: none;
   }
 
 </style>

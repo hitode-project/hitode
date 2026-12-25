@@ -79,7 +79,7 @@
     background: var(--bar, var(--accent-fill));
     transform-origin: left center;
     transform: scaleX(var(--pos, 0));
-    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--motion-base) var(--ease-glide);
   }
   .tick {
     position: absolute;
@@ -89,7 +89,7 @@
     margin: -2px 0 0 -2px;
     border-radius: 50%;
     background: color-mix(in srgb, var(--surface-fg, var(--fg)) 28%, transparent);
-    transition: background-color 0.18s ease;
+    transition: background-color var(--motion-base) ease;
   }
   .tick.passed {
     background: var(--bar, var(--accent-fill));
@@ -106,7 +106,7 @@
     box-shadow:
       0 0 0 2px var(--surface, var(--panel)),
       0 2px 5px rgba(0, 0, 0, 0.22);
-    transition: left 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: left var(--motion-base) var(--ease-glide);
   }
   input {
     position: absolute;

@@ -8,14 +8,31 @@ export type Codepage = 932 | 936 | 950;
 export interface PlaySession { ended: number; seconds: number }
 export interface LastRun { ended: number; summary: RunSummary | null; error: string | null }
 export interface Novel {
-  vndbId?: string | null;
   id: string; title: string; alttitle: string | null; aliases: string[]; released: string | null;
   description: string | null; developers: { name: string }[];
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
 }
+/** A work as Bangumi or NextMoe describes it. */
+export interface Work {
+  source: "bangumi" | "nextmoe";
+  id: string;
+  /** The original title, and the Chinese one when it differs. */
+  title: string; translated: string | null; aliases: string[]; released: string | null;
+  developers: { name: string }[];
+  intros: { lang: string; text: string; machine?: boolean }[];
+  image: { thumbnail: string; sexual: number } | null; cover?: string | null;
+  banner_image?: { thumbnail: string; sexual: number } | null;
+  bannerImage?: { thumbnail: string; sexual: number } | null;
+  banner?: string | null;
+  /** Entries this source names for the same work elsewhere. */
+  vndb?: string; bangumi?: string; steam?: string;
+}
 export interface LibraryGame {
   customCover?: string | null;
+  immersiveCover?: string | null;
   vndb: Novel | null;
+  /** The same work at other sources, or all there is without a VNDB entry. */
+  works?: Work[];
   id: string; title: string; folder: string; exe: string; codepage: Codepage;
   addedAt: number; lastPlayed: number | null; playSeconds: number;
   favorite: boolean; nsfw: boolean; sessions: PlaySession[];
@@ -28,7 +45,8 @@ export interface LibraryGame {
 }
 export interface PlayRecord {
   customCover?: string | null;
-  id: string; title: string; vndb: Novel | null; exe: string; codepage: Codepage;
+  immersiveCover?: string | null;
+  id: string; title: string; vndb: Novel | null; works?: Work[]; exe: string; codepage: Codepage;
   lastPlayed: number | null; playSeconds: number; favorite: boolean; nsfw: boolean;
   sessions: PlaySession[]; daily: Record<string, number>; archivedAt: number;
 }

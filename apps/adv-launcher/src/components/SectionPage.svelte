@@ -56,7 +56,7 @@
     box-shadow: var(--shadow);
   }
   .cards .head :global(.seg) { padding: 7px; background: var(--panel); box-shadow: var(--shadow); }
-  .cards .head :global(.seg button.on) { background: var(--control-fill); }
+  .cards .head :global(.seg button.on::before) { background: var(--control-fill); }
   .head :global(.seg button) { min-width: 52px; }
   .columns > :global(.stack) { display: contents; }
   @media (min-width: 1040px) {

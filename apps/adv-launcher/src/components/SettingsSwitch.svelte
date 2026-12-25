@@ -24,17 +24,14 @@
     width: var(--w);
     height: var(--h);
     border-radius: calc(var(--h) / 2);
-    background: rgba(24, 24, 22, 0.2);
+    background: var(--switch-off);
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background var(--motion-fast) ease;
   }
   .sw.touch {
     --w: 48px;
     --h: 28px;
     --knob: 22px;
-  }
-  :global(:root[data-theme="dark"]) .sw {
-    background: rgba(255, 255, 255, 0.2);
   }
   .sw::after {
     content: "";
@@ -44,19 +41,14 @@
     width: var(--knob);
     height: var(--knob);
     border-radius: calc(var(--knob) / 2);
-    background: #ffffff;
+    background: var(--switch-knob);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
-  :global(:root[data-theme="dark"]) .sw::after {
-    background: #ececea;
-  }
-  .sw.on,
-  :global(:root[data-theme="dark"]) .sw.on {
+  .sw.on {
     background: var(--accent-fill);
   }
-  .sw.on::after,
-  :global(:root[data-theme="dark"]) .sw.on::after {
+  .sw.on::after {
     transform: translateX(calc(var(--w) - var(--knob) - 6px));
     background: var(--on-accent);
   }

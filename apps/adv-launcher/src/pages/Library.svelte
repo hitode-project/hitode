@@ -1,10 +1,10 @@
 <script lang="ts" module>
-  let rememberedScroll: { id: string | null; top: number } = { id: null, top: 0 };
+  let rememberedScroll = 0;
 </script>
 
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
-  import { flushSync, onDestroy, onMount } from "svelte";
+  import { flushSync, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
@@ -31,12 +31,16 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { appearance, prefs, savePrefs } from "../lib/prefs.svelte";
   import { bylineLabel } from "../lib/format";
+  import { lastGame, showLastGame } from "../lib/last-game.svelte";
   import { LIBRARY_FILTERS, library, type LibraryView } from "../lib/library.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { nav } from "../lib/nav.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { device } from "../lib/device.svelte";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { EASE, MOTION } from "../lib/motion";
+  import { motionMs, reduced } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   let { filter, view }: { filter: LibraryFilter; view: LibraryView } = $props();
 
@@ -74,7 +78,6 @@
   const items = $derived(library.visible(filter, query, preview));
 
   const floating = $derived(appearance.floatingLibrary);
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const narrow = new MediaQuery("(max-width: 1100px)");
   const size = new CardSize("cardWide", 96, 260);
   const compactGame = $derived((view.compactId && library.get(view.compactId)) || lastPlayedGame(library.games));
@@ -139,14 +142,14 @@
       flushSync(apply);
       size.width = grid.clientWidth;
       if (headerBefore.length) {
-        const duration = floating ? 320 : 220;
+        const duration = floating ? MOTION.panel : MOTION.medium;
         const after = headerItems.map((el) => el.getBoundingClientRect().left);
         headerItems.forEach((el, i) => {
           const dx = headerBefore[i]! - after[i]!;
           if (Math.abs(dx) > 0.5) {
             el.animate(
               [{ transform: `translate3d(${dx}px, 0, 0)` }, { transform: "none" }],
-              { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+              { duration, easing: EASE.glide },
             );
           }
         });
@@ -256,13 +259,13 @@
   });
 
   onMount(() => {
-    if (size.scroller && (view.selectedId ? rememberedScroll.id === view.selectedId : !floating)) {
-      size.scroller.scrollTop = rememberedScroll.top;
+    if (size.grid && size.scroller) {
+      // Lay the cards out at their real width first, or the place is that of another row.
+      const { grid, scroller } = size;
+      flushSync(() => { size.width = grid.clientWidth; });
+      scroller.scrollTop = rememberedScroll;
     }
-  });
-
-  onDestroy(() => {
-    rememberedScroll = { id: view.selectedId, top: size.scroller?.scrollTop ?? 0 };
+    showLastGame(size.scroller);
   });
 
   /** A press outside the menu and its button closes the menu. */
@@ -289,11 +292,12 @@
 
   function scrollCardIntoView(id: string) {
     const el = size.grid?.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
-    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    el?.scrollIntoView({ block: "nearest", behavior: reduced.current ? "instant" : "smooth" });
     el?.focus({ preventScroll: true });
   }
 
   function onkeydown(event: KeyboardEvent) {
+    if (event.isComposing) return;
     if (event.key === "Escape") {
       if (contextMenu) {
         event.preventDefault();
@@ -352,7 +356,7 @@
       if (size.grid && event.key.startsWith("Arrow")) {
         event.preventDefault();
         const focusedId = document.activeElement?.closest<HTMLElement>(".card[data-id]")?.dataset.id;
-        const idx = items.findIndex((g) => g.id === (focusedId ?? current?.id));
+        const idx = items.findIndex((g) => g.id === (focusedId ?? current?.id ?? lastGame.id));
         const first = idx < 0 && size.scroller ? anchorAt(size.grid, size.scroller) : null;
         const next = idx >= 0
           ? items[adjacentCard(size.grid, idx, event.key)]
@@ -419,8 +423,8 @@
         <AddGameButton compact={floating} />
       </header>
 
-      <div class="grid-stage">
-        <main class="scroll grid-wrap" bind:this={size.scroller}
+      <div class="grid-stage" style:--glow-hue={detail ? tint : undefined}>
+        <main class="scroll grid-wrap" bind:this={size.scroller} onscroll={(event) => (rememberedScroll = event.currentTarget.scrollTop)}
           use:gridZoom={{ enabled: prefs.pinchZoom, onpinch: (scale, at) => size.pinch(scale, at), onend: () => size.pinchEnd() }}>
           <LibraryGrid {size} {items} {filter} {query} bind:preview {minimized} selected={detail || spatialNav.active ? current?.id ?? null : null}
             onhold={(id) => (manageId = id)} onselect={(id) => (view.selectedId = id)}
@@ -430,7 +434,7 @@
     </div>
 
     {#if narrow.current && detail}
-      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")} transition:fade={{ duration: reduced.current ? 0 : 200 }}></button>
+      <button class="shade" onclick={closeSheet} aria-label={t("关闭详情")} transition:fade={{ duration: motionMs("base") }}></button>
     {/if}
     {#if floating && compactGame}
       {@const game = compactGame}
@@ -440,7 +444,7 @@
     {#if detail}
       {@const game = detail}
       <aside class="detail open" class:cover-wash={!floating} aria-label={t("游戏详情")} style:--cover-hue={tint}
-        transition:fly={{ x: "100%", duration: reduced.current ? 0 : floating && !narrow.current ? 320 : 220 }}>
+        transition:fly={{ x: "100%", duration: motionMs(floating && !narrow.current ? "panel" : "medium") }}>
         <button class="icon-btn d-close" bind:this={closeButton} class:over-art={closeOverArt} onclick={closeSheet} aria-label={floating && !narrow.current ? t("收起详情") : t("关闭详情")}>
           {#if floating}
             <Icon name="chevron-right" stroke={1.5} />
@@ -453,8 +457,8 @@
             <DetailCover {game} blend={floating && !reduced.current} ontint={(hue) => { tint = hue; }} />
             <div class="info" class:theme-panel={floating} class:cover-wash={floating}>
               {#key game.id}
-                <h2 lang="ja">{game.title}</h2>
-                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang="ja">{bylineLabel(game.brand, game.year)}</div>{/if}
+                <h2 lang={textLang(game.title)} data-title={game.id}>{game.title}</h2>
+                {#if bylineLabel(game.brand, game.year)}<div class="byline" lang={textLang(game.brand)}>{bylineLabel(game.brand, game.year)}</div>{/if}
               {/key}
 
               <GameActions {game}>
@@ -505,8 +509,8 @@
       game={contextGame}
       position={{ x: contextMenu.x, y: contextMenu.y }}
       canLaunch={contextGame.offline === null && !permissionBlocked(contextGame)}
-      onlaunch={() => nav.go({ name: "launch", gameId: contextGame.id })}
-      onsettings={() => { library.focus = contextGame.id; nav.go({ name: "game-settings", gameId: contextGame.id }); }}
+      onlaunch={(game) => nav.go({ name: "launch", gameId: game.id })}
+      onsettings={(game) => nav.go({ name: "game-settings", gameId: game.id })}
       onclose={() => (contextMenu = null)}
       oncover={() => { contextMenu = null; popup = "cover"; }}
       onvndb={() => { contextMenu = null; popup = "vndb"; }}
@@ -535,14 +539,14 @@
     class="undo-toast"
     role="status"
     aria-live="polite"
-    transition:fly={{ y: 12, duration: reduced.current ? 0 : 200 }}
+    transition:fly={{ y: 12, duration: motionMs("base") }}
     onmouseenter={() => (undoHover = true)}
     onmouseleave={() => (undoHover = false)}
   >
     <span class="undo-text">
       <span class="undo-msg">{t("已从游戏库移除")}</span>
       <span class="undo-sep" aria-hidden="true">·</span>
-      <span class="undo-title" lang="ja">{undoToast.title}</span>
+      <span class="undo-title" lang={textLang(undoToast.title)}>{undoToast.title}</span>
     </span>
     <button type="button" class="undo-btn" disabled={undoing} onclick={() => void undoRemoval()}>
       {t("撤销")}
@@ -587,6 +591,9 @@
     height: 36px;
     border-radius: 99px;
     padding-inline: 14px;
+  }
+  input::-webkit-search-cancel-button {
+    display: none;
   }
   .clear-search {
     all: unset;
@@ -718,7 +725,7 @@
     backdrop-filter: blur(12px);
     color: var(--fg2);
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08), inset 0 0 0 1px var(--line);
-    transition: background-color 0.16s ease, color 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-fast) var(--ease-glide);
   }
   .d-close:hover span {
     background: var(--panel);
@@ -776,7 +783,7 @@
   @media (min-width: 1101px) {
     .floating {
       --travel: calc(var(--detail-width) - 12px);
-      --slide: .3s cubic-bezier(.22, 1, .36, 1);
+      --slide: .3s var(--ease-glide);
     }
     .floating header {
       padding-right: 34px;
@@ -793,7 +800,7 @@
     backdrop-filter: var(--glass-blur);
   }
   .floating .search, .floating .tools, .floating header :global(.add-game > button), .floating .d-close {
-    transition: background-color .18s ease, transform .18s cubic-bezier(.22, 1, .36, 1);
+    transition: background-color var(--motion-base) ease, transform var(--motion-base) var(--ease-glide);
   }
   .floating header.over-art .search, .floating header.over-art .tools,
   .floating header.over-art :global(.add-game > button), .floating .d-close.over-art {
@@ -848,7 +855,7 @@
   .floating.minimized .grid-wrap { padding-bottom: 120px; }
   .floating .detail {
     --hero-height: clamp(170px, 35vh, 302px);
-    --cover-motion: .3s cubic-bezier(.22, 1, .36, 1);
+    --cover-motion: .3s var(--ease-glide);
     background: transparent;
   }
   .floating .detail-stage {
@@ -875,7 +882,7 @@
       transition: width var(--cover-motion), height var(--cover-motion), margin-top var(--cover-motion), box-shadow var(--cover-motion);
     }
     .floating .info { transition: background-color var(--cover-motion); }
-    .floating .info h2, .floating .byline { animation: caption-in .22s ease-out; }
+    .floating .info h2, .floating .byline { animation: caption-in var(--motion-medium) ease-out; }
   }
   @keyframes caption-in {
     from { opacity: 0; transform: translateY(4px); }
@@ -927,7 +934,7 @@
     }
     .floating .collection[inert] { opacity: .52; }
     @media (prefers-reduced-motion: no-preference) {
-      .floating .collection { transition: opacity .22s ease; }
+      .floating .collection { transition: opacity var(--motion-medium) ease; }
     }
     @media (prefers-reduced-transparency: reduce) {
       .floating .shade {

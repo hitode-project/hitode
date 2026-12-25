@@ -17,6 +17,8 @@ import {
   type PlayRecord,
 } from "./host";
 import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
+import { lastGame } from "./last-game.svelte";
+import { workFacts } from "./metadata";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
@@ -38,16 +40,23 @@ export function placeholderCover(id: string): string {
   return `cv${((h >>> 0) % COVERS) + 1}`;
 }
 
-/** The page model of a library entry, including linked VNDB metadata. */
+/** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(g, prefs.sourceOrder);
+  const bannerNsfw = (g.works ?? []).some(
+    (w) => !!w.banner && ((w.banner_image ?? w.bannerImage)?.sexual ?? 0) >= 1,
+  );
   return {
     id: g.id,
     title: g.title,
     vndb: g.vndb,
+    works: g.works ?? [],
     customCover: g.customCover ?? null,
-    coverUrl: g.customCover ?? g.vndb?.cover ?? undefined,
-    brand: g.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(g.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: g.customCover ?? facts.cover,
+    immersiveCover: g.immersiveCover ?? null,
+    immersiveUrl: g.immersiveCover ?? facts.banner ?? g.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(g.id),
     codepage: g.codepage,
     path: g.folder,
@@ -55,7 +64,7 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
     lastPlayed: g.lastPlayed,
     playMinutes: Math.round(g.playSeconds / 60),
     favorite: g.favorite,
-    nsfw: g.nsfw,
+    nsfw: g.nsfw || bannerNsfw,
     offline: g.offline,
     daily: days(g.daily),
     history: g.daily,
@@ -67,14 +76,18 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
 
 /** Converts an archived host play record into the shared Game shape for stats and save labels. */
 export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0, 30)): Game {
+  const facts = workFacts(r, prefs.sourceOrder);
   return {
     id: r.id,
     title: r.title,
     vndb: r.vndb,
+    works: r.works ?? [],
     customCover: r.customCover ?? null,
-    coverUrl: r.customCover ?? r.vndb?.cover ?? undefined,
-    brand: r.vndb?.developers.map((d) => d.name).join(" / ") ?? "",
-    year: Number(r.vndb?.released?.slice(0, 4)) || 0,
+    coverUrl: r.customCover ?? facts.cover,
+    immersiveCover: r.immersiveCover ?? null,
+    immersiveUrl: r.immersiveCover ?? facts.banner ?? r.customCover ?? facts.cover,
+    brand: facts.brand,
+    year: facts.year,
     cover: placeholderCover(r.id),
     codepage: r.codepage,
     path: "",
@@ -253,6 +266,19 @@ class Library {
 
   count(filter: LibraryFilter): number {
     return this.#counts[filter];
+  }
+
+  /** Re-applies source priority (`prefs.sourceOrder`) to loaded games and archived records. */
+  applySourceOrder(): void {
+    const apply = (game: Game) => {
+      const facts = workFacts(game, prefs.sourceOrder);
+      game.brand = facts.brand;
+      game.year = facts.year;
+      game.coverUrl = game.customCover ?? facts.cover;
+      game.immersiveUrl = game.immersiveCover ?? facts.banner ?? game.coverUrl;
+    };
+    for (const game of this.games) apply(game);
+    for (const record of this.records) apply(record);
   }
 
   /** Puts an entry the host returned in place of the one with its id (or appends it). */
@@ -470,20 +496,34 @@ export const library = new Library();
 /** One visit to the library. Swapping the layout must not reopen a dismissed
  * capsule or depend on the order in which the two layouts mount and unmount. */
 export class LibraryView {
-  selectedId = $state<string | null>(null);
-  detailOpen = $state(false);
+  #selectedId = $state<string | null>(null);
+  #detailOpen = $state(false);
   compactId = $state<string | null>(null);
   dismissed = $state(false);
 
   constructor() {
     const focus = library.takeFocus();
-    if (!focus) return;
-    if (focus.afterPlay && appearance.floatingLibrary) {
-      this.compactId = focus.id;
-      return;
+    if (focus) {
+      lastGame.id = focus.id;
+      lastGame.open = !(focus.afterPlay && appearance.floatingLibrary);
     }
-    this.selectedId = focus.id;
-    this.detailOpen = true;
+    if (lastGame.open) {
+      this.#selectedId = lastGame.id;
+      this.#detailOpen = true;
+    } else this.compactId = lastGame.id;
+  }
+
+  get selectedId() { return this.#selectedId; }
+  /** Clearing the selection keeps the last game. */
+  set selectedId(id: string | null) {
+    this.#selectedId = id;
+    if (id) lastGame.id = id;
+  }
+
+  get detailOpen() { return this.#detailOpen; }
+  set detailOpen(open: boolean) {
+    this.#detailOpen = open;
+    lastGame.open = open;
   }
 
   clearSelection() {

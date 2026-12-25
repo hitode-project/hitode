@@ -7,15 +7,19 @@
   import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
-  import { refreshCover } from "../lib/cover-art";
-  import { explainMetadata, searchNovels, type Candidates } from "../lib/metadata.svelte";
+  import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
+  import { workKey } from "../lib/metadata";
+  import { fillFromNextmoe, explainMetadata, lacksNextmoe } from "../lib/metadata-link.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
+  import UpscalingSelect from "./UpscalingSelect.svelte";
   import Vndb from "./Vndb.svelte";
   import Icon from "./Icon.svelte";
+  import { segGlide } from "../lib/seg-glide";
 
   const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
+  const thresholds = [["720p", "720p"], ["1080p", "1080p"], ["1440p", "1440p"], ["all", "全部"]] as const;
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -38,14 +42,14 @@
     library.games.filter(
       (g) =>
         (!missing || !g.coverUrl) &&
-        [g.title, g.vndb?.id, g.vndb?.title, g.vndb?.alttitle].some((s) =>
+        [g.title, workKey(g)?.id, g.vndb?.title, g.vndb?.alttitle, ...(g.works ?? []).map((work) => work.title)].some((s) =>
           s?.toLowerCase().includes(query.trim().toLowerCase()),
         ),
     ),
   );
   const targets = $derived(
     batchTargets(
-      filtered.filter((g) => includeNames || g.vndb),
+      filtered.filter((g) => g.vndb || (includeNames && !workKey(g))),
       replace,
     ),
   );
@@ -67,9 +71,24 @@
       if (remove) await gameStorage.cleanUnusedCovers();
       else await Promise.all([gameStorage.measureUnusedCovers(), gameStorage.refreshSummary()]);
     } catch (e) {
-      error = String(e);
+      error = explainMetadata(e);
     } finally {
       cleaning = false;
+    }
+  }
+  const unfilled = $derived(library.games.filter(lacksNextmoe).length);
+  let filled = $state<number | null>(null);
+  async function fill() {
+    if (running) return;
+    running = true;
+    filled = null;
+    error = "";
+    try {
+      filled = await fillFromNextmoe();
+    } catch (e) {
+      error = explainMetadata(e);
+    } finally {
+      running = false;
     }
   }
   async function batch() {
@@ -88,7 +107,7 @@
           await refreshCover(game, replace);
           outcomes[game.id] = { state: "done" };
         } else {
-          const candidates = await searchNovels(prefs.metadataSource, coverQuery(game));
+          const candidates = await searchNovels(coverQuery(game));
           outcomes[game.id] = { state: "review", candidates };
         }
       } catch (e) {
@@ -122,10 +141,28 @@
   </div>
   <div class="quality">
     <strong>{t("封面质量")}</strong>
-    <div role="group" aria-label={t("封面质量")}>
+    <div class="seg" role="group" aria-label={t("封面质量")} {@attach segGlide}>
       {#each qualities as [value, label]}
-        <button aria-pressed={prefs.coverQuality === value} disabled={running}
+        <button class:on={prefs.coverQuality === value} aria-pressed={prefs.coverQuality === value} disabled={running}
           onclick={() => setPref("coverQuality", value)}>{t(label)}</button>
+      {/each}
+    </div>
+  </div>
+  <div class="quality">
+    <strong>{t("封面超分辨率")}</strong>
+    <UpscalingSelect
+      value={prefs.coverFilter}
+      inherit={prefs.filter}
+      coverModels
+      onpick={(value) => setPref("coverFilter", value)}
+    />
+  </div>
+  <div class="quality">
+    <strong>{t("自动超分阈值")}</strong>
+    <div class="seg" role="group" aria-label={t("自动超分阈值")} {@attach segGlide}>
+      {#each thresholds as [value, label]}
+        <button class:on={prefs.coverUpscaleThreshold === value} aria-pressed={prefs.coverUpscaleThreshold === value}
+          onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
       {/each}
     </div>
   </div>
@@ -150,11 +187,13 @@
     <label><input type="checkbox" disabled={running} bind:checked={replace} />{t("替换自定义封面")}</label>
     <label><input type="checkbox" disabled={running} bind:checked={includeNames} />{t("搜索未关联游戏")}</label>
   </div>
-  <small
-    >{includeNames
-      ? t("未关联游戏仅发送游戏名，确认作品后才会关联。")
-      : t("仅按作品 ID 更新已关联游戏，保留游戏库名称。")}</small
-  >
+  {#if includeNames}<small>{t("确认作品后才会关联")}</small>{/if}
+  {#if unfilled || filled !== null}
+    <div class="fill">
+      <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介与横图 · {0}", unfilled)}</button>
+      <small role="status">{filled === null ? "" : t("已补充 {0} 部作品的资料", filled)}</small>
+    </div>
+  {/if}
   {#if total}
     <div role="status" class="status">
       {#if running}<progress value={states.length} max={total}></progress>{current} · {states.length} / {total}
@@ -181,15 +220,17 @@
           <span class="meta"
             ><strong>{game.vndb?.title || game.title}</strong>
             <small
-              >{game.vndb?.id || t("未关联")}{game.vndb && game.vndb.title !== game.title
+              >{workKey(game)?.id ?? t("未关联")}{game.vndb && game.vndb.title !== game.title
                 ? " · " + game.title
-                : ""}{game.customCover ? " · " + t("自定义") : ""}</small
+                : ""}{game.customCover ? " · " + t("自定义") : ""}{game.immersiveCover || game.works?.some((w) => w.banner)
+                ? " · " + t("沉浸主图")
+                : ""}</small
             >
             {#if result?.state === "failed"}<small role="alert">{result.error}</small>
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}
           </span></button
         >
-        {#if !game.vndb}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
+        {#if !workKey(game)}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
             >{result?.candidates ? t("确认作品") : t("关联")}</button
           >{/if}
         <button class="quiet" disabled={running} onclick={() => (editingId = game.id)}>{t("选图")}</button>
@@ -262,13 +303,25 @@
     height: 38px;
     border-radius: 20px;
     color: var(--fg2);
-    transition: background-color 0.18s ease, color 0.16s ease;
+    transition: background-color var(--motion-base) ease, color var(--motion-fast) ease;
   }
   .quality button[aria-pressed="true"] {
     background: var(--accent-fill);
     color: var(--on-accent);
   }
+  /* controls.css slides a thumb under the choice instead. */
+  :global([data-panels="cards"]) .seg { isolation: isolate; gap: 2px; }
+  :global([data-panels="cards"]) .seg button { position: relative; box-sizing: border-box; flex: none; padding: 0 12px; height: 32px; white-space: nowrap; }
+  :global([data-panels="cards"]) .quality .seg button.on { background: none; }
+  :global([data-panels="cards"]) .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+  }
   .quality button:focus-visible { outline: 2px solid var(--accent); }
+  .bar .field:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
   .quality button:disabled { cursor: default; opacity: .65; }
   .bar {
     margin: 16px 0 12px;
@@ -293,6 +346,9 @@
     margin-bottom: 7px;
     font-size: 13px;
   }
+  .fill { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; }
+  .fill .quiet { margin-left: -12px; }
+  .fill small { margin: 0; }
   .filters label {
     gap: 6px;
     cursor: pointer;

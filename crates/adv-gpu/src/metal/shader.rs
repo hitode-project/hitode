@@ -232,6 +232,9 @@ impl Device {
                             image_load: naga::proc::BoundsCheckPolicy::Restrict,
                             ..Default::default()
                         },
+                        zero_initialize_workgroup_memory: true,
+                        force_loop_bounding: true,
+                        emit_int_div_checks: true,
                     },
                 )?;
                 let entry = lowered.entries.into_iter().next().unwrap();
@@ -263,6 +266,9 @@ impl Device {
                                     image_load: naga::proc::BoundsCheckPolicy::Restrict,
                                     ..Default::default()
                                 },
+                                zero_initialize_workgroup_memory: true,
+                                force_loop_bounding: true,
+                                emit_int_div_checks: true,
                             },
                         )?;
                         let library = self
@@ -406,6 +412,9 @@ mod tests {
                 compact: false,
                 argument_buffers: false,
                 bounds: naga::proc::BoundsCheckPolicies::default(),
+                zero_initialize_workgroup_memory: true,
+                force_loop_bounding: true,
+                emit_int_div_checks: true,
             },
         )
         .unwrap();

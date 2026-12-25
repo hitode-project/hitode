@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { MediaQuery } from "svelte/reactivity";
   import { scale } from "svelte/transition";
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -7,8 +6,8 @@
   import { call, libraryOnly, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { chooseInstallDisc, chooseInstallError } from "../lib/import-flow.svelte";
+  import { motionMs } from "../lib/reduced-motion";
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let { compact = false }: { compact?: boolean } = $props();
   let open = $state(false);
   let wrapper: HTMLDivElement;
@@ -53,7 +52,7 @@
     {#if !compact}<span>{t("添加游戏")}</span>{/if}
   </button>
   {#if open}
-    <div class="options" role="group" aria-label={t("添加游戏")} transition:scale={{ start: 0.94, duration: reduced.current ? 0 : 150 }}>
+    <div class="options" role="group" aria-label={t("添加游戏")} transition:scale={{ start: 0.94, duration: motionMs("fast") }}>
       <button class="quiet" bind:this={first} onclick={() => pick("import")}>{t("导入单个游戏")}</button>
       <button class="quiet" onclick={() => pick("scan")}>{t("批量导入")}</button>
       <!-- Desktops mount servers themselves. -->

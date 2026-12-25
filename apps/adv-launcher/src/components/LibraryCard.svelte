@@ -4,6 +4,7 @@
   import type { CardSize } from "../lib/card-size.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -18,7 +19,8 @@
   }
 
   let { game, size, blocked, selected = false, phone = false, lazy = false, windowed = false, ...events }: Props = $props();
-  const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
+  const artUrl = $derived(game.coverUrl ?? game.immersiveUrl);
+  const wide = $derived(artUrl && size.wide.has(artUrl));
   const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
   const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
@@ -54,8 +56,8 @@
   </Cover>
   {#if prefs.cardText !== "hidden"}
     <span class="names" style:text-align={prefs.cardText}>
-      <span class="ttl" lang="ja">{game.title}</span>
-      {#if game.brand}<span class="sub" lang="ja">{game.brand}</span>{/if}
+      <span class="ttl" lang={textLang(game.title)}>{game.title}</span>
+      {#if game.brand}<span class="sub" lang={textLang(game.brand)}>{game.brand}</span>{/if}
     </span>
   {/if}
 </button>
@@ -71,7 +73,7 @@
     cursor: pointer;
     min-width: 0;
     contain: layout style;
-    transition: scale 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+    transition: scale 0.2s var(--ease-glide), opacity 0.2s ease;
   }
   .card > :global(.cv) {
     transform-origin: 0 0;
@@ -203,11 +205,14 @@
     white-space: nowrap;
   }
 
-  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s cubic-bezier(.22, 1, .36, 1); }
+  :global([data-layout="floating"]) .card :global(.cv) { transition: transform .24s var(--ease-glide); }
   :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv) {
     transform: translate3d(0, -7px, 0) scale(1.04);
-    box-shadow: 0 0 0 3.5px var(--panel), 0 20px 28px -10px var(--art-shadow);
+    box-shadow: 0 0 0 3.5px var(--panel), 0 14px 38px 2px oklch(var(--glow) var(--glow-hue, var(--hue)) / .6);
+    transition: transform .24s var(--ease-glide), box-shadow .24s ease;
   }
+  :global([data-layout="floating"]) { --glow: .74 .15; }
+  :global([data-layout="floating"][data-theme="dark"]) { --glow: .64 .17; }
   @media (hover: hover) {
     :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card:not(.on, .phone):hover :global(.cv) {
       transform: translate3d(0, -5px, 0);
@@ -216,7 +221,9 @@
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {
-    .card, :global([data-layout="floating"]) .card :global(.cv),
+    .card,
+    :global([data-layout="floating"]) .card :global(.cv),
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv),
     .names, .badge, .veil { transition: none; }
   }
 </style>

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
-  import type { MetadataSearch } from "../lib/metadata.svelte";
+  import type { WorkSearch } from "../lib/metadata-link.svelte";
 
-  let { lookup, onswitch }: { lookup: MetadataSearch; onswitch: () => void } = $props();
+  let { lookup, onswitch }: { lookup: WorkSearch; onswitch: () => void } = $props();
 </script>
 
 <!-- Bangumi leaves adult subjects out of anonymous results without saying so. -->
@@ -24,7 +24,7 @@
     color: var(--fg3);
   }
   button {
-    padding: 12px 0;
+    padding: 4px 0;
     color: var(--accent);
   }
 </style>

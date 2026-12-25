@@ -135,13 +135,14 @@ body {
 :root[data-screen="game"], :root[data-screen="game"] body { background: transparent; }
 #app { height: 100%; }
 [lang="ja"] { font-family: var(--font-ja); }
+[lang^="zh-Han"] { font-family: var(--font-ui); }
 button, input, select, textarea { font: inherit; color: inherit; }
 input, textarea { user-select: text; -webkit-user-select: text; }
 
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
 .scroll { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
 
-.nav { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 7px; font-size: 13px; color: var(--fg2); cursor: pointer; transition: background-color 0.18s ease, color 0.18s ease; }
+.nav { all: unset; box-sizing: border-box; display: flex; align-items: center; gap: 10px; height: 34px; padding: 0 10px; border-radius: 7px; font-size: 13px; color: var(--fg2); cursor: pointer; transition: background-color var(--motion-base) ease, color var(--motion-base) ease; }
 .nav:hover { background: var(--hover); }
 .nav.on { background: var(--sel); color: var(--fg); font-weight: 500; }
 .nav:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
@@ -199,7 +200,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
    eases away. Raised specificity outranks the `all: unset` of row buttons. */
 :root { -webkit-tap-highlight-color: transparent; }
 :root button {
-  transition: background-color 0.14s ease, color 0.14s ease, opacity 0.16s ease, transform 0.16s cubic-bezier(0.22, 1, 0.36, 1);
+  transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, opacity var(--motion-fast) ease, transform var(--motion-fast) var(--ease-glide);
 }
 :root button:not(:disabled, .card, .sticker, .picture, .scrim, .shade):active {
   opacity: 0.6;
@@ -207,6 +208,31 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 }
 :root :is(.primary, .secondary, .ghost, .icon-btn):not(:disabled):active {
   transform: scale(0.96);
+}
+
+/* Native dialogs that stay in the page: `close()` fades them out. */
+dialog.soft {
+  opacity: 0;
+  transform: translateY(6px) scale(0.98);
+  transition: opacity var(--motion-fast) ease, transform var(--motion-fast) ease,
+    overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete;
+}
+dialog.soft:not([open]) { pointer-events: none; }
+dialog.soft[open] {
+  opacity: 1;
+  transform: none;
+  transition-duration: var(--motion-base);
+  transition-timing-function: var(--ease-enter);
+}
+dialog.soft::backdrop {
+  opacity: 0;
+  transition: opacity var(--motion-fast) ease,
+    overlay var(--motion-fast) allow-discrete, display var(--motion-fast) allow-discrete;
+}
+dialog.soft[open]::backdrop { opacity: 1; }
+@starting-style {
+  dialog.soft[open] { opacity: 0; transform: translateY(6px) scale(0.98); }
+  dialog.soft[open]::backdrop { opacity: 0; }
 }
 
 /* Screen changes (nav.svelte.ts). The desktop sidebar stays; its page
@@ -221,6 +247,48 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 ::view-transition-new(page) {
   animation: 0.24s cubic-bezier(0.2, 0.8, 0.2, 1) both vt-rise;
 }
+/* Into and out of the launch screen, on every platform: the cover flies and
+   the screens crossfade under it (cover-flight.ts). */
+:root[data-motion="cover"]::view-transition-old(root),
+:root[data-motion="cover"]::view-transition-new(root) {
+  animation-duration: var(--motion-slow);
+  /* Linear, so a turn in the middle can pick up the same mix (resumeFlight). */
+  animation-timing-function: linear;
+}
+::view-transition-group(cover) {
+  /* Above the page, which is a group of its own on the desktop. */
+  z-index: 2;
+  animation-duration: 0.42s;
+  animation-timing-function: var(--ease-glide);
+}
+::view-transition-old(cover),
+::view-transition-new(cover) {
+  height: 100%;
+  object-fit: cover;
+  mix-blend-mode: normal;
+}
+/* The title travels with its cover. */
+::view-transition-group(title) {
+  z-index: 3;
+  animation-duration: 0.42s;
+  animation-timing-function: var(--ease-glide);
+}
+::view-transition-old(title),
+::view-transition-new(title) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  mix-blend-mode: normal;
+}
+::view-transition-old(title) { animation: 0.1s 0.06s ease both vt-out; }
+::view-transition-new(title) { animation: 0.1s ease both vt-in; }
+::view-transition-old(title):only-child { animation: 0.1s ease both vt-out; }
+::view-transition-new(title):only-child { animation: 0.2s 0.16s ease both vt-in; }
+/* The old picture leaves once the new one covers it, so the pair stays opaque.
+   Its corners tuck in meanwhile: the new ones may be rounder. */
+::view-transition-old(cover) { animation: 0.12s 0.08s ease both vt-out, 0.08s ease-out both vt-tuck; }
+::view-transition-new(cover) { animation: 0.12s ease both vt-in; }
+::view-transition-old(cover):only-child { animation: 0.18s ease both vt-out; }
 /* iOS: a push slides the new screen over a dimmed, parallaxed old one.
    Dim with compositor-only opacity over a black transition backdrop instead of
    `filter: brightness(...)`, which forces per-frame offscreen filtering of the
@@ -259,6 +327,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
   mix-blend-mode: normal;
 }
 @keyframes vt-out { to { opacity: 0; } }
+@keyframes vt-tuck { from { clip-path: inset(-40px round 40px); } to { clip-path: inset(4px round 26px); } }
 @keyframes vt-rise { from { opacity: 0; transform: translateY(8px); } }
 @keyframes vt-push-in { from { transform: translateX(100%); } }
 @keyframes vt-push-out { to { transform: translateX(-30%); opacity: 0.82; } }
@@ -292,6 +361,7 @@ input, textarea { user-select: text; -webkit-user-select: text; }
 /* Reduced motion: screens only crossfade. */
 @media (prefers-reduced-motion: reduce) {
   :root button:not(:disabled):active { transform: none; }
+  dialog.soft, dialog.soft[open], dialog.soft::backdrop { transition: none; }
   ::view-transition-group(*) { animation: none !important; }
   ::view-transition-old(*) { animation: 0.15s ease both vt-out !important; }
   ::view-transition-new(*) { animation: 0.15s ease both vt-in !important; }

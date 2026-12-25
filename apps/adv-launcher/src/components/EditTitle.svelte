@@ -1,10 +1,13 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
+  import { textLang } from "../lib/text-lang";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import Portal from "./Portal.svelte";
+  import { pop, veil } from "../lib/transitions";
   import type { Game } from "../lib/types";
 
   let { game, onclose }: { game: Game; onclose: () => void } = $props();
@@ -22,7 +25,8 @@
     if (!saving) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
@@ -42,7 +46,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !e.isComposing && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -52,8 +56,8 @@
 
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="edit-title-heading">
+  <button type="button" class="scrim" transition:veil aria-label={t("关闭")} onclick={dismiss}></button>
+  <div class="dialog" bind:this={dialog} transition:pop role="dialog" aria-modal="true" aria-labelledby="edit-title-heading" {@attach dialogFocus}>
     <form onsubmit={save}>
       <header class="head">
         <h2 id="edit-title-heading">{t("编辑标题")}</h2>
@@ -65,7 +69,7 @@
         <label class="label">
           <span>{t("标题")}</span>
           <span class="field input-wrap">
-            <input bind:this={input} lang="ja" bind:value={title} disabled={saving} required />
+            <input bind:this={input} lang={textLang(title)} bind:value={title} disabled={saving} required />
           </span>
         </label>
         {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -93,7 +97,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade 0.16s ease;
   }
   .dialog {
     position: relative;
@@ -104,7 +107,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .head {
     display: flex;
@@ -163,19 +165,5 @@
     height: 36px;
     padding: 0 18px;
     border-radius: 18px;
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.98); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

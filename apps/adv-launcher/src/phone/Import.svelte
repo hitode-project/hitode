@@ -4,7 +4,6 @@
   import PhoneImportFooter from "../components/PhoneImportFooter.svelte";
   import PhoneImportHeader from "../components/PhoneImportHeader.svelte";
   import PhoneImportPage from "../components/PhoneImportPage.svelte";
-  import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import { ImportPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance } from "../lib/prefs.svelte";
@@ -14,11 +13,7 @@
 </script>
 
 <PhoneImportPage>
-  {#if floating}
-    <PhoneSettingsHeader label={t("取消添加")} title={t("添加游戏")} onback={() => nav.back()} />
-  {:else}
-    <PhoneImportHeader label={t("取消添加")} onclose={() => nav.back()} />
-  {/if}
+  <PhoneImportHeader label={t("取消添加")} title={t("添加游戏")} onclose={() => nav.back()} />
   <main class="scroll">
     <ImportForm {pick} phone />
   </main>
@@ -35,5 +30,8 @@
     overflow: auto;
     padding: 8px calc(var(--safe-right) + 16px) calc(var(--safe-bottom) + 104px) calc(var(--safe-left) + 16px);
     scrollbar-width: none;
+  }
+  main::-webkit-scrollbar {
+    display: none;
   }
 </style>

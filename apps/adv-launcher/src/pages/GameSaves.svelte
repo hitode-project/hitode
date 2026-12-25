@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import Icon from "../components/Icon.svelte";
@@ -67,6 +68,7 @@
     type SaveProfileView,
     type SaveRevisionSummary,
   } from "../lib/saves.svelte";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -212,7 +214,7 @@
     if (empty && activeHasTracked) {
       pendingConfirm = {
         text: t("「{0}」还没有存档，切换后游戏将从头开始。当前存档会先备份。", targetName),
-        label: t("切换"),
+        label: t("存档|切换"),
         act,
       };
       return;
@@ -480,7 +482,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape" && !e.defaultPrevented) {
+    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       if (importing) importing = false;
       else nav.back();
@@ -517,7 +519,7 @@
         {#if device.phone}
           <div class="phone-title">
             <h1>{t("存档")}</h1>
-            <div lang="ja" class="sub ellipsis">{game.title}</div>
+            <div lang={textLang(game.title)} class="sub ellipsis">{game.title}</div>
           </div>
         {/if}
 
@@ -599,7 +601,7 @@
 
             <div class="rows">
               {#each setsView.sets as set (set.setId)}
-                <div class="row-block">
+                <div class="row-block" transition:unfold>
                   <div class="row">
                     <div class="row-main">
                       <span class="dot" class:on={set.active} aria-hidden="true"></span>
@@ -632,7 +634,7 @@
                         <span class="tag">{t("使用中")}</span>
                       {:else}
                         <button class="secondary sm" disabled={busy} onclick={() => void doSwitch(set.setId, false)}>
-                          {t("切换")}
+                          {t("存档|切换")}
                         </button>
                       {/if}
                       <button
@@ -747,7 +749,7 @@
             {:else}
               <div class="rows">
                 {#each visibleBackups as rev (rev.revId)}
-                  <div class="row-block">
+                  <div class="row-block" transition:unfold>
                     <div class="row">
                       <div class="row-text">
                         <div class="title ellipsis">
@@ -845,11 +847,11 @@
                   <div class="row">
                     <div class="row-text">
                       <div class="title">{t("跨设备作品标识")}</div>
-                      <div class="meta mono">
+                      <div class="meta" class:mono={syncInfo.workKey}>
                         {#if syncInfo.workKey}
                           {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
                         {:else}
-                          {t("未识别（关联 VNDB 或手动指定后可跨设备对齐）")}
+                          {t("未识别（关联作品或手动指定后可跨设备对齐）")}
                         {/if}
                       </div>
                     </div>
@@ -963,7 +965,7 @@
                   {:else}
                     <div class="rows">
                       {#each profile.locations as loc (`${loc.anchor}:${loc.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis">{formatAnchor(loc.anchor)} / {loc.path}</div>
                             <div class="meta tabular">
@@ -1010,7 +1012,7 @@
                   {#if profile.candidates.length}
                     <div class="sub-group">
                       {#each profile.candidates as cand (`${cand.anchor}:${cand.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
                             <div class="meta">{formatCandidateReason(cand.reason)}</div>
@@ -1039,7 +1041,7 @@
                   {#if profile.ignored.length}
                     <div class="sub-group">
                       {#each profile.ignored as rule (`${rule.anchor}:${rule.path}`)}
-                        <div class="row compact">
+                        <div class="row compact" transition:unfold>
                           <div class="row-text">
                             <div class="mono ellipsis muted-path">{formatAnchor(rule.anchor)} / {rule.path}</div>
                             <div class="meta">{t("已忽略")}</div>
@@ -1171,6 +1173,20 @@
     align-items: center;
     gap: 8px;
   }
+  .head-left {
+    flex-wrap: wrap;
+    row-gap: 3px;
+    min-width: 0;
+  }
+  .head-acts {
+    flex: none;
+    margin-left: auto;
+  }
+  @media (max-width: 340px) {
+    .sec-head {
+      flex-wrap: wrap;
+    }
+  }
   h2 {
     margin: 0;
     font-size: 12px;
@@ -1183,10 +1199,17 @@
     color: var(--fg3);
     text-decoration: underline;
     text-underline-offset: 2px;
+    white-space: nowrap;
     cursor: pointer;
   }
   .link-btn:hover {
     color: var(--fg);
+  }
+  .link-btn:focus-visible,
+  .chip:focus-visible,
+  .fold-head:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
   .inline-form {
     padding: 10px 0 12px;
@@ -1208,7 +1231,7 @@
     border: 1px solid var(--line);
     border-radius: 8px;
     background: var(--pop);
-    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    transition: border-color var(--motion-fast) ease, box-shadow var(--motion-fast) ease;
   }
   .inline-field:focus-within {
     border-color: var(--accent);
@@ -1234,7 +1257,7 @@
     white-space: nowrap;
     cursor: pointer;
     box-sizing: border-box;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    transition: border-color var(--motion-fast) ease, background-color var(--motion-fast) ease;
   }
   .select-box :global(svg) {
     color: var(--fg3);

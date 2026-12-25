@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import ScanExe from "../components/ScanExe.svelte";
   import Icon from "../components/Icon.svelte";
@@ -12,6 +13,8 @@
   import { device } from "../lib/device.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { segGlide } from "../lib/seg-glide";
+  import { textLang } from "../lib/text-lang";
 
   const ios = $derived(device.platform === "ios");
   const platformReady = $derived(!inTauri || device.version !== "browser preview");
@@ -29,18 +32,18 @@
 
 <PhoneImportPage>
   <div class="base" inert={sheetOpen}>
-    <PhoneImportHeader label={t("取消")} onclose={() => nav.back()} />
+    <PhoneImportHeader label={t("取消")} title={t("添加文件夹")} onclose={() => nav.back()} />
 
     <main class="scroll body">
       <div>
-        <h1>{t("添加文件夹")}</h1>
+        <h1 class="phone-h1">{t("添加文件夹")}</h1>
         {#if !sheetOpen}<div class="mono" style="margin-top: 6px">{scan.root}</div>{/if}
       </div>
 
       {#if !sheetOpen}
         <div style="display: flex; flex-direction: column; gap: 10px">
           <div class="lbl" id="p-lbl-depth">{t("子文件夹层数")}</div>
-          <div class="seg" role="group" aria-labelledby="p-lbl-depth">
+          <div class="seg" {@attach segGlide} role="group" aria-labelledby="p-lbl-depth">
             {#each SCAN_DEPTHS as n (n)}
               <button class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
                 >{n}</button
@@ -69,12 +72,12 @@
           {#each scan.list as g (g.id)}
             {@const locked = scanLocked(g)}
             {@const on = scan.isOn(g)}
-            <div class="row" class:on class:off={locked && !g.setup}>
+            <div class="row" transition:unfold class:on class:off={locked && !g.setup}>
               <label class="pick">
                 <input type="checkbox" checked={on} disabled={locked} onchange={() => scan.toggle(g)} />
                 <span class="box" aria-hidden="true"><Icon name="check" size={12} stroke={2.2} /></span>
                 <span style="display: flex; flex-direction: column; gap: 2px; min-width: 0">
-                  <span lang="ja" class="ell" style="font-size: 15px">{g.name}</span>
+                  <span lang={textLang(g.name)} class="ell" style="font-size: 15px">{g.name}</span>
                   <span class="mono ell" lang="ja">{g.path}</span>
                 </span>
               </label>
@@ -144,7 +147,6 @@
     padding: 16px;
   }
   :global([data-panels="cards"]) .body { gap: 18px; }
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
   :global([data-panels="cards"]) .row.on { background: var(--control-fill); }
   .body {
     flex: 1 1 0;
@@ -172,6 +174,7 @@
     letter-spacing: 0.06em;
   }
   .seg {
+    isolation: isolate;
     display: flex;
     padding: 2px;
     border-radius: 10px;
@@ -180,6 +183,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     flex: 1;
     height: 40px;
@@ -192,9 +197,16 @@
     font-variant-numeric: tabular-nums;
   }
   .seg button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
   }
   .watch {

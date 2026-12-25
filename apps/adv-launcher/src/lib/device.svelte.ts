@@ -107,6 +107,7 @@ class Device {
       this.#resizePending = false;
       releaseMotion();
     };
+    void transition?.ready.catch(() => {});
     void transition?.finished.then(done, done);
   }
 }

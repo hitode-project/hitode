@@ -3,6 +3,7 @@
   import GamepadKeyPicker from "./GamepadKeyPicker.svelte";
   import { bindingCanLatch, type KeyBinding, type PenShortcutKind } from "../lib/key-layouts";
   import { device } from "../lib/device.svelte";
+  import { segGlide } from "../lib/seg-glide";
   import {
     followSharedShortcuts,
     gameHasOwnShortcuts,
@@ -163,7 +164,7 @@
   <div class="radial-editor">
     {#if gameId}
     <div class="scope-bar">
-      <div class="seg" role="radiogroup" aria-label={t("作用域")}>
+      <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("作用域")}>
         <button type="button" role="radio" aria-checked={scope === "game"} class:on={scope === "game"} onclick={() => (scope = "game")}>
           {t("仅此游戏")}
         </button>
@@ -239,6 +240,7 @@
     flex-wrap: wrap;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -248,6 +250,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -259,8 +263,15 @@
     white-space: nowrap;
   }
   .seg button.on {
-    background: var(--pop);
     color: var(--fg);
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   :global(:root[data-touch]) .seg button {
@@ -375,5 +386,13 @@
     line-height: 1.5;
     color: var(--fg3);
     text-align: center;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .pen-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 </style>

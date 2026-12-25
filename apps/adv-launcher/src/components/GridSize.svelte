@@ -66,7 +66,7 @@
     width: 100%;
     transform-origin: left center;
     transform: scaleX(var(--pos, 0));
-    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--motion-base) var(--ease-glide);
   }
   .fill, .thumb { background: var(--fg3); }
   :global([data-layout="floating"]) :is(.fill, .thumb) { background: var(--accent-fill); }
@@ -80,7 +80,7 @@
     border-radius: 50%;
     box-shadow: 0 0 0 1.5px var(--panel), 0 1px 4px rgba(0, 0, 0, 0.24);
     transform: translate3d(calc(var(--pos, 0) * 62px), 0, 0);
-    transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: transform var(--motion-base) var(--ease-glide);
   }
   input {
     position: absolute;

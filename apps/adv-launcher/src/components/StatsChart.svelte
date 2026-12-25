@@ -169,7 +169,7 @@
     border-radius: 3px 3px 0 0;
     background: var(--chart);
     opacity: 0.55;
-    transition: height 0.26s cubic-bezier(0.2, 0.8, 0.2, 1), opacity 0.12s ease, background-color 0.12s ease;
+    transition: height var(--motion-slow) var(--ease-enter), opacity var(--motion-fast) ease, background-color var(--motion-fast) ease;
   }
   .col.hover .bar {
     opacity: 0.8;

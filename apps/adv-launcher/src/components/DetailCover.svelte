@@ -1,26 +1,28 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { headerGap } from "../lib/header-gap";
   import { library } from "../lib/library.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, blend = false, ontint, onart }: {
+  let { game, blend = false, immersive = false, ontint, onart }: {
     game: Game;
     blend?: boolean;
+    immersive?: boolean;
     ontint?: (hue: number | undefined) => void;
     onart?: (image: HTMLImageElement | undefined) => void;
   } = $props();
 </script>
 
-<Cover {game} hero {blend} {ontint} {onart}>
+<Cover {game} hero {immersive} upscale {blend} {ontint} {onart}>
   {#snippet children({ hidden })}
     {#if hidden}
       <button class="reveal" onclick={() => (library.revealed[game.id] = true)} aria-label={t("显示封面")}>
         <Icon name="eye" size={14} stroke={1.5} /><span>{t("显示")}</span>
       </button>
     {:else if game.nsfw && library.revealed[game.id]}
-      <button class="rehide" onclick={() => (library.revealed[game.id] = false)} aria-label={t("重新遮挡封面")}>
+      <button class="rehide" {@attach headerGap} onclick={() => (library.revealed[game.id] = false)} aria-label={t("重新遮挡封面")}>
         <Icon name="eye-off" stroke={1.5} />
       </button>
     {/if}

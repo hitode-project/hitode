@@ -3,111 +3,108 @@
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { inTauri } from "../lib/bridge";
-  import type { Novel } from "../lib/host";
+  import { OTHER_SOURCES, SOURCES, automaticSources, fromNovel, type Candidate, type Source } from "../lib/metadata";
+  import { WorkSearch } from "../lib/metadata-link.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
-  import { setPref } from "../lib/settings-form.svelte";
-  import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, type MetadataSource } from "../lib/metadata.svelte";
-  import SettingsSeg from "./SettingsSeg.svelte";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
+  import AdultGap from "./AdultGap.svelte";
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
-  import VndbConsent from "./VndbConsent.svelte";
-  import AdultGap from "./AdultGap.svelte";
+  import MetadataGuide from "./MetadataGuide.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
 
   const floating = $derived(appearance.cardPanels);
-  let query = $state(untrack(() => pick.title));
-  const lookup = new MetadataSearch(untrack(() => prefs.metadataSource));
-  const results = $derived(lookup.results);
-  let editingCover = $state(false);
+  let query = $state(untrack(() => inTauri ? pick.title : ""));
+  const lookup = new WorkSearch("vndb");
   let asking = $state(false);
+  let editingCover = $state(false);
 
+  const chosen = (work: Candidate) => work.source === pick.work?.source && work.id === pick.work.id;
   /** The chosen work stays listed even when a new search does not return it. */
-  const rows = $derived(pick.vndb && !results.some((vn) => vn.id === pick.vndb!.id) ? [pick.vndb, ...results] : results);
+  const rows = $derived(pick.work && !lookup.results.some(chosen) ? [pick.work, ...lookup.results] : lookup.results);
   /** A search first lists its best few; the rest wait for "显示全部". */
   const FIRST = 5;
   let expanded = $state(false);
   /** After a pick only the choice stays, so the page below is in reach. */
   let collapsed = $state(false);
-  const shown = $derived(collapsed ? rows.filter((vn) => vn.id === pick.vndb?.id) : expanded ? rows : rows.slice(0, FIRST));
+  const shown = $derived(collapsed ? rows.filter(chosen) : expanded ? rows : rows.slice(0, FIRST));
 
-  function pickNovel(vn: Novel | null): void {
-    pick.setVndb(vn);
-    collapsed = vn !== null;
+  function pickWork(work: Candidate | null): void {
+    pick.setWork(work);
+    collapsed = work !== null;
   }
 
-  function changeSource(source: MetadataSource) {
-    if (source === lookup.source) return;
-    lookup.select(source);
-    collapsed = expanded = false;
-  }
-
-  function search(next = false) {
+  /** Asks one source; `at` names it, so a click decides who hears the name. */
+  async function search(next = false, at: Source = next ? lookup.source : "vndb"): Promise<void> {
+    if (inTauri && !next && !query.trim()) return;
     collapsed = false;
     if (!next) expanded = false;
-    return lookup.search(query, next);
+    await lookup.search(query, next, at);
   }
 
-  function searchVndb() {
-    changeSource("vndb");
-    void search();
+  /** Sources the player allowed step in when VNDB lists nothing. */
+  async function searchAutomatically(): Promise<void> {
+    const name = query;
+    await search();
+    for (const other of automaticSources(prefs)) {
+      if (!lookup.searched || lookup.error || lookup.results.length || query !== name) return;
+      await search(false, other);
+    }
   }
 
-  function choose(automatic: boolean): void {
+  function answered(): void {
     asking = false;
-    setPref("fetchVndb", automatic);
-    if (automatic) void search();
+    if (prefs.fetchVndb) void searchAutomatically();
   }
 
   onMount(() => {
     if (!inTauri) {
-      lookup.results = previewNovels().slice(0, 3);
+      lookup.seed(previewNovels().slice(0, 3).map(fromNovel));
       return;
     }
-    if (!prefs.vndbAsked) asking = true;
-    else if (prefs.fetchVndb) void search();
+    if (!prefs.sourcesAsked) asking = true;
+    else if (prefs.fetchVndb) void searchAutomatically();
   });
 
-  const year = (vn: Novel) => vn.released?.slice(0, 4);
+  const year = (vn: Candidate) => vn.released?.slice(0, 4);
 </script>
 
 <fieldset class:floating>
-  <legend class="lbl">{t("游戏资料")}</legend>
-  {#if !collapsed || !floating || !pick.vndb}
-  <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={lookup.source}
-    options={metadataSources} onpick={changeSource} />
-  <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-    <input type="search" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
-    <button class="quiet" disabled={lookup.busy || !query.trim()}>{t("搜索")}</button>
-  </form>
+  <legend class="lbl">{t("作品资料")}{#if !inTauri} · {t("本地预览")}{/if}</legend>
+  {#if !collapsed || !floating || !pick.work}
+    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
+      <input type="search" lang="ja" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
+      <button class="quiet" disabled={lookup.busy || (inTauri && !query.trim())}>{t("搜索")}</button>
+    </form>
   {/if}
   <div class="stack" aria-busy={lookup.busy}>
-    {#if !collapsed || pick.vndb === null}
-      <div class="item" transition:slide={{ duration: 180 }}>
-        <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
+    {#if !collapsed || pick.work === null}
+      <div class="item" transition:slide={{ duration: motionMs("base") }}>
+        <ImportOption name="vndb" checked={pick.work === null} onpick={() => pickWork(null)}>
           <span class="name">{t("不关联")}</span>
         </ImportOption>
       </div>
     {/if}
-    {#each shown as vn (vn.id)}
-      {@const names = workTitles(vn)}
-      {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
-      <div class="item" transition:slide={{ duration: 180 }}>
-      <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
+    {#each shown as vn (vn.source + vn.id)}
+      {@const image = chosen(vn) ? pick.cover?.choice.image ?? vn.image : vn.image}
+      <div class="item" transition:slide={{ duration: motionMs("base") }}>
+      <ImportOption name="vndb" checked={chosen(vn)} onpick={() => pickWork(vn)}>
         <span class="thumb">
           {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
-          <span class="name" lang={names.lang}>{names.main}</span>
-          <span class="meta">{[workLabel(vn.id), sourceOf(vn.id) !== "vndb" && names.other, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
+          <span class="name" lang={textLang(vn.title)}>{vn.title}</span>
+          <span class="meta" lang="ja">{[SOURCES[vn.source].name, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
       </ImportOption>
       </div>
     {/each}
   </div>
-  {#if pick.vndb && !pick.addedId && pick.chosenInLibrary === null}
+  {#if pick.work?.novel && !pick.addedId && pick.chosenInLibrary === null}
     <button class="quiet more select-art" disabled={pick.adding} onclick={() => editingCover = true}>{t("选择封面")}</button>
   {/if}
   {#if collapsed && rows.length > 0}
@@ -116,21 +113,28 @@
     <div class="note" role="status">{t("正在搜索…")}</div>
   {:else if lookup.error}
     <div class="note err" role="alert">{lookup.error}</div>
-  {:else if lookup.searched && results.length === 0}
+  {:else if lookup.searched && lookup.results.length === 0}
     <div class="note" role="status">{t("没有找到作品")}</div>
   {:else if !expanded && rows.length > FIRST}
     <button class="quiet more" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", rows.length)}</button>
   {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
-  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={searchVndb} /></div>{/if}
+  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={() => void search(false, "vndb")} /></div>{/if}
+  {#if !collapsed && !lookup.busy && (lookup.searched || !inTauri)}
+    <div class="others">
+      {#each (["vndb", ...OTHER_SOURCES] as const).filter((other) => other !== lookup.source) as other (other)}
+        <button class="quiet" disabled={inTauri && !query.trim()} onclick={() => void search(false, other)}>{t("在 {0} 搜索", SOURCES[other].name)}</button>
+      {/each}
+    </div>
+  {/if}
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
-{#if editingCover && pick.vndb}
-  <CoverEditor novel={pick.vndb} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
+{#if editingCover && pick.work?.novel}
+  <CoverEditor novel={pick.work.novel} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
 {/if}
-{#if asking}<VndbConsent source={lookup.source} onchoose={choose} />{/if}
+{#if asking}<MetadataGuide ondone={answered} />{/if}
 
 <style>
   fieldset {
@@ -156,7 +160,7 @@
     align-items: center;
     gap: 8px;
     height: 44px;
-    margin: 8px 0;
+    margin-bottom: 8px;
     padding: 0 6px 0 14px;
     border-radius: 10px;
     background: var(--field);
@@ -234,10 +238,8 @@
   .note.err {
     color: var(--danger);
   }
-  .gap {
-    padding: 6px 16px 0;
-  }
   .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
+  .others { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 0 8px; }
   .more {
     margin: 6px 0 0 8px;
   }

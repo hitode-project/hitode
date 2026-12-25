@@ -1,6 +1,7 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -8,6 +9,7 @@
   import type { LibrarySort } from "../lib/arrange";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
+  import { motionMs } from "../lib/reduced-motion";
 
   // The phone "排列" sheet: library order and covers per row. The grid stays
   // visible above it, so a change animates in place.
@@ -30,14 +32,13 @@
     { value: "year", label: t("发行年份") },
   ];
 
-  $effect(() => nav.onBack(() => (onclose(), true)));
+  $effect(() => nav.onBack(() => (onclose(), true), () => sheet));
 
   let sheet = $state<HTMLElement>();
   $effect(() => {
     sheet?.focus();
   });
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const landscape = new MediaQuery("(max-height: 540px) and (min-width: 540px)");
 
   let drag: { id: number; x: number; y: number } | null = null;
@@ -75,7 +76,7 @@
     savePrefs();
   }
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
+    if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
       onclose();
     }
@@ -85,7 +86,7 @@
 <svelte:window {onkeydown} />
 
 <div class="pa">
-  <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+  <button class="scrim" aria-label={t("关闭")} onclick={onclose} transition:fade={{ duration: motionMs("base") }}></button>
   <div
     class="sheet"
     class:dragging
@@ -93,9 +94,10 @@
     aria-modal="true"
     aria-label={t("排列")}
     tabindex="-1"
+    {@attach dialogFocus}
     bind:this={sheet}
     style:translate={offset ? `0 ${offset}px` : undefined}
-    transition:fly={landscape.current ? { x: 280, duration: reduced.current ? 0 : 220 } : { y: 260, duration: reduced.current ? 0 : 240 }}
+    transition:fly={landscape.current ? { x: 280, duration: motionMs("medium") } : { y: 260, duration: motionMs("medium") }}
   >
     <div
       class="grab-area"
@@ -148,23 +150,13 @@
 <style>
   .pa {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --seg-on: #ffffff;
-    --scrim: rgba(0, 0, 0, 0.2);
-  }
-  :global(:root[data-theme="dark"]) .pa {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --seg-on: #3a3a3e;
-    --scrim: rgba(0, 0, 0, 0.4);
   }
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 42;
-    background: var(--scrim);
+    z-index: var(--z-sheet);
+    background: var(--scrim-soft);
     cursor: pointer;
   }
   .sheet {
@@ -172,20 +164,23 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 43;
+    z-index: calc(var(--z-sheet) + 1);
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
-    border-radius: 22px 22px 0 0;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
     background: var(--sheet);
     color: var(--fg);
-    box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--sheet-shadow);
     outline: none;
     scrollbar-width: none;
-    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate var(--motion-medium) var(--ease-enter);
+  }
+  .sheet::-webkit-scrollbar {
+    display: none;
   }
   .sheet.dragging {
     transition: none;
@@ -228,7 +223,7 @@
     display: flex;
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.16s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;

@@ -300,6 +300,7 @@
 </Subpage>
 
 <dialog
+  class="soft"
   bind:this={dialog}
   onclose={() => { dialogOpen = false; }}
   aria-labelledby="wine-dialog-title"
@@ -407,7 +408,7 @@
     display: grid;
     place-items: center;
     color: var(--on-accent);
-    transition: background-color 0.15s ease, border-color 0.15s ease;
+    transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease;
   }
   .check.checked { background: var(--accent-fill); border-color: var(--accent-fill); }
   .check.danger { background: var(--danger); border-color: var(--danger); }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import { onMount } from "svelte";
   import Subpage from "../components/Subpage.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
@@ -616,6 +617,7 @@
               placeholder={t("设备名称")}
               bind:value={nameDraft}
               onkeydown={(e) => {
+                if (e.isComposing) return;
                 if (e.key === "Enter") void saveName();
                 if (e.key === "Escape") editingName = false;
               }}
@@ -754,7 +756,7 @@
         <div class="sub-sec">
           <h3>{t("附近未配对设备")}</h3>
           {#each unpairedDiscovered as peer (peer.deviceId)}
-            <div class="row">
+            <div class="row" transition:unfold>
               <span class="t two">
                 <span>{peer.deviceName}</span>
                 <span class="meta">
@@ -794,7 +796,7 @@
       {:else}
         {#each statusView.peers as peer (peer.deviceId)}
           {@const online = lanSync.isOnline(peer.deviceId)}
-          <div class="row">
+          <div class="row" transition:unfold>
             <span class="t two">
               <span class="peer-title">
                 <span class="status-dot" class:ok={online} class:muted={!online} aria-hidden="true"></span>
@@ -872,7 +874,7 @@
         {@const hasDangerPending = cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")}
         {@const canRetryNow = hasRetryablePending(cloudSync.pending, true)}
         {@const firstConflict = cloudSync.pending.find((p) => p.reason === "conflict")}
-        <div class="row pending-row">
+        <div class="row pending-row" transition:unfold>
           <span class="t pending-label">
             <span class="status-dot" class:danger={hasDangerPending} class:warn={!hasDangerPending} aria-hidden="true"></span>
             <span>{t("{0} 项待上传", cloudSync.pending.length)}</span>
@@ -915,7 +917,7 @@
             notice = "";
           }}
           options={[
-            { value: "none", label: t("关闭") },
+            { value: "none", label: t("选项|关闭") },
             { value: "webDav", label: "WebDAV" },
             { value: "s3", label: t("S3 兼容") },
           ]}

@@ -20,6 +20,12 @@ fn main() {
     let common = read("upscale_common");
     for (name, wgsl, bindings) in [
         ("damage", read("damage"), bindings::DAMAGE.to_vec()),
+        ("fdat", read("fdat"), bindings::FDAT.to_vec()),
+        (
+            "fdat_matrix",
+            read("fdat_matrix"),
+            bindings::FDAT_MATRIX.to_vec(),
+        ),
         (
             "upscale_delta",
             common.clone() + &read("upscale_delta"),
@@ -77,7 +83,20 @@ fn main() {
                 .collect(),
         ),
     ] {
-        let compiled = adv_gpu::shader::precompile(&wgsl, &bindings).unwrap();
+        let compiled = if name == "fdat_matrix" {
+            adv_gpu::shader::precompile_with(
+                &wgsl,
+                &bindings,
+                adv_gpu::shader::PrecompileOptions {
+                    zero_initialize_workgroup_memory: false,
+                    force_loop_bounding: false,
+                    emit_int_div_checks: false,
+                },
+            )
+            .unwrap()
+        } else {
+            adv_gpu::shader::precompile(&wgsl, &bindings).unwrap()
+        };
         fs::write(
             out.join(format!("{name}.spv.rs")),
             format!("{:?}", compiled.spirv),

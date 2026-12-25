@@ -1,8 +1,8 @@
 /** Persisted launcher-wide preferences. */
-import type { MetadataSource } from "./metadata.svelte";
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
 import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
+import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
 
 export type Theme = "system" | "light" | "dark";
@@ -11,6 +11,8 @@ export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
+export type CoverFilter = Filter | "fdat-denoise" | "fdat-detail";
+export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
@@ -72,10 +74,18 @@ export interface Prefs {
   tuning: Tuning;
   system: GuestSystem;
   subtitleStyle: SubtitleStyle;
-  metadataSource: MetadataSource;
-  /** Automatic lookup applies only to the chosen source. */
+  /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
+  /** Ask these sources about linked works, and by name when VNDB lists nothing. */
+  fetchNextmoe: boolean;
+  fetchBangumi: boolean;
+  /** Whose introductions come first; null follows the language. */
+  sourceOrder: Source[] | null;
+  /** Whether the user has answered the guide about all sources. */
+  sourcesAsked: boolean;
   coverQuality: "high" | "medium" | "low";
+  coverFilter: CoverFilter | "inherit";
+  coverUpscaleThreshold: CoverThreshold;
   /** Whether the user has chosen automatic or manual VNDB lookup. */
   vndbAsked: boolean;
   trackPlayTime: boolean;
@@ -133,9 +143,14 @@ const defaults: Prefs = {
   tuning: {},
   system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
-  metadataSource: "vndb",
   fetchVndb: false,
+  fetchNextmoe: false,
+  fetchBangumi: false,
+  sourceOrder: null,
+  sourcesAsked: false,
   coverQuality: "high",
+  coverFilter: "inherit",
+  coverUpscaleThreshold: "1080p",
   vndbAsked: false,
   trackPlayTime: true,
   autoCheckUpdates: true,
@@ -171,6 +186,12 @@ function load(): Prefs {
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved, subtitleStyle: { ...defaultSubtitleStyle, ...saved.subtitleStyle } };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
+      if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7", "fdat-denoise", "fdat-detail"].includes(values.coverFilter)) {
+        values.coverFilter = defaults.coverFilter;
+      }
+      if (!["720p", "1080p", "1440p", "all"].includes(values.coverUpscaleThreshold)) {
+        values.coverUpscaleThreshold = defaults.coverUpscaleThreshold;
+      }
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;
       else values.stickerScale = snapCollageScale(values.stickerScale);

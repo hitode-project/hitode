@@ -1,12 +1,13 @@
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
@@ -20,7 +21,6 @@
     phone?: boolean;
     unavailable?: string | undefined;
   } = $props();
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const playLabel = $derived(game.lastPlayed === null ? t("开始游戏") : t("继续游戏"));
 
   // Wheel and touch gestures also work at the scroll limits. For keyboard,
@@ -48,11 +48,11 @@
 
 <!-- Keep the exit local so leaving the library never holds its layout open. -->
 {#if visible}
-  <div class="mini" class:phone transition:fly={{ y: 16, duration: reduced.current ? 0 : 210 }}>
+  <div class="mini" class:phone transition:fly={{ y: 16, duration: motionMs("medium") }}>
     <button class="expand" onclick={() => onexpand(game)} aria-label={t("展开详情") + " · " + game.title}>
       <Cover {game} style="width: 44px; flex: none; border-radius: 16px" />
       <span class="summary">
-        <span class="ttl" lang="ja">{game.title}</span>
+        <span class="ttl" lang={textLang(game.title)}>{game.title}</span>
         <span class="sub">{(prefs.dimOfflineCards ? unavailable : undefined) ??
           lastPlayedLabel(game.lastPlayed, now) + " · " + playTimeLabel(game.playMinutes)}</span>
       </span>

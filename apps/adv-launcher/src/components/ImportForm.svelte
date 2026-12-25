@@ -2,6 +2,7 @@
   import { t } from "../lib/i18n.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
+  import { textLang } from "../lib/text-lang";
   import ImportEncoding from "./ImportEncoding.svelte";
   import PhoneImportEncoding from "./PhoneImportEncoding.svelte";
   import ImportOption from "./ImportOption.svelte";
@@ -9,8 +10,13 @@
   import SettingsSeg from "./SettingsSeg.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
+  const titleId = $props.id();
   const floating = $derived(appearance.cardPanels);
-  const image = $derived(pick.cover?.choice.image ?? pick.vndb?.image);
+  const image = $derived(pick.cover?.choice.image ?? pick.work?.image);
+  const originalTitle = $derived.by(() => {
+    const name = pick.work?.title.trim();
+    return name && pick.title.trim() !== name ? name : null;
+  });
 </script>
 
 {#snippet artwork()}
@@ -30,7 +36,7 @@
     {/if}
     <header>
       {#if !floating}
-        <h1 lang="ja">{pick.title.trim() || pick.inspection.title}</h1>
+        <h1 lang={textLang(pick.title.trim() || pick.inspection.title)}>{pick.title.trim() || pick.inspection.title}</h1>
       {:else if !phone}
         <h1>{t("添加游戏")}</h1>
       {/if}
@@ -53,10 +59,21 @@
           {@render artwork()}
         {/if}
         <fieldset>
-          <legend class="lbl">{t("标题")}</legend>
-          <label class="linkf">
-            <input type="text" lang="ja" aria-label={t("标题")} value={pick.title} oninput={(e) => pick.setTitle(e.currentTarget.value)} />
-          </label>
+          <div class="title-head sec-head">
+            <label class="lbl" for={titleId}>{t("标题")}</label>
+            {#if originalTitle}
+              <button
+                type="button"
+                class="quiet original"
+                title={originalTitle}
+                disabled={pick.adding}
+                onclick={() => pick.setTitle(originalTitle)}
+              >{t("使用作品原名")}</button>
+            {/if}
+          </div>
+          <div class="linkf">
+            <input id={titleId} type="text" lang={textLang(pick.title)} value={pick.title} oninput={(e) => pick.setTitle(e.currentTarget.value)} />
+          </div>
         </fieldset>
       </div>
       {#if phone && floating}
@@ -147,6 +164,25 @@
     font-weight: 500;
     color: var(--fg3);
     letter-spacing: 0.06em;
+  }
+  .title-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0 0 12px;
+  }
+  .title-head .lbl {
+    margin: 0;
+  }
+  .original {
+    height: auto;
+    padding: 2px 8px;
+    margin: -2px -8px;
+    border-radius: 99px;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
   }
   .stack {
     display: flex;

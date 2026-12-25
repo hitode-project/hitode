@@ -1,6 +1,5 @@
 <script lang="ts">
   import { untrack } from "svelte";
-  import { MediaQuery } from "svelte/reactivity";
   import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
   import { call, onHostEvent } from "./lib/bridge";
@@ -8,6 +7,7 @@
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
   import MemoryNotice from "./components/MemoryNotice.svelte";
+  import MetadataGuide from "./components/MetadataGuide.svelte";
   import UnsentNotice from "./components/UnsentNotice.svelte";
   import UpdateNotice from "./components/UpdateNotice.svelte";
   import FolderChoice from "./components/FolderChoice.svelte";
@@ -17,15 +17,17 @@
   import { androidStorage } from "./lib/android-access.svelte";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
-  import { LibraryView } from "./lib/library.svelte";
+  import { LibraryView, library } from "./lib/library.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs } from "./lib/prefs.svelte";
   import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
+  import { motionMs } from "./lib/reduced-motion";
   import Game from "./pages/Game.svelte";
   import Gamepad from "./pages/Gamepad.svelte";
   import QuickControls from "./pages/QuickControls.svelte";
@@ -49,6 +51,7 @@
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
   import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
+  import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Settings from "./pages/Settings.svelte";
@@ -63,7 +66,6 @@
   import PhoneScan from "./phone/Scan.svelte";
 
   let backupError = $state("");
-  const reducedMotion = new MediaQuery("(prefers-reduced-motion: reduce)");
   $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
@@ -74,14 +76,6 @@
       const enabled = nav.canGoBack && (platform === "android" || nav.route.name !== "game");
       void call("set_launcher_back", { enabled }, null).catch(console.error);
     }
-  });
-
-  let systemDark = $state(matchMedia("(prefers-color-scheme: dark)").matches);
-  $effect(() => {
-    const query = matchMedia("(prefers-color-scheme: dark)");
-    const update = () => (systemDark = query.matches);
-    query.addEventListener("change", update);
-    return () => query.removeEventListener("change", update);
   });
 
   const route = $derived(nav.route);
@@ -99,7 +93,7 @@
   $effect(() => {
     const root = document.documentElement;
     root.lang = locale() === "zh" ? "zh-CN" : locale();
-    root.dataset.theme = prefs.theme === "system" ? (systemDark ? "dark" : "light") : prefs.theme;
+    root.dataset.theme = theme.dark ? "dark" : "light";
     Object.assign(root.dataset, skinAttributes(appearance.skin, prefs.backdrop));
     root.dataset.accent = prefs.accent;
     root.dataset.screen = route.name;
@@ -151,9 +145,10 @@
   );
 </script>
 
-{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />{/if}
+{#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
+{:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
 {#if backupError}
-  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: reducedMotion.current ? 0 : 200 }}>
+  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
     <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
     <span class="backup-msg">{backupError}</span>
     <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>
@@ -164,7 +159,7 @@
   <div
     class="sync-toast"
     role={toast.kind === "failed" || toast.kind === "conflict" ? "alert" : "status"}
-    transition:fly={{ y: 14, duration: 180 }}
+    transition:fly={{ y: 14, duration: motionMs("base") }}
   >
     <span
       class="sync-toast-dot"
@@ -275,6 +270,8 @@
         <Network />
       {:else if route.name === "settings"}
         <Settings />
+      {:else if route.name === "about"}
+        <About />
       {:else if route.name === "advanced"}
         <Advanced />
       {:else if route.name === "game-advanced"}

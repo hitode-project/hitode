@@ -1,11 +1,11 @@
 import { tick } from "svelte";
+import { EASE, MOTION } from "./motion";
 import type { LibraryFilter } from "./types";
 
 // FLIP for the library grid: measure the cards, change the layout, then play
 // each card from where it was. Measurements include running animations, so a
 // change in the middle of one continues from what is on screen.
 
-const EASE = "cubic-bezier(0.22, 1, 0.36, 1)";
 /** The id of the animations played here. */
 export const REFLOW = "reflow";
 
@@ -61,7 +61,7 @@ export function fadeOnFilter(node: HTMLElement, param: LibraryFilter | FilterTra
               { opacity: 0, transform: shift },
               { opacity: 1, transform: "translate3d(0, 0, 0)" },
             ],
-            { duration: 240, easing: EASE },
+            { duration: 240, easing: EASE.glide },
           );
         }
       }
@@ -114,7 +114,7 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
   }
   for (const animation of cancel) animation.cancel();
   if (!motion) return;
-  const options = { duration, easing: EASE, id: REFLOW };
+  const options = { duration, easing: EASE.glide, id: REFLOW };
   // Read phase: measure all visible cards and origins before any style or animation writes.
   let coverRadius = -1;
   const moves: {
@@ -165,11 +165,10 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     if (!resized || !cover) continue;
     // A static origin: an animated one would keep the animation off the compositor.
     if (setOrigin) cover.style.transformOrigin = "0 0";
-    // Compose additively so lifted selected cards keep their resting transform with zero end snap.
-    cover.animate(
-      [{ transform: `scale(${scaleX}, ${scaleY})` }, { transform: "scale(1, 1)" }],
-      { ...options, composite: "add" },
-    );
+    // `scale` leaves the resting transform of a lifted card alone. An additive
+    // transform would too, but it runs off the compositor in Chromium: the cover
+    // then lags behind its caption.
+    cover.animate([{ scale: `${scaleX} ${scaleY}` }, { scale: "1 1" }], options);
     if (radius > 0) {
       cover.animate(
         [
@@ -181,6 +180,18 @@ export function play(grid: HTMLElement, before: Snapshot, { skip = null as Eleme
     }
     for (const caption of captions) caption.animate([{ transform: `translate3d(0, ${foot}px, 0)` }, { transform: "none" }], options);
   }
+}
+
+/** Fades in the visible cards that `before` did not have. */
+export function arrive(grid: HTMLElement, before: Snapshot): void {
+  const cards: HTMLElement[] = [];
+  for (const card of grid.children as unknown as HTMLElement[]) {
+    if (before.has(card)) continue;
+    // Cards come in reading order: the first one below the window ends the search.
+    if (card.getBoundingClientRect().top > innerHeight) break;
+    cards.push(card);
+  }
+  for (const card of cards) card.animate([{ opacity: 0 }, { opacity: 1 }], { duration: MOTION.medium, easing: "ease-out" });
 }
 
 /** The visible grid starts below any controls floating over the scrollport. */

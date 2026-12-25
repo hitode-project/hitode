@@ -1,4 +1,4 @@
-import type { RunSummary, Novel } from "./host";
+import type { RunSummary, Novel, Work } from "./host";
 
 /** Why a library entry cannot be launched right now. */
 export type Offline = "disk" | "missing";
@@ -6,8 +6,13 @@ export type Offline = "disk" | "missing";
 export interface Game {
   id: string;
   vndb?: Novel | null;
+  /** The linked work at sources other than VNDB; see metadata.ts. */
+  works?: Work[];
   coverUrl?: string | undefined;
   customCover?: string | null;
+  immersiveCover?: string | null;
+  /** Preferred large artwork for Immersive mode (custom immersive art, source banner, or cover). */
+  immersiveUrl?: string | undefined;
   title: string;
   brand: string;
   year: number;

@@ -26,7 +26,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' https://t.vndb.org https://lain.bgm.tv https://image.kungal.iloveren.link cover: http://cover.localhost asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' https://t.vndb.org https://lain.bgm.tv https://image.kungal.iloveren.link https://shared.fastly.steamstatic.com cover: http://cover.localhost asset: http://asset.localhost data: blob:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost"
     }
   },
   "bundle": {

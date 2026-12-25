@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import NetworkGame from "../components/NetworkGame.svelte";
@@ -232,7 +233,7 @@
           <section class="group">
             <h3>{t("已导入的光盘与字体")}</h3>
             {#each attachedFiles as file (file.id)}
-              <div class="file-row">
+              <div class="file-row" transition:unfold>
                 <div class="file-info">
                   <strong>{file.name}</strong>
                   <span class="sub">{fileKindLabel(file)}</span>
@@ -278,7 +279,7 @@
           <button class="primary destructive-button" disabled={busy} onclick={() => show("delete-orphans", storageSize(gameStorage.orphanBytes))}>{t("全部清理")}</button>
         </div>
         {#each gameStorage.orphanFolders as folder (folder.id)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{folder.name}</strong>
               <span class="sub">{t("Hitode 内部副本")}</span>
@@ -288,7 +289,7 @@
           </div>
         {/each}
         {#each gameStorage.orphanScreenshots as folder (folder.gameId)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{t("截图")} · {t("{0} 张", folder.count)}</strong>
               <span class="sub">{t("已移出游戏库的游戏")}</span>
@@ -298,7 +299,7 @@
           </div>
         {/each}
         {#each gameStorage.orphanFiles as file (file.id)}
-          <div class="file-row">
+          <div class="file-row" transition:unfold>
             <div class="file-info">
               <strong>{file.name}</strong>
               <span class="sub">{fileKindLabel(file)}</span>
@@ -315,7 +316,7 @@
         {@const linked = gameStorage.linked(folder)}
         {@const stack = linked.slice(0, 3)}
         {@const open = expanded === folder.id}
-        <section class="folder">
+        <section class="folder" transition:unfold>
           <button class="folder-row" aria-expanded={open} onclick={() => expanded = open ? null : folder.id}>
             <span class="stack" aria-hidden="true">
               {#if !stack.length}<Icon name="folder" size={24} />{/if}
@@ -351,7 +352,7 @@
           <h3>{t("已导入的光盘与字体")}</h3>
           {#each linkedFiles as file (file.id)}
             {@const linked = gameStorage.linkedFile(file)}
-            <div class="file-row">
+            <div class="file-row" transition:unfold>
               <div class="file-info">
                 <strong>{file.name}</strong>
                 <span class="sub">{fileKindLabel(file)} · {linked.map((item) => item.title).join("、")}</span>
@@ -367,7 +368,7 @@
   {/if}
 </Subpage>
 
-<dialog bind:this={dialog} onclose={() => { dialogOpen = false; }} aria-labelledby="storage-dialog-title" oncancel={(e) => { if (busy) e.preventDefault(); }}>
+<dialog class="soft" bind:this={dialog} onclose={() => { dialogOpen = false; }} aria-labelledby="storage-dialog-title" oncancel={(e) => { if (busy) e.preventDefault(); }}>
   <h2 id="storage-dialog-title">{t(
     operation === "delete" ? "删除本地副本"
     : operation === "delete-file" ? "删除导入的文件"

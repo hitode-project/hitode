@@ -1,4 +1,6 @@
 <script lang="ts" generics="T extends string">
+  import { segGlide } from "../lib/seg-glide";
+
   interface Option {
     value: T;
     label: string;
@@ -20,7 +22,7 @@
   let { label, options, value, onpick, variant = "page" }: Props = $props();
 </script>
 
-<div class="seg {variant}" role="group" aria-label={label}>
+<div class="seg {variant}" role="group" aria-label={label} {@attach segGlide}>
   {#each options as o (o.value)}
     <button class:on={value === o.value} lang={o.lang} aria-pressed={value === o.value} onclick={() => onpick(o.value)}>
       {o.label}
@@ -29,18 +31,16 @@
 </div>
 
 <style>
-  :global([data-panels="cards"]) .seg, :global([data-panels="cards"]) .seg button { border-radius: 99px; }
+  /* controls.css draws the card styles. */
   :global([data-panels="cards"]) .seg {
-    padding: 4px;
-    background: var(--control-fill);
     max-width: 100%;
     box-sizing: border-box;
     flex-wrap: wrap;
   }
-  :global([data-panels="cards"]) button.on { box-shadow: 0 2px 6px var(--line); }
   :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
-    --seg-on: #ffffff;
+    --seg-on: var(--seg-thumb);
+    isolation: isolate;
     flex: 0 0 auto;
     display: inline-flex;
     padding: 2px;
@@ -48,8 +48,13 @@
     background: var(--field);
     gap: 2px;
   }
+  .sheet,
+  .phone-sheet {
+    --seg-on: var(--seg-sheet-thumb);
+  }
   button {
     all: unset;
+    position: relative;
     box-sizing: border-box;
     height: 30px;
     padding: 0 12px;
@@ -59,7 +64,7 @@
     color: var(--fg2);
     cursor: pointer;
     white-space: nowrap;
-    transition: background-color 0.18s ease, color 0.16s ease, box-shadow 0.18s ease;
+    transition: color var(--motion-fast) ease;
   }
   .sheet button {
     height: 28px;
@@ -88,21 +93,21 @@
     }
   }
   button.on {
-    background: var(--seg-on);
     color: var(--fg);
     font-weight: 500;
+  }
+  button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
   }
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  :global(:root[data-theme="dark"]) .seg {
-    --seg-on: #2c2c2f;
-  }
-  :global(:root[data-theme="dark"]) .sheet,
-  :global(:root[data-theme="dark"]) .phone-sheet {
-    --seg-on: #3a3a3e;
   }
   @media (prefers-reduced-motion: reduce) {
     button { transition: none; }

@@ -7,6 +7,8 @@
       return `${50 + r * Math.cos(a)}% ${50 + r * Math.sin(a)}%`;
     }).join(",") +
     ")";
+  /** The shapes of the covers, kept so that the shelf comes back as it was. */
+  const ratios = new SvelteMap<string, number>();
 </script>
 
 <script lang="ts">
@@ -31,12 +33,16 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { hapticTick } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
+  import { lastGame, showLastGame } from "../lib/last-game.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs, savePrefs, type Accent } from "../lib/prefs.svelte";
+  import { theme } from "../lib/theme.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { fadeOnFilter } from "../lib/reflow";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { motionMs, reduced } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
   import Cover from "./Cover.svelte";
   import GameActions from "./GameActions.svelte";
   import Icon from "./Icon.svelte";
@@ -69,11 +75,8 @@
     onoverlap?: (value: number) => void;
   } = $props();
   const small = new MediaQuery("(max-width: 700px), (max-height: 510px)");
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
-  const systemDark = new MediaQuery("(prefers-color-scheme: dark)");
-  const dark = $derived(prefs.theme === "dark" || (prefs.theme === "system" && systemDark.current));
+  const dark = $derived(theme.dark);
   const snow = $derived(prefs.accent === "blue" && dark);
-  const ratios = new SvelteMap<string, number>();
   let board = $state<HTMLElement>();
   let scroller = $state<HTMLElement>();
   let available = $state(0),
@@ -115,6 +118,9 @@
   let art = $state.raw<typeof import("../lib/collage-art.js")>();
   onMount(() => {
     void import("../lib/collage-art.js").then((module) => (art = module));
+    // Going back to its place is no browsing: the player stays.
+    if (selected) reveal();
+    showLastGame(scroller);
   });
   let compactLayout = $state(untrack(() => small.current));
   // Instantiate only the active breakpoint's illustration cache so mobile and
@@ -207,7 +213,7 @@
   const captions = $derived(!compactLayout && prefs.cardText !== "hidden");
   const shapes = $derived(items.map((g) => stickerTraits(g.id)));
   const tiles = $derived(items.map((g, i) => ({
-    id: g.id, traits: shapes[i]!, ratio: ratios.get(g.coverUrl ?? "") ?? 5 / 7,
+    id: g.id, traits: shapes[i]!, ratio: ratios.get(g.coverUrl ?? g.immersiveUrl ?? "") ?? 5 / 7,
   })));
   const layout = $derived(
     stickers(
@@ -248,7 +254,7 @@
     }
     pendingRatios.clear();
     if (ratios.size > items.length + 32) {
-      const live = new Set(items.map((g) => g.coverUrl).filter((u): u is string => !!u));
+      const live = new Set(items.map((g) => g.coverUrl ?? g.immersiveUrl).filter((u): u is string => !!u));
       for (const url of ratios.keys()) {
         if (!live.has(url)) ratios.delete(url);
       }
@@ -335,7 +341,7 @@
       return;
     if (e.key.startsWith("Arrow")) {
       const focus = document.activeElement?.closest<HTMLElement>("[data-id]")?.dataset.id;
-      const start = items.findIndex((item) => item.id === (focus ?? selected?.id));
+      const start = items.findIndex((item) => item.id === (focus ?? selected?.id ?? lastGame.id));
       const index = start < 0 ? 0 : adjacentCard(board, start, e.key);
       const card = board.children[index] as HTMLElement | undefined;
       if (!card) return;
@@ -704,7 +710,7 @@
       ></div>
     {/if}
     {#if cats.length}
-      <div class="cats" aria-hidden="true" in:fade={{ duration: reduced.current ? 0 : 220 }} out:fade={{ duration: reduced.current ? 0 : 260 }}>
+      <div class="cats" aria-hidden="true" in:fade={{ duration: motionMs(220) }} out:fade={{ duration: motionMs(260) }}>
         {#each cats as cat}<i style={cat.s}></i>{/each}
       </div>
     {/if}
@@ -716,6 +722,10 @@
         <div
           class="grid stickers"
           data-stickers
+          onfocusin={(e) => {
+            // Tabbing scrolls the shelf too, but it is not browsing.
+            if (e.target instanceof Element && e.target.matches(":focus-visible")) reveal();
+          }}
           class:zoomable={pinching || fitting}
           class:compact={compactLayout}
           style:width={fitting ? width + "px" : undefined}
@@ -767,12 +777,12 @@
             <span class="mount"
               ><span class="paper">
                 <Cover {game} measure={ratio} lazy={i >= 24} windowed />
-                {#if !game.coverUrl}<span class="fallback">{game.title}</span>{/if}
+                {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
                 {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
                 {#if captions}
-                  <span class="caption" class:left={prefs.cardText === "left"} lang="ja">{game.title}</span>
+                  <span class="caption" class:left={prefs.cardText === "left"} lang={textLang(game.title)}>{game.title}</span>
                 {/if}
                 {#if snow && draw}<span class="cap" style:background-image={draw.cap(game.id, p.w + layout.border * 2, 5)}
                   ></span>{/if}
@@ -787,7 +797,7 @@
 </main>
 <div class="burst" bind:this={burst} aria-hidden="true"></div>
 {#if snow && draw && !reduced.current}
-  <div class="snowfall" class:paused out:fade={{ duration: reduced.current ? 0 : 300 }}>
+  <div class="snowfall" class:paused out:fade={{ duration: motionMs(300) }}>
     {#each layers as [id, count, min, max, alpha, time, sway]}
       <div
         aria-hidden="true"
@@ -802,12 +812,12 @@
 <div class="player-host" inert={paused || !selected || parked}>
   {#if selected && !parked}
     {@const game = selected}
-    {@const ratio = ratios.get(game.coverUrl ?? "") ?? 5 / 7}
+    {@const ratio = ratios.get(game.coverUrl ?? game.immersiveUrl ?? "") ?? 5 / 7}
     <div
       class="player"
       class:tidy
       style:--flower={flower}
-      transition:fly={{ duration: reduced.current ? 0 : 270, y: 155 }}
+      transition:fly={{ duration: motionMs(270), y: 155 }}
     >
       {#if snow && draw}<span class="cap" style:background-image={draw.cap("bar", Math.max(width, 240), 6)}
         ></span>{/if}
@@ -820,7 +830,7 @@
         {#key game.id}
           <Cover {game} hero />
           <span class="info"
-            ><b lang="ja">{game.title}</b>
+            ><b lang={textLang(game.title)} data-title={game.id}>{game.title}</b>
             <small>
               {#if small.current}
                 {lastPlayedLabel(game.lastPlayed, library.now)}
@@ -858,6 +868,9 @@
     scroll-padding-block: calc(38px + var(--head-size)) 180px;
     scrollbar-width: none;
     overflow-anchor: none;
+  }
+  .shelf::-webkit-scrollbar {
+    display: none;
   }
   /* Translated stickers must not extend the scroll range past the illustration. */
   .sheet {
@@ -1000,7 +1013,7 @@
       0 3px 3px #17264628,
       0 9px 15px -5px #1e213950;
     transition:
-      transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
+      transform 0.3s var(--ease-bounce),
       box-shadow 0.2s;
   }
   .paper :global(.cv.tile) {
@@ -1312,7 +1325,7 @@
     }
     .player :global(.collage > button) {
       transition:
-        transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
+        transform 0.3s var(--ease-bounce),
         color 0.36s ease 0.26s,
         background-color 0.36s ease 0.26s;
     }
@@ -1320,7 +1333,7 @@
       transform: rotate(12deg) scale(1.05);
     }
     .summary :global(.cv.hero) {
-      animation: stick 0.46s cubic-bezier(0.2, 1.5, 0.4, 1);
+      animation: stick 0.46s var(--ease-pop);
     }
     .info {
       animation: caption-in 0.26s ease-out;
@@ -1330,7 +1343,7 @@
     }
     .paper {
       transition:
-        transform 0.36s cubic-bezier(0.2, 1.9, 0.4, 1),
+        transform 0.36s var(--ease-bounce),
         box-shadow 0.22s,
         background-color 0.38s;
     }

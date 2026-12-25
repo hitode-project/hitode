@@ -1,22 +1,30 @@
-<script lang="ts">
+<script lang="ts" generics="T extends CoverFilter = Filter">
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
-  import type { Filter } from "../lib/prefs.svelte";
-  let { value, inherit, onpick }: {
-    value: Filter | "inherit";
+  import type { CoverFilter, Filter } from "../lib/prefs.svelte";
+  let { value, inherit, coverModels = false, onpick }: {
+    value: T | "inherit";
     inherit?: Filter;
-    onpick: (value: Filter | "inherit") => void;
+    coverModels?: boolean;
+    onpick: (value: T | "inherit") => void;
   } = $props();
-  const options: { value: Filter; label: string }[] = [
+  const baseOptions: { value: Filter; label: string }[] = [
     { value: "off", label: t("关") },
     { value: "anime4k", label: "Anime4K" },
     { value: "cunny", label: "CuNNy" },
     { value: "artcnn", label: "ArtCNN" },
     { value: "k7", label: "k7_modernAnime" },
   ];
+  const coverOnlyOptions: { value: CoverFilter; label: string }[] = [
+    { value: "fdat-denoise", label: t("IllustrationJaNai V3（去噪 · 14 MB）") },
+    { value: "fdat-detail", label: t("IllustrationJaNai V3（细节 · 14 MB）") },
+  ];
+  const options = $derived<{ value: CoverFilter; label: string }[]>(
+    coverModels ? [...baseOptions.slice(0, 1), ...coverOnlyOptions, ...baseOptions.slice(1)] : baseOptions,
+  );
   const label = $derived(
     value === "inherit" && inherit !== undefined
-      ? t("跟随全局（{0}）", options.find((o) => o.value === inherit)?.label)
+      ? t("跟随全局（{0}）", baseOptions.find((o) => o.value === inherit)?.label)
       : (options.find((o) => o.value === value)?.label ?? ""),
   );
 </script>
@@ -24,8 +32,8 @@
 <label class="selw">
   <span class="sel-label">{label}</span>
   <Icon name="chevron-down" size={12} stroke={1.6} />
-  <select aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as Filter | "inherit")}>
-    {#if inherit !== undefined}<option value="inherit">{t("跟随全局（{0}）", options.find((o) => o.value === inherit)?.label)}</option>{/if}
+  <select aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as T | "inherit")}>
+    {#if inherit !== undefined}<option value="inherit">{t("跟随全局（{0}）", baseOptions.find((o) => o.value === inherit)?.label)}</option>{/if}
     {#each options as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
   </select>
 </label>
@@ -48,7 +56,7 @@
     color: var(--fg);
     font-size: 13px;
     cursor: pointer;
-    transition: background-color 0.15s ease;
+    transition: background-color var(--motion-fast) ease;
   }
   :global([data-panels="cards"]) .selw {
     background: var(--control-fill);

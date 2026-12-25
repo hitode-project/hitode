@@ -380,19 +380,43 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-VNDB-1 Metadata association
 
-**Rule**: Catalog links MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Catalog identifiers MUST distinguish sources, and only verified VNDB work IDs may supply VNDB sync keys or reports.
-**Applies to**: Launcher, desktop
+**Rule**: Links to a work MUST preserve game files, identifiers and display names unless the user explicitly edits the display name. Import MUST list candidates, default to no link and link only the work the user chooses. Links MUST resolve only entries of VNDB, Bangumi and NextMoe on their own sites, and only verified VNDB work IDs may supply reports.
+**Applies to**: Launcher
 **Verification**: Test
 
 ### HOST-VNDB-2 Lookup consent
 
-**Rule**: Automatic import search MUST require consent for the selected source and MUST reset when the default source changes. Dismissing the prompt MUST leave search manual, and the prompt MUST identify the source and say that only game names are sent. Character lookup MUST require a separate user action and preserve manually entered names.
+**Rule**: The launcher MUST NOT look works up by itself before the user allows it in a one-time guide or in Settings; the guide MAY preselect sources, MUST keep an earlier refusal of VNDB and MUST change no source when dismissed. Character lookup MUST require a separate user action and preserve manually entered names.
 **Applies to**: Launcher
-**Verification**: Review — the import prompt and glossary are interactive views.
+**Verification**: Review — the launcher frontend has no test that drives the prompt or glossary.
+
+### HOST-VNDB-3 Work key
+
+**Rule**: The VNDB identifier MUST be the key of a linked work. Without one, the entry the user linked at another source MUST be the key. Saved libraries without other sources MUST load unchanged, and entries of unknown sources MUST be skipped.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-VNDB-4 Matching between sources
+
+**Rule**: The launcher MUST add an entry of another source by itself only on a shared identifier or a confident match. A confident match is the only entry with the exact normalized title and the same year or developer.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-VNDB-5 Consent for other sources
+
+**Rule**: Consent for VNDB MUST NOT extend to Bangumi or NextMoe: each MUST have its own switch and stay off until the user allows it. The place that allows a source MUST say which identifiers, titles and game names it receives. A search the user starts MUST name the source it asks.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-VNDB-6 Later VNDB entries
+
+**Rule**: A game linked at another source MUST take a VNDB entry by itself only when identifiers lead there. Joined entries that name different VNDB entries MUST NOT change the key, nor may one matched by title. Taking the entry MUST keep the display name and the cover.
+**Applies to**: Launcher
+**Verification**: Test
 
 ### HOST-UPDATE-1 Update check
 
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB, Bangumi subject and hitode-project pages.
+**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB pages, Bangumi subjects, NextMoe works on kungal.com, and hitode-project repository, author, and community pages.
 **Applies to**: Launcher
 **Verification**: Test
 
@@ -624,6 +648,11 @@ A deletion names the last save that it covers. That save and those it came from 
 Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. On cloud servers they are replaced only if they are still the ones that were compared.
 
 Devices are looked for at the same time, so that absent ones cost no more than one. A conflict on the LAN first collects the saves of every reachable peer in the inbox. Cached manifests that no device names are deleted after an hour, and their blobs follow.
+
+### HOST-SAVE-12 Work identity across devices
+
+**Rule**: Save sync MUST match works by a manual key, by identifiers of the linked work or by the executable's fingerprint, never by title. It MUST prefer the identifier that another device already publishes. Linking a work or finding its VNDB entry MUST NOT part devices in sync, and a changed key MUST keep the lineage of its revisions.
+**Verification**: Test
 
 ## macOS packaging
 

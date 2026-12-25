@@ -3803,7 +3803,9 @@ mod tests {
             save_sync::rename_device_identity(&data_dir, device_name).unwrap();
 
             let game = LibraryGame {
+                works: Vec::new(),
                 custom_cover: None,
+                immersive_cover: None,
                 id: format!("g_{tag}"),
                 title: "Cloud Game".into(),
                 folder: game_dir.clone(),
@@ -3814,8 +3816,7 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::metadata::Work {
-                    vndb_id: None,
+                vndb: Some(crate::metadata::Novel {
                     id: vndb_id.into(),
                     title: "Cloud Game".into(),
                     alttitle: None,

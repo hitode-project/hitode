@@ -50,7 +50,7 @@
       </label>
       {#await translationConfig() then config}
         {@const target = translationTarget(config.target)}
-        <SubtitleGlossary bind:this={glossary} {target} work={form.game.vndb}
+        <SubtitleGlossary bind:this={glossary} {target} game={form.game}
           local={setup.vocabulary?.[target.id] ?? { terms: "", names: "" }}
           onsave={next => setup.vocabulary = { ...setup.vocabulary, [target.id]: next }} />
       {:catch}

@@ -1,17 +1,25 @@
 <script lang="ts">
+  import { appearance } from "../lib/prefs.svelte";
   import Icon from "./Icon.svelte";
+  import PhoneSettingsHeader from "./PhoneSettingsHeader.svelte";
 
   interface Props {
     label: string;
+    /** Shown beside the way back in the card styles, whose pages have no other heading. */
+    title: string;
     onclose: () => void;
   }
 
-  let { label, onclose }: Props = $props();
+  let { label, title, onclose }: Props = $props();
 </script>
 
-<header>
-  <button class="icon-btn" aria-label={label} onclick={onclose}><Icon name="close" size={20} stroke={1.5} /></button>
-</header>
+{#if appearance.cardPanels}
+  <PhoneSettingsHeader {label} {title} onback={onclose} />
+{:else}
+  <header>
+    <button class="icon-btn" aria-label={label} onclick={onclose}><Icon name="close" size={20} stroke={1.5} /></button>
+  </header>
+{/if}
 
 <style>
   header {

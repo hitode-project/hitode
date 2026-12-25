@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 type Reply<T> = Result<T, String>;
 
 /// An import directory cannot be deleted or exported while a game can use it.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Activity(Arc<AtomicBool>);
 
 pub(crate) struct Lease(Arc<AtomicBool>);
@@ -27,7 +27,6 @@ impl Activity {
         Ok(Lease(self.0.clone()))
     }
 
-    #[cfg(not(windows))]
     pub(crate) fn is_busy(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -213,6 +212,10 @@ fn clear_caches(
     let _ = current_runtime_id;
     prune_import_staging(&data_dir.join("imports"))?;
     prune_wine_mount_temps(&data_dir.join("wine"))?;
+    let models = data_dir.join(crate::cover_upscale::MODELS_DIR);
+    if real_directory(&models)? {
+        fs::remove_dir_all(models)?;
+    }
     Ok(())
 }
 
@@ -541,6 +544,9 @@ fn measure_storage(
                 }
                 Some("save-store") if kind.is_dir() => {}
                 Some(crate::covers::DIR) if kind.is_dir() => cover_bytes = folder_bytes(&path)?,
+                Some(crate::cover_upscale::MODELS_DIR) if kind.is_dir() => {
+                    cache_bytes = cache_bytes.saturating_add(folder_bytes(&path)?);
+                }
                 Some("screenshots") if kind.is_dir() => {
                     screenshots_bytes = screenshots_bytes.saturating_add(folder_bytes(&path)?);
                 }

@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { popStar } from "../lib/star";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
+  import { dialogFocus } from "../lib/dialog-focus";
   import { t } from "../lib/i18n.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   let cover = $state(false);
@@ -9,10 +11,13 @@
   import EditTitle from "./EditTitle.svelte";
   let editing = $state(false);
   import Icon from "./Icon.svelte";
+  import { lastGame } from "../lib/last-game.svelte";
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type RemovableCopy } from "../lib/game-storage.svelte";
   import { nav, type Route } from "../lib/nav.svelte";
   import type { Game } from "../lib/types";
+  import { motionMs } from "../lib/reduced-motion";
+  import { textLang } from "../lib/text-lang";
 
   // The phone "更多操作" sheet over the game detail page.
   interface Props {
@@ -45,7 +50,6 @@
     return () => { active = false; };
   });
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const centered = new MediaQuery("(max-height: 540px) and (min-width: 540px), (min-width: 700px)");
   const subdialog = $derived(cover || metadata || editing);
 
@@ -62,7 +66,7 @@
     return true;
   }
 
-  $effect(() => nav.onBack(back));
+  $effect(() => nav.onBack(back, () => sheet));
 
   let drag: { id: number; x: number; y: number } | null = null;
   let dragging = $state(false);
@@ -104,7 +108,7 @@
   });
 
   function onkeydown(e: KeyboardEvent) {
-    if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing && !subdialog) {
+    if (e.key === "Escape" && !sheet?.inert && !e.defaultPrevented && !e.isComposing && !subdialog) {
       e.preventDefault();
       back();
     }
@@ -112,6 +116,7 @@
 
   function go(route: Route) {
     library.focus = returnTo;
+    lastGame.id = game.id;
     nav.go(route);
     onclose();
   }
@@ -142,7 +147,7 @@
 
 {#if !subdialog}
 <div class="pm">
-  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade={{ duration: reduced.current ? 0 : 180 }}></button>
+  <button class="scrim" aria-label={t("关闭")} onclick={back} transition:fade|global={{ duration: motionMs("base") }}></button>
     <div
       class="sheet"
       class:dragging
@@ -150,23 +155,25 @@
       aria-modal="true"
       aria-label={t("更多操作")}
       tabindex="-1"
+      {@attach dialogFocus}
       bind:this={sheet}
       style:translate={offset ? `0 ${offset}px` : undefined}
-      transition:fly={{ y: centered.current ? 14 : 260, duration: reduced.current ? 0 : centered.current ? 170 : 240 }}
+      transition:fly|global={{ y: centered.current ? 14 : 260, duration: motionMs(centered.current ? "base" : "medium") }}
     >
       <div class="grab-area" class:draggable={!centered.current} aria-hidden="true"
         onpointerdown={dragStart} onpointermove={dragMove} onpointerup={dragEnd} onpointercancel={dragEnd} onlostpointercapture={dragEnd}>
         <div class="grab"></div>
       </div>
       {#if view === "menu"}
-        <div lang="ja" class="name">{game.title}</div>
+        <div lang={textLang(game.title)} class="name">{game.title}</div>
         <div role="menu" aria-label={t("更多操作")} class="items">
           {#if !inDetail}
             <button class="si" role="menuitem" onclick={() => go({ name: "game-settings", gameId: game.id })}>
               <span class="ic"><Icon name="sliders" size={20} stroke={1.3} /></span>
               <span>{t("此游戏的设置…")}</span>
             </button>
-            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite} onclick={() => void library.toggleFavorite(game.id)}>
+            <button class="si" role="menuitemcheckbox" aria-checked={game.favorite}
+              onclick={(event) => { popStar(event.currentTarget.querySelector("svg"), !game.favorite); void library.toggleFavorite(game.id); }}>
               <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill={game.favorite ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"></path></svg>
               <span>{t("收藏")}</span>
               <span class="r ck" class:on={game.favorite}><Icon name="check" size={20} stroke={1.7} /></span>
@@ -220,30 +227,15 @@
 {/if}
 
 <style>
-  /* Tokens of the phone manage board that app.css does not define. */
   .pm {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --seg-on: #ffffff;
-    --knob: #ffffff;
-    --off: rgba(24, 24, 22, 0.2);
-    --scrim: rgba(0, 0, 0, 0.32);
-  }
-  :global(:root[data-theme="dark"]) .pm {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --seg-on: #3a3a3e;
-    --knob: #ececea;
-    --off: rgba(255, 255, 255, 0.2);
-    --scrim: rgba(0, 0, 0, 0.55);
   }
 
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 42;
+    z-index: var(--z-sheet);
     background: var(--scrim);
     cursor: pointer;
   }
@@ -252,20 +244,23 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 43;
+    z-index: calc(var(--z-sheet) + 1);
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
-    border-radius: 22px 22px 0 0;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
     background: var(--sheet);
     color: var(--fg);
-    box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--sheet-shadow);
     outline: none;
     scrollbar-width: none;
-    transition: translate 0.22s cubic-bezier(0.2, 0.8, 0.2, 1);
+    transition: translate var(--motion-medium) var(--ease-enter);
+  }
+  .sheet::-webkit-scrollbar {
+    display: none;
   }
   .sheet.dragging {
     transition: none;
@@ -313,10 +308,10 @@
     background: var(--line);
   }
   .name {
+    flex: none;
     height: 36px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    line-height: 36px;
+    text-align: center;
     padding: 0 14px;
     font-size: 13px;
     color: var(--fg3);
@@ -364,7 +359,7 @@
   .ck {
     color: var(--accent);
     opacity: 0;
-    transition: opacity 0.16s ease;
+    transition: opacity var(--motion-fast) ease;
   }
   .ck.on {
     opacity: 1;
@@ -456,6 +451,7 @@
     }
     .name {
       height: 30px;
+      line-height: 30px;
       font-size: 12.5px;
     }
     .si {

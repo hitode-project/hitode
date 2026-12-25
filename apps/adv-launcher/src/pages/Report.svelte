@@ -9,6 +9,7 @@
   import { PERF_ISSUES } from "../lib/report";
   import { ISSUE_LABELS, ReportForm, SITUATIONS } from "../lib/report-form.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
+  import { textLang } from "../lib/text-lang";
 
   let { gameId }: { gameId: string } = $props();
 
@@ -37,7 +38,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key !== "Escape") return;
+    if (e.key !== "Escape" || e.isComposing) return;
     if (form.view === "error") form.view = "form";
     else close();
   }}
@@ -74,7 +75,7 @@
                 <div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={game.coverUrl ? `url("${game.coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div>
               </div>
               <div class="names">
-                <span lang="ja" class="title">{game.title}</span>
+                <span lang={textLang(game.title)} class="title">{game.title}</span>
                 <span class="mono build">{ctx.build}</span>
               </div>
             </div>
@@ -368,7 +369,7 @@
     color: var(--fg2);
     cursor: pointer;
     box-sizing: border-box;
-    transition: background 0.12s ease;
+    transition: background var(--motion-fast) ease;
   }
   .tile:hover {
     background: var(--hover);
@@ -537,7 +538,7 @@
     color: var(--fg);
   }
   .rawbtn .chev {
-    transition: transform 0.15s ease;
+    transition: transform var(--motion-fast) ease;
   }
   .rawbtn.open .chev {
     transform: rotate(180deg);
@@ -647,7 +648,7 @@
     outline-offset: 2px;
   }
   .fade {
-    animation: fade 0.22s ease;
+    animation: fade var(--motion-medium) ease;
   }
   @keyframes fade {
     from {

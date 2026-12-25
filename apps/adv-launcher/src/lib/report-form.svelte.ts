@@ -1,4 +1,4 @@
-import { vndbId } from "./metadata.svelte";
+import { untrack } from "svelte";
 import { t } from "./i18n.svelte";
 import { call, inTauri, invokeHost } from "./bridge";
 import { device } from "./device.svelte";
@@ -9,6 +9,7 @@ import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
+import { vndbId } from "./metadata";
 import { buildReport, issueDraft, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
 import type { Game } from "./types";
 
@@ -139,11 +140,12 @@ export async function loadReportContext(
   base.platform.settings = settings;
   const { app, platform } = base;
   const sha = base.game.exe_sha256;
-  const vndb = game.vndb && vndbId(game.vndb);
+  const vndb = vndbId(game);
+  const titleName = game.vndb?.title ?? game.works?.[0]?.title ?? game.title;
   const platformName = `${OS_NAMES[platform.os] ?? platform.os} ${platform.os_major} · ${platform.model}`;
   return {
     base,
-    title: game.vndb && vndb ? { vndb, name: game.vndb.title, edition: base.game.file_version ?? "" } : null,
+    title: vndb ? { vndb, name: titleName, edition: base.game.file_version ?? "" } : null,
     run: summary?.run ?? null,
     timeline: summary?.timeline ?? null,
     build: `hitode ${app.version} · ${platformName}`,
@@ -275,6 +277,9 @@ export abstract class ReportDelivery {
   }
 }
 
+/** What was written about a game and not sent yet, kept until the launcher closes. */
+const drafts = new Map<string, string>();
+
 export class ReportForm extends ReportDelivery {
   situation = $state<Situation>("no_start");
   edition = $state("");
@@ -297,6 +302,14 @@ export class ReportForm extends ReportDelivery {
     isRunning: () => boolean = () => false,
   ) {
     super();
+    const id = untrack(game)?.id;
+    if (id) {
+      this.note = drafts.get(id) ?? "";
+      $effect(() => {
+        if (this.trimmed && this.view !== "sent" && this.view !== "saved") drafts.set(id, this.note);
+        else drafts.delete(id);
+      });
+    }
     $effect(() => {
       const g = game();
       const s = summary();

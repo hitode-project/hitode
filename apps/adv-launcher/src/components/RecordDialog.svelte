@@ -1,23 +1,24 @@
 <script lang="ts">
   import { libraryOnly } from "../lib/bridge";
   import { onMount } from "svelte";
-  import { workLabel } from "../lib/metadata.svelte";
-  import { MediaQuery } from "svelte/reactivity";
-  import { fade, scale } from "svelte/transition";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
+  import { SOURCES, workKey } from "../lib/metadata";
   import { nav } from "../lib/nav.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
   import Portal from "./Portal.svelte";
   import { saveOverview } from "../lib/saves.svelte";
   import { storageSize } from "../lib/storage";
   import type { Game } from "../lib/types";
+  import { pop, veil } from "../lib/transitions";
+  import { textLang } from "../lib/text-lang";
 
   let { record, onclose }: { record: Game; onclose: () => void } = $props();
+  const work = $derived(workKey(record));
 
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   let busy = $state(false);
   let confirmDelete = $state(false);
   let error = $state("");
@@ -33,7 +34,8 @@
     if (!busy && !reimporting) onclose();
   }
 
-  $effect(() => nav.onBack(() => { dismiss(); return true; }));
+  let dialog = $state<HTMLElement>();
+  $effect(() => nav.onBack(() => { dismiss(); return true; }, () => dialog));
 
   async function reimport() {
     if (busy || reimporting) return;
@@ -75,7 +77,7 @@
 
 <svelte:window
   onkeydown={(e) => {
-    if (e.key === "Escape") {
+    if (e.key === "Escape" && !dialog?.inert) {
       e.preventDefault();
       e.stopPropagation();
       dismiss();
@@ -85,8 +87,8 @@
 
 <Portal>
   <div class="backdrop">
-  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:fade={{ duration: reduced.current ? 0 : 160 }}></button>
-  <div class="dialog" role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" transition:scale={{ start: 0.96, duration: reduced.current ? 0 : 180 }}>
+  <button type="button" class="scrim" aria-label={t("关闭")} onclick={dismiss} transition:veil></button>
+  <div class="dialog" bind:this={dialog} role="dialog" aria-modal="true" aria-labelledby="record-dialog-heading" {@attach dialogFocus} transition:pop>
     <header class="head">
       <h2 id="record-dialog-heading">{t("游玩记录")}</h2>
       <button type="button" class="icon-btn" aria-label={t("关闭")} disabled={busy || reimporting} onclick={dismiss}>
@@ -106,9 +108,9 @@
           {/snippet}
         </Cover>
         <div class="titles">
-          <h3 lang="ja">{record.title}</h3>
+          <h3 lang={textLang(record.title)}>{record.title}</h3>
           {#if bylineLabel(record.brand, record.year)}
-            <div class="byline" lang="ja">{bylineLabel(record.brand, record.year)}</div>
+            <div class="byline" lang={textLang(record.brand)}>{bylineLabel(record.brand, record.year)}</div>
           {/if}
         </div>
       </div>
@@ -116,8 +118,8 @@
       <dl class="meta">
         <dt>{t("累计时长")}</dt><dd class="tabular">{playTimeLabel(record.playMinutes)}</dd>
         <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(record.lastPlayed, library.now)}</dd>
-        {#if record.vndb}
-          <dt>{t("游戏资料")}</dt><dd>{workLabel(record.vndb.id)}</dd>
+        {#if work}
+          <dt>{SOURCES[work.source].name}</dt><dd class="mono">{work.id}</dd>
         {/if}
         {#if orphan}
           <dt>{t("存档")}</dt>
@@ -168,7 +170,6 @@
     position: absolute;
     inset: 0;
     background: rgba(0, 0, 0, 0.42);
-    animation: fade 0.16s ease;
   }
   .dialog {
     position: relative;
@@ -179,7 +180,6 @@
     border: 1px solid var(--line);
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24), 0 2px 8px rgba(0, 0, 0, 0.08);
     overflow: hidden;
-    animation: pop 0.18s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .head {
     display: flex;
@@ -323,19 +323,5 @@
   }
   :global(:root[data-theme="dark"]) .destructive {
     color: var(--bg);
-  }
-  @keyframes fade {
-    from { opacity: 0; }
-    to { opacity: 1; }
-  }
-  @keyframes pop {
-    from { opacity: 0; transform: translateY(6px) scale(0.98); }
-    to { opacity: 1; transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .scrim,
-    .dialog {
-      animation: none;
-    }
   }
 </style>

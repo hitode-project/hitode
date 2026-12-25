@@ -1,6 +1,6 @@
 <script lang="ts">
   import { MediaQuery } from "svelte/reactivity";
-  import { onDestroy, tick } from "svelte";
+  import { tick } from "svelte";
   import { fade, fly, scale } from "svelte/transition";
   import AddGameButton from "../components/AddGameButton.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
@@ -8,8 +8,12 @@
   import UnsentNotice from "../components/UnsentNotice.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import EmptyLibrary from "../components/EmptyLibrary.svelte";
+  import CoverEditor from "../components/CoverEditor.svelte";
+  import EditTitle from "../components/EditTitle.svelte";
+  import ManageMenu from "../components/ManageMenu.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
   import PhoneArrangeSheet from "../components/PhoneArrangeSheet.svelte";
+  import Vndb from "../components/Vndb.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
   import LibraryGrid from "../components/LibraryGrid.svelte";
   import ImmersiveLibrary from "../components/ImmersiveLibrary.svelte";
@@ -23,7 +27,10 @@
   import SettingsAccent from "../components/SettingsAccent.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { device } from "../lib/device.svelte";
-  import { library, type LibraryView } from "../lib/library.svelte";
+  import { dialogFocus } from "../lib/dialog-focus";
+  import { gameStorage, type GameCopy } from "../lib/game-storage.svelte";
+  import { lastGame } from "../lib/last-game.svelte";
+import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import { setPref } from "../lib/settings-form.svelte";
@@ -36,9 +43,9 @@
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
   import type { Game, LibraryFilter } from "../lib/types";
+  import { motionMs, reduced } from "../lib/reduced-motion";
 
   let { view, filter }: { view: LibraryView; filter: LibraryFilter } = $props();
-  const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
   const inlineSearch = new MediaQuery("(min-width: 1280px)");
   const phone = $derived(device.phone);
   const collage = $derived(appearance.skin.layout === "collage");
@@ -62,16 +69,13 @@
   }
   let palette = $state(false);
   let shelf = $state<CollageLibrary>();
-  onDestroy(() => {
-    // Preserve explicit picks across settings and import visits, never
-    // turning the initial featured cover into a grid selection or carrying
-    // a gallery pick into another skin on the library route.
-    if (nav.route.name !== "library" && !library.focus && view.detailOpen) library.focus = view.selectedId;
-  });
   let sorting = $state(false);
   let inspector = $state(false);
   let manageId = $state<string | null>(null);
+  let manageAnchor = $state<{ x: number; y: number } | null>(null);
+  let modalDialog = $state<{ kind: "cover" | "vndb" | "rename"; gameId: string } | null>(null);
   const manage = $derived(manageId ? library.get(manageId) : undefined);
+  const modalGame = $derived(modalDialog ? library.get(modalDialog.gameId) : undefined);
   let undo = $state(false);
   let overview = $state(false);
   let last = $state<string | null>(null);
@@ -86,9 +90,9 @@
   const items = $derived(library.visible(filter, query, preview));
   const selected = $derived(items.find((g) => g.id === view.selectedId));
   // A featured cover is a preview, not an implicit selection in the grid.
-  const feature = $derived(!collage && !overview ? (selected ?? items[0]) : undefined);
+  const feature = $derived(!collage && !overview ? (selected ?? items.find((g) => g.id === lastGame.id) ?? items[0]) : undefined);
   const current = $derived(feature ?? selected);
-  const paused = $derived(!!manage || inspector || sorting || palette);
+  const paused = $derived(!!manage || !!modalGame || inspector || sorting || palette);
   const canClose = $derived(
     !!current || searching || !!query || palette || inspector || (overview && !collage && !!items.length),
   );
@@ -113,8 +117,28 @@
     const target = items.find((g) => g.id === last) ?? items[0];
     if (target) pick(target);
   }
-  function more(game: Game) {
+  function more(game: Game, at?: { x: number; y: number } | HTMLElement | null) {
     manageId = game.id;
+    if (!phone && !device.touch && at) {
+      if (at instanceof HTMLElement) {
+        const rect = at.getBoundingClientRect();
+        manageAnchor = { x: Math.round(rect.left), y: Math.round(rect.bottom + 8) };
+      } else {
+        manageAnchor = { x: Math.round(at.x), y: Math.round(at.y) };
+      }
+    } else {
+      manageAnchor = null;
+    }
+  }
+  function closeManage() {
+    manageId = null;
+    manageAnchor = null;
+  }
+  async function removeFromMenu(game: Game, copy: GameCopy | null) {
+    await gameStorage.removeGame(game.id, copy);
+    closeManage();
+    inspector = false;
+    undo = !copy;
   }
   function clear() {
     view.clearSelection();
@@ -141,7 +165,7 @@
     input?.focus();
   }
   $effect(() => {
-    if (canClose && !manage && !sorting) return nav.onBack(close);
+    if (canClose && !manage && !modalGame && !sorting) return nav.onBack(close);
   });
   $effect(() => {
     if (view.selectedId && !selected) {
@@ -150,7 +174,8 @@
     }
   });
   $effect(() => {
-    if (manageId && !manage) manageId = null;
+    if (manageId && !manage) closeManage();
+    if (modalDialog && !modalGame) modalDialog = null;
   });
   $effect(() => {
     if (!undo) return;
@@ -167,8 +192,16 @@
       return true;
     });
   });
+  const takeFocus = (node: HTMLElement) => node.focus({ preventScroll: true });
   function keys(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.isComposing || manage || sorting || document.querySelector(".add-game .options"))
+    if (
+      e.defaultPrevented ||
+      e.isComposing ||
+      manage ||
+      modalGame ||
+      sorting ||
+      document.querySelector(".add-game .options, dialog[open], [role=dialog], .intro-source-menu")
+    )
       return;
     if (e.key === "Escape" && canClose) {
       e.preventDefault();
@@ -306,7 +339,7 @@
     {@render toolbar(false)}
     <EmptyLibrary />
   {:else if feature}
-    <div class="showcase" transition:scale={{ start: 0.955, duration: reduced.current ? 0 : 310 }}>
+    <div class="showcase" transition:scale={{ start: 0.955, duration: motionMs("panel") }}>
       {@render toolbar(true)}
       <ImmersiveLibrary game={feature} {items} {pick} {browse} {more} inspect={() => (inspector = true)} {paused} />
     </div>
@@ -328,7 +361,7 @@
       onoverlap={setOverlap}
     />
   {:else}
-    <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: reduced.current ? 0 : 360 }}>
+    <div class="drawer" transition:fly={{ y: "100%", opacity: 1, duration: motionMs("page") }}>
       {@render toolbar(false)}
       <div class="overview-stage">
         <main
@@ -351,7 +384,7 @@
             onhold={(id) => (manageId = id)}
             oncontext={(e, g) => {
               e.preventDefault();
-              more(g);
+              more(g, { x: e.clientX, y: e.clientY });
             }}
           />
         </main>
@@ -361,16 +394,19 @@
   {#if palette}
     <button
       class="scrim palette-shade"
-      transition:fade={{ duration: reduced.current ? 0 : 180 }}
+      transition:fade={{ duration: motionMs("base") }}
       aria-label={t("关闭")}
       onclick={() => (palette = false)}
     ></button>
     <div
       class="palette"
-      transition:scale={{ duration: reduced.current ? 0 : 210, start: 0.9 }}
+      transition:scale={{ duration: motionMs("medium"), start: 0.9 }}
       role="dialog"
       aria-modal="true"
       aria-label={t("强调色")}
+      tabindex="-1"
+      {@attach dialogFocus}
+      {@attach takeFocus}
     >
       <SettingsAccent preview={(accent) => shelf?.scenePreview(accent)} />
       <SettingsSeg
@@ -387,7 +423,7 @@
     </div>
   {/if}
   {#if undo}
-    <div class="undo" role="status" transition:fly={{ y: 16, duration: reduced.current ? 0 : 200 }}>
+    <div class="undo" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
       {t("已从游戏库移除")}
       <button
         class="quiet"
@@ -404,23 +440,30 @@
   {@const game = current}
   <button
     class="scrim"
-    transition:fade={{ duration: reduced.current ? 0 : 180 }}
+    transition:fade={{ duration: motionMs("base") }}
     onclick={() => (inspector = false)}
     aria-label={t("关闭")}
   ></button>
   <div
     class="inspector theme-panel"
-    transition:fly={{ duration: reduced.current ? 0 : 240, y: 32 }}
+    transition:fly={{ duration: motionMs("medium"), y: 32 }}
     role="dialog"
     aria-modal="true"
     aria-label={t("游戏详情")}
-    inert={!!manage}
+    tabindex="-1"
+    {@attach dialogFocus}
+    {@attach takeFocus}
+    inert={!!manage || !!modalGame}
   >
+    <button class="icon-btn inspector-close" aria-label={t("关闭")} onclick={() => (inspector = false)}
+      ><Icon name="close" /></button
+    >
     <div class="inspector-body">
       <DetailCover {game} />
-      <h2>{game.title}</h2>
+      <h2 data-title={game.id}>{game.title}</h2>
       <GameActions {game}
-        ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
+        ><button class="ghost" aria-label={t("更多操作")} onclick={(e) => more(game, e.currentTarget)}
+          ><Icon name="more" /></button
         ></GameActions
       >
       <DetailMetadata {game} />
@@ -428,17 +471,48 @@
     </div>
   </div>
 {/if}
-{#if manage}
+{#if manage && manageAnchor}
+  {@const target = manage}
+  <button class="scrim menu-shade" aria-label={t("关闭")} onclick={closeManage}></button>
+  <ManageMenu
+    game={target}
+    position={manageAnchor}
+    onclose={closeManage}
+    oncover={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "cover", gameId: id };
+    }}
+    onvndb={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "vndb", gameId: id };
+    }}
+    onrename={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "rename", gameId: id };
+    }}
+    onremove={(copy) => removeFromMenu(target, copy)}
+  />
+{:else if manage}
   <PhoneManageSheet
     game={manage}
     returnTo={current?.id ?? null}
-    onclose={() => (manageId = null)}
+    onclose={closeManage}
     onremoved={(deleted) => {
-      manageId = null;
+      closeManage();
       inspector = false;
       undo = !deleted;
     }}
   />
+{/if}
+{#if modalGame && modalDialog?.kind === "cover"}
+  <CoverEditor game={modalGame} onclose={() => (modalDialog = null)} />
+{:else if modalGame && modalDialog?.kind === "vndb"}
+  <Vndb game={modalGame} onclose={() => (modalDialog = null)} />
+{:else if modalGame && modalDialog?.kind === "rename"}
+  <EditTitle game={modalGame} onclose={() => (modalDialog = null)} />
 {/if}
 {#if sorting}
   <PhoneArrangeSheet
@@ -474,7 +548,7 @@
   }
   header {
     position: relative;
-    z-index: 10;
+    z-index: var(--z-header);
     justify-content: space-between;
     box-sizing: border-box;
     padding: calc(var(--safe-top) + clamp(12px, 3.4vh, 30px)) max(var(--safe-right), var(--edge)) 12px
@@ -496,8 +570,14 @@
     background: var(--bg-blended);
   }
   .showcase {
-    --surface: #ffffffa8;
-    --surface-fg: #192b40;
+    --surface: var(--float-surface);
+    --surface-fg: var(--float-surface-fg);
+  }
+  /* The cover of Immersive has the right side, in large windows up to the
+     corner. Only where it stacks on a phone are the tools at the right. */
+  @media (min-width: 621px), (orientation: landscape) {
+    .showcase header { justify-content: flex-start; }
+    .showcase .tools { margin-left: 0; }
   }
   .tool,
   .search,
@@ -505,12 +585,10 @@
     position: relative;
     border: 0;
     padding: 0;
-    border-radius: 99px;
+    border-radius: var(--radius-pill);
     background: var(--surface);
     color: var(--surface-fg);
-    box-shadow:
-      0 2px 2px #19253418,
-      0 6px 12px #0a14351a;
+    box-shadow: var(--float-shadow);
     width: var(--tool-height);
     height: var(--tool-height);
     justify-content: center;
@@ -571,6 +649,9 @@
     min-width: 0;
     width: 100%;
     outline: none;
+  }
+  .search:has(button) input::-webkit-search-cancel-button {
+    display: none;
   }
   .search:focus-within {
     outline: 2px solid var(--accent);
@@ -649,6 +730,8 @@
   :global([data-theme="dark"]) .collage nav :global(.nav:not(.on)) {
     color: color-mix(in srgb, var(--tab) 32%, white);
   }
+  /* These labels pop up on their own instead of sharing a thumb. */
+  .collage nav :global(.nav.on::before) { content: none; }
   .collage nav :global(.nav.on) {
     background: var(--tab);
     color: white;
@@ -704,29 +787,52 @@
   @media (prefers-reduced-motion: no-preference) {
     .collage header::before,
     .collage header::after {
-      transition: background-color 0.34s ease;
+      transition: background-color var(--motion-panel) ease;
     }
   }
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 12;
-    background: #090b2233;
+    z-index: var(--z-scrim);
+    background: var(--scrim);
   }
   .palette,
   .undo,
   .inspector {
     background: var(--panel);
     color: var(--fg);
-    border-radius: 26px;
+    border-radius: min(26px, var(--panel-radius));
     box-shadow: var(--shadow);
     padding: 20px;
     position: absolute;
-    z-index: 13;
+    z-index: var(--z-modal);
   }
   .palette-shade {
-    background: #13153315;
+    background: var(--scrim-soft);
+  }
+  .menu-shade {
+    z-index: calc(var(--z-popover) - 1);
+    background: transparent;
+  }
+  .inspector-close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 2;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    border: 0;
+    background: var(--field);
+    color: var(--fg2);
+    cursor: pointer;
+  }
+  .inspector-close:hover {
+    background: var(--hover);
+    color: var(--fg);
   }
   .aligned nav :global(.nav:nth-child(n)) {
     transform: none;
@@ -739,10 +845,10 @@
     .tool,
     .tools :global(.add-game > .icon-btn) {
       transition:
-        transform 0.3s cubic-bezier(0.2, 1.9, 0.4, 1),
-        background-color 0.24s,
-        color 0.2s,
-        box-shadow 0.25s;
+        transform var(--motion-panel) var(--ease-bounce),
+        background-color var(--motion-medium),
+        color var(--motion-base),
+        box-shadow var(--motion-slow);
     }
     @media (hover: hover) {
       .tool:hover,
@@ -827,14 +933,14 @@
   }
   @media (prefers-reduced-motion: no-preference) {
     .collage .commands {
-      transition: opacity 0.18s ease;
+      transition: opacity var(--motion-base) ease;
     }
     .search.overlay input,
     .search.overlay button {
-      animation: field-in 0.25s ease-out;
+      animation: field-in var(--motion-slow) ease-out;
     }
     .drawer .search {
-      animation: field-in 0.28s ease-out 0.08s both;
+      animation: field-in var(--motion-slow) ease-out 0.08s both;
     }
     @keyframes field-in {
       from {

@@ -215,6 +215,10 @@
   .save-link:hover {
     color: var(--fg);
   }
+  .save-link:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
   .save-link.warn {
     color: var(--danger);
     font-weight: 500;

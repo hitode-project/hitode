@@ -22,6 +22,7 @@
   import GamepadKeyPicker from "./GamepadKeyPicker.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import Icon from "./Icon.svelte";
+  import { segGlide } from "../lib/seg-glide";
 
   let {
     gameId = null,
@@ -177,7 +178,7 @@
     { id: "dpad", label: "方向" },
     { id: "wheel", label: "滚轮" },
     { id: "keys", label: "四向键" },
-    { id: "off", label: "关闭" },
+    { id: "off", label: "选项|关闭" },
   ];
 
   const dpadOptions: { id: DpadBind; label: string }[] = [
@@ -216,7 +217,7 @@
         </div>
         <div class="line-row wrap">
           <span>{t("键标显示")}</span>
-          <div class="seg" role="radiogroup" aria-label={t("键标显示")}>
+          <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("键标显示")}>
             {#each glyphOptions as opt (opt.id)}
               <button
                 type="button"
@@ -248,7 +249,7 @@
     <div class="card">
       <div class="line-row wrap">
         <span>{t("左摇杆")}</span>
-        <div class="seg" role="radiogroup" aria-label={t("左摇杆")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("左摇杆")}>
           {#each stickRoles as r (r.id)}
             <button
               type="button"
@@ -262,7 +263,7 @@
       </div>
       <div class="line-row wrap">
         <span>{t("右摇杆")}</span>
-        <div class="seg" role="radiogroup" aria-label={t("右摇杆")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("右摇杆")}>
           {#each stickRoles as r (r.id)}
             <button
               type="button"
@@ -295,7 +296,7 @@
       {#if showStickDpadBind}
         <div class="line-row wrap">
           <span>{t("摇杆方向键位")}</span>
-          <div class="seg" role="radiogroup" aria-label={t("摇杆方向键位")}>
+          <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("摇杆方向键位")}>
             {#each dpadOptions as opt (opt.id)}
               <button
                 type="button"
@@ -405,7 +406,7 @@
   <div class="gp-panel" class:compact>
     {#if inPause && gameId}
       <div class="scope-bar">
-        <div class="seg" role="radiogroup" aria-label={t("作用域")}>
+        <div class="seg" {@attach segGlide} role="radiogroup" aria-label={t("作用域")}>
           <button type="button" class:on={scope === "game"} onclick={() => (scope = "game")}>
             {t("仅此游戏")}
           </button>
@@ -491,18 +492,21 @@
       <div class="line-row wrap">
         <span class="label-muted">{hasDevicePin ? t("此手柄方案") : t("按键方案")}</span>
         <div class="profile-select-wrap">
-          <select
-            class="profile-select"
-            aria-label={t("按键方案")}
-            value={activeProfile.id}
-            onchange={(e) => onSelectProfile(e.currentTarget.value)}
-          >
-            {#each gamepad.config.profiles as p (p.id)}
-              <option value={p.id}>
-                {p.builtin ? t(p.name) : p.name}{isBuiltinModified(p) ? ` (${t("已修改")})` : ""}
-              </option>
-            {/each}
-          </select>
+          <span class="select-face">
+            <select
+              class="profile-select"
+              aria-label={t("按键方案")}
+              value={activeProfile.id}
+              onchange={(e) => onSelectProfile(e.currentTarget.value)}
+            >
+              {#each gamepad.config.profiles as p (p.id)}
+                <option value={p.id}>
+                  {p.builtin ? t(p.name) : p.name}{isBuiltinModified(p) ? ` (${t("已修改")})` : ""}
+                </option>
+              {/each}
+            </select>
+            <Icon name="chevron-down" size={12} stroke={1.6} />
+          </span>
           {#if compact}
             {#if modified}
               <button
@@ -549,7 +553,7 @@
     {#if compact}
       <!-- Landscape mobile drawer splits buttons vs sticks to keep 390px height effortless -->
       <div class="subtab-bar">
-        <div class="seg" role="tablist" data-pad-tabs>
+        <div class="seg" {@attach segGlide} role="tablist" data-pad-tabs>
           <button
             type="button"
             role="tab"
@@ -691,6 +695,12 @@
   .line-row.wrap {
     flex-wrap: wrap;
   }
+  .line-row.wrap .seg {
+    box-sizing: border-box;
+    max-width: 100%;
+    flex: 0 1 auto;
+    flex-wrap: wrap;
+  }
   .dev-status {
     display: inline-flex;
     align-items: center;
@@ -767,6 +777,7 @@
     border-radius: 8px;
   }
   .seg {
+    isolation: isolate;
     display: inline-flex;
     padding: 2px;
     border-radius: 9px;
@@ -776,6 +787,8 @@
   }
   .seg button {
     all: unset;
+    position: relative;
+    transition: color var(--motion-base) ease;
     box-sizing: border-box;
     height: 28px;
     padding: 0 10px;
@@ -787,8 +800,15 @@
     white-space: nowrap;
   }
   .seg button.on {
-    background: var(--pop);
     color: var(--fg);
+  }
+  .seg button.on::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    border-radius: inherit;
+    background: var(--pop);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
   }
   .speed-box {
@@ -869,7 +889,7 @@
     min-height: 42px;
     padding: 8px 12px;
     cursor: pointer;
-    transition: background-color 140ms ease;
+    transition: background-color var(--motion-fast) ease;
   }
   .map-row + .map-row {
     border-top: 1px solid var(--line);
@@ -939,8 +959,24 @@
     padding: 0 11px;
     font-size: 13px;
   }
+  :global(:root[data-touch][data-panels="cards"]) .line-row.wrap .seg {
+    border-radius: 20px;
+  }
+  :global(:root[data-touch][data-panels="cards"]) .line-row.wrap .seg button {
+    flex: 1 1 auto;
+    padding-inline: 6px;
+    text-align: center;
+  }
   :global(:root[data-touch]) .profile-select {
     padding: 7px 10px;
     font-size: 13px;
+  }
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+  .map-row:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
   }
 </style>

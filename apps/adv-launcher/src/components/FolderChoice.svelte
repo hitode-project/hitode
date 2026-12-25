@@ -11,6 +11,9 @@
   let denied = $state(false);
   let error = $state("");
   const prompt = $derived(folderChoice.prompt);
+  /** The last prompt, still readable while its dialog leaves. */
+  let held = $state.raw<FolderChoicePrompt | null>(null);
+  $effect.pre(() => { if (prompt) held = prompt; });
 
   $effect(() => {
     void prompt?.mode;
@@ -49,12 +52,14 @@
 
 <dialog
   bind:this={dialog}
+  class="soft"
   class:phone={device.phone}
   aria-labelledby="folder-choice-title"
   oncancel={(e) => { e.preventDefault(); if (!busy) prompt?.resolve(null); }}
   onclick={(e) => { if (e.target === dialog && !busy) prompt?.resolve(null); }}
 >
-  {#if prompt}
+  {#if held}
+    {@const prompt = held}
     <div class="sheet">
       {#if device.phone}<span class="grab" aria-hidden="true"></span>{/if}
       {#if prompt.mode === "permission"}
@@ -122,10 +127,9 @@
 
 <style>
   dialog {
-    --tint: rgba(55, 103, 214, 0.12);
+    --tint: color-mix(in srgb, var(--accent) 13%, transparent);
     --badge: var(--accent);
-    --grab: rgba(24, 24, 22, 0.16);
-    --sheet: #ffffff;
+    --grab: var(--grab-fill);
     box-sizing: border-box;
     margin: auto;
     padding: 0;
@@ -137,19 +141,20 @@
     width: min(440px, calc(100% - 48px));
     overflow: visible;
   }
-  :global(:root[data-theme="dark"]) dialog {
-    --tint: rgba(91, 134, 232, 0.16);
-    --grab: rgba(255, 255, 255, 0.2);
-    --sheet: #1e1e20;
-  }
   dialog::backdrop {
-    background: rgba(0, 0, 0, 0.34);
+    background: var(--scrim);
   }
   dialog.phone {
     position: fixed;
     inset: auto 0 0 0;
     margin: 0;
     width: 100%;
+    opacity: 1;
+  }
+  dialog.phone:not([open]) { transform: translateY(100%); }
+  dialog.phone[open] { transition-duration: var(--motion-slow); }
+  @starting-style {
+    dialog.phone[open] { opacity: 1; transform: translateY(100%); }
   }
   .sheet {
     box-sizing: border-box;
@@ -166,7 +171,6 @@
     padding: 10px calc(var(--safe-right) + 24px) max(20px, var(--safe-bottom)) calc(var(--safe-left) + 24px);
     border-radius: 24px 24px 0 0;
     box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
-    animation: up 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
   }
   .grab {
     width: 36px;
@@ -221,12 +225,5 @@
     padding: 0 16px;
     border-radius: 22px;
     font-size: 14px;
-  }
-  @keyframes up {
-    from { transform: translateY(100%); }
-    to { transform: none; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    dialog.phone .sheet { animation: none; }
   }
 </style>

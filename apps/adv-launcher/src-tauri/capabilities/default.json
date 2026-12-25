@@ -11,8 +11,11 @@
       "allow": [
         { "url": "https://vndb.org/*" },
         { "url": "https://bgm.tv/subject/*" },
+        { "url": "https://www.kungal.com/galgame/*" },
         { "url": "https://github.com/hitode-project/*" },
-        { "url": "https://github.com/hitode-project/*", "app": "inAppBrowser" }
+        { "url": "https://github.com/hitode-project/*", "app": "inAppBrowser" },
+        { "url": "https://github.com/ttyymm233" },
+        { "url": "https://t.me/hitode_project" }
       ]
     }
   ]

@@ -1,20 +1,21 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { call, invokeHost } from "../lib/bridge";
+  import { invokeHost } from "../lib/bridge";
   import { publishSubtitles } from "../lib/fake-settings";
   import { dateEdits, globalVocabulary, mergeTables, original, saveGlobal } from "../lib/glossary";
-  import type { Novel } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
-  import { sourceInfo, sourceOf, vndbId, type MetadataSource } from "../lib/metadata.svelte";
+  import { SOURCES, characterCatalog, type Linked } from "../lib/metadata";
+  import { fetchCharacters } from "../lib/metadata-link.svelte";
+  import { prefs } from "../lib/prefs.svelte";
   import type { TranslationTarget, Vocabulary } from "../lib/translation";
 
   interface Props {
     target: TranslationTarget;
-    work?: Novel | null | undefined;
+    game?: Linked | null | undefined;
     local?: Vocabulary;
     onsave?: (tables: Vocabulary) => void;
   }
-  let { target, work, local, onsave }: Props = $props();
+  let { target, game, local, onsave }: Props = $props();
   let saved = $state(untrack(() => local ?? globalVocabulary(target.id)));
   let terms = $state(untrack(() => saved.terms));
   let names = $state(untrack(() => saved.names));
@@ -25,16 +26,7 @@
   let editor: HTMLTextAreaElement;
   let nameEditor: HTMLTextAreaElement;
   const dirty = $derived(terms.trim() !== saved.terms || names.trim() !== saved.names || inherit !== (saved.inherit !== false));
-  const catalog = $derived.by((): { source: MetadataSource; work: string } | undefined => {
-    if (!work) return;
-    if (target.lang.startsWith("en")) {
-      const id = vndbId(work);
-      if (id) return { source: "vndb", work: id };
-    }
-    if (target.lang.startsWith("zh")) {
-      return { source: sourceOf(work.id) === "bangumi" ? "bangumi" : "nextmoe", work: work.id };
-    }
-  });
+  const catalog = $derived(characterCatalog(game, target.lang, prefs.sourceOrder));
 
   export async function addEntry(word: string, kind: "names" | "terms") {
     const field = kind === "names" ? nameEditor : editor;
@@ -62,7 +54,7 @@
     note = "";
     try {
       if (action === "names" && catalog) {
-        const cast = await call<{ names: { original: string; translated: string; gender?: string }[]; missed: number }>("metadata_characters", catalog, { names: [], missed: 0 });
+        const cast = await fetchCharacters(catalog);
         const merged = mergeTables({ terms, names }, {
           terms: "", names: cast.names.map(c => {
             const gender = c.gender === "f" ? t("女") : c.gender === "m" ? t("男") : "";
@@ -142,7 +134,7 @@
       <label for="translation-names">{t("人名表")}</label>
       {#if catalog}
         <button class="quiet" disabled={busy} onclick={() => transfer("names")}>
-          {busy ? t("正在导入…") : t("从 {0} 导入", sourceInfo(catalog.source).label)}
+          {busy ? t("正在导入…") : t("从 {0} 导入", SOURCES[catalog.source].name)}
         </button>
       {/if}
     </div>
