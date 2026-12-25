@@ -381,7 +381,7 @@ A shader is dependent when a UAV load or atomic result influences an output, a d
 
 ### GFX-STAGE-5 Geometry shader raster routing
 
-**Rule**: Each primitive MUST use the viewport, scissor and attachment slice selected by the leading geometry shader output vertex. For a Texture3D render-target view, attachment indices MUST be relative to the view’s first W slice at its mip. A render-target clear MUST cover every W slice in the view.
+**Rule**: Each primitive MUST use the viewport, scissor and attachment slice selected by the leading geometry shader output vertex. Unread viewport and render-target array indices in a pixel shader signature MUST NOT require fragment inputs. Texture3D attachment indices MUST be relative to the view’s first W slice at its mip, and clears MUST cover all its slices.
 **Verification**: Test
 
 ### GFX-STAGE-6 Output merger sample mask

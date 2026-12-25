@@ -598,8 +598,29 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             .ok_or_else(|| format!("links.tsv: {line}"))?;
         link(&config.dist.join(MODULES).join(module), &drive.join(path))?;
     }
+    ensure_documents(&drive)?;
     super::dmsynth::ensure_gm_dls(&drive)?;
     Ok((prefix, drive))
+}
+
+/// SHGetFolderPath(CSIDL_PERSONAL) checks that the folder exists. The
+/// template can lose empty directories, and an existing users tree is
+/// preserved on refresh. Never traverse a link into another profile.
+fn ensure_documents(drive: &Path) -> Result<(), String> {
+    let mut path = drive.to_owned();
+    for part in ["users", "Player", "Documents"] {
+        if let Some(existing) = find_ci_child(&path, part) {
+            if !existing.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return Ok(());
+            }
+            path = existing;
+        } else {
+            path.push(part);
+            std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            adv_wineserver::names_changed();
+        }
+    }
+    Ok(())
 }
 
 /// A machine for one of the session's processes, with the graphics fronts
@@ -2071,6 +2092,32 @@ mod link_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
+    // spec: WINE-SES-3, WINE-SYS-15
+    #[test]
+    fn documents_respects_profile_case_and_existing_entries() {
+        let root = std::env::temp_dir().join(format!("adv-documents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive = root.join("drive_c");
+        let profile = drive.join("users/player");
+        let docs = profile.join("Documents");
+        std::fs::create_dir_all(&profile).unwrap();
+        super::ensure_documents(&drive).unwrap();
+        std::fs::write(docs.join("kept"), b"saved").unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert_eq!(std::fs::read(docs.join("kept")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&docs).unwrap();
+        std::fs::write(&docs, b"occupied").unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert_eq!(std::fs::read(&docs).unwrap(), b"occupied");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&outside, &profile).unwrap();
+        super::ensure_documents(&drive).unwrap();
+        assert!(!outside.join("Documents").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     // spec: WINE-SES-1, WINE-SES-3, WINE-SYS-15
     #[test]
     fn prefix_serves_dxgi_with_gpu_and_removes_stale_links_without_gpu() {
@@ -2109,6 +2156,7 @@ mod link_tests {
         };
         let (_, drive) = super::prefix(&config).unwrap();
         assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
+        assert!(drive.join("users/Player/Documents").is_dir());
         let system32 = drive.join("windows/system32");
         assert!(system32.join("ntdll.dll").symlink_metadata().is_ok());
         let dxgi = system32.join("dxgi.dll");

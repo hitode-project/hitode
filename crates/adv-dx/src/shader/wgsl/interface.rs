@@ -544,6 +544,13 @@ fn fields(
             SystemValue::Depth | SystemValue::DepthGreaterEqual | SystemValue::DepthLessEqual => {
                 builtin("frag_depth", "f32", Some('x'), "o_depth", "depth".into())
             }
+            // The rasterizer consumes routing indices even when the pixel
+            // signature carries them through without reading any component.
+            SystemValue::ViewportArrayIndex | SystemValue::RenderTargetArrayIndex
+                if input && module.stage == Stage::Pixel && element.used_mask == 0 =>
+            {
+                continue;
+            }
             SystemValue::ClipDistance
             | SystemValue::CullDistance
             | SystemValue::RenderTargetArrayIndex
