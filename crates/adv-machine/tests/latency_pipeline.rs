@@ -708,6 +708,58 @@ fn queued_work_grants_the_wait_and_arms_preemption_without_a_handoff() {
     assert!(m.sys.scheduling.internal_preemptions > 0);
 }
 
+// spec: PROC-MACH-5
+#[test]
+fn a_thread_alert_allows_the_next_call_then_returns_to_the_waiter() {
+    use adv_machine::{Object, Resume, WakeReason};
+    let mut registry = Registry::default();
+    registry.add("test", "wait", Conv::Stdcall { argc: 1 }, |env| {
+        Outcome::block(
+            Wait::Object {
+                handle: env.arg(0),
+                deadline: None,
+            },
+            |env, wake| {
+                assert_eq!(wake, Resume::Woke(WakeReason::Signaled));
+                Outcome::ExitProcess(*env.ext.get_mut::<u32>())
+            },
+        )
+    });
+    registry.add("test", "alert", Conv::Stdcall { argc: 1 }, |env| {
+        let event = env.arg(0);
+        assert!(env.sys.set_event(event));
+        env.sys.note_thread_alert();
+        *env.ext.get_mut::<u32>() += 1;
+        Outcome::Return(0)
+    });
+    let mut m = fixture(registry, Clock::real());
+    m.set_scheduling_quantum(Some(Duration::from_millis(100)))
+        .unwrap();
+    m.ext.insert(0u32);
+    let event = m.sys.objects.insert(Object::Event {
+        manual_reset: true,
+        signaled: false,
+    });
+    let wait = m.resolve_import("test", "wait").unwrap();
+    let alert = m.resolve_import("test", "alert").unwrap();
+    emit(&mut m, CODE, |a| {
+        a.push_imm(event).call(wait).ret();
+    });
+    emit(&mut m, PROC, |a| {
+        for _ in 0..3 {
+            a.push_imm(event).call(alert);
+        }
+        a.ret();
+    });
+    m.spawn("receiver", CODE, &[], 65536).unwrap();
+    m.spawn("notifier", PROC, &[], 65536).unwrap();
+    prepare(&mut m);
+    assert!(matches!(
+        step(&mut m),
+        SliceResult::Complete(RunResult::Exited(2))
+    ));
+}
+
 #[test]
 fn granted_event_has_one_wake_turn_then_the_normal_peer_runs() {
     use adv_machine::{Object, Resume, WakeReason};

@@ -1019,7 +1019,7 @@ mod tests {
     use adv_cpu::backend::Prot;
     use adv_machine::{Clock, Outcome, layout::PARK_ADDR};
 
-    // spec: NT-PROC-4
+    // spec: NT-PROC-2, NT-PROC-4
     #[test]
     fn wine_thread_capacity_returns_a_status_and_reuses_the_last_teb() {
         let mut machine = Machine::new(
@@ -1083,7 +1083,7 @@ mod tests {
         assert!(machine.sys.terminate_context_stopped(fixed as u32, 0));
         // Spawning one thread reclaims both retired dynamic TEBs and reuses the higher
         // reservation, leaving `teb` unmapped so ThreadZeroTlsCell must skip retired contexts.
-        let _reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
+        let reclaimed = machine.spawn("reclaimed", PARK_ADDR, &[], 0).unwrap();
         assert!(machine.sys.vm.region(teb).is_none());
         assert!(machine.cpu.read_u32(teb).is_err());
         machine
@@ -1094,13 +1094,21 @@ mod tests {
                     .write_u32(slot_index + 0xe10 + 12, 0x1234_5678)
                     .unwrap();
                 let live_teb = env.sys.contexts[0].teb;
+                let peer_teb = env.sys.contexts[reclaimed as usize].teb;
+                env.cpu.write_u32(peer_teb + 0xe10 + 12, 1).unwrap();
                 env.cpu
                     .write_u32(live_teb + 0xe10 + 12, 0xdead_beef)
                     .unwrap();
                 assert!(matches!(
                     crate::information::set_thread(env, &[u32::MAX - 1, 8, slot_index, 4]),
+                    Outcome::Return(status::NOT_IMPLEMENTED)
+                ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 1);
+                assert!(matches!(
+                    crate::information::set_thread(env, &[u32::MAX - 1, 10, slot_index, 4]),
                     Outcome::Return(status::SUCCESS)
                 ));
+                assert_eq!(env.cpu.read_u32(peer_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(env.cpu.read_u32(live_teb + 0xe10 + 12).unwrap(), 0);
                 assert_eq!(
                     env.cpu.read_u32(slot_index + 0xe10 + 12).unwrap(),

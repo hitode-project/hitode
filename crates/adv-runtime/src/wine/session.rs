@@ -485,6 +485,26 @@ pub(super) fn link(source: &Path, target: &Path) -> Result<(), String> {
     std::os::unix::fs::symlink(source, target).map_err(|e| format!("{}: {e}", target.display()))
 }
 
+/// Empty directories can disappear in transit, and an existing users tree
+/// is never replaced by the template. Keep the directory named by TEMP
+/// and TMP available without overwriting a player's files (WINE-SES-3).
+fn ensure_user_temp(drive: &Path) -> Result<(), String> {
+    let mut path = drive.to_owned();
+    for part in ["users", "Player", "AppData", "Local", "Temp"] {
+        if let Some(existing) = find_ci_child(&path, part) {
+            if !existing.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
+                return Ok(());
+            }
+            path = existing;
+        } else {
+            path.push(part);
+            std::fs::create_dir(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            adv_wineserver::names_changed();
+        }
+    }
+    Ok(())
+}
+
 /// Create or refresh the prefix; returns it and drive C:.
 fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
     let prefix = config.prefix.to_owned();
@@ -524,6 +544,7 @@ fn prefix(config: &Config<'_>) -> Result<(PathBuf, PathBuf), String> {
             }
         }
     }
+    ensure_user_temp(&drive)?;
     let windows = drive.join("windows");
     for directory in [
         windows.join("system32"),
@@ -1998,6 +2019,32 @@ mod server_quiet;
 
 #[cfg(test)]
 mod link_tests {
+    // spec: WINE-SES-3, WINE-SYS-15
+    #[test]
+    fn user_temp_survives_partial_templates_and_existing_profiles() {
+        let root = std::env::temp_dir().join(format!("adv-user-temp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let drive = root.join("drive_c");
+        let profile = drive.join("users/player");
+        std::fs::create_dir_all(&profile).unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        let temp = profile.join("AppData/Local/Temp");
+        std::fs::write(temp.join("kept"), b"saved").unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert_eq!(std::fs::read(temp.join("kept")).unwrap(), b"saved");
+        std::fs::remove_dir_all(&temp).unwrap();
+        std::fs::write(&temp, b"occupied").unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert_eq!(std::fs::read(&temp).unwrap(), b"occupied");
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::remove_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(&outside, &profile).unwrap();
+        super::ensure_user_temp(&drive).unwrap();
+        assert!(!outside.join("AppData").exists());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_dangling_link_is_replaced() {
         let root = std::env::temp_dir().join(format!("adv-dangling-link-{}", std::process::id()));
@@ -2071,7 +2118,7 @@ mod link_tests {
         std::fs::remove_dir_all(&root).unwrap();
     }
 
-    // spec: WINE-SES-1, WINE-SYS-15
+    // spec: WINE-SES-1, WINE-SES-3, WINE-SYS-15
     #[test]
     fn prefix_serves_dxgi_with_gpu_and_removes_stale_links_without_gpu() {
         let root = std::env::temp_dir().join(format!("adv-prefix-omit-{}", std::process::id()));
@@ -2108,6 +2155,8 @@ mod link_tests {
             stdout: None,
         };
         let (_, drive) = super::prefix(&config).unwrap();
+        assert!(drive.join("users/Player/AppData/Local/Temp").is_dir());
+        assert!(drive.join("users/Player/Documents").is_dir());
         let system32 = drive.join("windows/system32");
         assert!(system32.join("ntdll.dll").symlink_metadata().is_ok());
         let dxgi = system32.join("dxgi.dll");
