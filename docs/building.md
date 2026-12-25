@@ -260,6 +260,10 @@ runs `tools/check.py --all`, Clippy and tests for `adv-pe`, `adv-report`,
 `tools/check.py --ci`. Use `gate android` to include Android Clippy for the
 launcher and runner. On macOS, CI skips the frontend when it is unchanged
 and dependencies are absent. Check both `passed` and `skipped` in `gate --json`.
+The Windows gate checks cover cache hits and cleanup without a GPU. On Windows
+with a Vulkan device, run the full cover upscaling test with
+`cargo test -p adv-launcher --lib upscales_caches_and_serves_low_res_cover -- --ignored`.
+
 `rust-toolchain.toml` sets the Rust version for development, CI and releases;
 rustup installs and selects it.
 See [development sessions](investigation.md#development-sessions) for

@@ -857,10 +857,7 @@ mod tests {
         assert!(needs_upscale(2560, 1440, Threshold::All));
     }
 
-    #[test]
-    fn upscales_caches_and_serves_low_res_cover() {
-        let dir = temp_dir("cache");
-        let (w, h) = (32u32, 24u32);
+    fn test_jpeg(w: u32, h: u32) -> Vec<u8> {
         let rgb: Vec<u8> = (0..(w * h) as usize)
             .flat_map(|i| {
                 [
@@ -870,15 +867,19 @@ mod tests {
                 ]
             })
             .collect();
-        let mut src_jpeg = Vec::new();
-        jpeg_encoder::Encoder::new(&mut src_jpeg, 92)
-            .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
-            .unwrap();
-        let name = covers::store(&dir, "v17", "image/jpeg", &src_jpeg).unwrap();
+        encode_jpeg(w, h, &rgb).unwrap()
+    }
+
+    #[test]
+    #[cfg_attr(windows, ignore = "requires a Vulkan device on Windows")]
+    fn upscales_caches_and_serves_low_res_cover() {
+        let dir = temp_dir("gpu");
+        let (w, h) = (32, 24);
+        let name = covers::store(&dir, "v17", "image/jpeg", &test_jpeg(w, h)).unwrap();
         let mut upscaler = Some(
             StillUpscaler::open(&DeviceOptions {
-                software: !cfg!(any(target_vendor = "apple", target_os = "android")),
-                validation: !cfg!(target_os = "android"),
+                software: !cfg!(any(windows, target_vendor = "apple", target_os = "android")),
+                validation: !cfg!(any(windows, target_os = "android")),
                 disable: adv_gpu::Modern::from_test_env(),
                 ..Default::default()
             })
@@ -913,24 +914,40 @@ mod tests {
             (w as usize * 2, h as usize * 2)
         );
 
-        // Second call hits cache without touching GPU.
-        let mut none = None;
+        assert_eq!(cached_url(&dir, &name, "anime4k", w * 2, h * 2), Some(url));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn serves_cached_cover_without_opening_the_gpu() {
+        let dir = temp_dir("cache");
+        let name = covers::store(&dir, "v17", "image/jpeg", &test_jpeg(32, 24)).unwrap();
+        let cache_name = covers::upscaled_cache_name(&name).unwrap();
+        let jpeg = test_jpeg(64, 48);
+        store_upscaled(&dir, "anime4k", &cache_name, &jpeg).unwrap();
+
+        let mut upscaler = None;
         let cached = process_one(
-            &mut none,
-            &mut fdat_runner,
+            &mut upscaler,
+            &mut None,
             &dir,
             &name,
             "anime4k",
             CoverEngine::Display(Upscaler::Anime4k),
             Threshold::P1080,
         )
+        .unwrap()
         .unwrap();
-        assert_eq!(cached.as_deref(), Some(url.as_str()));
-        assert!(none.is_none());
+        assert!(upscaler.is_none());
+        let req_path = format!("/upscaled/anime4k/{cache_name}");
+        assert!(cached.ends_with(&format!("{req_path}?w=64")));
+        let (mime, bytes) = covers::read_for_protocol(&dir, &req_path).unwrap();
+        assert_eq!(mime, "image/jpeg");
+        assert_eq!(bytes, jpeg);
 
         // Removing the original cover also deletes its upscaled cache.
         covers::remove_if_unused(&dir, &name, &std::collections::HashSet::new());
-        assert!(covers::read_for_protocol(&dir, req_path).is_none());
+        assert!(covers::read_for_protocol(&dir, &req_path).is_none());
 
         fs::remove_dir_all(dir).unwrap();
     }
