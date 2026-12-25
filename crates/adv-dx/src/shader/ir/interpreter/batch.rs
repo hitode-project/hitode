@@ -7,6 +7,28 @@ use super::*;
 /// Invocations computed together.
 pub const WIDTH: usize = 16;
 
+/// The constant buffer that names the program's own table; no real one does.
+const IMMEDIATE: u32 = u32::MAX;
+
+/// The constant buffers a program reads, with its own table.
+struct Tables<'a, C> {
+    constants: &'a C,
+    immediate: &'a [Vector],
+}
+
+impl<C: ConstantBuffers> ConstantBuffers for Tables<'_, C> {
+    fn row(&self, slot: u32, row: u32) -> Vector {
+        if slot == IMMEDIATE {
+            self.immediate
+                .get(row as usize)
+                .copied()
+                .unwrap_or_default()
+        } else {
+            self.constants.row(slot, row)
+        }
+    }
+}
+
 type Lane = [u32; WIDTH];
 type Slot = [Lane; 4];
 
@@ -17,7 +39,35 @@ pub type Slots = Vec<Slot>;
 enum Source {
     Slot(usize),
     Row(u32, u32),
+    /// A row each invocation picks: a byte address moved by 16 times one
+    /// component of a slot.
+    Relative {
+        buffer: u32,
+        base: u64,
+        index: usize,
+        component: u8,
+    },
     Immediate(Vector),
+}
+
+impl Source {
+    /// Row `at` of `buffer`, where one step of `at` is `unit` bytes.
+    fn row(
+        buffer: u32,
+        at: &Index,
+        unit: u64,
+        slot_of: &mut impl FnMut(&OperandValue) -> Option<usize>,
+    ) -> Option<Self> {
+        Some(match at {
+            Index::Direct(at) => Self::Row(buffer, (at * unit / 16) as u32),
+            Index::Relative { base, register } => Self::Relative {
+                buffer,
+                base: base * unit,
+                index: slot_of(&register.value).filter(|_| register.modifier == Modifier::None)?,
+                component: register.components.swizzle()[0],
+            },
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -47,9 +97,11 @@ struct Step {
     writes: SmallVec<[Write; 1]>,
 }
 
-/// A prepared program without branches, resources or relative registers.
+/// A prepared program without branches, resources or relative registers; it can
+/// address constant rows relatively.
 #[derive(Clone, Debug)]
 pub struct Batch {
+    immediate: Vec<Vector>,
     steps: Vec<Step>,
     slots: usize,
     inputs: Vec<(u32, usize)>,
@@ -66,6 +118,7 @@ impl Prepared {
         // In particular, placement can drop most of a shader's inputs.
         let mut slots = HashMap::new();
         let (mut reads, mut writes, mut steps) = (Vec::new(), Vec::new(), Vec::new());
+        let mut immediate = Vec::new();
         let mut slot = |register: Register, index: u32| {
             let next = slots.len();
             *slots.entry((register, index)).or_insert_with(|| {
@@ -83,9 +136,12 @@ impl Prepared {
         }
         for (n, statement) in entry.iter().enumerate() {
             match statement {
-                Statement::Declare(_)
-                | Statement::ImmediateConstants(_)
-                | Statement::CustomData { .. } => {}
+                Statement::Declare(_) | Statement::CustomData { .. } => {}
+                Statement::ImmediateConstants(table)
+                    if steps.is_empty() && immediate.is_empty() =>
+                {
+                    immediate.clone_from(table);
+                }
                 Statement::Execute(op) if op.opcode == Opcode::Nop => {}
                 Statement::Execute(op) if op.opcode == Opcode::Ret && n + 1 == entry.len() => {}
                 Statement::Execute(op) => {
@@ -111,6 +167,7 @@ impl Prepared {
                 },
             );
         Some(Batch {
+            immediate,
             steps,
             slots: slots.len(),
             inputs: reads,
@@ -133,6 +190,20 @@ impl Batch {
         if src_types.contains(&ValueType::Binding) || dst_types.contains(&ValueType::Binding) {
             return None;
         }
+        let mut read_slot = |value: &OperandValue| {
+            let OperandValue::Register { register, indices } = value else {
+                return None;
+            };
+            let [index] = indices.as_slice() else {
+                return None;
+            };
+            let index = index.direct()?;
+            match register {
+                Register::Temp if index < temps => Some(slot_of(*register, index)),
+                Register::Input if inputs.contains(&index) => Some(slot_of(*register, index)),
+                _ => None,
+            }
+        };
         let reads = op
             .sources
             .iter()
@@ -141,19 +212,18 @@ impl Batch {
                 let source = match &operand.value {
                     OperandValue::Immediate(value) => Source::Immediate(*value),
                     OperandValue::Constant { slot, byte_offset } => {
-                        Source::Row(slot.direct()?, byte_offset.direct()? / 16)
+                        Source::row(slot.direct()?, byte_offset, 1, &mut read_slot)?
                     }
-                    OperandValue::Register { register, indices } => {
+                    OperandValue::Register {
+                        register: Register::ImmediateConstantBuffer,
+                        indices,
+                    } => {
                         let [index] = indices.as_slice() else {
                             return None;
                         };
-                        let index = index.direct()?;
-                        Source::Slot(match register {
-                            Register::Temp if index < temps => slot_of(*register, index),
-                            Register::Input if inputs.contains(&index) => slot_of(*register, index),
-                            _ => return None,
-                        })
+                        Source::row(IMMEDIATE, index, 16, &mut read_slot)?
                     }
+                    value @ OperandValue::Register { .. } => Source::Slot(read_slot(value)?),
                     OperandValue::Immediate64(_) => return None,
                 };
                 let integer = matches!(ty, ValueType::Int | ValueType::Uint);
@@ -238,8 +308,12 @@ impl Batch {
                 }
             }
         }
+        let tables = Tables {
+            constants,
+            immediate: &self.immediate,
+        };
         for step in &self.steps {
-            step.run(constants, slots, count);
+            step.run(&tables, slots, count);
         }
     }
 
@@ -502,7 +576,7 @@ impl Read {
     #[inline(always)]
     fn uniform_vector(&self, constants: &impl ConstantBuffers) -> Option<Vector> {
         let raw = match self.source {
-            Source::Slot(_) => return None,
+            Source::Slot(_) | Source::Relative { .. } => return None,
             Source::Row(slot, row) => constants.row(slot, row),
             Source::Immediate(raw) => raw,
         };
@@ -545,6 +619,24 @@ impl Read {
                 }
                 if self.modifier != Modifier::None {
                     for v in dst.iter_mut() {
+                        *v = modify(*v, self.modifier, self.ty, false);
+                    }
+                }
+            }
+            Source::Relative {
+                buffer,
+                base,
+                index,
+                component: from,
+            } => {
+                let indices = &slots[index][from as usize][..count];
+                for (v, &index) in dst.iter_mut().zip(indices) {
+                    let address = base.wrapping_add_signed(i64::from(index as i32) * 16);
+                    *v = constants.row(buffer, (address / 16) as u32)[component];
+                    if self.flush {
+                        *v = flush(*v);
+                    }
+                    if self.modifier != Modifier::None {
                         *v = modify(*v, self.modifier, self.ty, false);
                     }
                 }
