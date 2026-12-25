@@ -1,0 +1,2 @@
+"NSFaceIDUsageDescription" = "保存した API キーの表示、コピー、書き出しの前に本人確認を行います。";
+"NSLocalNetworkUsageDescription" = "LocalDevVPN による JIT の有効化、ゲームのセーブ同期、自分のサーバーにあるゲームの読み込み、設定した翻訳サービスへの接続に使用します。";
