@@ -206,7 +206,7 @@ struct Part {
 }
 
 impl Part {
-    /// Hidden lists can hold application data. Only skip their queries
+    /// Hidden lists and multiline edits can hold application data. Skip queries
     /// when this snapshot shows the control or an ancestor is hidden.
     fn shown(&self, mut index: usize) -> bool {
         // A reparent during the read can leave a cycle in the snapshot.
@@ -1346,7 +1346,7 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
             asks.push((index, Ask::Bitmap));
             list.push(("SendMessageW", vec![hwnd, STM_GETIMAGE, 0, 0]));
         }
-        if info.long_text() {
+        if info.long_text() && part.shown(index) {
             asks.push((index, Ask::Length));
             list.push(("SendMessageW", vec![hwnd, WM_GETTEXTLENGTH, 0, 0]));
         }

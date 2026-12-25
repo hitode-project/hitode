@@ -9,7 +9,7 @@ use super::{
 };
 use crate::translate::front::decode::{Fetcher, Op};
 
-const LIMIT: usize = 1024;
+pub(super) const LIMIT: usize = 1024;
 
 #[derive(Default)]
 pub(super) struct Reloads(FxHashMap<u32, Option<Placement>>);
@@ -30,7 +30,8 @@ impl Reloads {
 
     pub(super) fn unmapped(&mut self, eip: u32, entry: Tier1Unit, chain: Option<Tier1Chain>) {
         if self.0.len() >= LIMIT && !self.0.contains_key(&eip) {
-            self.clear();
+            // Keep the working set even when a single unmap exceeds the cap.
+            return;
         }
         let slot = self.0.entry(eip).or_default();
         if let Some(saved) = slot {
@@ -64,10 +65,16 @@ impl Native {
         eip: u32,
         unit: &Unit,
         entry: Tier1Unit,
+        work: &super::compile::Workspace,
     ) {
         let Some(slot) = self.code.reload.0.get_mut(&eip) else {
             return;
         };
+        // stop_counting patches the source of a backedge, which can be
+        // a different unit from its target. Rebuild those counters on load.
+        if !work.internal_links().is_empty() || work.links().iter().any(|link| link.back) {
+            return;
+        }
         let trace = &unit.trace;
         if self.checks != Checks::Adaptive
             || self.plans.baseline_only

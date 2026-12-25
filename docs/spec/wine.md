@@ -934,7 +934,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 ### WINE-AUD-11 Remaining Wine exports
 
 **Rule**: The WinMM image MUST retain Wine 11's export names and ordinals. Unimplemented exports MUST call the original Wine module, loadable under a second name. Wine MCI wave playback MUST reach native wave output.
-`timeGetTime` MUST use the machine clock and its shared clock-poll admission. After a successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST still open and close each driver instance and stream.
+`timeGetTime` MUST use the machine clock and its shared clock-poll admission. After a successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST still open and close each driver instance and stream. This intentionally extends Windows 11's ADPCM stream residency to direct `OpenDriver` calls, where Windows can unload the driver on `CloseDriver`.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 

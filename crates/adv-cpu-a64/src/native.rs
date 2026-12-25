@@ -1754,6 +1754,73 @@ mod tests {
             .unwrap();
     }
 
+    // spec: A64-CTL-10 A64-OPT-8
+    #[test]
+    fn reload_rediscovers_a_loop_with_a_separate_backedge_unit() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.count_resident_entries = true;
+        // More than one Tier-1 trace. The final unit jumps back to HEAD.
+        let mut body = vec![0x40; 120]; // inc eax
+        body.extend_from_slice(&[0x49, 0x75, (-123i8) as u8]); // dec ecx; jnz HEAD
+        let stop = HEAD + body.len() as u32;
+        native.observe_stop(stop);
+        for iteration in 1..=6 {
+            load_code(&mut memory, &body, 0);
+            let mut state = cpu(HEAD, 0, 200);
+            let entries = native.diagnostics.resident_entries;
+            for _ in 0..32 {
+                if state.eip == stop {
+                    break;
+                }
+                enter(&mut native, &mut memory, stop, &mut state);
+            }
+            assert_eq!(state.eip, stop, "load {iteration}");
+            assert_eq!(state.regs[0], 0x5a5a_5a5a + 120 * 200);
+            assert!(
+                native.diagnostics.resident_entries > entries,
+                "load {iteration}"
+            );
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_keeps_existing_placements_when_full() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        const COUNT: u32 = reload::LIMIT as u32 + 76;
+        let stop = HEAD + 0x4000;
+        native.observe_stop(stop);
+        let mut code = Vec::new();
+        for i in 0..COUNT {
+            code.push(0xb8); // mov eax, i
+            code.extend_from_slice(&i.to_le_bytes());
+            code.push(0xe9); // jmp stop
+            code.extend_from_slice(&(stop - HEAD - 10 * (i + 1)).to_le_bytes());
+        }
+        for iteration in 1..=4 {
+            memory.map(HEAD, 0x4000, READ | WRITE).unwrap();
+            memory.write(HEAD, &code).unwrap();
+            memory
+                .protect(HEAD, 0x4000, READ | adv_cpu_core::EXEC)
+                .unwrap();
+            let before = native.front_units;
+            for i in 0..COUNT {
+                let mut state = cpu(HEAD + 10 * i, 0, 0);
+                enter(&mut native, &mut memory, stop, &mut state);
+                assert_eq!(state.regs[0], i);
+            }
+            if iteration >= 3 {
+                assert_eq!(native.front_units - before, 76);
+            }
+            memory.unmap(HEAD, 0x4000).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
     // spec: A64-CTL-10 A64A-ROLE-2
     #[test]
     fn reload_requires_matching_read_only_bytes_and_checked_sites() {

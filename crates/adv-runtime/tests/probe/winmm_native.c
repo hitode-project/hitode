@@ -366,14 +366,27 @@ static void mp3_streams(void)
 }
 
 /* spec: WINE-AUD-11 */
-static void adpcm_drivers(void)
+static void adpcm_streams(void)
 {
+    /* Mono 256-byte blocks at 8 kHz. Microsoft ADPCM includes the seven
+     * standard predictor pairs after the fixed part of ADPCMWAVEFORMAT. */
+    struct {
+        WAVEFORMATEX wfx;
+        WORD samples_per_block, coefficients;
+        ADPCMCOEFSET pairs[7];
+    } ms = {{WAVE_FORMAT_ADPCM, 1, 8000, 4096, 256, 4, 32}, 500, 7,
+            {{256, 0}, {512, -256}, {0, 0}, {192, 64}, {240, 0},
+             {460, -208}, {392, -232}}};
+    DVIADPCMWAVEFORMAT ima = {{WAVE_FORMAT_DVI_ADPCM, 1, 8000, 8000 * 256 / 505,
+                               256, 4, 2}, 505};
+    WAVEFORMATEX dst = {WAVE_FORMAT_PCM, 1, 8000, 16000, 2, 16, 0};
+    WAVEFORMATEX *src[] = {&ms.wfx, &ima.wfx};
     const WCHAR *names[] = {L"msadp32.acm", L"imaadp32.acm"};
     for (unsigned i = 0; i < 2; ++i) {
-        HDRVR driver = OpenDriver(names[i], NULL, 0);
-        check("adpcm-open", driver != NULL);
-        HMODULE module = GetDriverModuleHandle(driver);
-        CloseDriver(driver, 0, 0);
+        HACMSTREAM stream = NULL;
+        check("adpcm-open", !acmStreamOpen(&stream, NULL, src[i], &dst, NULL, 0, 0, 0));
+        HMODULE module = GetModuleHandleW(names[i]);
+        check("adpcm-close", !acmStreamClose(stream, 0));
         check("adpcm-resident", module && module == GetModuleHandleW(names[i]));
     }
 }
@@ -385,7 +398,7 @@ int main(void)
     formats();
     named_sound();
     mp3_streams();
-    adpcm_drivers();
+    adpcm_streams();
     CloseHandle(completed);
     puts("native winmm ok");
     return 0;
