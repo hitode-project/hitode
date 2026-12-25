@@ -2,7 +2,7 @@
   import { tick, untrack } from "svelte";
   import { call, invokeHost } from "../lib/bridge";
   import { publishSubtitles } from "../lib/fake-settings";
-  import { globalVocabulary, mergeTables, original, saveGlobal } from "../lib/glossary";
+  import { dateEdits, globalVocabulary, mergeTables, original, saveGlobal } from "../lib/glossary";
   import type { Novel } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { sourceInfo, sourceOf, vndbId, type MetadataSource } from "../lib/metadata.svelte";
@@ -113,7 +113,7 @@
       });
       return false;
     }
-    const next = { terms: terms.trim(), names: names.trim(), ...(inherit ? {} : { inherit }) };
+    const next = dateEdits(saved, { terms: terms.trim(), names: names.trim(), ...(inherit ? {} : { inherit }) });
     try {
       if (onsave) onsave(next);
       else {

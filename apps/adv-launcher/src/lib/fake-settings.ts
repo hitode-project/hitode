@@ -1,6 +1,6 @@
 import { writable } from "svelte/store";
 import { call, commandQueue } from "./bridge";
-import { globalTables, mergeTables, saveGlobal } from "./glossary";
+import { globalTables, saveGlobal, syncTables } from "./glossary";
 import { fontFileList, type FontFile } from "./font-setup";
 import { prefs, savePrefs, type FastForward, type Filter } from "./prefs.svelte";
 import { resolveSystem } from "./advanced";
@@ -206,14 +206,13 @@ export function mergeSubtitleSync(gameId: string, incoming?: SharedSubtitles[]) 
     if (!options.clean && other.clean.length) options.clean = other.clean;
     for (const [id, table] of Object.entries(other.vocabulary)) {
       const local = setup.vocabulary && Object.hasOwn(setup.vocabulary, id) ? setup.vocabulary[id] : undefined;
-      const value = local ? { ...local, ...mergeTables(local, table) } : table;
-      setup.vocabulary = { ...setup.vocabulary, [id]: value };
+      setup.vocabulary = { ...setup.vocabulary, [id]: local ? syncTables(local, table) : table };
     }
     for (const [key, table] of Object.entries(other.global)) {
       if (!key.startsWith("lang:")) continue;
       const local = global[key];
-      const value = local ? mergeTables(local, table) : table;
-      if (local && value.names === local.names && value.terms === local.terms) continue;
+      const value = local ? syncTables(local, table) : table;
+      if (value === local) continue;
       global[key] = value;
       saveGlobal(key.slice(5), value);
       globalChanged = true;

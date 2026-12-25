@@ -41,7 +41,7 @@
         <SettingsSwitch touch label={t("随存档同步字幕设置")} checked={!!setup.subtitles?.sync}
           onchange={sync => setup.subtitles = { ...setup.subtitles, sync }} />
       </div>
-      <p>{t("两端开启后，通过局域网或加密云存档合并全局与本游戏词表、H-Code 和来源偏好。本机已有设置优先。")}</p>
+      <p>{t("两端开启后，通过局域网或加密云存档合并全局与本游戏词表、H-Code 和来源偏好。词条以较新的修改为准，其他设置以本机为准。")}</p>
       {#if $subtitleSyncFailed}<p role="alert">{t("字幕同步设置未更新，请检查设备存储和词表大小。")}</p>{/if}
       <label class="field input-wrap">
         H-Code

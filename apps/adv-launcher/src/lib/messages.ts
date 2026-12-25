@@ -465,9 +465,9 @@ export const messages: Record<string, [string, string]> = {
   "保存并重译本句": ["Save & retranslate", "保存して再翻訳"],
   "字幕同步设置未更新，请检查设备存储和词表大小。": ["Subtitle sync settings weren’t updated. Check available storage and glossary size.", "字幕同期設定を更新できません。空き容量と用語集のサイズを確認してください。"],
   "随存档同步字幕设置": ["Sync subtitles with saves", "セーブと字幕設定を同期"],
-  "两端开启后，通过局域网或加密云存档合并全局与本游戏词表、H-Code 和来源偏好。本机已有设置优先。": [
-    "Enable on both devices to merge global and game glossaries, H-Code and source preferences over LAN or encrypted cloud sync. Local choices take priority.",
-    "両端末で有効にすると、LAN または暗号化クラウド経由で共通・ゲーム別用語、H-Code、取得元設定を統合します。この端末の設定を優先します。",
+  "两端开启后，通过局域网或加密云存档合并全局与本游戏词表、H-Code 和来源偏好。词条以较新的修改为准，其他设置以本机为准。": [
+    "Enable on both devices to merge global and game glossaries, H-Code and source preferences over LAN or encrypted cloud sync. The newer change to a glossary entry wins. This device keeps its other choices.",
+    "両端末で有効にすると、LAN または暗号化クラウド経由で共通・ゲーム別用語、H-Code、取得元設定を統合します。用語は新しい変更を、その他はこの端末の設定を優先します。",
   ],
   "本游戏位置": ["Position for this game", "このゲームの位置"],
   "字幕对齐": ["Text alignment", "字幕の配置"],

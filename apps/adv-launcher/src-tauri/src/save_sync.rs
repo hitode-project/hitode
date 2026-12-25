@@ -703,6 +703,9 @@ struct SharedVocabulary {
     names: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     inherit: Option<bool>,
+    /// When the player last changed or removed each entry, in milliseconds.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    edits: BTreeMap<String, u64>,
 }
 
 #[tauri::command]
@@ -5427,8 +5430,10 @@ mod tests {
         let mut remote = MemorySyncTransport::new();
         let a = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
         let b = TestDevice::new("B", "b", Some("v100"), b"EXE", 932);
+        let table = serde_json::json!({ "terms": "", "names": "", "edits": { "花": 1_766_000_000_000_u64 } });
         let data = SharedGame {
             sources: vec!["hint".into()],
+            vocabulary: BTreeMap::from([("en".into(), serde_json::from_value(table).unwrap())]),
             ..Default::default()
         };
         with_sync_state_mut(&a.data_dir, |state| {

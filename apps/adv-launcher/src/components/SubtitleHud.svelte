@@ -2,7 +2,7 @@
   import { tick, untrack } from "svelte";
   import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
-  import { globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
+  import { dateEdits, globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
   import type { Novel } from "../lib/host";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -587,7 +587,9 @@
     }
     try {
       const rows = vocabulary[kind].trimEnd();
-      saveVocabulary({ ...vocabulary, [kind]: (rows ? rows + "\n" : "") + word + " = " + value.trim() });
+      saveVocabulary(dateEdits(vocabulary, {
+        ...vocabulary, [kind]: (rows ? rows + "\n" : "") + word + " = " + value.trim(),
+      }));
       quick = undefined;
       return true;
     } catch {

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
-import { mergeTables } from "./glossary.ts";
+import { dateEdits, mergeTables, syncTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
 test("source restoration ignores display indices and rejects ambiguous signatures", () => {
@@ -102,6 +102,28 @@ test("personal entries win across term and name tables, including variants with 
     { terms: "星 = star", names: "青 空 ＝ Sora" },
     { terms: "青空 = sky\n夏 = summer", names: "星 = Hoshi\n雪 = Yuki" },
   ), { terms: "星 = star\n夏 = summer", names: "青 空 ＝ Sora\n雪 = Yuki" });
+});
+
+// spec: HOST-OVL-11
+test("glossary sync keeps the newer edit or removal on both devices", () => {
+  const shared = { terms: "星 = star", names: "花 = Hana\n雪 = Yuki\n海 = Umi" };
+  const a = dateEdits(shared, { terms: "星 = star\n海 = sea", names: "花 = Hanna" }, 100);
+  assert.deepEqual(a.edits, { 花: 100, 雪: 100, 海: 100 });
+  const b = dateEdits(shared, { ...shared, names: shared.names.replace("Hana", "Flower") + "\n空 = Sora" }, 200);
+  const merged = { terms: "星 = star\n海 = sea", names: "花 = Flower\n空 = Sora" };
+  const edits = { 花: 200, 雪: 100, 海: 100, 空: 200 };
+  assert.deepEqual(syncTables(a, b), { ...merged, edits });
+  assert.deepEqual(syncTables(b, a), { ...merged, edits });
+  // Nothing new leaves the tables alone, so a sync doesn't publish again.
+  assert.equal(syncTables(a, shared), a);
+  // An entry added again after its removal counts as the newer change, even
+  // if the other device's clock is ahead.
+  const again = dateEdits(a, { ...a, names: "花 = Hanna\n雪 = Yuki" }, 50);
+  assert.equal(again.edits?.雪, 101);
+  assert.equal(syncTables(a, again).names, "花 = Hanna\n雪 = Yuki");
+  // Entries without a date only fill gaps.
+  assert.equal(syncTables({ terms: "", names: "花 = A" }, { terms: "空 = sky", names: "花 = B" }).names, "花 = A");
+  assert.equal(syncTables({ terms: "", names: "" }, { terms: "空 = sky", names: "" }).terms, "空 = sky");
 });
 
 // spec: HOST-OVL-10, HOST-OVL-11

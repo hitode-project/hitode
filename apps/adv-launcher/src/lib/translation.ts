@@ -61,6 +61,8 @@ export interface Vocabulary {
   terms: string;
   names: string;
   inherit?: boolean;
+  /** When the player last changed or removed each entry, for sync. */
+  edits?: Record<string, number>;
 }
 
 export function emptyTranslationConfig(): TranslationConfig {
