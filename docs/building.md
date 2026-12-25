@@ -146,6 +146,10 @@ including dynamically compiled Mono methods, or run x64 engines.
 
 ## Tests
 
+Run the tests of the crates you changed. CI tests downstream crates and the
+workspace on every pull request. The full workspace suite and `--affected` are
+for batched changes and baseline updates.
+
 `python3 tools/check.py --affected` compares the working tree with the merge
 base of HEAD and `origin/master` (or `--base REF`). It includes untracked files.
 Use `--dry-run` to inspect the plan. A source change selects its Cargo package
@@ -168,7 +172,6 @@ python3 -m unittest discover -s tools/<folder>
 
 - Every test run has a timeout, so a hang fails instead of running on. `cargo nextest run` kills a test after 5 minutes (`.config/nextest.toml`); install it with `brew install cargo-nextest` or `cargo install cargo-nextest --locked`. Under plain `cargo test`, on Unix hosts, `tools/test-timeout.sh` fails a whole test binary after 15 minutes (`ADV_TEST_LIMIT` seconds). Doctests run outside both.
 
-- Run the tests of the crates you changed. The full workspace suite is for batched changes and baseline updates.
 - `python3 tools/codec/png_reference.py` downloads checksum-pinned libpng sources
   and compiles unchanged row bodies with x86-32 clang under O1, O2 and Os. On
   AArch64, `cargo test -p adv-drv upstream_png -- --ignored` checks these public
