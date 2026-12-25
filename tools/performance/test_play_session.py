@@ -282,7 +282,8 @@ class ReplayDiagnosticsTest(unittest.TestCase):
 
                 class Runner:
                     returncode = None
-                    stdout = io.StringIO("control ok key 13\n")
+                    # The guest left its own line unfinished.
+                    stdout = io.StringIO("guest text control ok key 13\n")
                     stdin = io.StringIO()
 
                     def poll(self):
