@@ -9,6 +9,8 @@ export interface Shade { h: number; l: number; c: number }
 export interface Scheme {
   night: boolean;
   gray: boolean;
+  /** Share of white/light-paper background around the rim (0..1), lifting daytime pastel grounds. */
+  paper?: number;
   main: Shade;
   /** The second color of the cover, or the main one, a little lighter. */
   other: Shade;
@@ -60,8 +62,10 @@ export interface CoverColors {
   slant: 1 | -1;
   /** How light the edge of the cover is, where it meets the page. */
   rim: number;
+  /** How much of the cover and its rim is clean white paper (0..1). */
+  paper?: number;
   /** Plain uniform border width stripped from the edges. */
-  frame: number;
+  frame?: number;
   swatches: Swatch[];
   /** Every vivid color that fills enough of the cover for the button. */
   vivid: (Shade & { area: number })[];
@@ -92,9 +96,12 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
     if (edge.some((p) => Math.abs(p.lightness - mean) > .09 || Math.hypot(p.x, p.y) > .05)) break;
   }
   const rimRings = Math.min(5, Math.max(1, Math.floor((size - 2 * frame) / 4)));
-  const rim = lightness(Array.from({ length: rimRings }, (_, d) => d).flatMap((d) => ring(frame + d)));
+  const rimSamples = Array.from({ length: rimRings }, (_, d) => d).flatMap((d) => ring(frame + d));
+  const rim = lightness(rimSamples);
+  const whiteRim = rimSamples.filter((p) => p.lightness > .89 && Math.hypot(p.x, p.y) < .032).length / Math.max(1, rimSamples.length);
+  const paper = clamp((whiteRim - .22) / .42) * clamp((rim - .72) / .18);
   const colors: CoverColors = {
-    hue: cover.hue, gray: cover.gray, dark: cover.light <= .44, slant: cover.fromLeft ? -1 : 1, rim, frame,
+    hue: cover.hue, gray: cover.gray, dark: cover.light <= .44, slant: cover.fromLeft ? -1 : 1, rim, paper, frame,
     swatches: [], vivid: [], gold: undefined,
   };
   if (cover.gray) return colors;
@@ -204,7 +211,7 @@ export function coverScheme(colors: CoverColors, night: boolean): Scheme {
   }
 
   return {
-    night, gray, main, other, two: !!second, above: !!second && second.y < base.y, slant: colors.slant, deep,
+    night, gray, paper: colors.paper ?? 0, main, other, two: !!second, above: !!second && second.y < base.y, slant: colors.slant, deep,
     accent: gray ? undefined : accent(colors, base, second, night),
   };
 }

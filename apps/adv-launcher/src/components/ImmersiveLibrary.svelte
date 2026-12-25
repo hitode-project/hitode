@@ -505,12 +505,12 @@
   .large:not(.melts) .light {
     mix-blend-mode: screen;
   }
-  /* At night keep the cover's glow from washing into the white words beside it. */
+  /* At night or over a daytime dark-cover floor, keep the cover's glow from washing into the words beside it. */
   .dark.melts:not(.upright) .light {
     mask-image: linear-gradient(to right, #0004 calc(var(--bleed) + var(--from) - 40px), #000 calc(var(--bleed) + var(--from) + 180px));
   }
-  .dark.large:not(.melts):not(.upright) .light {
-    mask-image: linear-gradient(to right, #0004 calc(var(--bleed) + var(--from) - 140px), #000 calc(var(--bleed) + var(--from) + 20px));
+  :is(.dark, .deep).large:not(.melts):not(.upright) .light {
+    mask-image: linear-gradient(to right, #0002 calc(var(--bleed) + var(--from) - 120px), #000 calc(var(--bleed) + var(--from) + 40px));
   }
   .wash:not(:last-child) {
     z-index: 1;

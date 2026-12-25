@@ -56,12 +56,13 @@ export function slantPixels(scheme: Scheme, upright: boolean, width: number, hei
  * every pixel is gamut-mapped so wide hue pairs never go gray or clip.
  */
 export function ambientPixels(scheme: Scheme, upright: boolean, calm: boolean, width: number, height: number): Uint8ClampedArray {
-  const { night, gray, main, other, two, above, deep } = scheme;
+  const { night, gray, main, other, two, above, deep, paper = 0 } = scheme;
   const turn = turnTo(main.h, other.h);
+  const harmony = two ? 1 - .74 * clamp((Math.abs(turn) - 62) / 38) : 1;
   const aspect = clamp(upright ? height / width : width / height, .75, 2.1);
   const xScale = Math.min(1.35, aspect * .72);
-  const wordL = night ? .21 : .96;
-  const wordC = gray ? .008 : night ? Math.min(.045, main.c * .4) : Math.min(.024, main.c * .18);
+  const wordL = night ? .21 : .962;
+  const wordC = gray ? .008 : night ? Math.min(.042, main.c * .38) : Math.min(.02, main.c * (.16 - .07 * paper));
   const auraU = two ? (above ? .62 : .9) : .84;
   const auraV = two ? (above ? .08 : .94) : .16;
   return each(width, height, (x, y, paint) => {
@@ -70,14 +71,17 @@ export function ambientPixels(scheme: Scheme, upright: boolean, calm: boolean, w
     const bloom = Math.exp(-((((u - .84) * xScale) ** 2 + (v - .46) ** 2) / (.74 ** 2)));
     const over = clamp(.62 * flow + .38 * bloom);
     if (deep) {
-      // By day a dark cover goes from clean pale behind the words, through its pure highlight
-      // (such as gold or deep crimson), down to its own dark floor so dark red never turns salmon pink.
-      const t = clamp((over - .26) / .7);
-      const first = ease(clamp(t / .56)), then = ease(clamp((t - .36) / .64));
+      // By day a dark cover stays clean pale behind the entire left copy column,
+      // then glides through a restrained highlight into its dark floor without a muddy ochre ridge.
+      const t = clamp((over - .4) / .58);
+      const first = ease(clamp(t / .54)), then = ease(clamp((t - .32) / .68));
       const floorL = calm ? .24 : .2;
+      const ochreGuard = 1 - .34 * clamp(1 - Math.abs(turnTo(deep.peak.h, 76)) / 38);
+      const peakC = deep.peak.c * (calm ? .56 : .68) * ochreGuard;
+      const peakL = mix(deep.peak.l, .68, .28);
       paint(
-        mix(mix(.965, deep.peak.l, first), floorL, then),
-        gray ? .008 : mix(mix(.014, deep.peak.c * (calm ? .86 : 1), first ** .9), deep.floor.c, then),
+        mix(mix(.965, peakL, first), floorL, then),
+        gray ? .008 : mix(mix(.012, peakC, first), deep.floor.c * .85, then),
         deep.peak.h + turnTo(deep.peak.h, deep.floor.h) * Math.min(1, then * 2.2) ** .8,
       );
       return;
@@ -85,13 +89,16 @@ export function ambientPixels(scheme: Scheme, upright: boolean, calm: boolean, w
     const vy = two ? (above ? 1 - v : v) : 1 - v;
     const side = ease(clamp((vy - .12) / .82));
     const aura = Math.exp(-((((u - auraU) * xScale) ** 2 + (v - auraV) ** 2) / (.64 ** 2)));
-    const mixOther = clamp((calm ? .55 : .84) * (.45 * side * over + .55 * aura));
+    const mixOther = clamp((calm ? .52 : .8 * harmony) * (.45 * side * over + .55 * aura));
     const hue = main.h + turn * mixOther;
     const targetL = mix(main.l, other.l, mixOther);
-    const quiet = 1 - .9 * mixOther * (1 - mixOther) * clamp((Math.abs(turn) - 40) / 50);
+    const quiet = 1 - .92 * mixOther * (1 - mixOther) * clamp((Math.abs(turn) - 38) / 48);
     const targetC = mix(main.c, other.c, mixOther) * quiet;
-    const coverL = night ? targetL : mix(targetL, .88, calm ? .22 : .12);
-    const coverC = gray ? .008 : targetC * (calm ? .82 : .94);
+    // Without sunbeams on top, lift deep daytime coral/indigo tones slightly and
+    // let white-paper covers breathe on an airy, delicately tinted ground.
+    const liftedDayL = Math.max(targetL, .745 + .35 * Math.max(0, targetL - .66));
+    const coverL = night ? targetL : mix(liftedDayL, .915, calm ? .3 : .2 + .46 * paper);
+    const coverC = gray ? .008 : targetC * (night ? (calm ? .82 : .94) : (calm ? .76 : .86 - .34 * paper));
     paint(mix(wordL, coverL, over), gray ? .008 : mix(wordC, coverC, over ** .88), hue);
   });
 }
@@ -150,8 +157,8 @@ export function rayPixels(rays: readonly Ray[], { width, height, x, y, w, h, fal
   for (let i = 0, k = 0; i < sum.length; i += 5, k += 4) {
     const a = sum[i + 3]!;
     if (a < 1e-4) continue;
-    // Colors far apart would meet in gray.
-    const left = Math.hypot(sum[i + 1]!, sum[i + 2]!), lift = left > 1e-6 ? Math.min(2.5, Math.max(1, .85 * sum[i + 4]! / left)) / a : 0;
+    // Colors far apart would meet in gray; keep chroma compensation gentle so cancelled residuals never invent false hues.
+    const left = Math.hypot(sum[i + 1]!, sum[i + 2]!), lift = left > 1e-4 ? Math.min(1.28, Math.max(1, .82 * sum[i + 4]! / left)) / a : 1 / a;
     const [r, g, u] = toLinear([sum[i]! / a, sum[i + 1]! * lift, sum[i + 2]! * lift]);
     out[k] = encode(r);
     out[k + 1] = encode(g);

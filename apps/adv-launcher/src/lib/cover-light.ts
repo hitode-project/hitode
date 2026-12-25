@@ -151,8 +151,8 @@ export function coverBox(width: number, height: number, ratio: number, natural =
 export const BLEED = .12;
 const COLUMNS = 200;
 const MELT_RAYS = [{ sigma: 7, share: .3 }, { sigma: 15, share: .45 }, { sigma: 30, share: .25 }];
-/** Cards keep crisp edges; a broader, gentler aura guides the eye without forming a hard outline. */
-const CARD_RAYS = [{ sigma: 8, share: .22 }, { sigma: 18, share: .46 }, { sigma: 32, share: .32 }];
+/** Cards keep crisp edges; a broader, gentler aura guides the eye without forming a hard outline or bleaching halo. */
+const CARD_RAYS = [{ sigma: 11, share: .16 }, { sigma: 24, share: .48 }, { sigma: 42, share: .36 }];
 
 type Surface = { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D };
 function surface(canvas: HTMLCanvasElement, width: number, height: number): Surface | null {
@@ -206,7 +206,7 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, rays, calm, 
   picture.data.set(rayPixels(rays, {
     width: COLUMNS, height: rows, x: x - pad, y: y - pad, w: w + 2 * pad, h: h + 2 * pad,
     falloff: box.melts ? MELT_RAYS : CARD_RAYS,
-    gain: box.melts ? 2.6 : calm ? .95 : 1.55,
+    gain: box.melts ? 2.6 : calm ? .48 : .76,
   }));
   out.ctx.putImageData(picture, 0, 0);
   if (!box.melts || !image?.naturalWidth) return;

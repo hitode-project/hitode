@@ -171,32 +171,42 @@ function read(pixels: Uint8ClampedArray) {
   };
   const colors = readColors(pixels, { hue: main.hue, gray, light: cells.reduce((sum, c) => sum + c.light, 0) / 9, fromLeft: left > right });
   const mainHue = Math.round(colors.swatches[0]?.h ?? hue);
+  const pairSwatch = colors.swatches.find(
+    (s, idx) => idx > 0 && s.wide && Math.abs(turnTo(mainHue, s.h)) >= 25 && Math.abs(turnTo(mainHue, s.h)) <= 72,
+  );
+  const pairHue = pairSwatch ? Math.round(pairSwatch.h) : mainHue;
   /**
    * The light the cover gives off, region by region. Light makes the ground
    * brighter or more vivid, never both darker and duller: that looks like dirt.
-   * So black gives none, and gray, hair and skin only a little white.
+   * White paper, pale skin, and off-hue patches stay quiet so framed cards never
+   * bleach their ground into chalk fog or muddy it with complementary hues.
    */
   const glow = (night: boolean): Ray[] => {
-    const regions = lights(pixels, colors.frame);
+    const regions = lights(pixels, colors.frame ?? 0);
     // A pale cover shines in its own colors too, by the most vivid of them.
     const full = clamp(Math.max(...regions.map((region) => region.chroma)), .055, .1);
     const rays = regions.map(({ light, chroma, hue: own }): Ray => {
-      const skin = own > 25 && own < 90 ? clamp((chroma - full * .55) / (full * .6)) : redHair(light, chroma, own, .25);
-      const vivid = gray ? 0 : clamp((chroma - .02) / (full - .02)) * skin;
+      const skin = own > 25 && own < 90 ? clamp((chroma - full * .55) / (full * .6)) : redHair(light, chroma, own, .22);
+      const vivid = gray ? 0 : clamp((chroma - .024) / (full - .024)) * skin;
       // Yellow light is gold at night, and never the green of mustard.
       const at = own > 60 && own < 125 ? (night ? 60 + (own - 60) * .25 : 70 + (own - 60) * .4) : own;
+      const anchor = Math.abs(turnTo(pairHue, at)) < Math.abs(turnTo(mainHue, at)) ? pairHue : mainHue;
+      const drift = gray ? 0 : Math.abs(turnTo(anchor, at));
+      // Tether emitted hues to the cover's clean palette so opposite-hue accents never muddy the ground.
+      const apart = gray ? 0 : clamp((drift - 42) / 52);
+      const tethered = (anchor + turnTo(anchor, at) * (1 - .6 * apart) + 360) % 360;
       // Sunlit gold needs extra lightness by day so it stays brighter than a pale gold ground.
-      const sunny = !night ? clamp(1 - Math.abs(at - 88) / 34) : 0;
+      const sunny = !night ? clamp(1 - Math.abs(tethered - 88) / 34) : 0;
       const color = night
-        ? lab(night, .5 + .22 * light, vivid ? .07 + .13 * vivid : .02, vivid ? at : mainHue)
-        : lab(night, mix(.94, .765 + .1 * light + .075 * sunny, vivid), vivid ? .03 + .13 * vivid : .012, vivid ? at : mainHue);
-      // On its opposite a color makes gray or a third one that the cover does not have.
-      const apart = gray ? 0 : clamp((Math.abs(turnTo(mainHue, own)) - 80) / 70);
-      const shines = vivid * clamp((light - .1) / .2) * (1 - .6 * apart);
-      return { color, strength: clamp(.05 + (night ? .22 : .4) * light * light + .9 * shines) };
+        ? lab(night, .39 + .15 * light, vivid ? .065 + .115 * vivid * (1 - .5 * apart) : .018, vivid ? tethered : mainHue)
+        : lab(night, mix(.91, .78 + .09 * light + .075 * sunny, vivid), vivid ? .035 + .125 * vivid * (1 - .5 * apart) : .014, vivid ? tethered : mainHue);
+      const shines = vivid * clamp((light - .12) / .22) * (1 - .86 * apart);
+      const base = night ? .035 * light * light * (.25 + .75 * vivid) : .015 * light * vivid;
+      return { color, strength: clamp(base + .94 * shines) };
     });
-    // A dark cover has its light too: the brightest part of each gives all it can.
-    const most = Math.max(...rays.map((ray) => ray.strength), .25);
+    // Quiet white-paper and pitch-dark covers keep a restrained aura rather than
+    // normalizing a lone highlight speck up to 100% full-blast spotlight power.
+    const most = Math.max(...rays.map((ray) => ray.strength), night ? .58 : .68);
     return rays.map(({ color, strength }) => ({ color, strength: strength / most }));
   };
   /** The beams of the night, in the color of the ground they cross. */

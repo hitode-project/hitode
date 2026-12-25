@@ -159,3 +159,17 @@ test("card ray falloff fades smoothly and is gentler than wide art", () => {
   assert.ok(alpha(card, 110) > alpha(calm, 110));
   assert.ok(alpha(card, 110) < 220);
 });
+
+test("white-paper covers stay airy by day without emitting a chalk-white halo, and clashing accents stay quiet", () => {
+  // Mostly white paper with a coral umbrella band across the top.
+  const paperCover = cover((_, y) => (y < .26 ? [.65, .16, 20] : WHITE));
+  const dayScheme = paperCover.scheme(false);
+  assert.ok((dayScheme.paper ?? 0) > .3, `paper share ${dayScheme.paper}`);
+  const dayRays = paperCover.glow(false);
+  // Bottom white-paper cells must emit zero chalk-white fog in daylight.
+  assert.ok(dayRays[63]!.strength < .02, `white cell strength ${dayRays[63]!.strength}`);
+  // A small opposite-hue orange patch on a blue cover does not emit orange light.
+  const blueWithOrange = cover((x, y) => (x > .75 && y > .75 ? [.7, .17, 55] : BLUE));
+  const corner = blueWithOrange.glow(false)[63]!;
+  assert.ok(corner.strength < .22, `clashing corner strength ${corner.strength}`);
+});
