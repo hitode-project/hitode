@@ -2,6 +2,10 @@
 //! record of single-version Tier-1 placements for entries seen to unmap. The store
 //! still unlinks them on every invalidation. Its code, helpers and fault
 //! records live until the next cache clear, including while unlinked.
+//!
+//! CLOCK gives new entries, successful saves and validated reloads a
+//! second chance. A batch of unmaps can sweep the ring at most once so
+//! a large library cannot evict its own entries in the same pass.
 
 use super::{
     Bridge, Checks, FxHashMap, Memory, Native, Unit, WRITE, accessible,
@@ -12,7 +16,17 @@ use crate::translate::front::decode::{Fetcher, Op};
 pub(super) const LIMIT: usize = 1024;
 
 #[derive(Default)]
-pub(super) struct Reloads(FxHashMap<u32, Option<Placement>>);
+pub(super) struct Reloads {
+    slots: FxHashMap<u32, Slot>,
+    ring: Vec<u32>,
+    hand: usize,
+    remaining: usize,
+}
+
+struct Slot {
+    recent: bool,
+    saved: Option<Placement>,
+}
 
 struct Placement {
     entry: Tier1Unit,
@@ -25,21 +39,58 @@ struct Placement {
 
 impl Reloads {
     pub(super) fn clear(&mut self) {
-        self.0.clear();
+        self.slots.clear();
+        self.ring.clear();
+        self.hand = 0;
+        self.remaining = 0;
+    }
+
+    pub(super) fn begin_batch(&mut self) {
+        self.remaining = LIMIT;
+    }
+
+    fn cold_slot(&mut self) -> Option<usize> {
+        // Bound work for a single miss even if every entry is hot.
+        for _ in 0..self.remaining.min(8) {
+            self.remaining -= 1;
+            let index = self.hand;
+            self.hand = (index + 1) % LIMIT;
+            let slot = self.slots.get_mut(&self.ring[index]).unwrap();
+            if !std::mem::take(&mut slot.recent) {
+                return Some(index);
+            }
+        }
+        None
+    }
+
+    fn admit(&mut self, eip: u32) {
+        if self.ring.len() < LIMIT {
+            self.ring.push(eip);
+        } else if let Some(index) = self.cold_slot() {
+            self.slots.remove(&self.ring[index]);
+            self.ring[index] = eip;
+        } else {
+            return;
+        }
+        self.slots.insert(
+            eip,
+            Slot {
+                recent: true,
+                saved: None,
+            },
+        );
     }
 
     pub(super) fn unmapped(&mut self, eip: u32, entry: Tier1Unit, chain: Option<Tier1Chain>) {
-        if self.0.len() >= LIMIT && !self.0.contains_key(&eip) {
-            // Keep the working set even when a single unmap exceeds the cap.
-            return;
-        }
-        let slot = self.0.entry(eip).or_default();
-        if let Some(saved) = slot {
+        let Some(slot) = self.slots.get_mut(&eip) else {
+            return self.admit(eip);
+        };
+        if let Some(saved) = &mut slot.saved {
             // Never revive a replaced head or a patched version chain.
             if entry.unit != saved.entry.unit
                 || chain.as_ref().is_some_and(|c| c.versions.len() != 1)
             {
-                *slot = None;
+                slot.saved = None;
                 return;
             }
             saved.detached = true;
@@ -67,7 +118,7 @@ impl Native {
         entry: Tier1Unit,
         work: &super::compile::Workspace,
     ) {
-        let Some(slot) = self.code.reload.0.get_mut(&eip) else {
+        let Some(slot) = self.code.reload.slots.get_mut(&eip) else {
             return;
         };
         // stop_counting patches the source of a backedge, which can be
@@ -99,7 +150,8 @@ impl Native {
             };
             bytes.extend_from_slice(slice);
         }
-        *slot = Some(Placement {
+        slot.recent = true;
+        slot.saved = Some(Placement {
             entry,
             detached: false,
             chain: None,
@@ -114,8 +166,7 @@ impl Native {
     }
 
     pub(super) fn reload_unit(&mut self, memory: &mut Memory, eip: u32) -> Option<Tier1Unit> {
-        let slot = self.code.reload.0.get_mut(&eip)?;
-        let mut saved = slot.take()?;
+        let mut saved = self.code.reload.slots.get_mut(&eip)?.saved.take()?;
         if !saved.detached
             || self.checks != Checks::Adaptive
             || self.plans.baseline_only
@@ -151,7 +202,9 @@ impl Native {
         saved.detached = false;
         self.code.set_tier1(eip, entry, false, saved.chain.take());
         self.code.repoint_resident_fallback(eip, entry.unit);
-        self.code.reload.0.insert(eip, Some(saved));
+        let slot = self.code.reload.slots.get_mut(&eip).unwrap();
+        slot.recent = true;
+        slot.saved = Some(saved);
         if self.code.uses_permissions {
             self.classify(memory);
         }

@@ -855,6 +855,7 @@ impl Native {
         }
         let _w = crate::cache::write_batch();
         let mut dropped = false;
+        self.code.reload.begin_batch();
         for page in dirty_pages.into_keys() {
             self.decodes.invalidate(page);
             let mask = dirty_lines.get(&page).copied().unwrap_or(u64::MAX);
