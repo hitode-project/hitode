@@ -876,7 +876,6 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 **Rule**: Listed Wine conformance tests that pass on standard Wine MUST pass here with no failures. Each runs as its own program without arguments.
 **Verification**: Test
 
-
 ## Native video
 
 ### WINE-MEDIA-8 Native DirectShow graphs
