@@ -1642,6 +1642,7 @@ fn strip_frame_is_published_once_with_all_damage_at_the_writer_boundary() {
     let mut out = Snapshot::default();
     rx.current().snapshot(&mut out).unwrap();
     let copied = s.stats.copied_bytes;
+    let pending = s.flush_pending();
     for y in 0..3 {
         let strip = Rect {
             x: 0,
@@ -1658,7 +1659,9 @@ fn strip_frame_is_published_once_with_all_damage_at_the_writer_boundary() {
     assert_eq!(s.stats.copied_bytes, copied);
     assert!(!s.flush_context(8, &m, FlushReason::Wait).unwrap());
     assert!(!s.flush_context(8, &m, FlushReason::Message).unwrap());
+    assert!(pending.load(std::sync::atomic::Ordering::Relaxed));
     assert!(s.flush_context(7, &m, FlushReason::Message).unwrap());
+    assert!(!pending.load(std::sync::atomic::Ordering::Relaxed));
     assert!(rx.update());
     assert_eq!(s.stats.presentations, 2);
     // The three strips, in 8-pixel cells: the whole surface.

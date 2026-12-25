@@ -9,7 +9,7 @@ use adv_cpu_core::CpuState;
 use super::ir::*;
 use super::recovery::{IrRecord, Location, Recipe, X87};
 use crate::translate::front::Unit;
-use crate::translate::front::decode::{self, Cc, EBP, ESP, Mem, Part, Src};
+use crate::translate::front::decode::{self, Cc, EBP, ESI, ESP, Mem, Part, Src};
 use crate::translate::front::trace::{Edge, Mode, Next};
 use crate::translate::opt::computation::Proof;
 
@@ -375,6 +375,18 @@ fn assume(unit: &Unit, at: &CpuState, pending_wait: bool) -> Result<(CpuState, A
         return Err(Reject::Mode(i));
     }
     let floating = floating.is_some();
+    // The form neither sets nor tests DF: `cld` and string loads assume it
+    // clear, and exits restore the entry's.
+    let string = insts.iter().position(|i| match i.op {
+        decode::Op::Direction(set) => !set,
+        decode::Op::Strings(s) => s.load().is_some(),
+        _ => false,
+    });
+    if let Some(i) = string
+        && at.eflags & crate::facts::DIRECTION != 0
+    {
+        return Err(Reject::Mode(i));
+    }
     // Precision exceptions are sticky and the form's arithmetic may raise
     // them, so a form that computes assumes they are already raised.
     let mut forced = at.clone();
@@ -392,6 +404,7 @@ fn assume(unit: &Unit, at: &CpuState, pending_wait: bool) -> Result<(CpuState, A
             .then_some((forced.regs[ESP as usize] & 15) as u8),
         ebp: None,
         denormal: forced.x87.status & 2 != 0,
+        forward: string.is_some(),
         x87,
         mmx,
         // Never specialize on IE/DE/ZE/OE/UE (0x1f); floating SSE forms require

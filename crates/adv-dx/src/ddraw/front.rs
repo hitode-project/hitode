@@ -398,6 +398,9 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         )
     };
     moves.end(env, State::screen_window(env.ext));
+    if std::mem::take(&mut env.ext.get_mut::<State>().draw.showed) {
+        env.sys.submitted_frame();
+    }
     if let Some(surface) = release_front {
         (provider.released)(env.ext, surface);
     }

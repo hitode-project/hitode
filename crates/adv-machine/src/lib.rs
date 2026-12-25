@@ -182,6 +182,9 @@ pub struct Sys {
     pub process_prepare: Option<ProcessPrepare>,
     /// Personality work before a context parks on an Outcome::Block.
     pub context_wait: Option<fn(&mut Env<'_>) -> Option<Outcome>>,
+    /// The program is known to draw frames without pause and to poll for
+    /// messages between them (PROC-CLOCK-8).
+    pub paces_frames: bool,
     /// Personality work each time a context is about to run guest code, at
     /// most once per scheduling quantum (for example, guest-visible clocks).
     pub context_run: Option<fn(&mut Env<'_>)>,
@@ -2670,6 +2673,7 @@ impl<B: Backend> Machine<B> {
             process_return: None,
             process_prepare: None,
             context_wait: None,
+            paces_frames: false,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,
@@ -2840,6 +2844,7 @@ impl<B: Backend> Machine<B> {
         self.sys.stats.enabled = parent.sys.stats.enabled;
         self.sys.stats.services_enabled = parent.sys.stats.services_enabled;
         self.sys.call_limit = parent.sys.call_limit;
+        self.sys.paces_frames = parent.sys.paces_frames;
         self.sys.trace = parent.sys.trace.clone();
         self.sys.set_frame_pacer(
             parent.sys.frame_pacer.clone(),
@@ -3287,6 +3292,16 @@ impl<B: Backend> Machine<B> {
                     self.sys.contexts[id].progress.new_work();
                 }
             }
+            // Between frames the paced engine only polls its queue. Keep
+            // the contexts ready so a delivery can interrupt this wait.
+            let paced_peeks = self.sys.paces_frames
+                && self.sys.poll_wake.is_some()
+                && self
+                    .sys
+                    .active_contexts()
+                    .filter(|c| c.is_ready())
+                    .all(|c| c.poll_peek_depth != 0 && !c.spin.yielded_frame)
+                && !self.sys.frame_pacer_input_held();
             // Real time: polling contexts would spin the host. Hand control back so the host
             // can wait until what they observed can change (PROC-CLOCK-6).
             // Requested skipping retains the full proof: bounded iteration work
@@ -3294,7 +3309,7 @@ impl<B: Backend> Machine<B> {
             if !self.sys.clock.is_virtual()
                 && self.sys.only_polling()
                 && (self.sys.polling_settled()
-                    || (self.sys.quiet_polling()
+                    || ((paced_peeks || self.sys.quiet_polling())
                         && !self
                             .time_skip_source
                             .as_ref()
@@ -3312,10 +3327,14 @@ impl<B: Backend> Machine<B> {
                 // Timeless polls see nothing new before a delivery, which
                 // wakes the host, or a deadline. Others end on the tick that
                 // timed waits expire on, so both share a wake.
-                let soon = (!self.sys.polling_timeless()).then(|| {
-                    let soon = sched::next_tick(self.sys.clock.now_us() + 1);
-                    self.sys.frame_spin_round(soon).unwrap_or(soon)
-                });
+                let soon = if paced_peeks && let Some(at) = self.sys.next_vsync() {
+                    Some(at)
+                } else if self.sys.polling_timeless() {
+                    None
+                } else {
+                    let tick = sched::next_tick(self.sys.clock.now_us() + 1);
+                    Some(self.sys.frame_spin_round(tick).unwrap_or(tick))
+                };
                 let t = match (self.sys.next_deadline(), soon) {
                     (Some(d), Some(s)) => Some(d.min(s)),
                     (d, s) => d.or(s),

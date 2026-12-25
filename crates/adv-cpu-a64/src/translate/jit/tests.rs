@@ -2817,6 +2817,7 @@ pub(in crate::translate) mod opt_back {
                 top: 0,
                 tags: cpu.x87.tag,
                 esp_low: None,
+                forward: false,
                 ebp: None,
                 denormal: false,
                 x87: false,

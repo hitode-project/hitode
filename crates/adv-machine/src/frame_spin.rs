@@ -27,6 +27,11 @@ pub struct FrameSpin {
     rounds: u32,
     /// Run time since its last polling round.
     ran_us: u64,
+    /// The first vsync after its last submitted frame, until a yield takes it
+    /// (PROC-CLOCK-8).
+    submitted: Option<u64>,
+    /// The last yield took a frame, even if its refresh had passed.
+    pub(crate) yielded_frame: bool,
 }
 
 impl FrameSpin {
@@ -38,12 +43,40 @@ impl FrameSpin {
 }
 
 impl Sys {
+    /// The next vsync on the guest clock.
+    pub(crate) fn next_vsync(&self) -> Option<u64> {
+        let until = self.frame_pacer.as_ref()?.until_vsync()?;
+        Some(self.clock.now_us() + until.as_micros() as u64)
+    }
+
+    /// The current context submitted a frame, whether or not it changed the
+    /// picture.
+    pub fn submitted_frame(&mut self) {
+        if self.paces_frames {
+            let vsync = self.next_vsync();
+            self.contexts[self.current as usize].spin.submitted = vsync;
+        }
+    }
+
+    /// The vsync a yield of the current context waits for (PROC-CLOCK-8). Any
+    /// yield takes the frame, so later ones are ordinary.
+    pub fn take_submitted_vsync(&mut self) -> Option<u64> {
+        if !self.paces_frames {
+            return None;
+        }
+        let spin = &mut self.contexts[self.current as usize].spin;
+        // A late frame must not wait another refresh as an idle peek.
+        spin.yielded_frame = spin.submitted.is_some();
+        let vsync = spin.submitted.take()?;
+        let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
+        (!held && vsync > self.clock.now_us()).then_some(vsync)
+    }
+
     /// The current context completed a frame.
     pub(crate) fn frame_spin_frame(&mut self) {
-        let Some(until) = self.frame_pacer.as_ref().and_then(|p| p.until_vsync()) else {
+        let Some(until) = self.next_vsync() else {
             return;
         };
-        let until = self.clock.now_us() + until.as_micros() as u64;
         if let Some(c) = self.contexts.get_mut(self.current as usize) {
             (c.spin.until, c.spin.rounds) = (Some(until), 0);
         }

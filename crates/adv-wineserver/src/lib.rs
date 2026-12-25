@@ -150,6 +150,7 @@ unsafe extern "C" {
         b: u32,
         c: u32,
         d: u32,
+        now: i64,
         out: *mut u32,
     ) -> c_int;
     fn hitode_server_close_handle(tid: u32, handle: u32) -> u32;
@@ -219,7 +220,9 @@ pub unsafe fn keyboard_state(tid: u32, state: *mut u8) -> bool {
 }
 
 /// Snapshot or update an existing USER service state without a request.
-pub fn user_service(tid: u32, op: u32, args: [u32; 4]) -> Option<[u32; 4]> {
+/// With a monotonic time in 100 ns ticks, exclude future timers. Without
+/// one, leave matching timers to the server.
+pub fn user_service(tid: u32, op: u32, args: [u32; 4], now: Option<u64>) -> Option<[u32; 4]> {
     let mut out = [0; 4];
     // SAFETY: the execution owner serializes the server, with a complete output.
     let complete = unsafe {
@@ -230,6 +233,7 @@ pub fn user_service(tid: u32, op: u32, args: [u32; 4]) -> Option<[u32; 4]> {
             args[1],
             args[2],
             args[3],
+            now.map_or(-1, |ticks| ticks as i64),
             out.as_mut_ptr(),
         )
     };

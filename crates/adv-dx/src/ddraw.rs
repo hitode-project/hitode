@@ -240,6 +240,8 @@ enum Loss {
 pub struct DirectDraw {
     pub(super) context: u32,
     submitted: Option<u32>,
+    /// This call showed a frame, even one that changed nothing (PROC-CLOCK-8).
+    showed: bool,
     /// Text records' surface moves for the call in progress (WINE-UNIX-8).
     pub(crate) text: crate::text::SurfaceMoves,
     com: Option<CommonCom>,
@@ -315,6 +317,7 @@ impl DirectDraw {
         Self {
             context: 0,
             submitted: None,
+            showed: false,
             text: Default::default(),
             com: None,
             pending_guest: Vec::new(),
@@ -441,6 +444,7 @@ impl DirectDraw {
 
     /// Note for text records that the screen shows `damage` of surface `sid`.
     fn note_present<P: Presenter>(&mut self, surfaces: &Surfaces<P>, sid: u32, damage: Rect) {
+        self.showed = true;
         let rect = damage.clipped(surfaces[sid].rect());
         if self.text.on() && !rect.empty() {
             self.text

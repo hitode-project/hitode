@@ -50,7 +50,7 @@ impl Resolver for Platform {
                     .is_some_and(|&(name, _)| name == "NtTestAlert")
                 {
                     let marker = env.cpu.read_u32(env.ctx().teb + 0x34).unwrap();
-                    if (0x5a17e80..0x5a17e94).contains(&marker) {
+                    if (0x5a17e80..0x5a17e96).contains(&marker) {
                         let calls = env.sys.host_calls;
                         let traced = env.sys.trace.enabled();
                         let audit = env.ext.get_or_default::<Audits>();
@@ -126,7 +126,7 @@ fn worker(reference: bool) {
         "{result:?}: {output}"
     );
     assert!(output.contains("CHECK user:"));
-    assert_eq!(done, 1023);
+    assert_eq!(done, (1 << 11) - 1);
 }
 #[test]
 #[ignore = "isolated native worker"]

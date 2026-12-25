@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod blt;
 pub use blt::{Blt, BltError, BltFailure, BltKey, BltRules, BltSurface, MemoryClass};
@@ -1425,8 +1426,8 @@ pub struct Surfaces<P: Presenter> {
     surfaces: BTreeMap<u32, Entry>,
     damage_history: DamageHistory,
     software_source: Option<u32>,
-    /// Damaged and total pixels of the last software publication.
     software_pending: Option<SoftwareFrame>,
+    flush_pending: Arc<AtomicBool>,
 
     primary: Option<u32>,
     deferred_presentation: bool,
@@ -1509,6 +1510,7 @@ impl<P: Presenter> Surfaces<P> {
             damage_history: DamageHistory::default(),
             software_source: None,
             software_pending: None,
+            flush_pending: Arc::default(),
 
             primary: None,
             deferred_presentation: false,
@@ -1667,7 +1669,7 @@ impl<P: Presenter> Surfaces<P> {
             .as_ref()
             .is_some_and(|p| p.source == id)
         {
-            self.software_pending = None;
+            self.take_software_frame();
         }
         #[cfg(feature = "gpu")]
         if self.native_source == Some(id) {
@@ -2305,11 +2307,14 @@ impl<P: Presenter> Surfaces<P> {
             {
                 self.flush(m, FlushReason::Immediate)?;
             }
-            let pending = self.software_pending.get_or_insert_with(|| SoftwareFrame {
-                source: id,
-                writer: context,
-                started: std::time::Instant::now(),
-                damage: Region::empty((full.w, full.h)),
+            let pending = self.software_pending.get_or_insert_with(|| {
+                self.flush_pending.store(true, Ordering::Relaxed);
+                SoftwareFrame {
+                    source: id,
+                    writer: context,
+                    started: std::time::Instant::now(),
+                    damage: Region::empty((full.w, full.h)),
+                }
             });
             pending.writer = context;
             if !damage.empty() {
@@ -2322,6 +2327,15 @@ impl<P: Presenter> Surfaces<P> {
             self.flush(m, FlushReason::Timeout)?;
         }
         Ok(())
+    }
+    /// Shared with message services that must leave a writer's flush to its owner.
+    pub fn flush_pending(&self) -> Arc<AtomicBool> {
+        self.flush_pending.clone()
+    }
+    fn take_software_frame(&mut self) -> Option<SoftwareFrame> {
+        let frame = self.software_pending.take()?;
+        self.flush_pending.store(false, Ordering::Relaxed);
+        Some(frame)
     }
     fn software_expired(&self) -> bool {
         self.software_pending
@@ -2348,7 +2362,7 @@ impl<P: Presenter> Surfaces<P> {
         }
     }
     pub fn flush(&mut self, m: &dyn SurfaceMemory, reason: FlushReason) -> Result<bool, String> {
-        let Some(pending) = self.software_pending.take() else {
+        let Some(pending) = self.take_software_frame() else {
             return Ok(false);
         };
         let before = self.stats.published_frames;
@@ -2730,7 +2744,7 @@ impl<P: Presenter> Surfaces<P> {
             .present(image, damage, serial, video, windows)
             .map_err(|error| error.to_string())?;
         // A later native Present supersedes software work still waiting to publish.
-        self.software_pending = None;
+        self.take_software_frame();
         self.software_source = None;
         self.native_source = Some(id);
         self.video_base = None;
@@ -2895,7 +2909,7 @@ impl<P: Presenter> Surfaces<P> {
             })?;
         // Only a repeated base supersedes pending software work for the base.
         if self.native_source == Some(id) {
-            self.software_pending = None;
+            self.take_software_frame();
         }
         self.stats.presentations = serial;
         Ok(serial)

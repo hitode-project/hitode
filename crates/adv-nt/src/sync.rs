@@ -136,8 +136,18 @@ pub fn release_mutant(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 
 /// NtYieldExecution(): another thread runs if one is ready.
 pub fn yield_execution(env: &mut Env<'_>, _: &[u32]) -> Outcome {
+    Outcome::block_then_return(yielded(env), status::SUCCESS)
+}
+
+/// The wait of a thread that yields: none of its own unless it submitted a
+/// frame the session paces (PROC-CLOCK-8).
+fn yielded(env: &mut Env<'_>) -> Wait {
+    if let Some(until) = env.sys.take_submitted_vsync() {
+        env.sys.keep_exact_deadline();
+        return Wait::Until(until);
+    }
     env.sys.poll_observation(adv_machine::Observation::Yield);
-    Outcome::block_then_return(Wait::Yield, status::SUCCESS)
+    Wait::Yield
 }
 
 /// NtSetEvent(handle, *previous_state)
@@ -342,8 +352,7 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let wait = if deadline > env.sys.clock.now_us() {
         Wait::Until(deadline)
     } else {
-        env.sys.poll_observation(adv_machine::Observation::Yield);
-        Wait::Yield
+        yielded(env)
     };
     Outcome::block_then_return(wait, status::SUCCESS)
 }

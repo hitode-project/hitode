@@ -8,6 +8,9 @@ static HWND window;
 static HANDLE events[3], read_event;
 static volatile DWORD polls;
 static unsigned seen;
+static BOOL finished;
+static unsigned ticks;
+static volatile DWORD memory[4096];
 
 static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -20,9 +23,11 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         EndPaint(hwnd, &paint);
         return 0;
     }
+    if (message == WM_TIMER && wparam == 2) ++ticks;
     if (message == WM_KEYDOWN) source = 1;
     if (message == WM_APP) source = (unsigned)wparam;
     if (message == WM_APP + 1) SendMessageW(hwnd, WM_APP, 6, 0);
+    if (message == WM_APP + 2) finished = TRUE;
     if (source && source <= 6)
     {
         seen |= 1u << (source - 1);
@@ -97,6 +102,28 @@ int main(void)
     fflush(stdout);
     while (seen != 63) peek();
     if (WaitForSingleObject(worker, 1000) || WaitForSingleObject(io, 1000)) return 9;
+    if (!SetTimer(window, 1, 600000, NULL)) return 10;
+    /* A pending timer must not add a wait to each step. */
+    for (unsigned heavy = 0; heavy < 2; ++heavy)
+    {
+        start = timeGetTime();
+        for (unsigned step = 0; step < 500; ++step)
+        {
+            for (unsigned i = 0; i < (heavy ? 8192 : 512); ++i) memory[i & 4095] = memory[i & 4095] * 1664525 + step;
+            if (heavy) GetTickCount();
+            peek();
+        }
+        printf("steps=%lu\n", timeGetTime() - start);
+    }
+    printf("timed=1\n");
+    fflush(stdout);
+    start = timeGetTime();
+    if (!SetTimer(window, 2, 20, NULL)) return 11;
+    while (ticks < 10) peek();
+    printf("fired=%lu\n", timeGetTime() - start);
+    KillTimer(window, 2);
+    fflush(stdout);
+    while (!finished) peek();
     DestroyWindow(window);
     return data != 'x';
 }

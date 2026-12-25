@@ -149,6 +149,18 @@ Clock reads are clock system calls and services, RDTSC, and loads from the const
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
 **Verification**: Test
 
+### PROC-CLOCK-8 Unpaced musica frames
+
+**Rule**: In musica sessions, the first yield after a DirectDraw frame MUST wait for its next refresh, even when pixels match.
+It MUST NOT wait for a missed refresh, without a display clock, or with input held.
+Between frames, when all ready contexts yield in empty peeks, the session MAY rest until refresh or earlier delivery.
+**Verification**: Test
+
+The engine has `scr.paz` and `sys.paz` beside its program. Child processes inherit the choice.
+The submitting thread yields through `NtYieldExecution` or a zero delay.
+Between frames the peek wait keeps contexts ready and respects earlier deadlines and wakeups.
+Held input disables pacing. Time skipping retains the full repeated-interval requirement.
+
 ## Isolation
 
 ### PROC-ISO-1 Separate processes

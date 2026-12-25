@@ -231,6 +231,19 @@ impl Clock {
         Self::read(state, epoch_us) * 10
     }
 
+    /// Sample the server's monotonic time in 100 ns ticks without advancing
+    /// the guest clock. Virtual time advances on NT entry, so keep that path.
+    /// # Safety
+    /// `state` must come from the live execution owner's `body_pointer`.
+    pub unsafe fn body_time(state: *const std::ffi::c_void, epoch_us: u64) -> Option<u64> {
+        // SAFETY: the owner retains this shared allocation for the run.
+        let state = unsafe { &*state.cast::<ClockState>() };
+        match state.mode.get() {
+            ClockMode::Real { .. } => Some(Self::sample(state, epoch_us).0 * 10),
+            ClockMode::Virtual(_) => None,
+        }
+    }
+
     pub fn is_virtual(&self) -> bool {
         matches!(self.state.mode.get(), ClockMode::Virtual(_))
     }

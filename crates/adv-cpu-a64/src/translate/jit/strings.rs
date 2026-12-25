@@ -26,7 +26,7 @@
 //! SCAS and CMPS run one element, then skip those that do not end them the
 //! same way (A64-TR-11).
 
-use crate::translate::front::decode::{Alu, Op, Src};
+use crate::translate::front::decode::{Alu, ESI, Op, Src};
 use crate::translate::front::forms::{Rep, StringKind as Kind, Strings};
 #[cfg(test)]
 use crate::translate::front::plans::strings as plan;
@@ -57,7 +57,6 @@ const SMALL: u32 = 16;
 
 const EAX: u8 = 0;
 const ECX: u8 = 1;
-const ESI: u8 = 6;
 const EDI: u8 = 7;
 
 impl Translator<'_> {

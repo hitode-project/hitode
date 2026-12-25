@@ -947,6 +947,10 @@ impl Session {
         machine.ext.insert(milestones.clone());
         machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones.clone());
         prepare(&mut machine)?;
+        machine.sys.paces_frames = prepared
+            .host_image
+            .as_deref()
+            .is_some_and(super::musica::runs);
         let hotpatch = hotpatch::load(&prefix, prepared.host_image.as_deref());
         machine.ext.insert(hotpatch.clone());
         // A program's output replaces the game's; its input reads what it is
