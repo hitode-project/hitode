@@ -11,6 +11,22 @@ test("a dominant color wins over small accents and neutral backgrounds", () => {
   assert.equal(dominantHue(pixels), 260);
 });
 
+test("close-up skin and brown hair do not override clothing and scene hues", () => {
+  const side = 24;
+  const pixels = new Uint8ClampedArray(side * side * 4);
+  for (let y = 0; y < side; y++) {
+    for (let x = 0; x < side; x++) {
+      // Center 65% warm peach skin + brown hair, smaller sailor-blue scarf band below.
+      const isScarf = y >= 15 && y <= 20 && x >= 6 && x <= 17;
+      const isHair = y < 8 && x >= 4 && x <= 19;
+      const rgb = isScarf ? [58, 122, 178] : isHair ? [96, 66, 56] : [244, 204, 178];
+      pixels.set([...rgb, 255], (y * side + x) * 4);
+    }
+  }
+  const hue = dominantHue(pixels)!;
+  assert.ok(hue >= 220 && hue <= 265, `expected sailor blue, got ${hue}`);
+});
+
 test("immersive colors follow the cover's light side and distinguish gray from color", () => {
   const pixels = new Uint8ClampedArray(24 * 24 * 4);
   for (let i = 0; i < pixels.length; i += 4) pixels[i + 3] = 255;

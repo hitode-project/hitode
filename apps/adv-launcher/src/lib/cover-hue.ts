@@ -1,17 +1,27 @@
 import { beamPalette, type BeamPalette } from "./beam-palette.ts";
-import type { Scheme } from "./cover-scheme.ts";
-import { clamp, pixelLab, reachable, type Lab } from "./oklab.ts";
+import { isSkinTone, redHair, type Scheme } from "./cover-scheme.ts";
+import { clamp, pixelLab, reachable, sideOf, type Lab } from "./oklab.ts";
 import { ambientPixels, slantPixels } from "./scene-field.ts";
 
-/** A small OKLab hue histogram, weighted toward colorful, opaque pixels. */
+/** A small OKLab hue histogram, weighted toward colorful non-skin pixels. */
 export function dominantHue(pixels: Uint8ClampedArray): number | undefined {
   const bins = Array<number>(36).fill(0);
-  for (let i = 0; i < pixels.length; i += 4) {
+  const count = pixels.length >>> 2;
+  const side = count >= 64 ? sideOf(pixels) : 0;
+  for (let p = 0; p < count; p++) {
+    const i = p * 4;
     const alpha = pixels[i + 3]!;
     if (!alpha) continue;
-    const { x, y } = pixelLab(pixels, i);
+    const { lightness: l, x, y } = pixelLab(pixels, i);
     const chroma = Math.hypot(x, y);
-    if (chroma >= .035) bins[hueBin(x, y)]! += chroma * alpha;
+    if (chroma < .035 || l < .14) continue;
+    const hue = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+    const tone = isSkinTone(hue, chroma) ? .14 : redHair(l, chroma, hue, .18);
+    const dark = chroma < .08 ? clamp((l - .14) / .14) : 1;
+    const rim = side
+      ? .65 + .55 * (Math.max(Math.abs(p % side + .5 - side / 2), Math.abs(Math.floor(p / side) + .5 - side / 2)) / (side / 2))
+      : 1;
+    bins[hueBin(x, y)]! += Math.min(chroma, .16) * alpha * tone * dark * rim;
   }
   const scores = pooled(bins);
   const peak = Math.max(...scores);

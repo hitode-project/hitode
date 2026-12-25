@@ -129,7 +129,7 @@
       </button>
     </section>
 
-    {#if phone}{@render playback()}{/if}
+    {@render playback()}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
@@ -170,11 +170,8 @@
         </div>
       </section>
     {/if}
-
-    {#if !phone}{@render aboutEntry()}{/if}
   </div>
   <div class="stack">
-    {#if !phone}{@render playback()}{/if}
     {#if !libraryOnly}
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档")}</h2>
@@ -257,8 +254,9 @@
         </div>
       {/if}
     </section>
+
+    {@render aboutEntry()}
   </div>
-  {#if phone}{@render aboutEntry()}{/if}
 </SectionPage>
 
 <style>

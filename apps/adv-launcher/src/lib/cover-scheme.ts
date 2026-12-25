@@ -74,7 +74,8 @@ export interface CoverColors {
 
 const PARTS = 8;
 /** Skin and hair are on every cover and say nothing about this one; sunlit gold above ~70deg is kept. */
-const skin = ({ h, c }: Shade) => h > 25 && h < 74 && c < (h > 64 ? .085 : .115);
+export const isSkinTone = (h: number, c: number) => h > 22 && h < 74 && c < (h > 64 ? .085 : .115);
+const skin = ({ h, c }: Shade) => isSkinTone(h, c);
 /** Brown hair with a touch of red is as dull as skin, only its hue is that of pink. It is dark, blossoms are light. */
 export const redHair = (l: number, chroma: number, hue: number, least: number) =>
   hue > 335 || hue <= 25 ? mix(least, 1, Math.max(clamp((chroma - .06) / .04), clamp((l - .6) / .12))) : 1;
@@ -136,9 +137,18 @@ export function readColors(pixels: Uint8ClampedArray, cover: { hue: number; gray
     rest = rest.filter((p) => Math.abs(turnTo(h, p.h)) > 34);
   }
   if (found.length) {
-    // The swatch of the main color comes first, but a small patch does not take the place of one with three times its share.
+    // The swatch of the main color comes first, but a small or narrow shadow patch does not displace a wide primary swatch.
     const away = found.map((tone) => Math.abs(turnTo(cover.hue, tone.h))), first = away.indexOf(Math.min(...away));
-    if (found[first]!.share * 3 >= found[0]!.share) found.unshift(...found.splice(first, 1));
+    const wideEnough = (tone: Shade) => {
+      const own = within(all, tone.h, 26);
+      const counts = Array<number>(PARTS * PARTS).fill(0);
+      for (const p of own) counts[p.part]!++;
+      const minCell = Math.floor(count / (PARTS * PARTS) * 5 / 36);
+      return own.length > count * .045 && counts.filter((v) => v > minCell).length > 5;
+    };
+    if (first > 0 && found[first]!.share * 3 >= found[0]!.share && (!wideEnough(found[0]!) || wideEnough(found[first]!))) {
+      found.unshift(...found.splice(first, 1));
+    }
     if (skin(found[0]!)) found[0]!.h = cover.hue;
   }
   const spread = (points: Point[]) => {
@@ -184,7 +194,7 @@ export function coverScheme(colors: CoverColors, night: boolean): Scheme {
   const away = (tone: Shade) => Math.abs(turnTo(base.h, tone.h));
   // A scarf or a ribbon is not a second color of the cover. The farther it is from the main color, the more of
   // the cover it has to fill before the page turns to it.
-  const second = swatches.filter((tone) => tone !== base && tone.wide && tone.area >= .08 + .0008 * Math.max(0, away(tone) - 40)
+  const second = swatches.filter((tone) => tone !== base && !skin(tone) && tone.wide && tone.area >= .08 + .0008 * Math.max(0, away(tone) - 40)
     && away(tone) >= 25 && away(tone) <= 105 && (!night || tone.h <= 45 || tone.h >= 150) && !(tone.h > 75 && tone.h < 135))
     .sort((a, b) => b.share - a.share)[0];
   const shade = (tone: Shade): Shade =>

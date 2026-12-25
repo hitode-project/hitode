@@ -1,7 +1,7 @@
 // What Immersive takes from a cover: clean color scheme, UI accents, sunbeam
 // tint and eight-by-eight spatial light regions.
 
-import { coverScheme, readColors, redHair } from "./cover-scheme.ts";
+import { coverScheme, isSkinTone, readColors, redHair } from "./cover-scheme.ts";
 import { clamp, mix, pixelLab, reachable, sideOf, turnTo, type Lab } from "./oklab.ts";
 import type { Ray } from "./scene-field.ts";
 
@@ -30,10 +30,11 @@ function coverTones(pixels: Uint8ClampedArray): Tone[] {
     const chroma = Math.hypot(x, y);
     if (chroma < .03) continue;
     const hue = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-    // Hair and skin fill much of most covers and say little about them. Sunlit gold (>70deg) and scenes reach the edges.
-    const skin = hue > 20 && hue < 74 && chroma < (hue > 64 ? .085 : .11) ? .25 : redHair(l, chroma, hue, .25);
+    // Hair, skin, and low-chroma dark shadows fill much of most covers and say little about them.
+    const skin = isSkinTone(hue, chroma) ? .16 : redHair(l, chroma, hue, .22);
+    const dark = chroma < .08 ? clamp((l - .14) / .14) : 1;
     const edge = Math.max(Math.abs(i % side + .5 - side / 2), Math.abs(Math.floor(i / side) + .5 - side / 2)) / (side / 2);
-    const weight = Math.min(chroma, .2) * skin * (.7 + .6 * edge);
+    const weight = Math.min(chroma, .2) * skin * dark * (.7 + .6 * edge);
     points.push({ l, x, y, hue, down: (Math.floor(i / side) + .5) / side, weight });
     bins[hueBin(x, y)]! += weight;
   }
@@ -186,7 +187,12 @@ function read(pixels: Uint8ClampedArray) {
     // A pale cover shines in its own colors too, by the most vivid of them.
     const full = clamp(Math.max(...regions.map((region) => region.chroma)), .055, .1);
     const rays = regions.map(({ light, chroma, hue: own }): Ray => {
-      const skin = own > 25 && own < 90 ? clamp((chroma - full * .55) / (full * .6)) : redHair(light, chroma, own, .22);
+      const skinFloor = own > 68 ? Math.max(full * .55, .055) : Math.max(full * .55, .085);
+      const skin = own > 22 && own < 74
+        ? clamp((chroma - skinFloor) / .045)
+        : own >= 74 && own < 90
+          ? clamp((chroma - full * .5) / (full * .55))
+          : redHair(light, chroma, own, .22);
       const vivid = gray ? 0 : clamp((chroma - .024) / (full - .024)) * skin;
       // Yellow light is gold at night, and never the green of mustard.
       const at = own > 60 && own < 125 ? (night ? 60 + (own - 60) * .25 : 70 + (own - 60) * .4) : own;
