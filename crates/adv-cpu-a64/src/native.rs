@@ -2573,20 +2573,25 @@ mod tests {
         let old = first.entry;
         state.eip = OUTSIDE;
         native.compiler = compile::Compiler::background();
+        // Entering past the request would race the compiler: the new form could
+        // install midway and count misses of its own.
+        let rebuild = |native: &mut Native, memory: &mut Memory| {
+            for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+                enter(native, memory, stop, &mut state.clone());
+                if native.plans.resident(HEAD).unwrap().pending.is_some() {
+                    break;
+                }
+            }
+            native.install_optimized(true);
+        };
 
         // The entry guard goes first, then the check at the store.
-        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
-            enter(&mut native, &mut memory, stop, &mut state.clone());
-        }
-        native.install_optimized(true);
+        rebuild(&mut native, &mut memory);
         let resident = native.plans.resident(HEAD).unwrap();
         let [guard, _] = crate::translate::opt::front::slice_guards(HEAD);
         assert!(resident.refused_domains.contains(&guard));
         assert!(!native.slice_guards(HEAD)[0]);
-        for _ in 0..2 {
-            enter(&mut native, &mut memory, stop, &mut state.clone());
-        }
-        native.install_optimized(true);
+        rebuild(&mut native, &mut memory);
         let resident = native.plans.resident(HEAD).unwrap();
         let site = (HEAD + 4, ResidentCold::FrameDisjoint);
         assert_eq!(resident.cold_counts[&site], 2);
@@ -2599,10 +2604,7 @@ mod tests {
         );
         // The frame's cell is now a load that the store reaches as well.
         assert_eq!(native.slice_guards(HEAD), [false, true]);
-        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
-            enter(&mut native, &mut memory, stop, &mut state.clone());
-        }
-        native.install_optimized(true);
+        rebuild(&mut native, &mut memory);
         assert_eq!(native.slice_guards(HEAD), [false; 2]);
 
         let before = native.diagnostics.resident_entries;
