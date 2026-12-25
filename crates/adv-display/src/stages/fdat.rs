@@ -100,6 +100,52 @@ const MAX_LATENT_PX_F32: u32 = MAX_LATENT_F32 * MAX_LATENT_F32;
 const MAX_LATENT_PX_MAT_DESKTOP: u32 = 135_168;
 const MAX_LATENT_PX_MAT_COMPACT: u32 = 43_264;
 const SPLIT_N: u32 = 32;
+const MIN_MATRIX_WORKGROUP_STORAGE: u32 = 16_384;
+const DESKTOP_UP0_BUFFER_BYTES: u64 = (MAX_LATENT_PX_MAT_DESKTOP as u64) * 4 * (DIM as u64 / 2) * 4;
+
+fn matrix_shader_desc() -> ShaderDesc<'static> {
+    ShaderDesc {
+        label: "fdat_matrix",
+        identity: include!(concat!(env!("OUT_DIR"), "/fdat_matrix.identity.rs")),
+        source: Source::Precompiled {
+            spirv: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.spv.rs")),
+            metal: include_bytes!(concat!(env!("OUT_DIR"), "/fdat_matrix.msl")),
+            entries: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.entries.rs")),
+        },
+    }
+}
+
+/// Whether `caps` meets the desktop FP16 cooperative-matrix requirements for
+/// running native 4× `FDAT_M` cover upscaling without bogging down the device.
+///
+/// Mobile platforms (`ios`, `android`) and GPUs without hardware 8×8 FP16
+/// cooperative matrices stay on 2× `FDAT_M` so low-end or thermally limited
+/// devices remain responsive.
+pub fn caps_support_fast_4x(caps: &adv_gpu::Caps) -> bool {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return false;
+    }
+    let req = Features::MATRIX_F16_8X8 | Features::SHADER_F16 | Features::SUBGROUP;
+    caps.features.contains(req)
+        && caps.limits.max_workgroup_storage >= MIN_MATRIX_WORKGROUP_STORAGE
+        && caps.limits.max_buffer_size >= DESKTOP_UP0_BUFFER_BYTES
+}
+
+/// Probe the active GPU once to decide whether native 4× `FDAT_M` is fast and
+/// safe to use, verifying both device capabilities and compilation of the
+/// hardware cooperative-matrix shader before downloading a 4× checkpoint.
+pub fn supports_fast_4x() -> bool {
+    if cfg!(any(target_os = "ios", target_os = "android")) {
+        return false;
+    }
+    let Ok((device, _queue)) = Device::open(&DeviceOptions::default()) else {
+        return false;
+    };
+    if !caps_support_fast_4x(device.caps()) {
+        return false;
+    }
+    device.create_shader(matrix_shader_desc()).is_ok()
+}
 
 const PARAM_STRIDE: u64 = 256;
 const MAX_PASSES: usize = 384;
@@ -924,20 +970,13 @@ impl FdatUpscaler {
             .map_err(|e| format!("failed to open adv-gpu device for FDAT: {e}"))?;
 
         let matrix_req = Features::MATRIX_F16_8X8 | Features::SHADER_F16 | Features::SUBGROUP;
-        let want_matrix = device.caps().features.contains(matrix_req);
+        let want_matrix = device.caps().features.contains(matrix_req)
+            && device.caps().limits.max_workgroup_storage >= MIN_MATRIX_WORKGROUP_STORAGE;
 
         // Compile cooperative-matrix shader when supported; fall back cleanly to FP32
         // if a Vulkan driver lacks subgroup shuffle support alongside coop matrices.
         let (matrix, shader) = if want_matrix {
-            match device.create_shader(ShaderDesc {
-                label: "fdat_matrix",
-                identity: include!(concat!(env!("OUT_DIR"), "/fdat_matrix.identity.rs")),
-                source: Source::Precompiled {
-                    spirv: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.spv.rs")),
-                    metal: include_bytes!(concat!(env!("OUT_DIR"), "/fdat_matrix.msl")),
-                    entries: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.entries.rs")),
-                },
-            }) {
+            match device.create_shader(matrix_shader_desc()) {
                 Ok(s) => (true, s),
                 Err(_) => {
                     let s = device
@@ -1180,6 +1219,12 @@ impl FdatUpscaler {
     /// Native scale factor of the loaded checkpoint (`2` or `4`).
     pub fn scale(&self) -> u32 {
         self.off.scale
+    }
+
+    /// Whether this upscaler is running on the FP16 cooperative-matrix shader
+    /// rather than the FP32 fallback.
+    pub fn is_accelerated(&self) -> bool {
+        self.matrix
     }
 
     /// Upscale an RGB8 image (`w * h * 3` bytes) by `self.scale()` (`2×` or `4×`).
@@ -2990,5 +3035,75 @@ mod tests {
         // 801x560 2x fits in a single tile on desktop.
         let (xs, ys) = compute_adaptive_tiles(801, 560, 2, 16, 8, MAX_LATENT_PX_MAT_DESKTOP);
         assert_eq!((xs.len(), ys.len()), (1, 1));
+    }
+
+    #[test]
+    fn caps_support_fast_4x_gates_features_and_limits() {
+        let base_limits = adv_gpu::Limits {
+            max_image_2d: 16384,
+            max_image_3d: 2048,
+            max_image_layers: 2048,
+            max_color_attachments: 8,
+            max_color_bytes_per_sample: 128,
+            max_fragment_input_components: 128,
+            max_framebuffer_layers: 2048,
+            max_uniform_buffer_bytes: 65536,
+            max_viewports: 16,
+            max_buffer_size: DESKTOP_UP0_BUFFER_BYTES,
+            max_uniform_buffers: 31,
+            max_sampled_images: 128,
+            max_samplers: 32,
+            max_storage_bindings: 31,
+            max_workgroup_storage: 32_768,
+            max_workgroup_invocations: 1024,
+            uniform_offset_alignment: 16,
+            storage_offset_alignment: 16,
+            sample_counts: 0b111,
+            tile: (32, 32),
+            render_area_granularity: (1, 1),
+            push_constant_bytes: 0,
+            max_sampler_lod_bias: 0.0,
+        };
+        let full = Features::MATRIX_F16_8X8 | Features::SHADER_F16 | Features::SUBGROUP;
+
+        let ok_caps = adv_gpu::Caps::from_reported_formats(base_limits, full, vec![]);
+        assert_eq!(
+            caps_support_fast_4x(&ok_caps),
+            cfg!(not(any(target_os = "ios", target_os = "android")))
+        );
+
+        let no_matrix = adv_gpu::Caps::from_reported_formats(
+            base_limits,
+            Features::SHADER_F16 | Features::SUBGROUP,
+            vec![],
+        );
+        assert!(!caps_support_fast_4x(&no_matrix));
+
+        let no_subgroup = adv_gpu::Caps::from_reported_formats(
+            base_limits,
+            Features::MATRIX_F16_8X8 | Features::SHADER_F16,
+            vec![],
+        );
+        assert!(!caps_support_fast_4x(&no_subgroup));
+
+        let small_buf = adv_gpu::Caps::from_reported_formats(
+            adv_gpu::Limits {
+                max_buffer_size: DESKTOP_UP0_BUFFER_BYTES - 1,
+                ..base_limits
+            },
+            full,
+            vec![],
+        );
+        assert!(!caps_support_fast_4x(&small_buf));
+
+        let small_tg = adv_gpu::Caps::from_reported_formats(
+            adv_gpu::Limits {
+                max_workgroup_storage: MIN_MATRIX_WORKGROUP_STORAGE - 1,
+                ..base_limits
+            },
+            full,
+            vec![],
+        );
+        assert!(!caps_support_fast_4x(&small_tg));
     }
 }

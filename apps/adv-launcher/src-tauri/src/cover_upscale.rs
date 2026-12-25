@@ -16,9 +16,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State};
 
 pub(crate) const MODELS_DIR: &str = "models";
@@ -50,6 +50,68 @@ const MAX_INPUT_EDGE: u32 = 2560;
 const MAX_PENDING: usize = 16;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const JPEG_QUALITIES: &[u8] = &[92, 85, 78, 72];
+const FDAT_4X_UNKNOWN: u8 = 0;
+const FDAT_4X_ALLOWED: u8 = 1;
+const FDAT_4X_CAPPED_2X: u8 = 2;
+/// Demote automatic FDAT 4× to 2× when a 4× upscale exceeds this wall duration.
+const FDAT_4X_MAX_DURATION: Duration = Duration::from_secs(10);
+/// Demote automatic FDAT 4× to 2× when inference exceeds 20 µs per latent pixel
+/// (~2.0 s per 100k latent pixels, i.e. >= 9 s for a 4× 801×560 cover).
+const FDAT_MAX_MICROS_PER_LATENT_PX: u128 = 20;
+const FDAT_MIN_LATENT_PX_FOR_RATE_CHECK: u64 = 25_000;
+
+static FDAT_4X_STATE: AtomicU8 =
+    AtomicU8::new(if cfg!(any(target_os = "ios", target_os = "android")) {
+        FDAT_4X_CAPPED_2X
+    } else {
+        FDAT_4X_UNKNOWN
+    });
+
+fn fdat_4x_cached_state() -> Option<bool> {
+    match FDAT_4X_STATE.load(Ordering::Relaxed) {
+        FDAT_4X_ALLOWED => Some(true),
+        FDAT_4X_CAPPED_2X => Some(false),
+        _ => None,
+    }
+}
+
+fn fdat_4x_allowed() -> bool {
+    if let Some(known) = fdat_4x_cached_state() {
+        return known;
+    }
+    let ok = fdat::supports_fast_4x();
+    let target = if ok {
+        FDAT_4X_ALLOWED
+    } else {
+        FDAT_4X_CAPPED_2X
+    };
+    let _ = FDAT_4X_STATE.compare_exchange(
+        FDAT_4X_UNKNOWN,
+        target,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    );
+    FDAT_4X_STATE.load(Ordering::Relaxed) == FDAT_4X_ALLOWED
+}
+
+fn demote_fdat_to_2x() {
+    FDAT_4X_STATE.store(FDAT_4X_CAPPED_2X, Ordering::Relaxed);
+}
+
+pub(crate) fn fdat_run_too_slow_for_4x(w: u32, h: u32, scale: u32, elapsed: Duration) -> bool {
+    if scale >= 4 && elapsed >= FDAT_4X_MAX_DURATION {
+        return true;
+    }
+    let latent_px = if scale == 2 {
+        u64::from(w).div_ceil(2) * u64::from(h).div_ceil(2)
+    } else {
+        u64::from(w) * u64::from(h)
+    };
+    if latent_px < FDAT_MIN_LATENT_PX_FOR_RATE_CHECK {
+        return false;
+    }
+    elapsed.as_micros() > u128::from(latent_px) * FDAT_MAX_MICROS_PER_LATENT_PX
+}
 
 pub(crate) fn parse_threshold(name: Option<&str>) -> Result<Threshold, String> {
     match name.unwrap_or("1080p") {
@@ -374,15 +436,77 @@ fn cached_url(
     covers::upscaled_url_for(filter, &cache_name)
 }
 
-fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold) -> u32 {
+fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold, allow_4x: bool) -> u32 {
     match engine {
         CoverEngine::Display(_) => 2,
         CoverEngine::Fdat(_) => {
-            if fdat_prefers_4x(w, h, threshold) {
+            if allow_4x && fdat_prefers_4x(w, h, threshold) {
                 4
             } else {
                 2
             }
+        }
+    }
+}
+
+enum FdatRunError {
+    Gpu(String),
+    Model(String),
+}
+
+impl FdatRunError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Gpu(msg) | Self::Model(msg) => msg,
+        }
+    }
+}
+
+fn run_fdat_scale(
+    fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
+    app_data_dir: &Path,
+    family: FdatFamily,
+    use_4x: bool,
+    rgb: &[u8],
+    w: u32,
+    h: u32,
+) -> Result<(u32, Vec<u8>), FdatRunError> {
+    let spec = fdat_spec(family, use_4x);
+    let needs_init = fdat_runner
+        .as_ref()
+        .is_none_or(|(loaded, _)| *loaded != spec.filename);
+    if needs_init {
+        *fdat_runner = None;
+        let model_bytes = ensure_fdat_model(app_data_dir, spec).map_err(FdatRunError::Model)?;
+        let runner = FdatUpscaler::from_safetensors(&model_bytes).map_err(FdatRunError::Gpu)?;
+        if !runner.is_accelerated() {
+            demote_fdat_to_2x();
+            if use_4x {
+                return Err(FdatRunError::Gpu(
+                    "FDAT cooperative-matrix acceleration unavailable for 4x".into(),
+                ));
+            }
+        }
+        *fdat_runner = Some((spec.filename, runner));
+    }
+    let runner = &mut fdat_runner.as_mut().unwrap().1;
+    let runner_scale = runner.scale();
+    let started = Instant::now();
+    match runner.upscale_rgb8(rgb, w, h) {
+        Ok(pixels) => {
+            if fdat_run_too_slow_for_4x(w, h, runner_scale, started.elapsed()) {
+                demote_fdat_to_2x();
+                if runner_scale >= 4 {
+                    *fdat_runner = None;
+                }
+            }
+            Ok((runner_scale, pixels))
+        }
+        Err(error) => {
+            *fdat_runner = None;
+            Err(FdatRunError::Gpu(format!(
+                "FDAT cover upscaling failed: {error}"
+            )))
         }
     }
 }
@@ -411,7 +535,12 @@ fn process_one(
     if !needs_upscale(w, h, threshold) {
         return Ok(None);
     }
-    let scale = desired_scale(engine, w, h, threshold);
+    let allow_4x = if matches!(engine, CoverEngine::Fdat(_)) && fdat_prefers_4x(w, h, threshold) {
+        fdat_4x_allowed()
+    } else {
+        false
+    };
+    let scale = desired_scale(engine, w, h, threshold, allow_4x);
     if let Some(url) = cached_url(
         app_data_dir,
         original_name,
@@ -439,24 +568,23 @@ fn process_one(
             }
         }
         CoverEngine::Fdat(family) => {
-            let spec = fdat_spec(family, scale == 4);
-            let needs_init = fdat_runner
-                .as_ref()
-                .is_none_or(|(loaded, _)| *loaded != spec.filename);
-            if needs_init {
-                *fdat_runner = None;
-                let model_bytes = ensure_fdat_model(app_data_dir, spec)?;
-                let runner = FdatUpscaler::from_safetensors(&model_bytes)?;
-                *fdat_runner = Some((spec.filename, runner));
-            }
-            let runner = &mut fdat_runner.as_mut().unwrap().1;
-            let runner_scale = runner.scale();
-            match runner.upscale_rgb8(&rgb, w, h) {
-                Ok(pixels) => (runner_scale, pixels),
-                Err(error) => {
-                    *fdat_runner = None;
-                    return Err(format!("FDAT cover upscaling failed: {error}"));
+            if scale == 4 {
+                match run_fdat_scale(fdat_runner, app_data_dir, family, true, &rgb, w, h) {
+                    Ok(res) => res,
+                    Err(err) => {
+                        // Permanently fall back to 2x on GPU/memory/shader failure;
+                        // transient download failures still try a cached 2x model
+                        // without demoting GPU capability.
+                        if matches!(err, FdatRunError::Gpu(_)) {
+                            demote_fdat_to_2x();
+                        }
+                        run_fdat_scale(fdat_runner, app_data_dir, family, false, &rgb, w, h)
+                            .map_err(FdatRunError::into_message)?
+                    }
                 }
+            } else {
+                run_fdat_scale(fdat_runner, app_data_dir, family, false, &rgb, w, h)
+                    .map_err(FdatRunError::into_message)?
             }
         }
     };
@@ -654,7 +782,10 @@ pub(crate) async fn cover_upscale(
         if !needs_upscale(w, h, parsed_threshold) {
             return Ok(None);
         }
-        let scale = desired_scale(parsed_filter, w, h, parsed_threshold);
+        // Fast cache check without waking the GPU: if a cached file already meets
+        // the highest scale eligible on this device, serve it directly.
+        let fast_allow_4x = fdat_4x_cached_state() != Some(false);
+        let scale = desired_scale(parsed_filter, w, h, parsed_threshold, fast_allow_4x);
         if let Some(url) = cached_url(
             &app_data_dir,
             &original_name,
@@ -665,6 +796,13 @@ pub(crate) async fn cover_upscale(
             return Ok(Some(url));
         }
         if activity.is_busy() {
+            // While a game runs, prefer an existing 2x cache hit over doing nothing.
+            if scale > 2
+                && let Some(url) =
+                    cached_url(&app_data_dir, &original_name, filter_name, w * 2, h * 2)
+            {
+                return Ok(Some(url));
+            }
             return Ok(None);
         }
         let rx = worker().enqueue(
@@ -808,6 +946,62 @@ mod tests {
         assert!(!verify_fdat_bytes(
             b"bad",
             fdat::ILLUSTRATION_JANAI_V3_DENOISE_4X
+        ));
+    }
+
+    #[test]
+    fn fdat_low_end_falls_back_to_2x() {
+        let engine = CoverEngine::Fdat(FdatFamily::Denoise);
+        assert_eq!(desired_scale(engine, 801, 560, Threshold::P1080, true), 4);
+        assert_eq!(desired_scale(engine, 801, 560, Threshold::P1080, false), 2);
+        assert_eq!(desired_scale(engine, 411, 560, Threshold::P1080, false), 2);
+        assert_eq!(desired_scale(engine, 1368, 770, Threshold::P1080, true), 2);
+
+        // M4 (~0.46s 2x / ~1.95s 4x) and M1 (~1.0s 2x / ~4.2s 4x) stay on 4x.
+        assert!(!fdat_run_too_slow_for_4x(
+            801,
+            560,
+            2,
+            Duration::from_millis(460)
+        ));
+        assert!(!fdat_run_too_slow_for_4x(
+            801,
+            560,
+            4,
+            Duration::from_millis(1950)
+        ));
+        assert!(!fdat_run_too_slow_for_4x(
+            801,
+            560,
+            4,
+            Duration::from_millis(4200)
+        ));
+        assert!(!fdat_run_too_slow_for_4x(
+            1438,
+            810,
+            2,
+            Duration::from_millis(2600)
+        ));
+
+        // Slow GPUs (>20 us/latent px or >=10s on 4x) demote to 2x.
+        assert!(fdat_run_too_slow_for_4x(
+            801,
+            560,
+            2,
+            Duration::from_millis(3500)
+        ));
+        assert!(fdat_run_too_slow_for_4x(
+            801,
+            560,
+            4,
+            Duration::from_secs(10)
+        ));
+        // Tiny images never false-trigger on fixed launch overhead.
+        assert!(!fdat_run_too_slow_for_4x(
+            64,
+            64,
+            2,
+            Duration::from_millis(300)
         ));
     }
 }
