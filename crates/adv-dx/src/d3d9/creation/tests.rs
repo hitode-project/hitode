@@ -95,6 +95,7 @@ fn dialog_box_mode_is_inert_outside_scene_and_fullscreen_requires_a_gdi_back_buf
     assert!(env.ext.get::<super::super::State>().transfers.is_empty());
 }
 
+// spec: GFX-D3D9-4
 #[test]
 fn creation_rejects_missing_combined_and_unimplemented_policies_before_publication() {
     let mut m = super::super::tests::machine();
@@ -122,7 +123,6 @@ fn creation_rejects_missing_combined_and_unimplemented_policies_before_publicati
         (0xe2, INVALID),
         (0x32, INVALID),
         (0x92, INVALID),
-        (0x52, UNAVAILABLE),
         (0x10022, UNAVAILABLE),
         (0x80000022, UNAVAILABLE),
     ] {
@@ -147,6 +147,7 @@ fn creation_rejects_missing_combined_and_unimplemented_policies_before_publicati
     }
 }
 
+// spec: GFX-D3D9-4
 #[test]
 fn fixed_modes_reject_changes_and_mixed_normalizes_bool_without_changing_creation_flags() {
     let mut m = super::super::tests::machine();
@@ -159,7 +160,7 @@ fn fixed_modes_reject_changes_and_mixed_normalizes_bool_without_changing_creatio
     };
     let (pointer, id, _, _) = super::super::tests::setup(&mut env);
     let output = GuestPtr::<D3DDEVICE_CREATION_PARAMETERS>::new(alloc(&mut env, 16).unwrap());
-    for flags in [0x22, 0x42, 0x82, 0x26, 0x46, 0x86] {
+    for flags in [0x22, 0x42, 0x82, 0x26, 0x46, 0x86, 0x50, 0x52, 0x54, 0x56] {
         if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, id) {
             d.creation = State::new(0, 1, 0, flags).unwrap();
         }
@@ -211,7 +212,7 @@ fn successful_reset_applies_mode_and_rejected_reset_keeps_previous_mode() {
     let state = env.ext.get_mut::<super::super::State>();
     state.gpu = Some(gpu);
     state.provider.replace = |_, _, _| Ok(());
-    state.provider.mode_changed = |env, owner, parameters| {
+    state.provider.mode_changed = |env, owner, _, parameters| {
         env.ext.get_or_default::<Observed>().modes.push((
             owner,
             parameters.Windowed,

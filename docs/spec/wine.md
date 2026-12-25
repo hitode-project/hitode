@@ -572,7 +572,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A new or windowed device entering exclusive fullscreen MUST show its device window. It MUST also make its focus window foreground, active and focused, even when hidden. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -948,6 +948,7 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 **Rule**: DirectMusic software synthesis MUST run through `adv-device::midi::Synth` and the session mixer on host time. Prefixes MUST install a default General MIDI collection when absent without replacing an existing file. Structured MIDI messages, SysEx messages and volume properties MUST control synthesized PCM output.
 **Verification**: Test
 **Basis**: Wine 11.0 `dmsynth.dll`, `dmusic.dll` and `dmloader.dll`.
+The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and audio paths create effect buffers of at least 150 ms.
 
 ## Native XAudio2
 

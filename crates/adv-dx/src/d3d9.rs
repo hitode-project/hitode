@@ -118,8 +118,9 @@ pub struct SurfaceProvider {
     pub vsync: fn(&Ext) -> Option<(std::time::Duration, std::time::Duration)>,
     /// Consume the guest's own pacing for this frame, if any.
     pub guest_frame_wait: fn(&mut Env<'_>) -> bool,
-    /// Apply guest display/window state only after device creation/reset succeeds.
-    pub mode_changed: fn(&mut Env<'_>, u32, D3DPRESENT_PARAMETERS) -> Outcome,
+    /// Apply guest display/window state only after device creation/reset succeeds:
+    /// the device, its focus window and its parameters.
+    pub mode_changed: fn(&mut Env<'_>, u32, u32, D3DPRESENT_PARAMETERS) -> Outcome,
     pub device_released: fn(&mut Env<'_>, u32),
     pub completed: fn(&mut Env<'_>, u64) -> Option<Outcome>,
 }
@@ -1470,7 +1471,9 @@ fn change_mode(env: &mut Env<'_>, pointer: u32, parameters: D3DPRESENT_PARAMETER
     } else if state.fullscreen == Some(pointer) {
         state.fullscreen = None;
     }
-    (state.provider.mode_changed)(env, pointer, parameters)
+    let mode_changed = state.provider.mode_changed;
+    let focus = device(env, pointer).map_or(0, |device| device.creation.focus());
+    mode_changed(env, pointer, focus, parameters)
 }
 fn device<'a>(env: &'a Env<'_>, pointer: u32) -> Option<&'a Device> {
     match com(env).get::<Payload>(&env.sys.objects, pointer)? {

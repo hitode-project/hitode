@@ -595,6 +595,7 @@ fn leave_exclusive(ext: &mut adv_machine::Ext, device: u32) {
 fn d3d9_window_mode(
     env: &mut Env<'_>,
     device: u32,
+    focus: u32,
     parameters: adv_abi::types::D3DPRESENT_PARAMETERS,
 ) -> Outcome {
     let hwnd = parameters.hDeviceWindow;
@@ -611,15 +612,21 @@ fn d3d9_window_mode(
         let Some(window) = adv_drv::user::window(env.ext, hwnd) else {
             return Outcome::Return(0);
         };
-        let windowed = previous
-            .filter(|saved| saved.hwnd == hwnd)
-            .map_or(window, |saved| saved.windowed);
+        let kept = previous.filter(|saved| saved.hwnd == hwnd);
+        let windowed = kept.map_or(window, |saved| saved.windowed);
         env.ext
             .get_mut::<D3d9Fullscreen>()
             .0
             .insert(device, FullscreenWindow { hwnd, windowed });
         let size = (parameters.BackBufferWidth, parameters.BackBufferHeight);
-        adv_drv::user::enter_exclusive(env, hwnd, size, Box::new(|_, _| Outcome::Return(0)))
+        let covered: adv_machine::Continuation = Box::new(move |env, _| {
+            if kept.is_some() {
+                return Outcome::Return(0);
+            }
+            let focus = if focus == 0 { hwnd } else { focus };
+            adv_drv::user::show_exclusive(env, hwnd, focus, Box::new(|_, _| Outcome::Return(0)))
+        });
+        adv_drv::user::enter_exclusive(env, hwnd, size, covered)
     };
     if let Some(saved) = restore {
         adv_drv::user::set_window_rect(env, saved.hwnd, saved.windowed.outer, Box::new(enter))

@@ -204,11 +204,15 @@ Damage is unknown when a Flip frame does not begin by overwriting its whole targ
 - Failed `ResetEx` makes `CheckDeviceState` report device loss until a successful reset. `TestCooperativeLevel` still succeeds. Hidden or minimized destinations report `S_PRESENT_OCCLUDED` independently of refresh pacing. When another device owns fullscreen, the occluded device MUST NOT publish a frame.
 - Ex render targets, depth surfaces and plain surfaces with zero extra usage follow the base creation rules. A single-level DEFAULT depth texture MUST supply a depth surface whose binding keeps the texture alive.
 
+### GFX-D3D9-4 Pure devices
+
+**Rule**: `CreateDevice` MUST accept `D3DCREATE_PUREDEVICE` with hardware vertex processing and reject it with software or mixed. A pure device MUST answer every call as an ordinary hardware device does, state queries included.
+**Verification**: Test
+**Basis**: Windows 11 creates the device and returns the same results and values from its `Get*` methods and state blocks with and without the flag.
+
 ## Direct3D 8
 
-Direct3D 8 is a dialect of the Direct3D 9 front: the same objects answer the
-Direct3D 8 interfaces, and only the calls whose words or meaning differ have
-their own handlers.
+Direct3D 8 is a dialect of the Direct3D 9 front. The same objects answer the Direct3D 8 interfaces. Only calls whose words or meaning differ have their own handlers.
 
 ### GFX-D3D8-1 Factory, identity and slots
 
@@ -271,10 +275,7 @@ A draw requiring depth/stencil MUST reopen a color-only pass without adding a su
 The executor MUST report passes, color loads, depth loads, and clears merged into draw passes.
 **Verification**: Test
 
-Consecutive programmable draws may share a pass when the attachment views,
-area, load and store actions, and backend setup are compatible. Each draw
-retains its own bindings and raster state. Queries, predication, storage
-writes, image aliases and packed Vulkan storage windows require separate passes.
+Consecutive programmable draws may share a pass when the attachment views, area, load and store actions, and backend setup are compatible. Each draw retains its own bindings and raster state. Queries, predication, storage writes, image aliases and packed Vulkan storage windows require separate passes.
 
 ### GFX-PASS-3 Deferred depth and stencil clears
 
@@ -324,7 +325,7 @@ On-demand counters MUST report logical commands, physical draws with and without
 **Rule**: Each target subresource MUST accumulate recording-time differences, including sampled content and retained destination dependencies. Changed, added, or removed entries MUST damage both old and new bounds. Damage MUST be a cell region (DEV-FRAME-5) without promoting bounded damage to the whole target based on coverage alone.
 **Verification**: Test
 
-At most 64 vertices supply bounds, or 256 for an image with a tracked readback destination. Placement accumulates screen bounds as each batch finishes. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the vertex shader interpreter with float inputs. Programs without branches or relative registers run 16 vertices at a time, with the scalar interpreter's results. Each batch allocates slots only for referenced registers. Placement reads each selected attribute across the batch and resolves each output field once. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
+At most 64 vertices supply bounds, or 256 for an image with a tracked readback destination. Placement accumulates screen bounds as each batch finishes. Fixed draws read XYZRHW positions or apply world, view and projection to the position alone. Programmable draws run only the statements their position and point size depend on, in the vertex shader interpreter with float inputs. Programs without branches run 16 vertices at a time, with the scalar interpreter's results; they may address constants relatively, but no other registers. Each batch allocates slots only for referenced registers. Placement reads each selected attribute across the batch and resolves each output field once. Perspective division and viewport mapping precede one-pixel raster margins, point-size expansion, and viewport/guest-scissor intersection. Nonpositive w, nonfinite values, excessive vertices, unsupported inputs or instructions use full-target bounds. Clears, copies and uploads use their destination rectangles. Clear MUST intersect each requested rectangle with the viewport and enabled scissor, preserving pixels between rectangles. An empty intersection writes nothing. Across a suspension, all rectangles MUST retain the original color and depth-stencil bindings. Size/format changes and Reset invalidate history. Reads of targets written in the frame, including targets uploaded after an earlier read, extend their producers' execution instead (GFX-REC-5).
 An unmatched full write in an independent generation makes the remaining damage whole. For a predicted readback without a tracked destination, later unscissored draws writing only that target may omit vertex placement. Their complete keys and dependencies remain recorded. An identical draw can refine a conservative full bound on the next frame without creating damage. A bound that skipped placement MUST NOT be retained for replay.
 Clears and copies MUST compare their written region independently of its old destination values, including partial clears of padded depth/stencil attachments. Draws bounded inside an earlier clear, copy, or upload in the same generation also compare independently of pre-frame destination values. Proven reads of regions overwritten in both generations, or of a settled target before its first write, propagate those differences. Attachment histories MUST use their own extent; execution clips MUST remain inside the logical color view. Depth and stencil changes MUST contribute to required execution and tested draws without directly enlarging published color damage. A proven attachment read MUST propagate the changes of the version it reads at the same pixel coordinates.
 Sampled writes with unchanged command inputs MAY realign past removed writes and compare their source changes, while retaining the removed writes' bounds.
@@ -342,9 +343,7 @@ Changes to presentation rectangles MUST preserve rendering history while prevent
 COPY MUST preserve front-buffer pixels outside its destination. It MUST reuse overlap with the same source mapping where the retained front and the backbuffer delta are known. New coverage and a changed mapping require copying the affected destination pixels. A new front or a changed publication source requires full published damage.
 
 D3D11 MUST enqueue presentation without waiting for GPU completion. Outside verification, it MUST copy only recorded output damage when the previous publication remains current. A Present without output writes MUST preserve pacing and completion counts without a copy or publication when that publication remains current.
-The Wine session publishes DXGI frames through its shared surface store and
-frame accounting. A present blocked by GPU queue admission resumes on a host
-wake.
+The Wine session publishes DXGI frames through its shared surface store and frame accounting. A present blocked by GPU queue admission resumes on a host wake.
 
 ### GFX-REC-6 D3D9 unchanged calls
 
