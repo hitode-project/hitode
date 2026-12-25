@@ -1325,6 +1325,38 @@ fn clipper_dc_gdi_and_surface_metadata_queries_work_across_guest_vtables() {
     assert_eq!(m.cpu.read_u32(DATA + 36).unwrap(), 0);
     let hdc = m.cpu.read_u32(DATA + 16).unwrap();
     assert_ne!(hdc, 0);
+    let from_dc = m.resolve_import("ddraw.dll", "GetSurfaceFromDC").unwrap();
+    // hdc, surface and driver DC outputs: result, then what the outputs hold.
+    for (dc, surface, driver, result, outputs) in [
+        (hdc, DATA + 44, DATA + 48, 0, None),
+        (0x1234, DATA + 44, DATA + 48, 0x887600ff, Some([0, 0])),
+        (hdc, DATA + 44, 0, 0x80070057, Some([0, 0x22])),
+        (hdc, 0, DATA + 48, 0x80070057, Some([0x11, 0x22])),
+    ] {
+        m.cpu.write_u32(DATA + 44, 0x11).unwrap();
+        m.cpu.write_u32(DATA + 48, 0x22).unwrap();
+        run_guest(&mut m, &|c| {
+            c.push_imm(driver)
+                .push_imm(surface)
+                .push_imm(dc)
+                .call(from_dc)
+                .mov_mem_eax(DATA + 52);
+        });
+        assert_eq!(m.cpu.read_u32(DATA + 52).unwrap(), result);
+        let written = [DATA + 44, DATA + 48].map(|at| m.cpu.read_u32(at).unwrap());
+        if let Some(outputs) = outputs {
+            assert_eq!(written, outputs);
+            continue;
+        }
+        assert_eq!(written[1], hdc);
+        // It is the interface that IID_IDirectDrawSurface names.
+        m.cpu.write(DATA + 128, &crate::ddraw::IID_SURFACE).unwrap();
+        assert_eq!(
+            call(&mut m, api::QUERY, &[primary, DATA + 128, DATA + 56]),
+            0
+        );
+        assert_eq!(written[0], m.cpu.read_u32(DATA + 56).unwrap());
+    }
     run_guest(&mut m, &|c| {
         c.push_imm(DATA + 20)
             .push_imm(hdc)
