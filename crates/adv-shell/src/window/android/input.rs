@@ -1,6 +1,7 @@
 #[cfg(target_os = "android")]
 pub use crate::mobile::TouchAction;
 /// Android physical key codes to Win32 virtual keys and set-1 scan codes.
+/// Back, Home, volume and media keys are missing here and stay the system's.
 pub(crate) fn key(code: i32) -> Option<(u32, u32)> {
     const LETTERS: [u32; 26] = [
         0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
@@ -28,7 +29,8 @@ pub(crate) fn key(code: i32) -> Option<(u32, u32)> {
         60 => (0x10, 0x36),
         61 => (9, 0x0f),
         62 => (0x20, 0x39),
-        66 => (0x0d, 0x1c),
+        // Enter, and a remote's or D-pad's centre key.
+        23 | 66 => (0x0d, 0x1c),
         67 => (8, 0x0e),
         111 => (0x1b, 1),
         112 => (0x2e, 0x153),
@@ -54,18 +56,32 @@ pub(crate) fn key(code: i32) -> Option<(u32, u32)> {
         74 => (0xba, 0x27),
         75 => (0xde, 0x28),
         76 => (0xbf, 0x35),
+        82 => return overlay_key(0x5d),
+        143 => return overlay_key(0x90),
+        144..=153 => return overlay_key(0x60 + (code - 144) as u32),
+        154 => return overlay_key(0x6f),
+        155 => return overlay_key(0x6a),
+        156 => return overlay_key(0x6d),
+        157 => return overlay_key(0x6b),
+        158 => return overlay_key(0x6e),
+        160 => return overlay_key(0x10d),
         _ => return None,
     })
 }
 pub(crate) use crate::mobile::key_message as message;
+use crate::mobile::overlay_key;
 #[cfg(test)]
 mod tests {
     use super::*;
-    // spec: AND-APP-11
+    // spec: AND-APP-20
     #[test]
     fn physical_keys_preserve_scan_codes_and_leave_back_to_the_host() {
         assert_eq!(key(4), None);
+        // Volume and media keys too.
+        assert_eq!((key(24), key(85)), (None, None));
         assert_eq!(key(29), Some((0x41, 0x1e)));
+        assert_eq!(key(153), Some((0x69, 0x49)));
+        assert_eq!(key(160), Some((0x0d, 0x11c)));
         assert_eq!(key(114), Some((0x11, 0x11d)));
         assert_eq!(
             message(0x11, 0x11d, false, false, false),

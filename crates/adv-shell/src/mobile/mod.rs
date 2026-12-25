@@ -7,7 +7,11 @@ mod gesture;
 pub use gesture::{Button, ButtonState, Gesture, Gestures, TouchMode, mouse};
 mod ctrl_lock;
 pub use ctrl_lock::{CtrlLock, Touch as CtrlLockTouch};
+mod held_keys;
+pub use held_keys::{HeldKeys, KeyOwner};
 mod keys;
+mod mouse;
+pub use mouse::{Mouse, MouseButtons, WheelTurn};
 mod pen;
 pub use keys::{key_message, overlay_key, overlay_scan_code};
 pub use pen::{

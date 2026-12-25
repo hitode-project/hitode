@@ -58,6 +58,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 
 /** The air actions res/xml/spen_remote_actions.xml declares, on KEYCODE_BUTTON_1 onwards. */
 private const val SPEN_AIR_ACTIONS = 8
+private val DPAD_KEYS = KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_RIGHT
 
 @Keep
 class MainActivity : TauriActivity() {
@@ -148,6 +149,8 @@ class MainActivity : TauriActivity() {
     private data class TrackedGamepad(
         val stableId: String,
         val name: String,
+        /** A whole keyboard as well: its arrow keys stay keys. */
+        val keyboard: Boolean,
         var hatUp: Boolean = false,
         var hatDown: Boolean = false,
         var hatLeft: Boolean = false,
@@ -450,9 +453,10 @@ class MainActivity : TauriActivity() {
         if (device.isVirtual) return false
         val src = device.sources
         val hasGamepad = (src and InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
-        if (hasGamepad) return true
+        // A keyboard or its receiver may call itself a gamepad: it needs the buttons.
+        if (hasGamepad && !hasLetters(device)) return true
         val hasJoystick = (src and InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
-        if (!hasJoystick) return false
+        if (!hasGamepad && !hasJoystick) return false
         return device.hasKeys(
             KeyEvent.KEYCODE_BUTTON_A,
             KeyEvent.KEYCODE_BUTTON_B,
@@ -460,6 +464,10 @@ class MainActivity : TauriActivity() {
             KeyEvent.KEYCODE_BUTTON_Y,
         ).any { it }
     }
+
+    /** The device is a whole keyboard, whose arrow keys are not a D-pad. */
+    private fun hasLetters(device: InputDevice): Boolean =
+        device.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
 
     private fun detectGamepadStyle(device: InputDevice): Int {
         val name = device.name.orEmpty().lowercase()
@@ -491,7 +499,7 @@ class MainActivity : TauriActivity() {
             stableId = "$baseId#$idx"
             idx++
         }
-        trackedGamepads[deviceId] = TrackedGamepad(stableId, name)
+        trackedGamepads[deviceId] = TrackedGamepad(stableId, name, hasLetters(device))
         nativeGamepadConnected(stableId, name, detectGamepadStyle(device))
     }
 
@@ -586,7 +594,7 @@ class MainActivity : TauriActivity() {
         val tracked = trackedGamepads[event.deviceId]
         if (tracked != null) {
             val idx = mapGamepadKeyCode(event.keyCode)
-            if (idx >= 0) {
+            if (idx >= 0 && !(tracked.keyboard && event.keyCode in DPAD_KEYS)) {
                 if (event.repeatCount == 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
                     nativeGamepadButton(tracked.stableId, idx, event.action == KeyEvent.ACTION_DOWN)
                 }
@@ -605,6 +613,13 @@ class MainActivity : TauriActivity() {
                 Log.i("hitode", "S Pen air action $air from device ${event.deviceId} source ${event.source}")
                 nativeSpenAction(air)
             }
+            return true
+        }
+        // AND-APP-20: a hardware keyboard plays the game unless the overlay
+        // claims it. Back and the volume keys are never the game's.
+        if ((event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) &&
+            nativeKey(event.keyCode, event.action == KeyEvent.ACTION_DOWN, event.repeatCount > 0)
+        ) {
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -1206,6 +1221,9 @@ class MainActivity : TauriActivity() {
     external fun nativeRouteTouch(xCss: Float, yCss: Float): Boolean
     external fun nativeTouch(pointer: Int, action: Int, x: Float, y: Float, radius: Float)
     external fun nativePen(action: Int, x: Float, y: Float, eraser: Boolean, buttons: Int)
+    external fun nativeMouse(x: Float, y: Float, buttons: Int)
+    external fun nativeWheel(notches: Float)
+    external fun nativeKey(code: Int, down: Boolean, repeat: Boolean): Boolean
     external fun nativeFocusLost()
     external fun nativeSpenAction(action: Int)
     external fun nativeSubtitleMenu(action: String)

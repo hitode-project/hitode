@@ -296,6 +296,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     host.overlay_change = change;
                     if let Some(container) = &host.container {
                         container.set_overlay_visible(visible);
+                        container.focus_keyboard();
                     }
                 }
             })

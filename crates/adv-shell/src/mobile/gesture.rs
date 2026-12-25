@@ -54,7 +54,7 @@ pub enum TouchMode {
 pub enum Button {
     Left,
     Right,
-    /// Only a pen's second button presses it.
+    /// Only a mouse or a pen's second button presses it.
     Middle,
 }
 

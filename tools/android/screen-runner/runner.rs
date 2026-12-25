@@ -244,7 +244,9 @@ pub extern "system" fn Java_org_hitode_runner_RunnerActivity_nativeKey(
     code: jint,
     down: jboolean,
 ) {
-    with_game(|game| game.view.key(code, down != 0));
+    with_game(|game| {
+        game.view.key(code, down != 0, false, false);
+    });
 }
 
 #[unsafe(no_mangle)]

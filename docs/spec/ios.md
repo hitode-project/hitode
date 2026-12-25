@@ -115,6 +115,8 @@ IOSurface contents MUST attach through the Core Animation compositor after GPU c
 **Applies to**: iOS
 **Verification**: Review — UIKit hit testing runs on a device; the overlay Router has unit tests.
 
+A mouse follows AND-APP-14 and a hardware keyboard AND-APP-20. The game view is first responder during play and becomes it again when the overlay's keyboard claim ends. The app declares `UIApplicationSupportsIndirectInputEvents`, without which UIKit presents a mouse as a finger and names no button.
+
 During play, a completed inward swipe from either side edge MUST dismiss the top launcher layer or open the pause menu. Recognized swipes MUST NOT reach the game as touch input. The bottom system gesture area MUST stay outside this gesture.
 
 Outside play, a left-edge swipe MUST return one layer when a destination exists. The game management sheet MUST support swiping its grabber down to dismiss one layer.

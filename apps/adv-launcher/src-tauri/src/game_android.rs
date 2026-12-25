@@ -181,6 +181,28 @@ pub(crate) fn pen(action: i32, x: f32, y: f32, eraser: bool, buttons: i32) {
     });
 }
 
+/// A mouse or trackpad pointer from the container; `buttons` holds left (1),
+/// right (2) and middle (4).
+pub(crate) fn mouse(x: f32, y: f32, buttons: i32) {
+    let buttons = adv_shell::mobile::MouseButtons {
+        left: buttons & 1 != 0,
+        right: buttons & 2 != 0,
+        middle: buttons & 4 != 0,
+    };
+    with_view(|view| view.mouse_pointer(x, y, buttons));
+}
+
+pub(crate) fn wheel(notches: f32) {
+    with_view(|view| view.mouse_wheel(adv_shell::mobile::WheelTurn::Notches(notches)));
+}
+
+/// Offers a hardware key to the game; true when it took it (AND-APP-20).
+pub(crate) fn key(code: i32, down: bool, repeat: bool, claimed: bool) -> bool {
+    let mut taken = false;
+    with_view(|view| taken = view.key(code, down, repeat, claimed));
+    taken
+}
+
 /// The activity's window lost focus.
 pub(crate) fn focus_lost() {
     with_view(GameView::focus_lost);
