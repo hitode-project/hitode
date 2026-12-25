@@ -5,6 +5,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
 
@@ -13,6 +14,7 @@
   } = $props();
   const blocked = $derived(permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
+  const pendingCloud = $derived(cloudSync.pendingFor(game.id));
 </script>
 
 {#if variant !== "collage" && (game.offline || blocked)}
@@ -54,6 +56,13 @@
     <button class="ghost saves" aria-label={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
+      {#if pendingCloud}
+        <span
+          class="sync-dot"
+          class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+          aria-hidden="true"
+        ></span>
+      {/if}
     </button>
   {/if}
   <button
@@ -85,6 +94,20 @@
   .game-actions.phone { margin-top: 26px; }
   .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
   .game-actions .primary { font-size: 13px; }
+  .saves { position: relative; }
+  .saves .sync-dot {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .saves .sync-dot.danger {
+    background: var(--danger);
+  }
   .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
   .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
   :global([data-layout="floating"]) .phone { margin-top: 18px; }

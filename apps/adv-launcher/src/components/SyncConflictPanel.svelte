@@ -226,13 +226,6 @@
       >
         {forLaunch ? t("另存为新存档集并启动") : t("另存为新存档集")}
       </button>
-      <button
-        class="btn quiet"
-        disabled={busy}
-        onclick={() => onResolveCompat?.({ choice: "acceptIntoSet" })}
-      >
-        {forLaunch ? t("仍覆盖并启动") : t("仍覆盖到当前存档集")}
-      </button>
       {#if onCancel}
         <button class="btn quiet" disabled={busy} onclick={onCancel}>{t("取消")}</button>
       {/if}

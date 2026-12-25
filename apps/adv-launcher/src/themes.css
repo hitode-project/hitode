@@ -16,6 +16,8 @@
   --hover: rgba(24, 24, 22, 0.05);
   --sel: rgba(24, 24, 22, 0.08);
   --danger: #c0392b;
+  --ok: #267c50;
+  --warn: #b4690e;
   --pop: #ffffff;
   --accent-fill: var(--swatch, #3767d6);
   --accent: var(--accent-fill);
@@ -35,6 +37,8 @@
   --hover: rgba(255, 255, 255, 0.05);
   --sel: rgba(255, 255, 255, 0.09);
   --danger: #ef6b5c;
+  --ok: #5bc48a;
+  --warn: #e5a94c;
   --pop: #222224;
   --accent: var(--highlight, #98baff);
 }

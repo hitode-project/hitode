@@ -1,0 +1,134 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  classifyCloudErrorText,
+  CLOUD_PROBE_COOLDOWN_MS,
+  CLOUD_RETRY_BACKOFF_MS,
+  cloudAttentionTone,
+  hasRetryablePending,
+  isCloudReportConfirmed,
+  nextRetryBackoffMs,
+  shouldProbeCloud,
+  type PendingCloudEntry,
+} from "./save-sync-health.ts";
+
+test("cloud probes respect enabled flag, cooldown window, clock rollback, and force override", () => {
+  const t0 = 1_700_000_000_000;
+  assert.equal(shouldProbeCloud(false, null, t0, false), false);
+  assert.equal(shouldProbeCloud(false, null, t0, true), false);
+  assert.equal(shouldProbeCloud(true, null, t0, false), true);
+  assert.equal(shouldProbeCloud(true, t0, t0 + CLOUD_PROBE_COOLDOWN_MS - 1, false), false);
+  assert.equal(shouldProbeCloud(true, t0, t0 + CLOUD_PROBE_COOLDOWN_MS, false), true);
+  assert.equal(shouldProbeCloud(true, t0, t0 + 1000, true), true);
+  // Wall-clock rollback does not stall cooldown indefinitely.
+  assert.equal(shouldProbeCloud(true, t0, t0 - 60_000, false), true);
+});
+
+test("home screen attention dot stays quiet unless auth/conflict fails or uploads are pending", () => {
+  const offlinePending: PendingCloudEntry = {
+    gameId: "g1",
+    updatedAt: 1,
+    reason: "offline",
+    lastError: "timed out",
+  };
+  const authPending: PendingCloudEntry = {
+    gameId: "g2",
+    updatedAt: 2,
+    reason: "auth",
+    lastError: "HTTP 401 Unauthorized",
+  };
+  const conflictPending: PendingCloudEntry = {
+    gameId: "g3",
+    updatedAt: 3,
+    reason: "conflict",
+    lastError: null,
+  };
+
+  assert.equal(cloudAttentionTone(false, "auth_error", [authPending]), "none");
+  assert.equal(cloudAttentionTone(true, "connected", []), "none");
+  // Plain offline with nothing unsynced stays quiet on the home screen.
+  assert.equal(cloudAttentionTone(true, "offline", []), "none");
+  assert.equal(cloudAttentionTone(true, "offline", [offlinePending]), "warn");
+  assert.equal(cloudAttentionTone(true, "connected", [offlinePending]), "warn");
+  assert.equal(cloudAttentionTone(true, "connected", [conflictPending]), "danger");
+  assert.equal(cloudAttentionTone(true, "auth_error", []), "danger");
+  assert.equal(cloudAttentionTone(true, "offline", [offlinePending, authPending]), "danger");
+});
+
+test("cloud error text classification distinguishes auth, offline, and generic errors", () => {
+  assert.equal(classifyCloudErrorText("HTTP 401 Unauthorized"), "auth");
+  assert.equal(classifyCloudErrorText("HTTP 403 Forbidden"), "auth");
+  assert.equal(classifyCloudErrorText("InvalidAccessKeyId"), "auth");
+  assert.equal(classifyCloudErrorText("wrong passphrase for repo"), "auth");
+  assert.equal(classifyCloudErrorText("decrypt object failed"), "auth");
+  assert.equal(classifyCloudErrorText("dns lookup failed"), "offline");
+  assert.equal(classifyCloudErrorText("operation timed out"), "offline");
+  assert.equal(classifyCloudErrorText("HTTP 503 Service Unavailable"), "offline");
+  assert.equal(classifyCloudErrorText("HTTP 500 Internal Server Error"), "error");
+});
+
+test("retryable outbox detection skips conflicts and gates auth errors", () => {
+  const conflict: PendingCloudEntry = {
+    gameId: "g1",
+    updatedAt: 1,
+    reason: "conflict",
+    lastError: null,
+  };
+  const auth: PendingCloudEntry = {
+    gameId: "g2",
+    updatedAt: 2,
+    reason: "auth",
+    lastError: "401",
+  };
+  const offline: PendingCloudEntry = {
+    gameId: "g3",
+    updatedAt: 3,
+    reason: "offline",
+    lastError: "timeout",
+  };
+
+  assert.equal(hasRetryablePending([], false), false);
+  assert.equal(hasRetryablePending([conflict], true), false);
+  assert.equal(hasRetryablePending([auth], false), false);
+  assert.equal(hasRetryablePending([auth], true), true);
+  assert.equal(hasRetryablePending([conflict, offline], false), true);
+});
+
+test("cloud report confirmation rejects retryable skipped uploads and null workKey", () => {
+  assert.equal(isCloudReportConfirmed({ workKey: null, outcomes: [] }), false);
+  assert.equal(
+    isCloudReportConfirmed({
+      workKey: "vndb:v17",
+      outcomes: [{ action: "pushed" }],
+    }),
+    true,
+  );
+  assert.equal(
+    isCloudReportConfirmed({
+      workKey: "vndb:v17",
+      outcomes: [{ action: "skipped", reason: "temporary session progress; skipped from auto-push" }],
+    }),
+    true,
+  );
+  assert.equal(
+    isCloudReportConfirmed({
+      workKey: "vndb:v17",
+      outcomes: [{ action: "skipped", reason: "upload blob failed: timeout" }],
+    }),
+    false,
+  );
+  assert.equal(
+    isCloudReportConfirmed({
+      workKey: "vndb:v17",
+      outcomes: [{ action: "conflict" }],
+    }),
+    false,
+  );
+});
+
+test("retry backoff stays bounded and applies jitter cleanly", () => {
+  assert.equal(nextRetryBackoffMs(0, 0.5), CLOUD_RETRY_BACKOFF_MS[0]);
+  assert.equal(nextRetryBackoffMs(99, 0.5), CLOUD_RETRY_BACKOFF_MS[CLOUD_RETRY_BACKOFF_MS.length - 1]);
+  assert.ok(nextRetryBackoffMs(1, 0) < CLOUD_RETRY_BACKOFF_MS[1]!);
+  assert.ok(nextRetryBackoffMs(1, 1) > CLOUD_RETRY_BACKOFF_MS[1]!);
+});

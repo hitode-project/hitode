@@ -284,6 +284,273 @@ fn cloud_secrets_path(data_dir: &Path) -> PathBuf {
     save_sync::sync_dir(data_dir).join("cloud-secrets.json")
 }
 
+fn cloud_pending_path(data_dir: &Path) -> PathBuf {
+    save_sync::sync_dir(data_dir).join("pending-cloud.json")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingCloudEntry {
+    pub game_id: String,
+    /// Canonical destination identity (`backend_identity_tag`) this task targets.
+    /// Switching cloud backends isolates old tasks so they never upload to a new repo.
+    #[serde(default)]
+    pub destination_id: String,
+    /// Monotonically incremented on every enqueue so an in-flight upload of an
+    /// older revision can never clear a newer save queued while it was running.
+    #[serde(default)]
+    pub generation: u64,
+    pub updated_at: u64,
+    /// `"offline"`, `"auth"`, `"conflict"`, or `"error"`.
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudProbeView {
+    /// `"disabled"`, `"connected"`, `"offline"`, or `"auth_error"`.
+    pub status: String,
+    pub checked_at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSyncEvent {
+    pub game_id: String,
+    pub game_title: String,
+    /// `"started"`, `"succeeded"`, `"failed"`, or `"conflict"`.
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudRetrySummary {
+    pub attempted: usize,
+    pub synced: usize,
+    pub remaining: Vec<PendingCloudEntry>,
+    pub health: CloudProbeView,
+}
+
+/// Classifies a cloud transport or repository error as an auth/configuration
+/// issue (`"auth_error"`) vs a transient connectivity issue (`"offline"`).
+pub fn classify_cloud_error(err: &str) -> &'static str {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("401")
+        || lower.contains("403")
+        || lower.contains("unauthorized")
+        || lower.contains("forbidden")
+        || lower.contains("authentication")
+        || lower.contains("credential")
+        || lower.contains("password")
+        || lower.contains("passphrase")
+        || lower.contains("signaturedoesnotmatch")
+        || lower.contains("accessdenied")
+        || lower.contains("invalidaccesskeyid")
+        || lower.contains("repository id mismatch")
+        || lower.contains("encrypted")
+        || lower.contains("unencrypted")
+        || lower.contains("decrypt")
+    {
+        "auth_error"
+    } else {
+        "offline"
+    }
+}
+
+fn load_pending_cloud_unlocked(data_dir: &Path) -> Vec<PendingCloudEntry> {
+    let path = cloud_pending_path(data_dir);
+    match fs::read(&path) {
+        Ok(bytes) => match serde_json::from_slice::<Vec<PendingCloudEntry>>(&bytes) {
+            Ok(list) => list,
+            Err(err) => {
+                eprintln!("corrupt pending-cloud.json ignored: {err}");
+                Vec::new()
+            }
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => {
+            eprintln!("failed to read pending-cloud.json: {err}");
+            Vec::new()
+        }
+    }
+}
+
+fn save_pending_cloud_unlocked(data_dir: &Path, list: &[PendingCloudEntry]) -> Result<(), String> {
+    let path = cloud_pending_path(data_dir);
+    if list.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("remove pending-cloud.json: {err}")),
+        }
+    } else {
+        write_json_atomic(&path, &list).map_err(|err| format!("write pending-cloud.json: {err}"))
+    }
+}
+
+fn active_destination_id_unlocked(data_dir: &Path) -> Option<String> {
+    let cfg = load_cloud_config_unlocked(data_dir);
+    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+        return None;
+    }
+    backend_identity_tag(&cfg.backend)
+}
+
+pub fn list_pending_cloud(data_dir: &Path) -> Vec<PendingCloudEntry> {
+    let _guard = lock_cloud_state();
+    let Some(dest) = active_destination_id_unlocked(data_dir) else {
+        return Vec::new();
+    };
+    load_pending_cloud_unlocked(data_dir)
+        .into_iter()
+        .filter(|e| e.destination_id.is_empty() || e.destination_id == dest)
+        .collect()
+}
+
+pub fn mark_pending_cloud(
+    data_dir: &Path,
+    game_id: &str,
+    reason: &str,
+    last_error: Option<String>,
+) -> Result<Option<(String, u64)>, String> {
+    let _guard = lock_cloud_state();
+    let Some(dest) = active_destination_id_unlocked(data_dir) else {
+        return Ok(None);
+    };
+    let mut list = load_pending_cloud_unlocked(data_dir);
+    let now = library::now();
+    let generation = if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
+    {
+        let next_gen = existing.generation.saturating_add(1).max(1);
+        existing.destination_id = dest.clone();
+        existing.generation = next_gen;
+        existing.updated_at = now;
+        existing.reason = reason.to_owned();
+        existing.last_error = last_error;
+        next_gen
+    } else {
+        list.push(PendingCloudEntry {
+            game_id: game_id.to_owned(),
+            destination_id: dest.clone(),
+            generation: 1,
+            updated_at: now,
+            reason: reason.to_owned(),
+            last_error,
+        });
+        1
+    };
+    save_pending_cloud_unlocked(data_dir, &list)?;
+    Ok(Some((dest, generation)))
+}
+
+/// Updates an in-flight failure reason without overwriting a newer generation
+/// queued while the upload was running.
+fn update_pending_cloud_for_gen(
+    data_dir: &Path,
+    game_id: &str,
+    dest: &str,
+    expected_gen: Option<u64>,
+    reason: &str,
+    last_error: Option<String>,
+) {
+    let _guard = lock_cloud_state();
+    if active_destination_id_unlocked(data_dir).as_deref() != Some(dest) {
+        return;
+    }
+    let mut list = load_pending_cloud_unlocked(data_dir);
+    let now = library::now();
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
+    {
+        if let Some(g) = expected_gen
+            && existing.generation > g
+        {
+            return;
+        }
+        existing.destination_id = dest.to_owned();
+        existing.updated_at = now;
+        existing.reason = reason.to_owned();
+        existing.last_error = last_error;
+    } else {
+        list.push(PendingCloudEntry {
+            game_id: game_id.to_owned(),
+            destination_id: dest.to_owned(),
+            generation: expected_gen.unwrap_or(1).max(1),
+            updated_at: now,
+            reason: reason.to_owned(),
+            last_error,
+        });
+    }
+    if let Err(err) = save_pending_cloud_unlocked(data_dir, &list) {
+        eprintln!("could not update pending-cloud.json: {err}");
+    }
+}
+
+/// Conditionally removes a pending cloud entry ONLY if it matches `dest` and
+/// has not been superseded by a newer generation (`entry.generation > expected_gen`).
+pub fn confirm_pending_cloud(
+    data_dir: &Path,
+    game_id: &str,
+    dest: Option<&str>,
+    expected_gen: Option<u64>,
+) {
+    let _guard = lock_cloud_state();
+    let mut list = load_pending_cloud_unlocked(data_dir);
+    let before = list.len();
+    list.retain(|e| {
+        if e.game_id != game_id {
+            return true;
+        }
+        if let Some(d) = dest
+            && !e.destination_id.is_empty()
+            && e.destination_id != d
+        {
+            return true;
+        }
+        if let Some(g) = expected_gen
+            && e.generation > g
+        {
+            return true;
+        }
+        false
+    });
+    if list.len() != before
+        && let Err(err) = save_pending_cloud_unlocked(data_dir, &list)
+    {
+        eprintln!("could not save pending-cloud.json after confirm: {err}");
+    }
+}
+
+fn current_pending_gen_unlocked(data_dir: &Path, game_id: &str, dest: &str) -> Option<u64> {
+    load_pending_cloud_unlocked(data_dir)
+        .into_iter()
+        .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
+        .map(|e| e.generation)
+}
+
+fn prune_pending_for_other_destinations_unlocked(data_dir: &Path, active_dest: Option<&str>) {
+    let mut list = load_pending_cloud_unlocked(data_dir);
+    let before = list.len();
+    match active_dest {
+        Some(dest) => list.retain(|e| e.destination_id == dest),
+        None => list.clear(),
+    }
+    if list.len() != before {
+        let _ = save_pending_cloud_unlocked(data_dir, &list);
+    }
+}
+
 pub fn load_cloud_config(data_dir: &Path) -> CloudConfig {
     let _guard = lock_cloud_state();
     load_cloud_config_unlocked(data_dir)
@@ -518,6 +785,14 @@ pub fn configure_cloud(
     };
     write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
+    if !same_backend || !cfg.enabled {
+        let next_dest = if cfg.enabled {
+            backend_identity_tag(&cfg.backend)
+        } else {
+            None
+        };
+        prune_pending_for_other_destinations_unlocked(data_dir, next_dest.as_deref());
+    }
 
     Ok(CloudStatusView {
         enabled: cfg.enabled,
@@ -544,6 +819,7 @@ pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
     let cfg = CloudConfig::default();
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(cloud_secrets_path(data_dir));
+    let _ = fs::remove_file(cloud_pending_path(data_dir));
     Ok(CloudStatusView {
         enabled: false,
         backend: CloudBackendConfig::None,
@@ -791,8 +1067,14 @@ pub fn import_cloud_bundle(
     };
 
     let _guard = lock_cloud_state();
+    let prev_cfg = load_cloud_config_unlocked(data_dir);
+    let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
     write_private_json(&cloud_secrets_path(data_dir), &secrets).map_err(|e| e.to_string())?;
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
+    if !same_backend {
+        let next_dest = backend_identity_tag(&cfg.backend);
+        prune_pending_for_other_destinations_unlocked(data_dir, next_dest.as_deref());
+    }
 
     Ok(CloudStatusView {
         enabled: cfg.enabled,
@@ -1439,6 +1721,16 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
         &self.effective_transport_id
     }
 
+    fn ensure_existing_repo(&self) -> Result<RemoteRepoMeta, String> {
+        match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
+            ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
+            ObjectGet::NotFound | ObjectGet::NotModified => Err(
+                "remote repo.json is missing; refusing to initialize a new repository during conflict resolution"
+                    .into(),
+            ),
+        }
+    }
+
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
         match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
             ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
@@ -1589,8 +1881,34 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
             ),
             None => (json, "application/json"),
         };
-        let _ = self.store.put(&key, &payload, ct)?;
-        Ok(())
+        match self.store.put_if(&key, &payload, ct, Condition::Absent)? {
+            ConditionalPut::Written(_) => Ok(()),
+            ConditionalPut::Unsupported => {
+                let _ = self.store.put(&key, &payload, ct)?;
+                Ok(())
+            }
+            ConditionalPut::PreconditionFailed => {
+                // Immutable manifest already exists remotely; verify identity & content
+                // match before idempotently reusing it (`HOST-SAVE-8` / RFC 9110).
+                let existing = self.get_revision(&rev.rev_id)?.ok_or_else(|| {
+                    format!(
+                        "remote revision {} disappeared after precondition failure",
+                        rev.rev_id
+                    )
+                })?;
+                if existing.work_key == rev.work_key
+                    && existing.sync_set_id == rev.sync_set_id
+                    && existing.content_digest == rev.content_digest
+                {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "immutable remote revision {} conflicts with existing manifest scope or digest",
+                        rev.rev_id
+                    ))
+                }
+            }
+        }
     }
 
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {
@@ -2781,7 +3099,162 @@ pub fn test_cloud_connection(
     }
 }
 
-fn sync_game_over_cloud_with_activity(
+/// Lightweight read-only reachability and authentication probe for startup and
+/// manual status refresh. Sends a single read-only request without running
+/// Argon2id or enumerating remote devices.
+pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
+    let checked_at = library::now();
+    let (cfg, secrets) = {
+        let _guard = lock_cloud_state();
+        (
+            load_cloud_config_unlocked(data_dir),
+            load_cloud_secrets_unlocked(data_dir),
+        )
+    };
+    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+        return CloudProbeView {
+            status: "disabled".into(),
+            checked_at,
+            error: None,
+        };
+    }
+    let active = match build_transport_from(
+        &cfg,
+        &secrets,
+        None,
+        Duration::from_secs(3),
+        Duration::from_secs(6),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            return CloudProbeView {
+                status: classify_cloud_error(&err).into(),
+                checked_at,
+                error: Some(err),
+            };
+        }
+    };
+    match active.as_object_store().probe_auth_readonly() {
+        Ok(()) => CloudProbeView {
+            status: "connected".into(),
+            checked_at,
+            error: None,
+        },
+        Err(err) => CloudProbeView {
+            status: classify_cloud_error(&err).into(),
+            checked_at,
+            error: Some(err),
+        },
+    }
+}
+
+fn settle_cloud_report(
+    app: Option<&tauri::AppHandle>,
+    data_dir: &Path,
+    game_id: &str,
+    dest: &str,
+    expected_gen: Option<u64>,
+    report: &GameSyncReport,
+) -> save_sync::ReportDisposition {
+    let disposition = report.disposition();
+    match disposition {
+        save_sync::ReportDisposition::Confirmed => {
+            touch_cloud_synced(data_dir);
+            confirm_pending_cloud(data_dir, game_id, Some(dest), expected_gen);
+            if report.has_adopted_remote()
+                && let Some(handle) = app
+            {
+                // Cross-transport propagation: when Cloud adopts a newer save,
+                // mark paired LAN peers pending so LAN-only devices converge too.
+                crate::sync_lan::mark_all_peers_pending_for_game(handle, game_id);
+            }
+        }
+        save_sync::ReportDisposition::NeedsResolution => {
+            update_pending_cloud_for_gen(data_dir, game_id, dest, expected_gen, "conflict", None);
+        }
+        save_sync::ReportDisposition::IncompleteRetryable => {
+            let err_msg = report
+                .first_retryable_skip()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "cloud save sync incomplete".into());
+            let reason = if classify_cloud_error(&err_msg) == "auth_error" {
+                "auth"
+            } else {
+                "offline"
+            };
+            update_pending_cloud_for_gen(
+                data_dir,
+                game_id,
+                dest,
+                expected_gen,
+                reason,
+                Some(err_msg),
+            );
+        }
+    }
+    disposition
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_game_over_cloud_with_transport(
+    app: Option<&tauri::AppHandle>,
+    active: &ActiveCloudTransport,
+    dest: &str,
+    expected_gen: Option<u64>,
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+) -> Result<(GameSyncReport, save_sync::ReportDisposition), String> {
+    let report = save_sync::sync_game_core_with_activity(
+        game,
+        roots,
+        reg_io,
+        active.as_transport(),
+        is_game_running,
+        activity,
+    )?;
+    let disposition =
+        settle_cloud_report(app, roots.data_dir, &game.id, dest, expected_gen, &report);
+    Ok((report, disposition))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_game_over_cloud_with_timeouts(
+    app: Option<&tauri::AppHandle>,
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<GameSyncReport, String> {
+    let (dest, expected_gen) = {
+        let _guard = lock_cloud_state();
+        let dest = active_destination_id_unlocked(roots.data_dir)
+            .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
+        let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest);
+        (dest, generation)
+    };
+    let active = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)?;
+    let (report, _) = sync_game_over_cloud_with_transport(
+        app,
+        &active,
+        &dest,
+        expected_gen,
+        game,
+        roots,
+        reg_io,
+        is_game_running,
+        activity,
+    )?;
+    Ok(report)
+}
+
+fn sync_game_over_cloud_with_app(
+    app: Option<&tauri::AppHandle>,
     game: &LibraryGame,
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
@@ -2796,20 +3269,59 @@ fn sync_game_over_cloud_with_activity(
     } else {
         (Duration::from_secs(5), Duration::from_secs(180))
     };
-    let active = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)?;
-    let report = save_sync::sync_game_core_with_activity(
+    sync_game_over_cloud_with_timeouts(
+        app,
         game,
         roots,
         reg_io,
-        active.as_transport(),
         is_game_running,
         activity,
-    )?;
-    touch_cloud_synced(roots.data_dir);
-    Ok(report)
+        connect_timeout,
+        request_timeout,
+    )
 }
 
-pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
+#[cfg(test)]
+fn sync_game_over_cloud_with_activity(
+    game: &LibraryGame,
+    roots: &HostRoots<'_>,
+    reg_io: &dyn RegistryIo,
+    is_game_running: &dyn Fn() -> bool,
+    activity: Option<&crate::game_storage::Activity>,
+    quick: bool,
+) -> Result<GameSyncReport, String> {
+    sync_game_over_cloud_with_app(None, game, roots, reg_io, is_game_running, activity, quick)
+}
+
+fn emit_cloud_sync_event(app: &tauri::AppHandle, event: CloudSyncEvent) {
+    use tauri::Emitter;
+    let _ = app.emit("cloud_sync_status", event);
+}
+
+/// Persists a pending cloud upload entry synchronously (intended to run while
+/// the post-exit `Activity` lease is still held, before background transfer).
+pub fn enqueue_after_game_exit(app: &tauri::AppHandle, game_id: &str) -> Option<(String, u64)> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().ok()?;
+    let cfg = load_cloud_config(&data_dir);
+    if !cfg.enabled || !cfg.auto_sync_on_exit {
+        return None;
+    }
+    match mark_pending_cloud(&data_dir, game_id, "offline", None) {
+        Ok(entry) => entry,
+        Err(err) => {
+            eprintln!("could not persist cloud outbox entry for {game_id}: {err}");
+            None
+        }
+    }
+}
+
+pub fn push_after_game_exit(
+    app: &tauri::AppHandle,
+    game_id: &str,
+    app_exiting: bool,
+    queued: Option<(String, u64)>,
+) {
     use tauri::Manager;
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
@@ -2821,20 +3333,345 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     let Ok(game) = crate::save_sets::lookup_game(app, game_id) else {
         return;
     };
+    let (dest, generation) = match queued {
+        Some(pair) => pair,
+        None => match mark_pending_cloud(&data_dir, &game.id, "offline", None) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => return,
+            Err(err) => {
+                eprintln!(
+                    "could not persist cloud outbox entry for {}: {err}",
+                    game.id
+                );
+                return;
+            }
+        },
+    };
+    if !app_exiting {
+        emit_cloud_sync_event(
+            app,
+            CloudSyncEvent {
+                game_id: game.id.clone(),
+                game_title: game.title.clone(),
+                phase: "started".into(),
+                reason: None,
+                error: None,
+            },
+        );
+    }
+    let deadline = if app_exiting {
+        Some(std::time::Instant::now() + Duration::from_millis(2500))
+    } else {
+        None
+    };
+    let (connect_timeout, request_timeout) = if let Some(dl) = deadline {
+        let rem = dl.saturating_duration_since(std::time::Instant::now());
+        if rem.is_zero() {
+            return;
+        }
+        (rem.min(Duration::from_millis(1200)), rem)
+    } else {
+        (Duration::from_secs(5), Duration::from_secs(180))
+    };
+    let active = match build_active_cloud_transport(&data_dir, connect_timeout, request_timeout) {
+        Ok(t) => t,
+        Err(err) => {
+            let reason = if classify_cloud_error(&err) == "auth_error" {
+                "auth"
+            } else {
+                "offline"
+            };
+            update_pending_cloud_for_gen(
+                &data_dir,
+                &game.id,
+                &dest,
+                Some(generation),
+                reason,
+                Some(err.clone()),
+            );
+            if !app_exiting {
+                emit_cloud_sync_event(
+                    app,
+                    CloudSyncEvent {
+                        game_id: game.id.clone(),
+                        game_title: game.title.clone(),
+                        phase: "failed".into(),
+                        reason: Some(reason.into()),
+                        error: Some(err),
+                    },
+                );
+            }
+            return;
+        }
+    };
     let drive_c = crate::save_sets::drive_c_for(app);
     let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
     let activity = app.state::<crate::game_storage::Activity>();
     let is_running = || activity.is_busy();
-    crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
-        let _ = sync_game_over_cloud_with_activity(
+    let result = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+        sync_game_over_cloud_with_transport(
+            Some(app),
+            &active,
+            &dest,
+            Some(generation),
             &game,
             &roots,
             reg_io,
             &is_running,
             Some(&activity),
-            false,
-        );
+        )
     });
+    match result {
+        Ok((report, disposition)) => match disposition {
+            save_sync::ReportDisposition::Confirmed => {
+                if !app_exiting {
+                    emit_cloud_sync_event(
+                        app,
+                        CloudSyncEvent {
+                            game_id: game.id.clone(),
+                            game_title: game.title.clone(),
+                            phase: "succeeded".into(),
+                            reason: None,
+                            error: None,
+                        },
+                    );
+                }
+            }
+            save_sync::ReportDisposition::NeedsResolution => {
+                if !app_exiting {
+                    emit_cloud_sync_event(
+                        app,
+                        CloudSyncEvent {
+                            game_id: game.id.clone(),
+                            game_title: game.title.clone(),
+                            phase: "conflict".into(),
+                            reason: Some("conflict".into()),
+                            error: None,
+                        },
+                    );
+                }
+            }
+            save_sync::ReportDisposition::IncompleteRetryable => {
+                let err_msg = report
+                    .first_retryable_skip()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| "cloud save sync incomplete".into());
+                let reason = if classify_cloud_error(&err_msg) == "auth_error" {
+                    "auth"
+                } else {
+                    "offline"
+                };
+                if !app_exiting {
+                    emit_cloud_sync_event(
+                        app,
+                        CloudSyncEvent {
+                            game_id: game.id.clone(),
+                            game_title: game.title.clone(),
+                            phase: "failed".into(),
+                            reason: Some(reason.into()),
+                            error: Some(err_msg),
+                        },
+                    );
+                }
+            }
+        },
+        Err(err) => {
+            let reason = if classify_cloud_error(&err) == "auth_error" {
+                "auth"
+            } else {
+                "offline"
+            };
+            update_pending_cloud_for_gen(
+                &data_dir,
+                &game.id,
+                &dest,
+                Some(generation),
+                reason,
+                Some(err.clone()),
+            );
+            if !app_exiting {
+                emit_cloud_sync_event(
+                    app,
+                    CloudSyncEvent {
+                        game_id: game.id.clone(),
+                        game_title: game.title.clone(),
+                        phase: "failed".into(),
+                        reason: Some(reason.into()),
+                        error: Some(err),
+                    },
+                );
+            }
+        }
+    }
+}
+
+pub fn retry_pending_cloud_uploads(
+    app: &tauri::AppHandle,
+    include_auth: bool,
+    only_game_id: Option<&str>,
+) -> Result<CloudRetrySummary, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let pending = list_pending_cloud(&data_dir);
+    let dest = {
+        let _guard = lock_cloud_state();
+        active_destination_id_unlocked(&data_dir)
+    };
+    let Some(dest) = dest else {
+        return Ok(CloudRetrySummary {
+            attempted: 0,
+            synced: 0,
+            remaining: Vec::new(),
+            health: CloudProbeView {
+                status: "disabled".into(),
+                checked_at: library::now(),
+                error: None,
+            },
+        });
+    };
+    let actionable: Vec<PendingCloudEntry> = pending
+        .into_iter()
+        .filter(|entry| {
+            if let Some(target) = only_game_id
+                && entry.game_id != target
+            {
+                return false;
+            }
+            entry.reason != "conflict" && (include_auth || entry.reason != "auth")
+        })
+        .collect();
+    if actionable.is_empty() {
+        return Ok(CloudRetrySummary {
+            attempted: 0,
+            synced: 0,
+            remaining: list_pending_cloud(&data_dir),
+            health: probe_cloud_health(&data_dir),
+        });
+    }
+
+    // Build ONE shared transport for the entire retry batch (eliminates duplicate
+    // probe + transport setup per game).
+    let active = match build_active_cloud_transport(
+        &data_dir,
+        Duration::from_millis(2000),
+        Duration::from_secs(30),
+    ) {
+        Ok(t) => t,
+        Err(err) => {
+            let kind = classify_cloud_error(&err);
+            return Ok(CloudRetrySummary {
+                attempted: 0,
+                synced: 0,
+                remaining: list_pending_cloud(&data_dir),
+                health: CloudProbeView {
+                    status: kind.into(),
+                    checked_at: library::now(),
+                    error: Some(err),
+                },
+            });
+        }
+    };
+    if let Err(err) = active.as_object_store().probe_auth_readonly() {
+        let kind = classify_cloud_error(&err);
+        return Ok(CloudRetrySummary {
+            attempted: 0,
+            synced: 0,
+            remaining: list_pending_cloud(&data_dir),
+            health: CloudProbeView {
+                status: kind.into(),
+                checked_at: library::now(),
+                error: Some(err),
+            },
+        });
+    }
+    let mut health = CloudProbeView {
+        status: "connected".into(),
+        checked_at: library::now(),
+        error: None,
+    };
+
+    let drive_c = crate::save_sets::drive_c_for(app);
+    let activity = app.state::<crate::game_storage::Activity>();
+    let is_running = || activity.is_busy();
+    let mut attempted = 0usize;
+    let mut synced = 0usize;
+    for entry in actionable {
+        if is_running() {
+            break;
+        }
+        let Ok(game) = crate::save_sets::lookup_game(app, &entry.game_id) else {
+            confirm_pending_cloud(
+                &data_dir,
+                &entry.game_id,
+                Some(&dest),
+                Some(entry.generation),
+            );
+            continue;
+        };
+        attempted += 1;
+        let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        let res = crate::save_sets::with_registry_io(app, &data_dir, &game, |reg_io| {
+            sync_game_over_cloud_with_transport(
+                Some(app),
+                &active,
+                &dest,
+                Some(entry.generation),
+                &game,
+                &roots,
+                reg_io,
+                &is_running,
+                Some(&activity),
+            )
+        });
+        match res {
+            Ok((_, save_sync::ReportDisposition::Confirmed)) => {
+                synced += 1;
+            }
+            Ok((_, save_sync::ReportDisposition::NeedsResolution)) => {}
+            Ok((report, save_sync::ReportDisposition::IncompleteRetryable)) => {
+                if let Some(err) = report.first_retryable_skip() {
+                    let kind = classify_cloud_error(err);
+                    if kind == "auth_error" {
+                        health = CloudProbeView {
+                            status: kind.into(),
+                            checked_at: library::now(),
+                            error: Some(err.to_owned()),
+                        };
+                        break;
+                    }
+                }
+            }
+            Err(err) => {
+                let kind = classify_cloud_error(&err);
+                let reason = if kind == "auth_error" {
+                    "auth"
+                } else {
+                    "offline"
+                };
+                update_pending_cloud_for_gen(
+                    &data_dir,
+                    &game.id,
+                    &dest,
+                    Some(entry.generation),
+                    reason,
+                    Some(err.clone()),
+                );
+                health = CloudProbeView {
+                    status: kind.into(),
+                    checked_at: library::now(),
+                    error: Some(err),
+                };
+                // Stop early on outage or auth error instead of hammering the server.
+                break;
+            }
+        }
+    }
+    Ok(CloudRetrySummary {
+        attempted,
+        synced,
+        remaining: list_pending_cloud(&data_dir),
+        health,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2881,6 +3718,41 @@ pub async fn save_sync_cloud_test(
     tauri::async_runtime::spawn_blocking(move || test_cloud_connection(&data_dir, config))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_probe(app: tauri::AppHandle) -> Result<CloudProbeView, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || probe_cloud_health(&data_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_pending(
+    app: tauri::AppHandle,
+) -> Result<Vec<PendingCloudEntry>, String> {
+    use tauri::Manager;
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || list_pending_cloud(&data_dir))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn save_sync_cloud_retry_pending(
+    app: tauri::AppHandle,
+    include_auth: Option<bool>,
+    game_id: Option<String>,
+) -> Result<CloudRetrySummary, String> {
+    let inc = include_auth.unwrap_or(false);
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        retry_pending_cloud_uploads(&app_clone, inc, game_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -2945,7 +3817,8 @@ pub async fn save_sync_game_cloud(
         let activity = app_clone.state::<crate::game_storage::Activity>();
         let is_running = || activity.is_busy();
         crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            sync_game_over_cloud_with_activity(
+            sync_game_over_cloud_with_app(
+                Some(&app_clone),
                 &game,
                 &roots,
                 reg_io,
@@ -2973,6 +3846,13 @@ pub async fn save_sync_resolve_conflict_cloud(
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (dest, expected_gen) = {
+            let _guard = lock_cloud_state();
+            let dest = active_destination_id_unlocked(&data_dir)
+                .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
+            let generation = current_pending_gen_unlocked(&data_dir, &game.id, &dest);
+            (dest, generation)
+        };
         let active = build_active_cloud_transport(
             &data_dir,
             Duration::from_secs(5),
@@ -2991,6 +3871,8 @@ pub async fn save_sync_resolve_conflict_cloud(
             )
         })?;
         touch_cloud_synced(&data_dir);
+        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
+        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3011,6 +3893,13 @@ pub async fn save_sync_resolve_compat_cloud(
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let (dest, expected_gen) = {
+            let _guard = lock_cloud_state();
+            let dest = active_destination_id_unlocked(&data_dir)
+                .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
+            let generation = current_pending_gen_unlocked(&data_dir, &game.id, &dest);
+            (dest, generation)
+        };
         let active = build_active_cloud_transport(
             &data_dir,
             Duration::from_secs(5),
@@ -3029,6 +3918,8 @@ pub async fn save_sync_resolve_compat_cloud(
             )
         })?;
         touch_cloud_synced(&data_dir);
+        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
+        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3957,5 +4848,242 @@ mod tests {
         server.if_match.store(412, Ordering::Release);
         assert_eq!(put(4, Seen::Tag(&second)), HeadPut::Changed);
         written(put(4, Seen::Tag(&third)));
+    }
+
+    #[test]
+    fn cloud_probe_and_pending_outbox_lifecycle() {
+        let dev = TestCloudDevice::new("probe_outbox", "ProbeMac", "v17");
+        // Disabled -> disabled without network I/O.
+        let off = probe_cloud_health(&dev.data_dir);
+        assert_eq!(off.status, "disabled");
+
+        let srv = MockHttpServer::start(MockKind::WebDav);
+        let url = format!("http://127.0.0.1:{}/dav/hitode", srv.port);
+        configure_cloud(
+            &dev.data_dir,
+            CloudConfigureInput {
+                enabled: true,
+                backend: CloudBackendConfig::WebDav {
+                    url,
+                    username: "alice".into(),
+                    allow_insecure_http: true,
+                },
+                encrypt: true,
+                auto_sync_on_launch: true,
+                auto_sync_on_exit: true,
+                webdav_password: Some("secret".into()),
+                s3_secret_access_key: None,
+                passphrase: Some("passphrase-123".into()),
+                clear_passphrase: false,
+            },
+        )
+        .unwrap();
+
+        let ok = probe_cloud_health(&dev.data_dir);
+        assert_eq!(ok.status, "connected", "got {:?}", ok.error);
+
+        // Outbox persistence, generation-guarded confirmation, and destination isolation.
+        let (dest, gen1) =
+            mark_pending_cloud(&dev.data_dir, "g1", "offline", Some("timeout".into()))
+                .unwrap()
+                .unwrap();
+        let (_, gen2) = mark_pending_cloud(&dev.data_dir, "g1", "conflict", None)
+            .unwrap()
+            .unwrap();
+        assert!(gen2 > gen1);
+        mark_pending_cloud(&dev.data_dir, "g2", "auth", Some("HTTP 401".into())).unwrap();
+        // Stale gen1 confirmation MUST NOT clear newer gen2 entry!
+        confirm_pending_cloud(&dev.data_dir, "g1", Some(&dest), Some(gen1));
+        assert_eq!(list_pending_cloud(&dev.data_dir).len(), 2);
+        // Matching gen2 confirmation removes g1 cleanly.
+        confirm_pending_cloud(&dev.data_dir, "g1", Some(&dest), Some(gen2));
+        let list = list_pending_cloud(&dev.data_dir);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].game_id, "g2");
+
+        // Switching cloud backend isolates old destination's pending tasks so
+        // they never auto-upload to a newly configured server/bucket!
+        let srv2 = MockHttpServer::start(MockKind::WebDav);
+        let url2 = format!("http://127.0.0.1:{}/dav/other", srv2.port);
+        configure_cloud(
+            &dev.data_dir,
+            CloudConfigureInput {
+                enabled: true,
+                backend: CloudBackendConfig::WebDav {
+                    url: url2,
+                    username: "bob".into(),
+                    allow_insecure_http: true,
+                },
+                encrypt: true,
+                auto_sync_on_launch: true,
+                auto_sync_on_exit: true,
+                webdav_password: Some("secret2".into()),
+                s3_secret_access_key: None,
+                passphrase: Some("passphrase-123".into()),
+                clear_passphrase: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            list_pending_cloud(&dev.data_dir).is_empty(),
+            "old destination's pending uploads must be isolated on backend switch"
+        );
+
+        // Error classifier distinguishes auth vs transient offline.
+        assert_eq!(classify_cloud_error("HTTP 401 Unauthorized"), "auth_error");
+        assert_eq!(classify_cloud_error("wrong passphrase"), "auth_error");
+        assert_eq!(classify_cloud_error("connection timed out"), "offline");
+
+        // Clearing cloud config removes any remaining pending entries.
+        mark_pending_cloud(&dev.data_dir, "g3", "offline", None).unwrap();
+        assert_eq!(list_pending_cloud(&dev.data_dir).len(), 1);
+        clear_cloud_config(&dev.data_dir).unwrap();
+        assert!(list_pending_cloud(&dev.data_dir).is_empty());
+        assert_eq!(probe_cloud_health(&dev.data_dir).status, "disabled");
+    }
+
+    // spec: HOST-SAVE-10
+    #[test]
+    fn encrypted_cloud_conflict_resolution_unlocks_repo_and_never_writes_plaintext() {
+        let srv = MockHttpServer::start(MockKind::WebDav);
+        let url = format!("http://127.0.0.1:{}/dav/e2ee-conflict", srv.port);
+        let dev_a = TestCloudDevice::new("e2ee_conf_a", "Mac", "v99");
+        let dev_b = TestCloudDevice::new("e2ee_conf_b", "Phone", "v99");
+        let make_cfg = || CloudConfigureInput {
+            enabled: true,
+            backend: CloudBackendConfig::WebDav {
+                url: url.clone(),
+                username: "alice".into(),
+                allow_insecure_http: true,
+            },
+            encrypt: true,
+            auto_sync_on_launch: true,
+            auto_sync_on_exit: true,
+            webdav_password: Some("secret".into()),
+            s3_secret_access_key: None,
+            passphrase: Some("super-secret-passphrase".into()),
+            clear_passphrase: false,
+        };
+        configure_cloud(&dev_a.data_dir, make_cfg()).unwrap();
+        configure_cloud(&dev_b.data_dir, make_cfg()).unwrap();
+
+        // Sync initial save v1 so both share common ancestor.
+        fs::write(dev_a.game_dir.join("savedata/slot1.sav"), b"BASE_V1").unwrap();
+        let roots_a = dev_a.roots();
+        let roots_b = dev_b.roots();
+        sync_game_over_cloud_with_activity(
+            &dev_a.game,
+            &roots_a,
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        sync_game_over_cloud_with_activity(
+            &dev_b.game,
+            &roots_b,
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+
+        // Both devices diverge offline.
+        fs::write(dev_a.game_dir.join("savedata/slot1.sav"), b"MAC_BRANCH").unwrap();
+        fs::write(dev_b.game_dir.join("savedata/slot1.sav"), b"PHONE_BRANCH").unwrap();
+        sync_game_over_cloud_with_activity(
+            &dev_a.game,
+            &roots_a,
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        let rep_b = sync_game_over_cloud_with_activity(
+            &dev_b.game,
+            &roots_b,
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_b.disposition(),
+            save_sync::ReportDisposition::NeedsResolution
+        );
+        let conflict = rep_b
+            .outcomes
+            .iter()
+            .find_map(|o| match o {
+                SetSyncOutcome::Conflict(c) => Some((**c).clone()),
+                _ => None,
+            })
+            .expect("expected conflict on dev_b");
+
+        // Fresh ActiveCloudTransport (cipher starts as None!) MUST call ensure_existing_repo()
+        // inside resolve_conflict_core, decrypt remote objects, and write ONLY ciphertext!
+        let fresh_transport = build_active_cloud_transport(
+            &dev_b.data_dir,
+            Duration::from_secs(5),
+            Duration::from_secs(20),
+        )
+        .unwrap();
+        save_sync::resolve_conflict_core(
+            &dev_b.game,
+            &conflict,
+            &save_sync::ConflictResolution::KeepBoth {
+                launch_side: save_sync::ConflictSide::Local,
+                remote_rev_id: None,
+                fork_set_name: None,
+            },
+            &roots_b,
+            &NoopRegistryIo,
+            fresh_transport.as_transport(),
+            &|| false,
+        )
+        .unwrap();
+
+        // Verify EVERY non-repo.json object stored on the mock WebDAV server is
+        // still encrypted (never starts with JSON '{' and never leaks save plaintext).
+        let stored = srv.objects.lock().unwrap();
+        for (path, bytes) in stored.iter() {
+            if path.ends_with("/repo.json") || path == "repo.json" {
+                continue;
+            }
+            assert!(
+                !bytes.starts_with(b"{"),
+                "encrypted cloud object {path} was written as plaintext JSON!"
+            );
+            assert!(
+                !bytes
+                    .windows(10)
+                    .any(|w| w == b"MAC_BRANCH" || w == b"PHONE_BRAN"),
+                "encrypted cloud object {path} leaked plaintext save payload!"
+            );
+        }
+        drop(stored);
+
+        // Device A syncs and cleanly converges without error.
+        let rep_a2 = sync_game_over_cloud_with_activity(
+            &dev_a.game,
+            &roots_a,
+            &NoopRegistryIo,
+            &|| false,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            rep_a2.disposition(),
+            save_sync::ReportDisposition::Confirmed
+        );
+        assert_eq!(
+            fs::read(dev_a.game_dir.join("savedata/slot1.sav")).unwrap(),
+            b"PHONE_BRANCH"
+        );
     }
 }

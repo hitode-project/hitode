@@ -123,6 +123,11 @@ pub struct SaveSetMeta {
     pub profile: SaveProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_rev: Option<String>,
+    /// Revision captured while this set was used as a temporary one-shot set.
+    /// Auto-sync MUST NOT push this revision until the user permanently uses
+    /// or advances the set (`HOST-SAVE-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_push_rev: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -1098,6 +1103,7 @@ pub fn ensure_game_sets(
         compat: None,
         profile: existing_profile,
         head_rev: None,
+        suppressed_push_rev: None,
         created_at: now,
         updated_at: now,
     };
@@ -2579,12 +2585,16 @@ pub fn switch_active_set_core(
         }
     }
     let mut committed_target = target_meta.clone();
+    let cleared_suppressed = !revert_after_run && committed_target.suppressed_push_rev.is_some();
+    if cleared_suppressed {
+        committed_target.suppressed_push_rev = None;
+    }
     if inherit_profile_from_occupant && let Some(occ) = occupant.as_ref() {
         committed_target.profile = occ.profile.clone();
         committed_target.updated_at = library::now();
     }
     let commit_index = || -> Result<(), String> {
-        if inherit_profile_from_occupant {
+        if inherit_profile_from_occupant || cleared_suppressed {
             save_set_meta(roots.data_dir, &committed_target).map_err(|e| e.to_string())?;
         }
         save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
@@ -3009,6 +3019,7 @@ pub fn create_save_set_core(
         compat,
         profile: base_profile,
         head_rev: None,
+        suppressed_push_rev: None,
         created_at: now,
         updated_at: now,
     };
@@ -3045,14 +3056,46 @@ pub fn restore_backup_core(
     } else {
         RevisionKind::PreRestore
     };
+    let now = library::now();
+    // Create a forward causal ActiveHead revision reusing the restored content
+    // so cross-device sync recognizes an intentional rollback as new progress
+    // rather than an outdated head to overwrite.
+    let restored_rev = if target_meta.head_rev.as_deref() == Some(target_rev.rev_id.as_str()) {
+        target_rev.clone()
+    } else {
+        let mut extra_parents = Vec::new();
+        if target_meta.head_rev.as_deref() != Some(target_rev.rev_id.as_str()) {
+            extra_parents.push(target_rev.rev_id.clone());
+        }
+        let child = SaveRevision {
+            version: STORE_VERSION,
+            rev_id: new_random_id("rev"),
+            parent_rev: target_meta.head_rev.clone(),
+            extra_parents,
+            set_id: set_id.to_owned(),
+            kind: RevisionKind::ActiveHead,
+            pinned: false,
+            label: None,
+            origin_device_id: None,
+            origin_device_name: None,
+            created_at: now,
+            groups: target_rev.groups.clone(),
+            registry_groups: target_rev.registry_groups.clone(),
+            total_bytes: target_rev.total_bytes,
+            content_digest: target_rev.content_digest.clone(),
+        };
+        save_revision(roots.data_dir, &child).map_err(|e| e.to_string())?;
+        child
+    };
     let mut next_target_meta = target_meta.clone();
-    next_target_meta.head_rev = Some(target_rev.rev_id.clone());
-    next_target_meta.updated_at = library::now();
+    next_target_meta.head_rev = Some(restored_rev.rev_id.clone());
+    next_target_meta.suppressed_push_rev = None;
+    next_target_meta.updated_at = now;
     let (pre_backup, _) = apply_revision_transactional(
         game_id,
         &mut occupant,
         &next_target_meta,
-        &target_rev,
+        &restored_rev,
         roots,
         reg_io,
         &TxOptions {
@@ -3065,6 +3108,7 @@ pub fn restore_backup_core(
         },
         || {
             save_set_meta(roots.data_dir, &next_target_meta).map_err(|e| e.to_string())?;
+            crate::save_sync::bump_local_head_seq(roots.data_dir);
             // Keep active_set_id and launch binding synchronized with what is now on disk!
             if switching_set {
                 index.active_set_id = set_id.to_owned();
@@ -5597,6 +5641,7 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
         return;
     };
     let _guard = saves::lock_profiles();
+    let outgoing_set_id = read_existing_game_sets(&data_dir, game_id).map(|i| i.active_set_id);
     let roots = build_roots(&data_dir, &drive_c, &game);
     let result = with_registry_io(app, &data_dir, &game, |reg_io| {
         switch_active_set_core(
@@ -5605,8 +5650,22 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
             &roots, reg_io,
         )
     });
-    if let Err(error) = result {
-        eprintln!("could not revert temporary save set for {game_id}: {error}");
+    match result {
+        Ok(_) => {
+            if let Some(out_id) = outgoing_set_id
+                && out_id != revert_to
+                && let Some(mut out_meta) = load_set_meta(&data_dir, &out_id)
+                && out_meta.head_rev.is_some()
+            {
+                // Mark the revision captured from the temporary session so
+                // automatic cross-device sync does not push temporary progress.
+                out_meta.suppressed_push_rev = out_meta.head_rev.clone();
+                let _ = save_set_meta(&data_dir, &out_meta);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not revert temporary save set for {game_id}: {error}");
+        }
     }
 }
 
