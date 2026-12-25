@@ -8,7 +8,7 @@
   import Icon from "./Icon.svelte";
   import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
-  import { MetadataSearch, type Candidates, metadataSources, sourceOf, workLabel, workTitles, workUrl, type MetadataSource } from "../lib/metadata.svelte";
+  import { MetadataSearch, explainMetadata, type Candidates, metadataSources, sourceOf, workLabel, workTitles, workUrl, type MetadataSource } from "../lib/metadata.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -112,7 +112,7 @@
       onapplied?.();
       onclose();
     } catch (e) {
-      lookup.error = String(e);
+      lookup.error = explainMetadata(e);
     } finally {
       saving = false;
     }
@@ -138,7 +138,7 @@
         onclose();
       }
     } catch (e) {
-      lookup.error = String(e);
+      lookup.error = explainMetadata(e);
     } finally {
       saving = false;
     }

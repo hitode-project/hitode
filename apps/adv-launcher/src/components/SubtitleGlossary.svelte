@@ -62,16 +62,19 @@
     note = "";
     try {
       if (action === "names" && catalog) {
-        const cast = await call<{ original: string; translated: string; gender?: string }[]>("metadata_characters", catalog, []);
+        const cast = await call<{ names: { original: string; translated: string; gender?: string }[]; missed: number }>("metadata_characters", catalog, { names: [], missed: 0 });
         const merged = mergeTables({ terms, names }, {
-          terms: "", names: cast.map(c => {
+          terms: "", names: cast.names.map(c => {
             const gender = c.gender === "f" ? t("女") : c.gender === "m" ? t("男") : "";
             return c.original + " = " + c.translated + (includeGender && gender ? " (" + gender + ")" : "");
           }).join("\n"),
         });
         const count = merged.names.split("\n").filter(Boolean).length - names.split("\n").filter(Boolean).length;
         names = merged.names;
-        note = count ? t("已添加 {0} 个人名，核对后保存。", count) : t("没有可添加的人名。");
+        note = [
+          (count || !cast.missed) && (count ? t("已添加 {0} 个人名，核对后保存。", count) : t("没有可添加的人名。")),
+          cast.missed && t("有 {0} 个角色未能获取，可稍后再次导入。", cast.missed),
+        ].filter(Boolean).join(" ");
       } else {
         const tables = await invokeHost<Vocabulary | null>("glossary_file", {
           export: action === "export" ? { terms, names } : null,

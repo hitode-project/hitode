@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { explainMetadata } from "../lib/metadata.svelte";
   import { onMount, untrack } from "svelte";
   import { changeCover, versions, type Choice, type CoverDraft } from "../lib/cover-art";
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
@@ -103,7 +104,7 @@
       page++;
       if (!choice && choices[0]) pick(choices[0]);
     } catch (e) {
-      loadError = String(e);
+      loadError = explainMetadata(e);
     } finally {
       loading = false;
     }
@@ -150,7 +151,7 @@
       }
       onclose();
     } catch (e) {
-      error = String(e);
+      error = explainMetadata(e);
     } finally {
       saving = false;
     }

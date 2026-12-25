@@ -43,6 +43,22 @@ export function vndbId(work: Novel): string | null {
   return id && /^v[1-9]\d*$/.test(id) ? id : null;
 }
 
+/** Explains a catalog command's error. The host's own text is for diagnosis. */
+export function explainMetadata(error: unknown): string {
+  const text = String(error);
+  const [, source, problem] = /^(VNDB|NextMoe|Bangumi) (unreachable|rate limit|unavailable: )/.exec(text) ?? [];
+  if (problem === "unreachable") return t("连不上 {0}，请检查网络后重试。", source);
+  if (problem === "rate limit") return t("{0} 请求过于频繁，请稍后再试。", source);
+  if (problem || /^Invalid \w+ (?:result|work|roster|reference)$/.test(text)) return t("资料来源暂时无法使用，请稍后重试。");
+  if (/^(?:Enter a title|Use a VNDB|Invalid VNDB link|Invalid Bangumi subject|Select a )/.test(text))
+    return t("请输入作品名称，或所选来源的作品 ID、链接。");
+  if (text.endsWith("has no such record")) return t("没有找到作品");
+  if (text.startsWith("Cover download failed")) return t("封面下载失败，请检查网络后重试。");
+  if (text.startsWith("Cover changed")) return t("封面已更新，请重新选择。");
+  if (/cover|image host/i.test(text)) return t("这张封面无法使用，请换一张。");
+  return text;
+}
+
 export type Candidates = { results: Novel[]; more: boolean };
 
 export async function searchNovels(source: MetadataSource, query: string, page = 1): Promise<Candidates> {
@@ -104,7 +120,7 @@ export class MetadataSearch {
       this.#page = page;
       this.searched = true;
     } catch (e) {
-      if (id === this.#request) this.error = String(e);
+      if (id === this.#request) this.error = explainMetadata(e);
     } finally {
       if (id === this.#request) this.busy = false;
     }

@@ -1,6 +1,7 @@
 //! Bangumi subjects and character details. Only game subjects can be linked.
 use super::{
-    Character, Developer, Results, Work, client, cover, decimal, find, request, string, vndb,
+    Character, Developer, Results, Roster, Work, client, cover, decimal, find, request, string,
+    vndb,
 };
 use serde_json::{Value, json};
 
@@ -99,32 +100,76 @@ pub(super) fn lookup(query: &str, page: u32) -> Result<Results, String> {
     })
 }
 
-pub(super) fn characters(id: &str) -> Result<Vec<Character>, String> {
+pub(super) fn characters(id: &str) -> Result<Roster, String> {
     let client = client()?;
     let cast: Vec<Value> = request(
         client.get(format!("{API}/subjects/{id}/characters")),
         "Bangumi",
     )?;
-    let mut pairs = Vec::new();
     // The roster has no localized names. Fetch details only on explicit
     // import and bound the number of individual lookups.
-    for key in ["主角", "配角"]
+    let ids: Vec<u64> = ["主角", "配角"]
         .into_iter()
         .flat_map(|role| cast.iter().filter(move |c| c["relation"] == role))
         .filter_map(|c| c["id"].as_u64())
         .take(16)
-    {
-        let detail: Value = request(client.get(format!("{API}/characters/{key}")), "Bangumi")?;
-        if let Some(original) = string(&detail["name"])
-            && let Some(translated) = fields(&detail, "简体中文名")
-                .next()
-                .or_else(|| fields(&detail, "中文名").next())
-            && let Some(pair) = Character::pair(original, translated, detail["gender"].as_str())
-        {
-            pairs.push(pair);
+        .collect();
+    details(&ids, |id| {
+        find(client.get(format!("{API}/characters/{id}")), "Bangumi")
+    })
+}
+
+/// Looks characters up four at a time and keeps the names that arrive. Four
+/// failures at once mean the service refuses or is gone, so the rest wait for
+/// the next import.
+fn details(
+    ids: &[u64],
+    fetch: impl Fn(u64) -> Result<Option<Value>, String> + Sync,
+) -> Result<Roster, String> {
+    let fetch = &fetch;
+    let mut names = Vec::new();
+    let mut answered = 0;
+    let mut error = None;
+    for batch in ids.chunks(4) {
+        let before = answered;
+        let replies: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = batch
+                .iter()
+                .map(|&id| scope.spawn(move || fetch(id)))
+                .collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        });
+        for reply in replies {
+            match reply {
+                Ok(detail) => {
+                    answered += 1;
+                    names.extend(detail.as_ref().and_then(character));
+                }
+                Err(e) => error = Some(e),
+            }
+        }
+        if answered == before {
+            break;
         }
     }
-    Ok(pairs)
+    match error {
+        Some(e) if answered == 0 => Err(e),
+        _ => Ok(Roster {
+            names,
+            missed: ids.len() - answered,
+        }),
+    }
+}
+
+fn character(detail: &Value) -> Option<Character> {
+    let translated = fields(detail, "简体中文名")
+        .next()
+        .or_else(|| fields(detail, "中文名").next())?;
+    Character::pair(
+        string(&detail["name"])?,
+        translated,
+        detail["gender"].as_str(),
+    )
 }
 
 #[cfg(test)]
@@ -144,5 +189,41 @@ mod tests {
         let entry = work(&item).unwrap();
         assert_eq!(entry.id, "bangumi:42");
         assert_eq!(entry.vndb_key().as_deref(), Some("vndb:v17"));
+    }
+
+    #[test]
+    fn a_failed_character_lookup_keeps_the_names_that_arrived() {
+        let detail = |id: u64| json!({"name": format!("原{id}"), "infobox": [{"key": "简体中文名", "value": format!("译{id}")}]});
+        let ids: Vec<u64> = (1..=10).collect();
+        let roster = details(&ids, |id| match id {
+            2 => Err("Bangumi unavailable: 500".into()),
+            3 => Ok(None),
+            _ => Ok(Some(detail(id))),
+        })
+        .unwrap();
+        let names: Vec<_> = roster.names.iter().map(|c| c.original.as_str()).collect();
+        assert_eq!(
+            names,
+            ["原1", "原4", "原5", "原6", "原7", "原8", "原9", "原10"]
+        );
+        assert_eq!(roster.missed, 1);
+
+        // A batch with no answer ends the import and leaves the rest missed.
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let roster = details(&ids, |id| {
+            asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if id > 4 {
+                Err("Bangumi rate limit reached".into())
+            } else {
+                Ok(Some(detail(id)))
+            }
+        })
+        .unwrap();
+        assert_eq!(
+            (roster.names.len(), roster.missed, asked.into_inner()),
+            (4, 6, 8)
+        );
+        assert!(details(&ids, |_| Err("offline".into())).is_err());
+        assert_eq!(details(&[], |_| unreachable!()).unwrap().missed, 0);
     }
 }

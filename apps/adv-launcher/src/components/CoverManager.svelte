@@ -8,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
   import { refreshCover } from "../lib/cover-art";
-  import { searchNovels, type Candidates } from "../lib/metadata.svelte";
+  import { explainMetadata, searchNovels, type Candidates } from "../lib/metadata.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
@@ -92,10 +92,10 @@
           outcomes[game.id] = { state: "review", candidates };
         }
       } catch (e) {
-        outcomes[game.id] = { state: "failed", error: String(e) };
+        outcomes[game.id] = { state: "failed", error: explainMetadata(e) };
         if (String(e).includes("rate limit")) {
           stopping = true;
-          error = String(e);
+          error = explainMetadata(e);
           break;
         }
       }

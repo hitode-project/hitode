@@ -148,6 +148,13 @@ pub struct Character {
     gender: Option<&'static str>,
 }
 
+/// The names a catalog supplied, and how many characters it failed to return.
+#[derive(Serialize)]
+pub struct Roster {
+    names: Vec<Character>,
+    missed: usize,
+}
+
 impl Character {
     fn pair(original: &str, translated: &str, gender: Option<&str>) -> Option<Self> {
         // A catalog value can only contribute a single editable name pair.
@@ -234,7 +241,10 @@ fn find<T: serde::de::DeserializeOwned>(
     builder: reqwest::blocking::RequestBuilder,
     source: &str,
 ) -> Result<Option<T>, String> {
-    let response = builder.send().map_err(|e| e.without_url().to_string())?;
+    let unavailable = |e: String| format!("{source} unavailable: {e}");
+    let response = builder
+        .send()
+        .map_err(|e| format!("{source} unreachable: {}", e.without_url()))?;
     if response.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
@@ -243,39 +253,35 @@ fn find<T: serde::de::DeserializeOwned>(
     }
     let response = response
         .error_for_status()
-        .map_err(|e| e.without_url().to_string())?;
+        .map_err(|e| unavailable(e.without_url().to_string()))?;
     let mut bytes = Vec::new();
     response
         .take(4 * 1024 * 1024 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format!("{source} unreachable: {e}"))?;
     if bytes.len() > 4 * 1024 * 1024 {
-        return Err(format!("{source} response is too large"));
+        return Err(unavailable("the response is too large".into()));
     }
     serde_json::from_slice(&bytes)
         .map(Some)
-        .map_err(|e| e.to_string())
+        .map_err(|e| unavailable(e.to_string()))
 }
 // The blocking client owns the connection pool and Android certificate
 // store. Only initialization is serialized. No lock is held for a request.
-fn vndb_client() -> Result<Client, String> {
+pub(crate) fn client() -> Result<Client, String> {
     static SHARED: Mutex<Option<Client>> = Mutex::new(None);
     let mut shared = SHARED.lock().unwrap();
     if let Some(client) = shared.as_ref() {
         return Ok(client.clone());
     }
-    let client = build_client(Some(Duration::from_secs(5)))?;
+    let client = build_client()?;
     *shared = Some(client.clone());
     Ok(client)
 }
 
-pub(crate) fn client() -> Result<Client, String> {
-    build_client(None)
-}
-
-fn build_client(connect_timeout: Option<Duration>) -> Result<Client, String> {
+fn build_client() -> Result<Client, String> {
     let builder = Client::builder()
-        .connect_timeout(connect_timeout)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(25))
         .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none());
@@ -345,7 +351,7 @@ fn kana<T: serde::de::DeserializeOwned>(
         *next = Some(Instant::now() + Duration::from_millis(1600));
     }
     request(
-        vndb_client()?
+        client()?
             .post(format!("https://api.vndb.org/kana/{endpoint}"))
             .timeout(Duration::from_secs(12))
             .json(body),
@@ -363,7 +369,7 @@ fn cache_cover<T>(
     let Some(image) = &novel.image else {
         return Ok(lock());
     };
-    let client = vndb_client()?;
+    let client = client()?;
     let (guard, name) = image.cache(quality, |url, tier| {
         let (mime, bytes) = download_cover(&client, url, tier)?;
         let guard = lock();
@@ -373,6 +379,10 @@ fn cache_cover<T>(
     })?;
     novel.cover = Some(name);
     Ok(guard)
+}
+
+fn download_failed(error: impl std::fmt::Display) -> String {
+    format!("Cover download failed: {error}")
 }
 
 fn download_cover(
@@ -385,7 +395,7 @@ fn download_cover(
         .timeout(tier.timeout())
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
+        .map_err(download_failed)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!(
             "Unexpected VNDB cover status: {}",
@@ -431,12 +441,12 @@ fn cover_body(
         .by_ref()
         .take(16384)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(download_failed)?;
     let size = imagesize::blob_size(&bytes).ok();
     if let Some(size) = size {
         tier.check_dimensions(size)?;
     }
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    reader.read_to_end(&mut bytes).map_err(download_failed)?;
     crate::covers::validate(mime, &bytes)?;
     if bytes.len() > limit {
         return Err("VNDB cover is too large".into());
@@ -572,7 +582,7 @@ fn source(
             .filter(|image| image.thumbnail == thumbnail)
     }
     .ok_or("Cover changed. Reload the selection.")?;
-    let client = vndb_client()?;
+    let client = client()?;
     let (mime, bytes) = image.cache(quality, |url, tier| download_cover(&client, url, tier))?;
     Ok(format!(
         "data:{mime};base64,{}",
@@ -773,16 +783,17 @@ pub async fn metadata_apply(
     .await
 }
 #[tauri::command]
-pub async fn metadata_characters(source: Source, work: String) -> Result<Vec<Character>, String> {
+pub async fn metadata_characters(source: Source, work: String) -> Result<Roster, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (linked, key) = work_id(&work)?;
-        match (source, linked) {
+        let names = match (source, linked) {
+            (Source::Bangumi, Source::Bangumi) => return bangumi::characters(key),
             (Source::Vndb, Source::Vndb) => vndb::characters(key),
-            (Source::Bangumi, Source::Bangumi) => bangumi::characters(key),
             (Source::NextMoe, Source::NextMoe) => nextmoe::characters(key),
             (Source::NextMoe, Source::Vndb) => nextmoe::characters_by_vndb(key),
             _ => Err("Incompatible catalog identifier".into()),
-        }
+        }?;
+        Ok(Roster { names, missed: 0 })
     })
     .await
     .map_err(|e| e.to_string())?
