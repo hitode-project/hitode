@@ -1106,8 +1106,12 @@ pub fn alert_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 env.sys
                     .set_event_handoff(event, adv_machine::WakePriority::Normal, signaler);
             } else {
+                // A bare alert stays pending until the waiter resumes.
+                // Keep the notifier's turn when arming preemption so adjacent
+                // alerts can coalesce (NT-PROC-2, PROC-MACH-5).
                 env.sys
                     .set_event_from(event, adv_machine::WakePriority::Normal, signaler);
+                env.sys.note_thread_alert();
             }
             Outcome::Return(status::SUCCESS)
         }
