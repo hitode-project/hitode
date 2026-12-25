@@ -35,8 +35,8 @@
 
 <div class="sources">
   <div class="top">
-    {#if needsConfirmation && !reader.selected.length}
-      <p class="prompt">{t("点选来源预览，可多选。确认后自动翻译。")}</p>
+    {#if needsConfirmation}
+      <p class="prompt">{t("已预选推荐来源，可调整后确认。")}</p>
     {:else}
       <button class="quiet" aria-pressed={!selected.length} onclick={() => onselect()}>
         {#if !selected.length}<Icon name="check" />{/if}{t("自动选择")}
@@ -72,7 +72,7 @@
     <p>{t("回到游戏推进一句对白，捕获到的文本来源会显示在这里。")}</p>
   {/if}
   <button class="quiet" onclick={ontrial}>{t("试读下一句")}<Icon name="chevron-right" size={14} /></button>
-  {#if selected.includes("")}<p>{t("已保存的来源尚未匹配，可重新选择。")}</p>{/if}
+  {#if reader.selected.includes("")}<p>{t("已保存的来源尚未匹配，可重新选择。")}</p>{/if}
   {#each order as name (name)}
     {@const line = reader.lines.get(name)!}
     {@const index = selected.indexOf(name)}

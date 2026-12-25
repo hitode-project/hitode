@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
+import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
 import { mergeTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
@@ -126,4 +126,25 @@ test("dialogue retains repeated lines in order and drops the oldest line at capa
   assert.equal(history.length, 64);
   assert.equal(history[0]!.translation, "64");
   assert.equal(history.at(-1)!.translation, "1");
+});
+
+// spec: HOST-OVL-11
+test("source confirmation clears on removal and preserves established dialogue across brief competition", () => {
+  const confidence = new SourceConfidence();
+  const lines = new Map<string, Line>();
+  const candidates = new Set<string>();
+  function show(source: string, text: string, at: number) {
+    lines.set(source, { source, signature: source, text, at, readyAt: at + 200 });
+    candidates.add(source);
+    return confidence.evaluate(lines, candidates, "A", at);
+  }
+  show("A", "「はい。」", 0);
+  assert.equal(show("B", "はい", 10).competing, false);
+  assert.equal(show("B", "いいえ。", 30).competing, true);
+  candidates.delete("B");
+  assert.equal(confidence.evaluate(lines, candidates, "A", 50).competing, false);
+  for (let i = 1; i <= 10; i++) show("A", i + "行目。", 500 * i);
+  assert.deepEqual(show("B", "別の文。", 5300), { stable: "A", competing: true });
+  candidates.delete("B");
+  assert.deepEqual(show("A", "続き。", 5800), { stable: "A", competing: false });
 });

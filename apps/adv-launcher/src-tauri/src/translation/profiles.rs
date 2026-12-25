@@ -36,6 +36,12 @@ pub(crate) struct Config {
     #[serde(default)]
     pub(super) protocol: Protocol,
     pub(super) base_url: String,
+    #[serde(default)]
+    pub(super) allow_lan_http: bool,
+    #[serde(default)]
+    pub(super) skip_usage: bool,
+    #[serde(default)]
+    pub(super) activation_id: String,
     pub(super) model: String,
     pub(super) target: String,
     #[serde(default = "default_context_turns")]
@@ -55,6 +61,9 @@ impl Default for Config {
             profile_name: String::new(),
             protocol: Protocol::OpenAI,
             base_url: String::new(),
+            allow_lan_http: false,
+            skip_usage: false,
+            activation_id: String::new(),
             model: String::new(),
             target: "auto".into(),
             context_turns: default_context_turns(),
@@ -74,6 +83,8 @@ pub(crate) struct Settings {
     profiles: Vec<Summary>,
     protocol: Protocol,
     base_url: String,
+    allow_lan_http: bool,
+    activation_id: String,
     model: String,
     target: String,
     context_turns: usize,
@@ -109,6 +120,11 @@ impl Config {
         self.profile_name = self.profile_name.trim().into();
         self.base_url = self.base_url.trim().trim_end_matches('/').into();
         self.model = self.model.trim().into();
+        self.skip_usage = previous.skip_usage
+            && !self.profile_id.is_empty()
+            && self.protocol == previous.protocol
+            && self.model == previous.model
+            && self.base_url == previous.base_url;
         self.context_turns = self.context_limit();
         self.system_prompt = self.system_prompt.trim().into();
         self.api_key = match self.api_key.take() {
@@ -185,6 +201,12 @@ impl Profiles {
             profiles,
             protocol: active.protocol,
             base_url: active.base_url.clone(),
+            allow_lan_http: active.allow_lan_http,
+            activation_id: if active.activation_id.is_empty() {
+                active.profile_id.clone()
+            } else {
+                active.activation_id.clone()
+            },
             model: active.model.clone(),
             target: active.target.clone(),
             context_turns: active.context_limit(),
@@ -200,6 +222,9 @@ impl Profiles {
 
     fn save(&mut self, mut config: Config) -> Result<(), Error> {
         config.prepare(&self.active)?;
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|_| "storage")?;
+        config.activation_id = format!("{:032x}", u128::from_le_bytes(nonce));
         if config.profile_id.is_empty() {
             let mut bytes = [0; 16];
             getrandom::fill(&mut bytes).map_err(|_| "storage")?;
@@ -251,6 +276,22 @@ impl Translations {
             session.profiles = Profiles::load(&self.path)?.into();
         }
         Ok(session)
+    }
+
+    // Learning a provider capability must not cancel the successful stream.
+    pub(super) fn remember_options(&self, revision: u64, effort: bool, usage: bool) {
+        let mut session = self.session.lock().unwrap();
+        if session.revision != revision {
+            return;
+        }
+        let profiles = std::sync::Arc::make_mut(&mut session.profiles);
+        if effort {
+            profiles.active.effort = None;
+        }
+        profiles.active.skip_usage |= usage;
+        if let Ok(protection) = STORE.write(&self.path, profiles) {
+            profiles.protection = Some(protection);
+        }
     }
 
     fn update(
@@ -317,12 +358,29 @@ pub(crate) async fn list_translation_models(
 pub(crate) async fn test_translation_config(
     state: State<'_, Translations>,
     mut config: Config,
-) -> Result<(), Error> {
-    config.prepare(&state.session.lock().unwrap().profiles.active)?;
-    test_connection(config).await
+) -> Result<bool, Error> {
+    let revision = {
+        let session = state.session.lock().unwrap();
+        let active = &session.profiles.active;
+        config.prepare(active)?;
+        (!config.profile_id.is_empty()
+            && config.model == active.model
+            && config.base_url == active.base_url
+            && config.protocol == active.protocol
+            && config.effort == active.effort
+            && config.api_key == active.api_key)
+            .then_some(session.revision)
+    };
+    let (effort, usage) = test_connection(config).await?;
+    if (effort || usage)
+        && let Some(revision) = revision
+    {
+        state.remember_options(revision, effort, usage);
+    }
+    Ok(effort)
 }
 
-async fn test_connection(mut config: Config) -> Result<(), Error> {
+async fn test_connection(mut config: Config) -> Result<(bool, bool), Error> {
     // Use the actual streaming API, but never send a custom prompt, game
     // reading, previous dialogue or glossary to a service being tested.
     config.system_prompt.clear();
@@ -330,9 +388,17 @@ async fn test_connection(mut config: Config) -> Result<(), Error> {
         target: "en".into(),
         ..Default::default()
     };
-    api::translate(&config, &instructions, &[], "こんにちは。", |_| {})
-        .await
-        .map(drop)
+    let mut call = api::Call::default();
+    api::translate(
+        &config,
+        &instructions,
+        &[],
+        "こんにちは。",
+        &mut call,
+        |_| {},
+    )
+    .await?;
+    Ok((call.omitted_effort, call.omitted_usage))
 }
 
 #[cfg(test)]
@@ -380,6 +446,37 @@ mod tests {
         assert!(api::endpoint(&next).is_err());
         next.base_url = "https://example.org/v1?key=private".into();
         assert!(api::endpoint(&next).is_err());
+    }
+
+    // spec: HOST-OVL-11
+    #[test]
+    fn learned_options_survive_restart_without_extending_consent_to_an_edited_profile() {
+        let dir = std::env::temp_dir().join(format!("hitode-learned-{}", std::process::id()));
+        let service = Translations::new(&dir);
+        let saved = service
+            .update(|profiles| {
+                profiles.save(Config {
+                    base_url: "https://example.org/v1".into(),
+                    model: "mock".into(),
+                    ..Default::default()
+                })
+            })
+            .unwrap();
+        service.remember_options(saved.revision, true, true);
+        let restored = Profiles::load(&service.path).unwrap();
+        assert!(restored.active.effort.is_none() && restored.active.skip_usage);
+        assert_eq!(restored.active.activation_id, saved.activation_id);
+        let mut next = restored.active;
+        next.model = "other".into();
+        next.effort = Some(Effort::Low);
+        let changed = service.update(|profiles| profiles.save(next)).unwrap();
+        service.remember_options(saved.revision, true, false);
+        assert_ne!(changed.activation_id, saved.activation_id);
+        assert_eq!(
+            Profiles::load(&service.path).unwrap().active.effort,
+            Some(Effort::Low)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // spec: HOST-OVL-11

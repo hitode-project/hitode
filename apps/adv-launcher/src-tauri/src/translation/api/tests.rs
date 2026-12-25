@@ -383,3 +383,150 @@ fn model_listing_uses_the_gateway_prefix_and_never_posts_a_prompt() {
     });
     server.join().unwrap();
 }
+
+// spec: HOST-OVL-11
+#[test]
+fn lan_http_requires_consent_and_a_private_literal() {
+    let mut config = Config {
+        model: "test".into(),
+        ..Default::default()
+    };
+    for host in ["192.168.1.23", "172.16.4.1", "10.0.1.2", "[fd01::1]"] {
+        config.base_url = format!("http://{host}:11434/v1");
+        config.allow_lan_http = false;
+        assert_eq!(endpoint(&config), Err("address"));
+        config.allow_lan_http = true;
+        assert!(endpoint(&config).is_ok());
+        assert!(models_url(&config).is_ok());
+    }
+    for host in [
+        "example.com",
+        "192.168.1.23.example.net",
+        "172.32.0.1",
+        "169.254.169.254",
+        "user@192.168.1.2",
+    ] {
+        config.base_url = format!("http://{host}/v1");
+        assert_eq!(endpoint(&config), Err("address"));
+    }
+}
+
+// spec: HOST-OVL-11
+#[test]
+fn usage_uses_final_cumulative_counts_and_separate_chat_trailers() {
+    let mut chat = Stream::default();
+    assert!(!chat.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n").unwrap());
+    assert!(
+        chat.push(b"data: {\"choices\":[],\"usage\":{\"total_tokens\":37}}\n\n")
+            .unwrap()
+    );
+    assert_eq!(chat.tokens, Some(37));
+    let mut claude = Stream {
+        protocol: Protocol::Claude,
+        ..Default::default()
+    };
+    claude.push(b"data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"output_tokens\":1}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":7}}\n\n").unwrap();
+    assert_eq!(claude.tokens, Some(37));
+    let mut gemini = Stream {
+        protocol: Protocol::Gemini,
+        ..Default::default()
+    };
+    gemini.push(b"data: {\"usageMetadata\":{\"totalTokenCount\":33}}\n\ndata: {\"usageMetadata\":{\"totalTokenCount\":37}}\n\n").unwrap();
+    assert_eq!(gemini.tokens, Some(37));
+}
+
+// spec: HOST-OVL-11
+#[test]
+fn gateway_retries_only_explicitly_rejected_options_and_reports_http_failures() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let config = Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "test".into(),
+        ..Default::default()
+    };
+    let server = std::thread::spawn(move || {
+        for (code, body) in [
+            (
+                400,
+                r#"{"error":{"message":"unknown parameter reasoning_effort"}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"message":{"content":"success"}}],"usage":{"total_tokens":37}}"#,
+            ),
+            (401, ""),
+            (403, ""),
+            (402, ""),
+            (429, ""),
+            (400, "invalid model"),
+            (503, ""),
+        ] {
+            let mut io = BufReader::new(listener.accept().unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(io.read_line(&mut headers).unwrap(), 0);
+            }
+            let length = headers
+                .to_lowercase()
+                .lines()
+                .find_map(|s| s.strip_prefix("content-length: ")?.parse().ok())
+                .unwrap();
+            let mut bytes = vec![0; length];
+            io.read_exact(&mut bytes).unwrap();
+            let request: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(request.get("reasoning_effort").is_some(), code != 200);
+            assert_eq!(request["stream_options"]["include_usage"], true);
+            write!(io.get_mut(),"HTTP/1.1 {code} Test\r\nContent-Type: application/json\r\nConnection: close\r\nRetry-After: 15\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+        }
+    });
+    tauri::async_runtime::block_on(async {
+        let mut call = Call::default();
+        assert_eq!(
+            translate(
+                &config,
+                &Instructions::default(),
+                &[],
+                "test",
+                &mut call,
+                |_| {}
+            )
+            .await
+            .unwrap(),
+            "success"
+        );
+        assert!(call.omitted_effort);
+        assert_eq!(call.usage.lock().unwrap().requests, 2);
+        assert_eq!(call.usage.lock().unwrap().tokens, 37);
+        for error in [
+            "auth",
+            "auth",
+            "payment",
+            "rateLimit",
+            "invalidRequest",
+            "server",
+        ] {
+            let mut call = Call::default();
+            assert_eq!(
+                translate(
+                    &config,
+                    &Instructions::default(),
+                    &[],
+                    "test",
+                    &mut call,
+                    |_| {}
+                )
+                .await,
+                Err(error)
+            );
+            assert_eq!(call.usage.lock().unwrap().requests, 1);
+            if error == "rateLimit" {
+                assert_eq!(call.retry_after, 15);
+            }
+        }
+    });
+    server.join().unwrap();
+}

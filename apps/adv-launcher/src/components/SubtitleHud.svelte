@@ -15,7 +15,7 @@
   import { compose, endsDialogue, originalLang, remember, type Dialogue, type Reading } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
-    translationStream, translationTarget, type TranslationConfig, type Vocabulary,
+    translationStream, translationTarget, type TranslationConfig, type Usage, type Vocabulary,
   } from "../lib/translation";
   import Icon from "./Icon.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -24,6 +24,7 @@
   import SubtitleBar from "./SubtitleBar.svelte";
   import SubtitleGlossary from "./SubtitleGlossary.svelte";
   import SubtitleSources from "./SubtitleSources.svelte";
+  import TranslationService from "./TranslationService.svelte";
   import TranslationProfileSelect from "./TranslationProfileSelect.svelte";
 
   interface Props {
@@ -49,15 +50,26 @@
   let offered = $state(untrack(() => !!reader.options.suggestAuto));
   let hidden = $state(false);
   let automatic = $state(false);
+  let configuring = $state(false);
+  let blocked = $state("");
+  let usage = $state<Usage>({ requests: 0, reported: 0, tokens: 0 });
+  let service = $state.raw<TranslationConfig>();
+  const always = $derived(!!service?.activationId && reader.options.autoService === service.activationId);
   let error = $state("");
   let tab = $state<Tab>("text");
   const choosing = $derived(tab === "streams");
   const needsConfirmation = $derived(automatic && reader.needsConfirmation);
   let draft = $state.raw<string[]>();
+  const previewSources = $derived.by(() => {
+    if (draft) return draft;
+    if (needsConfirmation && (!reader.selected.length || reader.selected.includes("")) && reader.preferred) {
+      return [reader.preferred];
+    }
+    return reader.selected;
+  });
   let reviewing = $state(false);
   let selected = $state<Dialogue>();
   const browsing = $derived(reviewing || !!selected);
-  let service = $state.raw<TranslationConfig>();
   const tabs = $derived<{ value: Tab; label: string }[]>([
     { value: "text", label: t("字幕") },
     ...(enabled ? [{ value: "streams" as const, label: t("文本来源") }] : []),
@@ -82,6 +94,7 @@
 
   function tryReading() {
     if (!finishEditing()) return;
+    if (needsConfirmation) draft = previewSources;
     trial = new Map(Array.from(reader.lines, ([source, line]) => [source, line.text]));
     onresume();
   }
@@ -105,7 +118,17 @@
       reader.select(names ?? []);
     }
   }
+  function configure() {
+    if (!finishEditing()) return;
+    dismiss();
+    configuring = true;
+    if (!panel) onopen();
+  }
   export function finishEditing() {
+    if (configuring) {
+      configuring = false;
+      return false;
+    }
     if (quick && !quick.value.trim()) {
       quick = undefined;
       return true;
@@ -117,7 +140,7 @@
   }
   function resume() {
     if (!finishEditing()) return;
-    if (draft?.length && current) reader.select(draft);
+    if (choosing && needsConfirmation && current && previewSources.length) reader.select(previewSources);
     onresume();
   }
   function openBar() {
@@ -126,9 +149,10 @@
   }
 
   function setAutomatic(value: boolean) {
+    if (value && blocked) return configure();
     automatic = value;
     offered = false;
-    reader.save({ suggestAuto: value });
+    reader.save({ suggestAuto: value, ...(!value ? { autoService: undefined } : {}) });
     if (value && reader.needsConfirmation && reader.candidates.size) {
       if (!panel) onopen();
       pickTab("streams");
@@ -160,8 +184,10 @@
   function applyConfig(next: TranslationConfig) {
     if (service && next.revision <= service.revision) return;
     if (service) pickTab(tab);
-    automatic = false;
-    if (service) offered = false;
+    automatic = !service && enabled && !!next.model && !!next.activationId && reader.options.autoService === next.activationId;
+    blocked = "";
+    if (service || automatic) offered = false;
+    if (reader.options.autoService && reader.options.autoService !== next.activationId) reader.save({ autoService: undefined });
     if (live && service) live.translation = "";
     error = "";
     service = next;
@@ -191,8 +217,8 @@
   let stream = $state.raw<ReturnType<typeof translationStream>>();
   const current = $derived.by((): Dialogue | undefined => {
     if (tab !== "streams") return selected ?? live;
-    const preview = draft?.length
-      ? compose(reader.lines, draft, reader.options.clean ?? [])
+    const preview = needsConfirmation
+      ? compose(reader.lines, previewSources, reader.options.clean ?? [])
       : reader.reading;
     if (preview?.source === live?.source && preview?.text === live?.text) return live;
     return preview && { text: preview.text, source: preview.source, translation: "" };
@@ -331,15 +357,27 @@
     if (!enabled) return;
     const stopReader = untrack(() => reader.connect(reason => { error = reason; enabled = false; }));
     const stopMenu = onHostEvent<string>("subtitle-menu", menuAction);
-    const client = translationStream((value, message, done) => {
+    const client = translationStream(({ text: value, error: reason, done, usage: totals, retryAfter, omittedEffort }) => {
+      if (totals) usage = totals;
+      if (omittedEffort) notice = t("服务不支持思考强度，已改为跟随服务。");
       if (!pending) return;
       if (!done) {
         partial = value;
         return;
       }
-      if (message) {
+      if (reason === "auth" || reason === "payment") {
+        blocked = translationError(reason);
+        setAutomatic(false);
+        request();
+        return;
+      }
+      if (reason) {
         failed = pending;
-        problem = message;
+        problem = translationError(reason);
+        if (retryAfter && automatic && pending === live && !retried) {
+          const item = pending;
+          retryTimer = setTimeout(() => request(item, false, true), retryAfter * 1000);
+        }
       } else {
         pending.translation = value;
         pending.language = target?.lang ?? "";
@@ -350,6 +388,7 @@
     });
     stream = client;
     return () => {
+      clearTimeout(retryTimer);
       stopMenu();
       pickTab("text");
       stopReader();
@@ -360,7 +399,12 @@
     };
   });
 
-  function request(item?: Dialogue, manual = false) {
+  let retryTimer: ReturnType<typeof setTimeout> | undefined;
+  let retried = false;
+  function request(item?: Dialogue, manual = false, retry = false) {
+    clearTimeout(retryTimer);
+    retried = retry;
+    if (item && blocked) return configure();
     if (!item || item === queuedSelection) queuedSelection = undefined;
     partial = problem = "";
     failed = undefined;
@@ -380,7 +424,7 @@
   // must never be treated as a new request.
   $effect.pre(() => {
     const item = live;
-    const active = automatic && enabled && !choosing && !needsConfirmation &&
+    const active = automatic && enabled && !configuring && !choosing && !needsConfirmation &&
       !reader.skipping && stream && service?.model && instructions && !hidden;
     const context = instructions;
     untrack(() => {
@@ -551,7 +595,17 @@
   {/each}
 {/snippet}
 
-{#if panel && quick}
+{#if panel && configuring}
+  <div class="panel" role="dialog" aria-modal="true" aria-label={t("翻译提供方")}>
+    <header>
+      <button class="quiet" onclick={() => configuring = false}><Icon name="chevron-left" />{t("返回")}</button>
+      <h2>{t("字幕与翻译")}</h2>
+    </header>
+    <div class="inner scroll">
+      <TranslationService onconfigured={config => { applyConfig(config); configuring = false; }} />
+    </div>
+  </div>
+{:else if panel && quick}
   <form class="panel quick" aria-label={quick.kind === "names" ? t("加入人名表") : t("加入术语表")}
     onsubmit={event => { event.preventDefault(); void completeQuick(!!quick?.entry); }}>
     <div class="row">
@@ -577,8 +631,8 @@
       <div data-pad-tabs>
         <SettingsSeg label={t("字幕与翻译")} value={tab} onpick={pickTab} options={tabs} />
       </div>
-      <button class="primary" data-pad-default onclick={resume}>
-        {draft?.length && current ? t("确认并继续") : glossary?.hasChanges() ? t("保存并继续") : t("继续")}
+      <button class="primary" data-pad-default onclick={resume} disabled={choosing && needsConfirmation && (!previewSources.length || !current)}>
+        {choosing && needsConfirmation ? t("确认并继续") : glossary?.hasChanges() ? t("保存并继续") : t("继续")}
       </button>
     </header>
     {#if tab === "style"}
@@ -631,7 +685,7 @@
         </section>
         <section class="controls scroll">
           {#if tab === "streams"}
-            <SubtitleSources {reader} ontrial={tryReading} selected={draft ?? reader.selected} onselect={selectSources} {needsConfirmation} />
+            <SubtitleSources {reader} ontrial={tryReading} selected={previewSources} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
             {#if !history.length}<p class="empty">{t("暂无历史对话。")}</p>{/if}
@@ -648,15 +702,26 @@
                 if (!value && !finishEditing()) return;
                 error = "";
                 enabled = value;
-                reader.save({ enabled: value });
+                reader.save({ enabled: value, ...(!value ? { autoService: undefined } : {}) });
               }} />
             </div>
             {#if enabled && service?.model}
+              {#if blocked}
+                <button class="quiet confirm" onclick={configure}>{blocked} · {t("去修改")}<Icon name="chevron-right" size={16} /></button>
+              {/if}
               <div class="row">
                 {t("自动翻译")}
                 <SettingsSwitch {touch} label={t("自动翻译")} checked={automatic} onchange={setAutomatic} />
               </div>
-              {#if needsConfirmation}
+              {#if automatic}
+                <div class="row">
+                  {t("本游戏始终自动翻译")}
+                  <SettingsSwitch {touch} label={t("本游戏始终自动翻译")} checked={always}
+                    onchange={value => reader.save({ autoService: value ? service?.activationId : undefined })} />
+                </div>
+                <p class="hint">{t("开启后，下次启动会向当前提供方发送对白，可能产生费用。")}</p>
+              {/if}
+              {#if needsConfirmation || reader.hasAlternatives}
                 <button class="quiet confirm" onclick={() => pickTab("streams")}>
                   {t("确认文本来源")}<Icon name="chevron-right" size={16} />
                 </button>
@@ -669,11 +734,19 @@
               {#if service.profiles.length > 1}
                 <TranslationProfileSelect config={service} disabled={switching} onpick={switchProfile} />
               {/if}
+              {#if !blocked}
+                <button class="quiet confirm" onclick={configure}>{t("翻译提供方")}<Icon name="chevron-right" size={16} /></button>
+              {/if}
+              <p class="hint">{t("本局请求 {0} 次 · 已报告 {1} Token", usage.requests, usage.reported ? usage.tokens : "—")}
+                {#if usage.reported < usage.requests} · {t("部分用量未返回")}{/if}
+              </p>
               <p class="hint">{service.model} · {target?.label}<br />{service.contextTurns
                 ? t("翻译时，当前原文、近期对话和词表会发送至 {0}。", service.baseUrl)
                 : t("翻译时，当前原文和词表会发送至 {0}。", service.baseUrl)}</p>
-            {:else if enabled && service}
-              <p class="hint">{t("请先在设置的「字幕与翻译」中配置翻译服务。")}</p>
+            {:else}
+              <button class="quiet confirm" onclick={configure}>
+                {service?.model ? t("翻译提供方") : t("配置翻译服务")}<Icon name="chevron-right" size={16} />
+              </button>
             {/if}
             {#if enabled}
               <div class="actions">
@@ -705,11 +778,11 @@
 {:else if enabled && playing && !hidden}
   <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
-    {reader} onopen={openBar}
+    {reader} onopen={openBar} onfix={blocked ? configure : undefined}
     ontranslate={service?.model && live && !choice && (!automatic || failed === live)
       ? () => { offered = false; request(live, true); } : undefined}
     onauto={offered && service?.model && !automatic ? () => setAutomatic(true) : undefined}
-    translation={visible?.translation ?? ""} problem={visible?.problem ?? ""} {target} />
+    translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
   {#if choice && !integrated && (menuItems.length || !inTauri)}
     <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
       {@render selectionActions()}

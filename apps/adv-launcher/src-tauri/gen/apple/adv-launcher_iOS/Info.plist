@@ -37,7 +37,7 @@
 	<key>NSFaceIDUsageDescription</key>
 	<string>Verify your identity before revealing, copying or exporting saved API keys.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Connect on the local network for LocalDevVPN JIT, LAN save sync and games on your own server.</string>
+	<string>Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.</string>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UIStatusBarHidden</key>

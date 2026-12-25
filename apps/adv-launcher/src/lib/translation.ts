@@ -29,6 +29,8 @@ export interface TranslationConfig {
   profiles: { id: string; name: string; model: string; protocol: TranslationConfig["protocol"] }[];
   protocol: "openai" | "gemini" | "claude";
   baseUrl: string;
+  allowLanHttp: boolean;
+  activationId: string;
   model: string;
   target: string;
   contextTurns: number;
@@ -64,7 +66,7 @@ export interface Vocabulary {
 export function emptyTranslationConfig(): TranslationConfig {
   return {
     profileId: "", profileName: "", profiles: [],
-    protocol: "openai", baseUrl: "", model: "", target: "auto",
+    protocol: "openai", baseUrl: "", allowLanHttp: false, activationId: "", model: "", target: "auto",
     contextTurns: defaultContextTurns, effort: "low", maxTokens: null, systemPrompt: "", hasKey: false, revision: 0,
   };
 }
@@ -100,7 +102,7 @@ export function translationError(reason: unknown): string {
     case "transfer": return t("请检查迁移密码和加密配置。");
     case "transferSize": return t("加密配置超过 1 MiB。");
     case "profile": return t("翻译配置已变更，请重新选择。");
-    case "address": return t("请输入 HTTPS 地址。本机回环地址可使用 HTTP。");
+    case "address": return t("请使用 HTTPS 或本机回环地址。局域网 HTTP 需填写私有 IP 并明确允许。");
     case "model": return t("请输入模型名称。");
     case "key": return t("请检查 API 密钥格式。");
     case "storage": return t("无法读写翻译设置。");
@@ -113,14 +115,27 @@ export function translationError(reason: unknown): string {
     case "truncated": return t("译文已截断，请提高输出上限或降低思考强度。");
     case "filtered": return t("模型或服务拒绝翻译这段内容。");
     case "response": return t("翻译服务返回的内容无效或不完整。");
-    case "server": return t("翻译服务出错，请检查地址和模型。");
+    case "payment": return t("服务要求付款，请检查余额或账单。");
+    case "notFound": return t("未找到接口或模型，请检查地址与模型名称。");
+    case "invalidRequest": return t("服务不接受请求，请检查模型和高级选项。");
+    case "tooLarge": return t("请求过大，请减少上下文或词表。");
+    case "server": return t("翻译服务异常，请稍后重试。");
     default: return t("翻译失败。");
   }
 }
 
 type Instructions = Vocabulary & { target: string };
 
+export interface Usage {
+  requests: number;
+  reported: number;
+  tokens: number;
+}
+
 interface Update {
+  usage?: Usage;
+  retryAfter?: number;
+  omittedEffort?: boolean;
   request: string;
   text: string;
   done: boolean;
@@ -129,14 +144,14 @@ interface Update {
 
 // Keep one listener for the game. Streaming updates replace the full result
 // and may arrive after a newer line or cancellation.
-export function translationStream(show: (text: string, error: string, done: boolean) => void) {
+export function translationStream(show: (update: Update) => void) {
   let active = "";
   let revision = 0;
   let sent: Instructions | undefined;
-  const listener = subscribeHost<Update>("game-translation", ({ request, text, done, error }) => {
-    if (request !== active) return;
-    if (done) active = "";
-    show(text, error ? translationError(error) : "", done);
+  const listener = subscribeHost<Update>("game-translation", update => {
+    if (update.request !== active) return;
+    if (update.done) active = "";
+    show(update);
   });
   const ready = listener.ready.then(() => true, () => false);
 
@@ -160,7 +175,7 @@ export function translationStream(show: (text: string, error: string, done: bool
       if (request !== active) return;
       active = "";
       sent = undefined;
-      show("", translationError(reason), true);
+      show({ request, text: "", error: String(reason), done: true });
     });
   }
   return { submit, close() { listener.close(); submit(); } };

@@ -3,6 +3,7 @@
 export interface SubtitleOptions {
   enabled?: boolean;
   suggestAuto?: boolean;
+  autoService?: string | undefined;
   position?: { x: number; y: number } | undefined;
   sync?: boolean;
   code?: string;
@@ -46,6 +47,52 @@ export function advanceLine(change: Change, previous: Line | undefined, now: num
 }
 
 const burstMs = 150;
+
+// Compare matching draws, not edit distance: a single changed character
+// can reverse a short reply. Keep punctuation-only reactions distinct.
+function comparable(text: string) {
+  const normalized = text.normalize("NFKC").replace(/\s/g, "");
+  return normalized.replace(/[「」『』“”"、。,.!?…]/gu, "") || normalized;
+}
+
+export class SourceConfidence {
+  private last: Line | undefined;
+  private settled = 0;
+  private mirrors = new Set<string>();
+
+  evaluate(lines: Map<string, Line>, candidates: Set<string>, preferred: string, now: number) {
+    const line = lines.get(preferred);
+    const last = this.last;
+    if (!line || !candidates.has(preferred) || last?.source !== preferred) {
+      this.settled = 0;
+      this.mirrors.clear();
+    } else if (last !== line && now >= last.readyAt && last.text !== line.text) {
+      this.settled++;
+    }
+    this.last = line;
+    if (!line || !candidates.has(preferred)) return { stable: "", competing: !!preferred || candidates.size > 1 };
+    let competing = false;
+    let key: string | undefined;
+    for (const source of this.mirrors) if (!candidates.has(source)) this.mirrors.delete(source);
+    for (const source of candidates) {
+      if (source === preferred) continue;
+      const other = lines.get(source)!;
+      if (Math.abs(line.at - other.at) <= burstMs) {
+        key ??= comparable(line.text);
+        if (comparable(other.text) === key) {
+          this.mirrors.add(source);
+          continue;
+        }
+        this.mirrors.delete(source);
+      }
+      if (other.at > line.at + burstMs) this.mirrors.delete(source);
+      if (!this.mirrors.has(source)) competing = true;
+    }
+    const stable = this.settled >= 3 ? preferred : "";
+    if (competing && !stable) this.settled = 0;
+    return { stable, competing };
+  }
+}
 const ending = /[。、！？…」』]$/u;
 
 // Keep the Japanese font for kana. An empty HTML lang marks unknown text.

@@ -102,6 +102,8 @@ fn append(profiles: &mut Profiles, entries: Vec<Config>) -> Result<(), Error> {
         // Never let a portable identifier overwrite or inherit a local key.
         config.profile_id.clear();
         profiles.save(config)?;
+        // Consent to send over cleartext is device-local.
+        profiles.active.allow_lan_http = false;
     }
     if !current.is_empty() {
         profiles.select(&current)?;

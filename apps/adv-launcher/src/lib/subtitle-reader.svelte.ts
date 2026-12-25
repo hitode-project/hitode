@@ -2,7 +2,7 @@ import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { call, commandQueue, subscribeHost } from "./bridge";
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { t } from "./i18n.svelte";
-import { advanceLine, compose, menuRedraw, replacesHook, restoreSources, sourceKind, type Change, type Cleanup, type Line, type SubtitleOptions } from "./subtitles";
+import { SourceConfidence, advanceLine, compose, menuRedraw, replacesHook, restoreSources, sourceKind, type Change, type Cleanup, type Line, type SubtitleOptions } from "./subtitles";
 
 let nextSubscription = 0;
 
@@ -18,11 +18,14 @@ export class SubtitleReader {
   private readonly sendReaderCommand = commandQueue();
   selected = $state.raw<string[]>([]);
   readonly candidates = new SvelteSet<string>();
-  private multiple = $state(false);
-  preferred = $derived(this.manual || this.hook || this.gdi);
+  private confidence = new SourceConfidence();
+  private stable = $state("");
+  private competing = $state(false);
+  preferred = $derived(this.manual || this.stable || this.hook || this.gdi || this.candidates.values().next().value || "");
+  hasAlternatives = $derived(!this.selected.length && !!this.stable && this.competing);
   needsConfirmation = $derived(this.selected.length
     ? this.selected.includes("") && this.candidates.size > 0
-    : this.multiple || (!!this.preferred && !this.candidates.has(this.preferred)));
+    : !this.stable && this.competing);
   reading = $derived(compose(
     this.lines, this.selected.length ? this.selected : [this.preferred],
     this.options.clean ?? [], !this.selected.length && !this.manual && !!this.hook,
@@ -72,7 +75,9 @@ export class SubtitleReader {
   private reset() {
     this.lines.clear();
     this.candidates.clear();
-    this.multiple = false;
+    this.confidence = new SourceConfidence();
+    this.stable = "";
+    this.competing = false;
     this.codeRequest++;
     this.explicit = false;
     this.restoreSelection();
@@ -90,7 +95,10 @@ export class SubtitleReader {
     }
     const kind = sourceKind(change, menu, this.candidates.has(source));
     if (kind === "candidate") this.candidates.add(source);
-    else this.candidates.delete(source);
+    else {
+      this.candidates.delete(source);
+      if (this.stable === source) this.stable = "";
+    }
     if (kind === "ignore") {
       if (this.manual === source) this.manual = "";
       if (this.hook === source) this.hook = "";
@@ -156,8 +164,11 @@ export class SubtitleReader {
           restore();
         } else if (this.observe(change, now, menu)) changed = true;
       }
-      // Losing a candidate must not silently resume an unconfirmed translation.
-      if (this.candidates.size > 1) this.multiple = true;
+      if (readings.length) {
+        const result = this.confidence.evaluate(this.lines, this.candidates, this.preferred, now);
+        this.stable = result.stable;
+        this.competing = result.competing;
+      }
       if (changed && !this.explicit && this.options.sources?.length) this.restoreSelection();
     });
     // WebKit can deliver concurrent commands out of order. Finish the old

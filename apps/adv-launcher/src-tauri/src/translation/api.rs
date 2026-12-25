@@ -1,6 +1,6 @@
 //! Shared request lifecycle and SSE framing. Each protocol supplies the
 //! request body, authentication and its own completion signal.
-use super::{Config, Error, Instructions, Protocol, Turn, claude, gemini, openai};
+use super::{Config, Error, Instructions, Protocol, Turn, Usage, claude, gemini, openai};
 use crate::credentials::validate_endpoint_url;
 use reqwest::{Client, RequestBuilder, Url, header::CONTENT_TYPE};
 use serde::Serialize;
@@ -12,7 +12,22 @@ use tokio::{
 };
 
 fn base_url(config: &Config) -> Result<Url, Error> {
-    let url = validate_endpoint_url(&config.base_url, false).map_err(|_| "address")?;
+    let url =
+        validate_endpoint_url(&config.base_url, config.allow_lan_http).map_err(|_| "address")?;
+    if url.scheme() == "http" && config.allow_lan_http {
+        let host = url.host_str().ok_or("address")?;
+        let local = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| match ip {
+                    std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+                    std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+                });
+        if !local {
+            return Err("address");
+        }
+    }
     let gemini_stream = config.protocol == Protocol::Gemini && url.query() == Some("alt=sse");
     if (url.query().is_some() && !gemini_stream) || url.fragment().is_some() {
         return Err("address");
@@ -177,11 +192,15 @@ async fn shared_client() -> Result<&'static Client, Error> {
     CLIENT.get_or_try_init(|| async { client() }).await
 }
 
-async fn send(request: RequestBuilder) -> Result<reqwest::Response, Error> {
-    let response = request.send().await.map_err(network)?;
+fn checked(response: reqwest::Response) -> Result<reqwest::Response, Error> {
     match response.status().as_u16() {
         200..=299 => Ok(response),
+        400 | 422 => Err("invalidRequest"),
         401 | 403 => Err("auth"),
+        402 => Err("payment"),
+        404 => Err("notFound"),
+        408 | 504 => Err("timeout"),
+        413 => Err("tooLarge"),
         429 => Err("rateLimit"),
         _ => Err("server"),
     }
@@ -211,7 +230,12 @@ pub(super) async fn models(config: &Config) -> Result<Vec<String>, Error> {
     let mut budget = 4 * 1024 * 1024usize;
     // Follow only protocol cursors on the original endpoint, never a server URL.
     for _ in 0..32 {
-        let mut response = send(authorize(client.get(url.clone()), config)).await?;
+        let mut response = checked(
+            authorize(client.get(url.clone()), config)
+                .send()
+                .await
+                .map_err(network)?,
+        )?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(network)? {
             budget = budget.checked_sub(chunk.len()).ok_or("models")?;
@@ -266,15 +290,111 @@ pub(super) async fn models(config: &Config) -> Result<Vec<String>, Error> {
     Err("models")
 }
 
+fn rejects_effort(protocol: Protocol, message: &str) -> bool {
+    let fields: &[&str] = match protocol {
+        Protocol::OpenAI => &["reasoning_effort", "reasoning effort"],
+        Protocol::Claude => &["output_config", "outputconfig", "effort"],
+        Protocol::Gemini => &[
+            "thinkingconfig",
+            "thinkinglevel",
+            "thinkingbudget",
+            "thinking_config",
+        ],
+    };
+    fields.iter().any(|field| message.contains(field))
+}
+
+fn rejected_parameter(message: &str) -> bool {
+    [
+        "not support",
+        "unsupported",
+        "unknown",
+        "unrecognized",
+        "unexpected",
+        "not permitted",
+        "not allowed",
+        "extra_forbidden",
+        "invalid",
+        "不支持",
+    ]
+    .iter()
+    .any(|s| message.contains(s))
+}
+
+#[derive(Default)]
+pub(super) struct Call {
+    pub usage: std::sync::Arc<std::sync::Mutex<Usage>>,
+    pub omitted_effort: bool,
+    pub omitted_usage: bool,
+    pub retry_after: u64,
+}
+
+impl Call {
+    async fn post(&self, request: RequestBuilder) -> Result<reqwest::Response, Error> {
+        self.usage.lock().unwrap().requests += 1;
+        request.send().await.map_err(network)
+    }
+}
+
 pub(super) async fn translate(
     config: &Config,
     instructions: &Instructions,
     context: &[Turn],
     text: &str,
+    call: &mut Call,
     mut preview: impl FnMut(&str),
 ) -> Result<String, Error> {
     let client = shared_client().await?;
-    let mut response = send(request(client, config, instructions, context, text)?).await?;
+    let mut response = call
+        .post(request(client, config, instructions, context, text)?)
+        .await?;
+    // Only a named, rejected option can be removed, once per option.
+    while matches!(response.status().as_u16(), 400 | 422) {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(network)? {
+            if body.len() + chunk.len() > 16384 {
+                return Err("invalidRequest");
+            }
+            body.extend_from_slice(&chunk);
+        }
+        let message = String::from_utf8_lossy(&body).to_ascii_lowercase();
+        let effort = config.effort.is_some()
+            && !call.omitted_effort
+            && rejects_effort(config.protocol, &message);
+        let usage = config.protocol == Protocol::OpenAI
+            && !config.skip_usage
+            && !call.omitted_usage
+            && (message.contains("stream_options") || message.contains("include_usage"));
+        if !rejected_parameter(&message) || !(effort || usage) {
+            return Err("invalidRequest");
+        }
+        call.omitted_effort |= effort;
+        call.omitted_usage |= usage;
+        let mut reduced = config.clone();
+        if call.omitted_effort {
+            reduced.effort = None;
+        }
+        reduced.skip_usage |= call.omitted_usage;
+        response = call
+            .post(request(client, &reduced, instructions, context, text)?)
+            .await?;
+    }
+    if response.status().as_u16() == 429 {
+        call.retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| {
+                let value = v.to_str().ok()?.trim();
+                value.parse::<u64>().ok().or_else(|| {
+                    let time = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+                    (time.timestamp() - chrono::Utc::now().timestamp())
+                        .try_into()
+                        .ok()
+                })
+            })
+            .unwrap_or_default();
+    }
+    let mut response = checked(response)?;
 
     // Some gateways return one JSON response to a streaming request.
     // Bound either format, including metadata.
@@ -292,7 +412,18 @@ pub(super) async fn translate(
     let mut next_preview = Instant::now();
     loop {
         // Only wake for a deadline while there is undisplayed content.
-        let chunk = if stream.text.len() == shown {
+        let chunk = if stream.finished {
+            // Never delay a completed reply on a gateway that omits [DONE].
+            match timeout_at(
+                Instant::now() + Duration::from_millis(250),
+                response.chunk(),
+            )
+            .await
+            {
+                Ok(Ok(chunk)) => Ok(chunk),
+                _ => break,
+            }
+        } else if stream.text.len() == shown {
             response.chunk().await
         } else if Instant::now() >= next_preview {
             preview(&stream.text);
@@ -318,6 +449,11 @@ pub(super) async fn translate(
     if json {
         stream.event()?;
     }
+    if let Some(tokens) = stream.tokens {
+        let mut usage = call.usage.lock().unwrap();
+        usage.tokens = usage.tokens.saturating_add(tokens);
+        usage.reported += 1;
+    }
     if !stream.finished || stream.text.trim().is_empty() {
         return Err("response");
     }
@@ -334,6 +470,9 @@ struct Stream {
     data: Vec<u8>,
     text: String,
     finished: bool,
+    tokens: Option<u64>,
+    input_tokens: u64,
+    done: bool,
 }
 
 impl Stream {
@@ -359,7 +498,10 @@ impl Stream {
             if line.is_empty() && !self.data.is_empty() {
                 self.event()?;
                 self.data.clear();
-                if self.finished {
+                // Chat Completions can send usage after the stop choice.
+                if self.finished
+                    && (self.protocol != Protocol::OpenAI || self.tokens.is_some() || self.done)
+                {
                     return Ok(true);
                 }
             } else if let Some(data) = line.strip_prefix(b"data:") {
@@ -376,12 +518,49 @@ impl Stream {
 
     fn event(&mut self) -> Result<(), Error> {
         if self.protocol == Protocol::OpenAI && self.data == b"[DONE]" {
+            self.done = true;
             self.finished = true;
             return Ok(());
         }
         let value: Value = serde_json::from_slice(&self.data).map_err(|_| "response")?;
         if !value["error"].is_null() {
             return Err("server");
+        }
+        match self.protocol {
+            Protocol::OpenAI => {
+                if let Some(total) = value["usage"]["total_tokens"].as_u64() {
+                    self.tokens = Some(total);
+                }
+                if self.finished {
+                    return Ok(());
+                }
+            }
+            Protocol::Gemini => {
+                if let Some(total) = value["usageMetadata"]["totalTokenCount"].as_u64() {
+                    self.tokens = Some(total);
+                }
+            }
+            Protocol::Claude => {
+                let usage = if value["type"] == "message_start" {
+                    &value["message"]["usage"]
+                } else {
+                    &value["usage"]
+                };
+                if usage["input_tokens"].is_u64() {
+                    self.input_tokens = [
+                        "input_tokens",
+                        "cache_creation_input_tokens",
+                        "cache_read_input_tokens",
+                    ]
+                    .iter()
+                    .fold(0u64, |total, field| {
+                        total.saturating_add(usage[field].as_u64().unwrap_or_default())
+                    });
+                }
+                if let Some(output) = usage["output_tokens"].as_u64() {
+                    self.tokens = Some(self.input_tokens.saturating_add(output));
+                }
+            }
         }
         self.finished = match self.protocol {
             Protocol::OpenAI => openai::read(&value, &mut self.text),

@@ -23,11 +23,12 @@
     waiting: boolean;
     profile: string;
     onopen: () => void;
+    onfix: (() => void) | undefined;
     reader: SubtitleReader;
     ontranslate: (() => void) | undefined;
     onauto: (() => void) | undefined;
   }
-  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, needsConfirmation, waiting, profile, reader, onopen, ontranslate, onauto }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(translationColor(target?.color ?? "zh", profile));
   const passthrough = $derived(style.locked && !style.selectLocked);
@@ -41,6 +42,13 @@
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();
   let dragging = $state(false);
+  let alternatives = $state(false);
+  $effect(() => {
+    alternatives = reader.hasAlternatives;
+    if (!reader.hasAlternatives) return;
+    const timer = setTimeout(() => alternatives = false, 3500);
+    return () => clearTimeout(timer);
+  });
   let drag: {
     id: number;
     x: number;
@@ -165,12 +173,12 @@
             </button>
           {/if}
         {:else if problem}
-          {#if passthrough || !ontranslate}
+          {#if passthrough || (!ontranslate && !onfix)}
             <span class="problem" role="alert">{problem}</span>
           {:else}
-            <button class="problem" aria-label={t("重试")} onclick={ontranslate}>
+            <button class="problem" aria-label={onfix ? t("去修改") : t("重试")} onclick={onfix ?? ontranslate}>
               <span role="alert">{problem}</span>
-              <strong><Icon name="refresh" size={16} stroke={1.7} />{t("重试")}</strong>
+              <strong>{#if onfix}{t("去修改")}{:else}<Icon name="refresh" size={16} stroke={1.7} />{t("重试")}{/if}</strong>
             </button>
           {/if}
         {:else}
@@ -180,6 +188,9 @@
           {:else if reserve}
             <span class="translation" aria-label={t("翻译中…")}>…</span>
           {/if}
+        {/if}
+        {#if alternatives && !waiting && !problem && !needsConfirmation}
+          <span class="prompt">{t("发现其他文本来源，已保留当前来源")}</span>
         {/if}
         {#if interactive && onauto && !needsConfirmation && !waiting && !problem}
           <button class="prompt" onclick={onauto}>{t("开启自动翻译")}</button>

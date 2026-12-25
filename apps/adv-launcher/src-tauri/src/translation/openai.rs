@@ -12,6 +12,8 @@ struct Chat<'a> {
     model: &'a str,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<super::profiles::Effort>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_completion_tokens: Option<u32>,
@@ -31,6 +33,7 @@ pub(super) fn request(
     let body = Chat {
         model: &config.model,
         stream: true,
+        stream_options: (!config.skip_usage).then(|| serde_json::json!({"include_usage":true})),
         reasoning_effort: config.effort,
         max_completion_tokens: config.max_tokens,
         prompt_cache_key: (url.host_str() == Some("api.openai.com"))

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{Emitter, State, WebviewWindow, async_runtime};
+use tauri::{Emitter, Manager, State, WebviewWindow, async_runtime};
 
 // Only these error codes cross IPC. Service bodies and HTTP errors can
 // contain the input, credentials or private endpoint details.
@@ -29,12 +29,41 @@ enum Protocol {
     Claude,
 }
 
+#[derive(Clone, Copy, Default, Serialize)]
+struct Usage {
+    requests: u64,
+    tokens: u64,
+    reported: u64,
+}
+
+#[derive(Default)]
+struct Backoff {
+    until: Option<tokio::time::Instant>,
+    strikes: u32,
+}
+
+impl Backoff {
+    fn limited(&mut self, retry_after: u64) -> u64 {
+        let seconds = (5 << self.strikes).max(retry_after.min(86400));
+        self.strikes = (self.strikes + 1).min(4);
+        self.until = Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
+        seconds
+    }
+}
+
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Update<'a> {
     request: &'a str,
     text: &'a str,
     done: bool,
     error: Option<Error>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    retry_after: u64,
+    omitted_effort: bool,
+    #[serde(skip)]
+    omitted_usage: bool,
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -132,6 +161,8 @@ impl Cache {
 #[derive(Default)]
 struct Session {
     profiles: Arc<Profiles>,
+    usage: Arc<Mutex<Usage>>,
+    backoff: Arc<Mutex<Backoff>>,
     revision: u64,
     instructions: Arc<Instructions>,
     task: Option<async_runtime::JoinHandle<()>>,
@@ -143,6 +174,7 @@ impl Session {
     fn reset(&mut self) {
         self.cancel();
         self.revision += 1;
+        self.backoff = Default::default();
         self.instructions = Default::default();
         self.cache = Default::default();
     }
@@ -178,17 +210,24 @@ impl Session {
             return;
         }
         let profiles = self.profiles.clone();
+        let usage = self.usage.clone();
+        let backoff = self.backoff.clone();
         let instructions = self.instructions.clone();
         let cache = self.cache.clone();
         self.task = Some(async_runtime::spawn(async move {
-            let publish = |text: &str, done, error| {
-                send(Update {
-                    request: &request,
-                    text,
-                    done,
-                    error,
-                });
-            };
+            let publish =
+                |text: &str, done: bool, error, retry_after, learned: Option<&api::Call>| {
+                    send(Update {
+                        request: &request,
+                        text,
+                        done,
+                        error,
+                        usage: done.then(|| *usage.lock().unwrap()),
+                        retry_after,
+                        omitted_effort: learned.is_some_and(|call| call.omitted_effort),
+                        omitted_usage: learned.is_some_and(|call| call.omitted_usage),
+                    });
+                };
             if mode == Mode::Normal {
                 let cached = cache
                     .lock()
@@ -199,18 +238,27 @@ impl Session {
                     .find(|(input, _)| input.as_ref() == text)
                     .map(|(_, output)| output.clone());
                 if let Some(output) = cached {
-                    publish(&output, true, None);
+                    publish(&output, true, None, 0, None);
                     return;
                 }
             }
-            if !settle.is_zero() {
-                tokio::time::sleep(settle).await;
-            }
+            let until = backoff.lock().unwrap().until;
+            let ready = tokio::time::Instant::now() + settle;
+            tokio::time::sleep_until(until.map_or(ready, |limit| limit.max(ready))).await;
             let context = cache.lock().unwrap().previous(mode, &text);
             let config = &profiles.active;
-            match api::translate(config, &instructions, &context, &text, |partial| {
-                publish(partial, false, None)
-            })
+            let mut call = api::Call {
+                usage: usage.clone(),
+                ..Default::default()
+            };
+            match api::translate(
+                config,
+                &instructions,
+                &context,
+                &text,
+                &mut call,
+                |partial| publish(partial, false, None, 0, None),
+            )
             .await
             {
                 Ok(output) => {
@@ -222,9 +270,17 @@ impl Session {
                         }
                         cache.remember(mode, text, output.clone(), config.context_limit());
                     }
-                    publish(&output, true, None);
+                    *backoff.lock().unwrap() = Backoff::default();
+                    publish(&output, true, None, 0, Some(&call));
                 }
-                Err(error) => publish("", true, Some(error)),
+                Err(error) => {
+                    let delay = if error == "rateLimit" {
+                        backoff.lock().unwrap().limited(call.retry_after)
+                    } else {
+                        0
+                    };
+                    publish("", true, Some(error), delay, None);
+                }
             }
         }));
     }
@@ -244,7 +300,9 @@ impl Translations {
     }
 
     pub fn stop(&self) {
-        self.session.lock().unwrap().reset();
+        let mut session = self.session.lock().unwrap();
+        session.reset();
+        session.usage = Default::default();
     }
 }
 
@@ -284,6 +342,16 @@ pub(crate) fn game_translate(
         Duration::from_millis(settle_ms),
         mode,
         move |update| {
+            if update.omitted_effort || update.omitted_usage {
+                let app = window.app_handle().clone();
+                async_runtime::spawn_blocking(move || {
+                    app.state::<Translations>().remember_options(
+                        revision,
+                        update.omitted_effort,
+                        update.omitted_usage,
+                    );
+                });
+            }
             let _ = window.emit_to(window.label(), "game-translation", update);
         },
     );
@@ -338,6 +406,16 @@ mod tests {
         assert_eq!(cache.context_len, 2);
         assert_eq!(cache.recent.len(), 2);
         assert_eq!(cache.recent.front().unwrap().1.as_ref(), "wind");
+    }
+
+    // spec: HOST-OVL-11
+    #[test]
+    fn rate_limits_defer_new_lines_and_respect_longer_server_delays() {
+        let mut delay = Backoff::default();
+        assert_eq!(delay.limited(0), 5);
+        assert_eq!(delay.limited(0), 10);
+        assert_eq!(delay.limited(60), 60);
+        assert!(delay.until.unwrap() > tokio::time::Instant::now() + Duration::from_secs(55));
     }
 
     // spec: HOST-OVL-11
