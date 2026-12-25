@@ -1,6 +1,10 @@
 //! Native WinMM consumption and sequencing over the session mixer. Wine's
 //! original module supplies its remaining exports through ordinary imports.
-use std::{collections::VecDeque, path::Path};
+//! Pinning distribution ACM drivers lets short streams reuse translated code.
+use std::{
+    collections::{BTreeSet, VecDeque},
+    path::Path,
+};
 
 use adv_abi::{
     Conv, Registry,
@@ -57,9 +61,7 @@ struct Callbacks {
 }
 
 #[derive(Default)]
-struct Mp3Driver {
-    retained: bool,
-}
+struct PinnedDrivers(BTreeSet<u32>);
 
 pub(super) fn register(registry: &mut Registry) {
     for (index, &(name, _, argc)) in exports::EXPORTS.iter().enumerate() {
@@ -167,7 +169,7 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
     machine.ext.insert(stream::Streams::default());
     machine.ext.insert(sound::Sound::default());
     machine.ext.insert(Callbacks::default());
-    machine.ext.insert(Mp3Driver::default());
+    machine.ext.insert(PinnedDrivers::default());
     let mut exports: Vec<_> = exports::EXPORTS
         .iter()
         .map(|&(name, ordinal, _)| Export { name, ordinal })
@@ -283,7 +285,7 @@ fn forward(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
         .map(Ok)
         .unwrap_or_else(|| imported(env, ORIGINAL, name));
     match import {
-        Ok(open) if name == "OpenDriver" && !env.ext.get::<Mp3Driver>().retained => {
+        Ok(open) if name == "OpenDriver" => {
             let module = Import::bind(env, ORIGINAL, "GetDriverModuleHandle");
             let add_ref = Import::bind(env, "ntdll.dll", "LdrAddRefDll");
             open.call(env, args, move |env, result| {
@@ -291,7 +293,7 @@ fn forward(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
                 if driver != 0
                     && let (Some(module), Some(add_ref)) = (module, add_ref)
                 {
-                    return keep_decoder(env, driver, module, add_ref);
+                    return pin_acm_driver(env, driver, module, add_ref);
                 }
                 Outcome::Return(driver)
             })
@@ -301,10 +303,9 @@ fn forward(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
     }
 }
 
-// A short ACM stream may be the only user of the MP3 driver. Hold one
-// loader reference to the distribution image across streams. Wine still
-// opens and closes every driver instance and owns all stream state.
-fn keep_decoder(env: &mut Env<'_>, driver: u32, module: Import, add_ref: Import) -> Outcome {
+// Wine still opens and closes every driver instance and owns all stream state.
+fn pin_acm_driver(env: &mut Env<'_>, driver: u32, module: Import, add_ref: Import) -> Outcome {
+    const LDR_ADDREF_DLL_PIN: u32 = 1;
     let last_error = env.ctx().teb + adv_machine::layout::teb::LAST_ERROR;
     let Ok(error) = env.cpu.read_u32(last_error) else {
         return Outcome::Return(driver);
@@ -315,18 +316,21 @@ fn keep_decoder(env: &mut Env<'_>, driver: u32, module: Import, add_ref: Import)
     };
     module.call(env, vec![driver], move |env, result| {
         let base = result.value();
+        if env.ext.get::<PinnedDrivers>().0.contains(&base) {
+            return finish(env);
+        }
         let builtin = env
             .ext
             .try_get::<adv_nt::identity::Images>()
             .and_then(|images| images.0.get(&base))
-            .is_some_and(|m| m.name == "l3codeca.acm" && m.table().is_some());
-        if !builtin || env.ext.get::<Mp3Driver>().retained {
+            .is_some_and(|m| m.name.ends_with(".acm") && m.table().is_some());
+        if !builtin {
             return finish(env);
         }
-        env.ext.get_mut::<Mp3Driver>().retained = true;
-        add_ref.call(env, vec![0, base], move |env, status| {
-            let ok = status.value() == 0;
-            env.ext.get_mut::<Mp3Driver>().retained = ok;
+        add_ref.call(env, vec![LDR_ADDREF_DLL_PIN, base], move |env, status| {
+            if status.value() == 0 {
+                env.ext.get_mut::<PinnedDrivers>().0.insert(base);
+            }
             finish(env)
         })
     })

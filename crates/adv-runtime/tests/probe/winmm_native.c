@@ -299,10 +299,17 @@ static void formats(void)
         check("format-close", !waveOutClose(output));
     }
 }
-/* spec: WINE-AUD-11 NAT-BODY-1 */
+/* Write a field of the MPEG-1 Layer III side information, MSB first. */
+static void put_bits(unsigned char *frame, unsigned bit, unsigned width, unsigned value)
+{
+    for (unsigned i = 0; i < width; ++i, ++bit)
+        frame[bit / 8] |= ((value >> (width - i - 1)) & 1) << (7 - bit % 8);
+}
+
+/* spec: WINE-AUD-11 */
 static void mp3_streams(void)
 {
-    /* Four silent MPEG-1 Layer III frames, 128 kbit/s, mono, no padding. */
+    /* Four mono frames at 128 kbit/s and 44.1 kHz, without a bit reservoir. */
     static unsigned char frames[4][417];
     static unsigned char first[16384], pcm[16384];
     DWORD used = 0;
@@ -316,10 +323,21 @@ static void mp3_streams(void)
         frames[i][1] = 0xfb;
         frames[i][2] = 0x90;
         frames[i][3] = 0xc0;
+        for (unsigned granule = 0; granule < 2; ++granule) {
+            unsigned bit = 32 + 18 + 59 * granule;
+            put_bits(frames[i], bit, 12, 3);       /* part2_3_length */
+            put_bits(frames[i], bit + 12, 9, 1);   /* one big_values pair */
+            put_bits(frames[i], bit + 21, 8, 202); /* global_gain */
+            put_bits(frames[i], bit + 34, 5, 1);   /* Huffman table 1 */
+        }
     }
     for (unsigned i = 0; i < 3; ++i) {
         HACMSTREAM stream = NULL;
         ACMSTREAMHEADER h = {0};
+        /* Table 1 encodes (1,0) as 01 plus a sign bit. Reverse both
+         * granules in the middle stream, then repeat the first input. */
+        for (unsigned j = 0; j < 4; ++j)
+            frames[j][21] = i == 1 ? 0x68 : 0x4c;
         check("mp3-open", !acmStreamOpen(&stream, NULL, &src.wfx, &dst, NULL, 0, 0, 0));
         memset(pcm, i + 1, sizeof(pcm));
         h.cbStruct = sizeof(h);
@@ -329,16 +347,34 @@ static void mp3_streams(void)
         h.cbDstLength = sizeof(pcm);
         check("mp3-prepare", !acmStreamPrepareHeader(stream, &h, 0));
         check("mp3-convert", !acmStreamConvert(stream, &h, ACM_STREAMCONVERTF_BLOCKALIGN));
-        check("mp3-consumed", h.cbSrcLengthUsed == sizeof(frames) && h.cbDstLengthUsed > 0);
+        check("mp3-consumed", h.cbSrcLengthUsed == sizeof(frames) &&
+              h.cbDstLengthUsed > 0 && h.cbDstLengthUsed <= sizeof(pcm));
+        DWORD n = 0;
+        while (n < h.cbDstLengthUsed && !pcm[n]) ++n;
+        check("mp3-nonzero", n < h.cbDstLengthUsed);
         if (!i) {
             used = h.cbDstLengthUsed;
             memcpy(first, pcm, used);
             module = GetModuleHandleW(L"l3codeca.acm");
         }
-        check("mp3-pcm", used == h.cbDstLengthUsed && !memcmp(first, pcm, used));
+        check("mp3-pcm", used == h.cbDstLengthUsed &&
+              (memcmp(first, pcm, used) != 0) == (i == 1));
         check("mp3-unprepare", !acmStreamUnprepareHeader(stream, &h, 0));
         check("mp3-close", !acmStreamClose(stream, 0));
         check("mp3-resident", module && module == GetModuleHandleW(L"l3codeca.acm"));
+    }
+}
+
+/* spec: WINE-AUD-11 */
+static void adpcm_drivers(void)
+{
+    const WCHAR *names[] = {L"msadp32.acm", L"imaadp32.acm"};
+    for (unsigned i = 0; i < 2; ++i) {
+        HDRVR driver = OpenDriver(names[i], NULL, 0);
+        check("adpcm-open", driver != NULL);
+        HMODULE module = GetDriverModuleHandle(driver);
+        CloseDriver(driver, 0, 0);
+        check("adpcm-resident", module && module == GetModuleHandleW(names[i]));
     }
 }
 
@@ -349,6 +385,7 @@ int main(void)
     formats();
     named_sound();
     mp3_streams();
+    adpcm_drivers();
     CloseHandle(completed);
     puts("native winmm ok");
     return 0;
