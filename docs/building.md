@@ -105,27 +105,30 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 
 ## Text reader DLL
 
-The release workflow builds the x86 reader once on Windows and adds the
-module and notices to the Wine tree for all three platforms. For local
-builds, use an x86 MSVC developer prompt with Ninja and CMake 3.20 or newer.
+The pinned Wine distribution contains the x86 reader, so tests, local builds
+and releases use the same file. After changing `tools/text_reader`, build it
+again, publish a new distribution in `hitode-wine` with the LunaTranslator
+source archive attached, and update `tools/release/wine.json`. Use an x86 MSVC
+developer prompt with Ninja and CMake 3.20 or newer.
 Set `LUNATRANSLATOR` to a checkout of [LunaTranslator at
 `1cafa7beee2548a8ad82ff26151bab092378fc88`](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88).
 Set `ADV_WINE_DIST` to an independent copy of the complete stripped Wine
 installation. Run from the Hitode root.
 
 ```bat
+python tools/fixtures/check_hcode.py "%LUNATRANSLATOR%"
 cmake -S tools/text_reader -B target/scratch/text_reader -G Ninja -DCMAKE_BUILD_TYPE=Release "-DLUNAHOOK_ROOT=%LUNATRANSLATOR%/src/NativeImpl/LunaHook"
 cmake --build target/scratch/text_reader
 cmake --install target/scratch/text_reader --prefix "%ADV_WINE_DIST%"
 ```
 
 On the test and packaging host, point `ADV_WINE_DIST` at that same installation.
-Run `cargo test -p adv-shell --lib subtitles` to check the x86 engine callbacks.
-The usual `python3 tools/macos/package_launcher.py all` build includes the
-adapted `lib/wine/i386-windows/LunaHook32.dll` and its original GPLv3
-license and attribution under `share/hitode/licenses/LunaHook/`. Keep these
-files together. The release license archive includes the notices, the
-adapter source and the source URL for the exact LunaTranslator revision.
+Run `cargo test -p adv-shell --lib subtitles` to check the x86 engine callbacks
+and that the installed adapter sources match `tools/text_reader`.
+The installation keeps `lib/wine/i386-windows/LunaHook32.dll` together with its
+original GPLv3 license, attribution and adapter sources in
+`share/hitode/licenses/LunaHook/`. The release license archive copies that
+directory, whose notice names the exact LunaTranslator revision.
 When updating the checkout, update `upstream_revision` and the modification
 notice in `tools/text_reader/CMakeLists.txt` and verify the upstream terms.
 

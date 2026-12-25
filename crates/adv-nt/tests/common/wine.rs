@@ -19,6 +19,7 @@ pub fn dist() -> Option<PathBuf> {
     };
     for required in [
         "lib/wine/i386-windows/ntdll.dll",
+        "lib/wine/i386-windows/LunaHook32.dll",
         "lib/wine/i386-unix/win32u.so",
         "share/hitode/identity/ntdll.dll.tsv",
         "share/hitode/prefix/system.reg",

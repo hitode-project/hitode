@@ -112,5 +112,7 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/NOTICE.json" CONTENT [=[
   "note": "Hitode contributors modified LunaHook32.dll on 2026-12-19 to use a read-only guest registry, callbacks and the upstream PiAS, Leaf and MAGES character tables. Distributed under GPLv3 without warranty. See LICENSE."
 }
 ]=] @ONLY)
+# The adapter sources go with the DLL they built.
 install(FILES "${LUNAHOOK_ROOT}/../../../LICENSE" "${CMAKE_CURRENT_BINARY_DIR}/NOTICE.json"
+    CMakeLists.txt engines.cpp guest.cpp guest.h runtime.h
     DESTINATION share/hitode/licenses/LunaHook)

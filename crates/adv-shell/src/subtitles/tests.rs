@@ -13,7 +13,9 @@ mod wine {
 // spec: HOST-OVL-10 WINE-UNIX-8 EXEC-PROBE-1
 #[test]
 fn japanese_draws_and_hcode_streams_share_the_live_reader() {
-    let Some(dist) = wine::dist() else { return };
+    if wine::dist().is_none() {
+        return;
+    }
     let run = |name: &str| {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -27,14 +29,26 @@ fn japanese_draws_and_hcode_streams_share_the_live_reader() {
         assert!(status.success(), "{name}");
     };
     run("draws_and_engine_entries");
-    if dist
-        .join("lib/wine/i386-windows")
-        .join(provider::MODULE)
-        .is_file()
-    {
-        run("engine_callback");
-        run("dynamic_registration");
-        run("direct_reader");
+    run("engine_callback");
+    run("dynamic_registration");
+    run("direct_reader");
+}
+
+/// The distribution carries the sources its reader was built from. An adapter
+/// change needs a new distribution before these tests can cover it.
+#[test]
+fn the_pinned_reader_matches_the_adapter_sources() {
+    let Some(dist) = wine::dist() else { return };
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/text_reader");
+    for entry in std::fs::read_dir(sources).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap();
+        let packed = dist.join("share/hitode/licenses/LunaHook").join(name);
+        assert!(
+            std::fs::read(&path).unwrap() == std::fs::read(packed).unwrap_or_default(),
+            "{name:?} differs from the reader in ADV_WINE_DIST: build and pin a new \
+             distribution (docs/building.md)"
+        );
     }
 }
 
@@ -42,47 +56,43 @@ fn japanese_draws_and_hcode_streams_share_the_live_reader() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn draws_and_engine_entries() {
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    let engines = dist
-        .join("lib/wine/i386-windows")
-        .join(provider::MODULE)
-        .is_file();
-    check_reader(&dist, &probes, engines.then_some(("SRPGStudio", "ひとで")));
+    check_reader(&dist, &probes, ("SRPGStudio", "ひとで"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn engine_callback() {
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    check_reader(&dist, &probes, Some(("Retouch1", "あいう")));
+    check_reader(&dist, &probes, ("Retouch1", "あいう"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn dynamic_registration() {
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    check_reader(&dist, &probes, Some(("IronGameSystem", "あ")));
+    check_reader(&dist, &probes, ("IronGameSystem", "あ"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn direct_reader() {
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    check_reader(&dist, &probes, Some(("ShinaRio READ", "あいうえお")));
+    check_reader(&dist, &probes, ("ShinaRio READ", "あいうえお"));
 }
 
-fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Option<(&str, &str)>) {
+fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): (&str, &str)) {
     let root = std::env::temp_dir().join(format!("adv-subtitles-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
     let exe = game.join("subtitles.exe");
     std::fs::copy(probes.join("subtitles.exe"), &exe).unwrap();
-    if let Some(("Retouch1", _)) = expected {
+    if name == "Retouch1" {
         std::fs::copy(probes.join("resident.dll"), game.join("resident.dll")).unwrap();
-    } else if let Some(("IronGameSystem", _)) = expected {
+    } else if name == "IronGameSystem" {
         std::fs::write(game.join("igs_sample.exe"), []).unwrap();
-    } else if let Some(("ShinaRio READ", _)) = expected {
+    } else if name == "ShinaRio READ" {
         std::fs::write(game.join("RIO.INI"), b"v2.50").unwrap();
-    } else if expected.is_some() {
+    } else {
         // An empty marker and a system string API are enough for SRPGStudio.
         std::fs::write(game.join("runtime.rts"), []).unwrap();
     }
@@ -158,29 +168,27 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         reader.update(&mut session, frame, &keys);
         readings.extend(rx.try_iter().flatten());
     }
-    if let Some((name, text)) = expected {
-        // Give character streams their quiet period and directly read
-        // buffers a chance to return from their first scheduled sample.
-        let settle = Instant::now() + Duration::from_secs(2);
-        while reader.state.next.is_some()
-            || (name == "ShinaRio READ"
-                && Instant::now() < settle
-                && !readings.iter().any(|r| r.engine.as_deref() == Some(name)))
-        {
-            let result = session.run(reader.deadline(step()));
-            assert!(matches!(result, Stop::Paused), "{result:?}");
-            let frame = session.presented_frames();
-            reader.update(&mut session, frame, &keys);
-            readings.extend(rx.try_iter().flatten());
-        }
-        assert!(
-            readings
-                .iter()
-                .any(|reading| reading.engine.as_deref() == Some(name) && reading.text == text),
-            "{readings:?}"
-        );
+    // Give character streams their quiet period and directly read
+    // buffers a chance to return from their first scheduled sample.
+    let settle = Instant::now() + Duration::from_secs(2);
+    while reader.state.next.is_some()
+        || (name == "ShinaRio READ"
+            && Instant::now() < settle
+            && !readings.iter().any(|r| r.engine.as_deref() == Some(name)))
+    {
+        let result = session.run(reader.deadline(step()));
+        assert!(matches!(result, Stop::Paused), "{result:?}");
+        let frame = session.presented_frames();
+        reader.update(&mut session, frame, &keys);
+        readings.extend(rx.try_iter().flatten());
     }
-    if let Some(("IronGameSystem", _)) = expected {
+    assert!(
+        readings
+            .iter()
+            .any(|reading| reading.engine.as_deref() == Some(name) && reading.text == text),
+        "{readings:?}"
+    );
+    if name == "IronGameSystem" {
         assert!(
             readings
                 .iter()
@@ -228,7 +236,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
     };
     assert_eq!(line.text, "あい");
     assert!(!readings.iter().any(|old| old.source == line.source));
-    if let Some(("SRPGStudio", _)) = expected {
+    if name == "SRPGStudio" {
         let duplicate = reader.set_hook(&mut session, "/HQF4@0:oleaut32.dll:SysAllocString", 932);
         assert!(duplicate.is_err());
         let bindings = reader.state.install(&mut session);
@@ -244,7 +252,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, expected: Opti
         assert_eq!(reader.skipping, held);
     }
     reader.subscribe(&mut session, None, 932);
-    if let Some(("ShinaRio READ", text)) = expected {
+    if name == "ShinaRio READ" {
         let (tx, rx) = std::sync::mpsc::channel();
         reader.subscribe(
             &mut session,
