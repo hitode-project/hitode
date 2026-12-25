@@ -41,6 +41,11 @@ pub struct Unit {
 }
 
 impl Unit {
+    #[cfg(native)]
+    pub(crate) fn has_regions(&self) -> bool {
+        !self.regions.is_empty()
+    }
+
     /// Traces the unit at `eip`, ending before any of `stops`.
     /// The code store registers the resulting dependencies before placement.
     pub fn build<'r>(

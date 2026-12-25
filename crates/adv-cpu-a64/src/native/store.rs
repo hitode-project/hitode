@@ -299,6 +299,7 @@ pub(super) fn page_line_mask(page: u32, start: u32, len: u64) -> u64 {
 }
 
 pub(super) struct CodeStore<R> {
+    pub(super) reload: super::reload::Reloads,
     pub(super) resident_exit: usize,
     /// Switch-table slots by guest target: source entry, host slot and
     /// original shared stub. Dispatch looks targets up on every miss.
@@ -1382,6 +1383,7 @@ impl<R> CodeStore<R> {
 
     pub(super) fn clear(&mut self) {
         self.cache.truncate(self.stub_len);
+        self.reload.clear();
         self.tier1.clear();
         self.tier1_chains.clear();
         self.chains.clear();
@@ -1444,6 +1446,13 @@ impl<R> CodeStore<R> {
         self.version_stats.as_mut().map_or(0, |stats| {
             stats.entry(eip).or_default().arrivals[position].as_ptr() as usize
         })
+    }
+
+    pub(super) fn unmap_tier1(&mut self, eip: u32) {
+        if let Some(entry) = self.tier1(eip) {
+            let chain = self.take_tier1_chain(eip);
+            self.reload.unmapped(eip, entry, chain);
+        }
     }
 
     pub(super) fn invalidate_unit(&mut self, eip: u32) -> bool {

@@ -876,6 +876,9 @@ impl Native {
                 Vec::new()
             };
             for eip in affected {
+                if mask == u64::MAX && !memory.executable(eip, 1) {
+                    self.code.unmap_tier1(eip);
+                }
                 let unit = self.drop_unit(eip);
                 self.diagnostics.dropped_units += u64::from(unit);
                 dropped |= unit;
@@ -935,6 +938,7 @@ impl Native {
     /// every unit whose trace runs through a new boundary there, and the
     /// unit starting at it, whose dropping restores the links to it.
     pub(super) fn cut(&mut self, start: u32, end: u32) {
+        self.code.reload.clear();
         let end = u64::from(end).max(u64::from(start) + 1);
         let mut dropped = false;
         for page in (u64::from(start & !0xfff)..end).step_by(4096) {
@@ -1029,6 +1033,9 @@ impl Native {
 
     fn emit(&mut self, memory: &mut Memory, eip: u32, observed: Key) -> Option<Tier1Unit> {
         let loops = self.promotion == 0 || self.plans.promoted(eip);
+        if !loops && let Some(entry) = self.reload_unit(memory, eip) {
+            return Some(entry);
+        }
         let unit = self.front_unit(memory, eip, loops, false, None);
         let at = self.code.next();
         let mut work = std::mem::take(&mut self.compiler.tier1);
@@ -1058,6 +1065,9 @@ impl Native {
         }
         let entry = self.place_tier1(memory, eip, &work, &unit, key, true);
         if let Some(entry) = entry {
+            if !loops && work.internal_links().is_empty() {
+                self.remember_unit(memory, eip, &unit, entry);
+            }
             self.code.helpers.extend(unit.helpers().iter().cloned());
             let table_target = unit.table_target;
             let chain = if mask == 0 {

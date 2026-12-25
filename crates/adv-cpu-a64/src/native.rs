@@ -62,6 +62,7 @@ use store::{EMPTY, FaultCapture, Faults, InterpreterCause, on_fault};
 pub(crate) mod compile;
 mod offload;
 mod plan;
+mod reload;
 mod run;
 mod store;
 #[cfg(test)]
@@ -1160,6 +1161,7 @@ impl Native {
                 },
                 tier1: FxHashMap::default(),
                 tier1_chains: FxHashMap::default(),
+                reload: Default::default(),
                 chains: FxHashMap::default(),
                 version_stats: crate::jit_map::enabled().then(FxHashMap::default),
                 slow_paths: crate::jit_map::enabled().then(store::SlowPaths::default),
@@ -1338,6 +1340,7 @@ impl Native {
         if changed.is_empty() {
             return;
         }
+        self.code.reload.clear();
         let _w = crate::cache::write_batch();
         let mut dropped = false;
         for pc in changed {
@@ -1742,6 +1745,125 @@ mod tests {
     const OUTPUT: u32 = 0x3_0000;
     // mov [edi],eax; add edi,4; dec ecx; jne HEAD; int3
     const STORE_LOOP: &[u8] = &[0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75, 0xf8, 0xcc];
+
+    fn load_code(memory: &mut Memory, code: &[u8], extra: u8) {
+        memory.map(HEAD, 4096, READ | WRITE).unwrap();
+        memory.write(HEAD, code).unwrap();
+        memory
+            .protect(HEAD, 4096, READ | adv_cpu_core::EXEC | extra)
+            .unwrap();
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_requires_matching_read_only_bytes_and_checked_sites() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let stop = HEAD + 5;
+        native.observe_stop(stop);
+        let mut addresses = Vec::new();
+        for (index, value) in [1, 1, 1, 2, 2, 2].into_iter().enumerate() {
+            if index == 2 {
+                native.plans.mark_checked(OUTSIDE);
+            } else if index == 4 {
+                native.plans.mark_checked(HEAD);
+            }
+            let extra = if index == 5 { WRITE } else { 0 };
+            load_code(&mut memory, &[0xb8, value, 0, 0, 0], extra);
+            let mut state = cpu(HEAD, 0, 0);
+            assert_eq!(enter(&mut native, &mut memory, stop, &mut state).retired, 1);
+            assert_eq!(state.regs[0], u32::from(value));
+            addresses.push(native.unit_address(HEAD).unwrap());
+            assert_eq!(native.code.pages_by_unit[&HEAD], [HEAD]);
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+            assert!(native.unit_address(HEAD).is_none());
+        }
+        assert_ne!(addresses[0], addresses[1]);
+        assert_eq!(addresses[1], addresses[2]);
+        assert_ne!(addresses[2], addresses[3]);
+        assert_ne!(addresses[3], addresses[4]);
+        assert_ne!(addresses[4], addresses[5]);
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-5
+    #[test]
+    fn detached_source_does_not_keep_a_link_to_a_replaced_target() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        let stop = DATA + 5;
+        native.observe_stop(stop);
+        let mut jump = [0xe9, 0, 0, 0, 0];
+        jump[1..].copy_from_slice(&(DATA - HEAD - 5).to_le_bytes());
+        let mut addresses = Vec::new();
+        for value in [1, 2, 3, 4] {
+            memory.map(DATA, 4096, READ | WRITE).unwrap();
+            memory.write(DATA, &[0xb8, value, 0, 0, 0]).unwrap();
+            memory
+                .protect(DATA, 4096, READ | adv_cpu_core::EXEC)
+                .unwrap();
+            enter(&mut native, &mut memory, stop, &mut cpu(DATA, 0, 0));
+            load_code(&mut memory, &jump, 0);
+            let mut state = cpu(HEAD, 0, 0);
+            enter(&mut native, &mut memory, stop, &mut state);
+            assert_eq!(state.regs[0], u32::from(value));
+            addresses.push(native.unit_address(HEAD).unwrap());
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+            memory.unmap(DATA, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+        assert_eq!(addresses[1], addresses[2]);
+        assert_eq!(addresses[2], addresses[3]);
+    }
+
+    // spec: A64-CTL-10 A64-CTL-1
+    #[test]
+    fn reload_respects_new_stops_and_cache_clears() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.observe_stop(HEAD + 2);
+        for i in 0..6 {
+            if i == 2 {
+                native.clear();
+            }
+            let stop = if i == 5 { HEAD + 1 } else { HEAD + 2 };
+            native.observe_stop(stop);
+            load_code(&mut memory, &[0x40, 0x40], 0);
+            let mut state = cpu(HEAD, 0, 0);
+            let before = native.front_units;
+            enter(&mut native, &mut memory, stop, &mut state);
+            assert_eq!(state.eip, stop);
+            assert_eq!(state.regs[0], 0x5a5a_5a5a + (stop - HEAD));
+            assert_eq!(before == native.front_units, i == 4);
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
+
+    // spec: A64-CTL-10 A64A-ROLE-2
+    #[test]
+    fn reload_keeps_the_floating_point_guard_and_version_miss() {
+        let (mut memory, mut native) = native();
+        native.first_visits = false;
+        native.observe_stop(HEAD + 4);
+        for (index, mxcsr) in [0x1fa0, 0x1fa0, 0x5fa0, 0x1fa0].into_iter().enumerate() {
+            load_code(&mut memory, &[0xf3, 0x0f, 0x58, 0xc1], 0); // addss xmm0, xmm1
+            let mut state = cpu(HEAD, 0, 0);
+            state.mxcsr = mxcsr;
+            state.xmm[0] = u128::from(1.0f32.to_bits()).to_le_bytes();
+            state.xmm[1] = u128::from(1e-8f32.to_bits()).to_le_bytes();
+            let before = native.front_units;
+            enter(&mut native, &mut memory, HEAD + 4, &mut state);
+            assert_eq!(before == native.front_units, index == 2);
+            assert_eq!(
+                u128::from_le_bytes(state.xmm[0]) as u32,
+                1.0f32.to_bits() + u32::from(index == 2)
+            );
+            memory.unmap(HEAD, 4096).unwrap();
+            native.invalidate(&mut memory);
+        }
+    }
 
     // spec: A64A-ROLE-2 A64A-PLACE-4
     #[test]
