@@ -84,6 +84,10 @@ An external delivery or a due deadline MUST close computation admission, includi
 When a queued notification wakes the first competing context, the owner arms
 normal preemption without handing off the notifier's turn. The waiter keeps its
 wake preference. Explicit lock handoffs still take precedence.
+Thread alerts pending before a waiter resumes coalesce. When an alert with
+a null wait address wakes the first competitor, the notifier may finish
+one more host call before returning to normal selection. An earlier
+deadline, block or explicit handoff still ends the turn (`NT-PROC-2`).
 
 ### PROC-MACH-6 Audio callbacks
 

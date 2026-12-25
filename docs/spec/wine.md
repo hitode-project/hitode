@@ -308,11 +308,11 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, session queries, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, `ThreadZeroTlsCell`, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
-When importing extended x86 context registers, reserved x87 control-word bits
-are ignored. The supported fields restore without changing the current reserved bits.
+`ThreadZeroTlsCell` (class 10) on the current thread clears the selected TLS slot in every live thread of the process.
+When importing extended x86 context registers, reserved x87 control-word bits are ignored. The supported fields restore without changing the current reserved bits.
 
 ### NT-PROC-4 Thread creation at capacity
 
@@ -764,7 +764,8 @@ A front end input wake MUST return control to the front end at the next session 
 
 ### WINE-SES-3 Provisioned prefix
 
-**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
+**Rule**: A host MUST provision a new prefix from the installation's template, `share/hitode/prefix`, before starting its server. Prefix preparation MUST create a missing `users/Player/AppData/Local/Temp` directory on drive C: without replacing existing files or following profile symlinks.
+A host MUST run `wineboot.exe --restart` successfully once on its server before discovering game fonts and starting games. A process MUST start with its own variables, then those Wine's `add_registry_environment` adds.
 **Verification**: Test
 
 `tools/wine/prefix-template.sh` makes the template with standard Wine's `wineboot --init`. The restart creates the volatile keys and known DLLs for the server's lifetime. RunOnce and pending rename operations run at that boot boundary. The template is a distribution artifact, made where standard Wine runs, and not part of the repository.

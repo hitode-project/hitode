@@ -431,6 +431,7 @@ const THREAD_PRIORITY: u32 = 2;
 const THREAD_BASE_PRIORITY: u32 = 3;
 const THREAD_AFFINITY_MASK: u32 = 4;
 const THREAD_IMPERSONATION_TOKEN: u32 = 5;
+const THREAD_ZERO_TLS_CELL: u32 = 10;
 const THREAD_BASIC_INFORMATION_SIZE: usize = 28;
 const THREAD_AM_I_LAST_THREAD: u32 = 12;
 const GET_THREAD_INFO_FLAG_LAST: u32 = 0x04;
@@ -764,7 +765,7 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         };
         let mut description = Vec::new();
         match class {
-            0 | 1 | 6 | 7 | 10 | 11 | 12 | 15 => return Err(status::NOT_IMPLEMENTED.into()),
+            0 | 1 | 6 | 7 | 8 | 11 | 12 | 15 => return Err(status::NOT_IMPLEMENTED.into()),
             2 | 3 | 4 | 5 | 9 | 14 => {
                 if size != 4 {
                     return Err(status::INVALID_PARAMETER.into());
@@ -816,7 +817,7 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 }
                 return Ok(());
             }
-            8 => {
+            THREAD_ZERO_TLS_CELL => {
                 if thread != u32::MAX - 1 {
                     return Err(status::NOT_IMPLEMENTED.into());
                 }
