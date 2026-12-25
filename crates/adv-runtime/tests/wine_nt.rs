@@ -604,6 +604,7 @@ fn the_desktop_answers_while_the_process_waits() {
         &[
             "loader_lock_desktop",
             "desktop_thread",
+            "desktop_tls",
             "sleep_wait",
             "blocking_wait",
             "sleep_no_dispatch",

@@ -597,6 +597,10 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
             return Outcome::Fail(format!("{MODULE}: {error}"));
         }
     }
+    adv_nt::process::init_desktop_tls(env, Box::new(move |env| create_desktop(env, event, loan)))
+}
+
+fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Outcome {
     let user32 = module_base(env.cpu, env.sys.peb, "user32.dll");
     let export = |name| user32.and_then(|base| module_export(env.cpu, base, name));
     let exports = (|| {

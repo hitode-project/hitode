@@ -8,6 +8,8 @@
 //! `RtlUserThreadStart`, as in Wine.
 
 mod creation;
+mod desktop_tls;
+pub use desktop_tls::init_desktop_tls;
 pub mod signals;
 pub(crate) use creation::respawn;
 pub use creation::{Child, Children};
@@ -81,6 +83,7 @@ mod ldr {
     pub const DLL_BASE: u32 = 0x18;
     pub const FULL_DLL_NAME: u32 = 0x24;
     pub const BASE_DLL_NAME: u32 = 0x2c;
+    pub const TLS_INDEX: u32 = 0x3a;
 }
 
 fn is_system_module_path(full: &str, name: &str) -> bool {
@@ -138,24 +141,38 @@ pub struct LoadedModule {
 /// Observe Wine's loaded PE images without running guest code.
 pub fn loaded_modules(cpu: &dyn Guest, peb: u32) -> Result<Vec<LoadedModule>, String> {
     let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
-    let loader = read(peb + peb::LDR)?;
-    if loader == 0 {
-        return Ok(Vec::new());
-    }
-    let head = loader + ldr::IN_LOAD_ORDER;
-    let mut entry = read(head)?;
     let mut modules = Vec::new();
-    // As module_base: diagnostic reads of guest-owned lists must be bounded.
-    for _ in 0..65536 {
-        if entry == head {
-            return Ok(modules);
-        }
+    for entry in loader_entries(cpu, peb)? {
         modules.push(LoadedModule {
             base: read(entry + ldr::DLL_BASE)?,
             size: read(entry + 0x20)?, // LDR_DATA_TABLE_ENTRY.SizeOfImage
             name: read_unicode_string(cpu, entry + ldr::BASE_DLL_NAME)
                 .ok_or("unreadable loader module name")?,
         });
+    }
+    Ok(modules)
+}
+
+fn loader_entries(cpu: &dyn Guest, peb: u32) -> Result<Vec<u32>, String> {
+    let read = |at| cpu.read_u32(at).map_err(|e| e.to_string());
+    let loader = read(peb + peb::LDR)?;
+    if loader == 0 {
+        return Ok(Vec::new());
+    }
+    let head = loader
+        .checked_add(ldr::IN_LOAD_ORDER)
+        .ok_or("invalid loader address")?;
+    let mut entry = read(head)?;
+    let mut entries = Vec::new();
+    // As module_base: reads of guest-owned lists must be bounded.
+    for _ in 0..65536 {
+        if entry == head {
+            return Ok(entries);
+        }
+        entry
+            .checked_add(ldr::TLS_INDEX + 1)
+            .ok_or("invalid loader entry")?;
+        entries.push(entry);
         entry = read(entry)?;
     }
     Err("Wine loader list did not terminate".into())

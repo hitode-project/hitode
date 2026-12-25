@@ -190,6 +190,33 @@ fn fragment() -> Module {
     )
 }
 
+// spec: GFX-STAGE-5
+#[test]
+fn unused_pixel_routing_inputs_need_no_fragment_binding() {
+    let ps = fragment();
+    let expected = wgsl::emit(&ps, Options::default()).unwrap();
+    for (value, name) in [
+        (SystemValue::ViewportArrayIndex, "SV_ViewportArrayIndex"),
+        (
+            SystemValue::RenderTargetArrayIndex,
+            "SV_RenderTargetArrayIndex",
+        ),
+    ] {
+        let mut shader = ps.clone();
+        let mut input = signature(value, 0, 1, ValueType::Uint, name);
+        input.used_mask = 0;
+        shader.signatures.input.push(input);
+        let translation = wgsl::emit(&shader, Options::default()).unwrap();
+        assert_eq!(translation.source, expected.source);
+        assert_eq!(
+            translation.reflection.signatures.input,
+            shader.signatures.input
+        );
+        shader.signatures.input[1].used_mask = 1;
+        assert!(wgsl::emit(&shader, Options::default()).is_err());
+    }
+}
+
 fn geometry() -> Module {
     let mut body = vec![
         declaration(

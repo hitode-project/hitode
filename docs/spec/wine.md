@@ -526,7 +526,7 @@ Other windows follow WINE-GFX-10.
 **Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
 
-The desktop then answers sent messages whatever the process's own threads do, and no DLL sees its thread attach. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
+Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 
@@ -769,8 +769,9 @@ A front end input wake MUST return control to the front end at the next session 
 
 `tools/wine/prefix-template.sh` makes the template with standard Wine's `wineboot --init`. The restart creates the volatile keys and known DLLs for the server's lifetime. RunOnce and pending rename operations run at that boot boundary. The template is a distribution artifact, made where standard Wine runs, and not part of the repository.
 
-The transient boot machine uses Tier-1 translation. Its policy is independent
-of the application's resident optimization and computation policy.
+Prefix preparation MUST restore a missing `users/Player/Documents` on drive C without replacing files or following profile symlinks, so that `CSIDL_PERSONAL` resolves without a create request.
+
+The transient boot machine uses Tier-1 translation. Its policy is independent of the application's resident optimization and computation policy.
 
 ### WINE-SES-4 Fixed identity
 
