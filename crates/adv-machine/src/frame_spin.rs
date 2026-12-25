@@ -38,6 +38,12 @@ impl FrameSpin {
 }
 
 impl Sys {
+    /// The next vsync on the guest clock, while no key or button is held.
+    pub fn next_vsync(&self) -> Option<u64> {
+        let pacer = self.frame_pacer.as_ref().filter(|p| !p.input_held())?;
+        Some(self.clock.now_us() + pacer.until_vsync()?.as_micros() as u64)
+    }
+
     /// The current context completed a frame.
     pub(crate) fn frame_spin_frame(&mut self) {
         let Some(until) = self.frame_pacer.as_ref().and_then(|p| p.until_vsync()) else {

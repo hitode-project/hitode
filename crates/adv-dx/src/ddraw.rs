@@ -366,6 +366,7 @@ impl DirectDraw {
         damage: Rect,
     ) -> Result<(), CallError> {
         self.note_present(surfaces, sid, damage);
+        surfaces.submitter = Some(self.context);
         #[cfg(feature = "gpu")]
         if let Some(d3d) = &mut self.d3d
             && surfaces.native_target(sid).is_some()

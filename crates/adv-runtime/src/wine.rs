@@ -28,6 +28,8 @@ mod class;
 mod dmsynth;
 mod fonts;
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
+mod musica;
+#[cfg(any(target_vendor = "apple", target_os = "android"))]
 pub mod session;
 /// Codec library acceleration on the image-mapping path.
 #[cfg(any(target_vendor = "apple", target_os = "android"))]

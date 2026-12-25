@@ -182,6 +182,9 @@ pub struct Sys {
     pub process_prepare: Option<ProcessPrepare>,
     /// Personality work before a context parks on an Outcome::Block.
     pub context_wait: Option<fn(&mut Env<'_>) -> Option<Outcome>>,
+    /// Personality pacing of a context that yields: the guest time in
+    /// microseconds it waits for instead, or nothing for an ordinary yield.
+    pub context_yield: Option<fn(&mut Env<'_>) -> Option<u64>>,
     /// Personality work each time a context is about to run guest code, at
     /// most once per scheduling quantum (for example, guest-visible clocks).
     pub context_run: Option<fn(&mut Env<'_>)>,
@@ -2655,6 +2658,7 @@ impl<B: Backend> Machine<B> {
             process_return: None,
             process_prepare: None,
             context_wait: None,
+            context_yield: None,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,

@@ -905,6 +905,13 @@ impl Session {
         machine.ext.insert(milestones.clone());
         machine.ext.get_mut::<SurfaceStore>().milestones = Some(milestones.clone());
         prepare(&mut machine)?;
+        if prepared
+            .host_image
+            .as_deref()
+            .is_some_and(super::musica::runs)
+        {
+            machine.sys.context_yield = Some(super::musica::pace);
+        }
         let hotpatch = hotpatch::load(&prefix, prepared.host_image.as_deref());
         machine.ext.insert(hotpatch.clone());
         // A program's output replaces the game's; its input reads what it is
@@ -1472,6 +1479,7 @@ impl Session {
             self.fonts.configure(&mut machine)?;
             adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
             machine.inherit_policy(&self.machine);
+            machine.sys.context_yield = self.machine.sys.context_yield;
             if let Some(vsync) = self
                 .machine
                 .ext
