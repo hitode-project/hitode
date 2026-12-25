@@ -1,6 +1,6 @@
-/* Draws whole frames for 300 ms with only a yield between them. The picture
- * changes every 50 ms. Then yields late after a frame, and repeats both in a
- * child process.
+/* Draws whole frames for 300 ms, changing the picture every 50 ms.
+ * The parent peeks between frames and its child yields explicitly.
+ * Both yield after a missed refresh and then poll without drawing.
  * Build: i686-w64-mingw32-gcc -O1 -o unpaced_frames.exe unpaced_frames.c -lgdi32 -lddraw -ldxguid */
 #include <windows.h>
 #include <ddraw.h>
@@ -40,8 +40,8 @@ int main(int argc, char **argv)
     {
         fill.dwFillColor = (GetTickCount() - start) / 50 * 0x010101;
         if (show(primary, picture, &fill)) return 4;
-        PeekMessageW(&message, NULL, 0, 0, PM_NOREMOVE);
-        Sleep(0);
+        if (argc == 1) PeekMessageW(&message, NULL, 0, 0, PM_REMOVE);
+        else Sleep(0);
     }
     QueryPerformanceFrequency(&unit);
     for (int i = 0; i < 5; ++i)
@@ -49,11 +49,20 @@ int main(int argc, char **argv)
         if (show(primary, picture, &fill)) return 5;
         Sleep(40);
         QueryPerformanceCounter(&before);
-        Sleep(0);
+        if (argc == 1) PeekMessageW(&message, NULL, 0, 0, PM_REMOVE);
+        else Sleep(0);
         QueryPerformanceCounter(&after);
         late = min(late, (after.QuadPart - before.QuadPart) * 1000000 / unit.QuadPart);
     }
-    printf("%lu %lu\n", frames, (DWORD)late);
+    if (!SetTimer(window, 1, 600000, NULL)) return 8;
+    start = GetTickCount();
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        while (PeekMessageW(&message, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&message);
+        GetForegroundWindow();
+    }
+    printf("%lu %lu %lu\n", frames, (DWORD)late, GetTickCount() - start);
+    KillTimer(window, 1);
     fflush(stdout);
     if (argc == 1)
     {

@@ -89,7 +89,13 @@ fn frames(
     let drawn: Vec<u32> = text
         .lines()
         .map(|line| {
-            let (frames, late) = line.split_once(' ').unwrap();
+            let (frames, times) = line.split_once(' ').unwrap();
+            let (late, idle) = times.split_once(' ').unwrap();
+            if files.len() == 2 && !held {
+                // Eight peeks between frames can rest on the 20 ms display grid.
+                let idle: u32 = idle.trim().parse().unwrap();
+                assert!(idle >= 100, "eight idle peeks took {idle} ms");
+            }
             // The frame's vsync passed 20 ms before this yield.
             let late: u32 = late.trim().parse().unwrap();
             assert!(late < 10_000, "a yield after the vsync took {late} us");
@@ -99,7 +105,7 @@ fn frames(
     drawn.try_into().unwrap()
 }
 
-// spec: PROC-CLOCK-8
+// spec: PROC-CLOCK-8, NAT-BODY-18
 #[test]
 fn only_musica_frames_wait_for_the_vsync_unless_input_is_held() {
     let Some(wine) = wine::wine() else {

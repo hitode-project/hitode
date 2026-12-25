@@ -85,6 +85,7 @@ The body requests that completed-call handoff from its owner.
 Real-time queue polls use the caller's monotonic clock to exclude future timers and record the clock read under PROC-CLOCK-6.
 Due timers, sent messages, driver jobs, dirty surfaces, internal messages and matching messages retain the full path.
 A timed peek also retains Wine's yield while software pixels await publication (DEV-FRAME-8).
+PROC-CLOCK-8 sessions keep Wine's `NtUserPeekMessage` so its yield can pace the frame.
 The ANSI wrapper keeps its pending character conversion state and reaches the shared empty-peek body through NtUserPeekMessage. The full USER path advances pending server activity before Wine reads its shared queue bits. File cursors belong to server fd ownership, including inherited and duplicate handles whose clients have not admitted a descriptor.
 
 ### NAT-BODY-8 D3DX pixel conversion

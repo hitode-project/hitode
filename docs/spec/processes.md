@@ -147,10 +147,15 @@ While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-
 
 ### PROC-CLOCK-8 Unpaced musica frames
 
-**Rule**: In a musica engine game, a thread's first yield after submitting a DirectDraw frame MUST wait for the first vsync after that frame. The wait MUST NOT happen once that vsync has passed, without a host frame clock, or while input is held. Other games MUST keep ordinary yields.
+**Rule**: In musica sessions, the first yield after a DirectDraw frame MUST wait for its next refresh, even when pixels match.
+It MUST NOT wait for a missed refresh, without a display clock, or with input held.
+Between frames, when all ready contexts yield in empty peeks, the session MAY rest until refresh or earlier delivery.
 **Verification**: Test
 
-The engine's transitions step by the clock every 50 ms, but compose and blit the whole frame without pause in between. The wait covers frames that did not change the picture. The yield is `NtYieldExecution` or a zero delay. A session recognizes the engine by `scr.paz` and `sys.paz` beside its program, and child processes follow it. Skipping by a held key stays uncapped.
+The engine has `scr.paz` and `sys.paz` beside its program. Child processes inherit the choice.
+The submitting thread yields through `NtYieldExecution` or a zero delay.
+Between frames the peek wait keeps contexts ready and respects earlier deadlines and wakeups.
+Held input disables pacing. Time skipping retains the full repeated-interval requirement.
 
 ## Isolation
 

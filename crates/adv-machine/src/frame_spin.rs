@@ -30,6 +30,8 @@ pub struct FrameSpin {
     /// The first vsync after its last submitted frame, until a yield takes it
     /// (PROC-CLOCK-8).
     submitted: Option<u64>,
+    /// The last yield took a frame, even if its refresh had passed.
+    pub(crate) yielded_frame: bool,
 }
 
 impl FrameSpin {
@@ -42,7 +44,7 @@ impl FrameSpin {
 
 impl Sys {
     /// The next vsync on the guest clock.
-    fn next_vsync(&self) -> Option<u64> {
+    pub(crate) fn next_vsync(&self) -> Option<u64> {
         let until = self.frame_pacer.as_ref()?.until_vsync()?;
         Some(self.clock.now_us() + until.as_micros() as u64)
     }
@@ -59,8 +61,13 @@ impl Sys {
     /// The vsync a yield of the current context waits for (PROC-CLOCK-8). Any
     /// yield takes the frame, so later ones are ordinary.
     pub fn take_submitted_vsync(&mut self) -> Option<u64> {
-        let context = &mut self.contexts[self.current as usize];
-        let vsync = context.spin.submitted.take()?;
+        if !self.paces_frames {
+            return None;
+        }
+        let spin = &mut self.contexts[self.current as usize].spin;
+        // A late frame must not wait another refresh as an idle peek.
+        spin.yielded_frame = spin.submitted.is_some();
+        let vsync = spin.submitted.take()?;
         let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
         (!held && vsync > self.clock.now_us()).then_some(vsync)
     }

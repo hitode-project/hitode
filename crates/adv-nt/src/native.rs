@@ -802,6 +802,11 @@ pub(crate) fn bind_relocated(
         else {
             continue;
         };
+        // This engine relies on the yield in Wine's empty peek to end a
+        // frame and poll for input (PROC-CLOCK-8).
+        if sys.paces_frames && body.name == "win32u.dll!NtUserPeekMessage" {
+            continue;
+        }
         let Some(function) = table.named(name) else {
             continue;
         };
