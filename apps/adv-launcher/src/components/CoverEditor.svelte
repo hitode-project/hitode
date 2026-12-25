@@ -3,6 +3,7 @@
   import {
     changeCover,
     gameScreenshots,
+    previewCoverSource,
     readGameScreenshot,
     versions,
     vndbScreenshots,
@@ -37,7 +38,7 @@
     ["all", "全部"],
     ["wide", "横图与截图"],
     ["cover", "封面"],
-    ["shots", "游戏截图"],
+    ["shots", "本地截图"],
   ];
   const slots: readonly [CoverSlot, string][] = [
     ["cover", "封面"],
@@ -140,6 +141,26 @@
   const ratio = $derived(mode === 0 ? source : mode < 0 ? free : mode);
   const box = $derived(cropBox(source, ratio, zoom, cx, cy));
   const hidden = $derived(!reveal && prefs.blurAdult && (choice?.image.sexual ?? 0) >= 1);
+  let stageSrc = $state("");
+  let previewSerial = 0;
+  $effect(() => {
+    const active = choice;
+    const isHidden = hidden;
+    const currentSlot = slot;
+    if (!active || isHidden) {
+      stageSrc = active?.image.thumbnail ?? "";
+      return;
+    }
+    const immediate = active.original || active.image.thumbnail;
+    stageSrc = immediate;
+    if (active.original || active.kind === "current" || active.kind === "local") return;
+    const serial = ++previewSerial;
+    void previewCoverSource({ id: game?.id ?? "", vndb: vn ?? null }, active, currentSlot).then((full) => {
+      if (alive && serial === previewSerial && choice === active && full && full !== stageSrc) {
+        stageSrc = full;
+      }
+    });
+  });
   const presets = $derived(slot === "immersive" ? [recommendedRatio, 0, 5 / 7, 1, 16 / 9, -1] : [0, 5 / 7, 1, 16 / 9, -1]);
   const labels = $derived(
     slot === "immersive"
@@ -574,18 +595,23 @@
                   {/if}
                 {:else}
                   <img
-                    src={choice.image.thumbnail}
+                    src={stageSrc || choice.image.thumbnail}
                     referrerpolicy="no-referrer"
                     alt=""
                     draggable="false"
                     onload={(e) => {
                       const img = e.currentTarget as HTMLImageElement;
                       const natural = img.naturalHeight > 0 ? img.naturalWidth / img.naturalHeight : 1;
+                      const wasReady = ready;
                       source = choice?.dims && choice.dims[1] > 0 ? choice.dims[0] / choice.dims[1] : natural;
                       ready = true;
-                      if (mode !== -1) free = clamp(source, 0.3, 3);
+                      if (!wasReady && mode !== -1) free = clamp(source, 0.3, 3);
                     }}
                     onerror={() => {
+                      if (stageSrc && choice && stageSrc !== choice.image.thumbnail) {
+                        stageSrc = choice.image.thumbnail;
+                        return;
+                      }
                       ready = false;
                       error = t("图片过大或无法读取");
                     }}
@@ -729,7 +755,7 @@
                 : c.kind === "cg"
                   ? screenshotLabel(c)
                   : c.kind === "screenshot"
-                    ? t("游戏截图")
+                    ? t("本地截图")
                     : c.release
                       ? c.kind === "dig"
                         ? t("数字版")
@@ -772,9 +798,9 @@
     background: var(--pop);
     color: var(--fg);
     padding: 0;
-    border: 1px solid var(--line);
-    border-radius: 24px;
-    box-shadow: 0 22px 80px #0003;
+    border: 0;
+    border-radius: min(26px, var(--dialog-radius));
+    box-shadow: var(--dialog-shadow);
     overflow: hidden;
     font-size: 14px;
     margin: auto;
@@ -784,7 +810,7 @@
     flex-direction: column;
   }
   dialog::backdrop {
-    background: #10162661;
+    background: var(--scrim);
   }
   header,
   footer,
@@ -1007,11 +1033,12 @@
     border: 0;
     background: none;
     font: inherit;
-    font-size: 13px;
+    font-size: 12.5px;
     color: var(--fg);
     border-radius: 18px;
-    padding: 8px 3px;
-    flex: 1;
+    padding: 8px 6px;
+    flex: 1 0 auto;
+    white-space: nowrap;
     cursor: pointer;
   }
   .ratios button[aria-pressed="true"] {

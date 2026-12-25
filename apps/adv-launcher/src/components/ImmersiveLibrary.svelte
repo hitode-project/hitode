@@ -13,6 +13,7 @@
   import { libraryOnly } from "../lib/bridge";
   import { ambientSurface, imagePalette, slantSurface, solidSurface } from "../lib/cover-hue";
   import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
+  import { expectedCoverNaturalWidth } from "../lib/cover-upscale.svelte";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import { locale, t } from "../lib/i18n.svelte";
@@ -45,7 +46,7 @@
     items: Game[];
     pick: (game: Game) => void;
     browse: () => void;
-    more: (game: Game) => void;
+    more: (game: Game, at?: { x: number; y: number } | HTMLElement | null) => void;
     inspect: () => void;
     paused: boolean;
   } = $props();
@@ -138,13 +139,21 @@
     const ratio = currentArt
       ? currentArt.naturalWidth / currentArt.naturalHeight
       : (ratios.get(game.id) ?? 5 / 7);
+    const natural = currentArt
+      ? expectedCoverNaturalWidth(
+          game.id,
+          game.immersiveUrl ?? game.coverUrl,
+          currentArt.naturalWidth,
+          currentArt.naturalHeight,
+        )
+      : 520;
     return Math.min(
       w,
       h * ratio,
       520,
       496 * ratio,
       Math.sqrt(Math.min(165000, w * h * 0.6) * ratio),
-      (currentArt?.naturalWidth ?? 520) * 1.06,
+      natural * 1.06,
     );
   });
   // Large windows give the cover the height of the screen. The header in
@@ -155,11 +164,24 @@
   const box = $derived.by(() => {
     const image = art && artForId === game.id ? art : undefined;
     const ratio = image ? image.naturalWidth / image.naturalHeight : (ratios.get(game.id) ?? 5 / 7);
-    return coverBox(stage.width, stage.height, ratio, image?.naturalWidth);
+    const natural = image
+      ? expectedCoverNaturalWidth(
+          game.id,
+          game.immersiveUrl ?? game.coverUrl,
+          image.naturalWidth,
+          image.naturalHeight,
+        )
+      : undefined;
+    return coverBox(stage.width, stage.height, ratio, natural);
   });
   // The row of covers runs along the whole window, below every cover alike.
   const shelved = $derived(large.current && shelfHeight(stage.width, stage.height) > 0);
   let shelfWidth = $state(0);
+  const arrowRoom = $derived(items.length > 1 ? 124 : 0);
+  const unshelvedCap = $derived(Math.max(box.words, Math.round(width * 0.56)));
+  const shelfSpan = $derived(
+    shelved ? shelfWidth + arrowRoom : Math.min(Math.max(box.words, shelfWidth + arrowRoom), unshelvedCap),
+  );
   /** The game whose whole introduction is open. */
   let reading = $state("");
   const light = $derived<Light | null>(
@@ -176,7 +198,15 @@
       if (light) paintLight(canvas, light);
     });
   }
-  const intros = $derived(large.current ? introductions(game, locale(), prefs.sourceOrder) : []);
+  const showIntro = $derived(large.current || (width >= 621 && height >= 480));
+  const intros = $derived(showIntro ? introductions(game, locale(), prefs.sourceOrder) : []);
+  function stripWheel(e: WheelEvent) {
+    if (!strip || Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;
+    const max = strip.scrollWidth - strip.clientWidth;
+    if (max <= 0) return;
+    e.preventDefault();
+    strip.scrollLeft += e.deltaY;
+  }
   let coverClick: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(coverClick));
   function clickCover(e: MouseEvent, target: Game) {
@@ -290,7 +320,8 @@
 <div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:deep={background !== "solid" && !!scheme?.deep} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
-  style:--shelf={large.current ? (shelved ? shelfWidth + 124 : box.words) + "px" : undefined} style:--ink-hue={hue} style:--tint={palette?.tint} style:--second-hue={palette?.second}
+  style:--arrows={large.current ? arrowRoom + "px" : undefined}
+  style:--shelf={large.current ? shelfSpan + "px" : undefined} style:--ink-hue={hue} style:--tint={palette?.tint} style:--second-hue={palette?.second}
   style:--accent-fill={scheme?.accent?.fill} style:--on-accent={scheme?.accent?.ink} style:--duration={washDuration + "ms"}>
   <div class="sky" class:paused aria-hidden="true">
     {#key `${painted.id}|${background}`}
@@ -360,17 +391,17 @@
           >
         {/key}
       </button>
-      {#if intros.length}{#key game.id}<Introduction {intros} selected={introChoice(game.id)} onselect={(key) => setIntroChoice(game.id, key)} ontoggle={(open) => (reading = open ? game.id : "")} />{/key}{/if}
+      {#if intros.length}{#key game.id}<Introduction {intros} compact={!large.current} selected={introChoice(game.id)} onselect={(key) => setIntroChoice(game.id, key)} ontoggle={(open) => (reading = open ? game.id : "")} />{/key}{/if}
       <div bind:this={actions}>
         <GameActions {game} variant="immersive">
-          <button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}>
+          <button class="ghost" aria-label={t("更多操作")} onclick={(e) => more(game, e.currentTarget)}>
             <Icon name="more" /><span>{t("更多操作")}</span>
           </button>
         </GameActions>
       </div>
     </div>
   </main>
-  <div class="strip" bind:this={strip} bind:offsetWidth={shelfWidth}>
+  <div class="strip" bind:this={strip} bind:offsetWidth={shelfWidth} onwheel={stripWheel}>
     {#each items as item, i (item.id)}
       <button
         aria-pressed={item.id === game.id}
@@ -398,9 +429,9 @@
     /* The other color of the cover, for a small mark only. */
     --second: oklch(0.55 calc(0.17 * var(--tint, 1)) var(--second-hue, var(--ink-hue)));
     --on-accent: white;
-    --float: #ffffff82;
-    --float-hover: #ffffffbe;
-    --float-ink: #1c283e;
+    --float: var(--float-surface);
+    --float-hover: var(--float-surface-hover);
+    --float-ink: var(--float-surface-fg);
     --accent: var(--accent-fill);
     --fg: var(--ink);
     /* Three steps of the one color. */
@@ -416,9 +447,6 @@
     --fg2: oklch(0.93 calc(0.03 * var(--tint, 1)) var(--ink-hue));
     --fg3: oklch(0.9 calc(0.04 * var(--tint, 1)) var(--ink-hue));
     --on-accent: #152337;
-    --float: #ffffff24;
-    --float-hover: #ffffff3d;
-    --float-ink: white;
   }
   .sky,
   .wash,
@@ -444,6 +472,8 @@
   }
   .words {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
     gap: 3px;
   }
   .words > span {
@@ -662,14 +692,19 @@
   }
   .title {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    min-width: 0;
+    width: 100%;
     text-align: left;
     gap: 3px;
     font-size: 15px;
     margin-bottom: 24px;
     max-width: 100%;
-    overflow-wrap: anywhere;
+    overflow-wrap: break-word;
   }
   strong {
+    min-width: 0;
+    max-width: 100%;
     font-size: clamp(26px, min(3.4vw, 5.6vh), 56px);
     font-weight: 850;
     letter-spacing: -0.02em;
@@ -682,6 +717,8 @@
     -webkit-line-clamp: 3;
     -webkit-box-orient: vertical;
     overflow: hidden;
+    overflow-wrap: break-word;
+    line-break: strict;
   }
   /* Chinese system fonts end at semibold; Japanese ones have the weight asked for. */
   strong:lang(zh) {
@@ -834,7 +871,7 @@
     object-position: center;
   }
   .shelved.melts .art :global(.cv.hero) {
-    mask-image: linear-gradient(to right, transparent 1%, #0003 6%, #000c 13%, #000 19%), linear-gradient(#000 86%, transparent 99.5%);
+    mask-image: linear-gradient(to right, transparent 0.5%, #0004 4.5%, #000b 9%, #000 13.5%), linear-gradient(#000 89%, transparent 99.5%);
   }
   /* As wide as the screen, it only goes over into the words below. */
   .upright.melts .art :global(.cv.hero) {
@@ -862,7 +899,7 @@
   }
   .large strong {
     text-wrap: balance;
-    font-size: clamp(32px, min(4.2vw, 7.6vh), 84px);
+    font-size: clamp(30px, min(4.2vw, 7.6vh, 11.4cqi), 84px);
   }
   /* The whole story grows up over the cover, which steps back meanwhile. */
   .upright .art { transition: opacity var(--motion-panel) var(--ease-glide); }
@@ -909,10 +946,11 @@
   }
   .large .strip {
     box-sizing: border-box;
-    width: calc(var(--shelf) - 124px);
+    width: max-content;
+    max-width: calc(var(--shelf) - var(--arrows, 124px));
     height: clamp(96px, 16vh, 170px);
     margin-bottom: clamp(8px, 2.6vh, 30px);
-    padding: 0 40px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
+    padding: 0 54px 0 calc(max(var(--safe-left), var(--edge)) + 6px);
     background: none;
     mask-image: linear-gradient(to right, transparent, #000 calc(var(--edge) * .8), #000 calc(100% - 56px), transparent);
   }
@@ -923,8 +961,7 @@
     color: white;
   }
   .shelved .strip {
-    width: max-content;
-    max-width: calc(100% - 124px - var(--safe-right));
+    max-width: calc(100% - var(--arrows, 124px) - var(--safe-right));
     padding-right: 58px;
   }
   .large .prev,

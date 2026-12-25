@@ -99,7 +99,7 @@ export function workCovers(game: Pick<Game, "works">): Choice[] {
 export async function vndbScreenshots(vn: Novel): Promise<Choice[]> {
   if (!inTauri) return [];
   const rows = await call<
-    { id: string; title: string; dims: [number, number]; image: NonNullable<Novel["image"]> }[]
+    { id: string; title: string; dims: [number, number]; image: NonNullable<Novel["image"]>; original?: string }[]
   >("vndb_screenshots", { vn: vn.id }, []);
   return rows.map((row) => ({
     kind: "cg",
@@ -107,6 +107,7 @@ export async function vndbScreenshots(vn: Novel): Promise<Choice[]> {
     screenshot: row.id,
     dims: row.dims,
     image: row.image,
+    ...(row.original ? { original: row.original } : {}),
   }));
 }
 
@@ -127,6 +128,7 @@ export async function workArtworks(
       thumbhash?: string;
       dims?: [number, number];
       image: NonNullable<Novel["image"]>;
+      original?: string;
     }[];
   }>(
     "metadata_artworks",
@@ -144,6 +146,7 @@ export async function workArtworks(
     ...(row.hash ? { hash: row.hash } : {}),
     ...(row.thumbhash ? { thumbhash: row.thumbhash } : {}),
     ...(row.dims ? { dims: row.dims } : {}),
+    ...(row.original ? { original: row.original } : {}),
     image: row.image,
     work,
   }));
@@ -218,6 +221,30 @@ async function source(game: Pick<Game, "id" | "vndb">, choice: Choice, slot: Cov
   );
 }
 
+const previewSourceCache = new WeakMap<Choice, Promise<string>>();
+
+/**
+ * Resolves the full-resolution source URL/data-URI for the single currently
+ * selected candidate in the crop stage while keeping grid tiles on thumbnails.
+ */
+export function previewCoverSource(
+  game: Pick<Game, "id" | "vndb">,
+  choice: Choice,
+  slot: CoverSlot = "cover",
+): Promise<string> {
+  if (choice.original) return Promise.resolve(choice.original);
+  if (choice.kind === "current" || choice.kind === "local") {
+    return Promise.resolve(choice.image.thumbnail);
+  }
+  const hit = previewSourceCache.get(choice);
+  if (hit) return hit;
+  const pending = source(game, choice, slot)
+    .then((src) => src || choice.image.thumbnail)
+    .catch(() => choice.image.thumbnail);
+  previewSourceCache.set(choice, pending);
+  return pending;
+}
+
 function encodeBlob(canvas: HTMLCanvasElement, type: string) {
   return new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, type, 0.95));
 }
@@ -249,11 +276,14 @@ async function encode(game: Pick<Game, "id" | "vndb">, choice: Choice, box: Crop
         original.startsWith("data:image/") && original.length < (limit * 4) / 3) return original;
 
     // Encode asynchronously. Only the winning blob crosses the Base64 bridge.
-    const edge = Math.max(image.naturalWidth * box.w, image.naturalHeight * box.h);
+    // Skip lossless PNG trial on >1.2 MP crops where 24-bit illustration PNGs
+    // virtually always exceed the 2 MB cap and stall the main thread.
+    const edge = Math.min(3840, Math.max(image.naturalWidth * box.w, image.naturalHeight * box.h));
     for (let size = edge; ; size = Math.floor(size * 0.75)) {
       const canvas = render(image, box, size);
       try {
-        for (const type of ["image/png", "image/jpeg"]) {
+        const types = canvas.width * canvas.height <= 1_200_000 ? ["image/png", "image/jpeg"] : ["image/jpeg"];
+        for (const type of types) {
           const blob = await encodeBlob(canvas, type);
           if (blob && blob.size > 0 && blob.size <= limit) return await asDataUrl(blob);
         }

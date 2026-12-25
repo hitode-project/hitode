@@ -48,7 +48,7 @@ export function idealImmersiveRatio(width: number, height: number): number {
   }
   const floor = h - shelf;
   const hMax = shelf ? floor + shelf * .15 : h;
-  const artW = Math.min(w * (shelf ? .68 : .64), (w - WORDS_WIDTH) / .95);
+  const artW = Math.min(w * (shelf ? .69 : .64), (w - WORDS_WIDTH) / .94);
   return Math.round(Math.min(2, Math.max(1.25, artW / hMax)) * 100) / 100;
 }
 
@@ -76,14 +76,14 @@ export function coverBox(width: number, height: number, ratio: number, natural =
     const hMax = shelf ? floor + shelf * .15 : height;
     const w = Math.min(
       natural * 2.5,
-      width * (shelf ? .68 : .64),
-      (width - WORDS_WIDTH) / .95,
+      width * (shelf ? .69 : .64),
+      (width - WORDS_WIDTH) / .94,
       hMax * ratio,
     );
     const h = Math.min(hMax, (w / ratio) * 1.38);
     // Wide art fills the right side down to the strip and melts softly at its left
     // and bottom edges; words stay cleanly on the left without art intruding.
-    return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * (shelf ? .95 : 1) };
+    return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * (shelf ? .94 : 1) };
   }
   const side = Math.max(margin, width * .075);
   const w = Math.min(

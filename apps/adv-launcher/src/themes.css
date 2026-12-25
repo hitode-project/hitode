@@ -1,10 +1,16 @@
-/* Design tokens and shared controls, matching the launcher design boards. */
+/* Design tokens and shared surface/material tiers, matching the launcher design boards.
+ *
+ * Tier 1: Typography, motion, shape metrics, and elevation layers.
+ * Tier 2: Semantic light & dark colors, controls, overlays, and shadows (complete in flat & raised).
+ * Tier 3: Accent palettes and raised OKLCH material overrides.
+ */
 :root {
+  /* Tier 1 — Typography & Motion */
   --font-ui: "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --font-ja: "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic UI", "Meiryo UI", var(--font-ui);
   --font-mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
-  /* Motion. lib/motion.ts mirrors these for scripted animation. Covers, stickers
-     and grid reflow keep their own tuned lengths and share only the curves. */
+  /* lib/motion.ts mirrors these for scripted animation. Covers, stickers and
+     grid reflow keep their own tuned lengths and share only the curves. */
   --motion-press: 80ms;
   --motion-fast: 140ms;
   --motion-base: 180ms;
@@ -16,53 +22,123 @@
   --ease-enter: cubic-bezier(.2, .8, .2, 1);
   --ease-pop: cubic-bezier(.2, 1.5, .4, 1);
   --ease-bounce: cubic-bezier(.2, 1.9, .4, 1);
-  /* Shape and type of the shared controls. */
+
+  /* Tier 1 — Shape, Layout & Layering */
   --radius-pill: 99px;
   --radius-control: 14px;
   --radius-inset: 18px;
+  --cover-radius: 12px;
+  --panel-radius: 16px;
+  --dialog-radius: 24px;
+  --sheet-radius: 22px;
+  --menu-radius: 12px;
+  --menu-padding: 6px;
+  --nav-inset: 4px;
+  --nav-radius: 10px;
+  --section-padding: 20px;
+  --section-gap: 18px;
+  --page-width: 1184px;
+  --overview-width: 1152px;
   --text-body: 13px;
   --text-lead: 14px;
-  --chart: var(--accent);
+  --z-header: 10;
+  --z-scrim: 12;
+  --z-modal: 13;
+  --z-sheet: 42;
+  --z-popover: 60;
+
+  /* Tier 2 — Semantic Surfaces, Ink & Controls (Light) */
   color-scheme: light;
   --bg: #fafafa;
   --side: #f1f1f3;
   --panel: #fdfdfd;
+  --pop: #ffffff;
+  --sheet: #ffffff;
+  --menu-bg: var(--pop);
+  --bg-solid: var(--bg);
+  --bg-tonal: linear-gradient(var(--side), var(--bg));
+  --bg-blended: var(--bg);
+  --bg-warm: var(--bg-tonal);
+  --canvas: var(--bg);
   --line: rgba(24, 24, 22, 0.09);
   --fg: #1b1b1e;
   --fg2: #54545a;
   --fg3: #68686f;
   --field: rgba(24, 24, 22, 0.06);
   --hover: rgba(24, 24, 22, 0.05);
+  --press: rgba(24, 24, 22, 0.06);
   --sel: rgba(24, 24, 22, 0.08);
+  --control-fill: var(--field);
+  --seg-track: var(--field);
+  --seg-thumb: #ffffff;
+  --seg-sheet-thumb: #ffffff;
+  --switch-off: rgba(24, 24, 22, 0.2);
+  --switch-knob: #ffffff;
+  --grab-fill: rgba(24, 24, 22, 0.16);
   --danger: #c0392b;
   --ok: #267c50;
   --warn: #b4690e;
-  --pop: #ffffff;
   --accent-fill: var(--swatch, #3767d6);
   --accent: var(--accent-fill);
-  --cover-radius: 12px;
   --on-accent: #ffffff;
+  --chart: var(--accent);
+
+  /* Tier 2 — Overlays, Floating Canvas Pills & Elevation (Light) */
+  --scrim: rgba(9, 11, 34, 0.28);
+  --scrim-soft: rgba(19, 21, 51, 0.12);
+  --float-surface: rgba(255, 255, 255, 0.66);
+  --float-surface-hover: rgba(255, 255, 255, 0.84);
+  --float-surface-fg: #192b40;
+  --float-shadow: 0 2px 2px rgba(25, 37, 52, 0.09), 0 6px 12px rgba(10, 20, 53, 0.1);
+  --shadow: 0 0 0 1px var(--line), 0 8px 24px rgba(24, 24, 22, 0.08);
+  --popover-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.16), 0 2px 6px rgba(0, 0, 0, 0.06);
+  --menu-shadow: var(--popover-shadow);
+  --dialog-shadow: 0 0 0 1px var(--line), 0 22px 68px rgba(0, 0, 0, 0.2);
+  --sheet-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
+  --button-shadow: 0 10px 18px -8px color-mix(in srgb, var(--accent-fill) 52%, transparent);
+  --glass-fill: color-mix(in srgb, var(--panel) 82%, transparent);
+  --glass-blur: blur(12px) saturate(1.12);
+  --toast-blur: blur(20px);
+  --glass-shadow: 0 0 0 1px var(--line), 0 6px 18px rgba(0, 0, 0, 0.08);
 }
+
 :root[data-theme="dark"] {
   color-scheme: dark;
   --bg: #151517;
   --side: #1b1b1e;
   --panel: #19191c;
+  --pop: #222224;
+  --sheet: #1e1e20;
   --line: rgba(255, 255, 255, 0.08);
   --fg: #ececee;
   --fg2: #b0b0b5;
   --fg3: #96969c;
   --field: rgba(255, 255, 255, 0.07);
   --hover: rgba(255, 255, 255, 0.05);
+  --press: rgba(255, 255, 255, 0.06);
   --sel: rgba(255, 255, 255, 0.09);
+  --seg-thumb: #2c2c2f;
+  --seg-sheet-thumb: #3a3a3e;
+  --switch-off: rgba(255, 255, 255, 0.2);
+  --switch-knob: #ececea;
+  --grab-fill: rgba(255, 255, 255, 0.2);
   --danger: #ef6b5c;
   --ok: #5bc48a;
   --warn: #e5a94c;
-  --pop: #222224;
   --accent: var(--highlight, #98baff);
+  --scrim: rgba(0, 0, 0, 0.54);
+  --scrim-soft: rgba(0, 0, 0, 0.28);
+  --float-surface: rgba(255, 255, 255, 0.14);
+  --float-surface-hover: rgba(255, 255, 255, 0.24);
+  --float-surface-fg: #f1f4fa;
+  --shadow: 0 0 0 1px var(--line), 0 10px 28px rgba(0, 0, 0, 0.38);
+  --popover-shadow: 0 0 0 1px var(--line), 0 16px 40px rgba(0, 0, 0, 0.46), 0 2px 8px rgba(0, 0, 0, 0.22);
+  --dialog-shadow: 0 0 0 1px var(--line), 0 24px 72px rgba(0, 0, 0, 0.48);
+  --glass-shadow: 0 0 0 1px var(--line), 0 8px 22px rgba(0, 0, 0, 0.32);
 }
-/* Swatches and the selected palette share a single set of colors. Dark
-   surfaces use lighter ink for text, icons and outlines than filled controls. */
+
+/* Tier 3 — Accent Swatches
+   Dark surfaces use lighter ink for text, icons and outlines than filled controls. */
 [data-accent="blue"]     { --swatch: #3767d6; --highlight: #98baff; --hue: 256; --near: 205; --chroma: 1; }
 [data-accent="sky"]      { --swatch: #0075ae; --highlight: #89c3e9; --hue: 238; --near: 195; --chroma: .95; }
 [data-accent="teal"]     { --swatch: #067b77; --highlight: #91c7c2; --hue: 190; --near: 150; --chroma: .8; }
@@ -80,28 +156,30 @@
   --nav-inset: 6px;
   --nav-radius: 20px;
 }
+
+/* Tier 3 — Raised Material (Float, Immersive, Collage) */
 :root[data-material="raised"] {
   --panel-radius: 34px;
+  --dialog-radius: 30px;
+  --menu-radius: 20px;
+  --menu-padding: 8px;
   --section-padding: 24px;
-  --page-width: 1184px;
-  --overview-width: 1152px;
   --section-gap: 22px;
+  --panel: #fff;
+  --side: var(--panel);
+  --pop: var(--panel);
+  --sheet: var(--panel);
+  --menu-bg: var(--panel);
   --control-fill: color-mix(in srgb, var(--accent) 10%, var(--panel));
   --seg-track: var(--control-fill);
   --seg-thumb: var(--panel);
+  --seg-sheet-thumb: var(--seg-thumb);
   --glass-fill: color-mix(in srgb, var(--panel) 78%, transparent);
-  --glass-blur: blur(12px) saturate(1.12);
-  --toast-blur: blur(20px);
   --glass-shadow: inset 0 1px 0 rgb(255 255 255 / .56), 0 0 0 1px var(--line), 0 8px 20px -8px var(--shade, rgb(0 0 0 / .18));
   --button-shadow: 0 12px 18px -7px color-mix(in srgb, var(--accent-fill) 66%, transparent);
-  --dialog-radius: 40px;
-  --panel: #fff;
-  --side: var(--panel);
-  --bg-solid: var(--bg);
-  --bg-tonal: linear-gradient(var(--side), var(--bg));
-  --bg-blended: var(--bg);
-  --bg-warm: var(--bg-tonal);
   --shadow: 0 0 0 1px var(--line), 0 8px 24px var(--line);
+  --menu-shadow: var(--shadow);
+  --dialog-shadow: var(--shadow), 0 22px 64px rgb(0 0 0 / .14);
 }
 :root[data-layout="floating"][data-device="phone"] {
   --cover-radius: 15px;
@@ -149,10 +227,10 @@
 @media (prefers-reduced-transparency: reduce) {
   :root {
     --toast-blur: none;
+    --glass-blur: none;
   }
   :root[data-material="raised"] {
     --glass-fill: var(--panel);
-    --glass-blur: none;
   }
 }
 

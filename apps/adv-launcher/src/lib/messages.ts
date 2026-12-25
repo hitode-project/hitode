@@ -633,6 +633,7 @@ export const messages: Record<string, [string, string]> = {
   "恢复默认沉浸主图": ["Reset immersive art", "背景を元に戻す"],
   "横图与截图": ["Wide & screenshots", "横長・スクショ"],
   "游戏截图": ["Screenshots", "スクリーンショット"],
+  "本地截图": ["Local screenshots", "ローカルスクショ"],
   "横幅": ["Banner", "バナー"],
   "素材来源": ["Artwork source", "素材の出典"],
   "暂无此类素材": ["No artwork in this category", "この種類の素材はありません"],

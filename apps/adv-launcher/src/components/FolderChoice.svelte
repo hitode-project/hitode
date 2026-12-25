@@ -107,10 +107,9 @@
 
 <style>
   dialog {
-    --tint: rgba(55, 103, 214, 0.12);
+    --tint: color-mix(in srgb, var(--accent) 13%, transparent);
     --badge: var(--accent);
-    --grab: rgba(24, 24, 22, 0.16);
-    --sheet: #ffffff;
+    --grab: var(--grab-fill);
     box-sizing: border-box;
     margin: auto;
     padding: 0;
@@ -122,13 +121,8 @@
     width: min(440px, calc(100% - 48px));
     overflow: visible;
   }
-  :global(:root[data-theme="dark"]) dialog {
-    --tint: rgba(91, 134, 232, 0.16);
-    --grab: rgba(255, 255, 255, 0.2);
-    --sheet: #1e1e20;
-  }
   dialog::backdrop {
-    background: rgba(0, 0, 0, 0.34);
+    background: var(--scrim);
   }
   dialog.phone {
     position: fixed;

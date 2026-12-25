@@ -233,21 +233,19 @@
     z-index: 6;
     width: 256px;
     box-sizing: border-box;
-    padding: 6px;
-    border-radius: 12px;
-    background: var(--pop);
-    box-shadow: 0 0 0 1px var(--line), 0 14px 36px rgba(0, 0, 0, 0.18), 0 2px 6px rgba(0, 0, 0, 0.06);
+    padding: var(--menu-padding);
+    border-radius: var(--menu-radius);
+    background: var(--menu-bg);
+    box-shadow: var(--menu-shadow);
+    max-height: calc(100vh - 28px);
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
     outline: none;
   }
   :global([data-layout="floating"]) .menu {
-    background: var(--panel);
     border-radius: 24px;
     padding: 10px;
-    max-height: calc(100vh - 28px);
-    overflow-y: auto;
-    box-shadow: var(--shadow);
   }
   :global([data-layout="floating"]) .menu:not(.fixed) {
     top: auto;
@@ -257,7 +255,7 @@
   .menu.fixed {
     position: fixed;
     right: auto;
-    z-index: 40;
+    z-index: var(--z-popover);
   }
   @keyframes pop {
     from {

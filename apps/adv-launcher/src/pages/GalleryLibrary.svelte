@@ -7,8 +7,12 @@
   import JitBanner from "../components/JitBanner.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import EmptyLibrary from "../components/EmptyLibrary.svelte";
+  import CoverEditor from "../components/CoverEditor.svelte";
+  import EditTitle from "../components/EditTitle.svelte";
+  import ManageMenu from "../components/ManageMenu.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
   import PhoneArrangeSheet from "../components/PhoneArrangeSheet.svelte";
+  import Vndb from "../components/Vndb.svelte";
   import LibraryFilters from "../components/LibraryFilters.svelte";
   import LibraryGrid from "../components/LibraryGrid.svelte";
   import ImmersiveLibrary from "../components/ImmersiveLibrary.svelte";
@@ -23,6 +27,7 @@
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { device } from "../lib/device.svelte";
   import { dialogFocus } from "../lib/dialog-focus";
+  import { gameStorage, type GameCopy } from "../lib/game-storage.svelte";
   import { lastGame } from "../lib/last-game.svelte";
 import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
@@ -66,7 +71,10 @@ import { library, type LibraryView } from "../lib/library.svelte";
   let sorting = $state(false);
   let inspector = $state(false);
   let manageId = $state<string | null>(null);
+  let manageAnchor = $state<{ x: number; y: number } | null>(null);
+  let modalDialog = $state<{ kind: "cover" | "vndb" | "rename"; gameId: string } | null>(null);
   const manage = $derived(manageId ? library.get(manageId) : undefined);
+  const modalGame = $derived(modalDialog ? library.get(modalDialog.gameId) : undefined);
   let undo = $state(false);
   let overview = $state(false);
   let last = $state<string | null>(null);
@@ -83,7 +91,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   // A featured cover is a preview, not an implicit selection in the grid.
   const feature = $derived(!collage && !overview ? (selected ?? items.find((g) => g.id === lastGame.id) ?? items[0]) : undefined);
   const current = $derived(feature ?? selected);
-  const paused = $derived(!!manage || inspector || sorting || palette);
+  const paused = $derived(!!manage || !!modalGame || inspector || sorting || palette);
   const canClose = $derived(
     !!current || searching || !!query || palette || inspector || (overview && !collage && !!items.length),
   );
@@ -108,8 +116,28 @@ import { library, type LibraryView } from "../lib/library.svelte";
     const target = items.find((g) => g.id === last) ?? items[0];
     if (target) pick(target);
   }
-  function more(game: Game) {
+  function more(game: Game, at?: { x: number; y: number } | HTMLElement | null) {
     manageId = game.id;
+    if (!phone && !device.touch && at) {
+      if (at instanceof HTMLElement) {
+        const rect = at.getBoundingClientRect();
+        manageAnchor = { x: Math.round(rect.left), y: Math.round(rect.bottom + 8) };
+      } else {
+        manageAnchor = { x: Math.round(at.x), y: Math.round(at.y) };
+      }
+    } else {
+      manageAnchor = null;
+    }
+  }
+  function closeManage() {
+    manageId = null;
+    manageAnchor = null;
+  }
+  async function removeFromMenu(game: Game, copy: GameCopy | null) {
+    await gameStorage.removeGame(game.id, copy);
+    closeManage();
+    inspector = false;
+    undo = !copy;
   }
   function clear() {
     view.clearSelection();
@@ -136,7 +164,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     input?.focus();
   }
   $effect(() => {
-    if (canClose && !manage && !sorting) return nav.onBack(close);
+    if (canClose && !manage && !modalGame && !sorting) return nav.onBack(close);
   });
   $effect(() => {
     if (view.selectedId && !selected) {
@@ -145,7 +173,8 @@ import { library, type LibraryView } from "../lib/library.svelte";
     }
   });
   $effect(() => {
-    if (manageId && !manage) manageId = null;
+    if (manageId && !manage) closeManage();
+    if (modalDialog && !modalGame) modalDialog = null;
   });
   $effect(() => {
     if (!undo) return;
@@ -347,7 +376,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
             onhold={(id) => (manageId = id)}
             oncontext={(e, g) => {
               e.preventDefault();
-              more(g);
+              more(g, { x: e.clientX, y: e.clientY });
             }}
           />
         </main>
@@ -416,13 +445,17 @@ import { library, type LibraryView } from "../lib/library.svelte";
     tabindex="-1"
     {@attach dialogFocus}
     {@attach takeFocus}
-    inert={!!manage}
+    inert={!!manage || !!modalGame}
   >
+    <button class="icon-btn inspector-close" aria-label={t("关闭")} onclick={() => (inspector = false)}
+      ><Icon name="close" /></button
+    >
     <div class="inspector-body">
       <DetailCover {game} />
       <h2 data-title={game.id}>{game.title}</h2>
       <GameActions {game}
-        ><button class="ghost" aria-label={t("更多操作")} onclick={() => more(game)}><Icon name="more" /></button
+        ><button class="ghost" aria-label={t("更多操作")} onclick={(e) => more(game, e.currentTarget)}
+          ><Icon name="more" /></button
         ></GameActions
       >
       <DetailMetadata {game} />
@@ -430,17 +463,48 @@ import { library, type LibraryView } from "../lib/library.svelte";
     </div>
   </div>
 {/if}
-{#if manage}
+{#if manage && manageAnchor}
+  {@const target = manage}
+  <button class="scrim menu-shade" aria-label={t("关闭")} onclick={closeManage}></button>
+  <ManageMenu
+    game={target}
+    position={manageAnchor}
+    onclose={closeManage}
+    oncover={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "cover", gameId: id };
+    }}
+    onvndb={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "vndb", gameId: id };
+    }}
+    onrename={() => {
+      const id = target.id;
+      closeManage();
+      modalDialog = { kind: "rename", gameId: id };
+    }}
+    onremove={(copy) => removeFromMenu(target, copy)}
+  />
+{:else if manage}
   <PhoneManageSheet
     game={manage}
     returnTo={current?.id ?? null}
-    onclose={() => (manageId = null)}
+    onclose={closeManage}
     onremoved={(deleted) => {
-      manageId = null;
+      closeManage();
       inspector = false;
       undo = !deleted;
     }}
   />
+{/if}
+{#if modalGame && modalDialog?.kind === "cover"}
+  <CoverEditor game={modalGame} onclose={() => (modalDialog = null)} />
+{:else if modalGame && modalDialog?.kind === "vndb"}
+  <Vndb game={modalGame} onclose={() => (modalDialog = null)} />
+{:else if modalGame && modalDialog?.kind === "rename"}
+  <EditTitle game={modalGame} onclose={() => (modalDialog = null)} />
 {/if}
 {#if sorting}
   <PhoneArrangeSheet
@@ -476,7 +540,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   }
   header {
     position: relative;
-    z-index: 10;
+    z-index: var(--z-header);
     justify-content: space-between;
     box-sizing: border-box;
     padding: calc(var(--safe-top) + clamp(12px, 3.4vh, 30px)) max(var(--safe-right), var(--edge)) 12px
@@ -498,12 +562,8 @@ import { library, type LibraryView } from "../lib/library.svelte";
     background: var(--bg-blended);
   }
   .showcase {
-    --surface: #ffffffa8;
-    --surface-fg: #192b40;
-  }
-  :global(:root[data-theme="dark"]) .showcase {
-    --surface: #ffffff24;
-    --surface-fg: #f1f4fa;
+    --surface: var(--float-surface);
+    --surface-fg: var(--float-surface-fg);
   }
   /* The cover of Immersive has the right side, in large windows up to the
      corner. Only where it stacks on a phone are the tools at the right. */
@@ -517,12 +577,10 @@ import { library, type LibraryView } from "../lib/library.svelte";
     position: relative;
     border: 0;
     padding: 0;
-    border-radius: 99px;
+    border-radius: var(--radius-pill);
     background: var(--surface);
     color: var(--surface-fg);
-    box-shadow:
-      0 2px 2px #19253418,
-      0 6px 12px #0a14351a;
+    box-shadow: var(--float-shadow);
     width: var(--tool-height);
     height: var(--tool-height);
     justify-content: center;
@@ -728,22 +786,45 @@ import { library, type LibraryView } from "../lib/library.svelte";
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 12;
-    background: #090b2233;
+    z-index: var(--z-scrim);
+    background: var(--scrim);
   }
   .palette,
   .undo,
   .inspector {
     background: var(--panel);
     color: var(--fg);
-    border-radius: 26px;
+    border-radius: min(26px, var(--panel-radius));
     box-shadow: var(--shadow);
     padding: 20px;
     position: absolute;
-    z-index: 13;
+    z-index: var(--z-modal);
   }
   .palette-shade {
-    background: #13153315;
+    background: var(--scrim-soft);
+  }
+  .menu-shade {
+    z-index: calc(var(--z-popover) - 1);
+    background: transparent;
+  }
+  .inspector-close {
+    position: absolute;
+    top: 14px;
+    right: 14px;
+    z-index: 2;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    border: 0;
+    background: var(--field);
+    color: var(--fg2);
+    cursor: pointer;
+  }
+  .inspector-close:hover {
+    background: var(--hover);
+    color: var(--fg);
   }
   .aligned nav :global(.nav:nth-child(n)) {
     transform: none;

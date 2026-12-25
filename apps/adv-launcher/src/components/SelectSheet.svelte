@@ -116,20 +116,6 @@
 <style>
   .ss {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --scrim: rgba(0, 0, 0, 0.32);
-  }
-  :global(:root[data-theme="dark"]) .ss {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --scrim: rgba(0, 0, 0, 0.55);
-  }
-  .ss.pop {
-    --scrim: rgba(0, 0, 0, 0.14);
-  }
-  :global(:root[data-theme="dark"]) .ss.pop {
-    --scrim: rgba(0, 0, 0, 0.28);
   }
   .scrim {
     all: unset;
@@ -137,6 +123,9 @@
     inset: 0;
     z-index: 1000;
     background: var(--scrim);
+  }
+  .ss.pop .scrim {
+    background: var(--scrim-soft);
   }
   .sheet {
     position: fixed;

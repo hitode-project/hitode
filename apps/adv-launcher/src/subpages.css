@@ -181,9 +181,8 @@
 
 /* The launcher key picker also opens over the native game view. */
 :root[data-panels="cards"] .picker-dialog {
-  --pop: var(--panel);
   border: none;
-  border-radius: 28px;
+  border-radius: min(28px, var(--dialog-radius));
 }
 :root[data-panels="cards"] :is(.inline-picker, .picker-dialog) :is(.tab, .head-btn, .back-btn) {
   border-radius: var(--radius-pill);
@@ -199,14 +198,12 @@
   .backdrop > .dialog, .shell dialog, dialog:not(.phone) > .sheet,
   .sheet.popover, .stage > .dlg, .stage .dlg[role="dialog"]
 ) {
-  --pop: var(--panel);
   background-color: var(--panel);
   border: none;
-  border-radius: min(30px, var(--panel-radius));
-  box-shadow: var(--shadow), 0 22px 64px rgb(0 0 0 / .14);
+  border-radius: min(var(--dialog-radius), var(--panel-radius));
+  box-shadow: var(--dialog-shadow);
 }
 :root[data-panels="cards"]:not([data-screen="game"]) .sheet[role="dialog"] {
-  --sheet: var(--panel);
   background-color: var(--panel);
 }
 :root[data-panels="cards"] :is(.backdrop > .dialog, .shell dialog, .report, .import-sheet, .launch)

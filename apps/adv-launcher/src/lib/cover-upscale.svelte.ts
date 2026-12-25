@@ -1,4 +1,4 @@
-import { SvelteMap } from "svelte/reactivity";
+import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import { invoke } from "@tauri-apps/api/core";
 import { inTauri } from "./bridge";
 import {
@@ -30,6 +30,7 @@ function loadModes(): Record<string, "on" | "off"> {
 const overrides = $state<Record<string, "on" | "off">>(loadModes());
 const resolved = new SvelteMap<string, string>();
 const naturalDims = new SvelteMap<string, readonly [number, number]>();
+const failed = new SvelteSet<string>();
 const inFlight = new Set<string>();
 
 function persist(): void {
@@ -64,6 +65,32 @@ export function rememberCoverDimensions(coverUrl: string, width: number, height:
 
 export function knownCoverDimensions(coverUrl: string | undefined): readonly [number, number] | undefined {
   return coverUrl ? naturalDims.get(coverUrl) : undefined;
+}
+
+/**
+ * Effective natural width to size a cover slot for: anticipates at least a 2x
+ * boost while an eligible background upscale is pending so framed portrait
+ * cards do not shrink on initial low-res load and jump back a second later.
+ */
+export function expectedCoverNaturalWidth(
+  gameId: string,
+  coverUrl: string | undefined,
+  naturalWidth: number,
+  naturalHeight: number,
+): number {
+  if (!inTauri || !isLocalCoverUrl(coverUrl) || !(naturalWidth > 0) || !(naturalHeight > 0)) {
+    return naturalWidth;
+  }
+  const plan = resolveCoverUpscale(
+    coverUpscaleMode(gameId),
+    prefs.coverFilter,
+    prefs.filter,
+    prefs.coverUpscaleThreshold,
+  );
+  if (!plan || !needsCoverUpscale(naturalWidth, naturalHeight, plan.threshold)) return naturalWidth;
+  const cacheKey = `${plan.filter}:${coverUrl}`;
+  if (failed.has(cacheKey)) return naturalWidth;
+  return naturalWidth * 2;
 }
 
 /**
@@ -122,11 +149,16 @@ export function requestCoverUpscale(
     threshold: plan.threshold,
   })
     .then(async (upscaledUrl) => {
-      if (!upscaledUrl) return;
-      if (await preload(upscaledUrl)) resolved.set(cacheKey, upscaledUrl);
+      if (!upscaledUrl || !(await preload(upscaledUrl))) {
+        failed.add(cacheKey);
+        return;
+      }
+      failed.delete(cacheKey);
+      resolved.set(cacheKey, upscaledUrl);
     })
     .catch(() => {
       // Keep showing the original cover when GPU upscaling is unavailable.
+      failed.add(cacheKey);
     })
     .finally(() => {
       inFlight.delete(cacheKey);

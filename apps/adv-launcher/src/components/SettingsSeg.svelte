@@ -39,7 +39,7 @@
   }
   :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
-    --seg-on: #ffffff;
+    --seg-on: var(--seg-thumb);
     isolation: isolate;
     flex: 0 0 auto;
     display: inline-flex;
@@ -47,6 +47,10 @@
     border-radius: 9px;
     background: var(--field);
     gap: 2px;
+  }
+  .sheet,
+  .phone-sheet {
+    --seg-on: var(--seg-sheet-thumb);
   }
   button {
     all: unset;
@@ -104,13 +108,6 @@
   button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
-  }
-  :global(:root[data-theme="dark"]) .seg {
-    --seg-on: #2c2c2f;
-  }
-  :global(:root[data-theme="dark"]) .sheet,
-  :global(:root[data-theme="dark"]) .phone-sheet {
-    --seg-on: #3a3a3e;
   }
   @media (prefers-reduced-motion: reduce) {
     button { transition: none; }

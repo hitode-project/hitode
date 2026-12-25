@@ -150,23 +150,13 @@
 <style>
   .pa {
     display: contents;
-    --sheet: #ffffff;
-    --press: rgba(24, 24, 22, 0.06);
-    --seg-on: #ffffff;
-    --scrim: rgba(0, 0, 0, 0.2);
-  }
-  :global(:root[data-theme="dark"]) .pa {
-    --sheet: #1e1e20;
-    --press: rgba(255, 255, 255, 0.06);
-    --seg-on: #3a3a3e;
-    --scrim: rgba(0, 0, 0, 0.4);
   }
   .scrim {
     all: unset;
     position: fixed;
     inset: 0;
-    z-index: 42;
-    background: var(--scrim);
+    z-index: var(--z-sheet);
+    background: var(--scrim-soft);
     cursor: pointer;
   }
   .sheet {
@@ -174,17 +164,17 @@
     left: 0;
     right: 0;
     bottom: 0;
-    z-index: 43;
+    z-index: calc(var(--z-sheet) + 1);
     box-sizing: border-box;
     max-width: 480px;
     margin: 0 auto;
     max-height: calc(100% - var(--safe-top) - 8px);
     overflow: auto;
     padding: 6px max(10px, var(--safe-right)) max(var(--safe-bottom), 16px) max(10px, var(--safe-left));
-    border-radius: 22px 22px 0 0;
+    border-radius: var(--sheet-radius) var(--sheet-radius) 0 0;
     background: var(--sheet);
     color: var(--fg);
-    box-shadow: 0 -10px 40px rgba(0, 0, 0, 0.25);
+    box-shadow: var(--sheet-shadow);
     outline: none;
     scrollbar-width: none;
     transition: translate var(--motion-medium) var(--ease-enter);
