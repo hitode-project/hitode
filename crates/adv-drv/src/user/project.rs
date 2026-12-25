@@ -198,10 +198,37 @@ impl Info {
 /// A thread's windows, and its focus, active and capture windows.
 #[derive(Clone, Default)]
 struct Part {
+    /// In handle order, as returned by `super::windows`.
     windows: Vec<Info>,
     focus: u32,
     active: u32,
     capture: u32,
+}
+
+impl Part {
+    /// Hidden lists can hold application data. Only skip their queries
+    /// when this snapshot shows the control or an ancestor is hidden.
+    fn shown(&self, mut index: usize) -> bool {
+        // A reparent during the read can leave a cycle in the snapshot.
+        for _ in 0..self.windows.len() {
+            let window = &self.windows[index];
+            if !window.visible() {
+                return false;
+            }
+            if window.top_level() {
+                break;
+            }
+            // The parent may belong to another thread. Keep querying then.
+            let Ok(parent) = self
+                .windows
+                .binary_search_by_key(&window.parent, |w| w.hwnd)
+            else {
+                break;
+            };
+            index = parent;
+        }
+        true
+    }
 }
 
 #[derive(Default)]
@@ -1283,7 +1310,9 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
             asks.push((index, Ask::Check));
             list.push(("SendMessageW", vec![hwnd, BM_GETCHECK, 0, 0]));
         }
-        if let Some((count, _, _)) = info.list() {
+        if let Some((count, _, _)) = info.list()
+            && part.shown(index)
+        {
             let selection = if count == LB_GETCOUNT {
                 LB_GETCURSEL
             } else {
@@ -1307,7 +1336,7 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
                 ("SendMessageW", vec![hwnd, PBM_GETRANGE, 0, 0]),
             ]);
         }
-        if info.list_view() {
+        if info.list_view() && part.shown(index) {
             asks.extend([(index, Ask::Count), (index, Ask::Selection)]);
             list.push(("SendMessageW", vec![hwnd, LVM_GETITEMCOUNT, 0, 0]));
             // The first selected item: LVNI_SELECTED from the start.
@@ -1912,6 +1941,37 @@ fn click_next(env: &mut Env<'_>, menu: u32, done: Done) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-UI-10
+    #[test]
+    fn list_queries_follow_the_visibility_of_the_whole_page() {
+        let window = |hwnd, parent, class: &str| Info {
+            hwnd,
+            parent,
+            class: class.into(),
+            style: WS_VISIBLE,
+            ..Info::default()
+        };
+        let mut part = Part {
+            windows: vec![
+                window(1, 3, "ListBox"),
+                window(2, 0, "#32770"),
+                window(3, 2, "#32770"),
+            ],
+            ..Part::default()
+        };
+        for index in [0, 1, 2] {
+            part.windows[index].style = 0;
+            assert!(!part.shown(0));
+            part.windows[index].style = WS_VISIBLE;
+            assert!(part.shown(0));
+        }
+        // Unknown and inconsistent ancestry must not suppress a query.
+        part.windows[2].parent = 4;
+        assert!(part.shown(0));
+        part.windows[2].parent = 1;
+        assert!(part.shown(0));
+    }
 
     // spec: WINE-UI-9
     #[test]

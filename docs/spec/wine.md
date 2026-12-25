@@ -643,7 +643,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 - Buttons, labels, frames, edits, combo boxes, list boxes, trackbars, status bars and progress bars.
 - Read-only text of many lines, read whole up to 65536 UTF-16 units.
-- List views that keep their strings.
+- List views that keep their strings. For list boxes, combo boxes and list views, the host skips item queries if the control or an ancestor is hidden in the snapshot. It reads current items on the first visible snapshot.
 - Picture statics, shown by their bitmap's pixels in the snapshot that first shows them.
 - Child dialogs, which show their controls and nothing themselves.
 
