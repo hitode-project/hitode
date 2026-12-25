@@ -9,6 +9,25 @@ export interface Box { x: number; y: number; width: number; height: number }
 /** Wide art melts into the ground; everything else stays a card with clear edges. */
 export const MELT_RATIO = 1.2;
 
+/**
+ * Media query where Immersive mode renders its full-height stage rather than
+ * falling back to a framed card. Shared with the launch transition screen.
+ */
+export const IMMERSIVE_STAGE_MEDIA =
+  "(min-width: 860px) and (min-height: 560px), (min-width: 621px) and (min-height: 960px) and (max-aspect-ratio: 5/6)";
+
+/**
+ * Picks the artwork URL for Immersive mode: full-stage layouts (`large`) prefer
+ * `immersiveUrl`, while compact/phone card fallbacks (`!large`) return to the
+ * original `coverUrl` so portrait box covers fill the card slot cleanly.
+ */
+export function immersiveArtUrl(
+  game: { coverUrl?: string | undefined; immersiveUrl?: string | undefined },
+  large: boolean,
+): string | undefined {
+  return large ? (game.immersiveUrl ?? game.coverUrl) : (game.coverUrl ?? game.immersiveUrl);
+}
+
 export interface CoverBox extends Box {
   melts: boolean;
   /** Where the words beside the cover have to end. */

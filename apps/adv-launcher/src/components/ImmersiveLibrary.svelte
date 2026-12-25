@@ -12,7 +12,16 @@
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { libraryOnly } from "../lib/bridge";
   import { ambientSurface, imagePalette, slantSurface, solidSurface } from "../lib/cover-hue";
-  import { BLEED, coverBox, isUpright, paintLight, shelfHeight, type Light } from "../lib/cover-light";
+  import {
+    BLEED,
+    coverBox,
+    IMMERSIVE_STAGE_MEDIA,
+    immersiveArtUrl,
+    isUpright,
+    paintLight,
+    shelfHeight,
+    type Light,
+  } from "../lib/cover-light";
   import { expectedCoverNaturalWidth } from "../lib/cover-upscale.svelte";
   import { readPalette } from "../lib/cover-palette";
   import { bylineLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
@@ -58,6 +67,11 @@
   let direction = $state(1);
   let art = $state<HTMLImageElement>();
   let artForId = $state("");
+  let artForUrl = $state<string | undefined>();
+  // Large windows give the cover the height of the screen. The header in
+  // GalleryLibrary makes room for it under the same condition.
+  const large = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
+  const activeArtUrl = $derived(immersiveArtUrl(game, large.current));
   let duration = $state(0);
   let prevBackground = untrack(() => prefs.immersiveBackground);
   const washDuration = $derived.by(() => {
@@ -107,13 +121,15 @@
   let request = 0;
   async function loaded(image: HTMLImageElement | undefined, id: string) {
     if (game.id !== id) return;
+    const url = immersiveArtUrl(game, large.current);
     art = image;
     artForId = id;
+    artForUrl = url;
     if (image?.naturalHeight) {
+      const key = `${id}|${url ?? ""}`;
       if (ratios.size >= 128) ratios.delete(ratios.keys().next().value!);
-      ratios.set(id, image.naturalWidth / image.naturalHeight);
+      ratios.set(key, image.naturalWidth / image.naturalHeight);
     }
-    const url = game.immersiveUrl ?? game.coverUrl;
     if (image && painted.id === id && painted.url === url && palette) {
       painted = { id, url, title: game.title, image };
       return;
@@ -121,7 +137,7 @@
     const serial = ++request;
     let next = image && imagePalette(image);
     if (image && !next) {
-      const current = () => serial === request && game.id === id && (game.immersiveUrl ?? game.coverUrl) === url;
+      const current = () => serial === request && game.id === id && immersiveArtUrl(game, large.current) === url;
       next = await readPalette(image, id, current);
       if (!current()) return;
     }
@@ -135,14 +151,14 @@
   let w = $state(0),
     h = $state(0);
   const coverWidth = $derived.by(() => {
-    const currentArt = art && artForId === game.id ? art : undefined;
+    const currentArt = art && artForId === game.id && artForUrl === activeArtUrl ? art : undefined;
     const ratio = currentArt
       ? currentArt.naturalWidth / currentArt.naturalHeight
-      : (ratios.get(game.id) ?? 5 / 7);
+      : (ratios.get(`${game.id}|${activeArtUrl ?? ""}`) ?? 5 / 7);
     const natural = currentArt
       ? expectedCoverNaturalWidth(
           game.id,
-          game.immersiveUrl ?? game.coverUrl,
+          activeArtUrl,
           currentArt.naturalWidth,
           currentArt.naturalHeight,
         )
@@ -156,18 +172,17 @@
       natural * 1.06,
     );
   });
-  // Large windows give the cover the height of the screen. The header in
-  // GalleryLibrary makes room for it under the same condition.
-  const large = new MediaQuery("(min-width: 860px) and (min-height: 560px), (min-width: 621px) and (min-height: 960px) and (max-aspect-ratio: 5/6)");
   let width = $state(0), height = $state(0);
   const stage = $derived({ width, height });
   const box = $derived.by(() => {
-    const image = art && artForId === game.id ? art : undefined;
-    const ratio = image ? image.naturalWidth / image.naturalHeight : (ratios.get(game.id) ?? 5 / 7);
+    const image = art && artForId === game.id && artForUrl === activeArtUrl ? art : undefined;
+    const ratio = image
+      ? image.naturalWidth / image.naturalHeight
+      : (ratios.get(`${game.id}|${activeArtUrl ?? ""}`) ?? 5 / 7);
     const natural = image
       ? expectedCoverNaturalWidth(
           game.id,
-          game.immersiveUrl ?? game.coverUrl,
+          activeArtUrl,
           image.naturalWidth,
           image.naturalHeight,
         )
@@ -178,10 +193,7 @@
   const shelved = $derived(large.current && shelfHeight(stage.width, stage.height) > 0);
   let shelfWidth = $state(0);
   const arrowRoom = $derived(items.length > 1 ? 124 : 0);
-  const unshelvedCap = $derived(Math.max(box.words, Math.round(width * 0.56)));
-  const shelfSpan = $derived(
-    shelved ? shelfWidth + arrowRoom : Math.min(Math.max(box.words, shelfWidth + arrowRoom), unshelvedCap),
-  );
+  const shelfSpan = $derived(shelfWidth + arrowRoom);
   /** The game whose whole introduction is open. */
   let reading = $state("");
   const light = $derived<Light | null>(
@@ -369,7 +381,7 @@
           in:fly={{ x: direction * (large.current ? 56 : 90), duration: motionMs(380) }}
           out:fly={{ x: -direction * (large.current ? 32 : 46), duration: motionMs(360) }}
         >
-          <DetailCover {game} immersive onart={(image) => loaded(image, id)} />
+          <DetailCover {game} immersive={large.current} onart={(image) => loaded(image, id)} />
         </div>
       {/key}
       {#if items.length > 1}
@@ -947,7 +959,7 @@
   .large .strip {
     box-sizing: border-box;
     width: max-content;
-    max-width: calc(var(--shelf) - var(--arrows, 124px));
+    max-width: calc(var(--from) - var(--arrows, 124px));
     height: clamp(96px, 16vh, 170px);
     margin-bottom: clamp(8px, 2.6vh, 30px);
     padding: 0 54px 0 calc(max(var(--safe-left), var(--edge)) + 6px);

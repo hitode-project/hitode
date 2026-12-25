@@ -102,7 +102,9 @@
     });
   });
 
-  const baseUrl = $derived(immersive ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl);
+  const baseUrl = $derived(
+    immersive ? (game.immersiveUrl ?? game.coverUrl) : (game.coverUrl ?? game.immersiveUrl),
+  );
 
   // Retain only lightweight metadata unless the caller needs the live image element.
   let loaded = $state.raw<{ url: string; ratio: number; image?: HTMLImageElement }>();

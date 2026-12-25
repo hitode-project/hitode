@@ -1,5 +1,7 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import { ambientSurface, imagePalette } from "../lib/cover-hue";
+  import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
   import { readPalette } from "../lib/cover-palette";
   import { appearance } from "../lib/prefs.svelte";
   import { theme } from "../lib/theme.svelte";
@@ -10,7 +12,10 @@
   // every cover, and none turns gray as a blurred picture does.
   let { game }: { game: Game } = $props();
 
-  const artUrl = $derived(appearance.skin.layout === "immersive" ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl);
+  const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
+  const artUrl = $derived(
+    appearance.skin.layout === "immersive" ? immersiveArtUrl(game, immersiveStage.current) : game.coverUrl,
+  );
   let palette = $state.raw<ReturnType<typeof imagePalette>>();
   $effect.pre(() => {
     const { id } = game;

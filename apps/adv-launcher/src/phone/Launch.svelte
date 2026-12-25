@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { MediaQuery } from "svelte/reactivity";
   import { t } from "../lib/i18n.svelte";
   import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
@@ -6,6 +7,7 @@
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { dissolve } from "../lib/cover-flight";
+  import { IMMERSIVE_STAGE_MEDIA, immersiveArtUrl } from "../lib/cover-light";
   import { resolvedCoverUrl } from "../lib/cover-upscale.svelte";
   import { nav } from "../lib/nav.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
@@ -13,9 +15,12 @@
 
   let { gameId }: { gameId: string } = $props();
 
+  const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
   const game = $derived(library.get(gameId));
   const rawCover = $derived(
-    game ? (appearance.skin.layout === "immersive" ? (game.immersiveUrl ?? game.coverUrl) : game.coverUrl) : undefined,
+    game
+      ? (appearance.skin.layout === "immersive" ? immersiveArtUrl(game, immersiveStage.current) : game.coverUrl)
+      : undefined,
   );
   const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
   const flow = new LaunchFlow(() => gameId);

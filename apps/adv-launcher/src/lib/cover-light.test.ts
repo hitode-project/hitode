@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverBox, idealImmersiveRatio, shelfHeight } from "./cover-light.ts";
+import { coverBox, idealImmersiveRatio, immersiveArtUrl, shelfHeight } from "./cover-light.ts";
 
 const screens = [
   [1920, 1080], [3440, 1440], [5120, 1440], // monitors and televisions
@@ -53,4 +53,12 @@ test("recommended Immersive ratio matches the stage without runtime crop", () =>
     const box = coverBox(w, h, ratio);
     assert.ok(Math.abs(box.width / box.height - ratio) < 0.03, `${w}x${h} -> ${ratio} vs ${box.width / box.height}`);
   }
+});
+
+test("card-mode fallback restores original portrait cover while stage mode prefers immersive art", () => {
+  const dual = { coverUrl: "box-portrait.jpg", immersiveUrl: "wide-banner.jpg" };
+  assert.equal(immersiveArtUrl(dual, true), "wide-banner.jpg");
+  assert.equal(immersiveArtUrl(dual, false), "box-portrait.jpg");
+  assert.equal(immersiveArtUrl({ coverUrl: "only-cover.jpg" }, true), "only-cover.jpg");
+  assert.equal(immersiveArtUrl({ immersiveUrl: "only-wide.jpg" }, false), "only-wide.jpg");
 });
