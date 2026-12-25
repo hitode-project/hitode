@@ -92,7 +92,8 @@ pub(super) fn request(
     let model = config.model.trim_start_matches("models/");
     let thinking_config = config.effort.map(|effort| {
         let (level, budget) = match effort {
-            Effort::Low => ("LOW", 128),
+            // The smallest budget every 2.5 model accepts.
+            Effort::Low => ("LOW", 512),
             Effort::Medium => ("MEDIUM", 1024),
             Effort::High => ("HIGH", 4096),
         };

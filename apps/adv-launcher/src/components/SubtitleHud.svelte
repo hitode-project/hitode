@@ -254,7 +254,7 @@
     text: current.text, source: current.source,
     translation: current === pending && (panel || partial) ? partial : current.translation,
     language: current === pending ? target?.lang : current.language,
-    waiting: current === pending || current === queuedSelection,
+    waiting: current === pending || current === queuedSelection || !!current.finishing,
     problem: current === failed ? problem : "",
   });
   let pinned = $state.raw<typeof display>();
@@ -452,7 +452,9 @@
   function finishInHistory(entry: Dialogue | undefined) {
     if (!entry || !history.includes(entry)) return;
     const language = target?.lang ?? "";
+    entry.finishing = true;
     return ({ text, error, usage: totals }: { text: string; error: string | null; usage?: Usage }) => {
+      entry.finishing = false;
       if (totals) usage = totals;
       if (error || entry.translation) return;
       entry.translation = text;
@@ -711,7 +713,7 @@
               {#if choice}
                 {#if !integrated || device.platform === "macos"}{@render selectionActions()}{/if}
               {:else if service?.model && tab !== "streams"}
-                <button class="secondary" disabled={!!pending || switching} onclick={() => request(current, true)}>
+                <button class="secondary" disabled={!!pending || !!current?.finishing || switching} onclick={() => request(current, true)}>
                   {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}
                 </button>
               {/if}
@@ -736,7 +738,8 @@
             {#each history as entry (entry)}
               <button class="quiet entry" aria-pressed={entry === selected} onclick={() => readEntry(entry)}>
                 <span lang={originalLang(entry.text)}>{entry.text}</span>
-                {#if entry.translation}<span lang={entry.language}>{entry.translation}</span>{/if}
+                {#if entry.translation}<span lang={entry.language}>{entry.translation}</span>
+                {:else if entry.finishing}<span>{t("翻译中…")}</span>{/if}
               </button>
             {/each}
           {:else}
@@ -951,6 +954,7 @@
   }
   :global([data-menu="cards"]) .inner { margin: 0 14px 14px; }
   :global([data-menu="cards"]) .secondary { color: var(--accent); background: var(--control-fill); }
+  .actions button:disabled { color: var(--fg3); cursor: default; }
   :global([data-menu="cards"]) .heading { color: var(--accent); }
   @media (max-height: 540px) {
     :global([data-menu="cards"]) .panel { border-radius: 24px; }

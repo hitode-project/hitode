@@ -18,6 +18,7 @@ use std::{
     time::Duration,
 };
 use tauri::{Emitter, Manager, State, WebviewWindow, async_runtime};
+use tokio::time::Instant;
 
 // Only these error codes cross IPC. Service bodies and HTTP errors can
 // contain the input, credentials or private endpoint details.
@@ -41,16 +42,33 @@ struct Usage {
 
 #[derive(Default)]
 struct Backoff {
-    until: Option<tokio::time::Instant>,
+    until: Option<Instant>,
+    since: Option<Instant>,
     strikes: u32,
 }
 
 impl Backoff {
-    fn limited(&mut self, retry_after: u64) -> u64 {
-        let seconds = (5 << self.strikes).max(retry_after.min(86400));
-        self.strikes = (self.strikes + 1).min(4);
-        self.until = Some(tokio::time::Instant::now() + Duration::from_secs(seconds));
+    /// Whether a request left after the latest limit. Requests already under
+    /// way say nothing new about it.
+    fn follows(&self, sent: Instant) -> bool {
+        self.since.is_none_or(|at| sent > at)
+    }
+
+    fn limited(&mut self, sent: Instant, retry_after: u64) -> u64 {
+        let now = Instant::now();
+        if self.follows(sent) {
+            self.since = Some(now);
+            self.strikes = (self.strikes + 1).min(5);
+        }
+        let seconds = (5 << (self.strikes - 1)).max(retry_after.min(86400));
+        self.until = self.until.max(Some(now + Duration::from_secs(seconds)));
         seconds
+    }
+
+    fn succeeded(&mut self, sent: Instant) {
+        if self.follows(sent) {
+            *self = Self::default();
+        }
     }
 }
 
@@ -67,6 +85,68 @@ struct Update<'a> {
     omitted_effort: bool,
     #[serde(skip)]
     omitted_usage: bool,
+}
+
+/// The updates of one request. Each request ends with exactly one final
+/// update: dropping an unfinished reply reports it as cancelled.
+struct Reply<F: Fn(Update<'_>)> {
+    request: String,
+    usage: Arc<Mutex<Usage>>,
+    send: F,
+    done: bool,
+}
+
+impl<F: Fn(Update<'_>)> Reply<F> {
+    fn new(request: String, usage: Arc<Mutex<Usage>>, send: F) -> Self {
+        Self {
+            request,
+            usage,
+            send,
+            done: false,
+        }
+    }
+
+    fn preview(&self, text: &str) {
+        self.send(text, None, 0, None);
+    }
+
+    fn finish(
+        mut self,
+        result: Result<&str, Error>,
+        retry_after: u64,
+        learned: Option<&api::Call>,
+    ) {
+        self.done = true;
+        self.send(result.unwrap_or(""), result.err(), retry_after, learned);
+    }
+
+    fn send(
+        &self,
+        text: &str,
+        error: Option<Error>,
+        retry_after: u64,
+        learned: Option<&api::Call>,
+    ) {
+        (self.send)(Update {
+            request: &self.request,
+            text,
+            done: self.done,
+            error,
+            usage: self.done.then(|| *self.usage.lock().unwrap()),
+            retry_after,
+            omitted_effort: learned.is_some_and(|call| call.omitted_effort),
+            omitted_usage: learned.is_some_and(|call| call.omitted_usage),
+        });
+    }
+}
+
+impl<F: Fn(Update<'_>)> Drop for Reply<F> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.done = true;
+            self.send("", Some("cancelled"), 0, None);
+        }
+    }
 }
 
 #[derive(Default, Deserialize, PartialEq)]
@@ -252,12 +332,11 @@ impl Session {
 
     fn translate(
         &mut self,
-        request: String,
+        reply: Reply<impl Fn(Update<'_>) + Send + Sync + 'static>,
         text: String,
         settle: Duration,
         mode: Mode,
         keep: bool,
-        send: impl Fn(Update<'_>) + Send + Sync + 'static,
     ) {
         let order = self.supersede(keep);
         if text.trim().is_empty() || self.instructions.target.is_empty() {
@@ -272,19 +351,6 @@ impl Session {
         let sent = Arc::new(AtomicBool::new(false));
         let dispatched = sent.clone();
         let task = async_runtime::spawn(async move {
-            let publish =
-                |text: &str, done: bool, error, retry_after, learned: Option<&api::Call>| {
-                    send(Update {
-                        request: &request,
-                        text,
-                        done,
-                        error,
-                        usage: done.then(|| *usage.lock().unwrap()),
-                        retry_after,
-                        omitted_effort: learned.is_some_and(|call| call.omitted_effort),
-                        omitted_usage: learned.is_some_and(|call| call.omitted_usage),
-                    });
-                };
             if mode == Mode::Normal {
                 let cached = {
                     let mut cache = cache.lock().unwrap();
@@ -300,18 +366,19 @@ impl Session {
                     output
                 };
                 if let Some(output) = cached {
-                    publish(&output, true, None, 0, None);
+                    reply.finish(Ok(&output), 0, None);
                     return;
                 }
             }
             let until = backoff.lock().unwrap().until;
-            let ready = tokio::time::Instant::now() + settle;
+            let ready = Instant::now() + settle;
             tokio::time::sleep_until(until.map_or(ready, |limit| limit.max(ready))).await;
             dispatched.store(true, Ordering::Relaxed);
+            let left = Instant::now();
             let context = cache.lock().unwrap().previous(mode, &text);
             let config = &profiles.active;
             let mut call = api::Call {
-                usage: usage.clone(),
+                usage,
                 ..Default::default()
             };
             match api::translate(
@@ -323,7 +390,7 @@ impl Session {
                 |partial| {
                     // Only the current line shows a preview.
                     if cache.lock().unwrap().open.last() == Some(&order) {
-                        publish(partial, false, None, 0, None);
+                        reply.preview(partial);
                     }
                 },
             )
@@ -338,17 +405,17 @@ impl Session {
                         }
                         cache.remember(order, mode, text, output.clone(), config.context_limit());
                     }
-                    *backoff.lock().unwrap() = Backoff::default();
-                    publish(&output, true, None, 0, Some(&call));
+                    backoff.lock().unwrap().succeeded(left);
+                    reply.finish(Ok(&output), 0, Some(&call));
                 }
                 Err(error) => {
                     cache.lock().unwrap().close(order);
                     let delay = if error == "rateLimit" {
-                        backoff.lock().unwrap().limited(call.retry_after)
+                        backoff.lock().unwrap().limited(left, call.retry_after)
                     } else {
                         0
                     };
-                    publish("", true, Some(error), delay, None);
+                    reply.finish(Err(error), delay, None);
                 }
             }
         });
@@ -399,6 +466,19 @@ pub(crate) fn game_translate(
     instructions: Option<Instructions>,
 ) {
     let mut session = state.session.lock().unwrap();
+    let reply = Reply::new(request, session.usage.clone(), move |update| {
+        if update.omitted_effort || update.omitted_usage {
+            let app = window.app_handle().clone();
+            async_runtime::spawn_blocking(move || {
+                app.state::<Translations>().remember_options(
+                    revision,
+                    update.omitted_effort,
+                    update.omitted_usage,
+                );
+            });
+        }
+        let _ = window.emit_to(window.label(), "game-translation", update);
+    });
     // A queued IPC call must not put the previous game's text or glossary
     // into a fresh session or send it to a replacement endpoint.
     if revision != session.revision {
@@ -410,26 +490,7 @@ pub(crate) fn game_translate(
     // A local model costs nothing and often serves one request at a time.
     // Finishing an earlier line there would only delay the current one.
     let keep = keep && !api::is_local(&session.profiles.active);
-    session.translate(
-        request,
-        text,
-        Duration::from_millis(settle_ms),
-        mode,
-        keep,
-        move |update| {
-            if update.omitted_effort || update.omitted_usage {
-                let app = window.app_handle().clone();
-                async_runtime::spawn_blocking(move || {
-                    app.state::<Translations>().remember_options(
-                        revision,
-                        update.omitted_effort,
-                        update.omitted_usage,
-                    );
-                });
-            }
-            let _ = window.emit_to(window.label(), "game-translation", update);
-        },
-    );
+    session.translate(reply, text, Duration::from_millis(settle_ms), mode, keep);
 }
 
 #[cfg(test)]
@@ -516,10 +577,21 @@ mod tests {
     #[test]
     fn rate_limits_defer_new_lines_and_respect_longer_server_delays() {
         let mut delay = Backoff::default();
-        assert_eq!(delay.limited(0), 5);
-        assert_eq!(delay.limited(0), 10);
-        assert_eq!(delay.limited(60), 60);
-        assert!(delay.until.unwrap() > tokio::time::Instant::now() + Duration::from_secs(55));
+        let early = Instant::now();
+        // Two readings of the clock can be equal.
+        let later = || Instant::now() + Duration::from_millis(1);
+        assert_eq!(delay.limited(early, 0), 5);
+        // Lines sent before the limit share it, whatever their outcome.
+        assert_eq!(delay.limited(early, 0), 5);
+        delay.succeeded(early);
+        assert_eq!(delay.limited(later(), 0), 10);
+        assert_eq!(delay.limited(later(), 60), 60);
+        let until = delay.until.unwrap();
+        assert!(until > Instant::now() + Duration::from_secs(55));
+        assert_eq!(delay.limited(early, 0), 20);
+        assert_eq!(delay.until, Some(until));
+        delay.succeeded(later());
+        assert!(delay.until.is_none());
     }
 
     // spec: HOST-OVL-11
@@ -578,6 +650,10 @@ mod tests {
         });
         let (tx, rx) = mpsc::channel();
         let send = move |update: Update<'_>| {
+            // The end of a replaced request can arrive at any point.
+            if update.error == Some("cancelled") {
+                return;
+            }
             tx.send((
                 update.request.to_owned(),
                 update.text.to_owned(),
@@ -586,21 +662,15 @@ mod tests {
             ))
             .unwrap();
         };
+        let usage = session.usage.clone();
+        let reply = |id: &str| Reply::new(id.into(), usage.clone(), send.clone());
+        session.translate(reply("1"), "風が".into(), timeout, Mode::Normal, true);
         session.translate(
-            "1".into(),
-            "風が".into(),
-            timeout,
-            Mode::Normal,
-            true,
-            send.clone(),
-        );
-        session.translate(
-            "2".into(),
+            reply("2"),
             "風が吹く。".into(),
             Duration::ZERO,
             Mode::Normal,
             true,
-            send.clone(),
         );
         assert_eq!(
             rx.recv_timeout(timeout).unwrap(),
@@ -617,14 +687,7 @@ mod tests {
             ("2".into(), "AB".into(), true, None)
         );
         server.join().unwrap();
-        session.translate(
-            "3".into(),
-            "風が吹く。".into(),
-            timeout,
-            Mode::Normal,
-            true,
-            send,
-        );
+        session.translate(reply("3"), "風が吹く。".into(), timeout, Mode::Normal, true);
         assert_eq!(
             rx.recv_timeout(timeout).unwrap(),
             ("3".into(), "AB".into(), true, None)
@@ -663,18 +726,12 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let translate = |session: &mut Session, text: &str, keep| {
             let tx = tx.clone();
-            session.translate(
-                text.into(),
-                text.into(),
-                Duration::ZERO,
-                Mode::Normal,
-                keep,
-                move |update| {
-                    let text = update.text.to_owned();
-                    tx.send((update.request.to_owned(), text, update.done))
-                        .unwrap();
-                },
-            );
+            let reply = Reply::new(text.into(), session.usage.clone(), move |update| {
+                let text = update.error.unwrap_or(update.text).to_owned();
+                tx.send((update.request.to_owned(), text, update.done))
+                    .unwrap();
+            });
+            session.translate(reply, text.into(), Duration::ZERO, Mode::Normal, keep);
         };
         let receive = || {
             let mut io = BufReader::new(listener.accept().unwrap().0);
@@ -729,6 +786,7 @@ mod tests {
         assert_eq!(context(&session), ["朝", "昼"]);
         // Without a place in the history an unfinished request is dropped.
         translate(&mut session, "雨", false);
+        assert_eq!(next(), ("夜".into(), "cancelled".into(), true));
         reply(third, "night");
         reply(receive(), "rain");
         assert_eq!(next(), ("雨".into(), "rain".into(), true));
@@ -741,8 +799,13 @@ mod tests {
             })
             .collect();
         assert_eq!(session.jobs.len(), FINISHING + 1);
-        drop(stalled);
         session.cancel();
         assert!(session.jobs.is_empty());
+        // Every one of them reports its end, so no line keeps waiting.
+        let mut ended: Vec<_> = stalled.iter().map(|_| next()).collect();
+        ended.sort();
+        for (i, end) in ended.into_iter().enumerate() {
+            assert_eq!(end, (i.to_string(), "cancelled".into(), true));
+        }
     }
 }

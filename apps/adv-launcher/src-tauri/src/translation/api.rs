@@ -302,12 +302,8 @@ fn rejects_effort(protocol: Protocol, message: &str) -> bool {
     let fields: &[&str] = match protocol {
         Protocol::OpenAI => &["reasoning_effort", "reasoning effort"],
         Protocol::Claude => &["output_config", "outputconfig", "effort"],
-        Protocol::Gemini => &[
-            "thinkingconfig",
-            "thinkinglevel",
-            "thinkingbudget",
-            "thinking_config",
-        ],
+        // Its messages name the field in several spellings, and in words.
+        Protocol::Gemini => &["thinking"],
     };
     fields.iter().any(|field| message.contains(field))
 }

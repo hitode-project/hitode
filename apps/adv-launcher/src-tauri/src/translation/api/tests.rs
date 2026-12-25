@@ -308,8 +308,15 @@ fn gateway_settings_follow_each_wire_format() {
     config.model = "gemini-2.5-flash".into();
     assert_eq!(
         body(&config)["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-        128
+        512
     );
+    for message in [
+        "the thinking budget 128 is invalid. please choose a value between 512 and 24576.",
+        "thinking level is not supported for this model.",
+        "invalid json payload received. unknown name \"thinkingconfig\"",
+    ] {
+        assert!(rejected_parameter(message) && rejects_effort(Protocol::Gemini, message));
+    }
     config.effort = None;
     assert!(
         body(&config)["generationConfig"]

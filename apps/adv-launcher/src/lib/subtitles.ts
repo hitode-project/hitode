@@ -228,6 +228,8 @@ export interface Dialogue {
   source: string;
   translation: string;
   language?: string;
+  /** Its request is still running behind a newer line. */
+  finishing?: boolean;
 }
 
 // Stable dialogue and the translation cache have different lifetimes.

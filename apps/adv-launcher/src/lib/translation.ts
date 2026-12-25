@@ -150,10 +150,12 @@ export function translationStream(show: (update: Update) => void) {
   let active = "";
   // The last request the launcher received, which can lag behind `active`.
   let latest = "";
+  // Each request ends with one final update, from the launcher or from here.
   const finishing = new Map<string, (update: Update) => void>();
+  const ended = (request: string, error: string): Update => ({ request, text: "", error, done: true });
   let revision = 0;
   let sent: Instructions | undefined;
-  const listener = subscribeHost<Update>("game-translation", update => {
+  function receive(update: Update) {
     if (update.request !== active) {
       const finish = finishing.get(update.request);
       if (!update.done || !finish) return;
@@ -161,26 +163,28 @@ export function translationStream(show: (update: Update) => void) {
       finish(update);
       return;
     }
+    // A new configuration cancels the current request and submits it again.
+    if (update.error === "cancelled") return;
     if (update.done) active = "";
     show(update);
-  });
+  }
+  const listener = subscribeHost<Update>("game-translation", receive);
   const ready = listener.ready.then(() => true, () => false);
 
-  // `finish` receives the result of the request this one replaces, if the
-  // service already had it. Without it that request is cancelled.
+  // `finish` receives the end of the request this one replaces, with its
+  // result if the service already had it. Without it that request is cancelled.
   function submit(reading?: { text: string; readyAt: number; revision: number; instructions: Instructions },
     mode: "normal" | "retry" | "history" = "normal", finish?: (update: Update) => void) {
-    if (!reading && !active) return;
-    if (active && finish) {
-      finishing.set(active, finish);
-      // An entry this old has left the history.
-      if (finishing.size > 64) finishing.delete(finishing.keys().next().value!);
+    if (finish) {
+      if (active) finishing.set(active, finish);
+      else finish(ended("", "cancelled"));
     }
+    if (!reading && !active) return;
     const request = crypto.getRandomValues(new Uint32Array(4)).join("-");
     active = reading ? request : "";
     void ordered(async () => {
       if (reading && !(await ready)) throw new Error("game-translation");
-      if (reading && request !== active) return;
+      if (reading && request !== active) return receive(ended(request, "cancelled"));
       const text = reading?.text ?? "";
       const settleMs = reading ? Math.max(0, Math.ceil(reading.readyAt - performance.now())) : 0;
       const instructions = reading && (reading.revision !== revision || reading.instructions !== sent)
@@ -192,11 +196,15 @@ export function translationStream(show: (update: Update) => void) {
       revision = current;
       sent = reading?.instructions;
     }).catch((reason) => {
-      if (request !== active) return;
-      active = "";
-      sent = undefined;
-      show({ request, text: "", error: String(reason), done: true });
+      if (request === active) sent = undefined;
+      receive(ended(request, String(reason)));
     });
   }
-  return { submit, close() { listener.close(); submit(); } };
+  function close() {
+    listener.close();
+    submit();
+    for (const [request, finish] of finishing) finish(ended(request, "cancelled"));
+    finishing.clear();
+  }
+  return { submit, close };
 }
