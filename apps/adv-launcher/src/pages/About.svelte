@@ -174,16 +174,10 @@
           </button>
         </div>
         <p class="tagline">{t("在 Mac、iPhone、iPad 和 Android 上直接运行原版 Windows 视觉小说。")}</p>
-        <p class="byline">
-          <span>Made with</span>
-          <svg class="heart-ic" width="12" height="12" viewBox="0 0 16 16" fill="currentColor" aria-label="love">
-            <path d="M8 13.7s-5.6-3.4-5.6-7.5A3.25 3.25 0 0 1 8 3.9a3.25 3.25 0 0 1 5.6 2.3c0 4.1-5.6 7.5-5.6 7.5Z" />
-          </svg>
-          <span>by</span>
-          <a class="author-link" href="https://github.com/ttyymm233" target="_blank" rel="noreferrer">
-            <span>ttyymm233</span>
-            {@render extArrow()}
-          </a>
+        <p class="byline" lang="en">
+          Built by <a class="author-link" href="https://github.com/ttyymm233" target="_blank" rel="noreferrer">ttyymm233</a>
+          &amp;
+          <a class="author-link" href="{REPO_URL}/graphs/contributors" target="_blank" rel="noreferrer">contributors</a>
         </p>
       </div>
     </div>
@@ -368,42 +362,23 @@
   }
   .byline {
     margin: 2px 0 0;
-    display: flex;
-    align-items: center;
-    gap: 4.5px;
     font-size: 12.5px;
-    line-height: 1.4;
+    line-height: 1.45;
     color: var(--fg3);
   }
-  .heart-ic {
-    flex: none;
-    color: oklch(0.63 0.19 18);
-    transform: translateY(0.5px);
-    transition: transform var(--motion-fast) var(--ease-bounce);
-  }
-  .byline:has(.author-link:hover) .heart-ic {
-    transform: translateY(0.5px) scale(1.2);
-  }
   .author-link {
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
     color: var(--fg2);
     font-weight: 500;
-    text-decoration: none;
-    transition: color var(--motion-fast) ease;
-  }
-  .author-link .trail-ic {
-    width: 12px;
-    height: 12px;
+    text-decoration: underline;
+    text-decoration-color: color-mix(in srgb, var(--fg3) 38%, transparent);
+    text-underline-offset: 3px;
+    transition:
+      color var(--motion-fast) ease,
+      text-decoration-color var(--motion-fast) ease;
   }
   .author-link:hover {
     color: var(--accent);
-  }
-  .author-link:hover .ext-ic {
-    color: var(--accent);
-    opacity: 1;
-    transform: translate(1px, -1px);
+    text-decoration-color: var(--accent);
   }
   .author-link:focus-visible {
     outline: 2px solid var(--accent);
