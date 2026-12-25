@@ -127,7 +127,7 @@ pub struct Work {
     #[serde(default)]
     pub cover: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Results {
     pub results: Vec<Work>,
     pub more: bool,
@@ -226,7 +226,18 @@ fn request<T: serde::de::DeserializeOwned>(
     builder: reqwest::blocking::RequestBuilder,
     source: &str,
 ) -> Result<T, String> {
+    find(builder, source)?.ok_or_else(|| format!("{source} has no such record"))
+}
+
+/// Like `request`, with `None` for a record the source doesn't have or show.
+fn find<T: serde::de::DeserializeOwned>(
+    builder: reqwest::blocking::RequestBuilder,
+    source: &str,
+) -> Result<Option<T>, String> {
     let response = builder.send().map_err(|e| e.without_url().to_string())?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if response.status().as_u16() == 429 {
         return Err(format!("{source} rate limit reached. Try again later."));
     }
@@ -241,7 +252,9 @@ fn request<T: serde::de::DeserializeOwned>(
     if bytes.len() > 4 * 1024 * 1024 {
         return Err(format!("{source} response is too large"));
     }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| e.to_string())
 }
 // The blocking client owns the connection pool and Android certificate
 // store. Only initialization is serialized. No lock is held for a request.

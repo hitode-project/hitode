@@ -984,6 +984,8 @@ export const messages: Record<string, [string, string]> = {
   "导入时自动搜索 {0}": ["Search {0} when importing", "インポート時に {0} を自動検索"],
   "不关联": ["Don't link", "関連付けない"],
   "正在搜索…": ["Searching…", "検索中…"],
+  "Bangumi 的搜索结果不含成人作品。": ["Bangumi results leave out adult titles.", "Bangumi の検索結果に成人向け作品は含まれません。"],
+  "在 VNDB 中搜索": ["Search VNDB", "VNDB で検索"],
   "没有找到作品": ["No matches", "作品が見つかりません"],
   "未关联": ["Not linked", "未関連付け"],
   "自定义": ["Custom", "カスタム"],

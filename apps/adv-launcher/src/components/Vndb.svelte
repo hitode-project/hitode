@@ -2,6 +2,7 @@
   import { onMount, untrack } from "svelte";
   import { slide } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
+  import AdultGap from "./AdultGap.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import { prepareCover, type CoverDraft } from "../lib/cover-art";
   import Icon from "./Icon.svelte";
@@ -67,6 +68,11 @@
       expanded = false;
     }
     return lookup.search(input, next);
+  }
+
+  function searchVndb() {
+    changeSource("vndb");
+    void search();
   }
 
   function refresh(id: string) {
@@ -260,6 +266,8 @@
       {#if lookup.searched && results.length === 0}
         <p class="empty-note">{t("没有找到作品")}</p>
       {/if}
+
+      {#if !collapsed}<AdultGap {lookup} onswitch={searchVndb} />{/if}
 
       {#if (collapsed && selected) || (!expanded && results.length > FIRST) || lookup.more}
         <div class="list-acts">

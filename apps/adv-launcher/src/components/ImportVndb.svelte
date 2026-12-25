@@ -13,6 +13,7 @@
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
+  import AdultGap from "./AdultGap.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
 
@@ -47,6 +48,11 @@
     collapsed = false;
     if (!next) expanded = false;
     return lookup.search(query, next);
+  }
+
+  function searchVndb() {
+    changeSource("vndb");
+    void search();
   }
 
   function choose(automatic: boolean): void {
@@ -117,6 +123,7 @@
   {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
+  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={searchVndb} /></div>{/if}
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
@@ -226,6 +233,9 @@
   }
   .note.err {
     color: var(--danger);
+  }
+  .gap {
+    padding: 6px 16px 0;
   }
   .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
   .more {

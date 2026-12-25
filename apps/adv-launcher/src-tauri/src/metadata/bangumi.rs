@@ -1,5 +1,7 @@
 //! Bangumi subjects and character details. Only game subjects can be linked.
-use super::{Character, Developer, Results, Work, client, cover, decimal, request, string, vndb};
+use super::{
+    Character, Developer, Results, Work, client, cover, decimal, find, request, string, vndb,
+};
 use serde_json::{Value, json};
 
 const API: &str = "https://api.bgm.tv/v0";
@@ -74,7 +76,10 @@ fn work(item: &Value) -> Option<Work> {
 pub(super) fn lookup(query: &str, page: u32) -> Result<Results, String> {
     let client = client()?;
     if let Some(id) = identifier(query)? {
-        let data = request(client.get(format!("{API}/subjects/{id}")), "Bangumi")?;
+        // Without a login Bangumi also hides its adult subjects this way.
+        let Some(data) = find(client.get(format!("{API}/subjects/{id}")), "Bangumi")? else {
+            return Ok(Results::default());
+        };
         return work(&data)
             .map(Results::single)
             .ok_or_else(|| "Select a Bangumi game subject".into());

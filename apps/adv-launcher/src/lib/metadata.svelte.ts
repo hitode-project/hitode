@@ -60,7 +60,9 @@ export class MetadataSearch {
   error = $state("");
   #request = 0;
   #page = 0;
-  #query = "";
+  #query = $state("");
+  /** Whether the last search was for a title that other sources understand. */
+  byTitle = $derived(!/^(?:bangumi:)?\d+$|^(?:https?:\/\/)?(?:bgm\.tv|bangumi\.tv|chii\.in)\//.test(this.#query));
 
   constructor(source: MetadataSource, initial?: Candidates, query = "") {
     this.source = source;

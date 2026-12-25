@@ -147,7 +147,7 @@ On mobile, `hideControls` hides persistent in-game touch controls and the pull h
 Reusable mobile custom key layouts (opacity, auto-dim, per-key scale, hold/toggle mode and 4-way/8-way D-pads) and per-game layout selections use `adv-launcher.key-layouts` (default off, using the standard touch controls); an active custom layout hides the default sidebars and pull handle.
 Both JIT and mobile guidance choices use `adv-launcher.prefs` and survive launcher restarts.
 
-Choose VNDB (default), NextMoe or Bangumi as the metadata source in Settings. Search a single source by title or its own ID, ten results per page. VNDB visual novel links and Bangumi subject links also work. Import defaults to no link. Only the selected work is linked. A manual source choice during a lookup does not change the default.
+Choose VNDB (default), NextMoe or Bangumi as the metadata source in Settings. Search a single source by title or its own ID, ten results per page. VNDB visual novel links and Bangumi subject links also work. Bangumi leaves adult titles out of its results. The search says so and offers the same title on VNDB. Import defaults to no link. Only the selected work is linked. A manual source choice during a lookup does not change the default.
 
 Automatic import search requires consent for the default source. Dismissing the prompt leaves search manual. Changing the default resets consent. Only game names are sent for automatic searches. Settings and consent live in `adv-launcher.prefs`. The library stores metadata in `library.json` and caches thumbnails in `covers/`. Refreshing a link preserves the editable display name.
 
