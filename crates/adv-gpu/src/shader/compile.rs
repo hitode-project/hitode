@@ -15,9 +15,43 @@ pub struct Precompiled {
     pub entries: Vec<(String, String, [u32; 3], Vec<u32>)>,
 }
 
+/// Options controlling code-generation safety polyfills for trusted host
+/// shaders compiled via [`precompile_with`].
+#[derive(Clone, Copy, Debug)]
+pub struct PrecompileOptions {
+    /// Emit workgroup-memory zero-initialization at entry-point start.
+    /// Set `false` only when every workgroup variable is initialized before read.
+    pub zero_initialize_workgroup_memory: bool,
+    /// Inject artificial loop bounds into generated MSL loops.
+    pub force_loop_bounding: bool,
+    /// Wrap integer division and modulo with zero/overflow guards in MSL.
+    pub emit_int_div_checks: bool,
+}
+
+impl Default for PrecompileOptions {
+    fn default() -> Self {
+        Self {
+            zero_initialize_workgroup_memory: true,
+            force_loop_bounding: true,
+            emit_int_div_checks: true,
+        }
+    }
+}
+
 /// Compile a host shader using the GPU binding convention. Host stages admit
 /// their buffer ranges before encoding, so their generated accesses are unchecked.
 pub fn precompile(wgsl: &str, bindings: &[Binding]) -> Result<Precompiled> {
+    precompile_with(wgsl, bindings, PrecompileOptions::default())
+}
+
+/// Like [`precompile`], with explicit MSL polyfill options for trusted host
+/// compute kernels whose loops are statically bounded and whose workgroup
+/// scratch memory is overwritten before any read.
+pub fn precompile_with(
+    wgsl: &str,
+    bindings: &[Binding],
+    precompile_opts: PrecompileOptions,
+) -> Result<Precompiled> {
     let module = naga::front::wgsl::parse_str(wgsl)
         .map_err(|e| compile_error("WGSL", e.emit_to_string(wgsl)))?;
     let info = naga::valid::Validator::new(
@@ -57,6 +91,9 @@ pub fn precompile(wgsl: &str, bindings: &[Binding]) -> Result<Precompiled> {
                 buffer: naga::proc::BoundsCheckPolicy::Unchecked,
                 ..Default::default()
             },
+            zero_initialize_workgroup_memory: precompile_opts.zero_initialize_workgroup_memory,
+            force_loop_bounding: precompile_opts.force_loop_bounding,
+            emit_int_div_checks: precompile_opts.emit_int_div_checks,
         },
     )?;
     let entries = module
@@ -84,6 +121,9 @@ pub(crate) struct Options {
     pub compact: bool,
     pub argument_buffers: bool,
     pub bounds: naga::proc::BoundsCheckPolicies,
+    pub zero_initialize_workgroup_memory: bool,
+    pub force_loop_bounding: bool,
+    pub emit_int_div_checks: bool,
 }
 pub(crate) struct Metal {
     pub source: String,
@@ -365,6 +405,9 @@ pub(crate) fn metal(
         lang_version: options.version,
         fake_missing_bindings: false,
         bounds_check_policies: options.bounds,
+        zero_initialize_workgroup_memory: options.zero_initialize_workgroup_memory,
+        force_loop_bounding: options.force_loop_bounding,
+        emit_int_div_checks: options.emit_int_div_checks,
         ..Default::default()
     };
     #[cfg(all(feature = "backend", target_vendor = "apple"))]
