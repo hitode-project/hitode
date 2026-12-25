@@ -434,6 +434,9 @@ pub(crate) fn end_game() -> bool {
 /// Asks the running game to close, or forces it.
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
+    if force {
+        crate::network::abandon();
+    }
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {

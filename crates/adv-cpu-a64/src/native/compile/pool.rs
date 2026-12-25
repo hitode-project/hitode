@@ -304,13 +304,43 @@ fn compile(
                 Err(front::Reject::Unsupported(index))
             }
             (None, None) => build(unit, proof.as_ref()).map(|built| {
-                let lowered = back::lower_resident(
-                    &built.func,
-                    &built.assumed,
-                    &built.func.entry,
-                    count_entries,
+                let lower = |built: front::Built| {
+                    let entry = &built.func.entry;
+                    let lowered =
+                        back::lower_resident(&built.func, &built.assumed, entry, count_entries);
+                    ResidentForm { built, lowered }
+                };
+                let form = lower(built);
+                // What a loop holds in registers changes much else, so only the
+                // finished code tells whether the guards pay.
+                let sliced = front::build_sliced(
+                    unit,
+                    proof.as_ref(),
+                    &at,
+                    &|pc| all_checked || checked.contains(&pc),
+                    &|pc| refused.contains(&pc),
+                    &|id| refused_domains.contains(&id),
                 );
-                ResidentForm { built, lowered }
+                let Ok(mut sliced) = sliced.map(lower) else {
+                    return form;
+                };
+                let saved =
+                    (form.lowered.iteration_words).saturating_sub(sliced.lowered.iteration_words);
+                if saved == 0 || sliced.built.cuts != form.built.cuts {
+                    return form;
+                }
+                let func = &mut sliced.built.func;
+                let guards = front::slice_guards(unit.trace.insts[0].pc);
+                for (id, saves) in func
+                    .domain_guards
+                    .iter()
+                    .zip(&mut func.domain_saved_per_iter)
+                {
+                    if guards.contains(id) {
+                        *saves = saved;
+                    }
+                }
+                sliced
             }),
         };
         match &result {

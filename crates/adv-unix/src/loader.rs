@@ -271,8 +271,13 @@ fn resolve(env: &mut Env<'_>, symbol: &elf::Symbol) -> Result<u32, String> {
     if symbol.weak && env.sys.thunks.resolver().host_fn(library, name).is_none() {
         return Ok(0);
     }
-    env.sys
+    let address = env
+        .sys
         .thunks
         .resolve(env.cpu, library, name)
-        .map_err(|e| format!("binding {library}!{name}: {e}"))
+        .map_err(|e| format!("binding {library}!{name}: {e}"))?;
+    if library == crate::LIBC {
+        crate::pthread::bind(env, name);
+    }
+    Ok(address)
 }

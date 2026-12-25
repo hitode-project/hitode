@@ -14,6 +14,7 @@ export type Route =
   | { name: "stats" }
   | { name: "import" }
   | { name: "scan" }
+  | { name: "network" }
   | { name: "install"; gameId?: string }
   | { name: "settings" }
   | { name: "about" }
@@ -32,6 +33,7 @@ export type Route =
   | { name: "game-saves"; gameId: string }
   | { name: "game-run"; gameId: string }
   | { name: "game-settings"; gameId: string }
+  | { name: "game-advanced"; gameId: string }
   | { name: "failure"; gameId: string }
   | { name: "report"; gameId: string }
   | { name: "launch"; gameId: string }
@@ -39,8 +41,8 @@ export type Route =
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "settings", "about", "advanced", "diagnostics", "appearance", "covers", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
-const PER_GAME = ["game-settings", "game-saves", "game-run", "game-files", "failure", "report", "launch", "game", "install"];
+const PLAIN = ["stats", "import", "scan", "network", "settings", "about", "advanced", "diagnostics", "appearance", "covers", "gamepad", "radial", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PER_GAME = ["game-settings", "game-advanced", "game-saves", "game-run", "game-files", "failure", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
 export function parseHash(hash: string): Route {

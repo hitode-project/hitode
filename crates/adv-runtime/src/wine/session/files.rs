@@ -213,6 +213,10 @@ pub(super) fn prepare(
     options: &SessionOptions,
     prefix: &Path,
 ) -> Result<Prepared, String> {
+    // What this function and the loader read must be in the folder already.
+    if let Some(network) = &options.network {
+        network.prepare(|_| true).map_err(|e| e.to_string())?;
+    }
     let drive_c = drive_c(config, prefix);
     let chosen = installation(options, &drive_c)?;
     let Placement { folder, drive } = place(config, options, &drive_c, chosen.as_ref())?;
@@ -348,6 +352,9 @@ pub(super) fn prepare(
         Some(root.canonicalize().map_err(|e| e.to_string())?)
     };
     let mut mounts = Mounts::new(chosen, root.clone());
+    if let Some(network) = &options.network {
+        mounts.attach_network(network.clone());
+    }
     if let (Some(letter), Some((game, _))) = (drive, &folder) {
         let drive_root = root.as_ref().unwrap().join(letter.to_string());
         mounts

@@ -643,7 +643,49 @@ fn em_cell_sizing_counted_encoding_and_font_width_use_one_selected_font() {
         .unwrap();
     assert_eq!(space_metrics.required_bytes, 20);
     assert_eq!(space_metrics.data, GlyphData::None);
-    assert!(text.extent(&font, TextInput::Unicode(&[0xd800])).is_err());
+    let default = text
+        .glyph(&font, glyph(Character::Unicode(0), GlyphFormat::Metrics))
+        .unwrap()
+        .metrics
+        .advance_x;
+    assert_eq!(
+        text.extent(&font, TextInput::Unicode(&[0xdc00, 32, 0xd800]))
+            .unwrap()
+            .width,
+        2 * i32::from(default) + 6,
+        "an unpaired surrogate is a character with the default glyph"
+    );
+    for flags in [0, 2, 0x10] {
+        let units = [0xdc00, 65, 0xd800];
+        let placed = text
+            .placement(
+                &font,
+                TextInput::Unicode(&units),
+                i32::MAX,
+                flags,
+                Some(PlacementBuffers {
+                    text: Some(vec![0; 3]),
+                    encoded_text: None,
+                    order: Some(vec![9; 3]),
+                    advances: Some(vec![0; 3]),
+                    caret: None,
+                    classes: None,
+                    glyphs: Some(vec![9; 3]),
+                    capacity: 3,
+                    max_fit: 0,
+                }),
+                1252,
+            )
+            .unwrap()
+            .buffers
+            .unwrap();
+        assert_eq!(placed.text.unwrap(), units, "flags {flags:#x}");
+        assert_eq!(placed.order.unwrap(), [0, 1, 2]);
+        let glyphs = placed.glyphs.unwrap();
+        assert_eq!([glyphs[0], glyphs[2]], [0, 0]);
+        let advances = placed.advances.unwrap();
+        assert_eq!([advances[0], advances[2]], [i32::from(default); 2]);
+    }
     font.encoding = Encoding::Japanese;
     assert!(
         text.extent(&font, TextInput::Encoded(&[0x82])).is_err(),
@@ -2259,6 +2301,15 @@ fn vertical_faces_place_rotated_glyphs_inside_the_cell_and_keep_ascii_upright() 
             v_kana.origin_y - v_kana.height as i32 >= -descent,
             "{family}: bottom below -descent"
         );
+        let [h_lone, v_lone] = [&horizontal, &vertical].map(|request| {
+            text.glyph(
+                request,
+                glyph(Character::Unicode(0xd840), GlyphFormat::Gray8),
+            )
+            .unwrap()
+            .metrics
+        });
+        assert_eq!(v_lone, h_lone, "{family}: an unpaired surrogate is upright");
         // Expected Windows translation: x' = -y + typo_ascent, y' = x - typo_descent.
         assert!((v_kana.origin_x - (ascent - h_kana.origin_y)).abs() <= 1);
         assert!((v_kana.origin_y - (h_kana.origin_x + h_kana.width as i32 - descent)).abs() <= 1);
@@ -2846,6 +2897,92 @@ fn automatic_replacements_preserve_requested_logical_face_name() {
         text.logical_font(&overridden).unwrap().face,
         "ADV Resource Fixture"
     );
+}
+
+// spec: DEV-FONT-4
+#[test]
+fn thin_requests_for_missing_windows_families_select_the_regular_substitute() {
+    let host = FixtureDirectory::new();
+    for weight in [100, 400] {
+        std::fs::write(
+            host.0.join(format!("weight-{weight}.ttf")),
+            weighted(SINGLE, weight),
+        )
+        .unwrap();
+    }
+    let mut text = Text::with_font_directories(std::slice::from_ref(&host.0));
+    let mut selected = |face: &str, weight| {
+        let request = FontRequest {
+            weight,
+            ..font(face)
+        };
+        text.metrics(&request).unwrap().weight
+    };
+    for face in ["Microsoft YaHei", "微软雅黑", "@SimHei", "ＭＳ ゴシック"] {
+        assert_eq!(selected(face, 100), 400, "{face}");
+    }
+    // Families the host has, and families Windows lacks, keep the request.
+    assert_eq!(selected("ADV Resource Fixture", 100), 100);
+    assert_eq!(selected("Absent Family", 100), 100);
+}
+
+// spec: DEV-FONT-4
+#[test]
+fn outline_metrics_name_the_family_enumeration_listed() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(SINGLE, true).unwrap();
+    text.set_font_replacements(&FontReplacements {
+        files: Vec::new(),
+        families: vec![(vec!["Segoe UI".into()], vec!["ADV Resource Fixture".into()])],
+    });
+    // A catalog substitute, a generic one and an installed family.
+    for requested in ["Segoe UI", "Absent Family", "ADV Resource Fixture"] {
+        let listed = text
+            .enumerate(
+                Some(requested),
+                FontEnumeration::FamiliesEx(Encoding::Automatic),
+            )
+            .unwrap();
+        assert_eq!(listed[0].font.face, requested);
+        let names = text.outline_metrics(&font(requested)).unwrap().names;
+        assert_eq!(names[0], requested);
+        assert_eq!(names[1], listed[0].full_name);
+    }
+    let vertical = text.outline_metrics(&font("@Segoe UI")).unwrap();
+    assert_eq!(vertical.names[0], "@Segoe UI");
+    for alias in ["MS Shell Dlg", "Helv", "Arial CYR"] {
+        assert_eq!(
+            text.outline_metrics(&font(alias)).unwrap().names[0],
+            "ADV Resource Fixture"
+        );
+    }
+}
+
+// spec: DEV-FONT-3, DEV-FONT-4
+#[test]
+fn outline_metrics_name_an_installed_family_as_enumeration_does() {
+    let mut text = Text::with_font_directories(&[]);
+    text.add_file_resource(LEGACY, true).unwrap();
+    for language in ["ja-JP", "zh-Hans"] {
+        text.set_language(language);
+        // Either language's legacy name, the typographic one and a vertical face.
+        for requested in [
+            "ADV Resource Fixture Medium",
+            "测试字体 Medium",
+            "ADV Resource Fixture",
+            "@测试字体 Medium",
+        ] {
+            let listed = text
+                .enumerate(Some(requested), FontEnumeration::Families)
+                .unwrap();
+            assert_eq!(listed[0].font.face, requested);
+            let names = text.outline_metrics(&font(requested)).unwrap().names;
+            assert_eq!(names[0], requested);
+        }
+    }
+    // An alias reports the real family in the guest UI language.
+    let alias = text.outline_metrics(&font("MS Shell Dlg")).unwrap();
+    assert_eq!(alias.names[0], "测试字体 Medium");
 }
 
 // spec: DEV-FONT-13

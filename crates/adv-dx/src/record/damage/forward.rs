@@ -119,7 +119,7 @@ fn project_inputs(
         return None;
     }
     let bounds = next.entries[entry].1;
-    for (i, (read, before)) in samples.iter().zip(before).enumerate() {
+    for (i, (read, before)) in samples.iter().zip(before.iter()).enumerate() {
         if read.source != before.source {
             return None;
         }

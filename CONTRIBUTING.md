@@ -9,7 +9,8 @@ You need Rust stable, Python 3, and CMake for the differential tests. [docs/buil
 ```sh
 python3 tools/check.py --install-hook   # checks formatting, privacy, layering and specs before each commit
 python3 tools/check.py --fix            # applies formatting and regenerates generated tables
-python3 tools/check.py --ci             # the checks plus CI's Clippy gates; run before pushing
+python3 tools/check.py --affected       # local checks for the branch before pushing
+python3 tools/check.py --ci             # optional local workspace checks, including Clippy
 python3 tools/lint.py ios android       # Clippy for the mobile targets, which CI does not build
 python3 tools/smoke.py                  # headless smoke of your games, listed in $ADV_SAMPLES/smoke.json
 python3 tools/env.py android -- cargo …  # any command in a platform's toolchain environment
@@ -29,8 +30,12 @@ Bring your own games and keep them anywhere outside the repository. Tools find t
 
 ## Verifying a change
 
-- Run `python3 tools/check.py --ci` before pushing code; it is the lint CI requires, and passing it locally saves a round trip.
-- Test the paths your change affects. Reuse a passing result when neither the code nor the conditions changed.
+Before pushing, use `python3 tools/check.py --affected --dry-run` to review the [local checks](docs/building.md#tests) for the entire branch. Drop `--dry-run` to run them. The default target is `origin/master`. Use `--base REF` for another target and `-p PACKAGE` to include additional crates.
+
+- Run Clippy on each affected Rust crate with the relevant targets and features, for example `cargo clippy -p adv-cpu --all-targets --locked -- -D warnings`.
+- Run the affected unit and integration tests, including every test you added or changed. For cross-platform changes, test each affected backend available locally.
+- Reuse a passing result only when the relevant code, dependencies and test conditions are unchanged.
+- CI runs the workspace-wide build and lint checks. You can also run them locally with `python3 tools/check.py --ci`.
 - Existing behavior does not change by accident. CI judges every change by the latest master build's [scenarios](docs/spec/README.md#scenarios). A change that means to alter pinned behavior ships a scenario that fails on master and passes with the change. `python3 tools/scenarios/run.py run --adv-run BIN --wine DIST` shows what a build keeps.
 - When a regression slips through, add a scenario that catches it, so the same kind cannot pass again.
 - The full workspace suite (`cargo test-full`) and the full sample matrix are for batched changes and baseline updates.

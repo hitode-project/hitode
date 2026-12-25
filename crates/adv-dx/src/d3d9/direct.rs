@@ -1,10 +1,11 @@
-//! Direct bodies for hot D3D9 COM state setters, getters, and unchanged state
+//! Direct bodies for hot D3D9 COM state setters, getters, and state
 //! blocks (A64-CALL-2). Bodies read and mutate shared `HotDevice` and
 //! `HotStateBlock` storage via `Services::d3d9_state`, and return `Stop::Guest`
 //! or `Stop::Slow` before any mutation whenever the full ABI path is required.
 use super::shaders::ConstantKind;
 use super::*;
 use crate::shader::Stage;
+use adv_abi::com::BindingReferences;
 use adv_abi::types::{D3DSURFACE_DESC, D3DVIEWPORT9};
 use adv_cpu::body;
 use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
@@ -68,7 +69,47 @@ impl SharedD3D9 {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindingKind {
+    Shader(Stage),
+    Texture,
+}
+
+struct Binding {
+    pointer: u32,
+    kind: BindingKind,
+    refs: Rc<BindingReferences>,
+    clean: bool,
+}
+
+/// Only live, canonical pointers belonging to this device enter its table.
+pub(super) fn register_binding(
+    env: &mut Env<'_>,
+    owner: Id,
+    id: Id,
+    pointer: u32,
+    kind: BindingKind,
+) {
+    let Some(refs) = com(env).share_bindings(&mut env.sys.objects, id) else {
+        return;
+    };
+    let clean = kind != BindingKind::Texture || resources::is_texture_clean(env, pointer);
+    if let Some(Payload::Device(device)) = com(env).get_identity(&env.sys.objects, owner) {
+        device.hot.borrow_mut().bindings.insert(
+            id,
+            Binding {
+                pointer,
+                kind,
+                refs,
+                clean,
+            },
+        );
+    }
+}
+
 pub(super) struct HotDevice {
+    pub(super) children: BTreeMap<u32, Id>,
+    bindings: FxHashMap<Id, Binding>,
     pub(super) pointer: u32,
     pub(super) scene: bool,
     pub(super) fixed: fixed::CachedFixed,
@@ -79,6 +120,10 @@ pub(super) struct HotDevice {
     pub(super) target_version: u64,
     fingerprints: [Cell<u128>; 15],
     dirty_fingerprints: Cell<u32>,
+    pub(super) shader_plan: RefCell<Option<Rc<programmable::ShaderPlan>>>,
+    pub(super) vertex_layout: RefCell<Option<Rc<programmable::VertexLayout>>>,
+    pub(super) program_hit:
+        RefCell<Option<(programmable::ProgramKey, adv_device::gpu::Program, u128)>>,
     pub(super) draw_key: std::cell::Cell<Option<(recording::DrawStateIdentity, u128)>>,
     pub(super) target_size: Option<(u32, u32)>,
     pub(super) recording: bool,
@@ -99,6 +144,8 @@ pub(super) struct HotDevice {
 impl HotDevice {
     pub(super) fn new(fixed: fixed::CachedFixed) -> Self {
         let mut hot = Self {
+            children: BTreeMap::new(),
+            bindings: Default::default(),
             pointer: 0,
             scene: false,
             fixed,
@@ -109,6 +156,9 @@ impl HotDevice {
             target_version: 0,
             fingerprints: std::array::from_fn(|_| Cell::new(0)),
             dirty_fingerprints: Cell::new(0),
+            shader_plan: Default::default(),
+            vertex_layout: Default::default(),
+            program_hit: Default::default(),
             draw_key: Default::default(),
             target_size: None,
             recording: false,
@@ -191,12 +241,101 @@ impl HotDevice {
         self.dirty_fingerprints
             .set((1u32 << self.fingerprints.len()) - 1);
     }
-    pub(super) fn refresh(&mut self, dirty: u32) {
-        let mask = (1u32 << self.fingerprints.len()) - 1;
-        self.dirty_fingerprints
-            .set(self.dirty_fingerprints.get() | (dirty & mask));
+    pub(super) fn remove_child(&mut self, pointer: u32) -> Option<Id> {
+        let id = self.children.remove(&pointer)?;
+        self.bindings.remove(&id);
+        Some(id)
     }
+
+    fn replace_binding(
+        &self,
+        old: Option<Id>,
+        pointer: u32,
+        kind: BindingKind,
+    ) -> Result<Option<Id>, Stop> {
+        let (new, refs) = if pointer == 0 {
+            (None, None)
+        } else {
+            let id = *self.children.get(&pointer).ok_or(Stop::Guest)?;
+            let binding = self.bindings.get(&id).ok_or(Stop::Guest)?;
+            if binding.kind != kind || !binding.clean {
+                return Err(Stop::Guest);
+            }
+            (Some(id), Some(binding.refs.as_ref()))
+        };
+        let old = old.map(|id| self.binding_refs(id)).transpose()?;
+        BindingReferences::replace(&[(old, refs)])
+            .then_some(new)
+            .ok_or(Stop::Guest)
+    }
+
+    fn binding_refs(&self, id: Id) -> Result<&BindingReferences, Stop> {
+        self.bindings
+            .get(&id)
+            .map(|b| b.refs.as_ref())
+            .ok_or(Stop::Guest)
+    }
+
+    pub(super) fn transfer_bindings(
+        &self,
+        changes: impl IntoIterator<Item = (Option<Id>, Option<Id>)>,
+    ) -> Result<(), Stop> {
+        let incoming = |id| {
+            self.bindings
+                .get(&id)
+                .filter(|b| b.clean)
+                .map(|b| b.refs.as_ref())
+                .ok_or(Stop::Guest)
+        };
+        let mut counts = SmallVec::<[_; 4]>::new();
+        for (old, new) in changes {
+            counts.push((
+                old.map(|id| self.binding_refs(id)).transpose()?,
+                new.map(incoming).transpose()?,
+            ));
+        }
+        BindingReferences::replace(&counts)
+            .then_some(())
+            .ok_or(Stop::Guest)
+    }
+
+    pub(super) fn binding_info(&self, id: Id) -> (u32, bool) {
+        let binding = &self.bindings[&id];
+        (binding.pointer, binding.clean)
+    }
+
+    pub(super) fn bind_shader(&mut self, stage: Stage, id: Option<Id>, pointer: u32) {
+        match stage {
+            Stage::Vertex => {
+                self.shaders.vertex = id;
+                self.vertex_shader_ptr = pointer;
+            }
+            Stage::Pixel => {
+                self.shaders.pixel = id;
+                self.pixel_shader_ptr = pointer;
+            }
+        }
+        self.touch(8 + usize::from(stage == Stage::Pixel));
+    }
+
+    pub(super) fn bind_texture(&mut self, slot: usize, id: Option<Id>, pointer: u32, clean: bool) {
+        if slot == 0 {
+            self.texture = id;
+        } else {
+            self.shaders.textures[slot] = id;
+        }
+        self.set_texture_slot(slot, pointer, clean);
+        self.touch(12);
+    }
+
     pub(super) fn clear_texture_clean(&mut self, pointer: u32) {
+        if let Some(binding) = self
+            .children
+            .get(&pointer)
+            .and_then(|id| self.bindings.get_mut(id))
+        {
+            binding.clean = false;
+        }
         for (slot, &bound) in self.texture_ptrs.iter().enumerate() {
             if bound == pointer {
                 self.texture_clean &= !(1 << slot);
@@ -204,6 +343,14 @@ impl HotDevice {
         }
     }
     pub(super) fn set_texture_slot(&mut self, slot: usize, pointer: u32, clean: bool) {
+        if pointer != 0
+            && let Some(binding) = self
+                .children
+                .get(&pointer)
+                .and_then(|id| self.bindings.get_mut(id))
+        {
+            binding.clean = clean;
+        }
         self.texture_ptrs[slot] = pointer;
         if pointer != 0 && clean {
             self.texture_clean |= 1 << slot;
@@ -783,33 +930,37 @@ body!(pub(super) GET_PIXEL_B = get_pixel_b, inputs: &[Input::Stack(0), Input::St
 fn set_shader_body<M: Mem>(
     mem: &mut M,
     [this, pointer, ..]: [u32; 7],
-    pixel: bool,
+    stage: Stage,
 ) -> Result<Ret, Stop> {
-    with_device(mem, this, |hot| {
+    with_device_mut(mem, this, |hot| {
         if hot.recording {
             return Err(Stop::Guest);
         }
-        let current = if pixel {
-            hot.pixel_shader_ptr
-        } else {
-            hot.vertex_shader_ptr
+        let current = match stage {
+            Stage::Vertex => hot.vertex_shader_ptr,
+            Stage::Pixel => hot.pixel_shader_ptr,
         };
         if pointer == current {
-            Ok(0u32.into())
-        } else {
-            Err(Stop::Guest)
+            return Ok((0u32.into(), false));
         }
+        let new = hot.replace_binding(
+            hot.shaders.binding(stage),
+            pointer,
+            BindingKind::Shader(stage),
+        )?;
+        hot.bind_shader(stage, new, pointer);
+        Ok((0u32.into(), true))
     })
 }
 
 body!(pub(super) SET_VERTEX_SHADER = set_vertex_shader, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
 fn set_vertex_shader<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
-    set_shader_body(mem, args, false)
+    set_shader_body(mem, args, Stage::Vertex)
 }
 
 body!(pub(super) SET_PIXEL_SHADER = set_pixel_shader, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
 fn set_pixel_shader<M: Mem>(mem: &mut M, args: [u32; 7]) -> Result<Ret, Stop> {
-    set_shader_body(mem, args, true)
+    set_shader_body(mem, args, Stage::Pixel)
 }
 
 body!(pub(super) SET_VERTEX_DECLARATION = set_vertex_declaration, inputs: &[Input::Stack(0), Input::Stack(1)], outputs: EAX, pop: 8);
@@ -927,20 +1078,28 @@ fn set_indices8<M: Mem>(mem: &mut M, [this, pointer, base, ..]: [u32; 7]) -> Res
 
 body!(pub(super) SET_TEXTURE = set_texture, inputs: &[Input::Stack(0), Input::Stack(1), Input::Stack(2)], outputs: EAX, pop: 12);
 fn set_texture<M: Mem>(mem: &mut M, [this, stage, pointer, ..]: [u32; 7]) -> Result<Ret, Stop> {
-    with_device(mem, this, |hot| {
+    with_device_mut(mem, this, |hot| {
         let Some(slot) = programmable::sampler_slot(stage) else {
-            return Ok(INVALID.into());
+            return Ok((INVALID.into(), false));
         };
         if hot.recording {
             return Err(Stop::Guest);
         }
-        if pointer == hot.texture_ptrs[slot]
-            && (pointer == 0 || hot.texture_clean & (1 << slot) != 0)
-        {
-            Ok(0u32.into())
-        } else {
-            Err(Stop::Guest)
+        let current = hot.texture_ptrs[slot];
+        if pointer == current {
+            if pointer != 0 && hot.texture_clean & (1 << slot) == 0 {
+                return Err(Stop::Guest);
+            }
+            return Ok((0u32.into(), false));
         }
+        let old = if slot == 0 {
+            hot.texture
+        } else {
+            hot.shaders.textures[slot]
+        };
+        let new = hot.replace_binding(old, pointer, BindingKind::Texture)?;
+        hot.bind_texture(slot, new, pointer, true);
+        Ok((0u32.into(), true))
     })
 }
 
@@ -969,15 +1128,11 @@ fn state_block_body<M: Mem>(mem: &mut M, [this, ..]: [u32; 7], apply: bool) -> R
         return Err(Stop::Guest);
     }
     let shared = shared(mem)?.borrow();
-    let sb = shared.state_block(this).ok_or(Stop::Guest)?.borrow();
-    let hot = sb.device.borrow();
-    if hot.recording {
-        return Ok(INVALID.into());
+    let mut sb = shared.state_block(this).ok_or(Stop::Guest)?.borrow_mut();
+    if sb.update(apply, None).map_err(|_| Stop::Guest)? {
+        mark_work(mem);
     }
-    if sb.current(&hot) {
-        return Ok(0u32.into());
-    }
-    Err(Stop::Guest)
+    Ok(0u32.into())
 }
 
 body!(pub(super) STATEBLOCK_CAPTURE = stateblock_capture, inputs: &[Input::Stack(0)], outputs: EAX, pop: 4);

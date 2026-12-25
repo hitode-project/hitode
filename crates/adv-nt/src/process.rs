@@ -72,6 +72,7 @@ mod peb {
     pub const IMAGE_SUBSYSTEM_MAJOR: u32 = 0xb8;
     pub const IMAGE_SUBSYSTEM_MINOR: u32 = 0xbc;
     pub const ACTIVE_PROCESS_AFFINITY_MASK: u32 = 0xc0;
+    pub const SESSION_ID: u32 = 0x1d4;
 }
 
 /// PEB_LDR_DATA and LDR_DATA_TABLE_ENTRY fields (i386) that ntdll's loader keeps.
@@ -453,6 +454,7 @@ pub fn start_connected<B: Backend>(
         block + PAGE,
         &debug::table(startup.debug, app_name, PAGE as usize),
     )?;
+    let (major, minor, build) = startup.profile.windows.version();
     for (offset, value) in [
         (peb::NUMBER_OF_PROCESSORS, PROCESSORS),
         (peb::ACTIVE_PROCESS_AFFINITY_MASK, PROCESSOR_MASK),
@@ -460,10 +462,11 @@ pub fn start_connected<B: Backend>(
         (peb::HEAP_SEGMENT_COMMIT, 0x1_0000),
         (peb::HEAP_DECOMMIT_TOTAL_FREE_THRESHOLD, 0x1_0000),
         (peb::HEAP_DECOMMIT_FREE_BLOCK_THRESHOLD, 0x1000),
-        (peb::OS_MAJOR_VERSION, 10),
-        (peb::OS_MINOR_VERSION, 0),
-        (peb::OS_BUILD_NUMBER, crate::kuser::BUILD_NUMBER),
+        (peb::OS_MAJOR_VERSION, major),
+        (peb::OS_MINOR_VERSION, minor),
+        (peb::OS_BUILD_NUMBER, build),
         (peb::OS_PLATFORM_ID, VER_PLATFORM_WIN32_NT),
+        (peb::SESSION_ID, registered.session_id),
     ] {
         machine.cpu.write_u32(peb + offset, value)?;
     }
@@ -495,10 +498,16 @@ pub fn start_connected<B: Backend>(
     let teb = machine.sys.contexts[main as usize].teb;
     machine.ext.insert(memory);
     let features = machine.cpu.cpuid_features();
-    kuser::map(&mut machine.cpu, features, system::physical_pages())?;
+    kuser::map(
+        &mut machine.cpu,
+        features,
+        system::physical_pages(),
+        startup.profile.windows,
+    )?;
     debug_assert_eq!(machine.cpu.read_u32(teb + teb::PEB)?, peb);
 
-    machine.ext.insert(nls::Locale(startup.locale));
+    let region = startup.profile.region.unwrap_or(startup.locale);
+    nls::set_locales(&mut machine.ext, startup.locale, region);
     machine.ext.insert(Files {
         dosdevices: prefix.join("dosdevices"),
     });
@@ -544,6 +553,12 @@ pub fn start_connected<B: Backend>(
                         })?;
                 }
             }
+            crate::timezone::select(env, &startup.profile.time_zone, region).map_err(|error| {
+                match error {
+                    status::Error::Status(code) => Error::Status("time zone", code),
+                    status::Error::Unsupported(reason) => Error::Context(reason),
+                }
+            })?;
             // As Wine's `build_initial_params`, once the server is there.
             let mut environment = Environment::new(startup.environment);
             environment.add_dynamic();
@@ -551,6 +566,7 @@ pub fn start_connected<B: Backend>(
                 status::Error::Status(code) => Error::Status("environment", code),
                 status::Error::Unsupported(reason) => Error::Context(reason),
             })?;
+            environment.add_overrides(&startup.profile.variables);
             let environment = environment.block();
             let child = if registered.info_size != 0 {
                 let mut request = crate::protocol::GetStartupInfoRequest::default();

@@ -39,8 +39,8 @@ env:
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
   CARGO_PROFILE_RELEASE_DEBUG: '0'
   CARGO_PROFILE_RELEASE_STRIP: symbols
-  # Releases build with the same compilers every time; raise these on purpose.
-  RUST_TOOLCHAIN: '1.99.1'
+  # Releases build with the same compilers every time; raise this on purpose.
+  # rust-toolchain.toml pins Rust.
   XCODE: /Applications/Xcode_26.6.app
 
 jobs:
@@ -78,8 +78,7 @@ jobs:
             test -n "$libclang"
             echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
           fi
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
+          rustup toolchain install --no-self-update
           case "${{ matrix.platform }}" in
             macos) rustup target add aarch64-apple-darwin ;;
             ios) rustup target add aarch64-apple-ios ;;
@@ -268,8 +267,7 @@ jobs:
           path: ${{ runner.temp }}/macos
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
-          rustup default "$RUST_TOOLCHAIN"
+          rustup toolchain install --no-self-update
       - name: Sign the macOS update archive
         env:
           MACOS_UPDATE_SIGNING_KEY: ${{ secrets.MACOS_UPDATE_SIGNING_KEY }}

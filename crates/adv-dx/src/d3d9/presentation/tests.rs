@@ -1336,16 +1336,20 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
     let front = device(&env, pointer).unwrap().front.unwrap();
     assert_ne!(front, back);
     assert_eq!(env.ext.get::<BaseSource>().id, Some(front));
-    // Present 2 must check `front` (not `back`), seeing visible=true and pacing
-    // to the next 60 Hz boundary.
-    let outcome = present(
-        &mut env,
-        GuestPtr::new(pointer),
-        GuestPtr::new(0),
-        GuestPtr::new(0),
-        Handle(0),
-        GuestPtr::new(0),
-    );
+    // Presents must check `front` (not `back`), seeing visible=true: the second
+    // takes a display slot, and the third paces to its 60 Hz boundary.
+    let mut again = || {
+        present(
+            &mut env,
+            GuestPtr::new(pointer),
+            GuestPtr::new(0),
+            GuestPtr::new(0),
+            Handle(0),
+            GuestPtr::new(0),
+        )
+    };
+    assert!(matches!(again(), Outcome::Return(0)));
+    let outcome = again();
     assert!(
         matches!(outcome, Outcome::Block { wait: Wait::Until(at), .. } if at > env.sys.clock.now_us()),
         "COPY present with hidden HWND whose front is base_source must pace"

@@ -12,8 +12,7 @@ pub mod gamepad;
 mod heap;
 mod host_error;
 mod panic_report;
-#[cfg(host_view)]
-pub use adv_runtime::system_font_families;
+pub use adv_runtime::network;
 #[cfg(host_view)]
 pub use adv_runtime::wine::session::{
     AnchorPath, CandidateReason, ObservedCandidate, ObservedEntry, PendingSaves, RegistryReport,
@@ -22,6 +21,8 @@ pub use adv_runtime::wine::session::{
     is_safe_save_directory, normalize_nfc, notify_names_changed as wine_names_changed,
     prefix_fonts, server_started as wine_server_started, validate_save_registry_root,
 };
+#[cfg(host_view)]
+pub use adv_runtime::{check_sound_bank, system_font_families};
 #[cfg(host_view)]
 pub use execution::Execution;
 pub use heap::CountingAllocator;
@@ -244,10 +245,88 @@ impl ProgramImage {
     }
 }
 
+/// The player's choices about the Windows a game sees; the default follows
+/// from the game's code page.
+#[derive(Clone, Debug, Default)]
+pub struct System {
+    pub region: Option<adv_report::Region>,
+    /// `host`, or a key under Windows' `Time Zones`.
+    pub time_zone: Option<String>,
+    pub windows: Option<adv_report::Windows>,
+    pub date_offset_days: i32,
+    /// Names and values; a value may name other variables as `%NAME%`.
+    pub variables: Vec<(String, String)>,
+    /// A SoundFont that plays MIDI instead of the bundled bank.
+    pub sound_bank: Option<PathBuf>,
+}
+
+impl System {
+    /// From 1980, as the server's clock starts in 1970, to a century ahead.
+    const DATE_OFFSET_DAYS: std::ops::RangeInclusive<i32> = -16_800..=36_500;
+
+    fn check(&self) -> Result<(), String> {
+        if !Self::DATE_OFFSET_DAYS.contains(&self.date_offset_days) {
+            return Err("the date offset must be from -16800 to 36500 days".into());
+        }
+        for (name, value) in &self.variables {
+            if name.is_empty() || name.contains(['=', '\0']) || value.contains('\0') {
+                return Err(format!("invalid environment variable name {name:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn profile(&self) -> adv_runtime::wine::profile::Profile {
+        use adv_report::{Region, Windows as Reported};
+        use adv_runtime::wine::profile::{Profile, Windows, Zone};
+        let lcid = |region| match region {
+            Region::Japan => 0x411,
+            Region::China => 0x804,
+            Region::Taiwan => 0x404,
+            Region::UnitedStates => 0x409,
+        };
+        Profile {
+            region: self.region.map(lcid),
+            time_zone: match self.time_zone.as_deref() {
+                None => Zone::Region,
+                Some("host") => Zone::Host,
+                Some(name) => Zone::Named(name.to_owned()),
+            },
+            windows: match self.windows {
+                Some(Reported::Win98) => Windows::Win98,
+                Some(Reported::Win2000) => Windows::Win2000,
+                Some(Reported::WinXp) => Windows::WinXp,
+                Some(Reported::Win7) => Windows::Win7,
+                Some(Reported::Win10) | None => Windows::Win10,
+            },
+            date_offset_days: self.date_offset_days,
+            variables: self.variables.clone(),
+        }
+    }
+
+    /// What a report says of these choices; none when all are the defaults.
+    pub fn summary(&self) -> Option<adv_report::System> {
+        let summary = adv_report::System {
+            region: self.region,
+            time_zone: self.time_zone.as_deref().map(|zone| match zone {
+                "host" => adv_report::TimeZone::Host,
+                _ => adv_report::TimeZone::Named,
+            }),
+            windows: self.windows,
+            date_offset_days: self.date_offset_days,
+            variables: self.variables.len() as u32,
+            sound_bank: self.sound_bank.is_some(),
+        };
+        (summary != adv_report::System::default()).then_some(summary)
+    }
+}
+
 pub struct Options {
     pub font_families: std::collections::BTreeMap<String, String>,
     pub font_files: Vec<PathBuf>,
     pub font_smoothing: Option<bool>,
+    /// The Windows the game sees and its MIDI bank, checked on `apply_system`.
+    system: System,
     row_workers: Option<usize>,
     row_batching: bool,
     /// The game; none when only a program such as a disc's setup runs.
@@ -261,11 +340,13 @@ pub struct Options {
     data_dir: PathBuf,
     no_code_cache: bool,
     pub cdroms: Vec<(char, PathBuf)>,
+    /// Supplies the bytes of a game folder whose files are on a server.
+    pub network: Option<std::sync::Arc<network::Store>>,
     pub install_dir: Option<PathBuf>,
     tuning: Option<adv_report::Tuning>,
     jit: bool,
     /// The Wine installation to run on.
-    wine: Option<PathBuf>,
+    pub wine: Option<PathBuf>,
     /// The player's Wine prefix, which every game shares; next to the data
     /// directory when none.
     pub wine_prefix: Option<PathBuf>,
@@ -312,6 +393,13 @@ pub struct Options {
 }
 
 impl Options {
+    /// Set the Windows the game sees, after checking what the player typed.
+    pub fn apply_system(&mut self, system: System) -> Result<(), String> {
+        system.check()?;
+        self.system = system;
+        Ok(())
+    }
+
     /// Apply the launcher's playback defaults and retain the overrides with this run.
     pub fn apply_playback(&mut self, tuning: adv_report::Tuning) -> Result<(), String> {
         use adv_runtime::wine::codec::Mode;
@@ -572,6 +660,7 @@ impl Options {
             font_families: std::collections::BTreeMap::new(),
             font_files: Vec::new(),
             font_smoothing: None,
+            system: System::default(),
             row_workers: None,
             row_batching: true,
             exe,
@@ -581,6 +670,7 @@ impl Options {
             data_dir,
             no_code_cache: false,
             cdroms: Vec::new(),
+            network: None,
             install_dir: None,
             tuning: None,
             jit: true,
@@ -658,7 +748,8 @@ impl Options {
         Self::parse_args(std::env::args().skip(1))
     }
 
-    fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
+    /// The command line of `adv-run`, without the program name.
+    pub fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Option<Self>, String> {
         let mut exe = None;
         let mut data_dir = None;
         let mut arguments = None;
@@ -1359,6 +1450,7 @@ fn report_settings(
 ) -> adv_report::Settings {
     adv_report::Settings {
         tuning: options.tuning,
+        system: options.system.summary(),
         upscaler: display.map(|(upscaler, _)| upscaler),
         scaling: display.map(|(_, scaling)| scaling),
         fast_forward,
@@ -1812,5 +1904,73 @@ mod console_tests {
             .read_to_end(&mut read)
             .unwrap();
         assert_eq!(read, b"\xb2\xe2\xca\xd4\r\n");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::System;
+    use adv_report::{Region, TimeZone, Windows};
+    use adv_runtime::wine::profile;
+
+    fn variable(name: &str, value: &str) -> System {
+        System {
+            variables: vec![(name.into(), value.into())],
+            ..System::default()
+        }
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn system_choices_a_process_cannot_take_are_rejected() {
+        for accepted in [
+            System::default(),
+            variable("NAME", "a=b"),
+            System {
+                date_offset_days: -16_800,
+                ..System::default()
+            },
+        ] {
+            assert!(accepted.check().is_ok());
+        }
+        for rejected in [
+            variable("", "value"),
+            variable("A=B", "value"),
+            variable("NAME", "a\0b"),
+            System {
+                date_offset_days: -16_801,
+                ..System::default()
+            },
+        ] {
+            assert!(rejected.check().is_err());
+        }
+    }
+
+    // spec: WINE-SES-5, REPORT-PLAT-1
+    #[test]
+    fn system_choices_reach_the_session_and_reports_name_no_private_ones() {
+        assert_eq!(System::default().summary(), None);
+        let system = System {
+            region: Some(Region::Taiwan),
+            time_zone: Some("India Standard Time".into()),
+            windows: Some(Windows::WinXp),
+            date_offset_days: 3,
+            sound_bank: Some("bank.sf2".into()),
+            ..variable("SECRET", "value")
+        };
+        let profile = system.profile();
+        assert_eq!(profile.region, Some(0x404));
+        assert!(matches!(profile.windows, profile::Windows::WinXp));
+        assert!(
+            matches!(&profile.time_zone, profile::Zone::Named(name) if name == "India Standard Time")
+        );
+        assert_eq!(profile.date_offset_days, 3);
+        let summary = system.summary().unwrap();
+        assert_eq!(summary.time_zone, Some(TimeZone::Named));
+        assert_eq!((summary.variables, summary.sound_bank), (1, true));
+        let text = format!("{summary:?}");
+        for private in ["India", "SECRET", "value", "bank.sf2"] {
+            assert!(!text.contains(private), "{text}");
+        }
     }
 }

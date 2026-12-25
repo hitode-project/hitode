@@ -1,6 +1,8 @@
 import { call } from "./bridge";
 import { fontFileList, type FontFile } from "./font-setup";
-import type { FastForward, Filter } from "./prefs.svelte";
+import { prefs, savePrefs, type FastForward, type Filter } from "./prefs.svelte";
+import { resolveSystem } from "./advanced";
+import type { GuestSystem, Tuning } from "./report";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -90,6 +92,9 @@ export interface GameSetup {
   volume?: number;
   muted?: boolean;
   overrides: Partial<GameValues>;
+  /** Advanced settings that differ from the global ones. */
+  tuning?: Tuning;
+  system?: GuestSystem;
 }
 
 const exes: Record<string, string[]> = {
@@ -157,16 +162,25 @@ export function saveMissingFonts(gameId: string, families: string[]): void {
   localStorage.setItem(MISSING_FONTS_KEY, JSON.stringify(all));
 }
 
-/** Returns whether the saved run setup of `gameId` references `path` as a disc or font file. */
+/** Returns whether `gameId` runs with `path` as a disc, a font file or its MIDI bank. */
 export function setupUsesFile(gameId: string, path: string): boolean {
   const setup = setups.get(gameId);
+  if (resolveSystem(prefs.system, setup?.system).soundBank === path) return true;
   return !!setup && (setup.discs.includes(path) || setup.fontFiles.some((file) => file.path === path));
 }
 
-/** Removes a deleted imported file path from every saved game setup. */
+/** Removes a deleted imported file path from the global settings and every saved game setup. */
 export function removeFileFromSetups(path: string): void {
+  if (prefs.system.soundBank === path) {
+    delete prefs.system.soundBank;
+    savePrefs();
+  }
   let changed = false;
   for (const setup of setups.values()) {
+    if (setup.system?.soundBank === path) {
+      delete setup.system.soundBank;
+      changed = true;
+    }
     const discs = setup.discs.filter((item) => item !== path);
     const fonts = setup.fontFiles.filter((item) => item.path !== path);
     if (discs.length !== setup.discs.length || fonts.length !== setup.fontFiles.length) {

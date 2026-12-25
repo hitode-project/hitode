@@ -234,7 +234,7 @@ fn compute_matches_reference_points_and_indices_in_all_captured_cases() {
     use adv_gpu::resource::{BufferDesc, BufferUsage, Memory};
     use std::sync::Arc;
 
-    let mut gpu = Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+    let mut gpu = Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))).unwrap();
     let cases: Vec<_> = cases().collect();
     let mut parameters = Vec::new();
     let mut points = Vec::new();

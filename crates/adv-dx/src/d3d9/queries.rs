@@ -10,7 +10,8 @@ pub(super) struct DeviceState {
     pub(super) active: u32,
     pub(super) pixels: u64,
     pub(super) scanned: usize,
-    pub(super) submissions: u64,
+    pub(super) issued: u64,
+    pub(super) submitted: u64,
 }
 pub(super) struct Query {
     pub(super) device: Id,
@@ -144,7 +145,10 @@ fn issue(env: &mut Env<'_>, this: GuestPtr<()>, flags: u32) -> u32 {
             d.queries.active -= 1;
         }
     }
-    let submission = d.queries.submissions + u64::from(recording::query_pending(&d.frame));
+    if flags == 1 && recording::query_pending(&d.frame) {
+        d.queries.issued += 1;
+    }
+    let submission = d.queries.issued;
     let value = match kind {
         8 => 1,
         9 => pixels.wrapping_sub(begin.unwrap_or(pixels)),
@@ -201,7 +205,7 @@ fn get_data(
         if d.gpu_lost || d.needs_reset {
             return DEVICE_LOST;
         }
-        if d.queries.submissions < submission {
+        if d.queries.submitted < submission {
             if flags == 0 {
                 return 1;
             }
@@ -218,7 +222,7 @@ fn get_data(
             let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
                 unreachable!()
             };
-            if d.queries.submissions < submission {
+            if d.queries.submitted < submission {
                 return 1;
             }
             if d.gpu_lost {

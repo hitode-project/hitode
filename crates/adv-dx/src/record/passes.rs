@@ -1,6 +1,6 @@
 //! Backward liveness for complete, contiguous target passes. Uploads remain
 //! barriers: their fresh content keys do not prove a full pixel overwrite.
-use super::{Kind, ResourceKey as Content, key::hash};
+use super::{Kind, ResourceKey as Content, damage::Inputs, key::hash};
 use rustc_hash::FxHashSet as HashSet;
 use smallvec::SmallVec;
 
@@ -10,8 +10,8 @@ pub(crate) struct Effects {
     barrier: bool,
     clear: bool,
     draw_bounds: Option<adv_device::surface::Rect>,
-    reads: SmallVec<[Content; 2]>,
-    read_versions: smallvec::SmallVec<[Option<u128>; 2]>,
+    reads: Inputs<Content>,
+    pub(super) read_versions: Inputs<Option<u128>>,
     writes: SmallVec<[(Content, bool); 1]>,
 }
 #[derive(Default)]
@@ -25,8 +25,8 @@ impl Plan {
     pub fn record(
         &mut self,
         kind: Kind,
-        reads: SmallVec<[Content; 2]>,
-        read_versions: smallvec::SmallVec<[Option<u128>; 2]>,
+        reads: Inputs<Content>,
+        read_versions: Inputs<Option<u128>>,
         writes: SmallVec<[(Content, bool); 1]>,
         bounds: adv_device::surface::Rect,
         retain: bool,
@@ -49,8 +49,8 @@ impl Plan {
         let b = &self.effects[next];
         // The run has one read set. Each extension checks the newest preceding
         // write because older members have already passed the same check.
-        a.reads == b.reads
-            && a.read_versions == b.read_versions
+        *a.reads == *b.reads
+            && *a.read_versions == *b.read_versions
             && !self.effects[next - 1]
                 .writes
                 .iter()
@@ -62,7 +62,7 @@ impl Plan {
     }
     #[cfg(feature = "d3d9-counters")]
     pub fn bytes(reads: usize) -> usize {
-        let spill = if reads > 2 {
+        let spill = if reads > 1 {
             reads * (std::mem::size_of::<Content>() + std::mem::size_of::<Option<u128>>())
         } else {
             0
@@ -162,7 +162,7 @@ impl Plan {
                     }
                 }
                 self.clear_masks[start + index] = mask;
-                for k in &e.reads {
+                for k in e.reads.iter() {
                     covered.remove(k);
                 }
             }
@@ -197,7 +197,7 @@ mod tests {
         let depth = ResourceKey((1, 0), 0, 1);
         let effect = |pass, reads, writes, barrier| Effects {
             pass,
-            reads: SmallVec::from_vec(reads),
+            reads: Vec::into_iter(reads).collect(),
             writes: SmallVec::from_vec(writes),
             barrier,
             clear: false,

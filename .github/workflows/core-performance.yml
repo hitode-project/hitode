@@ -62,7 +62,7 @@ jobs:
           persist-credentials: false
       - name: Record source and environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = aarch64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; lscpu; } > "$RUNNER_TEMP/core-environment.txt"
           cat "$RUNNER_TEMP/core-environment.txt"
@@ -118,7 +118,7 @@ jobs:
           persist-credentials: false
       - name: Check formatting
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           cargo fmt --all -- --check
       - name: Test runtime comparison gates
         if: ${{ !cancelled() }}
@@ -157,7 +157,7 @@ jobs:
           persist-credentials: false
       - name: Record native ARM64 environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = arm64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; sw_vers; getconf PAGESIZE; } | tee "$RUNNER_TEMP/workspace-environment.txt"
       - name: Cache pinned FFmpeg

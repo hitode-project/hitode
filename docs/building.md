@@ -39,9 +39,18 @@ A dynamic media build needs the FFmpeg libraries next to the runner or on the li
 For an Android arm64 CLI build, run `python tools/dev.py build runner` with
 cargo-ndk, the `aarch64-linux-android` Rust target and `ANDROID_NDK_HOME`.
 The executable is `target/aarch64-linux-android/debug/adv-run` by default.
-This build skips FFmpeg, the APK and launcher assets. In an adb shell use
+This build skips the APK and launcher assets. Set `FFMPEG_DIR` to an Android
+FFmpeg prefix, as for the [Android launcher](#android-launcher), to play movies. In an adb shell use
 `--headless` with device paths for `--wine`, the executable and a writable
-per-run `--data-dir`. Windowed Android sessions use the launcher.
+per-run `--data-dir`.
+
+`python tools/dev.py build screen` builds the same runner as a library, with
+the small APK that gives it a window and a frame rate display. It also needs
+the Android SDK and JDK 21. It skips Tauri, the frontend and Gradle, and
+includes FFmpeg under the same condition.
+The build creates an Android debug signing key if one is missing. Run it
+with `up --runner`, described in
+[Development sessions](investigation.md#development-sessions).
 
 ## Wine media distribution
 
@@ -96,6 +105,21 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 
 ## Tests
 
+`python3 tools/check.py --affected` compares the working tree with the merge
+base of HEAD and `origin/master` (or `--base REF`). It includes untracked files.
+Use `--dry-run` to inspect the plan. A source change selects its Cargo package
+and downstream packages. A change under `tests/`, `examples/` or `benches/`
+selects its own package. Add `-p PACKAGE` for consumers of shared files and
+other dependencies outside Cargo's graph. You can repeat this option.
+
+The command runs repository checks, Python tests in changed tool directories
+and the launcher frontend checks when the launcher changes. For selected
+crates it checks default builds where CI does, runs strict Clippy and executes
+unit and integration tests. GPU tests require a backend. On Apple silicon,
+Wine suites need `ADV_WINE_DIST` or the pinned installation in `target/wine`.
+The command checks the current host. Other platforms and the full workspace
+remain covered by CI.
+
 ```sh
 cargo nextest run -p <crate>
 python3 -m unittest discover -s tools/<folder>
@@ -113,7 +137,7 @@ python3 -m unittest discover -s tools/<folder>
   `cargo test -p adv-drv upstream_zlib -- --ignored`. This checks forward copies,
   including overlapping matches; it does not establish whole-decoder coverage.
 - Tests that need a game read it from `$ADV_SAMPLES`. They are ignored or skip when it is unset, so the default run needs no game files.
-- Tests that run Wine read the stripped installation from `ADV_WINE_DIST`. Unset, they print `skipped` and pass, so such a run proves nothing about them: set it whenever a change can reach the Wine stack. Under CI (`CI` set) they fail instead; the merge checks fetch the pinned installation with `tools/release/fetch_wine.py OUT dist`. The DWARF layout tests also read the unstripped build beside it, `wine11-sse-dist`, and skip without it. Set, the installation must be complete, with its identity tables and prefix template, or the tests fail. They build their probes from `crates/*/tests/probe/*.c` with `tools/wine/probes.py`, which needs `i686-w64-mingw32-gcc` on `PATH`: each source names its outputs in `Build:` header lines, and a changed source is always rebuilt. Tests reach both only through `crates/adv-nt/tests/common/wine.rs`; `tools/check.py` rejects any other read.
+- Tests that run Wine read the stripped installation from `ADV_WINE_DIST`. The Wine NT integration suite covers static import retries and other Wine loader behavior. Unset, they print `skipped` and pass, so such a run proves nothing about them: set it whenever a change can reach the Wine stack. Under CI (`CI` set) they fail instead; the merge checks fetch the pinned installation with `tools/release/fetch_wine.py OUT dist`. The DWARF layout tests also read the unstripped build beside it, `wine11-sse-dist`, and skip without it. Set, the installation must be complete, with its identity tables and prefix template, or the tests fail. They build their probes from `crates/*/tests/probe/*.c` with `tools/wine/probes.py`, which needs `i686-w64-mingw32-gcc` on `PATH`: each source names its outputs in `Build:` header lines, and a changed source is always rebuilt. Tests reach both only through `crates/adv-nt/tests/common/wine.rs`; `tools/check.py` rejects any other read.
 - On AArch64, `tools/cpu/arm64-check.sh <ref>` runs the CPU suite once and judges it both normally and in strict mode.
 - Media tests need the FFmpeg variables above: `cargo test -p adv-device --features media`.
 - Direct3D 9 builds only with the `gpu` feature, so `cargo test -p adv-dx` skips it without a word: test it with `cargo test -p adv-dx --features gpu`. Test files pulled in with `include!` are outside `cargo fmt`; format them with `rustfmt --edition 2024 <file>`.
@@ -194,7 +218,8 @@ runs `tools/check.py --all`, Clippy and tests for `adv-pe`, `adv-report`,
 `tools/check.py --ci`. Use `gate android` to include Android Clippy for the
 launcher and runner. On macOS, CI skips the frontend when it is unchanged
 and dependencies are absent. Check both `passed` and `skipped` in `gate --json`.
-Use the same current stable Rust version as CI.
+`rust-toolchain.toml` sets the Rust version for development, CI and releases;
+rustup installs and selects it.
 See [development sessions](investigation.md#development-sessions) for
 `devices`, `use`, `up`, live controls, recording, triage and JSON output.
 
@@ -241,6 +266,8 @@ Run `python3 tools/gpu_test.py host` for the Metal or Vulkan conformance suites.
 Run `python3 tools/gpu_test.py android --suite adv-dx:adv_dx generated_fixed_shader_matches_cpu_pixels_and_damage`
 for the fixed-function shader comparison on the selected Android device. Set
 `ANDROID_NDK_HOME` to the NDK and use `ANDROID_SERIAL` when selecting among devices.
+The tool copies the package's `tests/fixtures` to the device and names the copy in
+`ADV_TEST_FIXTURES` for tests that read fixture files.
 
 ## macOS release package
 
@@ -254,7 +281,7 @@ python3 tools/macos/package.py
 - `build.py` downloads the FFmpeg source pinned in `tools/macos/ffmpeg.json`, checks its SHA-256 and builds only the listed demuxers, decoders and parsers. It writes `target/macos/adv-run` and `build.json`, with the log under `target/scratch/macos-package/`.
 - `package.py` writes `target/macos/ADV.app`, or another new folder under `target` given with `--output`. It checks the load commands and the build record, signs with Hardened Runtime and the `allow-jit` entitlement only, and adds licenses, source locations and checksums.
 - The default signature is ad hoc. For distribution, set `ADV_CODESIGN_IDENTITY` to a Developer ID and pass `--notary-profile` with a notarytool profile stored in the keychain. Keep both out of the repository.
-- To add a format, update `ffmpeg.json` and the decode tests together. Release builds never fall back to Homebrew libraries.
+- To add a format, update `ffmpeg.json` and the decode tests together, rebuild FFmpeg and build with `tools/dev.py`, which relinks a changed `FFMPEG_DIR`. Release builds never fall back to Homebrew libraries.
 - `python3 -m unittest discover -s tools/macos` tests the scripts without building FFmpeg.
 
 The runner inside the bundle takes the usual arguments:
@@ -270,8 +297,12 @@ For development on Windows x64 or Apple silicon, install the launcher
 dependencies above, Rust with the Android target, cargo-ndk and the SDK,
 NDK and JDK listed below. Put the SDK platform tools on PATH. On Windows,
 set `LIBCLANG_PATH` to the LLVM bin directory containing `libclang.dll` and
-`FFMPEG_DIR` to the extracted `android-ffmpeg` artifact from the corresponding
-Android release workflow run. It contains `include/`, `lib/` and `build.json`.
+`FFMPEG_DIR` to an Android FFmpeg prefix with `include/`, `lib/` and `build.json`:
+the extracted `android-ffmpeg` artifact of a release workflow run, while GitHub
+keeps one, or the `target/android-ffmpeg/*/install` folder that
+`python3 tools/macos/build.py --android` builds on Linux. WSL works: run it from
+a copy of `tools/macos` with the Linux NDK in `ANDROID_NDK_HOME` and its
+`toolchains/llvm/prebuilt/linux-x86_64/bin` on PATH, and copy the prefix out.
 On macOS, leave `FFMPEG_DIR` unset to build the pinned Android libraries locally.
 These commands use the same Wine input as local packaging.
 
@@ -291,8 +322,10 @@ Cargo's dev optimization level to 2 unless
 `CARGO_PROFILE_DEV_OPT_LEVEL` is already set. Svelte and CSS edits go through
 Vite. Native edits require a rebuild and restart.
 
-To install the development APK and start a debug session, run
-`python tools/dev.py use android --app` then `python tools/dev.py up --binary <debug-apk>`.
+To build the development APK, install it and play a game on the device's
+screen, run `python tools/dev.py use android --exe <path on the device>` then
+`python tools/dev.py up`. Add `--binary <debug-apk>` to skip the build, or use
+`--app` to only open the launcher. See [Development sessions](investigation.md#development-sessions).
 For a manual launch without the session tools, use the development package:
 
 ```sh

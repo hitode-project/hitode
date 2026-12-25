@@ -359,11 +359,20 @@ fn observe(asm: &mut Asm, head: u32, version: usize, kind: u16) {
     stubs::emit_restore_light(asm);
 }
 
-/// An active decision reads one owner-published limit. A settled sensor
-/// replaces the first word with a branch over the other two words.
-pub(crate) fn split_sensor(asm: &mut Asm, count: Reg, threshold: Label, accepted: Label) {
+pub(crate) const SPLIT_WORDS: u32 = 4;
+
+/// Compare rows * (1 + inner batches) with one owner-published limit.
+/// Keep both operands intact for the offer and leave NZCV untouched.
+pub(crate) fn split_sensor(
+    asm: &mut Asm,
+    count: Reg,
+    work: Reg,
+    threshold: Label,
+    accepted: Label,
+) {
     asm.ldr_literal(r(16), threshold);
-    asm.emit(sub(X, r(17), count, r(16), Lsl, 0));
+    asm.emit(madd(X, r(17), count, work, count));
+    asm.emit(sub(X, r(17), r(17), r(16), Lsl, 0));
     asm.tbz(false, r(17), 63, accepted);
 }
 
@@ -769,15 +778,15 @@ mod tests {
         let mut asm = Asm::new();
         let threshold = asm.label();
         let accept = asm.label();
-        split_sensor(&mut asm, r(7), threshold, accept);
-        assert_eq!(asm.offset(), 12);
+        split_sensor(&mut asm, r(7), r(14), threshold, accept);
+        assert_eq!(asm.offset(), SPLIT_WORDS as usize * 4);
         asm.bind(accept);
         asm.bind(threshold);
         asm.emit_all(&[0, 0]);
         let words = asm.finish();
-        assert_eq!(words[1], sub(X, r(17), r(7), r(16), Lsl, 0));
-        assert_eq!(words[2], tbz(false, r(17), 63, 4));
-        assert_eq!(b(12), 0x14000003);
+        assert_eq!(words[1], madd(X, r(17), r(7), r(14), r(7)));
+        assert_eq!(words[2], sub(X, r(17), r(17), r(16), Lsl, 0));
+        assert_eq!(words[3], tbz(false, r(17), 63, 4));
     }
 
     // spec: A64A-PLACE-3

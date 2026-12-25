@@ -205,6 +205,7 @@ export type CompatMismatch = {
   syncSetId: string;
   remoteRevId: string;
   remoteDeviceName: string;
+  remoteDeviceId?: string;
   localCompat?: LaunchFingerprint | null;
   remoteCompat?: LaunchFingerprint | null;
   expectedLocalHeadRev?: string | null;

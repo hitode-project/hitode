@@ -138,6 +138,7 @@ export const saveContract = {
       "managedRegRoots",
       "op",
       "removeScope",
+      "removed",
       "rollbackRevId",
       "rollbackSetId",
       "stagingDir",

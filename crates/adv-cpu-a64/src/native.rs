@@ -303,12 +303,35 @@ struct BackEdgeSample {
     at: CpuState,
 }
 
+/// Overwrites the vector registers a C callee may change, so that a stub
+/// which keeps a live one unsaved fails its test on every host. What a
+/// callback itself uses depends on the compiler and the C library.
+#[cfg(all(test, target_arch = "aarch64"))]
+fn scrub_vectors() {
+    macro_rules! scrub {
+        ($($v:tt)*) => {
+            // SAFETY: only writes registers declared as clobbered.
+            unsafe {
+                std::arch::asm!(
+                    $(concat!("movi ", $v, ".16b, #0xa5"),)*
+                    $(out($v) _,)*
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        };
+    }
+    scrub!("v0" "v1" "v2" "v3" "v4" "v5" "v6" "v7" "v16" "v17" "v18" "v19" "v20" "v21" "v22" "v23"
+           "v24" "v25" "v26" "v27" "v28" "v29" "v30" "v31");
+}
+
 unsafe extern "C" fn plan_observation(
     runtime: *mut Runtime,
     eip: u32,
     point: usize,
     kind: u16,
 ) -> u32 {
+    #[cfg(all(test, target_arch = "aarch64"))]
+    scrub_vectors();
     // SAFETY: the threshold stub publishes the head's state and keeps the
     // live Tier-1 registers on its stack while the owner records the sample.
     let (owner, cpu) = unsafe { (&mut *((*runtime).owner as *mut Owner), &*(*runtime).cpu) };
@@ -817,6 +840,14 @@ impl Native {
     #[cfg(test)]
     pub(crate) fn value_calls_at(&self, pc: u32) -> u64 {
         self.code.value_counts.get(&pc).copied().unwrap_or_default()
+    }
+
+    /// Whether the first form at `head` keeps accesses off its frame for a
+    /// slice, and whether it keeps stores off what loads read each time.
+    #[cfg(test)]
+    pub(crate) fn slice_guards(&self, head: u32) -> [bool; 2] {
+        let guards = &self.code.resident(head).unwrap().versions[0].domain_guards;
+        crate::translate::opt::front::slice_guards(head).map(|id| guards.contains(&id))
     }
 
     #[cfg(test)]
@@ -1549,7 +1580,11 @@ mod tests {
 
     /// Guest memory over the whole window and its translator.
     fn native() -> (Memory, Native) {
-        let memory = Memory::window(0, GuestWindow::guest_span()).unwrap();
+        native_at_host_size(adv_cpu_core::virtual_memory::host_page_size().unwrap())
+    }
+
+    fn native_at_host_size(host_size: usize) -> (Memory, Native) {
+        let memory = Memory::window_at_host_size(0, GuestWindow::guest_span(), host_size).unwrap();
         let mut native = Native::new(memory.window_base().unwrap()).unwrap();
         native.observe_stop(STOP);
         (memory, native)
@@ -1820,9 +1855,15 @@ mod tests {
     }
 
     fn resident_loop(body: &[u8]) -> (Memory, Native, u32) {
+        resident_loop_in(native(), body)
+    }
+
+    fn resident_loop_in(
+        (mut memory, mut native): (Memory, Native),
+        body: &[u8],
+    ) -> (Memory, Native, u32) {
         use adv_cpu_core::memory::EXEC;
 
-        let (mut memory, mut native) = native();
         memory.map(OUTSIDE, 0x8000, READ | WRITE).unwrap();
         memory.map(OUTPUT, 0x4000, READ | WRITE).unwrap();
         let mut jump = vec![0x31, 0xc0, 0x0f, 0x84]; // xor eax,eax; jz HEAD
@@ -2528,6 +2569,15 @@ mod tests {
         state.eip = OUTSIDE;
         native.compiler = compile::Compiler::background();
 
+        // The entry guard goes first, then the check at the store.
+        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+            enter(&mut native, &mut memory, stop, &mut state.clone());
+        }
+        native.install_optimized(true);
+        let resident = native.plans.resident(HEAD).unwrap();
+        let [guard, _] = crate::translate::opt::front::slice_guards(HEAD);
+        assert!(resident.refused_domains.contains(&guard));
+        assert!(!native.slice_guards(HEAD)[0]);
         for _ in 0..2 {
             enter(&mut native, &mut memory, stop, &mut state.clone());
         }
@@ -2542,6 +2592,13 @@ mod tests {
                 .plain_sites
                 .contains(&u32::MAX)
         );
+        // The frame's cell is now a load that the store reaches as well.
+        assert_eq!(native.slice_guards(HEAD), [false, true]);
+        for _ in 0..crate::policy::resident::DOMAIN_MISS_SAMPLE {
+            enter(&mut native, &mut memory, stop, &mut state.clone());
+        }
+        native.install_optimized(true);
+        assert_eq!(native.slice_guards(HEAD), [false; 2]);
 
         let before = native.diagnostics.resident_entries;
         let cold = native.diagnostics.resident_cold_exits;
@@ -2559,10 +2616,15 @@ mod tests {
     // spec: A64-MEM-7, A64-OPT-9
     #[test]
     fn unchecked_host_faults_rebuild_one_stream_as_checked() {
-        let (mut memory, mut native, stop) = resident_loop(&[
-            0x8b, 0x06, 0x8b, 0x56, 4, 0x83, 0xc6, 8, 0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75, 0xf0,
-            0xcc,
-        ]);
+        // A 4 KiB shared page is soft only under larger host pages; a host
+        // with 4 KiB pages shows it in the window and never faults.
+        let (mut memory, mut native, stop) = resident_loop_in(
+            native_at_host_size(0x4000),
+            &[
+                0x8b, 0x06, 0x8b, 0x56, 4, 0x83, 0xc6, 8, 0x89, 0x07, 0x83, 0xc7, 4, 0x49, 0x75,
+                0xf0, 0xcc,
+            ],
+        );
         memory.map(DATA, 0x4000, READ | WRITE).unwrap();
         memory.map_shared_audio(DATA + 0x4000, 0x1000).unwrap();
         assert!(native.force_resident(&mut memory, HEAD));
@@ -3130,6 +3192,7 @@ mod tests {
                             requires_owner: false,
                         },
                         trained,
+                        0,
                         elapsed,
                         50_000.0,
                     );
@@ -3655,8 +3718,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx = 0
             state.regs[3] = cols; // ebx = cols
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -3664,12 +3727,12 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, slope: f64, base: f32| {
-            memory.write(OUTPUT + 0x1020, &slope.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &base.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &slope.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &base.to_le_bytes()).unwrap();
         };
         let read_i32s = |memory: &Memory, cols: u32| -> Vec<i32> {
             memory
-                .read(OUTPUT, cols as usize * 4)
+                .read(OUTPUT + 0x1000, cols as usize * 4)
                 .unwrap()
                 .as_chunks::<4>()
                 .0
@@ -3707,7 +3770,8 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 1);
+            // The range guard, then the one for the frame.
+            assert_eq!(version.domain_guards.len(), 2);
             assert!(!version.plain_sites.is_empty());
             assert!(
                 native.plans.resident(HEAD).unwrap().probation[0].is_some(),
@@ -3811,7 +3875,7 @@ mod tests {
                 .iter()
                 .find(|v| v.enabled)
                 .expect("rebuilt enabled general resident version");
-            assert!(rebuilt.domain_guards.is_empty());
+            assert!(!rebuilt.domain_guards.contains(&guard_id));
             assert_eq!(rebuilt.plain_sites, initial_plain);
 
             // Both out-of-domain and in-domain calls run cleanly on the rebuilt form.
@@ -4080,8 +4144,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4091,12 +4155,8 @@ mod tests {
         let run = |cols: u32| {
             let (mut memory, mut native, stop) = resident_loop(body);
             native.count_resident_entries = true;
-            memory
-                .write(OUTPUT + 0x1020, &4.0f64.to_le_bytes())
-                .unwrap();
-            memory
-                .write(OUTPUT + 0x1030, &10.0f32.to_le_bytes())
-                .unwrap();
+            memory.write(OUTPUT + 0x20, &4.0f64.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &10.0f32.to_le_bytes()).unwrap();
             let at = make_cpu(HEAD, cols);
             native
                 .translate(
@@ -4108,7 +4168,7 @@ mod tests {
             native.discover(&mut memory, HEAD, HEAD, at);
             native.install_optimized(true);
             let version = &native.code.resident(HEAD).unwrap().versions[0];
-            assert_eq!(version.domain_guards.len(), 2);
+            assert_eq!(version.domain_guards.len(), 3);
             assert_eq!(version.domain_saved_per_iter[1], 1);
             let fma_guard = version.domain_guards[1];
             for _ in 0..plan::PROBATION + 4 {
@@ -4123,7 +4183,7 @@ mod tests {
                     assert!(steps <= 8, "stuck at eip={:#x}", state.eip);
                 }
                 let got: Vec<i32> = memory
-                    .read(OUTPUT, cols as usize * 4)
+                    .read(OUTPUT + 0x1000, cols as usize * 4)
                     .unwrap()
                     .as_chunks::<4>()
                     .0
@@ -4191,8 +4251,8 @@ mod tests {
             let mut state = resident_cpu(eip, 1);
             state.regs[2] = 0; // edx
             state.regs[3] = cols; // ebx
-            state.regs[4] = OUTPUT + 0x1000; // esp
-            state.regs[7] = OUTPUT; // edi
+            state.regs[4] = OUTPUT; // esp
+            state.regs[7] = OUTPUT + 0x1000; // edi
             state.x87.control = 0x023f;
             state.x87.status = 0x20;
             state.x87.push(adv_cpu_core::floating::fast::extended(0.25));
@@ -4200,10 +4260,10 @@ mod tests {
             state
         };
         let write_frame = |memory: &mut Memory, s0: f64, s1: f64, b0: f32, b1: f32| {
-            memory.write(OUTPUT + 0x1020, &s0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1028, &s1.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1030, &b0.to_le_bytes()).unwrap();
-            memory.write(OUTPUT + 0x1034, &b1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x20, &s0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x28, &s1.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x30, &b0.to_le_bytes()).unwrap();
+            memory.write(OUTPUT + 0x34, &b1.to_le_bytes()).unwrap();
         };
 
         let (mut memory, mut native, stop) = resident_loop(body);
@@ -4212,11 +4272,11 @@ mod tests {
         assert!(native.force_resident_at(&mut memory, make_cpu(HEAD, 8)));
 
         let version = &native.code.resident(HEAD).unwrap().versions[0];
-        assert_eq!(version.domain_guards.len(), 2);
+        assert_eq!(version.domain_guards.len(), 3);
         let range_guard = version.domain_guards[0];
         let fma_guard = version.domain_guards[1];
-        assert_eq!(version.domain_guard_words.len(), 2);
-        assert_eq!(version.domain_saved_per_iter.len(), 2);
+        assert_eq!(version.domain_guard_words.len(), 3);
+        assert_eq!(version.domain_saved_per_iter.len(), 3);
         assert!(version.domain_saved_per_iter[0] >= 12);
         assert_eq!(version.domain_saved_per_iter[1], 2);
 

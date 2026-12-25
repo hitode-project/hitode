@@ -102,7 +102,7 @@ impl std::fmt::Display for AddressSpace {
 }
 
 fn missed(from: usize) -> String {
-    format!("no 4 GiB-aligned guest window fits the address space above {from:#x}")
+    format!("no 4 GiB-aligned guest window fits the address space starting at {from:#x}")
 }
 
 // SAFETY: the window only owns an address range; the views placed in it
@@ -294,11 +294,11 @@ impl GuestWindow {
         })
     }
 
-    /// Tries aligned bases upward from where the kernel places a window
+    /// Tries aligned bases from where the kernel places a window
     /// itself, never reserving more than one window: an iOS app's whole
     /// address space may hold little more. Darwin ignores hints outside
     /// the range it allocates from, so the search starts inside it.
-    /// Failing, it returns where the lowest candidate's guard starts.
+    /// Failing, it returns where the first candidate's guard starts.
     fn search() -> Result<Self, usize> {
         // SAFETY: a fresh inaccessible reservation at an OS-chosen address.
         let raw = unsafe { reserve(std::ptr::null_mut(), LEN, 0) };
@@ -306,7 +306,14 @@ impl GuestWindow {
             return Err(SPAN - GUARD);
         }
         release(raw, LEN);
-        let first = (raw as usize).next_multiple_of(SPAN);
+        // Linux normally maps top-down. Rounding the hint up can put every
+        // candidate beyond the highest gap, especially on 39-bit Android.
+        let descending = cfg!(any(target_os = "android", target_os = "linux"));
+        let first = if descending {
+            ((raw as usize + GUARD) / SPAN).max(1) * SPAN
+        } else {
+            (raw as usize).next_multiple_of(SPAN)
+        };
         let mut base = first;
         for _ in 0..64 {
             let low = base - GUARD;
@@ -316,6 +323,13 @@ impl GuestWindow {
                 return Ok(Self::found(low, LEN, base));
             }
             release(raw, LEN);
+            if descending {
+                if base == SPAN {
+                    break;
+                }
+                base -= SPAN;
+                continue;
+            }
             // The kernel searches upward from a taken hint, so nothing fits
             // between the hint and the range it chose instead.
             let next = if raw == libc::MAP_FAILED {

@@ -1,8 +1,6 @@
 use super::*;
-use objc2_foundation::{NSArray, NSProcessInfo, NSURL};
-use std::collections::HashSet;
+use objc2_foundation::NSURL;
 use std::hash::{Hash, Hasher};
-use std::sync::RwLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct EntryKey(u64, u32, Stage);
@@ -212,7 +210,7 @@ impl Device {
         &self,
         desc: &RenderPipelineDesc,
         slots: u8,
-        cache: Option<&crate::pipeline::PipelineCache>,
+        _cache: Option<&crate::pipeline::PipelineCache>,
     ) -> Result<crate::RenderPipeline> {
         self.check()?;
         objc2::rc::autoreleasepool(|_| {
@@ -241,15 +239,7 @@ impl Device {
                     pipelines.depth.get(&depth_key).cloned(),
                 )
             };
-            let need_archive = cache.is_some_and(|c| {
-                c.inner
-                    .0
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|a| !a.added_render.contains(&key))
-            });
-            let descriptor = (cached_state.is_none() || need_archive).then(|| {
+            let descriptor = cached_state.is_none().then(|| {
                 let d = MTLRenderPipelineDescriptor::new();
                 d.setLabel(Some(&NSString::from_str(desc.label)));
                 d.setVertexFunction(Some(&vertex.raw));
@@ -288,37 +278,15 @@ impl Device {
                 }
                 d
             });
-            // Keep the device pipeline map unlocked throughout archive updates
-            // and driver compilation. Write-lock the archive only to add new
-            // functions, then hold a read lock across pipeline creation so
-            // concurrent compiles share the archive without racing mutation or
-            // serialization.
-            if need_archive && let (Some(cache), Some(d)) = (cache, descriptor.as_ref()) {
-                let mut archive = cache.inner.0.write().unwrap();
-                if let Some(a) = archive.as_mut()
-                    && !a.added_render.contains(&key)
-                {
-                    a.raw
-                        .addRenderPipelineFunctionsWithDescriptor_error(d)
-                        .map_err(|e| shader::compile_error("render archive", e))?;
-                    a.added_render.insert(key.clone());
-                    a.dirty = true;
-                }
-            }
             let state = match cached_state {
                 Some(state) => state,
                 None => {
                     let d = descriptor.as_ref().unwrap();
-                    let raw = {
-                        let archive_guard = cache.map(|c| c.inner.0.read().unwrap());
-                        if let Some(a) = archive_guard.as_ref().and_then(|g| g.as_ref()) {
-                            d.setBinaryArchives(Some(&NSArray::from_slice(&[&*a.raw])));
-                        }
-                        self.0
-                            .raw
-                            .newRenderPipelineStateWithDescriptor_error(d)
-                            .map_err(|e| shader::compile_error("render pipeline", e))?
-                    };
+                    let raw = self
+                        .0
+                        .raw
+                        .newRenderPipelineStateWithDescriptor_error(d)
+                        .map_err(|e| shader::compile_error("render pipeline", e))?;
                     let mut pipelines = self.0.pipelines.lock().unwrap();
                     if let Some(existing) = pipelines.render.get(&key).and_then(Weak::upgrade) {
                         drop(pipelines);
@@ -391,7 +359,7 @@ impl Device {
     pub(crate) fn create_compute_pipeline(
         &self,
         desc: &ComputePipelineDesc,
-        cache: Option<&crate::pipeline::PipelineCache>,
+        _cache: Option<&crate::pipeline::PipelineCache>,
     ) -> Result<crate::ComputePipeline> {
         self.check()?;
         objc2::rc::autoreleasepool(|_| {
@@ -411,50 +379,25 @@ impl Device {
                 .compute
                 .get(&key)
                 .and_then(Weak::upgrade);
-            let need_archive = cache.is_some_and(|c| {
-                c.inner
-                    .0
-                    .read()
-                    .unwrap()
-                    .as_ref()
-                    .is_some_and(|a| !a.added_compute.contains(&key))
-            });
-            let descriptor = (cached.is_none() || need_archive).then(|| {
+            let descriptor = cached.is_none().then(|| {
                 let d = MTLComputePipelineDescriptor::new();
                 d.setLabel(Some(&NSString::from_str(desc.label)));
                 d.setComputeFunction(Some(&entry.raw));
                 d
             });
-            if need_archive && let (Some(cache), Some(d)) = (cache, descriptor.as_ref()) {
-                let mut archive = cache.inner.0.write().unwrap();
-                if let Some(a) = archive.as_mut()
-                    && !a.added_compute.contains(&key)
-                {
-                    a.raw
-                        .addComputePipelineFunctionsWithDescriptor_error(d)
-                        .map_err(|e| shader::compile_error("compute archive", e))?;
-                    a.added_compute.insert(key);
-                    a.dirty = true;
-                }
-            }
             let state = match cached {
                 Some(state) => state,
                 None => {
                     let d = descriptor.as_ref().unwrap();
-                    let raw = {
-                        let archive_guard = cache.map(|c| c.inner.0.read().unwrap());
-                        if let Some(a) = archive_guard.as_ref().and_then(|g| g.as_ref()) {
-                            d.setBinaryArchives(Some(&NSArray::from_slice(&[&*a.raw])));
-                        }
-                        self.0
-                            .raw
-                            .newComputePipelineStateWithDescriptor_options_reflection_error(
-                                d,
-                                MTLPipelineOption::empty(),
-                                None,
-                            )
-                            .map_err(|e| shader::compile_error("compute pipeline", e))?
-                    };
+                    let raw = self
+                        .0
+                        .raw
+                        .newComputePipelineStateWithDescriptor_options_reflection_error(
+                            d,
+                            MTLPipelineOption::empty(),
+                            None,
+                        )
+                        .map_err(|e| shader::compile_error("compute pipeline", e))?;
                     let mut pipelines = self.0.pipelines.lock().unwrap();
                     if let Some(existing) = pipelines.compute.get(&key).and_then(Weak::upgrade) {
                         drop(pipelines);
@@ -575,139 +518,13 @@ fn operation(value: BlendOp) -> MTLBlendOperation {
 }
 
 #[derive(Clone)]
-pub(crate) struct PipelineCache(Arc<RwLock<Option<Archive>>>);
-struct Archive {
-    raw: Object<dyn MTLBinaryArchive>,
-    header: Vec<u8>,
-    /// The archive's latest serialized payload. Metal declines to serialize
-    /// again until a new pipeline is added, and this file then still holds the
-    /// current contents. A loaded archive starts from its source file.
-    last: Option<Arc<TemporaryFile>>,
-    dirty: bool,
-    added_render: HashSet<RenderKey>,
-    added_compute: HashSet<EntryKey>,
-}
-const MAGIC: &[u8; 8] = b"ADVMTL\0\x01";
-fn header(device: &ProtocolObject<dyn MTLDevice>) -> Vec<u8> {
-    let name = device.name().to_string();
-    let os = NSProcessInfo::processInfo()
-        .operatingSystemVersionString()
-        .to_string();
-    let mut data = MAGIC.to_vec();
-    for value in [&name, &os] {
-        data.extend_from_slice(&(value.len() as u32).to_le_bytes());
-        data.extend_from_slice(value.as_bytes());
-    }
-    data
-}
-fn payload<'a>(data: &'a [u8], header: &[u8]) -> Option<&'a [u8]> {
-    let tail = data.strip_prefix(header)?;
-    let length = u64::from_le_bytes(tail.get(..8)?.try_into().ok()?);
-    let bytes = tail.get(8..)?;
-    (length == bytes.len() as u64).then_some(bytes)
-}
+pub(crate) struct PipelineCache;
 impl PipelineCache {
-    pub(crate) fn load(data: &[u8]) -> crate::pipeline::PipelineCache {
-        let archive = objc2::rc::autoreleasepool(|_| {
-            if !objc2::available!(macos = 11.0, ios = 14.0) {
-                return None;
-            }
-            let device = MTLCreateSystemDefaultDevice()?;
-            let header = header(&device);
-            let desc = MTLBinaryArchiveDescriptor::new();
-            let file = payload(data, &header).and_then(|bytes| {
-                let file = TemporaryFile::new().ok()?;
-                std::fs::write(&file.0, bytes).ok()?;
-                desc.setUrl(Some(&file.url()));
-                Some(file)
-            });
-            let (raw, backing) = match device.newBinaryArchiveWithDescriptor_error(&desc) {
-                Ok(raw) => (raw, file),
-                // A malformed driver payload is an empty cache, like a bad header.
-                Err(_) => (
-                    device
-                        .newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new())
-                        .ok()?,
-                    None,
-                ),
-            };
-            let dirty = backing.is_none();
-            Some(Archive {
-                raw,
-                header,
-                last: backing.map(Arc::new),
-                dirty,
-                added_render: HashSet::new(),
-                added_compute: HashSet::new(),
-            })
-        });
-        crate::pipeline::PipelineCache {
-            inner: Self(Arc::new(RwLock::new(archive))),
-        }
+    pub(crate) fn load(_data: &[u8]) -> crate::pipeline::PipelineCache {
+        crate::pipeline::PipelineCache { inner: Self }
     }
     pub(crate) fn serialize(&self) -> Result<Vec<u8>> {
-        // Fast path under a shared read lock when nothing was added since the
-        // last serialization, avoiding writer stalls on foreground compiles.
-        {
-            let guard = self.0.read().unwrap();
-            let Some(archive) = &*guard else {
-                return Ok(Vec::new());
-            };
-            if !archive.dirty
-                && let Some(last) = &archive.last
-            {
-                let last = last.clone();
-                let header = archive.header.clone();
-                drop(guard);
-                return Self::assemble_serialized(&last, header);
-            }
-        }
-        // Allocate the temporary file and URL outside the RwLock so filesystem
-        // I/O never stalls foreground `create_render_pipeline` readers.
-        let file = TemporaryFile::new()?;
-        let url = file.url();
-        let (last, header, _retired_files) = {
-            let mut guard = self.0.write().unwrap();
-            let Some(archive) = &mut *guard else {
-                drop(guard);
-                drop(file);
-                return Ok(Vec::new());
-            };
-            let retired = if !archive.dirty && archive.last.is_some() {
-                (Some(file), None)
-            } else {
-                match archive.raw.serializeToURL_error(&url) {
-                    Ok(()) => {
-                        let old = archive.last.replace(Arc::new(file));
-                        archive.dirty = false;
-                        (None, old)
-                    }
-                    Err(e) if archive.last.is_none() => {
-                        drop(guard);
-                        drop(file);
-                        return Err(shader::compile_error("Metal archive", e));
-                    }
-                    Err(_) => {
-                        archive.dirty = false;
-                        (Some(file), None)
-                    }
-                }
-            };
-            (
-                archive.last.as_ref().unwrap().clone(),
-                archive.header.clone(),
-                retired,
-            )
-        };
-        drop(_retired_files);
-        Self::assemble_serialized(&last, header)
-    }
-
-    fn assemble_serialized(last: &TemporaryFile, mut header: Vec<u8>) -> Result<Vec<u8>> {
-        let bytes = std::fs::read(&last.0).map_err(io_error)?;
-        header.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        header.extend_from_slice(&bytes);
-        Ok(header)
+        Ok(Vec::new())
     }
 }
 pub(super) fn io_error(e: std::io::Error) -> Error {
@@ -738,28 +555,5 @@ impl TemporaryFile {
 impl Drop for TemporaryFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
-    }
-}
-// Archive mutation and serialization take the RwLock write guard; concurrent
-// pipeline creation shares the read guard only for read-only archive lookups.
-unsafe impl Send for Archive {}
-unsafe impl Sync for Archive {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn archive_payload_requires_the_exact_header_and_length() {
-        let header = b"device and OS";
-        let mut data = header.to_vec();
-        data.extend_from_slice(&3u64.to_le_bytes());
-        data.extend_from_slice(b"abc");
-        assert_eq!(payload(&data, header), Some(&b"abc"[..]));
-        assert!(payload(&data, b"another device").is_none());
-        for end in 0..data.len() {
-            assert!(payload(&data[..end], header).is_none());
-        }
-        data.push(0);
-        assert!(payload(&data, header).is_none());
     }
 }

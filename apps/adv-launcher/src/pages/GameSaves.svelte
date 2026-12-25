@@ -228,6 +228,12 @@
     if (ask) await ask.act();
   }
 
+  /** Names a few devices and counts the rest. */
+  function peerNames(names: string[]): string {
+    if (names.length <= 3) return names.join("、");
+    return t("{0} 等 {1} 台设备", names.slice(0, 2).join("、"), String(names.length));
+  }
+
   async function doLanSync() {
     if (busy || syncing) return;
     syncing = true;
@@ -254,11 +260,11 @@
       if (skipped && skipped.action === "skipped") {
         error = skipped.reason;
       } else if (summary.syncedPeers.length > 0) {
-        status = t("已与 {0} 同步存档", summary.syncedPeers.join("、"));
+        status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
       } else if (summary.appliedFromInbox) {
         status = t("已应用局域网收件箱中的新存档");
       } else if (summary.unreachablePeers.length > 0) {
-        status = t("附近设备暂时离线：{0}", summary.unreachablePeers.join("、"));
+        status = t("附近设备暂时离线：{0}", peerNames(summary.unreachablePeers));
       } else {
         status = t("存档已是最新");
       }

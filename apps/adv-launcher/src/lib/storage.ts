@@ -1,6 +1,8 @@
 import { Channel } from "@tauri-apps/api/core";
-import { chooseFolder, setFolderChoiceBytes } from "./folder-choice.svelte";
+import { chooseFolder, setFolderChoiceBytes, type FolderAccessMode } from "./folder-choice.svelte";
 import { hostInfo, inTauri, invokeHost } from "./bridge";
+import { t } from "./i18n.svelte";
+import { prefs, savePrefs } from "./prefs.svelte";
 
 export interface StorageStatus {
   granted: boolean;
@@ -40,7 +42,20 @@ interface Folder {
 }
 
 let preparedFolder: string | null = null;
+let networkFolder: string | null = null;
 let copyableUri: string | null = null;
+
+/** Hands a new network copy to the next import screen in place of the system picker. */
+export function setNetworkFolder(folder: string): void {
+  networkFolder = folder;
+}
+
+/** The import screen that takes the copy deletes it again unless it gets added. */
+export function takeNetworkFolder(): string | null {
+  const folder = networkFolder;
+  networkFolder = null;
+  return folder;
+}
 
 /** Consume the permission sheet's folder without opening a second system picker. */
 export function takePreparedFolder(): string | null {
@@ -103,6 +118,61 @@ async function confirmAndCopy(
   return runCopy(uri, options, sizePromise);
 }
 
+async function systemPicker(copy: boolean): Promise<Folder> {
+  try {
+    return await invokeHost<Folder>("plugin:storage|pick_folder", { copy });
+  } catch (error) {
+    if (String(error) === "folder_required") throw t("请进入游戏文件夹，再点“打开”。");
+    throw error;
+  }
+}
+
+function seeFolderAccessHint(): void {
+  if (prefs.folderAccessHintSeen) return;
+  prefs.folderAccessHintSeen = true;
+  savePrefs();
+}
+
+/**
+ * Opens the system picker. Under some signatures iOS ignores a folder pick or
+ * denies access to the folder, so those cases offer to copy it instead.
+ */
+async function pickFolder(signal: AbortSignal): Promise<Folder> {
+  const none: Folder = { uri: null, path: null };
+  const info = await hostInfo();
+  if (info.platform !== "ios") return systemPicker(false);
+  if (prefs.copyImports) return systemPicker(true);
+
+  const copyInstead = async (): Promise<Folder> => {
+    prefs.copyImports = true;
+    savePrefs();
+    return systemPicker(true);
+  };
+  const advise = (mode: FolderAccessMode) => chooseFolder(signal, mode, null);
+
+  const mismatch = !!info.signedForAnotherApp && !prefs.folderAccessHintSeen;
+  if (mismatch) {
+    const choice = await advise("mismatch");
+    if (choice === "copy") return copyInstead();
+    if (choice !== "direct") return none;
+  }
+  let folder: Folder;
+  try {
+    folder = await systemPicker(false);
+  } catch (error) {
+    if (String(error) !== "folder_access_denied") throw error;
+    if ((await advise("denied")) === "copy") return copyInstead();
+    throw t("系统未授予此文件夹的读取权限。");
+  }
+  if (folder.uri) {
+    seeFolderAccessHint();
+    return folder;
+  }
+  if (mismatch || prefs.folderAccessHintSeen || signal.aborted) return folder;
+  seeFolderAccessHint();
+  return (await advise("empty")) === "copy" ? copyInstead() : folder;
+}
+
 /** Pick a mobile game folder, prompting for permission or copy only when needed. */
 export async function prepareFolder(
   copy: boolean,
@@ -112,7 +182,7 @@ export async function prepareFolder(
 ): Promise<boolean> {
   copyableUri = null;
   if (!(await isMobile())) return true;
-  const folder = await invokeHost<Folder>("plugin:storage|pick_folder");
+  const folder = await pickFolder(signal);
   if (!folder.uri || signal.aborted) return false;
   if (!copy && folder.path) {
     preparedFolder = folder.path;

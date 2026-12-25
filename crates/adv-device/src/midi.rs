@@ -1,7 +1,8 @@
 //! General MIDI synthesis on the execution owner. PCM enters the ordinary
 //! mixer queue; the audio callback never loads fonts or processes MIDI events.
 use oxisynth::{MidiEvent as Event, SoundFont, SoundFontId, Synth as Engine, SynthDescriptor};
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub const SAMPLE_RATE: u32 = 44100;
@@ -64,34 +65,97 @@ impl SoftLimiter {
     }
 }
 
-static FONT_POOL: Mutex<Vec<SoundFont>> = Mutex::new(Vec::new());
+/// The bank new synthesizers play, and parsed copies ready for reuse.
+struct Bank {
+    /// The player's SoundFont; none plays the bundled one.
+    path: Option<PathBuf>,
+    /// Counts bank changes, so a synthesizer returns its copy only to its own.
+    generation: u64,
+    fonts: Vec<SoundFont>,
+}
 
-fn load_soundfont() -> Result<SoundFont, String> {
-    if let Some(font) = FONT_POOL
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .pop()
-    {
-        return Ok(font);
+static BANK: Mutex<Bank> = Mutex::new(Bank {
+    path: None,
+    generation: 0,
+    fonts: Vec::new(),
+});
+
+fn bank() -> std::sync::MutexGuard<'static, Bank> {
+    BANK.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Selects the bank of synthesizers created from now on; none selects the
+/// bundled one.
+pub fn set_bank(path: Option<PathBuf>) {
+    let mut bank = bank();
+    if bank.path != path {
+        bank.path = path;
+        bank.generation += 1;
+        bank.fonts.clear();
     }
-    #[cfg(target_os = "android")]
+}
+
+/// Reads a SoundFont file (SF2 or SF3). The parser asserts what it expects of
+/// a file, so a damaged one can panic; other files are turned away first, as
+/// every panic is also reported.
+fn read_bank(path: &Path) -> Result<SoundFont, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut file = std::io::BufReader::new(file);
+    let mut header = [0; 12];
+    file.read_exact(&mut header).map_err(|e| e.to_string())?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"sfbk" {
+        return Err("not a SoundFont".into());
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| SoundFont::load(&mut file)))
+        .map_err(|_| "damaged SoundFont".to_string())?
+        .map_err(|e| format!("not a playable SoundFont: {e:?}"))
+}
+
+/// Whether synthesizers can play the SoundFont at `path`.
+pub fn check_bank(path: &Path) -> Result<(), String> {
+    read_bank(path).map(drop)
+}
+
+/// A bank with the generation it belongs to.
+fn load_soundfont() -> Result<(SoundFont, u64), String> {
+    let (path, generation) = {
+        let mut bank = bank();
+        if let Some(font) = bank.fonts.pop() {
+            return Ok((font, bank.generation));
+        }
+        (bank.path.clone(), bank.generation)
+    };
+    if let Some(path) = path {
+        match read_bank(&path) {
+            Ok(font) => return Ok((font, generation)),
+            Err(error) => eprintln!("warning: MIDI SoundFont, playing the bundled one: {error}"),
+        }
+    }
+    // A test process has no APK, so test builds carry the bank on every host.
+    #[cfg(all(target_os = "android", not(any(test, feature = "test-support"))))]
     let font = crate::android_asset::with_bytes(c"FluidR3Mono_GM.sf3", |bytes| {
         SoundFont::load(&mut Cursor::new(bytes))
     })
     .map_err(|error| format!("MIDI SoundFont: {error}"))?;
-    #[cfg(not(target_os = "android"))]
+    #[cfg(any(not(target_os = "android"), test, feature = "test-support"))]
     let font = SoundFont::load(&mut Cursor::new(include_bytes!(
         "../../../vendor/fluidr3mono/FluidR3Mono_GM.sf3"
     )));
-    font.map_err(|error| format!("MIDI SoundFont: {error:?}"))
+    font.map(|font| (font, generation))
+        .map_err(|error| format!("MIDI SoundFont: {error:?}"))
 }
 
-fn return_soundfont(font: SoundFont) {
-    let mut pool = FONT_POOL
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if pool.len() < MAX_POOLED_FONTS {
-        pool.push(font);
+fn return_soundfont(font: SoundFont, generation: u64) {
+    let mut bank = bank();
+    // A player's bank can take hundreds of megabytes; keep one copy.
+    let limit = if bank.path.is_some() {
+        1
+    } else {
+        MAX_POOLED_FONTS
+    };
+    if bank.generation == generation && bank.fonts.len() < limit {
+        bank.fonts.push(font);
     }
 }
 
@@ -121,6 +185,8 @@ impl MidiEvent {
 pub struct Synth {
     engine: Engine,
     font_id: SoundFontId,
+    /// Of the bank `font_id` came from.
+    bank: u64,
     groups: u8,
     group_volume: [u16; 15],
     channel_volume: [u8; 240],
@@ -140,7 +206,7 @@ pub struct Synth {
 impl Drop for Synth {
     fn drop(&mut self) {
         if let Some(font) = self.engine.remove_font(self.font_id, false) {
-            return_soundfont(font);
+            return_soundfont(font, self.bank);
         }
     }
 }
@@ -153,7 +219,7 @@ impl Synth {
     /// (`1..=15`, i.e. up to 240 MIDI channels in `u8`) backed by one SoundFont.
     pub fn new_groups(groups: u8) -> Result<Self, String> {
         let groups = groups.clamp(1, 15);
-        let font = load_soundfont()?;
+        let (font, bank) = load_soundfont()?;
         let midi_channels = groups * 16;
         let mut engine = Engine::new(SynthDescriptor {
             polyphony: 256,
@@ -166,6 +232,7 @@ impl Synth {
         let mut synth = Self {
             engine,
             font_id,
+            bank,
             groups,
             group_volume: [16383; 15],
             channel_volume: [100; 240],
@@ -515,15 +582,59 @@ mod tests {
 
     // spec: WINE-AUD-6
     #[test]
+    fn a_chosen_bank_plays_and_an_unreadable_one_leaves_the_bundled_bank() {
+        // Banks are process-wide, so this test runs in its own process.
+        if std::env::var_os("ADV_SOUND_BANK_CHILD").is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "midi::tests::a_chosen_bank_plays_and_an_unreadable_one_leaves_the_bundled_bank",
+                ])
+                .env("ADV_SOUND_BANK_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let bundled = Synth::new().unwrap();
+        let path = std::env::temp_dir().join(format!("adv-sound-bank-{}.sf3", std::process::id()));
+        std::fs::write(&path, b"RIFF, but no SoundFont").unwrap();
+        assert_eq!(check_bank(&path).unwrap_err(), "not a SoundFont");
+        std::fs::write(&path, b"RIFF\x0c\0\0\0sfbkJUNK\0\0\0\0").unwrap();
+        assert!(check_bank(&path).is_err());
+        set_bank(Some(path.clone()));
+        let fallback = Synth::new().unwrap();
+        assert!(fallback.engine.channel_preset(0).is_some());
+
+        std::fs::write(
+            &path,
+            include_bytes!("../../../vendor/fluidr3mono/FluidR3Mono_GM.sf3"),
+        )
+        .unwrap();
+        check_bank(&path).unwrap();
+        drop(fallback);
+        bank().fonts.clear();
+        let mut chosen = Synth::new().unwrap();
+        chosen.event(MidiEvent::Short(0x0064_4590)).unwrap();
+        assert!(chosen.render(4410).iter().any(|v| v.abs() > 0.001));
+        // A copy of an earlier bank never serves the chosen one.
+        drop(bundled);
+        assert!(bank().fonts.is_empty());
+        drop(chosen);
+        assert_eq!(bank().fonts.len(), 1);
+        set_bank(None);
+        assert!(bank().fonts.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    // spec: WINE-AUD-6
+    #[test]
     fn pooled_soundfont_reuses_parsed_bank_and_multi_group_renders_drums() {
         // First synth populates the pool on drop.
         let first = Synth::new().unwrap();
         drop(first);
 
-        let pool_len_after_drop = FONT_POOL
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .len();
+        let pool_len_after_drop = bank().fonts.len();
         assert!(
             pool_len_after_drop >= 1,
             "SoundFont must return to pool on drop"

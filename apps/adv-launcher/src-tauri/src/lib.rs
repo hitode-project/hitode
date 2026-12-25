@@ -33,6 +33,8 @@ mod metadata;
 #[cfg(mobile)]
 mod mobile_view;
 #[cfg(not(windows))]
+mod network;
+#[cfg(not(windows))]
 pub mod overlay;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod play;
@@ -79,6 +81,7 @@ struct HostInfo {
     pen_air_actions: bool,
     /// An iPad, where Apple Pencil can double tap and squeeze.
     pencil_shortcuts: bool,
+    signed_for_another_app: bool,
 }
 
 #[tauri::command]
@@ -99,6 +102,10 @@ fn host_info() -> HostInfo {
         pencil_shortcuts: game::is_ipad(),
         #[cfg(not(target_os = "ios"))]
         pencil_shortcuts: false,
+        #[cfg(target_os = "ios")]
+        signed_for_another_app: jit_ios::signed_for_another_app(),
+        #[cfg(not(target_os = "ios"))]
+        signed_for_another_app: false,
     }
 }
 
@@ -265,6 +272,21 @@ pub fn run() {
                 game::game_lock_ctrl,
                 game::game_mouse_button,
                 game::game_wheel,
+                network::network_servers,
+                network::network_save_server,
+                network::network_remove_server,
+                network::network_browse,
+                network::network_add,
+                network::network_cancel,
+                network::network_games,
+                network::network_free,
+                network::network_download,
+                network::network_set_limit,
+                network::saves::network_send_saves,
+                network::saves::network_sync_saves,
+                network::saves::network_unsent,
+                network::saves::network_saves_conflict,
+                network::saves::network_resolve_saves,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
                 game_storage::cover_orphans,
@@ -466,6 +488,21 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -621,6 +658,21 @@ pub fn run() {
         library::library_delete_record,
         haptics::haptic_tick,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,
@@ -789,6 +841,21 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        network::network_servers,
+        network::network_save_server,
+        network::network_remove_server,
+        network::network_browse,
+        network::network_add,
+        network::network_cancel,
+        network::network_games,
+        network::network_free,
+        network::network_download,
+        network::network_set_limit,
+        network::saves::network_send_saves,
+        network::saves::network_sync_saves,
+        network::saves::network_unsent,
+        network::saves::network_saves_conflict,
+        network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
         game_storage::cover_orphans,

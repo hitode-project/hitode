@@ -24,7 +24,7 @@ A family of bodies whose data symbols the table lacks keeps Wine's code.
 
 ### NAT-BODY-1 Body semantics
 
-**Rule**: A body bound to a Windows API MUST leave the state the function leaves on Windows, including results, output bytes, errors and the last-error value. Other bodies MUST leave the state their bound guest code leaves. Registers and flags the calling convention does not keep are exempt.
+**Rule**: A body bound to a Windows API MUST leave the state the function leaves on Windows, including results, output bytes, errors and the last-error value. Other bodies MUST leave the state their bound guest code leaves, except for the static import retry specified by NAT-BODY-22. Registers and flags the calling convention does not keep are exempt.
 **Verification**: Test
 
 Windows behavior is measured on Windows 11 with the ACP and locale under test.
@@ -77,6 +77,7 @@ After copy_rect, blend_rects or convert_to completes, it also keeps a text recor
 | Queues | `PeekMessageA` and `PeekMessageW` finding no message, `MsgWaitForMultipleObjectsEx` with zero objects and zero timeout finding no message, `GetQueueStatus`, `GetInputState` |
 | Objects | Waits with a zero timeout, `SetEvent`, `ResetEvent`, `ReleaseSemaphore`, `ReleaseMutex` |
 | Files | File position queries and changes, `GetFileSize`, `GetFileSizeEx` |
+| Unix locks | Uncontended `pthread_mutex_lock` and `pthread_mutex_unlock` share the handler's ownership and recursion depth. Exhausting the recursive lock count returns EAGAIN without changing ownership. Contention and tracked window surface unlocks return to the full handler before changing ownership (WINE-GFX-7). |
 
 Windows empty A/W peeks preserve last error and MSG, dispatch pending sent messages despite filters, and skip GETMESSAGE/FOREGROUNDIDLE hooks. Measured WoW64 empty peeks hand off about once per 100 calls, including PM_NOYIELD; the body requests that completed-call handoff from its owner. Driver jobs, dirty surfaces, internal messages and matching messages or timers requiring server processing retain the full path. The ANSI wrapper keeps its pending character conversion state and reaches the shared empty-peek body through NtUserPeekMessage. The full USER path advances pending server activity before Wine reads its shared queue bits. File cursors belong to server fd ownership, including inherited and duplicate handles whose clients have not admitted a descriptor.
 
@@ -135,6 +136,11 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 ### NAT-BODY-21 Registry create_key recursion guard
 
 **Rule**: When bound to Wine's `kernelbase.dll!create_key`, the guard MUST run as a required redirect across translated, interpreted and traced execution. Direct self-recursion matching the immediate live caller frame's handle and subkey slice MUST zero `*retkey` and return `STATUS_OBJECT_NAME_NOT_FOUND` without heap allocation. Every other call MUST decline to the original function's trampoline without changing guest memory.
+**Verification**: Test
+
+### NAT-BODY-22 Static import search retry
+
+**Rule**: The `ntdll.dll!find_dll_file` wrapper MUST restrict WINE-SYS-18 to calls from `load_dll` made by `import_dll`. It MUST apply in interpreted and translated execution. Dynamic loads and missing dependencies of a found module MUST retain Wine's behavior.
 **Verification**: Test
 
 ## Static codec kernels

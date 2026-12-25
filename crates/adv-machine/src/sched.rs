@@ -90,6 +90,11 @@ impl ActiveContexts {
         }
     }
 
+    pub fn waiting(&self, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.queue
+            .waiting(|slot| self.slots[slot as usize].is_some_and(&ready))
+    }
+
     pub fn pick(
         &mut self,
         after: &mut Option<u32>,
@@ -637,6 +642,7 @@ mod active_tests {
             frame_observer: None,
             offer_input: None,
             load: crate::frame_load::FrameLoad::default(),
+            frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
             pid: 0x1000,
@@ -917,6 +923,38 @@ mod active_tests {
         assert!(
             matches!(sys.objects.get(h), Some(Object::Mutex { owner: Some(id), recursion: 1 }) if *id == waiter)
         );
+    }
+
+    // spec: PROC-MACH-1
+    #[test]
+    fn only_the_frame_context_paces_frames_with_its_own_deadline() {
+        let period = |wait: fn(u64, Handle) -> Wait| {
+            let mut sys = wait_sys();
+            let now = sys.clock.now_us();
+            let renderer = spawn(&mut sys);
+            let other = spawn(&mut sys);
+            let completion = event(&mut sys);
+            sys.current = renderer;
+            sys.complete_frame();
+            block(&mut sys, renderer, wait(now, completion));
+            block(&mut sys, other, Wait::Until(now));
+            let second = std::time::Duration::from_secs(1);
+            for _ in 0..3 {
+                sys.host_idle(second, true);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                sys.complete_frame();
+            }
+            sys.load.period_ns()
+        };
+        // Its own sleep limits the frame rate; another context's timer that
+        // ends a wait for the GPU does not.
+        assert!(period(|now, _| Wait::Until(now)) >= 20_000_000);
+        assert!(period(|now, _| Wait::Until(now + 20_000)) >= 20_000_000);
+        let waiting = |_, handle| Wait::Object {
+            handle,
+            deadline: None,
+        };
+        assert_eq!(period(waiting), 1_000_000_000 / 60);
     }
 
     // spec: PROC-MACH-10, PROC-MACH-2

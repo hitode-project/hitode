@@ -42,6 +42,7 @@ class BuildTests(unittest.TestCase):
                 'msmpeg4v3',
                 'wmv2',
                 'wmapro',
+                'wmalossless',
                 'h264',
                 'hevc',
                 'theora',

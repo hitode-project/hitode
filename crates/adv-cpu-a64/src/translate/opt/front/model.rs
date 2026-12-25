@@ -1,7 +1,7 @@
 //! Constants proven on every arrival, independently of SSA identities.
 use super::{
-    BTreeMap, Cc, CpuState, EBP, ESP, Edge, FpOp, M, Mem, Next, Part, Reject, Src, Unit, decode,
-    frame_offset,
+    BTreeMap, Cc, CpuState, EBP, ESP, Edge, FpOp, M, Mem, Mode, Next, Part, Reject, Src, Unit,
+    decode, facts::Use, frame_offset,
 };
 use adv_cpu_core::floating::fast::{Fast, Op as Arithmetic};
 use std::collections::BTreeSet;
@@ -70,6 +70,7 @@ pub(super) struct Analysis {
 /// frame bytes that may stay dirty on arrival (A64-OPT-3).
 pub(super) fn analyze(
     unit: &Unit,
+    uses: &[Option<Vec<Use>>],
     at: &CpuState,
     offsets: &[[Option<i32>; 8]],
     kept: &[Option<BTreeSet<i32>>],
@@ -101,7 +102,7 @@ pub(super) fn analyze(
         if inst.effects.writes != crate::translate::front::flags::FlagSet::NONE {
             m.flags = None;
         }
-        m.step(unit, inst.op, &offsets[i], i)?;
+        m.step(unit, &uses[i], &offsets[i], i)?;
         if matches!(inst.op, decode::Op::Call(_)) {
             m.write(
                 Part::Mem(Mem {
@@ -218,6 +219,21 @@ fn merge_c1(a: C1, b: C1) -> C1 {
 }
 
 impl Model {
+    /// Whether an inlined `ret` is known to go where its call came from.
+    pub(super) fn returns(&self, mode: Mode, offsets: &[Option<i32>; 8]) -> bool {
+        let Mode::Inline(expected) = mode else {
+            return false;
+        };
+        let top = Mem {
+            base: Some(ESP),
+            index: None,
+            scale: 1,
+            address_bits: 32,
+            disp: 0,
+            fs: false,
+        };
+        self.load(top, 4, offsets) == Some(expected.into())
+    }
     pub(super) fn load(&self, mem: Mem, width: u8, offsets: &[Option<i32>; 8]) -> Option<u64> {
         let offset = frame_offset(mem, offsets)?;
         (0..i32::from(width)).try_fold(0, |bits, i| {
@@ -314,7 +330,7 @@ impl Model {
     fn step(
         &mut self,
         unit: &Unit,
-        op: decode::Op,
+        uses: &Option<Vec<Use>>,
         offsets: &[Option<i32>; 8],
         i: usize,
     ) -> Result<(), Reject> {
@@ -325,7 +341,7 @@ impl Model {
             Src::Imm(n) => Part::Imm(n),
             Src::Mem(m) => Part::Mem(m),
         };
-        match op {
+        match unit.trace.insts[i].op {
             D::Mov(dst, src) => {
                 let (bits, known) = self.read_bits(part(src), 4, offsets);
                 self.write_bits(part(dst), 4, bits, known, offsets);
@@ -574,6 +590,10 @@ impl Model {
                 });
                 self.write(Part::Mem(mem), 4, v, offsets);
             }
+            D::Integer(Integer::Complement(dst, width)) => {
+                let (bits, known) = self.read_bits(dst, width, offsets);
+                self.write_bits(dst, width, !bits, known, offsets);
+            }
             D::NarrowStep(up, width, dst) => {
                 let v = self.read(dst, width, offsets).map(|v| {
                     if up {
@@ -583,27 +603,6 @@ impl Model {
                     }
                 });
                 self.write(dst, width, v, offsets);
-            }
-            D::Shift(_, dst, _) => {
-                self.write(part(dst), 4, None, offsets);
-                self.flags = None;
-            }
-            D::Cmov(_, dst, _) | D::Integer(Integer::Bswap(dst)) => {
-                self.write(Part::Reg(dst), 4, None, offsets);
-            }
-            D::Setcc(_, dst) => self.write(Part::Reg(dst), 1, None, offsets),
-            D::Integer(Integer::Set(_, dst)) => self.write(dst, 1, None, offsets),
-            D::Integer(Integer::Cmov(_, dst, _, width) | Integer::Extend(dst, _, _, width, _)) => {
-                self.write(dst, width, None, offsets)
-            }
-            D::Integer(Integer::NarrowShift(_, dst, width, count)) if count != 0 => {
-                self.write(Part::Reg(dst), width, None, offsets);
-                self.flags = None;
-            }
-            D::Integer(Integer::TestBit(..)) => self.flags = None,
-            D::Parts(p) if matches!(p.kind, M::Adc | M::Sbb) => {
-                self.write(p.dst, p.width, None, offsets);
-                self.flags = None;
             }
             D::Pop(r) => {
                 let v = self.read(
@@ -640,28 +639,12 @@ impl Model {
                     });
                 self.write(Part::Reg(dst), 4, v, offsets);
             }
-            D::Imul(dst, ..) | D::Neg(dst) | D::Not(dst) | D::Step(_, dst) | D::Lea(dst, _) => {
-                self.regs[dst as usize] = (0, 0)
-            }
-            D::Carry(_, dst, _) => {
-                self.regs[dst as usize] = (0, 0);
-                self.flags = None;
-            }
             D::Cdq => {
                 self.regs[2] = if self.regs[0].1 & 0x80000000 != 0 {
                     (((self.regs[0].0 as i32) >> 31) as u32, u32::MAX)
                 } else {
                     (0, 0)
                 }
-            }
-            D::Integer(Integer::Multiply(..)) => {
-                self.regs[0] = (0, 0);
-                self.regs[2] = (0, 0);
-                self.flags = None;
-            }
-            D::Integer(Integer::Divide(..)) => {
-                self.regs[0] = (0, 0);
-                self.regs[2] = (0, 0);
             }
             D::Push(src) => {
                 let value = self.read(part(src), 4, offsets);
@@ -680,10 +663,23 @@ impl Model {
                 );
                 self.regs[ESP as usize] = (0, 0);
             }
-            D::Call(_) | D::Ret(_) => self.regs[ESP as usize] = (0, 0),
-            _ => {}
+            _ => self.forget(uses.as_deref(), offsets),
         }
         Ok(())
+    }
+    /// Forgets what an instruction writes.
+    fn forget(&mut self, uses: Option<&[Use]>, offsets: &[Option<i32>; 8]) {
+        let Some(uses) = uses else {
+            self.regs = [(0, 0); 8];
+            return;
+        };
+        for used in uses {
+            match *used {
+                Use::Written(r, width) => self.write(Part::Reg(r), width, None, offsets),
+                Use::Memory(a) if a.write => self.write(Part::Mem(a.mem), a.width, None, offsets),
+                Use::Memory(_) => {}
+            }
+        }
     }
     fn alu(
         &mut self,

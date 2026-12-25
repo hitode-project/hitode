@@ -295,8 +295,17 @@ impl Memory {
             counts.tlb_misses += 1;
             self.host_access.set(counts);
         }
-        for page in first as usize..=last as usize {
-            self.include_host_page(&mut info, page);
+        if first == last {
+            self.include_host_page(&mut info, first as usize);
+        } else {
+            let pages = first as usize..=last as usize;
+            info.committed = !self.mapped[pages.clone()].contains(&false);
+            info.watched = self.watched[pages.clone()].contains(&true);
+            info.resident = self.resident_pages[pages.clone()].contains(&true);
+            for &perms in &self.perms[pages] {
+                info.protection &= perms;
+                info.flags |= perms;
+            }
         }
         if info.protection & SHARED != 0
             && let Some(SharedPage::Storage { storage, offset }) =
@@ -910,10 +919,21 @@ impl Memory {
         let Ok(range) = self.range(addr, len) else {
             return false;
         };
-        let permission = if write { WRITE } else { READ };
-        !range.is_empty()
-            && self.computation_permissions(self.host_range(&range)) & permission != 0
-            && (!write || !self.writes_code(&range))
+        if range.is_empty() || self.window.is_none() {
+            return false;
+        }
+        // A64-MEM-14. One word grants up to 64 pages. Only writes touching
+        // a page containing code need a finer check of the actual bytes.
+        let pages = range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE);
+        let mut code = false;
+        for (word, mask) in bit_words(pages) {
+            let group = word * 3;
+            if self.plain_pages[group + usize::from(write)].get() & mask != mask {
+                return false;
+            }
+            code |= write && self.plain_pages[group + 2].get() & mask != 0;
+        }
+        !code || !self.writes_code(&range)
     }
 
     #[cfg(unix)]
@@ -2886,6 +2906,10 @@ mod window_tests {
                 let start = page * PAGE_SIZE;
                 let address = base + start as u32;
                 let observed = bit(bitmap, page, 2);
+                let permissions =
+                    memory.computation_permissions(memory.host_range(&(start..start + PAGE_SIZE)));
+                assert_eq!(bit(bitmap, page, 0), permissions & READ != 0);
+                assert_eq!(bit(bitmap, page, 1), permissions & WRITE != 0);
                 assert_eq!(
                     bit(bitmap, page, 0),
                     memory.computation_range(address, PAGE_SIZE, false),
@@ -2928,6 +2952,19 @@ mod window_tests {
             let first = (base as usize).next_multiple_of(host);
             let blocks = (base as usize + len - first) / host;
             let bytes = vec![0; host];
+            let start = first as u32;
+            let span = blocks * host;
+            memory.map(start, span, READ | WRITE).unwrap();
+            let middle = start + (64 * PAGE_SIZE) as u32;
+            memory.protect(middle, PAGE_SIZE, READ | EXEC).unwrap();
+            let info = memory.host_range(&memory.range(start + 1, span - 2).unwrap());
+            assert_eq!((info.protection, info.flags), (READ, READ | WRITE | EXEC));
+            assert!(!info.watched && info.committed);
+            memory.protect(middle, PAGE_SIZE, READ | WRITE).unwrap();
+            assert!(memory.writable_bytes(start, span).is_some());
+            memory.watch_code(middle, 1);
+            assert!(memory.writable_bytes(start, span).is_none());
+            memory.unmap(start, span).unwrap();
             let mut random = 0x713e_4a95_u64;
             check(&memory, bitmap, 0);
             for step in 1..=768 {
@@ -2997,7 +3034,11 @@ mod window_tests {
 
                 let start = address + ((random >> 32) as u32 % PAGE_SIZE as u32);
                 let width = 1 + (random >> 48) as usize % (2 * PAGE_SIZE);
-                for width in [1, width.min(len - (start - base) as usize)] {
+                for width in [
+                    1,
+                    width.min(len - (start - base) as usize),
+                    len - (start - base) as usize,
+                ] {
                     let range = memory.range(start, width).unwrap();
                     let writable = page_spans(range.clone()).all(|(page, _)| bit(bitmap, page, 1));
                     assert_eq!(

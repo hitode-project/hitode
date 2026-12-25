@@ -36,8 +36,8 @@ use crate::save_sets::{
 };
 use crate::save_sync::{
     self, CompatMismatch, CompatResolution, ConflictResolution, ConflictResolutionResult,
-    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, RemoteRepoMeta, RemoteRevision,
-    SYNC_SCHEMA_VERSION, SetSyncOutcome, SyncConflict, SyncTransport,
+    DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
+    SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
 };
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
@@ -90,7 +90,10 @@ const PAIR_ARGON2_PARALLELISM: u32 = 1;
 const MAX_HANDSHAKE_BYTES: usize = 32 * 1024;
 const MAX_FRAME_BYTES: usize = MAX_BLOB_BYTES + 256 * 1024;
 const MAX_HAS_BLOBS_BATCH: usize = 4096;
+const INBOX_TRANSPORT: &str = "lan:inbox";
 const MAX_CONCURRENT_CONNS: usize = 8;
+/// Addresses that are tried at a time: more than a household has.
+const MAX_PROBES: usize = 128;
 const MAX_PAIR_ATTEMPTS: u32 = 5;
 const DEFAULT_PAIR_TTL_SECS: u64 = 180;
 const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(5);
@@ -563,6 +566,11 @@ fn add_trusted_peer_inner(
     })
 }
 
+/// The name under which the heads of a peer that answers itself are cached.
+fn peer_transport(device_id: &str) -> String {
+    format!("lan:{device_id}")
+}
+
 pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, String> {
     let removed = with_lan_config_mut(data_dir, |cfg| {
         let before = cfg.peers.len();
@@ -572,6 +580,9 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
     if valid_id(device_id) {
         let inbox = lan_inbox_dir(data_dir).join(device_id);
         let _ = fs::remove_dir_all(inbox);
+        for transport in [INBOX_TRANSPORT, &peer_transport(device_id)] {
+            save_sync::forget_device_heads(data_dir, transport, device_id)?;
+        }
     }
     clear_pending_lan_for_removed_peer(data_dir, device_id);
     Ok(removed)
@@ -1505,6 +1516,17 @@ fn load_inbox_heads(data_dir: &Path, peer_id: &str) -> Option<DeviceHeadsDoc> {
     Some(doc)
 }
 
+/// The documents of every device in the inbox.
+pub(crate) fn inbox_docs(data_dir: &Path) -> Vec<DeviceHeadsDoc> {
+    let Ok(entries) = fs::read_dir(lan_inbox_dir(data_dir)) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter_map(|entry| load_inbox_heads(data_dir, entry.file_name().to_str()?))
+        .collect()
+}
+
 fn store_inbox_heads(
     data_dir: &Path,
     authenticated_peer_id: &str,
@@ -1644,7 +1666,7 @@ impl LocalInboxTransport {
 
 impl SyncTransport for LocalInboxTransport {
     fn transport_id(&self) -> &str {
-        "lan:inbox"
+        INBOX_TRANSPORT
     }
 
     fn is_local_only(&self) -> bool {
@@ -1691,8 +1713,8 @@ impl SyncTransport for LocalInboxTransport {
         })
     }
 
-    fn put_device_heads(&self, _doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
-        Ok(None)
+    fn put_device_heads(&self, _: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
+        Ok(HeadPut::Written(None))
     }
 
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -1883,7 +1905,7 @@ impl LanPeerTransport {
 
         Ok(Self {
             data_dir: data_dir.to_path_buf(),
-            transport_id: format!("lan:{server_id}"),
+            transport_id: peer_transport(&server_id),
             peer_device_id: server_id,
             peer_pubkey_b64: peer.pubkey_b64,
             peer_mldsa_pubkey_b64: peer.mldsa_pubkey_b64,
@@ -1966,9 +1988,10 @@ impl SyncTransport for LanPeerTransport {
         }
     }
 
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc) -> Result<Option<String>, String> {
+    /// Only this connection writes this device's document on the peer.
+    fn put_device_heads(&self, doc: &DeviceHeadsDoc, _: Seen<'_>) -> Result<HeadPut, String> {
         match self.rpc(&LanRequest::PutHeads { doc: doc.clone() }, &[])?.0 {
-            LanResponse::PutHeadsOk { etag } => Ok(etag),
+            LanResponse::PutHeadsOk { etag } => Ok(HeadPut::Written(etag)),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for PutHeads".into()),
         }
@@ -2935,6 +2958,8 @@ fn handle_incoming_pair(
     )
     .is_err()
     {
+        // The attempt is charged before the client hears of it and can retry.
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "invalid client signature".into(),
         };
@@ -2966,6 +2991,7 @@ fn handle_incoming_pair(
 
     // Atomically check session still active and either record failure or consume on success.
     if !mac_ok {
+        drop(attempt_guard);
         let reply = PairFinalReply::Err {
             message: "pairing code mismatch".into(),
         };
@@ -4424,13 +4450,63 @@ pub struct LanSyncSummary {
     pub applied_from_inbox: bool,
 }
 
+/// Whether the player has to choose before the set can go on.
+fn is_blocker(outcome: &SetSyncOutcome) -> bool {
+    matches!(
+        outcome,
+        SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
+    )
+}
+
 fn report_has_blocker(report: &GameSyncReport) -> bool {
-    report.outcomes.iter().any(|o| {
-        matches!(
-            o,
-            SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
-        )
-    })
+    report.outcomes.iter().any(is_blocker)
+}
+
+/// The addresses that accept a connection. All are tried at once, so that many
+/// absent peers cost no more time than one.
+fn reachable_addrs(targets: &[(TrustedPeer, Vec<String>)], timeout: Duration) -> BTreeSet<String> {
+    let addrs: Vec<&String> = targets.iter().flat_map(|(_, addrs)| addrs).collect();
+    let open = save_sync::in_parallel(&addrs, MAX_PROBES, |addr| {
+        resolve_socket_addr(addr).is_ok_and(|to| TcpStream::connect_timeout(&to, timeout).is_ok())
+    });
+    let open = addrs.into_iter().zip(open).filter(|(_, open)| *open);
+    open.map(|(addr, _)| addr.clone()).collect()
+}
+
+/// Puts a peer's saves of one work into the inbox, as if the peer had sent them.
+fn collect_into_inbox(
+    data_dir: &Path,
+    transport: &LanPeerTransport,
+    work_key: &str,
+) -> Result<(), String> {
+    let peer = &transport.peer_device_id;
+    let HeadFetchResult::Fetched { doc, .. } = transport.get_device_heads(peer, None)? else {
+        return Ok(());
+    };
+    save_sync::validate_device_heads(&doc, peer)?;
+    let Some(sets) = doc.works.get(work_key) else {
+        return Ok(());
+    };
+    for head in sets.values().filter(|head| head.deleted_at.is_none()) {
+        for rev_id in std::iter::once(&head.head_rev).chain(&head.pinned_revs) {
+            save_sync::download_revision_and_blobs(
+                data_dir,
+                transport,
+                rev_id,
+                work_key,
+                &head.sync_set_id,
+            )?;
+        }
+    }
+    // What the peer sent for other works stays, and so does the number of its last
+    // own document, so that its next one still counts as newer.
+    let mut inbox = load_inbox_heads(data_dir, peer).unwrap_or_else(|| DeviceHeadsDoc {
+        seq: 0,
+        works: BTreeMap::new(),
+        ..doc.clone()
+    });
+    inbox.works.insert(work_key.to_owned(), sets.clone());
+    store_inbox_heads(data_dir, peer, &inbox, false).map(|_| ())
 }
 
 fn candidate_peer_addrs(
@@ -4479,6 +4555,7 @@ pub fn sync_game_over_lan(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn sync_game_over_lan_with_activity(
     game: &LibraryGame,
@@ -4545,16 +4622,7 @@ fn sync_game_over_lan_with_app(
         ) {
             applied_from_inbox = inbox_report.has_adopted_remote();
             adopted_any_remote |= applied_from_inbox;
-            let blocked = report_has_blocker(&inbox_report);
             final_report = inbox_report;
-            if blocked {
-                return Ok(LanSyncSummary {
-                    report: final_report,
-                    synced_peers: Vec::new(),
-                    unreachable_peers: Vec::new(),
-                    applied_from_inbox,
-                });
-            }
         }
     }
 
@@ -4571,72 +4639,75 @@ fn sync_game_over_lan_with_app(
     }
 
     let targets = candidate_peer_addrs(data_dir, &cfg.peers, discover_timeout);
+    let open = reachable_addrs(&targets, connect_timeout);
     let mut synced_peers = Vec::new();
     let mut unreachable_peers = Vec::new();
-    let mut preserved_incomplete: Option<GameSyncReport> = None;
+    // Once the player has to choose, the other peers only add their saves, so that
+    // one choice covers every device.
+    let mut blocked = report_has_blocker(&final_report);
+    let mut collected = true;
 
     for (peer, addrs) in targets {
         let expected_gen = current_pending_lan_gen(data_dir, &game.id, &peer.device_id);
-        let mut connected = None;
-        for addr in &addrs {
-            if let Ok(transport) =
+        let connected = addrs
+            .iter()
+            .filter(|addr| open.contains(*addr))
+            .find_map(|addr| {
                 LanPeerTransport::connect(data_dir, addr, Some(&peer.device_id), connect_timeout)
-            {
-                connected = Some(transport);
-                break;
-            }
-        }
-        match connected {
-            Some(transport) => match save_sync::sync_game_core_with_activity(
+                    .ok()
+            });
+        let Some(transport) = connected else {
+            unreachable_peers.push(peer.device_name);
+            continue;
+        };
+        if !blocked {
+            // One peer that fails does not keep the others from syncing.
+            let Ok(report) = save_sync::sync_game_core_with_activity(
                 game,
                 roots,
                 reg_io,
                 &transport,
                 is_game_running,
                 activity,
-            ) {
-                Ok(peer_report) => {
-                    adopted_any_remote |= peer_report.has_adopted_remote();
-                    match peer_report.disposition() {
-                        save_sync::ReportDisposition::Confirmed => {
-                            synced_peers.push(transport.peer_device_name().to_owned());
-                            confirm_pending_lan_for_peer(
-                                data_dir,
-                                &game.id,
-                                &peer.device_id,
-                                expected_gen,
-                            );
-                            if preserved_incomplete.is_none() {
-                                final_report = peer_report;
-                            }
-                        }
-                        save_sync::ReportDisposition::NeedsResolution => {
-                            final_report = peer_report;
-                            break;
-                        }
-                        save_sync::ReportDisposition::IncompleteRetryable => {
-                            unreachable_peers.push(peer.device_name.clone());
-                            if preserved_incomplete.is_none() {
-                                preserved_incomplete = Some(peer_report);
-                            }
-                        }
-                    }
+            ) else {
+                unreachable_peers.push(peer.device_name);
+                continue;
+            };
+            adopted_any_remote |= report.has_adopted_remote();
+            match report.disposition() {
+                save_sync::ReportDisposition::Confirmed => {
+                    synced_peers.push(transport.peer_device_name().to_owned());
+                    confirm_pending_lan_for_peer(data_dir, &game.id, &peer.device_id, expected_gen);
                 }
-                Err(_) => {
-                    // Isolate single-peer sync failure so remaining peers still sync.
+                save_sync::ReportDisposition::NeedsResolution => {
+                    synced_peers.push(transport.peer_device_name().to_owned());
+                    blocked = true;
+                }
+                save_sync::ReportDisposition::IncompleteRetryable => {
                     unreachable_peers.push(peer.device_name.clone());
                 }
-            },
-            None => {
-                unreachable_peers.push(peer.device_name.clone());
             }
+            final_report.add_later(report);
+        }
+        if blocked && let Some(work_key) = final_report.work_key.as_deref() {
+            collected &= collect_into_inbox(data_dir, &transport, work_key).is_ok();
         }
     }
-
-    if let Some(inc) = preserved_incomplete
-        && !report_has_blocker(&final_report)
-    {
-        final_report = inc;
+    if blocked {
+        let inbox = LocalInboxTransport::new(data_dir.to_path_buf());
+        let everyone = save_sync::sync_game_core_with_activity(
+            game,
+            roots,
+            reg_io,
+            &inbox,
+            is_game_running,
+            activity,
+        )?;
+        // Another device may have settled it already.
+        if collected {
+            final_report.outcomes.retain(|outcome| !is_blocker(outcome));
+        }
+        final_report.add_later(everyone);
     }
 
     if adopted_any_remote && let Some(handle) = app {
@@ -4720,7 +4791,7 @@ pub fn resolve_compat_over_lan(
     let preferred: Vec<TrustedPeer> = cfg
         .peers
         .iter()
-        .filter(|p| p.device_name == mismatch.remote_device_name)
+        .filter(|p| p.device_id == mismatch.remote_device_id)
         .cloned()
         .collect();
     let candidates = if preferred.is_empty() {
@@ -5106,6 +5177,7 @@ const PREFETCH_DEADLINE_SECS: u64 = 8;
 
 /// Ensures one remote revision and every blob it references are present and
 /// SHA-256 verified in local storage, respecting byte and time budgets.
+#[allow(clippy::too_many_arguments)]
 fn prefetch_one_revision(
     data_dir: &Path,
     cas: &CasStore,
@@ -5151,12 +5223,10 @@ fn prefetch_one_revision(
             }
         }
     }
-    if save_sync::load_cached_remote_revision(data_dir, rev_id).is_none()
-        && save_sync::store_cached_remote_revision(data_dir, &rev).is_err()
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(
+        !(save_sync::load_cached_remote_revision(data_dir, rev_id).is_none()
+            && save_sync::store_cached_remote_revision(data_dir, &rev).is_err()),
+    )
 }
 
 /// Fetches a paired peer's signed heads, missing revisions (including pinned
@@ -5272,6 +5342,7 @@ fn prefetch_peer_to_inbox(
 /// Lightweight LAN presence probe and opportunistic reunion:
 /// - `full = false`: pure UDP probe (~60B packet, 400ms window, zero Bonjour churn).
 /// - `full = true`: UDP + platform mDNS/Bonjour/NSD (used on startup, foreground, manual refresh).
+///
 /// When an online peer transitions from offline to online, `full` is set, or
 /// locally pending LAN pushes exist for that peer (and no game is running),
 /// opens one authenticated session to pre-pull newer saves into `lan-inbox/`
@@ -5373,12 +5444,9 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
     if !is_running() && !to_reconcile.is_empty() {
         let drive_c = crate::save_sets::drive_c_for(app);
         let sync_state = save_sync::load_sync_state(&data_dir);
-        let own_device = save_sync::load_or_create_device_identity(&data_dir)
-            .map(|id| id.device_id)
-            .unwrap_or_default();
         let installed_work_keys: BTreeSet<String> = app_games_provider(app)()
             .into_iter()
-            .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, &own_device, None))
+            .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, None))
             .collect();
         for (peer, addrs, prev_etag) in to_reconcile {
             if is_running() {
@@ -5796,6 +5864,8 @@ pub async fn save_sync_resolve_compat(
 
 #[cfg(test)]
 mod tests {
+    mod many;
+
     use super::*;
     use crate::save_sets::{
         DEFAULT_SET_NAME, NoopRegistryIo, ensure_game_sets, load_set_meta, prune_and_gc,
@@ -5832,7 +5902,6 @@ mod tests {
             let game = LibraryGame {
                 works: Vec::new(),
                 custom_cover: None,
-                immersive_cover: None,
                 id: format!("g_{tag}"),
                 title: "Test Game".into(),
                 folder: game_dir.clone(),
@@ -5909,6 +5978,21 @@ mod tests {
         fn games_provider(&self) -> GamesProvider {
             let g = self.game.clone();
             Arc::new(move || vec![g.clone()])
+        }
+    }
+
+    /// Waits until the server is done with the pairing attempt in flight.
+    fn settled(server: &LanServerHandle) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while server
+            .pairing
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|session| session.in_flight)
+        {
+            assert!(Instant::now() < deadline, "the attempt never ended");
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -6518,7 +6602,7 @@ mod tests {
         assert!(err.contains("already in progress"), "got {err}");
         // Drop s1 without sending PairClientAuth -> charges attempt #1.
         drop(s1);
-        thread::sleep(Duration::from_millis(40));
+        settled(&server);
 
         // 4 more malformed PairClientAuth frames must exhaust all 5 attempts and close pairing.
         for _ in 0..(MAX_PAIR_ATTEMPTS - 1) {
@@ -6527,7 +6611,7 @@ mod tests {
             let _ch = read_raw_frame(&mut s, MAX_HANDSHAKE_BYTES, None).unwrap();
             write_raw_frame(&mut s, b"{not-valid-json", MAX_HANDSHAKE_BYTES).unwrap();
             drop(s);
-            thread::sleep(Duration::from_millis(20));
+            settled(&server);
         }
         assert!(server.current_pairing(&host.data_dir).is_none());
     }
@@ -6571,7 +6655,6 @@ mod tests {
             updated_at: 10,
             pinned_revs: Vec::new(),
             deleted_at: None,
-            deleted_rev: None,
         };
 
         // 1. Passive local head doc uses small monotonic seq (NOT ms timestamps).

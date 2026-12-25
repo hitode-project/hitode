@@ -88,6 +88,25 @@ impl<R: Runtime> Storage<R> {
         self.call("pickFolder", json!({})).await
     }
 
+    /// A copy Files makes of the picked folder, which needs no access to the original.
+    #[cfg(target_os = "ios")]
+    async fn pick_folder_copy(&self) -> Reply<Folder> {
+        let dest = self.imports()?.join(import_id()?);
+        self.call("pickFolder", json!({ "dest": dest })).await
+    }
+
+    fn imports(&self) -> Reply<PathBuf> {
+        let root = self
+            .0
+            .app()
+            .path()
+            .app_data_dir()
+            .map_err(|e| e.to_string())?
+            .join("imports");
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        root.canonicalize().map_err(|e| e.to_string())
+    }
+
     #[cfg(target_os = "ios")]
     pub async fn restore_folders(&self) -> Reply<()> {
         self.call("restoreFolders", json!({})).await
@@ -131,22 +150,10 @@ impl<R: Runtime> Storage<R> {
         progress: Option<Channel<Value>>,
         id: Option<String>,
     ) -> Reply<CopiedFolder> {
-        let root = self
-            .0
-            .app()
-            .path()
-            .app_data_dir()
-            .map_err(|e| e.to_string())?
-            .join("imports");
-        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-        let root = root.canonicalize().map_err(|e| e.to_string())?;
+        let root = self.imports()?;
         let id = match id {
             Some(id) => id,
-            None => {
-                let mut bytes = [0; 8];
-                getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
-                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-            }
+            None => import_id()?,
         };
         let dest = dest.unwrap_or_else(|| root.join(&id));
         if dest
@@ -163,6 +170,12 @@ impl<R: Runtime> Storage<R> {
         )
         .await
     }
+}
+
+fn import_id() -> Reply<String> {
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub trait StorageExt<R: Runtime> {
@@ -191,7 +204,13 @@ async fn request_storage<R: Runtime>(
 }
 
 #[tauri::command]
-async fn pick_folder<R: Runtime>(app: AppHandle<R>) -> Reply<Folder> {
+async fn pick_folder<R: Runtime>(app: AppHandle<R>, copy: bool) -> Reply<Folder> {
+    #[cfg(target_os = "ios")]
+    if copy {
+        return app.storage().pick_folder_copy().await;
+    }
+    #[cfg(target_os = "android")]
+    let _ = copy;
     app.storage().pick_folder().await
 }
 
@@ -234,6 +253,23 @@ async fn cancel_copy<R: Runtime>(app: AppHandle<R>, id: String) -> Reply<()> {
     app.storage().call("cancelCopy", json!({ "id": id })).await
 }
 
+/// A server that announces SMB on the local network.
+#[derive(Deserialize, Serialize)]
+pub struct FoundServer {
+    name: String,
+    host: String,
+}
+
+#[tauri::command]
+async fn find_servers<R: Runtime>(app: AppHandle<R>) -> Reply<Vec<FoundServer>> {
+    #[derive(Deserialize)]
+    struct Found {
+        servers: Vec<FoundServer>,
+    }
+    let found: Found = app.storage().call("findServers", json!({})).await?;
+    Ok(found.servers)
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("storage")
         .invoke_handler(tauri::generate_handler![
@@ -243,7 +279,8 @@ pub fn init<R: Runtime>() -> TauriPlugin<R> {
             resolve_folder,
             folder_size,
             copy_folder,
-            cancel_copy
+            cancel_copy,
+            find_servers
         ])
         .setup(|app, api| {
             #[cfg(target_os = "android")]

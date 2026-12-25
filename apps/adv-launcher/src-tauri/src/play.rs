@@ -191,8 +191,10 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
-    let needs_post_save =
-        save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
+    let network_game = crate::network::ended();
+    let needs_post_save = save_mode != crate::saves::MergeMode::Disabled
+        || revert_to_set_id.is_some()
+        || network_game.is_some();
     if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -213,6 +215,11 @@ pub(crate) fn finished(
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
             }
+            if let Some(game) = &network_game
+                && let Err(error) = crate::network::clear_after_play(&app, game)
+            {
+                log::warn!("network: {error}");
+            }
             // Hold the Activity lease across local save settlement, temporary-set
             // revert, active-head capture, and durable Outbox enqueue so neither a
             // rapid relaunch nor an abrupt app quit can race or drop pending uploads.
@@ -223,6 +230,12 @@ pub(crate) fn finished(
             } else {
                 None
             };
+            if let Some(copy) = &network_game
+                && save_mode != crate::saves::MergeMode::Disabled
+            {
+                let quitting = exit_code.is_some();
+                crate::network::saves::after_play(&app, copy, &save_id, lease.take(), quitting);
+            }
             drop(lease.take());
             if save_mode != crate::saves::MergeMode::Disabled {
                 if exit_code.is_some() {
@@ -265,11 +278,25 @@ pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
     }
 }
 
+/// The Windows a game sees, as the advanced settings store it.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct System {
+    region: Option<adv_report::Region>,
+    time_zone: Option<String>,
+    windows: Option<adv_report::Windows>,
+    date_offset_days: i32,
+    variables: Vec<(String, String)>,
+    sound_bank: Option<PathBuf>,
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playback {
     #[serde(default)]
     tuning: adv_report::Tuning,
+    #[serde(default)]
+    system: System,
     scale: String,
     #[serde(default)]
     custom_aspect: Option<u16>,
@@ -364,6 +391,14 @@ impl Playback {
                 _ => candidate.to_path_buf(),
             }
         });
+        // Before the check below: this brings back a program that is missing.
+        #[cfg(not(windows))]
+        let network = {
+            let (app, exe, discs) = (app.clone(), exe.clone(), self.discs.clone());
+            tauri::async_runtime::spawn_blocking(move || crate::network::attach(&app, &exe, &discs))
+                .await
+                .map_err(|e| e.to_string())??
+        };
         match std::fs::metadata(program.as_deref().unwrap_or(&exe)) {
             _ if setup.is_some() => {}
             Ok(meta) if meta.is_file() => {}
@@ -377,6 +412,10 @@ impl Playback {
             }
         }
         let mut options = self.options(exe, data_dir.clone(), codepage)?;
+        #[cfg(not(windows))]
+        {
+            options.network = network;
+        }
         options.main_arguments = main_arguments;
         options.program = program.map(|path| adv_shell::Program {
             image: adv_shell::ProgramImage::Host(path),
@@ -458,6 +497,15 @@ impl Playback {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
         options.apply_playback(self.tuning)?;
+        let system = self.system.clone();
+        options.apply_system(adv_shell::System {
+            region: system.region,
+            time_zone: system.time_zone,
+            windows: system.windows,
+            date_offset_days: system.date_offset_days,
+            variables: system.variables,
+            sound_bank: system.sound_bank,
+        })?;
         // Mount up to four discs simultaneously on D:–G:; any additional discs
         // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self

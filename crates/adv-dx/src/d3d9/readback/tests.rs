@@ -158,15 +158,46 @@ fn readback_transfers_only_damaged_rows_and_columns() {
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
 
+    // Rebuilding on the same background must erase the old footprint,
+    // include the new one, and leave the gap out of the transfer.
+    for (x, color, expected) in [
+        (0, 0xff0000ff, width * height),
+        (24, 0xff0000ff, 2 * 8 * 8),
+        (24, 0xffff0000, width * height),
+    ] {
+        let before = f.m.ext.get::<State>().frames.readback_bytes;
+        f.okay("IDirect3DDevice9::Clear", &[device, 0, 0, 1, color, 0, 0]);
+        let rect = f.packet([x, 8, x + 8, 16]);
+        f.okay(
+            "IDirect3DDevice9::ColorFill",
+            &[device, source, rect, 0xff00ff00],
+        );
+        let locked = readback(&mut f);
+        let row = locked.pBits + 8 * width * 4;
+        for col in 0..width {
+            let pixel = if (x..x + 8).contains(&col) {
+                0xff00ff00
+            } else {
+                color
+            };
+            assert_eq!(f.m.cpu.read_u32(row + col * 4).unwrap(), pixel);
+        }
+        assert_eq!(
+            f.m.ext.get::<State>().frames.readback_bytes - before,
+            u64::from(expected * 4)
+        );
+        f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
+    }
+    let bytes = f.m.ext.get::<State>().frames.readback_bytes;
     // Exposing writable CPU pixels invalidates the destination baseline.
     let locked = f.lock(destination, 0, 0);
-    f.m.cpu.write_u32(locked.pBits, 0xffff0000).unwrap();
+    f.m.cpu.write_u32(locked.pBits, 0xff0000ff).unwrap();
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
     let locked = readback(&mut f);
-    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff0000ff);
+    assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xffff0000);
     assert_eq!(
         f.m.ext.get::<State>().frames.readback_bytes,
-        bytes + transferred + u64::from(width * height * 4)
+        bytes + u64::from(width * height * 4)
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[destination]);
 }
@@ -795,8 +826,8 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     let bpp = 4usize;
     let pitch = w as usize * bpp;
     let full = Rect { x: 0, y: 0, w, h };
-    let shadow = vec![0u8; h as usize * pitch];
-    let mut current = shadow.clone();
+    let shadow = Shadow::from(vec![0u8; h as usize * pitch]);
+    let mut current = shadow.bytes.clone();
 
     // Identical buffers produce no upload rectangles.
     assert!(diff_dirty_rects(&current, &shadow, pitch, bpp, full).is_empty());
@@ -854,6 +885,153 @@ fn diff_dirty_rects_merges_sparse_tiles_and_coalesces_dense_changes() {
     );
 }
 
+// spec: GFX-REC-1
+#[test]
+fn fragmented_uploads_preserve_gaps_and_lock_edges_within_the_budget() {
+    let pitch = 1024 * 4;
+    let shadow = Shadow::from(vec![0u8; 512 * pitch]);
+    let mut current = shadow.bytes.clone();
+    let lock = Rect {
+        x: 3,
+        y: 5,
+        w: 1018,
+        h: 500,
+    };
+    let mut changes = Vec::new();
+    for y in (5..505).step_by(64) {
+        for x in [3, 132, 900] {
+            current[y * pitch + x * 4] = 1;
+            changes.push((x as u32, y as u32));
+        }
+    }
+    current[0] = 7;
+    let parts = diff_dirty_rects(&current, &shadow, pitch, 4, lock);
+    assert!(parts.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    assert!(parts.iter().all(|r| r.clipped(lock) == *r));
+    assert!(parts.iter().map(|r| r.w * r.h).sum::<u32>() < lock.w * lock.h / 2);
+    for (x, y) in changes {
+        assert!(
+            parts
+                .iter()
+                .any(|r| x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h)
+        );
+    }
+    assert_eq!(shadow.bytes[0], 0);
+}
+
+// spec: GFX-COPY-4
+#[test]
+fn partial_readonly_unlock_releases_an_oversized_patch() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let surface = f.surface(256, 32, 21, 0);
+    let pixels = vec![0xff12_3456u32; 256 * 32];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let rect = f.packet([64i32, 0, 256, 32]);
+    let locked = f.lock(surface, rect, 0x10);
+    f.m.cpu.write_u32(locked.pBits, 0).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let e = env(&mut f.m);
+    let shadow = resources::resource(&e, surface)
+        .unwrap()
+        .offscreen_shadow
+        .as_ref()
+        .unwrap();
+    assert!(shadow.tiles.iter().all(Option::is_none));
+    assert_eq!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+}
+
+// spec: GFX-COPY-4, GFX-REC-1
+#[test]
+fn independent_tile_updates_bound_mappings_and_preserve_every_pixel() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let count = MAX_OFFSCREEN_UPLOAD_RECTS * 2;
+    let width = count as u32 * OFFSCREEN_TILE_W;
+    let surface = f.surface(width, OFFSCREEN_TILE_H, 21, 0);
+    let mut pixels = vec![0u32; (width * OFFSCREEN_TILE_H) as usize];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    for col in 0..count {
+        let x = col as u32 * OFFSCREEN_TILE_W;
+        let rect = f.packet([x, 0, x + OFFSCREEN_TILE_W, OFFSCREEN_TILE_H]);
+        let part = f.lock(surface, rect, 0);
+        pixels[x as usize] = 0xff000000 | x;
+        f.m.cpu.write_u32(part.pBits, pixels[x as usize]).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    }
+    let e = env(&mut f.m);
+    let shadow = resources::resource(&e, surface)
+        .unwrap()
+        .offscreen_shadow
+        .as_ref()
+        .unwrap();
+    assert!(shadow.patches.len() <= MAX_OFFSCREEN_UPLOAD_RECTS);
+    let commands = f.m.ext.get::<State>().frames.recorded_commands;
+    let full = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(full.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    assert_eq!(f.m.ext.get::<State>().frames.recorded_commands, commands);
+    let image = f.image(surface);
+    assert_eq!(f.pixels(&image), bytemuck::cast_slice::<_, u8>(&pixels));
+}
+
+// spec: GFX-COPY-4, GFX-REC-1
+#[test]
+fn shared_upload_tiles_survive_partial_locks_and_replacement() {
+    let mut f = crate::d3d9::stretch::tests::Fixture::new();
+    let (w, h) = (193, 95);
+    let surface = f.surface(w, h, 21, 0);
+    let mut pixels = vec![0xff12_3456u32; (w * h) as usize];
+    let first = f.lock(surface, 0, 0);
+    f.m.cpu
+        .write(first.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    {
+        let env = env(&mut f.m);
+        let shadow = resources::resource(&env, surface)
+            .unwrap()
+            .offscreen_shadow
+            .as_ref()
+            .unwrap();
+        assert!(shadow.tiles.iter().all(Option::is_some) && !shadow.tiles.is_empty());
+        assert_ne!(shadow.bytes, bytemuck::cast_slice::<_, u8>(&pixels));
+    }
+
+    // Replace most of the first allocation, including the short bottom band.
+    let next = f.lock(surface, 0, 0);
+    pixels[w as usize * 32..].fill(0xff99_9988);
+    f.m.cpu
+        .write(next.pBits, bytemuck::cast_slice(&pixels))
+        .unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+
+    // The partial update straddles two row bands and the last column.
+    let rect = f.packet([191i32, 63, 193, 65]);
+    let part = f.lock(surface, rect, 0);
+    pixels[(63 * w + 191) as usize] = 0xff01_2376;
+    f.m.cpu.write_u32(part.pBits, 0xff01_2376).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let readonly = f.lock(surface, 0, 0x10);
+    f.m.cpu.write_u32(readonly.pBits, 0).unwrap();
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    let commands = f.m.ext.get::<State>().frames.recorded_commands;
+    let last = f.lock(surface, 0, 0);
+    assert_eq!(f.m.cpu.read_u32(last.pBits).unwrap(), pixels[0]);
+    f.okay("IDirect3DSurface9::UnlockRect", &[surface]);
+    assert_eq!(f.m.ext.get::<State>().frames.recorded_commands, commands);
+    let image = f.image(surface);
+    assert_eq!(f.pixels(&image), bytemuck::cast_slice::<_, u8>(&pixels));
+}
+
 #[test]
 fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
     let mut f = crate::d3d9::stretch::tests::Fixture::new();
@@ -888,9 +1066,9 @@ fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
         after_initial_readback
     );
     assert_eq!(f.m.cpu.read_u32(locked.pBits).unwrap(), 0xff102030);
-    // Modify a single pixel in tile (0, 0) and verify partial upload updates GPU.
+    // A nonzero source offset and full pitch must survive a partial upload.
     f.m.cpu
-        .write_u32(locked.pBits + (5 * w + 7) * 4, 0xffaabbcc)
+        .write_u32(locked.pBits + (45 * w + 103) * 4, 0xffaabbcc)
         .unwrap();
     let cmds_before_partial = f.m.ext.get::<State>().frames.recorded_commands;
     f.okay("IDirect3DSurface9::UnlockRect", &[offscreen]);
@@ -910,11 +1088,11 @@ fn default_offscreen_skips_readback_and_diffs_tiles_until_gpu_write() {
     );
     let check = f.lock(sysmem, 0, 0x10);
     assert_eq!(
-        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
+        f.m.cpu.read_u32(check.pBits + (45 * w + 103) * 4).unwrap(),
         0xffaabbcc
     );
     assert_eq!(
-        f.m.cpu.read_u32(check.pBits + (40 * w + 90) * 4).unwrap(),
+        f.m.cpu.read_u32(check.pBits + (5 * w + 7) * 4).unwrap(),
         0xff102030
     );
     f.okay("IDirect3DSurface9::UnlockRect", &[sysmem]);

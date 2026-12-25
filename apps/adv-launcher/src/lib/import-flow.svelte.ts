@@ -17,7 +17,8 @@ import { library } from "./library.svelte";
 import type { Candidate } from "./metadata";
 import { enrichAllowed, linkWork } from "./metadata-link";
 import { nav } from "./nav.svelte";
-import { copyExternalFolder, storageSize, takeCopyableUri, type FolderPickOptions } from "./storage";
+import { network } from "./network.svelte";
+import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
 
 // UI state of the three adding flows, shared by the desktop and phone pages.
 // Construct each class during component initialisation: they own effects.
@@ -286,6 +287,9 @@ export class ImportPick {
   adding = $state(false);
   /** Library id once added. */
   addedId = $state<string | null>(null);
+  /** A new network copy that no library entry uses yet. */
+  #unused: string | null = null;
+  #left = false;
 
   readonly exes = $derived<ExeRow[]>(
     (this.inspection?.exes ?? []).map((e) => ({
@@ -307,8 +311,17 @@ export class ImportPick {
   readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.addedId && !this.adding);
 
   constructor() {
-    $effect(() => () => this.#picker.abort());
+    $effect(() => () => {
+      this.#picker.abort();
+      this.#left = true;
+      if (!this.adding) this.#discard();
+    });
     void this.pick();
+  }
+
+  #discard(): void {
+    if (this.#unused) void network.discard(this.#unused);
+    this.#unused = null;
   }
 
   /** Opens the folder picker; cancelling it the first time leaves the screen. */
@@ -320,7 +333,8 @@ export class ImportPick {
     const first = this.inspection === null;
     this.phase = "picking";
     try {
-      const folder = await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
+      const fromNetwork = takeNetworkFolder();
+      const folder = fromNetwork ?? await pickFolder(copyOptions(controller.signal, (status) => (this.copyStatus = status)));
       const copyable = takeCopyableUri();
       if (controller.signal.aborted) return;
       this.copyStatus = "";
@@ -329,6 +343,8 @@ export class ImportPick {
         else this.phase = "ready";
         return;
       }
+      this.#discard();
+      this.#unused = fromNetwork;
       this.phase = "reading";
       const inspection = inTauri ? await libraryInspect(folder) : fakeInspection();
       if (!inspection) throw new Error(t("读不到这个文件夹"));
@@ -460,7 +476,10 @@ export class ImportPick {
       }
       if (inTauri) {
         const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
-        if (added) this.addedId = library.put(added).id;
+        if (added) {
+          this.addedId = library.put(added).id;
+          this.#unused = null;
+        }
         // The game stays added if its metadata cannot be fetched.
         if (added && work) {
           try {
@@ -490,6 +509,7 @@ export class ImportPick {
       this.phase = "error";
     } finally {
       this.adding = false;
+      if (this.#left) this.#discard();
     }
   }
 }

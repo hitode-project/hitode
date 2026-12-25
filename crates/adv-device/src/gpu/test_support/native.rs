@@ -117,6 +117,8 @@ pub fn request(fallback: bool) -> Result<Gpu, Error> {
     let (device, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
         software: fallback,
         validation: !cfg!(target_os = "android"),
+        // Damage counts must not depend on the tile size of the test device.
+        render_area_granularity: Some((1, 1)),
         ..Default::default()
     })
     .map_err(super::record::gpu_error)?;

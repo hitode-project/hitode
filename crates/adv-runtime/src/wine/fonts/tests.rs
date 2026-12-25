@@ -113,6 +113,67 @@ fn invoke(machine: &mut Machine<JitCpu>, data: u32, name: &str, args: &[u32]) ->
     }
 }
 
+// spec: NAT-BODY-1 NAT-BODY-16
+#[test]
+fn nonclient_sizes_rise_to_their_floors_and_fonts() {
+    let (mut machine, data, _) = fixture();
+    // The fixture's font is as high as it is asked to be, without leading.
+    let font = |height: i32, width: i32| {
+        let mut logical = [0; 92];
+        logical[..4].copy_from_slice(&(-height).to_le_bytes());
+        logical[4..8].copy_from_slice(&width.to_le_bytes());
+        logical[28..38].copy_from_slice(&[65, 0, 114, 0, 105, 0, 97, 0, 108, 0]);
+        logical
+    };
+    let mut run = |at: u32, size: u32, caption_width: i32| {
+        let env = &mut Env {
+            context: machine.sys.current,
+            cpu: &mut machine.cpu,
+            sys: &mut machine.sys,
+            ext: &mut machine.ext,
+            thunk: 0,
+        };
+        env.cpu.write(data, &[0xa5; 512]).unwrap();
+        for at in [4, 8, 12, 16, 20, 120, 220] {
+            env.cpu.write_u32(data + at, size).unwrap();
+        }
+        for (at, font) in [
+            (24, font(24, caption_width)),
+            (124, font(12, 0)),
+            (224, font(30, 0)),
+        ] {
+            env.cpu.write(data + at, &font).unwrap();
+        }
+        env.cpu.set_reg(Reg::Eax, at);
+        let outcome = driver::nonclient_metrics(env);
+        // The widths beside the heights stay as they were.
+        assert_eq!(env.cpu.read_u32(data + 116).unwrap(), 0xa5a5_a5a5);
+        assert_eq!(env.cpu.read_u32(data + 216).unwrap(), 0xa5a5_a5a5);
+        let sizes = [4, 8, 12, 16, 20, 120, 220].map(|at| env.cpu.read_u32(data + at).unwrap());
+        (matches!(outcome, Outcome::Return(_)), sizes)
+    };
+    assert_eq!(run(data, 0, 0), (true, [1, 8, 8, 8, 26, 14, 32]));
+    assert_eq!(run(data, 500, 0), (true, [500; 7]));
+    // A caption font that cannot be measured keeps the menu font's height.
+    assert_eq!(run(data, 0, 16385), (true, [1, 8, 8, 8, 32, 14, 32]));
+    // No page lies at 16, so the program gets the fault.
+    assert!(!run(16, 0, 0).0);
+}
+
+// spec: WIN32-GDI-10
+#[test]
+fn ansi_text_metrics_preserves_trailing_padding() {
+    let (mut machine, data, dc) = fixture();
+    machine.cpu.write(data, &[0xcd; 56]).unwrap();
+    assert_eq!(
+        invoke(&mut machine, data, "GetTextMetricsA", &[dc, data]),
+        1
+    );
+    let mut tail = [0; 4];
+    machine.cpu.read(data + 52, &mut tail).unwrap();
+    assert_eq!(tail, [0, 0xcd, 0xcd, 0xcd]);
+}
+
 // spec: WIN32-GDI-12
 #[test]
 fn empty_glyph_reports_a_black_box_without_a_bitmap() {

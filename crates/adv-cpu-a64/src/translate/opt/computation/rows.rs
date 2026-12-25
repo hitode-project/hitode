@@ -3,7 +3,7 @@
 //! first denied page when a profitable prefix remains. An observed optional
 //! tail is guarded separately from the strip that pays for the proof.
 
-use super::{Access, Check, Effect, Expr, ExprId, Graph, Proof, Var, observe_expr};
+use super::{Access, Check, Effect, Expr, ExprId, Graph, Limit, Proof, Var, observe_expr};
 use crate::asm::{Asm, Label};
 use crate::encode::{
     Cond, Extend, Index, Reg,
@@ -133,7 +133,11 @@ impl Domain {
                 bytes,
                 ..
             } = effect;
-            if !limits.is_empty() || addr.terms.len() > 2 || *bytes == 0 {
+            // The row entry checks a conditional access as if every row made it.
+            if limits.iter().any(|l| matches!(l, Limit::Trim(_)))
+                || addr.terms.len() > 2
+                || *bytes == 0
+            {
                 return None;
             }
             let tracked = if addr.terms.is_empty() {
@@ -618,9 +622,13 @@ fn mark_expression(exprs: &[Expr], used: &mut [bool], id: ExprId) {
             mark_expression(exprs, used, a);
             mark_expression(exprs, used, b);
         }
-        Expr::Neg(a) | Expr::Word(a) | Expr::SignTrip(a, _) | Expr::Shr(a, _) | Expr::And(a, _) => {
-            mark_expression(exprs, used, a)
-        }
+        Expr::Neg(a)
+        | Expr::Word(a)
+        | Expr::SignTrip(a, _)
+        | Expr::Shr(a, _)
+        | Expr::And(a, _)
+        | Expr::Half(a, _)
+        | Expr::Saturated(a) => mark_expression(exprs, used, a),
         Expr::Constant(_) | Expr::Register(_) => {}
     }
 }
@@ -816,7 +824,9 @@ impl RangeEmitter<'_> {
                     mul(W, dst, A, B)
                 });
             }
-            Expr::Shr(..) | Expr::And(..) => unreachable!("row proofs bound shifts and masks"),
+            Expr::Shr(..) | Expr::And(..) | Expr::Half(..) | Expr::Saturated(..) => {
+                unreachable!("row proofs bound shifts and masks")
+            }
             Expr::SignTrip(first, shift) => {
                 self.expression(first, TEMP);
                 self.asm.emit_all(&[

@@ -32,7 +32,6 @@ struct LogFont {
 pub(super) struct Fonts {
     pub text: Text,
     codec: adv_os::nls::Codec,
-    locale: u32,
     resources: std::collections::BTreeMap<(String, u32), resource::Reference>,
     memory: std::collections::BTreeMap<u32, text::FontResourceId>,
     next_memory: u32,
@@ -68,6 +67,7 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         _ => 1252,
     };
     let mut text = text;
+    text.set_language(enumeration::language(locale));
     text.set_ansi_encoding(match acp {
         932 => Encoding::Japanese,
         936 => Encoding::SimplifiedChinese,
@@ -80,7 +80,6 @@ pub(super) fn install<B: adv_cpu::backend::Backend>(
         text,
         apis,
         codec: adv_os::nls::Codec::new(acp),
-        locale,
         resources: Default::default(),
         memory: Default::default(),
         next_memory: 0,
@@ -189,6 +188,10 @@ fn request_for_handle(env: &Env<'_>, font: u32) -> FontRequest {
     env.cpu
         .read(pointer + layout::font::logfont, &mut raw)
         .unwrap();
+    request_for_logfont(env, raw)
+}
+/// The request a LOGFONTW makes, whether or not a font object holds it.
+fn request_for_logfont(env: &Env<'_>, raw: [u8; 92]) -> FontRequest {
     if let Some(fonts) = env.ext.try_get::<Fonts>() {
         let mut cache = fonts.logfont_cache.borrow_mut();
         if let Some(pos) = cache.iter().position(|(cached, _)| *cached == raw) {
@@ -310,6 +313,8 @@ fn ansi_character(env: &Env<'_>, font: &FontRequest, character: u32) -> Characte
 
 #[win32(gdi32, name = "GetTextMetricsA", level = implement)]
 fn metrics_a(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> Outcome {
+    // Write through tmCharSet and preserve the caller's trailing padding.
+    const FIELD_BYTES: usize = 53;
     if reject_dc(env, dc.0) {
         return Outcome::Return(0);
     }
@@ -319,13 +324,13 @@ fn metrics_a(env: &mut Env<'_>, dc: Handle, output: GuestPtr<u8>) -> Outcome {
             if adv_abi::guest::check_range(
                 env.cpu,
                 output.addr(),
-                56,
+                FIELD_BYTES as u32,
                 adv_cpu::backend::Prot::WRITE,
             )
             .is_ok()
                 && env
                     .cpu
-                    .write(output.addr(), &pack_metrics(&metrics))
+                    .write(output.addr(), &pack_metrics(&metrics)[..FIELD_BYTES])
                     .is_ok() =>
         {
             Outcome::Return(1)

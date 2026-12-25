@@ -129,6 +129,7 @@ Descriptors that remain ready MUST remain observable on later steps.
 ### WINE-SYS-3 Section views
 
 **Rule**: A read-only or read-write view of a data section MUST share the file's pages with every other mapping, the server's included. A view MUST start at the requested offset, which MUST be a multiple of 64 KiB.
+Writable shared PE sections MUST retain shared backing across image views and report read-write protection with their original execute permission.
 A view of an image without dynamic relocation MUST preserve the file's preferred base and unrelocated contents for the loader.
 A further view of an image at its server-assigned dynamic base MUST retain that base in its headers and fixups.
 An image that other memory displaces from that base MUST be relocated to its view's address before its code is bound.
@@ -203,19 +204,14 @@ A name whose directory exists as written MUST resolve by looking up its last com
 **Rule**: Attribute queries by name MUST repeat their last result until invalidated, which opening and closing alone MUST NOT do. Name mutations, flushes, mappings and information changes MUST end the revision, while regular file writes MUST invalidate matching file identities. Unrelated cached probes MAY survive a regular file write, and a probe overtaken by any invalidation MUST NOT be kept.
 **Verification**: Test
 
-Caches hold at most 16384 names per process. File-identity invalidations apply
-across the process family. Host changes made outside the process family may stay
-unseen until the revision ends.
+Caches hold at most 16384 names per process. File-identity invalidations apply across the process family. Host changes made outside the process family may stay unseen until the revision ends.
 
 ### WINE-SYS-15 Directory listings for absent names
 
 **Rule**: Path lookups MUST remember known directories, and list a directory once after 32 absent-name lookups. An ASCII name without `~` that matches no listed name MUST then resolve as missing without a host lookup. Server name changes, NT mutations of a directory and links the runtime changes in the prefix MUST end what is remembered.
 **Verification**: Test
 
-Listed names include every name the host may fold to an ASCII one. Directories
-over 65536 names, or unreadable ones, keep host lookups. File writes and
-metadata changes leave listings intact. Lookups remember a drive by its link, so
-relinking the game drive for the next session ends them.
+Listed names include every name the host may fold to an ASCII one. Directories over 65536 names, or unreadable ones, keep host lookups. File writes and metadata changes leave listings intact. Lookups remember a drive by its link, so relinking the game drive for the next session ends them.
 
 ### WINE-SYS-16 Heap blocks shrink in place
 
@@ -230,6 +226,11 @@ relinking the game drive for the next session ends them.
 **Verification**: Test
 
 > Note: Localization launchers write a module name into the game process without its terminator and load it with `LdrLoadDll`.
+
+### WINE-SYS-18 Static imports in double-byte code pages
+
+**Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
+**Verification**: Test
 
 ### NT-SOCK-1 Wine socket I/O
 
@@ -307,7 +308,7 @@ The token integrity query returns Wine's fixed high mandatory label.
 
 ### NT-PROC-2 Process and thread operations
 
-**Rule**: Process enumeration, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
+**Rule**: Process enumeration, session queries, suspension, thread alerts, continuation, and APC calls MUST follow Wine's behavior within `WINE-SYS-4`. Suspension MUST update machine contexts. An ended thread's stack MUST leave the process's allocations, so that later allocations of its range succeed.
 **Verification**: Test
 
 When importing extended x86 context registers, reserved x87 control-word bits
@@ -405,7 +406,7 @@ The host owns text services under WINE-UNIX-6.
 Native text drawing MUST accumulate clipped damage into the DIB driver's tracked bounds.
 **Verification**: Test
 
-Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows.
+Native font initialization fills win32u's ANSI, OEM and UTF-8 code page tables from the PEB, as Wine's does. It also updates `FontAssoc\Associated Charset` for the ANSI code page so DC font code pages match Windows. The host raises caption and menu heights to what their fonts need, from the metrics it keeps. Wine creates and measures three fonts for each query of one.
 
 ### WINE-UNIX-7 DirectWrite glyph bitmaps
 
@@ -571,7 +572,7 @@ Exclusive-mode DirectDraw frames retain non-shared base ownership and display mo
 ### WINE-IN-1 Presented window coordinates
 
 **Rule**: A host point on a plane's layer MUST reach that plane's window at the pixel shown, even when the base window is disabled. A press MUST keep its window until release. Other host points MUST reach the enabled base window, and scripted points the window under them, through the last presented content's origin (WINE-GFX-10).
-Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
+Direct3D 9 MUST map points from the presented buffer to the drawing area of the guest window. Direct3D 9 MUST place the fullscreen window's content at the monitor origin with the back buffer's size. Each entry into exclusive fullscreen MUST undo the first size the guest then gives the window, once its thread handles messages; later sizes MUST stay. Frames, points and planes MUST cover the whole screen at either size. A windowed reset MUST restore the previous window rectangle if the guest has left the fullscreen rectangle in place.
 **Verification**: Test
 
 Every presenter's frames carry only that content, while the host shows caption, frame and menu bar natively.
@@ -689,7 +690,7 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 ### WINE-AUD-6 MIDI synthesis
 
-**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM, and while a device plays, a stalled execution thread MUST NOT cut synthesized notes short.
+**Rule**: MIDI notes and controllers MUST produce PCM through the shared mixer with a bundled General MIDI bank, or the player's SoundFont when it loads. Wine MUST retain stream timing, pause/resume and MCI sequencing. Closing MIDI output MUST remove its queued PCM, and while a device plays, a stalled execution thread MUST NOT cut synthesized notes short.
 midiStream MUST hand sounding events to the synthesizer up to a lead before they are due. Pause, stop and tempo changes MUST take back those still ahead of their due time.
 **Verification**: Test
 
@@ -774,13 +775,13 @@ of the application's resident optimization and computation policy.
 ### WINE-SES-4 Fixed identity
 
 **Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` MUST fail.
-Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU.
+Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU. A Windows version, date offset or variable the player sets MUST reach every process of the session. It MUST NOT outlast the session.
 **Verification**: Test
 
 ### WINE-SES-5 Regional environment and text
 
 **Rule**: Session locales MUST follow the ANSI code page: ja-JP for 932, zh-CN for 936, zh-TW for 950, with matching regional state. Text MUST use portable matching and regional replacements without overriding installed families. Font discovery MUST be shared across sessions and scan each host directory once per process.
-A session MUST read its installed font files at start, and MUST read a changed file again. DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
+A region with its interface language, or a time zone, that the player chooses MUST replace the followed one without changing the ANSI code page. A session MUST read its installed font files at start, and MUST read a changed file again. DirectWrite MUST see the session's font files and family replacements in its system collection. Those registrations MUST be restored when the session ends.
 
 Installed font files come in this priority order:
 
@@ -789,7 +790,7 @@ Installed font files come in this priority order:
 - the files in `C:\windows\Fonts`, and those the machine and user `Fonts` registry keys name, where the session's mounts keep them
 **Verification**: Test
 
-- Time zones and `KUSER_SHARED_DATA` bias follow the session locale (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
+- Unless chosen, time zones and `KUSER_SHARED_DATA` bias follow the region (`Tokyo Standard Time`, `China Standard Time`, `Taipei Standard Time`).
 - NLS language, locale, code page, `TimeZoneInformation`, geographic identity, and keyboard layout match the active session and its children across reused prefixes.
 
 ### WINE-SES-6 Installed system subdirectories
@@ -891,7 +892,7 @@ Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed RGB 
 
 ### WINE-MEDIA-10 Wine video geometry
 
-**Rule**: Native video layers MUST use the driver's Wine HWND geometry and inherited visibility. Presented pixels MUST occupy the owner's position within the presented canvas.
+**Rule**: Native video layers MUST use the driver's Wine HWND geometry and inherited visibility. Presented pixels MUST occupy the owner's position within the presented canvas. When video supplies the first frame, the canvas is the drawing area of the owner's top-level window.
 **Verification**: Test
 
 ### WINE-MEDIA-11 Host playback service

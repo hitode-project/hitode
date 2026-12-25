@@ -3,6 +3,7 @@
 
 pub(crate) mod information;
 mod io;
+pub mod network;
 mod probes;
 mod recent;
 mod socket;
@@ -73,6 +74,9 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     if volume::mounts(env).info(fd.fd).is_some() {
         return Outcome::Return(volume::WRITE_PROTECTED);
+    }
+    if let Some(outcome) = network::guest::before_change(env, fd.fd, args, write) {
+        return outcome;
     }
     let result = (|| {
         let asynchronous = fd.options & FILE_SYNCHRONOUS_IO == 0;
@@ -408,8 +412,18 @@ impl Open {
             probes::invalidate_all();
         }
         let host_bytes = host.as_os_str().as_bytes();
+        let mounts = volume::mounts(env);
+        let cut = matches!(self.disposition, 0 | 4 | 5);
+        let network = if cut || self.options & 0x1000 != 0 {
+            network::guest::before_replace(&mounts, &host)?
+        } else {
+            None
+        };
         let (reply, _) = server::request(env, &mut request, &[&objattr, host_bytes], &mut [])?;
         status::check(reply.header.error)?;
+        if cut && let Some(file) = network {
+            network::guest::cut(&mounts, &file)?;
+        }
         write_u32(env, self.handle, reply.handle)?;
         let information = match self.disposition {
             _ if created => FILE_CREATED,
@@ -929,6 +943,7 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if volume::mounts(env).read_only(&host) {
             return Err(volume::WRITE_PROTECTED.into());
         }
+        network::guest::before_replace(&volume::mounts(env), &host)?;
         let mut request = CreateFileRequest {
             access: 0xc001_0000, // GENERIC_READ | GENERIC_WRITE | DELETE
             sharing: 7,

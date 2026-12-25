@@ -2,6 +2,8 @@
   import { unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
+  import NetworkGame from "../components/NetworkGame.svelte";
+  import NetworkLimit from "../components/NetworkLimit.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { storageSize } from "../lib/storage";
@@ -10,6 +12,7 @@
   import { androidStorage } from "../lib/android-access.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import {
     gameStorage,
     type GameCopy,
@@ -40,7 +43,9 @@
     : game?.offline === "disk" ? "所在磁盘未连接"
     : game?.offline ? location?.kind === "copy" ? "文件已移除" : "找不到文件夹"
     : location?.kind === "copy" ? "Hitode 内部副本" : location?.kind === "documents" ? "Hitode 文件夹" : "外部文件夹");
-  const gameFolder = $derived(game?.offline ? null : location?.copy);
+  // The listed copy follows downloads and freed space.
+  const gameFolder = $derived(game?.offline ? null
+    : gameStorage.folders.find((folder) => folder.id === location?.copy?.id) ?? location?.copy);
   const linkedFolders = $derived(gameStorage.folders.filter((folder) => gameStorage.linked(folder).length > 0));
   const linkedFiles = $derived(gameStorage.files.filter((file) => gameStorage.linkedFile(file).length > 0));
   const attachedFiles = $derived(game ? gameStorage.filesForGame(game.id) : []);
@@ -51,7 +56,7 @@
       ? linked.map((item) => item.title).join("、")
       : folder.name;
   const displayFile = (file: ImportedFile) => preview ? file.path : `Hitode/files/${file.id}/${file.name}`;
-  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : t("文件");
+  const fileKindLabel = (file: ImportedFile) => file.kind === "disc" ? t("光盘镜像") : file.kind === "font" ? t("字体") : file.kind === "sound_bank" ? t("MIDI 音色库") : t("文件");
 
   $effect(() => {
     const id = gameId;
@@ -99,7 +104,7 @@
     try {
       await work();
     } catch (error) {
-      problem = String(error);
+      problem = networkError(error);
     } finally {
       busy = false;
     }
@@ -219,6 +224,7 @@
       {:else if location}
         {#if gameFolder}<p class="sub">{storageSize(gameFolder.bytes)} · {t("关联 {0} 个游戏", gameStorage.linked(gameFolder).length)}</p>{/if}
         {@render actions(location.displayPath, gameFolder, location.canReveal)}
+        {#if gameFolder}<NetworkGame id={gameFolder.id} gameId={game.id} onchange={() => void gameStorage.refresh()} />{/if}
       {/if}
     </section>
     {#if attachedFiles.length || location}
@@ -261,6 +267,7 @@
     {/if}
   {:else if !gameId && !loading}
     <div class="summary"><strong>{storageSize(gameStorage.total)}</strong><span>{t("Hitode 游戏存储")}</span></div>
+    <NetworkLimit onchange={() => void gameStorage.refresh()} />
 
     {#if gameStorage.orphanBytes > 0}
       <section class="orphans">
@@ -378,6 +385,7 @@
     {@const folder = active}
     {@const linked = gameStorage.linked(folder)}
     <p>{t("此文件夹里的存档和补丁也会一起删除。")}</p>
+    {#if linked.some((item) => network.savesOf(item.id)?.trouble)}<p class="destructive">{t("有存档尚未同步到服务器。")}</p>{/if}
     {#if linked.length}<p>{t("这些游戏会保留在库中：{0}", linked.map((item) => item.title).join("、"))}</p>{/if}
     <div class="actions"><button class="secondary" disabled={busy} onclick={() => dialog.close()}>{t("取消")}</button><button class="primary destructive-button" disabled={busy} onclick={() => deleteCopy(folder)}>{t("删除本地副本")}</button></div>
   {:else if operation === "delete-file" && activeFile}

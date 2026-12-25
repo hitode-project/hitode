@@ -13,6 +13,53 @@ mod forward;
 pub(crate) mod sampling;
 mod schedule;
 
+/// A single input stays inline. Longer lists can be retained by several
+/// commands and by previous-frame preparations without copying the elements.
+#[derive(Clone, Default)]
+pub(super) enum Inputs<T> {
+    #[default]
+    Empty,
+    One(T),
+    Many(Arc<[T]>),
+}
+
+impl<T> std::ops::Deref for Inputs<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(items) => items,
+        }
+    }
+}
+
+impl<T> FromIterator<T> for Inputs<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(items: I) -> Self {
+        let mut items = items.into_iter();
+        match items.size_hint() {
+            (_, Some(0)) => Self::Empty,
+            (_, Some(1)) => items.next().map_or(Self::Empty, Self::One),
+            _ => Self::Many(items.collect()),
+        }
+    }
+}
+
+type Demand = (Content, Option<sampling::Mapping>);
+
+/// The ordered, whole-subresource reads shared by draws between writes
+/// to any of their sources. Producer indices and prefixes are frame-local.
+pub(super) struct ReadSet {
+    pub keys: Arc<[Content]>,
+    pub versions: Inputs<Option<u128>>,
+    pub digest: u128,
+    demands: Inputs<Demand>,
+    samples: Inputs<Sample>,
+    producers: Inputs<Option<usize>>,
+    prefixes: Inputs<Option<Prefix>>,
+}
+
 pub(crate) struct Input<'a> {
     pub kind: Kind,
     pub view: Rect,
@@ -85,7 +132,7 @@ fn rect_contains(outer: Rect, inner: Rect) -> bool {
 #[derive(Clone, Default)]
 struct Samples {
     base: u128,
-    reads: SmallVec<[Sample; 1]>,
+    reads: Inputs<Sample>,
 }
 #[derive(Clone)]
 struct Sample {
@@ -114,7 +161,7 @@ struct Generation {
 
 struct Observed {
     samples: Samples,
-    prefixes: SmallVec<[Option<Prefix>; 2]>,
+    prefixes: Inputs<Option<Prefix>>,
 }
 
 /// One generation of a content: its writes from a proven overwrite (or the
@@ -129,6 +176,8 @@ struct Sequence {
     cursor: usize,
     matches: Vec<Option<Match>>,
     different: bool,
+    /// First entry after an unmatched full write in an independent generation.
+    whole_after: Option<usize>,
     full: Rect,
     view: Rect,
     shape: u128,
@@ -200,6 +249,7 @@ impl Sequence {
         self.cursor = 0;
         self.matches.clear();
         self.different = false;
+        self.whole_after = None;
         self.full = Rect::default();
         self.view = Rect::default();
         self.shape = 0;
@@ -290,7 +340,7 @@ impl History {
         key: u128,
         bounds: Rect,
         samples: Samples,
-        prefixes: SmallVec<[Option<Prefix>; 2]>,
+        prefixes: Inputs<Option<Prefix>>,
         region_overwrite: bool,
     ) {
         let previous = self
@@ -301,13 +351,27 @@ impl History {
             .map_or(&*EMPTY, |m| &self.previous[m]);
         let s = self.next.last_mut().unwrap();
         let candidate = |key, entries: &[(u128, usize)]| {
+            // Matching later entries cannot shrink a whole difference.
+            if s.whole_after.is_some() {
+                return None;
+            }
             let first = entries.partition_point(|&v| v < (key, s.cursor));
             entries[first..]
                 .iter()
                 .take_while(|&&(k, _)| k == key)
                 .find_map(|&(_, n)| (previous.entries[n].1 == bounds).then_some(n))
         };
-        let exact = if previous.entries.get(s.cursor) == Some(&(key, bounds)) {
+        // A whole readback may have omitted placement for the tail. The
+        // identical command (including source versions) can refine that
+        // conservative bound without changing a pixel on a static frame.
+        let exact = if previous.entries.get(s.cursor).is_some_and(|&(k, r)| {
+            k == key
+                && (r == bounds
+                    || (!region_overwrite
+                        && s.independent
+                        && r == s.full
+                        && previous.whole_after.is_some_and(|n| s.cursor >= n)))
+        }) {
             Some(s.cursor)
         } else {
             candidate(key, &previous.index)
@@ -329,6 +393,8 @@ impl History {
         s.different |= exact != Some(s.cursor);
         if let Some(matched) = matched {
             s.cursor = matched.index + 1;
+        } else if s.independent && bounds == s.full {
+            s.whole_after.get_or_insert(s.entries.len() + 1);
         }
         s.matches.push(matched);
         if !samples.reads.is_empty() {
@@ -389,6 +455,13 @@ impl History {
         let redraw = match self.stale.get_mut(&next.slot) {
             Some(existing) => std::mem::replace(existing, empty),
             None => {
+                // A producer that allocates for every write would leave an
+                // entry each. Dropping one only makes its slot redraw whole.
+                if self.stale.len() >= ALLOCATIONS {
+                    for (_, region) in self.stale.drain() {
+                        recycle_region(pool, region);
+                    }
+                }
                 self.stale.insert(next.slot, empty);
                 take_region(pool, size, true)
             }
@@ -409,13 +482,17 @@ impl History {
             && self.stale.get(&next.slot).is_some_and(Region::is_empty)
     }
 }
+/// Allocations of one content whose stale cells are tracked, above the few
+/// that swap images rotate through.
+const ALLOCATIONS: usize = 8;
 type Write = (Content, u128, Rect, Rect, u128, bool);
+pub(super) type Selection = HashMap<usize, SmallVec<[Content; 1]>>;
 #[derive(Clone)]
 pub(crate) struct Record {
     writes: SmallVec<[Write; 1]>,
     /// What the write's pixels read from each source: a proven mapping, or
     /// the whole source.
-    demands: SmallVec<[(Content, Option<sampling::Mapping>); 1]>,
+    demands: Inputs<Demand>,
     bounds: Rect,
     view: Rect,
     upload: bool,
@@ -452,6 +529,8 @@ impl Work {
 #[derive(Default)]
 pub(crate) struct Analysis {
     histories: HashMap<Content, History>,
+    read_sets: HashMap<Arc<[Content]>, Arc<ReadSet>>,
+    shared_sources: HashSet<Content>,
     /// This frame's writes in record order.
     nodes: Vec<schedule::Node>,
     /// The write that produced each content's current version this frame.
@@ -523,7 +602,7 @@ impl Analysis {
                                             )
                                         })
                                         .collect();
-                                    (o.samples.base, reads, o.prefixes.clone())
+                                    (o.samples.base, reads, o.prefixes.to_vec())
                                 })
                             })
                             .collect();
@@ -544,25 +623,82 @@ impl Analysis {
             .get(content)
             .is_some_and(|h| !h.next.is_empty() || h.settled_changed.is_some())
     }
-    pub fn record(
+    fn prefix(&self, source: &Content) -> Option<Prefix> {
+        let s = self.histories.get(source)?.current()?;
+        Some(Prefix {
+            forward: s.forward,
+            len: s.entries.len(),
+        })
+    }
+
+    pub(super) fn read_set(&mut self, p: &Input<'_>, contents: &Contents) -> Option<Arc<ReadSet>> {
+        if p.reads.len() < 2 || !p.samples.is_empty() || p.kind != Kind::Draw {
+            return None;
+        }
+        if let Some(set) = self.read_sets.get(p.reads) {
+            return Some(set.clone());
+        }
+        // Attachment reads have per-draw identity mappings.
+        if p.reads.iter().any(|k| k.2 != 0) {
+            return None;
+        }
+        let keys: Arc<[Content]> = p.reads.into();
+        let versions: Inputs<_> = keys.iter().map(|k| contents.get(k).copied()).collect();
+        let set = Arc::new(ReadSet {
+            digest: hash((&*keys, &*versions)),
+            demands: keys.iter().map(|&k| (k, None)).collect(),
+            samples: keys
+                .iter()
+                .zip(versions.iter())
+                .map(|(&source, &version)| Sample {
+                    source,
+                    version: version.unwrap_or(0),
+                    mappings: Vec::new(),
+                })
+                .collect(),
+            producers: keys
+                .iter()
+                .map(|k| self.last_writer.get(k).copied())
+                .collect(),
+            prefixes: keys.iter().map(|k| self.prefix(k)).collect(),
+            versions,
+            keys: keys.clone(),
+        });
+        self.shared_sources.extend(keys.iter().copied());
+        self.read_sets.insert(keys, set.clone());
+        Some(set)
+    }
+
+    fn clear_reads(&mut self) {
+        self.read_sets.clear();
+        self.shared_sources.clear();
+    }
+
+    pub(super) fn record(
         &mut self,
         p: &Input<'_>,
         [command, attachment]: [u128; 2],
         contents: &Contents,
         read_versions: &[Option<u128>],
+        set: Option<&ReadSet>,
         retain: bool,
     ) -> Option<(Arc<Saved>, Keys)> {
-        let mut demands = SmallVec::new();
-        for &k in p.reads {
-            let mut proven = p.samples.iter().filter(|r| r.source == k).peekable();
-            if proven.peek().is_none() {
-                let attachment = (k.2 != 0 && p.kind == Kind::Draw)
-                    .then_some(p.attachment)
-                    .flatten();
-                demands.push((k, attachment.map(|(r, _)| sampling::Mapping::identity(r))));
+        let demands = if let Some(set) = set {
+            set.demands.clone()
+        } else {
+            let mut demands = SmallVec::<[Demand; 1]>::with_capacity(p.reads.len());
+            for &k in p.reads {
+                let mut proven = p.samples.iter().filter(|r| r.source == k).peekable();
+                if proven.peek().is_none() {
+                    let attachment = (k.2 != 0 && p.kind == Kind::Draw)
+                        .then_some(p.attachment)
+                        .flatten();
+                    demands.push((k, attachment.map(|(r, _)| sampling::Mapping::identity(r))));
+                }
+                demands.extend(proven.map(|r| (k, Some(r.mapping))));
             }
-            demands.extend(proven.map(|r| (k, Some(r.mapping))));
-        }
+            demands.into_iter().collect()
+        };
         let mut record = Record {
             writes: SmallVec::new(),
             demands,
@@ -588,22 +724,29 @@ impl Analysis {
             let ignores_color = k.2 != 0 && p.ignores_sampled_color;
             let samples = Samples {
                 base,
-                reads: p
-                    .reads
-                    .iter()
-                    .zip(read_versions)
-                    .filter(|(source, _)| source.2 != 0 || !ignores_color)
-                    .map(|(&source, &version)| Sample {
-                        source,
-                        mappings: p
-                            .samples
-                            .iter()
-                            .filter(|r| r.source == source)
-                            .map(|r| r.mapping)
-                            .collect(),
-                        version: version.unwrap_or(0),
-                    })
-                    .collect(),
+                reads: if let Some(set) = set {
+                    if ignores_color {
+                        Inputs::Empty
+                    } else {
+                        set.samples.clone()
+                    }
+                } else {
+                    p.reads
+                        .iter()
+                        .zip(read_versions)
+                        .filter(|(source, _)| source.2 != 0 || !ignores_color)
+                        .map(|(&source, &version)| Sample {
+                            source,
+                            mappings: p
+                                .samples
+                                .iter()
+                                .filter(|r| r.source == source)
+                                .map(|r| r.mapping)
+                                .collect(),
+                            version: version.unwrap_or(0),
+                        })
+                        .collect()
+                },
             };
             observations.push(samples);
             record.writes.push((k, key, bounds, full, shape, overwrite));
@@ -617,7 +760,7 @@ impl Analysis {
                 keys,
             )
         });
-        self.install(record, observations, p.slot, contents);
+        self.install(record, observations, p.slot, contents, set);
         saved
     }
     pub fn independent(&self, k: &Content) -> bool {
@@ -625,6 +768,12 @@ impl Analysis {
             .get(k)
             .and_then(History::current)
             .is_some_and(|s| s.independent)
+    }
+    pub fn whole_change(&self, k: &Content) -> bool {
+        self.histories
+            .get(k)
+            .and_then(History::current)
+            .is_some_and(|s| s.whole_after.is_some())
     }
     /// A write's key and sampled base. Only drawing can depend on the old
     /// values inside its write bounds; clears and copies overwrite that
@@ -672,7 +821,7 @@ impl Analysis {
             write.1 = key;
             sample.base = base;
         }
-        self.install(record, samples, slot, contents);
+        self.install(record, samples, slot, contents, None);
     }
 
     fn install(
@@ -681,13 +830,25 @@ impl Analysis {
         samples: SmallVec<[Samples; 1]>,
         slot: u128,
         contents: &Contents,
+        set: Option<&ReadSet>,
     ) {
-        let at = self.nodes.len();
-        let producers = record
-            .demands
+        if record
+            .writes
             .iter()
-            .map(|(k, _)| self.last_writer.get(k).copied())
-            .collect();
+            .any(|w| self.shared_sources.contains(&w.0))
+        {
+            self.clear_reads();
+        }
+        let at = self.nodes.len();
+        let producers = if let Some(set) = set {
+            set.producers.clone()
+        } else {
+            record
+                .demands
+                .iter()
+                .map(|(k, _)| self.last_writer.get(k).copied())
+                .collect()
+        };
         let previous = record
             .writes
             .iter()
@@ -696,22 +857,18 @@ impl Analysis {
         let mut generations = SmallVec::new();
         // Reads of all aspects precede this command's writes, including a
         // color write that also updates the depth or stencil it tests.
-        let mut prefixes: SmallVec<[SmallVec<[Option<Prefix>; 2]>; 1]> =
-            SmallVec::with_capacity(samples.len());
-        for s in &samples {
-            prefixes.push(
-                s.reads
-                    .iter()
-                    .map(|r| {
-                        let h = self.histories.get(&r.source)?;
-                        Some(Prefix {
-                            forward: h.next.last()?.forward,
-                            len: h.next.last()?.entries.len(),
-                        })
-                    })
-                    .collect(),
-            );
-        }
+        let prefixes: SmallVec<[_; 1]> = samples
+            .iter()
+            .map(|s| {
+                if let Some(set) = set
+                    && !s.reads.is_empty()
+                {
+                    set.prefixes.clone()
+                } else {
+                    s.reads.iter().map(|r| self.prefix(&r.source)).collect()
+                }
+            })
+            .collect();
         for ((&(k, key, bounds, full, shape, overwrite), prefixes), samples) in
             record.writes.iter().zip(prefixes).zip(samples)
         {
@@ -944,6 +1101,28 @@ impl Analysis {
             }
         }
     }
+    /// End of a changed draw prefix, including the first command after a
+    /// target switch. A lone clear is not a producer pass worth starting.
+    pub fn readback_prefix(&self, content: &Content) -> Option<usize> {
+        let &last = self.last_writer.get(content)?;
+        let record = &self.nodes[last].record;
+        if self.nodes.len() > last + 2
+            || record.clear
+            || record.upload
+            || self.done.contains(&(last, *content))
+        {
+            return None;
+        }
+        // A different prefix of the same generation cannot settle write for write.
+        self.histories
+            .get(content)
+            .is_some_and(|h| {
+                h.seen == self.epoch
+                    && h.next.len() == h.previous.len()
+                    && h.current().is_some_and(|s| s.different)
+            })
+            .then_some(last + 1)
+    }
     /// Whether `content`'s version so far is the one its slot already holds:
     /// it repeats the previous frame's final version write for write, and no
     /// write of it has executed this frame.
@@ -976,14 +1155,19 @@ impl Analysis {
     /// `content` is observed: the writes its current version depends on, and
     /// the writes that must keep their order with those. Only clears split
     /// by aspect; other writes need all they write.
-    pub fn closure(&self, content: Content) -> HashMap<usize, Vec<Content>> {
+    pub fn closure(&self, content: Content, pending: &[Option<usize>]) -> Selection {
         let mut readers: HashMap<Content, Vec<usize>> = HashMap::default();
-        for (i, node) in self.nodes.iter().enumerate() {
-            for (k, _) in &node.record.demands {
-                readers.entry(*k).or_default().push(i);
+        // Earlier batches have already preserved their read-before-write
+        // order. Only commands still in the recording can constrain this one.
+        for &i in pending.iter().flatten() {
+            let node = &self.nodes[i];
+            for (k, _) in node.record.demands.iter() {
+                if self.last_writer.get(k).is_some_and(|&writer| writer > i) {
+                    readers.entry(*k).or_default().push(i);
+                }
             }
         }
-        let mut needed: HashMap<usize, Vec<Content>> = HashMap::default();
+        let mut needed = Selection::default();
         let mut stack: Vec<(usize, Content)> = self
             .last_writer
             .get(&content)
@@ -997,16 +1181,10 @@ impl Analysis {
             let node = &self.nodes[c];
             let first = !needed.contains_key(&c);
             needed.entry(c).or_default().push(k);
-            if !node.record.clear {
-                stack.extend(node.record.writes.iter().map(|w| (c, w.0)));
-            } else {
-                stack.extend(
-                    node.record
-                        .writes
-                        .iter()
-                        .filter(|w| w.0.2 == k.2)
-                        .map(|w| (c, w.0)),
-                );
+            for w in &node.record.writes {
+                if w.0 != k && (!node.record.clear || w.0.2 == k.2) {
+                    stack.push((c, w.0));
+                }
             }
             if first {
                 for (j, (source, _)) in node.record.demands.iter().enumerate() {
@@ -1071,6 +1249,7 @@ impl Analysis {
         }
         self.nodes.clear();
         self.last_writer.clear();
+        self.clear_reads();
         self.done.clear();
         for (_, region) in self.execution.drain() {
             recycle_region(&mut self.region_pool, region);
@@ -1082,6 +1261,7 @@ impl Analysis {
         *self = Self::default();
     }
     pub fn forget(&mut self, matches: impl Fn(&Content) -> bool) {
+        self.clear_reads();
         self.histories.retain(|k, _| !matches(k));
     }
 }

@@ -857,9 +857,9 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
         let d = super::device(&env, device).unwrap();
         let hot = d.hot.borrow();
         let constants = &hot.shaders.vertex_constants;
-        let before = constants.snapshot(usage, &[]);
+        let (before, key) = constants.snapshot(usage, &[]);
         let address = before.ranges(usage).next().unwrap().1.as_ptr();
-        (address, constants.key(usage, &[]), before)
+        (address, key, before)
     };
     let data = bytemuck::bytes_of(&[0x8000_0000u32, 0x7fc0_1234, 7, 9]);
     let input = alloc(&mut env, 16).unwrap();
@@ -881,7 +881,8 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
         let d = super::device(&env, device).unwrap();
         let hot = d.hot.borrow();
         let constants = &hot.shaders.vertex_constants;
-        let unchanged = constants.snapshot(usage, &[]);
+        let (unchanged, unchanged_key) = constants.snapshot(usage, &[]);
+        assert_eq!(unchanged_key, key);
         assert_eq!(unchanged.ranges(usage).next().unwrap().1.as_ptr(), address);
         assert_eq!(constants.key(usage, &[]), key);
         assert_eq!(
@@ -895,7 +896,7 @@ fn unused_constant_uploads_retain_the_used_register_capture() {
     let constants = &hot.shaders.vertex_constants;
     assert_ne!(constants.key(usage, &[]), key);
     assert_eq!(
-        constants.snapshot(usage, &[]).register(0),
+        constants.snapshot(usage, &[]).0.register(0),
         [0x8000_0000, 0x7fc0_1234, 7, 9]
     );
     assert_eq!(before.register(0), [0; 4]);
@@ -920,7 +921,8 @@ fn constant_keys_read_registers_in_place_and_snapshots_wait_for_preparation() {
             .snapshot
             .is_none()
     );
-    let snapshot = constants.snapshot(usage, &[]);
+    let (snapshot, snapshot_key) = constants.snapshot(usage, &[]);
+    assert_eq!(snapshot_key, key);
     assert_eq!(snapshot.register(4), [1, 2, 3, 4]);
     assert_eq!(constants.key(usage, &[]), key);
     constants.write_register(4, [1, 2, 3, 5]);

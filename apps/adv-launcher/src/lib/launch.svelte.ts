@@ -5,6 +5,7 @@ import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
 import { gameCrashed } from "./report";
 import { device } from "./device.svelte";
+import { playback } from "./playback";
 import {
   importRuntimeComponent,
   installRuntimeComponent,
@@ -33,6 +34,7 @@ import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
+import { network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import {
   componentForDll,
@@ -215,6 +217,8 @@ class Runs {
     this.stopping[gameId] = true;
     const starting = this.#starting[gameId];
     if (starting) {
+      // It may still be downloading what a network game needs to start.
+      network.cancel();
       try {
         await starting;
       } catch {
@@ -333,7 +337,7 @@ function launchError(message: string): string {
   if (message.includes("no 4 GiB-aligned guest window")) {
     return explainJit(jit.status?.increasedMemoryLimit ? "noGuestWindowExtended" : "noGuestWindow");
   }
-  return message;
+  return networkError(message);
 }
 
 const MISSING_DLL = "缺少 {0}：这是 Hitode 不提供的 Windows 组件。如果这个程序是启动器或正版验证程序，请改为启动游戏本体。";
@@ -375,11 +379,16 @@ export class LaunchFlow {
   registryFiles = $state<string[]>([]);
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
-  #syncSource: SyncSource = "lan";
+  #syncSource = $state<SyncSource | "network">("lan");
   installError = $state("");
   recovering = $state(false);
   #gameId: () => string;
   #alive = true;
+
+  /** The conflict is with the server that the game's files come from. */
+  get networkSaves(): boolean {
+    return this.#syncSource === "network";
+  }
 
   get registryFile(): string | null {
     return this.registryFiles[0] ?? null;
@@ -421,7 +430,7 @@ export class LaunchFlow {
     this.syncConflict = null;
     this.syncCompat = null;
     this.installError = "";
-    if (jit.active && !prefs.tuning.interpreter && !jitDeclined) {
+    if (jit.active && !playback(id).tuning?.interpreter && !jitDeclined) {
       if (!jit.status) await jit.refresh();
       if (jit.busy) {
         this.view = "jit-wait";
@@ -559,6 +568,8 @@ export class LaunchFlow {
         else if (message === "save_tx_pending") {
           this.recovery = "save-tx";
           this.#fail("failed", t("上次存档切换未完成"));
+        } else if (message === SAVES_CONFLICT) {
+          void this.#chooseSaves(id);
         } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
             this.recovery = "permission";
@@ -571,6 +582,32 @@ export class LaunchFlow {
         } else this.#failFromMessage(message);
       },
     );
+  }
+
+  /** Shows the saves here and on the game's server to choose from. */
+  async #chooseSaves(id: string): Promise<void> {
+    const sides = await network.saveSides(id).catch(() => null);
+    if (!this.#alive || this.view !== "prepare") return;
+    if (!sides) {
+      this.#fail("failed", networkError(SAVES_CONFLICT));
+      return;
+    }
+    this.#syncSource = "network";
+    this.syncConflict = this.#conflictOf(sides);
+    this.recovery = "sync-conflict";
+    this.#fail("failed", t("检测到存档同步冲突"));
+  }
+
+  #conflictOf(sides: SaveSides): SyncConflict {
+    return {
+      kind: "localVsRemote",
+      workKey: "",
+      gameId: this.#gameId(),
+      syncSetId: "",
+      setName: sides.setName,
+      local: { revId: "", updatedAt: sides.here, contentDigest: "" },
+      remoteBranches: [{ revId: sides.id, deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
+    };
   }
 
   #failFromMessage(message: string): void {
@@ -626,7 +663,9 @@ export class LaunchFlow {
       const recovered = this.recovery === "permission"
         ? await androidStorage.request()
         : await library.relocate(this.#gameId());
-      if (recovered && this.#alive) this.retry();
+      if (!this.#alive) return;
+      if (recovered) this.retry();
+      else if (library.relocateError?.id === this.#gameId()) this.reason = library.relocateError.message;
     } finally {
       this.recovering = false;
     }
@@ -711,7 +750,10 @@ export class LaunchFlow {
     this.recovering = true;
     this.installError = "";
     try {
-      if (this.#syncSource === "cloud") {
+      if (this.#syncSource === "network") {
+        const shown = this.syncConflict.remoteBranches[0]?.revId ?? "";
+        await network.resolveSaves(this.#gameId(), shown, resolution.choice === "keepLocal");
+      } else if (this.#syncSource === "cloud") {
         await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
         cloudSync.markSynced(this.#gameId());
       } else {
@@ -719,9 +761,24 @@ export class LaunchFlow {
       }
       if (this.#alive) this.retry();
     } catch (error) {
-      if (this.#alive) this.installError = String(error);
+      if (this.#alive) await this.#choiceFailed(String(error));
     } finally {
       this.recovering = false;
+    }
+  }
+
+  async #choiceFailed(error: string): Promise<void> {
+    if (error === "save_tx_pending") {
+      this.recovery = "save-tx";
+      this.reason = t("上次存档切换未完成");
+    } else if (error === SAVES_CONFLICT) {
+      // Either side has saved again since it was shown.
+      const sides = await network.saveSides(this.#gameId()).catch(() => null);
+      if (!this.#alive || !sides) return;
+      this.syncConflict = this.#conflictOf(sides);
+      this.installError = t("存档又有更改，请重新选择。");
+    } else {
+      this.installError = networkError(error);
     }
   }
 

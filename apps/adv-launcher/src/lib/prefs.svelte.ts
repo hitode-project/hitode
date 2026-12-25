@@ -1,6 +1,6 @@
 /** Persisted launcher-wide preferences. */
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
-import type { Tuning } from "./report";
+import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
 import type { Source } from "./metadata";
 import { snapCollageScale } from "./collage";
@@ -39,6 +39,7 @@ export interface Prefs {
   pauseInBackground: boolean;
   showFps: boolean;
   tuning: Tuning;
+  system: GuestSystem;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   /** Ask these sources about linked works, and by name when VNDB lists nothing. */
@@ -65,6 +66,10 @@ export interface Prefs {
   hideControlsHintSeen: boolean;
   /** iOS: ask for JIT whenever the launcher opens, once a pairing file is imported. */
   autoJit: boolean;
+  /** iOS: Files copies picked game folders into the app, for signatures that get no access to them. */
+  copyImports: boolean;
+  /** iOS: a folder was read in place, or the advice to copy it instead has been shown. */
+  folderAccessHintSeen: boolean;
   /** iOS: the LiveContainer folder-import guidance has been shown. */
   liveContainerImportHintSeen: boolean;
   /** iOS: permanently dismiss library and game-launch JIT warnings. */
@@ -102,6 +107,7 @@ const defaults: Prefs = {
   pauseInBackground: true,
   showFps: false,
   tuning: {},
+  system: {},
   fetchVndb: false,
   fetchNextmoe: false,
   fetchBangumi: false,
@@ -119,6 +125,8 @@ const defaults: Prefs = {
   hideControls: false,
   hideControlsHintSeen: false,
   autoJit: true,
+  copyImports: false,
+  folderAccessHintSeen: false,
   liveContainerImportHintSeen: false,
   hideJitWarnings: false,
   hideMemoryWarning: false,

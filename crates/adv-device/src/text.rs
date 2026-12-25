@@ -3,9 +3,11 @@
 //! Windows uses owned GDI fonts; other hosts use system or guest supplied OpenType
 //! fonts through skrifa and zeno, with fontdb providing discovery.
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 mod monochrome;
 mod spacing;
@@ -427,6 +429,19 @@ pub enum TextInput<'a> {
     Encoded(&'a [u8]),
     Unicode(&'a [u16]),
 }
+/// The characters of counted UTF-16, each unpaired surrogate as one of its own.
+pub fn characters(units: &[u16]) -> impl Iterator<Item = u32> + '_ {
+    char::decode_utf16(units.iter().copied())
+        .map(|character| character.map_or_else(|e| u32::from(e.unpaired_surrogate()), u32::from))
+}
+/// Whether cutting `units` before index `at` separates a surrogate pair.
+pub fn splits_pair(units: &[u16], at: usize) -> bool {
+    at > 0
+        && matches!(
+            units.get(at - 1..=at),
+            Some([0xd800..=0xdbff, 0xdc00..=0xdfff])
+        )
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextExtent {
     pub width: i32,
@@ -486,9 +501,9 @@ impl std::fmt::Display for TextError {
     }
 }
 
-/// O(1) amortized LRU map backed by an indexed doubly-linked list and a HashMap.
+/// O(1) amortized LRU map backed by an indexed doubly-linked list and a hash map.
 pub(crate) struct LruCache<K, V> {
-    index: HashMap<K, usize>,
+    index: FxHashMap<K, usize>,
     nodes: Vec<LruSlot<K, V>>,
     head: Option<usize>,
     tail: Option<usize>,
@@ -510,7 +525,7 @@ enum LruSlot<K, V> {
 impl<K, V> Default for LruCache<K, V> {
     fn default() -> Self {
         Self {
-            index: HashMap::new(),
+            index: FxHashMap::default(),
             nodes: Vec::new(),
             head: None,
             tail: None,
@@ -1329,7 +1344,8 @@ impl Text {
         Ok(self.font(request)?.metrics())
     }
     pub fn outline_metrics(&mut self, request: &FontRequest) -> Result<OutlineMetrics, TextError> {
-        self.font(request)?.outline_metrics()
+        let language = self.backend.language;
+        self.font(request)?.outline_metrics(language)
     }
     /// Unicode range, default and break characters from the same realized font
     /// that owns numeric metrics and glyph rasterization. These units cannot be

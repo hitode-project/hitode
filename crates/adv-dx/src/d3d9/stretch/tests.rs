@@ -51,6 +51,7 @@ pub(in crate::d3d9) struct Fixture {
     pub(in crate::d3d9) factory: u32,
     pub(in crate::d3d9) back: u32,
     pub(in crate::d3d9) wake: Arc<adv_sync::WakeEvent>,
+    registry: Registry,
     _service: adv_sync::background::Service,
 }
 impl Fixture {
@@ -113,12 +114,15 @@ impl Fixture {
             Payload::Factory(dialect),
         )
         .unwrap();
+        let mut registry = Registry::default();
+        super::super::register(&mut registry);
         let mut f = Self {
             m,
             device: 0,
             factory,
             back: 0,
             wake,
+            registry,
             _service: service,
         };
         let input = match dialect {
@@ -159,8 +163,6 @@ impl Fixture {
         self.call_in("d3d9.dll", name, args)
     }
     pub(in crate::d3d9) fn call_in(&mut self, module: &str, name: &str, args: &[u32]) -> Outcome {
-        let mut registry = Registry::default();
-        super::super::register(&mut registry);
         self.m.cpu.set_reg(Reg::Esp, STACK);
         self.m.cpu.write_u32(STACK, 0).unwrap();
         for (index, value) in args.iter().enumerate() {
@@ -169,7 +171,7 @@ impl Fixture {
                 .write_u32(STACK + 4 + index as u32 * 4, *value)
                 .unwrap();
         }
-        (registry.get(module, name).unwrap().handler)(&mut env(&mut self.m))
+        (self.registry.get(module, name).unwrap().handler)(&mut env(&mut self.m))
     }
     pub(in crate::d3d9) fn finish(&mut self, outcome: Outcome) -> u32 {
         let outcome = match outcome {

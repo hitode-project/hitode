@@ -141,11 +141,13 @@ pub struct Limits {
     pub sample_counts: u32,
     /// Hardware tile or bin size in pixels, for aligning damage tiles
     /// (`VK_QCOM_tile_properties`, Apple's tile size, otherwise Vulkan's render
-    /// area granularity); `(0, 0)` when unknown.
+    /// area granularity, at least the architecture's largest tile on Mali);
+    /// `(0, 0)` when unknown.
     pub tile: (u32, u32),
     /// Optimal render-pass `renderArea` granularity in pixels (Vulkan's
-    /// `vkGetRenderAreaGranularity`); `(1, 1)` where partial render areas have
-    /// no granularity constraint.
+    /// `vkGetRenderAreaGranularity`, at least the architecture's largest tile
+    /// on Mali); `(1, 1)` where partial render areas have no granularity
+    /// constraint.
     pub render_area_granularity: (u32, u32),
     /// Push-constant bytes per draw (Vulkan); bindless indices live there.
     pub push_constant_bytes: u32,

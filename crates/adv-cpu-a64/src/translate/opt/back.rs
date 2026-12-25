@@ -1108,22 +1108,24 @@ fn emit<'a>(
             }
             e.cur_block_idx = b;
             e.cur_inst_idx = i;
-            e.guest_eip = if let Op::Aligned { pc, .. } = op {
-                pc
-            } else if op.region_guard().is_some() {
-                data.insts[i + 1..]
-                    .iter()
-                    .take(2)
-                    .find_map(|&(_, next)| match next {
-                        Op::Store { pc, .. } => Some(pc),
-                        _ => None,
-                    })
-                    .expect("store guard precedes its store")
-            } else {
-                result
-                    .and_then(|value| func.cold_pcs.get(&value).copied())
-                    .unwrap_or(func.records[e.region.0 as usize].eip)
-            };
+            e.guest_eip =
+                if let Op::Aligned { pc, .. } | Op::Expect { pc, .. } | Op::Private { pc, .. } = op
+                {
+                    pc
+                } else if op.region_guard().is_some() {
+                    data.insts[i + 1..]
+                        .iter()
+                        .take(2)
+                        .find_map(|&(_, next)| match next {
+                            Op::Store { pc, .. } => Some(pc),
+                            _ => None,
+                        })
+                        .expect("store guard precedes its store")
+                } else {
+                    result
+                        .and_then(|value| func.cold_pcs.get(&value).copied())
+                        .unwrap_or(func.records[e.region.0 as usize].eip)
+                };
 
             // Fuse consecutive `Op::VecDeintLoad` for channels 0..channels into one `LD2`/`LD3`/`LD4`.
             if let Op::VecDeintLoad {
@@ -1270,7 +1272,7 @@ fn emit<'a>(
             }
             End::Exit(id) => {
                 let exit = if inline.is_some() {
-                    e.normal_exit(*id, false)
+                    e.normal_exit(*id, Leave::Exit)
                 } else {
                     e.cold[id.0 as usize]
                 };
@@ -1296,16 +1298,14 @@ fn emit<'a>(
     if let Some((assumed, _)) = inline {
         let head = func.blocks[0].head.unwrap().record;
         let head = func.records[head.0 as usize].eip;
-        for (i, [normal, checkpoint]) in std::mem::take(&mut e.normal).into_iter().enumerate() {
+        for (i, labels) in std::mem::take(&mut e.normal).into_iter().enumerate() {
             let record = &func.records[i];
-            for (label, arrival, checkpoint) in [
-                (normal, resident && record.eip != head, false),
-                (checkpoint, false, true),
-            ] {
+            for (label, leave) in labels.into_iter().zip(Leave::ALL) {
                 if let Some(label) = label {
                     e.asm.bind(label);
                     e.mark(Part::Body, record.eip);
-                    e.inline_exit(record, assumed, bytes, (arrival, checkpoint));
+                    let arrival = resident && leave == Leave::Exit && record.eip != head;
+                    e.inline_exit(record, assumed, bytes, (arrival, leave));
                 }
             }
         }
@@ -1509,6 +1509,18 @@ struct FpValidateCheck {
     fail: Label,
 }
 
+/// How a form ends with complete guest state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leave {
+    Exit,
+    /// At the end of a slice or for a recall.
+    Checkpoint,
+}
+
+impl Leave {
+    const ALL: [Self; 2] = [Self::Exit, Self::Checkpoint];
+}
+
 struct Emitter<'a> {
     func: &'a Func,
     asm: Asm,
@@ -1607,9 +1619,8 @@ impl<'a> Emitter<'a> {
         if self.resident { WINDOW } else { ALIAS }
     }
 
-    fn normal_exit(&mut self, record: RecordId, checkpoint: bool) -> Label {
-        *self.normal[record.0 as usize][usize::from(checkpoint)]
-            .get_or_insert_with(|| self.asm.label())
+    fn normal_exit(&mut self, record: RecordId, leave: Leave) -> Label {
+        *self.normal[record.0 as usize][leave as usize].get_or_insert_with(|| self.asm.label())
     }
 
     fn words_since(&self, start: usize) -> u32 {
@@ -1617,12 +1628,19 @@ impl<'a> Emitter<'a> {
     }
 
     fn count(&mut self, head: u32, counter: Counter) {
+        self.count_many(head, counter, 1);
+    }
+
+    fn count_many(&mut self, head: u32, counter: Counter, amount: u32) {
         if self.count_entries {
             let address = self.asm.label();
             self.counters.push((head, counter, address));
             self.asm.ldr_literal(U, address);
-            self.asm
-                .emit_all(&[ldr(X, T, U, 0), add_imm(X, T, T, 1, false), str(X, T, U, 0)]);
+            self.asm.emit_all(&[
+                ldr(X, T, U, 0),
+                add_imm(X, T, T, amount, false),
+                str(X, T, U, 0),
+            ]);
         }
     }
 
@@ -1641,6 +1659,9 @@ impl<'a> Emitter<'a> {
         let diagnostic_words = self.words_since(start);
         if let Some(probation) = &mut self.probation {
             probation.entry(&mut self.asm);
+        }
+        if self.nested() {
+            self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
         }
         self.charge(
             i64::from(self.func.records[record.0 as usize].refund),
@@ -1796,29 +1817,9 @@ impl<'a> Emitter<'a> {
             .filter(|(d, s, _)| d != s)
             .collect()
     }
-    fn parallel_moves(&mut self, mut moves: Vec<(Host, Host, Type)>) {
-        moves.retain(|(dst, src, _)| dst != src);
-        while !moves.is_empty() {
-            if let Some(i) = moves
-                .iter()
-                .position(|(dst, _, _)| !moves.iter().any(|(_, src, _)| src == dst))
-            {
-                let (dst, src, ty) = moves.remove(i);
-                self.copy(dst, src, ty);
-            } else {
-                let (dst, _, ty) = moves[0];
-                let scratch = if matches!(ty, Type::F64 | Type::V128) {
-                    Host::Vector(A)
-                } else {
-                    Host::Register(T)
-                };
-                self.copy(scratch, dst, ty);
-                for (_, src, _) in &mut moves {
-                    if *src == dst {
-                        *src = scratch;
-                    }
-                }
-            }
+    fn parallel_moves(&mut self, moves: Vec<(Host, Host, Type)>) {
+        for (dst, src, ty) in move_order(moves) {
+            self.copy(dst, src, ty);
         }
     }
 
@@ -1950,7 +1951,7 @@ impl<'a> Emitter<'a> {
         self.asm.emit(instruction);
         if head_exit && (!self.resident || self.domain.is_some()) {
             let leave = if self.resident {
-                self.normal_exit(record, true)
+                self.normal_exit(record, Leave::Checkpoint)
             } else {
                 self.cold[record.0 as usize]
             };
@@ -1968,6 +1969,10 @@ impl<'a> Emitter<'a> {
             let checkpoint = self.asm.label();
             let resume = self.asm.label();
             self.asm.tbz(true, COUNT, 63, checkpoint);
+            if self.renews(record) && self.nested() {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, checkpoint);
+            }
             self.asm.bind(resume);
             self.checkpoints.push((checkpoint, record, resume));
         }
@@ -2022,6 +2027,24 @@ impl<'a> Emitter<'a> {
                 self.asm.b(leave);
             }
             self.asm.bind(refill);
+            let renews = self.renews(record);
+            let inner = self.func.slice.is_some() && !self.at_entry(record);
+            if inner && !self.nested() {
+                self.leave_checkpoint(leave, record);
+                continue;
+            }
+            if inner {
+                self.asm.emit(ldr(W, T, RT, runtime::SLICE_RENEWED));
+                self.asm.cbz(W, true, T, leave);
+            }
+            let spent = if renews { self.asm.label() } else { leave };
+            if renews {
+                self.slice_checks(record, spent);
+                if self.nested() {
+                    self.asm.emit(str(W, Reg::ZR, RT, runtime::SLICE_RENEWED));
+                    self.asm.tbz(false, COUNT, 63, resume);
+                }
+            }
             let refund = self.func.records[record.0 as usize].refund;
             self.imm(T, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.emit_all(&[
@@ -2031,19 +2054,71 @@ impl<'a> Emitter<'a> {
                 ldr(X, U, RT, runtime::COMPLETED_LIMIT),
                 cmp(X, T, U, Lsl, 0),
             ]);
-            self.asm.b_cond(Cond::Hi, leave);
+            self.asm.b_cond(Cond::Hi, spent);
             self.asm.emit(str(X, T, RT, runtime::COMPLETED));
+            if inner {
+                self.asm
+                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::SLICE_RENEWED)]);
+            }
             self.imm(COUNT, u64::from(runtime::COMPUTATION_SLICE - refund));
             self.asm.b(resume);
-            self.asm.bind(leave);
-            if self.resident {
-                let exit = self.normal_exit(record, true);
-                self.asm.b(exit);
-            } else {
-                self.asm
-                    .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
-                self.asm.b(self.cold[record.0 as usize]);
+            if renews {
+                self.asm.bind(spent);
+                self.asm.tbz(false, COUNT, 63, resume);
             }
+            self.leave_checkpoint(leave, record);
+        }
+    }
+
+    fn at_entry(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        let eip = |id: RecordId| self.func.records[id.0 as usize].eip;
+        eip(record) == eip(entry)
+    }
+
+    /// Whether a new slice at `record` must check what the entry's guards did
+    /// for the last one. One that starts in the entry just goes on.
+    fn renews(&self, record: RecordId) -> bool {
+        let entry = self.func.blocks[0].head.unwrap().record;
+        self.func.slice.is_some() && record != entry && self.at_entry(record)
+    }
+
+    /// Whether inner loops may renew the slice once before the next check.
+    fn nested(&self) -> bool {
+        self.func.slice.as_ref().is_some_and(|slice| slice.nested)
+    }
+
+    /// Branches to `fail` unless the accesses of a slice that starts with the
+    /// state of `record` stay apart.
+    fn slice_checks(&mut self, record: RecordId, fail: Label) {
+        let func = self.func;
+        let record =
+            super::recovery::lower_record(&func.records[record.0 as usize], &self.locations);
+        for check in func.slice.iter().flat_map(|slice| &slice.checks) {
+            self.imm(U, u64::from(check.offset));
+            for &(held, shift, minus) in &check.terms {
+                let Some(value) = self.held(&record, held) else {
+                    self.asm.b(fail);
+                    return;
+                };
+                let op = if minus { sub } else { add };
+                self.asm.emit(op(W, U, U, value, Lsl, shift.into()));
+            }
+            self.imm(T, u64::from(check.max));
+            self.asm.emit(cmp(W, U, T, Lsl, 0));
+            self.asm.b_cond(Cond::Hi, fail);
+        }
+    }
+
+    fn leave_checkpoint(&mut self, leave: Label, record: RecordId) {
+        self.asm.bind(leave);
+        if self.resident {
+            let exit = self.normal_exit(record, Leave::Checkpoint);
+            self.asm.b(exit);
+        } else {
+            self.asm
+                .emit_all(&[movz(W, T, 1, 0), str(W, T, RT, runtime::RECOVERY_RECALLED)]);
+            self.asm.b(self.cold[record.0 as usize]);
         }
     }
 
@@ -2564,6 +2639,30 @@ impl<'a> Emitter<'a> {
                 let address = self.gp(addr, T);
                 // NZCV may hold a flags value.
                 self.asm.emit(and_imm(W, T, address, 15));
+                self.asm.cbz(W, true, T, fail);
+            }
+            Op::Private { addr, width, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Shared);
+                let address = self.gp(addr, T);
+                // An aligned operand stays in its page. NZCV may hold a flags
+                // value.
+                if width > 1 {
+                    self.asm.emit(and_imm(W, U, address, u64::from(width) - 1));
+                    self.asm.cbz(W, true, U, fail);
+                }
+                self.asm.emit_all(&[
+                    lsr_imm(W, T, address, 12),
+                    ldr(X, U, RT, runtime::ALIAS_CLASSES),
+                    ldr_narrow(Narrow::Byte, T, U, T),
+                ]);
+                let shared = adv_cpu_core::memory::SHARED.trailing_zeros();
+                self.asm.tbz(true, T, shared, fail);
+            }
+            Op::Expect { value, bits, .. } => {
+                let fail = self.failure(self.region, ResidentCold::Unexpected);
+                let value = self.gp(value, T);
+                self.imm(U, bits.into());
+                self.asm.emit(eor(W, T, value, U, Lsl, 0));
                 self.asm.cbz(W, true, T, fail);
             }
             Op::FrameDisjoint {
@@ -4567,6 +4666,41 @@ fn mem_type(ty: Type) -> VMem {
     [VMem::S, VMem::D, VMem::D, VMem::Q, VMem::S][ty as usize]
 }
 
+/// Orders simultaneous moves as single copies, so that each source is read
+/// before its place is overwritten. A cycle goes through `A` or `T`.
+fn move_order(mut moves: Vec<(Host, Host, Type)>) -> Vec<(Host, Host, Type)> {
+    // A spill cell holds values of different types over time, so an edge may
+    // read a cell as one type and write it as another.
+    let shares = |a: Host, b: Host| match (a, b) {
+        (Host::Spill(a, _), Host::Spill(b, _)) => a == b,
+        _ => a == b,
+    };
+    moves.retain(|(dst, src, _)| dst != src);
+    let mut order = Vec::with_capacity(moves.len());
+    while !moves.is_empty() {
+        if let Some(i) = moves
+            .iter()
+            .position(|&(dst, ..)| !moves.iter().any(|&(_, src, _)| shares(src, dst)))
+        {
+            order.push(moves.remove(i));
+            continue;
+        }
+        // Only cycles are left. The saved value has its reader's type.
+        let dst = moves[0].0;
+        let (_, src, ty) = moves
+            .iter_mut()
+            .find(|(_, src, _)| shares(*src, dst))
+            .expect("a blocked destination has a reader");
+        let scratch = if matches!(ty, Type::F64 | Type::V128) {
+            Host::Vector(A)
+        } else {
+            Host::Register(T)
+        };
+        order.push((scratch, std::mem::replace(src, scratch), *ty));
+    }
+    order
+}
+
 pub(super) fn is_fp_zero_const(bits: u128, single: bool) -> bool {
     if single {
         ((bits as u32) & 0x7fff_ffff) == 0
@@ -4599,5 +4733,67 @@ pub(super) fn compare(kind: FlagKind, width: u8, a: VReg, b: VReg) -> u32 {
         (true, false) => fcmps(a, b),
         (false, true) => fcmpe(a, b),
         (false, false) => fcmp(a, b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs `order` on places named by cell or register, ignoring types, and
+    /// compares every destination with the value its source had before.
+    fn check(moves: &[(Host, Host, Type)]) {
+        let place = |host: Host| match host {
+            Host::Spill(n, _) => (0, n),
+            Host::Register(r) => (1, r.number()),
+            Host::Vector(v) => (2, v.number()),
+            _ => unreachable!(),
+        };
+        // An untouched place holds its own name, with the type it is read as.
+        let mut held = std::collections::BTreeMap::new();
+        for &(_, src, ty) in moves {
+            held.insert(place(src), (place(src), ty));
+        }
+        for (dst, src, ty) in move_order(moves.to_vec()) {
+            let value = held[&place(src)];
+            assert_eq!(value.1, ty, "{src:?} read as another type: {moves:?}");
+            if let Host::Spill(_, cell) = src {
+                assert_eq!(cell, ty, "{src:?} loaded as another type: {moves:?}");
+            }
+            held.insert(place(dst), value);
+        }
+        for &(dst, src, ty) in moves {
+            assert_eq!(held[&place(dst)], (place(src), ty), "{dst:?} in {moves:?}");
+        }
+    }
+
+    // spec: A64-OPT-9
+    #[test]
+    fn moves_through_one_spill_cell_keep_values_of_different_types() {
+        use Type::{I32, V128};
+        let cell = Host::Spill;
+        let vector = |n| Host::Vector(VReg::new(n));
+        let register = |n| Host::Register(Reg::new(n));
+        // Written as one type while another move still reads it as the other.
+        check(&[
+            (cell(4, I32), register(6), I32),
+            (vector(3), cell(4, V128), V128),
+        ]);
+        check(&[
+            (cell(4, V128), vector(3), V128),
+            (register(6), cell(4, I32), I32),
+        ]);
+        // Cycles, where the saved value has the type of its reader.
+        check(&[
+            (cell(1, V128), cell(2, V128), V128),
+            (cell(2, I32), cell(1, I32), I32),
+        ]);
+        check(&[
+            (cell(1, I32), cell(2, I32), I32),
+            (cell(2, V128), cell(3, V128), V128),
+            (cell(3, V128), cell(1, V128), V128),
+            (vector(0), vector(1), V128),
+            (vector(1), vector(0), V128),
+        ]);
     }
 }

@@ -358,7 +358,7 @@ fn fixed_completion_unlit_pipeline_identity() {
     let key = ProgramKey {
         vertex: None,
         pixel: None,
-        inputs: Vec::new(),
+        inputs: Arc::default(),
         second: false,
         features: (0, false),
         fixed: 0,

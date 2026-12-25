@@ -19,6 +19,8 @@ pub(super) enum Kind {
     Texture,
     Surface,
 }
+/// D3DUSAGE_AUTOGENMIPMAP: the runtime derives every sublevel from level zero.
+pub(super) const AUTOGEN: u32 = 0x400;
 pub(super) struct Resource {
     pub pointer: u32,
     pub device: Id,
@@ -34,7 +36,7 @@ pub(super) struct Resource {
     /// For `default_offscreen` surfaces: full-surface CPU baseline matching the
     /// GPU image and `self.storage`, allowing readback-free locks and tile-diff
     /// partial uploads on unlock.
-    pub offscreen_shadow: Option<Vec<u8>>,
+    pub offscreen_shadow: Option<readback::Shadow>,
     /// Texture levels borrow the parent's storage and delegate public counts.
     pub container: Option<Id>,
     /// The texture owns all level storage and interface metadata. Borrowed
@@ -90,6 +92,20 @@ impl Level {
     }
 }
 impl Resource {
+    /// The levels an application can name. The sublevels of an AUTOGENMIPMAP
+    /// texture are sampled but have no interface, lock or description.
+    pub(super) fn public_levels(&self) -> &[Level] {
+        let count = if self.desc.Usage & AUTOGEN != 0 {
+            self.levels.len().min(1)
+        } else {
+            self.levels.len()
+        };
+        &self.levels[..count]
+    }
+    pub(super) fn public_levels_mut(&mut self) -> &mut [Level] {
+        let count = self.public_levels().len();
+        &mut self.levels[..count]
+    }
     pub(super) fn new_depth(
         device: Id,
         desc: D3DSURFACE_DESC,
@@ -241,7 +257,7 @@ fn texture_surface(
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
         return INVALID;
     };
-    let Some(selected) = r.levels.get(level as usize).copied() else {
+    let Some(selected) = r.public_levels().get(level as usize).copied() else {
         return INVALID;
     };
     let container = com(env)
@@ -474,12 +490,15 @@ pub(super) fn make(env: &mut Env<'_>, mut r: Resource) -> Option<(u32, Id)> {
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.pointer = pointer;
         if interface == "IDirect3DTexture9" {
-            texture_descs = Some(r.levels.iter().map(|l| l.desc).collect());
+            texture_descs = Some(r.public_levels().iter().map(|l| l.desc).collect());
         }
     }
     assert!(register_base(env, id, IID_RESOURCE, pointer));
     if interface == "IDirect3DTexture9" {
         assert!(register_base(env, id, IID_BASE_TEXTURE, pointer));
+        if resource(env, pointer).is_some_and(|r| r.kind == Kind::Texture && r.desc.Pool <= 1) {
+            direct::register_binding(env, parent, id, pointer, direct::BindingKind::Texture);
+        }
         if let Some(descs) = texture_descs {
             env.ext
                 .get::<State>()
@@ -649,6 +668,12 @@ pub(super) fn create_texture(
             },
         );
     }
+    let autogen = usage & AUTOGEN != 0;
+    // The runtime owns the generated sublevels: a system memory texture has
+    // none, and an application cannot ask for a particular chain length.
+    if autogen && (pool == 2 || levels > 1) {
+        return Outcome::Return(INVALID);
+    }
     let gpu = env.ext.get::<State>().gpu.as_ref();
     let role = if usage & 1 != 0 {
         format::Usage::RenderTarget
@@ -661,7 +686,8 @@ pub(super) fn create_texture(
     if !shared.is_null()
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
-        || usage & !(1 | 0x200) != 0
+        || usage & !(1 | 0x200 | AUTOGEN) != 0
+        || (autogen && (pool == 3 || usage & 1 != 0))
         || (pool != 0 && usage & 1 != 0)
         || (pool == 1 && usage & 0x200 != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
@@ -681,6 +707,12 @@ pub(super) fn create_texture(
         );
         return Outcome::Return(UNAVAILABLE);
     }
+    // Formats without generation keep the usage and get a single level, which
+    // CheckDeviceFormat announces as D3DOK_NOAUTOGEN.
+    let levels = match &backing {
+        Some((_, storage)) if autogen => u32::from(!storage.generates_mips()),
+        _ => levels,
+    };
     let desc = D3DSURFACE_DESC {
         Format: format,
         Type: 1,
@@ -698,7 +730,7 @@ pub(super) fn create_texture(
     // default and managed pools retain one texture with shared mip views.
     let mut initial_targets = Vec::new();
     if let Some((gpu, storage)) = backing {
-        let target = match storage.allocate(gpu, width, height, levels.len() as u32) {
+        let target = match storage.allocate_texture(gpu, desc, levels.len() as u32) {
             Ok(t) => t,
             Err(e) => {
                 adv_abi::warn_unavailable(
@@ -804,14 +836,18 @@ fn level_layout(desc: D3DSURFACE_DESC, count: u32) -> Option<(Vec<Level>, u32)> 
         level_desc.Height = (desc.Height >> index).max(1);
         let bytes = format::length(level_desc.Format, level_desc.Width, level_desc.Height)?;
         let offset = length;
-        length = length.checked_add(bytes).filter(|&n| n <= CHAIN_BYTES)?;
+        let stored = index == 0 || desc.Usage & AUTOGEN == 0;
+        if stored {
+            length = length.checked_add(bytes).filter(|&n| n <= CHAIN_BYTES)?;
+        }
         levels.push(Level {
             desc: level_desc,
             offset,
             surface: None,
             interface: None,
             lock: None,
-            dirty: Some(Rect {
+            // Generated sublevels hold no CPU pixels to upload.
+            dirty: stored.then_some(Rect {
                 x: 0,
                 y: 0,
                 w: level_desc.Width,
@@ -850,7 +886,7 @@ fn texture_desc(
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
         return INVALID;
     };
-    let Some(selected) = r.levels.get(level as usize) else {
+    let Some(selected) = r.public_levels().get(level as usize) else {
         return INVALID;
     };
     let desc = selected.desc;
@@ -864,13 +900,7 @@ fn texture_desc(
 fn texture_levels(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
     resource(env, this.addr())
         .filter(|r| r.kind == Kind::Texture)
-        .map_or(0, |r| {
-            if r.desc.Usage & 0x400 != 0 {
-                1
-            } else {
-                r.levels.len() as u32
-            }
-        })
+        .map_or(0, |r| r.public_levels().len() as u32)
 }
 #[win32(d3d9,name="IDirect3DTexture9::SetLOD",level=implement)]
 fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
@@ -882,11 +912,7 @@ fn texture_set_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: u32) -> u32 {
         return 0;
     }
     let old = r.lod;
-    r.lod = if r.desc.Usage & 0x400 != 0 {
-        0
-    } else {
-        lod.min((r.levels.len() as u32).saturating_sub(1))
-    };
+    r.lod = lod.min((r.public_levels().len() as u32).saturating_sub(1));
     old
 }
 #[win32(d3d9,name="IDirect3DTexture9::GetLOD",level=implement)]
@@ -912,7 +938,7 @@ pub(super) fn texture_lock(
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
         return Outcome::Return(INVALID);
     };
-    let Some(selected) = r.levels.get(level as usize).copied() else {
+    let Some(selected) = r.public_levels().get(level as usize).copied() else {
         return Outcome::Return(INVALID);
     };
     let flags = if r.desc.Usage & 0x200 == 0 {
@@ -1025,7 +1051,7 @@ pub(super) fn texture_lock(
         });
         if flags & 0x10 == 0 && (flags & 0x8000 == 0 || r.desc.Pool == 0) {
             if level == 0 {
-                for (index, selected) in r.levels.iter_mut().enumerate() {
+                for (index, selected) in r.public_levels_mut().iter_mut().enumerate() {
                     selected.mark_scaled(rect, index as u32);
                 }
             } else {
@@ -1066,7 +1092,7 @@ pub(super) fn texture_unlock_internal(
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
         return Outcome::Return(INVALID);
     };
-    let Some(selected) = r.levels.get(level as usize).copied() else {
+    let Some(selected) = r.public_levels().get(level as usize).copied() else {
         return Outcome::Return(INVALID);
     };
     let owner = r.device;
@@ -1276,14 +1302,7 @@ fn set_texture_binding(
     }
     let clean = new_ptr != 0 && is_texture_clean(env, new_ptr);
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
-        let mut hot = d.hot.borrow_mut();
-        if slot == 0 {
-            hot.texture = new;
-        } else {
-            hot.shaders.textures[slot] = new;
-        }
-        hot.set_texture_slot(slot, new_ptr, clean);
-        hot.touch(12);
+        d.hot.borrow_mut().bind_texture(slot, new, new_ptr, clean);
     }
     if let Some(id) = old
         && let Some(Some(dead)) = com(env).release_internal(&mut env.sys.objects, id)
@@ -1640,20 +1659,53 @@ fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Texture) else {
         return Outcome::Return(INVALID);
     };
-    if r.desc.Usage & 0x400 == 0 || r.levels.len() <= 1 {
+    if r.desc.Usage & AUTOGEN == 0 || r.levels.len() <= 1 {
         return Outcome::Return(0);
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
-        && !locked(env, r)
-        && dirty::needs_flush(env, id, r)
-    {
-        let outcome = dirty::flush(env, this.addr());
-        return recording::follow(env, outcome, move |env| generate_next(env, this.addr(), 1));
+    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
+        return Outcome::Return(INVALID);
+    };
+    // Uploading level zero generates its sublevels.
+    if !locked(env, r) && dirty::needs_flush(env, id, r) {
+        return dirty::flush(env, this.addr());
     }
-    generate_next(env, this.addr(), 1)
+    level_zero_written(env, id)
 }
-fn generate_next(env: &mut Env<'_>, pointer: u32, index: usize) -> Outcome {
-    let Some(r) = resource(env, pointer) else {
+/// Derive the sublevels of an AUTOGENMIPMAP texture after its level zero
+/// received new contents. Other resources have nothing to derive.
+pub(super) fn level_zero_written(env: &mut Env<'_>, id: Id) -> Outcome {
+    match com(env).get_identity(&env.sys.objects, id) {
+        Some(Payload::Resource(r)) if r.desc.Usage & AUTOGEN != 0 => {
+            let outcome = generate_next(env, id, 1);
+            derived(env, id, outcome)
+        }
+        _ => Outcome::Return(0),
+    }
+}
+/// After a failure the sublevels are stale, so level zero uploads again.
+fn derived(env: &mut Env<'_>, id: Id, outcome: Outcome) -> Outcome {
+    match outcome {
+        Outcome::Return(error) if error != 0 => {
+            dirty::retry_level_zero(env, id);
+            Outcome::Return(error)
+        }
+        Outcome::Block {
+            wait,
+            then,
+            allow_time_skip,
+        } => Outcome::Block {
+            wait,
+            allow_time_skip,
+            then: Box::new(move |env, resume| {
+                let outcome = then(env, resume);
+                derived(env, id, outcome)
+            }),
+        },
+        other => other,
+    }
+}
+fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
+    let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Outcome::Return(INVALID);
     };
     let Some(level) = r.levels.get(index) else {
@@ -1670,71 +1722,36 @@ fn generate_next(env: &mut Env<'_>, pointer: u32, index: usize) -> Outcome {
         return Outcome::Return(INVALID);
     };
     let owner = r.device;
-    let id = com(env)
-        .identity::<Payload>(&env.sys.objects, pointer)
-        .unwrap();
-    let temporary = match env.ext.get::<State>().gpu.as_ref().unwrap().target(
-        level.desc.Width,
-        level.desc.Height,
-        false,
-    ) {
-        Ok(target) => target.with_alpha_mode(source.image.alpha_mode()),
+    // Level zero normally exposes the whole chain to samplers. Narrow it
+    // before drawing into another mip of the same allocation.
+    let source = match source.image.mip_level(0) {
+        Ok(image) => image,
         Err(error) => return gpu_error(error),
     };
-    // The copy service excludes sampling and writing one allocation. Scale to
-    // a temporary image, then copy its pixels into the destination mip view.
     let operation = Operation::Copy {
-        source: source.image.clone(),
         rectangle: Rect {
             x: 0,
             y: 0,
-            w: source.image.width(),
-            h: source.image.height(),
+            w: source.width(),
+            h: source.height(),
         },
+        source,
         region: level.whole(),
-        destination: temporary.clone(),
+        destination,
         filter: if r.auto_filter == 2 {
             adv_device::gpu::Filter::Linear
         } else {
             adv_device::gpu::Filter::Nearest
         },
         resources: [id, id],
+        levels: [index as u32 - 1, index as u32],
     };
     let outcome = dispatch(env, owner, operation);
-    copy_generated(env, pointer, index, temporary, destination, outcome)
+    generated(env, id, index, outcome)
 }
-fn copy_generated(
-    env: &mut Env<'_>,
-    pointer: u32,
-    index: usize,
-    temporary: Target,
-    destination: Target,
-    outcome: Outcome,
-) -> Outcome {
+fn generated(env: &mut Env<'_>, id: Id, index: usize, outcome: Outcome) -> Outcome {
     match outcome {
-        Outcome::Return(0) => {
-            let Some(r) = resource(env, pointer) else {
-                return Outcome::Return(INVALID);
-            };
-            let owner = r.device;
-            let id = com(env)
-                .identity::<Payload>(&env.sys.objects, pointer)
-                .unwrap();
-            let region = r.levels[index].whole();
-            let outcome = dispatch(
-                env,
-                owner,
-                Operation::Copy {
-                    source: temporary.image,
-                    rectangle: region,
-                    destination,
-                    region,
-                    filter: adv_device::gpu::Filter::Nearest,
-                    resources: [id, id],
-                },
-            );
-            generated(env, pointer, index, outcome)
-        }
+        Outcome::Return(0) => generate_next(env, id, index + 1),
         Outcome::Block {
             wait,
             then,
@@ -1744,26 +1761,7 @@ fn copy_generated(
             allow_time_skip,
             then: Box::new(move |env, resume| {
                 let outcome = then(env, resume);
-                copy_generated(env, pointer, index, temporary, destination, outcome)
-            }),
-        },
-        other => other,
-    }
-}
-
-fn generated(env: &mut Env<'_>, pointer: u32, index: usize, outcome: Outcome) -> Outcome {
-    match outcome {
-        Outcome::Return(0) => generate_next(env, pointer, index + 1),
-        Outcome::Block {
-            wait,
-            then,
-            allow_time_skip,
-        } => Outcome::Block {
-            wait,
-            allow_time_skip,
-            then: Box::new(move |env, resume| {
-                let outcome = then(env, resume);
-                generated(env, pointer, index, outcome)
+                generated(env, id, index, outcome)
             }),
         },
         other => other,
@@ -2203,7 +2201,7 @@ mod tests {
         let output = f.packet(0u32);
         f.okay(
             "IDirect3DDevice9::CreateTexture",
-            &[f.device, 4, 4, 0, 0, 21, 1, output, 0],
+            &[f.device, 4, 4, 0, AUTOGEN, 21, 1, output, 0],
         );
         let texture = f.m.cpu.read_u32(output).unwrap();
         let locked = f.packet(adv_abi::types::D3DLOCKED_RECT::default());
@@ -2222,23 +2220,6 @@ mod tests {
             }
         }
         f.okay("IDirect3DTexture9::UnlockRect", &[texture, 0]);
-        // Resource metadata selects the method's AUTOGENMIPMAP branch;
-        // CreateTexture's supported usage combinations are a separate contract.
-        {
-            let e = Env {
-                context: f.m.sys.current,
-                cpu: &mut f.m.cpu,
-                sys: &mut f.m.sys,
-                ext: &mut f.m.ext,
-                thunk: 0,
-            };
-            let Some(Payload::Resource(r)) =
-                com(&e).get_mut::<Payload>(&mut e.sys.objects, texture)
-            else {
-                panic!()
-            };
-            r.desc.Usage |= 0x400;
-        }
         let outcome = f.call("IDirect3DBaseTexture9::GetLevelCount", &[texture]);
         assert_eq!(f.finish(outcome), 1);
         let outcome = f.call("IDirect3DTexture9::SetLOD", &[texture, 2]);

@@ -681,6 +681,9 @@ pub async fn start_game(
 /// Asks the running game to close, or forces it.
 #[tauri::command]
 pub async fn stop_game(window: WebviewWindow, force: bool) -> Result<(), String> {
+    if force {
+        crate::network::abandon();
+    }
     on_ui(window.app_handle(), move || {
         with_session(|_, session| {
             if force {

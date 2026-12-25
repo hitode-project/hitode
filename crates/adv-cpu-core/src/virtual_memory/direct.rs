@@ -140,11 +140,47 @@ impl NativeProtection {
     }
 }
 
+/// Bounded working set of decommitted host pages kept resident as `Stale` on
+/// Linux/Android so repeated guest virtual-memory churn avoids synchronous
+/// `MADV_REMOVE` hole punches and minor page faults on every frame.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const MAX_RETAINED_STALE_BYTES: usize = 8 * 1024 * 1024;
+
 #[cfg(any(unix, test))]
 pub(super) struct DirectPages {
     guest: Vec<GuestPageProtection>,
     host: Vec<NativeProtection>,
     backing: Vec<BackingState>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    stale_fifo: std::collections::VecDeque<usize>,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    stale_limit_bytes: usize,
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+impl DirectPages {
+    fn retain_decommitted(&mut self, alias: &SharedAlias, pages: Range<usize>, host: usize) {
+        let limit = self.stale_limit_bytes / host;
+        let keep = pages.start.max(pages.end.saturating_sub(limit))..pages.end;
+        // A large release never needs to enter the queue in its entirety.
+        if pages.start < keep.start {
+            self.backing[pages.start..keep.start]
+                .fill(alias.discard(&(pages.start * host..keep.start * host)));
+        }
+        let room = limit - keep.len();
+        while self.stale_fifo.len() > room {
+            let first = self.stale_fifo.pop_front().unwrap();
+            let mut end = first + 1;
+            while self.stale_fifo.len() > room && self.stale_fifo.front() == Some(&end) {
+                self.stale_fifo.pop_front();
+                end += 1;
+            }
+            self.backing[first..end].fill(alias.discard(&(first * host..end * host)));
+        }
+        // The planner emits only host pages losing their last live guest page.
+        self.backing[keep.clone()].fill(BackingState::Stale);
+        self.stale_fifo.extend(keep);
+    }
 }
 
 /// What a commit must do before using the decommitted bytes of a host page.
@@ -175,10 +211,15 @@ enum Mutation {
 #[cfg(any(unix, test))]
 impl UnixPages {
     fn enable_direct(&mut self) {
+        let host_pages = self.mapped_len / self.host_page_size;
         self.direct = Some(DirectPages {
             guest: vec![GuestPageProtection::NONE; self.committed.len()],
-            host: vec![NativeProtection::None; self.mapped_len / self.host_page_size],
-            backing: vec![BackingState::Zero; self.mapped_len / self.host_page_size],
+            host: vec![NativeProtection::None; host_pages],
+            backing: vec![BackingState::Zero; host_pages],
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            stale_fifo: std::collections::VecDeque::new(),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            stale_limit_bytes: MAX_RETAINED_STALE_BYTES,
         });
     }
 
@@ -1026,7 +1067,6 @@ impl Reservation {
             .map_err(|_| "direct mapping is pinned by an execution lease")?;
         let plan = pages.plan_direct(offset, end, mutation)?;
         let host = pages.host_page_size;
-        let backing = &mut pages.direct.as_mut().unwrap().backing;
         if matches!(mutation, Mutation::Commit(_)) {
             let span = offset / host * host..end.next_multiple_of(host);
             if !alias.set_open(&span, host, true) {
@@ -1038,6 +1078,7 @@ impl Reservation {
         }
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         if clear && matches!(mutation, Mutation::Commit(_)) {
+            let backing = &mut pages.direct.as_mut().unwrap().backing;
             // Take backing out of the reclaimable state before any subpage
             // goes live. Overlays use another owner and leave this backing idle.
             for span in &plan.host_spans {
@@ -1074,18 +1115,38 @@ impl Reservation {
                 return Err(format!("protect direct guest memory: {error}"));
             }
         }
-        if clear && matches!(mutation, Mutation::Commit(_)) {
-            // Recommit clears stale bytes through the stable alias, even when
-            // the guest window is NONE for a mixed or guest-protected page.
-            let first = offset / host;
-            for (page, _) in (first..)
-                .zip(&backing[first..end.div_ceil(host)])
-                .filter(|p| *p.1 != BackingState::Zero)
+        if matches!(mutation, Mutation::Commit(_)) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             {
-                let span = offset.max(page * host)..end.min((page + 1) * host);
-                unsafe {
-                    std::ptr::write_bytes(alias.pointer.as_ptr().add(span.start), 0, span.len())
-                };
+                // Each fully decommitted host page has at most one FIFO entry.
+                // A partial recommit also makes that whole page ineligible.
+                let live = offset / host..end.div_ceil(host);
+                let direct = pages.direct.as_mut().unwrap();
+                // Only a first commit into a retained host page can change
+                // the queue. Fresh allocations need no FIFO traversal.
+                if !direct.stale_fifo.is_empty()
+                    && plan.host_spans.iter().any(|span| {
+                        direct.backing[span.start / host..span.end / host]
+                            .contains(&BackingState::Stale)
+                    })
+                {
+                    direct.stale_fifo.retain(|page| !live.contains(page));
+                }
+            }
+            if clear {
+                // Recommit clears stale bytes through the stable alias, even when
+                // the guest window is NONE for a mixed or guest-protected page.
+                let backing = &pages.direct.as_ref().unwrap().backing;
+                let first = offset / host;
+                for (page, _) in (first..)
+                    .zip(&backing[first..end.div_ceil(host)])
+                    .filter(|p| *p.1 != BackingState::Zero)
+                {
+                    let span = offset.max(page * host)..end.min((page + 1) * host);
+                    unsafe {
+                        std::ptr::write_bytes(alias.pointer.as_ptr().add(span.start), 0, span.len())
+                    };
+                }
             }
         }
         if matches!(mutation, Mutation::Decommit) {
@@ -1097,8 +1158,15 @@ impl Reservation {
                     std::ptr::write_bytes(alias.pointer.as_ptr().add(span.start), 0, span.len())
                 };
             }
+            let direct = pages.direct.as_mut().unwrap();
             for span in &plan.host_spans {
-                backing[span.start / host..span.end / host].fill(alias.discard(span));
+                let range = span.start / host..span.end / host;
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                if alias.open.is_none() {
+                    direct.retain_decommitted(alias, range, host);
+                    continue;
+                }
+                direct.backing[range].fill(alias.discard(span));
                 // Closing can only fail for want of kernel memory; the page
                 // then stays open, as every page of a roomy layout's alias.
                 alias.set_open(span, host, false);
@@ -1141,15 +1209,67 @@ mod tests {
         fill(&r, 0, 2 * host, 0x5a);
         r.decommit(host, host).unwrap();
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        assert_eq!(backing(), [BackingState::Zero; 2]);
+        assert_eq!(backing(), [BackingState::Zero, BackingState::Stale]);
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         assert_eq!(backing(), [BackingState::Zero, BackingState::Reclaimable]);
         r.commit_direct(host, host, GuestPageProtection::READ_WRITE)
             .unwrap();
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios"
+        ))]
         assert_eq!(backing(), [BackingState::Zero, BackingState::Stale]);
         expect(&r, 0, host, 0x5a);
         expect(&r, host, host, 0);
+
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            r.pages
+                .borrow_mut()
+                .direct
+                .as_mut()
+                .unwrap()
+                .stale_limit_bytes = host;
+            fill(&r, host, host, 0x77);
+            r.decommit(0, 2 * host).unwrap();
+            assert_eq!(backing(), [BackingState::Zero, BackingState::Stale]);
+            r.commit_direct(0, 2 * host, GuestPageProtection::READ_WRITE)
+                .unwrap();
+            expect(&r, 0, 2 * host, 0);
+        }
+    }
+
+    // spec: A64-MEM-2
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn recommit_removes_the_old_fifo_position() {
+        let host = super::super::os::page_size().unwrap();
+        let r = reservation(host, 4 * host);
+        r.pages
+            .borrow_mut()
+            .direct
+            .as_mut()
+            .unwrap()
+            .stale_limit_bytes = 2 * host;
+        let queue = || r.pages.borrow().direct.as_ref().unwrap().stale_fifo.clone();
+        r.commit_direct(0, 4 * host, GuestPageProtection::READ_WRITE)
+            .unwrap();
+        for _ in 0..32 {
+            r.decommit(0, host).unwrap();
+            r.commit_direct(0, host, GuestPageProtection::READ_WRITE)
+                .unwrap();
+        }
+        assert!(queue().is_empty());
+        r.decommit(host, host).unwrap();
+        r.decommit(0, host).unwrap();
+        r.decommit(2 * host, host).unwrap();
+        assert_eq!(queue(), [0, 2]);
+        r.commit_direct(0, 3 * host, GuestPageProtection::READ_WRITE)
+            .unwrap();
+        r.decommit(0, 4 * host).unwrap();
+        assert_eq!(queue(), [2, 3]);
     }
 
     #[test]

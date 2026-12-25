@@ -222,6 +222,7 @@ struct Namespace {
     removed: RefCell<Vec<(char, PathBuf)>>,
     identities: RefCell<HashMap<(u64, u64), Rc<Identity>>>,
     replaced: Vec<Replaced>,
+    network: Option<super::network::guest::Files>,
 }
 #[derive(Default)]
 struct OpenPaths {
@@ -280,6 +281,7 @@ impl Mounts {
             removed: RefCell::new(Vec::new()),
             identities: RefCell::new(HashMap::new()),
             replaced: Vec::new(),
+            network: None,
         }))
     }
     /// Publish this namespace once, shared by wineboot, the game and its children.
@@ -654,7 +656,19 @@ impl Mounts {
         bytes[16..20].copy_from_slice(&(metadata.nlink() as u32).to_le_bytes());
         Some(bytes)
     }
+    /// Serves the game folder's missing bytes from a server (HOST-NET-1).
+    /// Called before the namespace is shared with any process.
+    pub fn attach_network(&mut self, store: std::sync::Arc<super::network::Store>) {
+        let ns = Rc::get_mut(&mut self.0).expect("mounts precede process startup");
+        ns.network = Some(super::network::guest::Files::new(store));
+    }
+    pub(crate) fn network(&self) -> Option<&super::network::Store> {
+        self.0.network.as_ref().map(|files| files.store())
+    }
     pub fn reader(&self, fd: RawFd) -> Option<io::Result<Rc<dyn ReadFile>>> {
+        if let Some(reader) = self.0.network.as_ref().and_then(|files| files.reader(fd)) {
+            return Some(Ok(reader));
+        }
         self.of_fd(fd)
             .filter(|file| !file.entry.directory)
             .map(|file| file.reader())

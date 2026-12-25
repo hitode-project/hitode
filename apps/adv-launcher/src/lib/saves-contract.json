@@ -178,6 +178,7 @@
       "managedRegRoots",
       "op",
       "removeScope",
+      "removed",
       "rollbackRevId",
       "rollbackSetId",
       "stagingDir",

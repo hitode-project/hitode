@@ -109,7 +109,13 @@ export class GameForm {
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,
   });
-  readonly anyOverridden = $derived((Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)));
+  /** Advanced settings this game changes on its own page. */
+  get advancedCount(): number {
+    return Object.keys(this.setup.tuning ?? {}).length + Object.keys(this.setup.system ?? {}).length;
+  }
+  readonly anyOverridden = $derived(
+    this.advancedCount > 0 || (Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)),
+  );
   /** The game's title as it reads with the current code page. */
   readonly encPreview: string;
   /** The imported files still found, whose families a run has. */
@@ -267,6 +273,8 @@ export class GameForm {
 
   resetAll(): void {
     this.setup.overrides = {};
+    delete this.setup.tuning;
+    delete this.setup.system;
     setGameFilter(this.game.id, "inherit");
   }
 

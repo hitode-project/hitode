@@ -15,7 +15,7 @@ use adv_abi::{Conv, Registry};
 use adv_cpu::backend::{Backend, GuestExt};
 use adv_device::media::{Decoder, ReadSeek};
 use adv_device::surface::SurfaceStore;
-use adv_machine::{Env, Machine, Outcome, Wait};
+use adv_machine::{Env, Ext, Machine, Outcome, Wait};
 use adv_nt::process::{module_base, module_export};
 use adv_pe::{ImportModule, ImportName};
 
@@ -27,6 +27,22 @@ const E_FAIL: u32 = 0x8000_4005;
 const ORIGINAL_QUARTZ: &str = adv_dx::dshow::WINE_QUARTZ;
 const ORIGINAL_WMVCORE: &str = "winewmvcore.dll";
 const ORIGINAL_QASF: &str = "wineqasf.dll";
+
+pub fn media_diagnostics(
+    ext: &Ext,
+) -> (
+    &adv_dx::wmvcore::NativeSamples,
+    &adv_dx::dshow::VideoDiagnostics,
+) {
+    use std::sync::LazyLock;
+    static EMPTY_WMV: LazyLock<adv_dx::wmvcore::NativeSamples> = LazyLock::new(Default::default);
+    static EMPTY_VIDEO: LazyLock<adv_dx::dshow::VideoDiagnostics> = LazyLock::new(Default::default);
+    (
+        ext.try_get().unwrap_or(&*EMPTY_WMV),
+        ext.try_get().unwrap_or(&*EMPTY_VIDEO),
+    )
+}
+
 // Wine 11.0's spec files, including the explicitly assigned wmvcore ordinals.
 type ExportSpec = (&'static str, u16, u8);
 const QUARTZ_EXPORTS: &[ExportSpec] = &[
@@ -156,18 +172,16 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
             window: |ext, _, hwnd| {
                 let window = adv_drv::user::window(ext, hwnd)?;
                 let (origin, visible) = adv_drv::user::client_geometry(ext, hwnd)?;
-                let canvas_hwnd = adv_drv::user::input::presented_window(ext).unwrap_or(hwnd);
-                let canvas_origin = adv_drv::user::client_geometry(ext, canvas_hwnd)?.0;
-                let canvas = adv_drv::user::input::presented_window(ext)
-                    .and_then(|hwnd| adv_drv::user::window(ext, hwnd))
-                    .unwrap_or(window);
+                // Video can supply the first frame before the top-level window paints.
+                let canvas_hwnd = adv_drv::user::input::presented_window(ext)
+                    .unwrap_or_else(|| adv_drv::user::input::top_level(ext, hwnd));
+                let (canvas_origin, canvas) = adv_drv::user::input::canvas(ext, canvas_hwnd)?;
                 let [left, top, right, bottom] = window.client;
-                let [x, y, r, b] = canvas.client;
                 Some(adv_dx::dshow::VideoWindowGeometry {
                     width: (right - left) as u32,
                     height: (bottom - top) as u32,
                     origin: (origin.0 - canvas_origin.0, origin.1 - canvas_origin.1),
-                    canvas: ((r - x) as u32, (b - y) as u32),
+                    canvas: (canvas.0 as u32, canvas.1 as u32),
                     visible,
                 })
             },

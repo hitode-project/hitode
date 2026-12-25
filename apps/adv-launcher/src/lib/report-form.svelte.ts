@@ -3,6 +3,7 @@ import { t } from "./i18n.svelte";
 import { call, inTauri, invokeHost } from "./bridge";
 import { device } from "./device.svelte";
 import { playback } from "./playback";
+import { reportedSystem } from "./advanced";
 import { prefs } from "./prefs.svelte";
 import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
@@ -115,6 +116,7 @@ export async function loadReportContext(
   const settings: ReportSettings = recorded
     ? {
         ...(recorded.tuning ? { tuning: recorded.tuning } : {}),
+        ...(recorded.system ? { system: recorded.system } : {}),
         ...(recorded.upscaler === undefined ? {} : { upscaler: recorded.upscaler }),
         ...(recorded.scaling === undefined ? {} : { scaling: recorded.scaling }),
         ...(recorded.fast_forward === undefined ? {} : { fast_forward: recorded.fast_forward }),
@@ -123,6 +125,7 @@ export async function loadReportContext(
       }
     : {
         ...(played.tuning ? { tuning: played.tuning } : {}),
+        ...(Object.keys(played.system).length ? { system: reportedSystem(played.system) } : {}),
         upscaler: gameFilter(game.id), scaling: played.scale === "int" ? "integer" : played.scale,
         fast_forward: played.toggle ? "toggle" : "hold", touch_mode: prefs.touchMode,
         font_files: played.fontFiles.length, font_overrides: Object.keys(played.fontFamilies).length,

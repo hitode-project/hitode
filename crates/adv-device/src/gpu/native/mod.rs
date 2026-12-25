@@ -68,7 +68,7 @@ pub use modern::{
     Slots, StorageBinding, TimestampDisjoint, TransferBuffer,
 };
 pub use record::{BlitMapping, Readback};
-pub use resources::{Depth, Image, ImageId, Staged, Target};
+pub use resources::{Depth, Image, ImageId, SharedRows, Staged, Target};
 pub use uniform::{BufferWindow, CapturedWindow, UniformWindow};
 
 use super::{Error, Rect, Stats};
@@ -94,7 +94,7 @@ pub struct Gpu {
     base_video: Option<(u32, u32)>,
     readbacks: Arc<std::sync::atomic::AtomicUsize>,
     readback_limit: usize,
-    staging: std::cell::RefCell<resources::StagingPool>,
+    staging: Arc<std::sync::Mutex<resources::StagingPool>>,
     execution: std::rc::Rc<Execution>,
 }
 

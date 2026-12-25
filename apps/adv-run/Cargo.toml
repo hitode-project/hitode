@@ -10,5 +10,17 @@ description = "Run an x86 Windows guest through the ADV runtime"
 [dependencies]
 adv-shell = { path = "../../crates/adv-shell" }
 
+[target.'cfg(target_os = "android")'.dev-dependencies]
+jni = "0.21.1"
+log = "0.4"
+ndk-context = "0.1.1"
+ndk-sys = "0.6"
+
+# The same runner with a window; tools/dev.py up --runner.
+[[example]]
+name = "adv_run_screen"
+path = "../../tools/android/screen-runner/runner.rs"
+crate-type = ["cdylib"]
+
 [lints]
 workspace = true

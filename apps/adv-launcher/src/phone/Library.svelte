@@ -17,6 +17,7 @@
   import DetailCover from "../components/DetailCover.svelte";
   import GameActions from "../components/GameActions.svelte";
   import Icon from "../components/Icon.svelte";
+  import UnsentNotice from "../components/UnsentNotice.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
   import JitBanner from "../components/JitBanner.svelte";
@@ -220,6 +221,7 @@
   </header>
   <JitBanner />
   <UpdateNotice />
+  <UnsentNotice />
   <AndroidStorageBanner />
   {@render categories()}
   <main class="empty">
@@ -274,6 +276,7 @@
   </header>
   <JitBanner />
   <UpdateNotice />
+  <UnsentNotice />
   <AndroidStorageBanner />
 
   {#if searching && !floating}

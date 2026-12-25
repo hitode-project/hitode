@@ -147,6 +147,8 @@ class Library {
   /** Game id currently running through `relocate`, and any copy progress status. */
   relocating = $state<string | null>(null);
   relocateStatus = $state("");
+  /** Why the last `relocate` failed. */
+  relocateError = $state<{ id: string; message: string } | null>(null);
 
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
@@ -409,6 +411,7 @@ class Library {
     }
     this.relocating = id;
     this.relocateStatus = "";
+    this.relocateError = null;
     let total = 0;
     try {
       const folder = await libraryPickFolder({
@@ -438,6 +441,7 @@ class Library {
       return updated !== null;
     } catch (error) {
       console.error("relocating the game failed", error);
+      this.relocateError = { id, message: String(error) };
       return false;
     } finally {
       this.relocating = null;

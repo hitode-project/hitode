@@ -256,6 +256,155 @@ fn tail_mips_upload_to_gpu_and_dynamic_shadow_and_clean_source_is_a_noop() {
     assert_eq!(f.m.cpu.read_u16(locked.pBits).unwrap(), 0x8123);
 }
 
+/// Two authored columns of black and white average to mid gray at every level.
+fn columns(f: &mut Fixture, texture: u32, colors: [u32; 2]) {
+    let locked = f.lock(texture, 0, 0);
+    let row: Vec<u8> = (0..locked.Pitch as usize / 4)
+        .flat_map(|x| colors[x % 2].to_le_bytes())
+        .collect();
+    let height = resources::resource(&env(&mut f.m), texture)
+        .unwrap()
+        .desc
+        .Height;
+    f.m.cpu
+        .write(locked.pBits, &row.repeat(height as usize))
+        .unwrap();
+    assert_eq!(f.invoke("IDirect3DTexture9::UnlockRect", &[texture, 0]), 0);
+}
+fn autogen(f: &mut Fixture, size: [u32; 2], levels: u32, format: u32, pool: u32) -> (u32, u32) {
+    let output = f.packet(0u32);
+    let result = f.invoke(
+        "IDirect3DDevice9::CreateTexture",
+        &[
+            f.device,
+            size[0],
+            size[1],
+            levels,
+            resources::AUTOGEN,
+            format,
+            pool,
+            output,
+            0,
+        ],
+    );
+    (result, f.m.cpu.read_u32(output).unwrap())
+}
+
+#[test]
+// spec: DEV-UPDATE-1, GFX-RES-1
+fn autogen_destination_takes_level_zero_and_derives_its_sublevels() {
+    let mut f = Fixture::new();
+    let (result, destination) = autogen(&mut f, [4, 2], 0, 21, 0);
+    assert_eq!(result, 0);
+    let output = f.packet([0u32; 8]);
+    assert_eq!(
+        f.invoke("IDirect3DTexture9::GetLevelCount", &[destination]),
+        1
+    );
+    for (name, args) in [
+        (
+            "IDirect3DTexture9::GetSurfaceLevel",
+            vec![destination, 1, output],
+        ),
+        (
+            "IDirect3DTexture9::GetLevelDesc",
+            vec![destination, 1, output],
+        ),
+    ] {
+        assert_eq!(f.invoke(name, &args), INVALID, "{name}");
+    }
+    let sublevels = |f: &mut Fixture, texture| -> Vec<Vec<u8>> {
+        [1, 2]
+            .map(|level| {
+                let image = f.image(texture, level);
+                f.pixels(&image)
+            })
+            .to_vec()
+    };
+    // One level, a full chain and a larger chain all supply only level zero.
+    for (source, colors, gray) in [
+        (f.texture(4, 2, 1, 2, 21), [0xff000000, 0xffffffff], 128),
+        (f.texture(4, 2, 0, 2, 21), [0xff000000, 0xff808080], 64),
+    ] {
+        columns(&mut f, source, colors);
+        assert_eq!(f.update(source, destination), 0);
+        let expected = [gray, gray, gray, 255];
+        assert_eq!(
+            sublevels(&mut f, destination),
+            [expected.repeat(2), expected.to_vec()]
+        );
+    }
+    let larger = f.texture(8, 4, 2, 2, 21);
+    f.fill(larger, 0, &[1, 2, 3, 255], 0x8000);
+    f.fill(larger, 1, &[40, 50, 60, 255], 0x8000);
+    assert_eq!(f.update(larger, destination), 0);
+    assert_eq!(
+        sublevels(&mut f, destination),
+        [[40, 50, 60, 255].repeat(2), vec![40, 50, 60, 255]]
+    );
+    let other = f.texture(4, 4, 1, 2, 21);
+    assert_eq!(f.update(other, destination), INVALID);
+
+    // UpdateSurface writes the same level zero.
+    let source = f.texture(4, 2, 1, 2, 21);
+    columns(&mut f, source, [0xff000000, 0xffffffff]);
+    let [from, to] = [source, destination].map(|texture| {
+        assert_eq!(
+            f.invoke("IDirect3DTexture9::GetSurfaceLevel", &[texture, 0, output]),
+            0
+        );
+        f.m.cpu.read_u32(output).unwrap()
+    });
+    assert_eq!(
+        f.invoke(
+            "IDirect3DDevice9::UpdateSurface",
+            &[f.device, from, 0, to, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        sublevels(&mut f, destination),
+        [[128, 128, 128, 255].repeat(2), vec![128, 128, 128, 255]]
+    );
+
+    // A managed texture derives them when its locked level zero uploads.
+    let (result, managed) = autogen(&mut f, [4, 2], 1, 21, 1);
+    assert_eq!(result, 0);
+    columns(&mut f, managed, [0xff000000, 0xffffffff]);
+    assert_eq!(f.dirty(managed), [true, false, false]);
+    assert_eq!(
+        f.invoke("IDirect3DDevice9::SetTexture", &[f.device, 0, managed]),
+        0
+    );
+    assert_eq!(
+        sublevels(&mut f, managed),
+        [[128, 128, 128, 255].repeat(2), vec![128, 128, 128, 255]]
+    );
+}
+
+#[test]
+// spec: GFX-RES-1
+fn autogen_creation_rejects_explicit_chains_and_system_memory() {
+    let mut f = Fixture::new();
+    assert_eq!(autogen(&mut f, [4, 4], 2, 21, 0), (INVALID, 0));
+    assert_eq!(autogen(&mut f, [4, 4], 0, 21, 2), (INVALID, 0));
+    // Alpha-only texels have no generation path and keep a single level.
+    let (result, single) = autogen(&mut f, [4, 4], 0, 28, 0);
+    assert_eq!(result, 0);
+    let stored = format::storage(
+        env(&mut f.m).ext.get::<State>().gpu.as_ref().unwrap(),
+        28,
+        format::Usage::Sampled,
+    )
+    .unwrap();
+    let levels = if stored.generates_mips() { 3 } else { 1 };
+    assert_eq!(f.dirty(single).len(), levels);
+    assert_eq!(
+        f.invoke("IDirect3DTexture9::GenerateMipSubLevels", &[single]),
+        0
+    );
+}
+
 #[test]
 // spec: GFX-CAP-1
 fn software_processing_usage_creates_system_memory_textures() {

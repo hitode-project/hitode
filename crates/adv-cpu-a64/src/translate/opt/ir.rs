@@ -95,6 +95,8 @@ pub(crate) enum IntUnary {
     /// An I32 sign-extended to I64.
     SignWiden,
     ByteSwap,
+    ReverseBits,
+    LeadingZeros,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -202,6 +204,11 @@ pub(crate) enum FlagKind {
     /// `a` and `b`, preserves OF from `prior`, sets AF from `width & 1` (TOP[1]),
     /// clears SF (`ES == 0`), and raises invalid on QNaN when `width & 2 != 0`.
     X87CompareFold,
+    /// `shld`/`shrd` by more than one: `a` is the result, and CF is bit
+    /// `width` of `b`, the value shifted.
+    DoubleShift,
+    /// `bsf`/`bsr`: only ZF, set if `a` is zero.
+    Zero,
 }
 
 impl FlagKind {
@@ -225,6 +232,7 @@ impl FlagKind {
                 | FlagKind::CarryBit
                 | FlagKind::MulUnsigned
                 | FlagKind::Sahf
+                | FlagKind::Zero
         )
     }
 }
@@ -486,6 +494,21 @@ pub(crate) enum Op {
         hi: i32,
         record: RecordId,
     },
+    /// Fails unless the ordinary bytes at `addr`, which a locked operation at
+    /// `pc` has read and will write, are the guest's alone. Its threads take
+    /// turns, so the operation is then an ordinary one.
+    Private {
+        addr: Value,
+        width: u8,
+        pc: u32,
+    },
+    /// Fails unless `value` is `bits`, as the target of the indirect call or
+    /// jump at `pc` was when the form was built.
+    Expect {
+        value: Value,
+        bits: u32,
+        pc: u32,
+    },
     /// Recovers to the region start unless the guest address is a
     /// multiple of 16; an aligned SSE access off it faults on the ordinary
     /// path. `pc` is the access's instruction.
@@ -707,6 +730,8 @@ impl Op {
             | Op::PageCross { addr: a, .. }
             | Op::Host(a)
             | Op::Aligned { addr: a, .. }
+            | Op::Expect { value: a, .. }
+            | Op::Private { addr: a, .. }
             | Op::FrameLoad { base: a, .. }
             | Op::X87Load { bits: a, .. }
             | Op::Test { flags: a, .. } => [Some(a), None, None, None],
@@ -816,6 +841,8 @@ impl Op {
                     | Op::PageCross { .. }
                     | Op::FrameDisjoint { .. }
                     | Op::Aligned { .. }
+                    | Op::Expect { .. }
+                    | Op::Private { .. }
                     | Op::Load { .. }
                     | Op::VecDeintLoad { .. }
                     | Op::VecLoadBcast { .. }
@@ -960,6 +987,32 @@ impl Source {
     }
 }
 
+/// What a head finds in a guest register or in four bytes of the frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Held {
+    Reg(u8),
+    /// At an offset from ESP that one immediate can add.
+    Cell(i32),
+}
+
+/// What a form assumes of the instructions between two checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Slice {
+    pub checks: Vec<SliceCheck>,
+    /// Whether loops inside the form's own may use a second slice before the
+    /// form's head checks again.
+    pub nested: bool,
+}
+
+/// A sum of shifted values, some subtracted, that is at most `max` modulo 2^32
+/// where the accesses of one slice stay apart (A64-OPT-3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SliceCheck {
+    pub terms: Vec<(Held, u8, bool)>,
+    pub offset: u32,
+    pub max: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Func {
     pub blocks: Vec<BlockData>,
@@ -987,6 +1040,10 @@ pub(crate) struct Func {
     pub domain_guards: Vec<u32>,
     /// Marginal host instruction words saved per loop iteration, parallel to `domain_guards`.
     pub domain_saved_per_iter: Vec<u32>,
+    /// Whether an exhausted slice always leaves, so that the entry guards hold
+    /// for a bounded number of instructions. A new one starts at the form's
+    /// head where these checks hold of the state there.
+    pub slice: Option<Slice>,
     /// `Op::Fp` results whose runtime validation is decoupled into explicit
     /// `Op::FpValidate` SSA ops before effect points (A64-OPT-4, A64-OPT-5).
     pub deferred_fp: BTreeSet<Value>,
@@ -1107,7 +1164,9 @@ impl Func {
             | Op::DomainGuard { .. }
             | Op::PageCross { .. }
             | Op::FrameDisjoint { .. }
-            | Op::Aligned { .. } => {
+            | Op::Aligned { .. }
+            | Op::Expect { .. }
+            | Op::Private { .. } => {
                 return None;
             }
         })

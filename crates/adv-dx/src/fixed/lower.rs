@@ -26,6 +26,7 @@ impl Rules {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub(crate) struct Layout {
     pub topology: Topology,
     /// Validated vertex variant, selected before the front captures streams.

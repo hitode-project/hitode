@@ -1390,7 +1390,13 @@ pub fn library_add(
     codepage: u32,
     title: String,
 ) -> Reply<LibraryGame> {
-    reply(state.lock().unwrap().add(&folder, &exe, codepage, &title)).map(present_game)
+    let mut library = state.lock().unwrap();
+    let game = reply(library.add(&folder, &exe, codepage, &title))?;
+    #[cfg(not(windows))]
+    if let Err(error) = crate::network::joined(library.data_dir(), &game) {
+        log::warn!("network: {error}");
+    }
+    Ok(present_game(game))
 }
 #[tauri::command]
 pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<LibraryGame> {

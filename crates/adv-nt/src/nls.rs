@@ -10,8 +10,18 @@ use crate::section;
 use crate::server;
 use crate::status::{self, Error, Status};
 
-/// The LCID of the process's system and user locales.
+/// The LCID of the process's system locale, which its user locale and
+/// interface language follow unless [`set_locales`] says otherwise.
 pub struct Locale(pub u32);
+
+/// Sets the LCIDs a process starts with: the system locale, and the user's
+/// region with its interface language.
+pub fn set_locales(ext: &mut adv_machine::Ext, system: u32, region: u32) {
+    ext.insert(Locale(system));
+    ext.insert(DefaultLocales([system, region]));
+    ext.insert(InstallLanguage(region as u16));
+    ext.insert(UiLanguage(region as u16));
+}
 
 const SYSTEM_DIRECTORY: &str = r"\??\C:\windows\system32\";
 const SORTING_DIRECTORY: &str = r"\??\C:\windows\globalization\sorting\";
@@ -157,12 +167,16 @@ fn file_name(kind: u32, id: u32) -> Option<String> {
 
 /// NtQueryInstallUILanguage(*language)
 pub fn install_ui_language(env: &mut Env<'_>, args: &[u32]) -> Outcome {
-    let language = env.ext.get::<Locale>().0 as u16;
+    let language = env
+        .ext
+        .try_get::<InstallLanguage>()
+        .map_or(env.ext.get::<Locale>().0 as u16, |language| language.0);
     status::finish(
         crate::object::write_bytes(env, args[0], &language.to_le_bytes()).map_err(Error::from),
     )
 }
 
+struct InstallLanguage(u16);
 struct UiLanguage(u16);
 
 /// NtQueryDefaultUILanguage(*language)

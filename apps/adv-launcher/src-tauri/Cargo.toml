@@ -54,7 +54,12 @@ x25519-dalek = { version = "2.0", default-features = false, features = ["static_
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"] }
 hkdf = "0.12.4"
 hmac = "0.12.1"
-zeroize = "1.9"
+log.workspace = true
+quick-xml = "0.42"
+smb2 = { version = "=0.44.0", default-features = false, features = ["tokio"] }
+tokio = { version = "1", default-features = false, features = ["net", "rt-multi-thread", "sync", "time"] }
+zeroize = { version = "1.9", features = ["serde"] }
+miniz_oxide = "0.9"
 lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "optimization"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
@@ -69,14 +74,12 @@ adv-shell = { path = "../../../crates/adv-shell", features = ["media"] }
 jni = "0.21.1"
 libc = "0.2"
 ndk-sys = "0.6"
-log.workspace = true
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # Video needs the static iOS FFmpeg from `tools/macos/build.py --ios`; build.rs
 # bundles it into the staticlib that Xcode links.
 adv-shell = { path = "../../../crates/adv-shell", features = ["media"] }
 libc = "0.2"
-log.workspace = true
 plist = "1.8"
 objc2 = "0.6.4"
 block2 = "0.6.2"

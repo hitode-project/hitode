@@ -31,19 +31,27 @@ pub(crate) struct Span {
 }
 impl Device {
     pub(crate) fn ring(&self, size: u64, capacity: u64) -> Result<(crate::Ring, crate::Buffer)> {
+        let mut usage = BufferUsage::VERTEX
+            | BufferUsage::INDEX
+            | BufferUsage::UNIFORM
+            | BufferUsage::STORAGE
+            | BufferUsage::COPY_SRC
+            | BufferUsage::INDIRECT;
+        if size != capacity {
+            usage |= BufferUsage::COPY_DST;
+        }
+        self.ring_with_usage(size, capacity, usage)
+    }
+
+    pub(super) fn ring_with_usage(
+        &self,
+        size: u64,
+        capacity: u64,
+        usage: BufferUsage,
+    ) -> Result<(crate::Ring, crate::Buffer)> {
         let buffer = self.create_buffer(&BufferDesc {
             size: capacity,
-            usage: BufferUsage::VERTEX
-                | BufferUsage::INDEX
-                | BufferUsage::UNIFORM
-                | BufferUsage::STORAGE
-                | BufferUsage::COPY_SRC
-                | BufferUsage::INDIRECT
-                | if size != capacity {
-                    BufferUsage::COPY_DST
-                } else {
-                    BufferUsage::empty()
-                },
+            usage,
             memory: Memory::Upload,
             label: "upload ring",
         })?;

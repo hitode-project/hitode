@@ -59,6 +59,12 @@ impl VertexBytes {
             _ => None,
         }
     }
+    pub fn raw_bytes(&self) -> Option<&[u8]> {
+        match &*self.0 {
+            Source::Raw { bytes, .. } => Some(bytes.as_slice()),
+            _ => None,
+        }
+    }
     pub fn points(self, count: u32, stride: usize, width: usize) -> Self {
         Self(Arc::new(Source::Points {
             source: self,

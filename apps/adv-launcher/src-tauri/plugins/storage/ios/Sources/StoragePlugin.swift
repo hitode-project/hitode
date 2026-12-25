@@ -31,10 +31,16 @@ struct CancelArgs: Decodable {
 struct Folder: Encodable {
   let uri: String?
   let path: String?
+  var managed: Bool?
 }
 
 struct Copied: Encodable {
   let path: String
+}
+
+struct PickArgs: Decodable {
+  /// Where a copy of the picked folder goes; without it the folder is read in place.
+  let dest: String?
 }
 
 struct ExportArgs: Decodable {
@@ -64,7 +70,7 @@ private struct FolderAccessError: LocalizedError {
 /// accessible across launches; coordinated reads download cloud files.
 class StoragePlugin: Plugin, UIDocumentPickerDelegate {
   private let lock = NSLock()
-  private var picking: Invoke?
+  private var picking: (invoke: Invoke, dest: URL?)?
   private var exporting: (invoke: Invoke, args: ExportArgs)?
   /// A single-file pick, told apart from folder picks by its controller.
   private var pickingFile: (picker: UIDocumentPickerViewController, invoke: Invoke)?
@@ -122,10 +128,20 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
         invoke.reject("No view controller to present the folder picker")
         return
       }
-      let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+      let dest: URL?
+      do {
+        dest = try invoke.parseArgs(PickArgs.self).dest.map { URL(fileURLWithPath: $0) }
+      } catch {
+        invoke.reject(error.localizedDescription)
+        return
+      }
+      // UIKit asserts when copies are limited to folders, and offers the open
+      // folder beside other types only when several items may be picked.
+      let picker = UIDocumentPickerViewController(
+        forOpeningContentTypes: dest == nil ? [.folder] : [.item, .folder], asCopy: dest != nil)
       picker.delegate = self
-      picker.allowsMultipleSelection = false
-      self.picking = invoke
+      picker.allowsMultipleSelection = dest != nil
+      self.picking = (invoke, dest)
       presenter.present(picker, animated: true)
     }
   }
@@ -230,22 +246,31 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
       else { export.invoke.resolve(Optional<Exported>.none) }
       return
     }
-    guard let invoke = picking else { return }
+    guard let (invoke, dest) = picking else { return }
     picking = nil
     guard let url = urls.first else {
       invoke.resolve(Folder(uri: nil, path: nil))
       return
     }
+    if let dest = dest {
+      DispatchQueue.global(qos: .userInitiated).async {
+        StoragePlugin.keep(urls, in: dest, invoke)
+      }
+      return
+    }
     do {
       try remember(url)
     } catch {
-      invoke.reject(error.localizedDescription)
+      NSLog("Cannot keep access to the picked folder: %@", error.localizedDescription)
+      invoke.reject("folder_access_denied")
       return
     }
     DispatchQueue.global(qos: .userInitiated).async {
       do {
         if !StoragePlugin.contained(url) { try StoragePlugin.prepare(url) }
         invoke.resolve(Folder(uri: url.absoluteString, path: url.resolvingSymlinksInPath().path))
+      } catch CocoaError.fileReadNoPermission {
+        invoke.reject("folder_access_denied")
       } catch {
         invoke.reject(error.localizedDescription)
       }
@@ -263,8 +288,29 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
       export.invoke.resolve(Optional<Exported>.none)
       return
     }
-    picking?.resolve(Folder(uri: nil, path: nil))
+    picking?.invoke.resolve(Folder(uri: nil, path: nil))
     picking = nil
+  }
+
+  /// Moves the copy Files left in the app's inbox to `dest`. The app owns the
+  /// copy, so this needs neither a security scope nor a bookmark.
+  private static func keep(_ urls: [URL], in dest: URL, _ invoke: Invoke) {
+    let manager = FileManager.default
+    defer { urls.forEach { try? manager.removeItem(at: $0) } }
+    let directory = try? urls[0].resourceValues(forKeys: [.isDirectoryKey]).isDirectory
+    guard urls.count == 1, directory == true else {
+      invoke.reject("folder_required")
+      return
+    }
+    let folder = dest.appendingPathComponent(urls[0].lastPathComponent, isDirectory: true)
+    do {
+      try manager.createDirectory(at: dest, withIntermediateDirectories: true)
+      try manager.moveItem(at: urls[0], to: folder)
+      invoke.resolve(Folder(uri: folder.absoluteString, path: folder.path, managed: true))
+    } catch {
+      try? manager.removeItem(at: dest)
+      invoke.reject(error.localizedDescription)
+    }
   }
 
   /// Whether `url` lies in this app's own container.
@@ -521,6 +567,13 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     }
   }
 
+  /// Servers that announce SMB on the local network within three seconds.
+  @objc public func findServers(_ invoke: Invoke) {
+    DispatchQueue.main.async {
+      ServerSearch().start { invoke.resolve(FoundServers(servers: $0)) }
+    }
+  }
+
   @objc public func cancelCopy(_ invoke: Invoke) {
     do {
       let id = try invoke.parseArgs(CancelArgs.self).id
@@ -531,6 +584,47 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
     } catch {
       invoke.reject(error.localizedDescription)
     }
+  }
+}
+
+struct FoundServer: Encodable {
+  let name: String
+  let host: String
+}
+
+struct FoundServers: Encodable {
+  let servers: [FoundServer]
+}
+
+/// One Bonjour search for `_smb._tcp` on the main run loop.
+private class ServerSearch: NSObject, NetServiceBrowserDelegate, NetServiceDelegate {
+  private let browser = NetServiceBrowser()
+  private var services: [NetService] = []
+
+  func start(_ done: @escaping ([FoundServer]) -> Void) {
+    browser.delegate = self
+    browser.searchForServices(ofType: "_smb._tcp.", inDomain: "local.")
+    // Keeps the search alive until its result is delivered.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+      self.browser.stop()
+      let found = self.services.compactMap { service -> FoundServer? in
+        guard let full = service.hostName else { return nil }
+        let host = full.hasSuffix(".") ? String(full.dropLast()) : full
+        // An address without a port means 445.
+        return FoundServer(
+          name: service.name, host: service.port == 445 ? host : "\(host):\(service.port)")
+      }
+      self.services.forEach { $0.stop() }
+      done(found.sorted { $0.name < $1.name })
+    }
+  }
+
+  func netServiceBrowser(
+    _ browser: NetServiceBrowser, didFind service: NetService, moreComing: Bool
+  ) {
+    services.append(service)
+    service.delegate = self
+    service.resolve(withTimeout: 3)
   }
 }
 

@@ -1,10 +1,57 @@
 //! Immutable stream capture shared by translated and generated shaders.
 //! A fixed UP record may need padding between vertices for GPU vertex fetch.
 use super::*;
+
+/// The declaration determines which streams to capture and their byte
+/// extents. Stride, instance rates, backing buffers and locks are draw state.
+pub(in crate::d3d9) struct VertexLayout {
+    pub(super) key: VertexKey,
+    pub(super) inputs: Vec<Input>,
+    pub(super) formats: Arc<[(u32, AttributeFormat)]>,
+    streams: smallvec::SmallVec<[Stream; 1]>,
+}
+
+struct Stream {
+    slot: usize,
+    minimum: u32,
+    attributes: Vec<Attribute>,
+}
+
+impl VertexLayout {
+    pub(super) fn new(key: VertexKey, inputs: Vec<Input>) -> Self {
+        let mut streams = smallvec::SmallVec::new();
+        for slot in 0..16 {
+            let attributes: Vec<_> = inputs
+                .iter()
+                .filter(|i| i.stream == slot)
+                .map(|i| Attribute {
+                    location: i.register,
+                    offset: i.offset,
+                    format: i.format,
+                })
+                .collect();
+            if let Some(minimum) = attributes.iter().map(|a| a.offset + a.format.size()).max() {
+                streams.push(Stream {
+                    slot,
+                    minimum,
+                    attributes,
+                });
+            }
+        }
+        let formats = inputs.iter().map(|i| (i.register, i.format)).collect();
+        Self {
+            key,
+            inputs,
+            formats,
+            streams,
+        }
+    }
+}
+
 pub(super) fn capture(
     env: &Env<'_>,
-    pointer: u32,
-    inputs: &[Input],
+    hot: &HotDevice,
+    layout: &VertexLayout,
     up: Option<(GuestPtr<u8>, u32)>,
     start: u32,
     vertices: std::ops::RangeInclusive<u32>,
@@ -12,20 +59,10 @@ pub(super) fn capture(
     fixed: bool,
 ) -> Result<Vec<VertexStream>, u32> {
     let (first, last) = vertices.into_inner();
-    let d = device(env, pointer).ok_or(INVALID)?;
-    let hot = d.hot.borrow();
-    let mut streams = Vec::new();
+    let mut streams = Vec::with_capacity(layout.streams.len());
     let mut total = 0u32;
-    for n in 0..16 {
-        let selected = inputs.iter().filter(|i| i.stream == n);
-        if selected.clone().next().is_none() {
-            continue;
-        }
-        let minimum = selected
-            .clone()
-            .map(|i| i.offset + i.format.size())
-            .max()
-            .unwrap();
+    for spec in &layout.streams {
+        let (n, minimum) = (spec.slot, spec.minimum);
         let (data, stride, available) = if let Some((data, stride)) = up {
             if n != 0 || data.is_null() || stride == 0 {
                 return Err(INVALID);
@@ -97,13 +134,7 @@ pub(super) fn capture(
             instance,
             bytes: raw,
             stride: upload_stride,
-            attributes: selected
-                .map(|i| Attribute {
-                    location: i.register,
-                    offset: i.offset,
-                    format: i.format,
-                })
-                .collect(),
+            attributes: spec.attributes.clone(),
         });
     }
     Ok(streams)
