@@ -142,6 +142,7 @@ Clock reads are clock system calls and services, RDTSC, and loads from the const
 ### PROC-CLOCK-7 Quiet observation rounds
 
 **Rule**: As an alternative to PROC-CLOCK-5, repeated intervals containing only clock reads, empty message peeks and yields MAY wait before 64 repetitions. Every ready context MUST run during the round, with unchanged execution-delivery and object generations. New work or wake-source changes MUST invalidate this proof, preserving clock-tick deadlines and retained wakeups.
+Taking or releasing a host mutex MUST NOT count as new work, nor MUST a body that leaves its call to guest code. A release MUST count when another context failed to take the mutex, or when it publishes window contents.
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
 **Verification**: Test
 

@@ -170,6 +170,18 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
             );
         }
     }
+    // A peek that win32u answers under its locks, with a timer pending, is as
+    // quiet as one a native body answers.
+    until(&mut session, &mut output, &mut text, "timed=");
+    let rounds = session.machine.sys.scheduling.polling_rounds;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while session.machine.sys.scheduling.polling_rounds < rounds + 20 {
+        let stop = session.run(Instant::now() + Duration::from_millis(10));
+        assert!(matches!(stop, Stop::Paused), "{stop:?}");
+        assert!(Instant::now() < deadline, "a timed peek loop did not idle");
+    }
+    adv_drv::user::post_message(&mut session.machine.ext, [fields[0], 0x8002, 0, 0]);
+    wake.signal();
     let stop = session.run(Instant::now() + Duration::from_secs(10));
     let _ = output.read_to_string(&mut text);
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");

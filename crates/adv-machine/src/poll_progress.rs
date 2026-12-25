@@ -40,6 +40,9 @@ pub enum Observation {
     Event,
     /// It read a clock.
     Clock,
+    /// It read nothing and changed nothing another context waits for, such as
+    /// an uncontended lock or a body that leaves the call to guest code.
+    Local,
 }
 
 /// The yield intervals of a context.

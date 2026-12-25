@@ -8,6 +8,7 @@ static HWND window;
 static HANDLE events[3], read_event;
 static volatile DWORD polls;
 static unsigned seen;
+static BOOL finished;
 
 static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -23,6 +24,7 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
     if (message == WM_KEYDOWN) source = 1;
     if (message == WM_APP) source = (unsigned)wparam;
     if (message == WM_APP + 1) SendMessageW(hwnd, WM_APP, 6, 0);
+    if (message == WM_APP + 2) finished = TRUE;
     if (source && source <= 6)
     {
         seen |= 1u << (source - 1);
@@ -97,6 +99,17 @@ int main(void)
     fflush(stdout);
     while (seen != 63) peek();
     if (WaitForSingleObject(worker, 1000) || WaitForSingleObject(io, 1000)) return 9;
+    /* A pending timer sends every peek through win32u and its locks. The extra
+     * tick read keeps the loop from ever repeating one interval 64 times. */
+    SetTimer(window, 1, 600000, NULL);
+    printf("timed=1\n");
+    fflush(stdout);
+    while (!finished)
+    {
+        peek();
+        GetForegroundWindow();
+        if (!(polls & 31)) GetTickCount();
+    }
     DestroyWindow(window);
     return data != 'x';
 }
