@@ -34,8 +34,13 @@ impl FramePacer for Pacer {
     }
 }
 
-/// Frames the probe draws in 300 ms with `files` beside it.
-fn frames(host: &mut Host, (wine, root): (&wine::Wine, &Path), files: &[&str], held: bool) -> u32 {
+/// Frames the probe and then its child draw in 300 ms with `files` beside it.
+fn frames(
+    host: &mut Host,
+    (wine, root): (&wine::Wine, &Path),
+    files: &[&str],
+    held: bool,
+) -> [u32; 2] {
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
     let exe = game.join("unpaced_frames.exe");
@@ -81,11 +86,17 @@ fn frames(host: &mut Host, (wine, root): (&wine::Wine, &Path), files: &[&str], h
     let mut text = String::new();
     output.read_to_string(&mut text).unwrap();
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
-    text.trim()
-        .strip_prefix("frames=")
-        .unwrap()
-        .parse()
-        .unwrap()
+    let drawn: Vec<u32> = text
+        .lines()
+        .map(|line| {
+            let (frames, late) = line.split_once(' ').unwrap();
+            // The frame's vsync passed 20 ms before this yield.
+            let late: u32 = late.trim().parse().unwrap();
+            assert!(late < 10_000, "a yield after the vsync took {late} us");
+            frames.parse().unwrap()
+        })
+        .collect();
+    drawn.try_into().unwrap()
 }
 
 // spec: PROC-CLOCK-8
@@ -99,10 +110,16 @@ fn only_musica_frames_wait_for_the_vsync_unless_input_is_held() {
     let mut frames = |files: &[&str], held| frames(&mut host, (&wine, &root), files, held);
     // Each frame but the last waits 20 ms of the 300 ms.
     let paced = frames(&["SCR.paz", "sys.paz"], false);
-    assert!((1..=16).contains(&paced), "{paced} frames");
+    assert!(
+        paced.iter().all(|n| (1..=16).contains(n)),
+        "{paced:?} frames"
+    );
     for (files, held) in [(&["scr.paz"][..], false), (&["scr.paz", "sys.paz"], true)] {
         let unpaced = frames(files, held);
-        assert!(unpaced > 32, "{unpaced} frames with {files:?}, held {held}");
+        assert!(
+            unpaced.iter().all(|&n| n > 32),
+            "{unpaced:?} frames with {files:?}, held {held}"
+        );
     }
     drop(host);
     std::fs::remove_dir_all(root).unwrap();

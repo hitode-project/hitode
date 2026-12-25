@@ -139,10 +139,10 @@ pub fn yield_execution(env: &mut Env<'_>, _: &[u32]) -> Outcome {
     Outcome::block_then_return(yielded(env), status::SUCCESS)
 }
 
-/// The wait of a thread that yields: none of its own unless the session paces
-/// its frames (PROC-CLOCK-8).
+/// The wait of a thread that yields: none of its own unless it submitted a
+/// frame the session paces (PROC-CLOCK-8).
 fn yielded(env: &mut Env<'_>) -> Wait {
-    if let Some(until) = env.sys.context_yield.and_then(|pace| pace(env)) {
+    if let Some(until) = env.sys.take_submitted_vsync() {
         env.sys.keep_exact_deadline();
         return Wait::Until(until);
     }

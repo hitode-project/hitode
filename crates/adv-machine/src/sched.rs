@@ -661,7 +661,7 @@ mod active_tests {
             process_return: None,
             process_prepare: None,
             context_wait: None,
-            context_yield: None,
+            paces_frames: false,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,

@@ -173,6 +173,14 @@ fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
     // A peek that win32u answers under its locks, with a timer pending, is as
     // quiet as one a native body answers.
     until(&mut session, &mut output, &mut text, "timed=");
+    for line in text.lines().filter_map(|line| line.strip_prefix("steps=")) {
+        let steps: u32 = line.trim().parse().unwrap();
+        // A wait at every peek takes a millisecond a step.
+        assert!(steps < 250, "500 steps of steady work took {steps} ms");
+    }
+    assert_eq!(text.matches("steps=").count(), 2, "{text}");
+    // Only an engine known to poll between frames waits inside a peek.
+    session.machine.sys.paces_frames = true;
     let rounds = session.machine.sys.scheduling.polling_rounds;
     let deadline = Instant::now() + Duration::from_secs(20);
     while session.machine.sys.scheduling.polling_rounds < rounds + 20 {

@@ -27,6 +27,9 @@ pub struct FrameSpin {
     rounds: u32,
     /// Run time since its last polling round.
     ran_us: u64,
+    /// The first vsync after its last submitted frame, until a yield takes it
+    /// (PROC-CLOCK-8).
+    submitted: Option<u64>,
 }
 
 impl FrameSpin {
@@ -38,18 +41,35 @@ impl FrameSpin {
 }
 
 impl Sys {
-    /// The next vsync on the guest clock, while no key or button is held.
-    pub fn next_vsync(&self) -> Option<u64> {
-        let pacer = self.frame_pacer.as_ref().filter(|p| !p.input_held())?;
-        Some(self.clock.now_us() + pacer.until_vsync()?.as_micros() as u64)
+    /// The next vsync on the guest clock.
+    fn next_vsync(&self) -> Option<u64> {
+        let until = self.frame_pacer.as_ref()?.until_vsync()?;
+        Some(self.clock.now_us() + until.as_micros() as u64)
+    }
+
+    /// The current context submitted a frame, whether or not it changed the
+    /// picture.
+    pub fn submitted_frame(&mut self) {
+        if self.paces_frames {
+            let vsync = self.next_vsync();
+            self.contexts[self.current as usize].spin.submitted = vsync;
+        }
+    }
+
+    /// The vsync a yield of the current context waits for (PROC-CLOCK-8). Any
+    /// yield takes the frame, so later ones are ordinary.
+    pub fn take_submitted_vsync(&mut self) -> Option<u64> {
+        let context = &mut self.contexts[self.current as usize];
+        let vsync = context.spin.submitted.take()?;
+        let held = self.frame_pacer.as_ref().is_none_or(|p| p.input_held());
+        (!held && vsync > self.clock.now_us()).then_some(vsync)
     }
 
     /// The current context completed a frame.
     pub(crate) fn frame_spin_frame(&mut self) {
-        let Some(until) = self.frame_pacer.as_ref().and_then(|p| p.until_vsync()) else {
+        let Some(until) = self.next_vsync() else {
             return;
         };
-        let until = self.clock.now_us() + until.as_micros() as u64;
         if let Some(c) = self.contexts.get_mut(self.current as usize) {
             (c.spin.until, c.spin.rounds) = (Some(until), 0);
         }

@@ -9,6 +9,7 @@ static HANDLE events[3], read_event;
 static volatile DWORD polls;
 static unsigned seen;
 static BOOL finished;
+static volatile DWORD memory[4096];
 
 static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
 {
@@ -102,6 +103,18 @@ int main(void)
     /* A pending timer sends every peek through win32u and its locks. The extra
      * tick read keeps the loop from ever repeating one interval 64 times. */
     SetTimer(window, 1, 600000, NULL);
+    /* Steady work before every peek is progress, not polling. */
+    for (unsigned heavy = 0; heavy < 2; ++heavy)
+    {
+        start = timeGetTime();
+        for (unsigned step = 0; step < 500; ++step)
+        {
+            for (unsigned i = 0; i < (heavy ? 8192 : 512); ++i) memory[i & 4095] = memory[i & 4095] * 1664525 + step;
+            if (heavy) GetTickCount();
+            peek();
+        }
+        printf("steps=%lu\n", timeGetTime() - start);
+    }
     printf("timed=1\n");
     fflush(stdout);
     while (!finished)

@@ -144,14 +144,15 @@ Clock reads are clock system calls and services, RDTSC, and loads from the const
 **Rule**: As an alternative to PROC-CLOCK-5, repeated intervals containing only clock reads, empty message peeks and yields MAY wait before 64 repetitions. Every ready context MUST run during the round, with unchanged execution-delivery and object generations. New work or wake-source changes MUST invalidate this proof, preserving clock-tick deadlines and retained wakeups.
 Taking or releasing a host mutex MUST NOT count as new work, nor MUST a body that leaves its call to guest code. A release MUST count when another context failed to take the mutex, or when it publishes window contents.
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
+A yield inside a peek MUST NOT end an interval or wait, except in a musica engine game.
 **Verification**: Test
 
 ### PROC-CLOCK-8 Unpaced musica frames
 
-**Rule**: In a musica engine game, a thread that yields after submitting a DirectDraw frame MUST wait for the next vsync. The wait MUST NOT happen without a host frame clock or while a key or mouse button is held. Other games MUST keep ordinary yields.
+**Rule**: In a musica engine game, a thread's first yield after submitting a DirectDraw frame MUST wait for the first vsync after that frame. The wait MUST NOT happen once that vsync has passed, without a host frame clock, or while input is held. Other games MUST keep ordinary yields.
 **Verification**: Test
 
-The engine's transitions step by the clock every 50 ms, but compose and blit the whole frame without pause in between. The wait covers frames that did not change the picture. A session recognizes the engine by `scr.paz` and `sys.paz` beside its program, and child processes follow it. Skipping by a held key stays uncapped.
+The engine's transitions step by the clock every 50 ms, but compose and blit the whole frame without pause in between. The wait covers frames that did not change the picture. The yield is `NtYieldExecution` or a zero delay. A session recognizes the engine by `scr.paz` and `sys.paz` beside its program, and child processes follow it. Skipping by a held key stays uncapped.
 
 ## Isolation
 

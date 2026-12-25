@@ -1,8 +1,6 @@
 //! Frame pacing for the musica engine (PROC-CLOCK-8). Its transitions step every
 //! 50 ms but compose and blit the whole frame as fast as the CPU allows, with
 //! only a yield between, so most frames repeat the one that shows.
-use adv_device::surface::SurfaceStore;
-use adv_machine::Env;
 use std::path::Path;
 
 /// Archives every game of the engine keeps beside its program.
@@ -17,15 +15,4 @@ pub(super) fn runs(exe: &Path) -> bool {
     ARCHIVES
         .iter()
         .all(|archive| names.iter().any(|name| name.eq_ignore_ascii_case(archive)))
-}
-
-/// A context that yields after submitting a DirectDraw frame waits for the next
-/// vsync, whether or not the frame changed the picture.
-pub(super) fn pace(env: &mut Env<'_>) -> Option<u64> {
-    let next = env.sys.next_vsync()?;
-    let store = env.ext.try_get_mut::<SurfaceStore>()?;
-    store
-        .submitter
-        .take_if(|context| *context == env.context)
-        .map(|_| next)
 }

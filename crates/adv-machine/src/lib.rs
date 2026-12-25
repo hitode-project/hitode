@@ -182,9 +182,9 @@ pub struct Sys {
     pub process_prepare: Option<ProcessPrepare>,
     /// Personality work before a context parks on an Outcome::Block.
     pub context_wait: Option<fn(&mut Env<'_>) -> Option<Outcome>>,
-    /// Personality pacing of a context that yields: the guest time in
-    /// microseconds it waits for instead, or nothing for an ordinary yield.
-    pub context_yield: Option<fn(&mut Env<'_>) -> Option<u64>>,
+    /// The program is known to draw frames without pause and to poll for
+    /// messages between them (PROC-CLOCK-7, PROC-CLOCK-8).
+    pub paces_frames: bool,
     /// Personality work each time a context is about to run guest code, at
     /// most once per scheduling quantum (for example, guest-visible clocks).
     pub context_run: Option<fn(&mut Env<'_>)>,
@@ -2658,7 +2658,7 @@ impl<B: Backend> Machine<B> {
             process_return: None,
             process_prepare: None,
             context_wait: None,
-            context_yield: None,
+            paces_frames: false,
             context_run: None,
             exception_handler: None,
             first_cpu_fault: None,
@@ -2828,6 +2828,7 @@ impl<B: Backend> Machine<B> {
         self.sys.stats.enabled = parent.sys.stats.enabled;
         self.sys.stats.services_enabled = parent.sys.stats.services_enabled;
         self.sys.call_limit = parent.sys.call_limit;
+        self.sys.paces_frames = parent.sys.paces_frames;
         self.sys.trace = parent.sys.trace.clone();
         self.sys.set_frame_pacer(
             parent.sys.frame_pacer.clone(),
@@ -3060,7 +3061,11 @@ impl<B: Backend> Machine<B> {
                         reason: WakeReason::Timeout,
                     }),
                 };
-                ctx.progress.yielded(site);
+                if ctx.poll_peek_depth != 0 && !self.sys.paces_frames {
+                    ctx.progress.yielded_in_peek();
+                } else {
+                    ctx.progress.yielded(site);
+                }
                 self.sys.set_yielded(id, true);
                 self.sys.schedule_trace.event("yield", id, 0, 0, 0);
             }

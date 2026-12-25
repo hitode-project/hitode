@@ -319,7 +319,10 @@ fn mutex_unlock(env: &mut Env<'_>) -> Outcome {
             .get::<adv_nt::native::UserServices>()
             .mark_surface_dirty(surface, dirty.then_some(context));
     }
-    if !released.contended && !dirty {
+    // Inside a peek an unclassified call is an observation, so name the work.
+    if released.contended || dirty {
+        env.sys.poll_work();
+    } else {
         env.sys.poll_observation(Observation::Local);
     }
     Outcome::Return(0)
@@ -432,6 +435,7 @@ fn mutexes_lock_recurse_unlock_and_block_contenders() {
     .unwrap();
     let (mutex, stack) = (0x410000, 0x410800);
     m.cpu.map(mutex, 4096, Prot::RW).unwrap();
+    m.sys.spawn(&mut m.cpu, "main", 0, &[], 4096).unwrap();
     m.cpu
         .write_u32(mutex + MUTEX_KIND, MUTEX_RECURSIVE)
         .unwrap();
@@ -538,6 +542,7 @@ fn unlocking_a_tracked_window_surface_mutex_records_and_clears_dirty_writer() {
     let (surface, stack) = (0x410000, 0x410800);
     let mutex = surface + adv_nt::native::WINDOW_SURFACE_MUTEX;
     m.cpu.map(surface, 4096, Prot::RW).unwrap();
+    m.sys.spawn(&mut m.cpu, "main", 0, &[], 4096).unwrap();
     m.ext
         .get_or_default::<adv_nt::native::UserServices>()
         .surface(surface, true);

@@ -1427,8 +1427,6 @@ pub struct Surfaces<P: Presenter> {
     software_source: Option<u32>,
     /// Damaged and total pixels of the last software publication.
     software_pending: Option<SoftwareFrame>,
-    /// The context of the last DirectDraw frame, until a yield takes it.
-    pub submitter: Option<u32>,
 
     primary: Option<u32>,
     deferred_presentation: bool,
@@ -1511,7 +1509,6 @@ impl<P: Presenter> Surfaces<P> {
             damage_history: DamageHistory::default(),
             software_source: None,
             software_pending: None,
-            submitter: None,
 
             primary: None,
             deferred_presentation: false,
