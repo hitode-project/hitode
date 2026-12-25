@@ -37,7 +37,8 @@ LOWERCASE = re.compile(r"\b(must|should|shall|SHALL)\b")
 TERMS = {"client": "guest", "emulated program": "guest"}
 SCANNED = (".rs", ".py", ".md", ".ts", ".svelte", ".toml", ".ps1", ".c", ".kt")
 
-PREFIX_LINE = re.compile(r"^ID prefix: ([A-Z][A-Z0-9]*)$")
+# A prefix, or one group of a prefix whose rules span several files.
+PREFIX_LINE = re.compile(r"^ID prefix: ([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)?)$")
 ENTRY = re.compile(r"^### (\S+) (\S.*)$")
 FIELD = re.compile(r"^\*\*(.+?)\*\*: (.*)$")
 WITHDRAWN = re.compile(r"^Withdrawn: (.*)$")
@@ -60,7 +61,10 @@ class Rule:
 class Spec:
     rules: dict[str, Rule] = field(default_factory=dict)
     withdrawn: set[str] = field(default_factory=set)
-    prefixes: set[str] = field(default_factory=set)
+    # The file that declares each prefix or group.
+    prefixes: dict[str, str] = field(default_factory=dict)
+    # Every rule and withdrawn ID with its file and line.
+    placed: list[tuple[str, str, int]] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -107,9 +111,10 @@ def parse(path: str, text: str, spec: Spec) -> None:
     for prefix in prefixes:
         if prefix in spec.prefixes:
             err(1, f"prefix {prefix} is already declared")
-        spec.prefixes.add(prefix)
+        spec.prefixes[prefix] = path
     prefix_form = "|".join(prefixes)
-    id_form = re.compile(rf"^(?:{prefix_form})-[A-Z0-9]+-[1-9]\d*$")
+    forms = "|".join(p if "-" in p else rf"{p}-[A-Z0-9]+" for p in prefixes)
+    id_form = re.compile(rf"^(?:{forms})-[1-9]\d*$")
     rule: Rule | None = None
     fence = False
     for n, line in enumerate(lines, 1):
@@ -125,6 +130,7 @@ def parse(path: str, text: str, spec: Spec) -> None:
                 if not id_form.match(i):
                     err(n, f"withdrawn ID {i} does not match {prefix_form}-GROUP-N")
                 spec.withdrawn.add(i)
+                spec.placed.append((i, path, n))
             continue
         if m := ENTRY.match(line):
             rule = Rule(m.group(1), path, n)
@@ -134,6 +140,7 @@ def parse(path: str, text: str, spec: Spec) -> None:
                 other = spec.rules[rule.id]
                 err(n, f"rule ID {rule.id} already used at {other.path}:{other.line}")
             spec.rules[rule.id] = rule
+            spec.placed.append((rule.id, path, n))
             continue
         if line.startswith("#"):
             rule = None
@@ -168,6 +175,15 @@ def parse(path: str, text: str, spec: Spec) -> None:
             rule_err(f"Verification must be one of {', '.join(METHODS)}")
         if kind in ("Check", "Review") and " — " not in method:
             rule_err(f"{kind} needs ' — reason'")
+
+
+def check_groups(spec: Spec) -> None:
+    """A group that one file declares has no rules in another."""
+    for i, path, n in spec.placed:
+        group = i.rsplit("-", 1)[0]
+        owner = spec.prefixes.get(group, path)
+        if owner != path:
+            spec.errors.append(f"{path}:{n}: {i} belongs in {owner}, which declares {group}")
 
 
 def tracked_files() -> list[str]:
@@ -210,6 +226,7 @@ def check(files: dict[str, str]) -> list[str]:
     for path in sorted(files):
         if path.startswith(SPEC + "/") and path.endswith(".md") and path != RULES_DOC:
             parse(path, files[path], spec)
+    check_groups(spec)
     check_references(spec, files)
     return spec.errors
 

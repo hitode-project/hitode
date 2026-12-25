@@ -64,6 +64,24 @@ class CheckSpecTest(unittest.TestCase):
         errors = check(files)
         self.assertTrue(any("prefix OTHER is already declared" in e for e in errors), errors)
 
+    def test_a_group_may_have_its_own_file(self) -> None:
+        group = "# Group\n\nID prefix: EX-B\n\n" + GOOD.replace("EX-A-1", "EX-B-1")
+        files = spec(GOOD, **{"a.rs": "// spec: EX-A-1, EX-B-1",
+                              "docs/spec/group.md": group + "\nWithdrawn: EX-B-2\n"})
+        self.assertEqual(check(files), [])
+        files["docs/spec/group.md"] += "\n" + GOOD.replace("EX-A-1", "EX-C-1")
+        errors = check(files)
+        self.assertTrue(any("EX-C-1 does not match" in e for e in errors), errors)
+
+    def test_a_declared_group_has_no_rules_elsewhere(self) -> None:
+        files = spec(GOOD + "\n" + GOOD.replace("EX-A-1", "EX-B-2") + "\nWithdrawn: EX-B-3\n", **{
+            "a.rs": "// spec: EX-A-1, EX-B-1, EX-B-2",
+            "docs/spec/group.md": "ID prefix: EX-B\n\n" + GOOD.replace("EX-A-1", "EX-B-1"),
+        })
+        errors = check(files)
+        self.assertTrue(any("EX-B-2 belongs in docs/spec/group.md" in e for e in errors), errors)
+        self.assertTrue(any("EX-B-3 belongs in docs/spec/group.md" in e for e in errors), errors)
+
     def test_banned_phrases_terms_dates_and_long_sentences(self) -> None:
         long = " ".join(["word"] * 26)
         body = GOOD.replace("The example MUST hold.",
