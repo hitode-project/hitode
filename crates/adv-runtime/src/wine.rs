@@ -187,7 +187,12 @@ pub fn install<B: Backend>(
         completed: crate::graphics::frame_completed,
     };
     adv_drv::media::install(machine)?;
-    adv_drv::install(machine, drive, provider)
+    adv_drv::install(machine, drive, provider)?;
+    let (store, user) = machine
+        .ext
+        .get2_installed_mut::<adv_device::surface::SurfaceStore, adv_nt::native::UserServices>();
+    user.set_frame_flush(store.flush_pending());
+    Ok(())
 }
 
 #[cfg(feature = "gpu")]

@@ -1127,8 +1127,6 @@ fn resume_original(env: &mut Env<'_>) -> Outcome {
     match env.checkpoint() {
         Ok(mut checkpoint) => {
             checkpoint.state.eip = trampoline;
-            // The original's own host calls say what it observes.
-            env.sys.poll_observation(adv_machine::Observation::Local);
             Outcome::ResumeExecution(checkpoint)
         }
         Err(error) => Outcome::Fail(error.to_string()),

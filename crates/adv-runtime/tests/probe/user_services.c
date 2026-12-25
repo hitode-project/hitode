@@ -68,6 +68,13 @@ static void fast_audit(void) {
             if(pass) { SetLastError(0x5a17e81+which*2); alert(); }
         }
     }
+    CHECK(SetTimer(window,1,600000,NULL));
+    SetLastError(0x5a17e94); alert();
+    CHECK(!PeekMessageW(&msg,NULL,0,0,PM_REMOVE));
+    CHECK(!GetQueueStatus(QS_TIMER));
+    CHECK(MsgWaitForMultipleObjectsEx(0,NULL,0,QS_TIMER,MWMO_INPUTAVAILABLE)==WAIT_TIMEOUT);
+    SetLastError(0x5a17e95); alert();
+    CHECK(KillTimer(window,1));
     VirtualFree(keys,0,MEM_RELEASE);
 }
 int main(void) {
@@ -106,6 +113,7 @@ int main(void) {
     get=SetWindowsHookExW(WH_GETMESSAGE,hook,NULL,GetCurrentThreadId());
     idle_handle=SetWindowsHookExW(WH_FOREGROUNDIDLE,idle,NULL,GetCurrentThreadId()); CHECK(get && idle_handle);
     CHECK(!PeekMessageW(&message,NULL,0,0,PM_REMOVE)); CHECK(!hooks && !idles);
+    CHECK(SetTimer(window,1,600000,NULL));
     ready=CreateEventW(NULL,TRUE,FALSE,NULL); CHECK(ready);
     thread=CreateThread(NULL,0,sender,NULL,0,NULL); CHECK(thread);
     CHECK(WaitForSingleObject(ready,5000)==WAIT_OBJECT_0);
@@ -114,6 +122,7 @@ int main(void) {
     CHECK(!PeekMessageW(&message,NULL,WM_APP+20,WM_APP+30,PM_NOREMOVE));
     CHECK(sent==1 && !hooks && !idles && GetLastError()==0x76543210 && !memcmp(&message,&original,sizeof(message)));
     CHECK(WaitForSingleObject(thread,5000)==WAIT_OBJECT_0); CloseHandle(thread);
+    CHECK(KillTimer(window,1));
     CHECK(PostMessageW(window,WM_APP+2,0,0));
     CHECK((GetQueueStatus(QS_POSTMESSAGE)&0x00080008)==0x00080008);
     CHECK((GetQueueStatus(QS_POSTMESSAGE)&0x00080008)==0x00080000);
@@ -132,7 +141,7 @@ int main(void) {
     CHECK(PostMessageW(window,WM_APP+3,0,0)); CHECK(PeekMessageA(&message,NULL,WM_APP+3,WM_APP+3,PM_REMOVE) && message.message==WM_APP+3);
     UINT_PTR timer=SetTimer(window,1,10,NULL); CHECK(timer); Sleep(30);
     SetLastError(0x5a17e92); alert();
-    PeekMessageW(&message,NULL,WM_TIMER,WM_TIMER,PM_REMOVE);
+    CHECK(PeekMessageW(&message,NULL,WM_TIMER,WM_TIMER,PM_REMOVE) && message.wParam==timer);
     SetLastError(0x5a17e93); alert();
     CHECK(KillTimer(window,timer));
     PostQuitMessage(17); CHECK(PeekMessageW(&message,NULL,0,0,PM_REMOVE) && message.message==WM_QUIT && message.wParam==17);

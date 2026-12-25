@@ -103,8 +103,6 @@ const MSG_WAIT: u32 = 0x14bb;
 const CALL_HWND_PARAM: u32 = 0x1336;
 const HWND_PARAM_CLIENT_TO_SCREEN: u32 = 0x00;
 const HWND_PARAM_SCREEN_TO_CLIENT: u32 = 0x17;
-/// NtUserGetForegroundWindow in Wine 11's win32syscalls.h only reads shared input state.
-const GET_FOREGROUND_WINDOW: u32 = 0x13fa;
 const QS_MOUSEBUTTON: u32 = 4;
 const MWMO_WAITALL: u32 = 1;
 
@@ -134,13 +132,12 @@ pub fn call(env: &mut Env<'_>, number: u32) -> Outcome {
         return outcome;
     }
     let peek = number == PEEK_MESSAGE;
-    let query = number == GET_FOREGROUND_WINDOW
-        || number == CALL_HWND_PARAM
-            && matches!(
-                args.get(2).copied(),
-                Some(HWND_PARAM_CLIENT_TO_SCREEN | HWND_PARAM_SCREEN_TO_CLIENT)
-            );
-    if peek || query {
+    let coord_query = number == CALL_HWND_PARAM
+        && matches!(
+            args.get(2).copied(),
+            Some(HWND_PARAM_CLIENT_TO_SCREEN | HWND_PARAM_SCREEN_TO_CLIENT)
+        );
+    if peek || coord_query {
         env.sys.begin_poll_peek();
     }
     if number == MSG_WAIT
@@ -159,7 +156,7 @@ pub fn call(env: &mut Env<'_>, number: u32) -> Outcome {
     Outcome::call_aligned(env, function, args, move |env, returned| {
         if peek {
             env.sys.end_poll_peek(returned.value() == 0);
-        } else if query {
+        } else if coord_query {
             env.sys.end_poll_peek(true);
         }
         Outcome::Return(returned.value())

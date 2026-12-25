@@ -4,8 +4,7 @@ use std::cell::Cell;
 #[derive(Default)]
 pub struct Thread {
     empty_peeks: Cell<u32>,
-    /// A direct body did more than observe (PROC-CLOCK-7).
-    pub new_work: Cell<bool>,
+    pub(crate) new_work: Cell<bool>,
     /// A direct body read the clock (PROC-CLOCK-7).
     pub(crate) clock_read: Cell<bool>,
     /// A direct body found the message queue empty (PROC-CLOCK-5).

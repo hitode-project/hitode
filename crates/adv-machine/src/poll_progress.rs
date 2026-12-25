@@ -40,9 +40,6 @@ pub enum Observation {
     Event,
     /// It read a clock.
     Clock,
-    /// It read nothing and changed nothing another context waits for, such as
-    /// an uncontended lock or a body that leaves the call to guest code.
-    Local,
 }
 
 /// The yield intervals of a context.
@@ -65,8 +62,6 @@ pub struct PollProgress {
     quiet: bool,
     /// The last closed interval read a clock.
     read_clock: bool,
-    /// The context yielded without ending its interval.
-    open: bool,
 }
 
 impl PollProgress {
@@ -98,7 +93,6 @@ impl PollProgress {
 
     /// The context yielded at `site`, closing its interval.
     pub(crate) fn yielded(&mut self, site: u32) {
-        self.open = false;
         let retired = std::mem::take(&mut self.retired);
         self.mix(retired);
         self.mix(u64::from(site));
@@ -117,19 +111,13 @@ impl PollProgress {
         self.next = (self.next + 1) % HISTORY;
     }
 
-    /// Win32u yielded inside a peek, which ends no interval: the loop may work
-    /// between its peeks, and the peek alone does not tell.
-    pub(crate) fn yielded_in_peek(&mut self) {
-        self.open = true;
-    }
-
     /// Its last `STREAK` intervals were repeats: it only polls.
     pub(crate) fn settled(&self) -> bool {
-        self.repeats >= STREAK && !self.open
+        self.repeats >= STREAK
     }
 
     pub(crate) fn quiet(&self) -> bool {
-        self.quiet && !self.open
+        self.quiet
     }
 
     /// Its last interval read a clock, so the next tick may change it.
@@ -141,7 +129,7 @@ impl PollProgress {
     /// Its last interval was quiet and read no clock: only a delivery or a
     /// deadline can change what it observes.
     pub(crate) fn timeless(&self) -> bool {
-        self.quiet() && !self.read_clock
+        self.quiet && !self.read_clock
     }
 
     pub(crate) fn new_work(&mut self) {
@@ -256,20 +244,6 @@ mod tests {
             interval(&mut unknown, &[(4, None)], 40);
         }
         assert!(unknown.settled() && !unknown.timeless());
-    }
-
-    // spec: PROC-CLOCK-5, PROC-CLOCK-7
-    #[test]
-    fn a_yield_inside_a_peek_neither_waits_nor_ends_the_interval() {
-        let mut progress = PollProgress::default();
-        for _ in 0..=STREAK {
-            progress.saw_event();
-            progress.ran(1_500);
-            progress.yielded_in_peek();
-            assert!(!progress.quiet() && !progress.settled() && !progress.timeless());
-            interval(&mut progress, &[], 40);
-        }
-        assert!(progress.quiet() && progress.settled() && progress.timeless());
     }
 
     // spec: PROC-CLOCK-5, PROC-CLOCK-7

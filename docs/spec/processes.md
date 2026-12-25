@@ -125,7 +125,7 @@ A resumed poll MUST NOT report a time earlier than another context already obser
 
 ### PROC-CLOCK-5 Productive polling
 
-**Rule**: A real-time polling round MAY wait only after every ready context repeated earlier yield intervals 64 times running. An interval is its host calls, completed guest instructions and yield site. A context doing new work between yields MUST run again without a host wait, except under PROC-CLOCK-8.
+**Rule**: A real-time polling round MAY wait only after every ready context repeated earlier yield intervals 64 times running. An interval is its host calls, completed guest instructions and yield site. A context doing new work between yields MUST run again without a host wait.
 An interval that read no clock, saw no event and made no host call besides its yield changes only through guest memory. Once it retires more instructions than a memory spin's lap, it is computing and MUST NOT count as a repeat.
 CPU spin handoffs MUST leave the context ready and MUST NOT qualify as a polling or idle proof.
 Completed computations MUST contribute their retired instructions to the same accounting as owner execution.
@@ -142,9 +142,7 @@ Clock reads are clock system calls and services, RDTSC, and loads from the const
 ### PROC-CLOCK-7 Quiet observation rounds
 
 **Rule**: As an alternative to PROC-CLOCK-5, repeated intervals containing only clock reads, empty message peeks and yields MAY wait before 64 repetitions. Every ready context MUST run during the round, with unchanged execution-delivery and object generations. New work or wake-source changes MUST invalidate this proof, preserving clock-tick deadlines and retained wakeups.
-Taking or releasing a host mutex MUST NOT count as new work, nor MUST a body that leaves its call to guest code. A release MUST count when another context failed to take the mutex, or when it publishes window contents.
 While time skipping is requested, ready polling contexts MUST retain PROC-CLOCK-5's full repeated-interval proof.
-A yield inside a peek MUST NOT end an interval or wait, except in a musica engine game.
 **Verification**: Test
 
 ### PROC-CLOCK-8 Unpaced musica frames

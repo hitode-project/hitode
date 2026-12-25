@@ -9,6 +9,7 @@ static HANDLE events[3], read_event;
 static volatile DWORD polls;
 static unsigned seen;
 static BOOL finished;
+static unsigned ticks;
 static volatile DWORD memory[4096];
 
 static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
@@ -22,6 +23,7 @@ static LRESULT CALLBACK procedure(HWND hwnd, UINT message, WPARAM wparam, LPARAM
         EndPaint(hwnd, &paint);
         return 0;
     }
+    if (message == WM_TIMER && wparam == 2) ++ticks;
     if (message == WM_KEYDOWN) source = 1;
     if (message == WM_APP) source = (unsigned)wparam;
     if (message == WM_APP + 1) SendMessageW(hwnd, WM_APP, 6, 0);
@@ -100,10 +102,8 @@ int main(void)
     fflush(stdout);
     while (seen != 63) peek();
     if (WaitForSingleObject(worker, 1000) || WaitForSingleObject(io, 1000)) return 9;
-    /* A pending timer sends every peek through win32u and its locks. The extra
-     * tick read keeps the loop from ever repeating one interval 64 times. */
-    SetTimer(window, 1, 600000, NULL);
-    /* Steady work before every peek is progress, not polling. */
+    if (!SetTimer(window, 1, 600000, NULL)) return 10;
+    /* A pending timer must not add a wait to each step. */
     for (unsigned heavy = 0; heavy < 2; ++heavy)
     {
         start = timeGetTime();
@@ -117,12 +117,13 @@ int main(void)
     }
     printf("timed=1\n");
     fflush(stdout);
-    while (!finished)
-    {
-        peek();
-        GetForegroundWindow();
-        if (!(polls & 31)) GetTickCount();
-    }
+    start = timeGetTime();
+    if (!SetTimer(window, 2, 20, NULL)) return 11;
+    while (ticks < 10) peek();
+    printf("fired=%lu\n", timeGetTime() - start);
+    KillTimer(window, 2);
+    fflush(stdout);
+    while (!finished) peek();
     DestroyWindow(window);
     return data != 'x';
 }

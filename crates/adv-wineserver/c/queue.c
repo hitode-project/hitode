@@ -41,18 +41,29 @@ int hitode_server_keyboard_state( unsigned int tid, unsigned char *state )
     return found;
 }
 
+/* Whether the server owner has a deadline to process. Pending timers are
+ * sorted, the earliest first, and hold negated monotonic times. */
+static int timer_due( struct msg_queue *queue, timeout_t now, unsigned int *observed )
+{
+    struct list *ptr = list_head( &queue->pending_timers );
+
+    *observed = !!ptr;
+    return ptr && (now < 0 || -LIST_ENTRY( ptr, struct timer, entry )->when <= now);
+}
+
 /* Existing queue/desktop state only: zero asks the caller to perform server or
- * guest callback work. No queue, descriptor or reply buffer is created here. */
+ * guest callback work. No queue, descriptor or reply buffer is created here.
+ * The server clock runs only with its owner. Negative now means the caller
+ * leaves pending timers to the full path. */
 int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
                         unsigned int b, unsigned int c, unsigned int d,
-                        unsigned int out[4] )
+                        timeout_t now, unsigned int out[4] )
 {
     unsigned int saved_global = global_error, saved_error = get_error();
     struct thread *thread = get_thread_from_id( tid );
     struct msg_queue *queue;
     struct desktop *desktop = NULL;
     struct message *msg;
-    struct timer *timer;
     unsigned int filter, clear = 0, state;
     user_handle_t win;
     int complete = 0;
@@ -98,7 +109,7 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
         break;
     case 2: /* GetQueueStatus */
         /* Deadline processing belongs to the server owner, not this snapshot. */
-        if ((a & QS_TIMER) && !list_empty( &queue->pending_timers )) goto done;
+        if ((a & QS_TIMER) && timer_due( queue, now, &out[1] )) goto done;
         out[0] = (queue->shared->changed_bits & a) | ((queue->shared->wake_bits & a) << 16);
         clear = a;
         complete = 1;
@@ -132,8 +143,7 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
         if (filter & QS_TIMER)
         {
             if (find_expired_timer( queue, win, b, c, 0 )) goto done;
-            LIST_FOR_EACH_ENTRY( timer, &queue->pending_timers, struct timer, entry )
-                if ((!win || timer->win == win) && check_msg_filter( timer->msg, b, c )) goto done;
+            if (timer_due( queue, now, &out[1] )) goto done;
         }
         if (filter & QS_POSTMESSAGE)
         {
@@ -148,7 +158,7 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
     {
         unsigned int changed_mask = a;
         unsigned int wake_mask = (b & 4) ? a : 0; /* MWMO_INPUTAVAILABLE */
-        if ((changed_mask & QS_TIMER) && !list_empty( &queue->pending_timers )) goto done;
+        if ((changed_mask & QS_TIMER) && timer_due( queue, now, &out[1] )) goto done;
         if (!list_empty( &queue->msg_list[SEND_MESSAGE] )) goto done;
         if (queue->shared->wake_bits & QS_DRIVER) goto done;
         if ((queue->shared->wake_bits & wake_mask) ||
@@ -158,7 +168,7 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
             goto done;
         SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
         {
-            shared->access_time = monotonic_time;
+            shared->access_time = out[1] ? now : monotonic_time;
             shared->wake_mask = wake_mask;
             shared->changed_mask = changed_mask;
         }
@@ -173,7 +183,7 @@ int hitode_server_user( unsigned int tid, unsigned int op, unsigned int a,
     {
         SHARED_WRITE_BEGIN( queue->shared, queue_shm_t )
         {
-            shared->access_time = monotonic_time;
+            shared->access_time = out[1] ? now : monotonic_time;
             shared->wake_mask = shared->changed_mask = 0;
             shared->changed_bits &= ~clear;
         }

@@ -3061,11 +3061,7 @@ impl<B: Backend> Machine<B> {
                         reason: WakeReason::Timeout,
                     }),
                 };
-                if ctx.poll_peek_depth != 0 && !self.sys.paces_frames {
-                    ctx.progress.yielded_in_peek();
-                } else {
-                    ctx.progress.yielded(site);
-                }
+                ctx.progress.yielded(site);
                 self.sys.set_yielded(id, true);
                 self.sys.schedule_trace.event("yield", id, 0, 0, 0);
             }

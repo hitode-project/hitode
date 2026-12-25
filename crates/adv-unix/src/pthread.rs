@@ -13,7 +13,7 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::rc::Rc;
 
 use adv_cpu::backend::GuestExt;
-use adv_machine::{Conv, CtxId, Env, Observation, Outcome, Wait};
+use adv_machine::{Conv, CtxId, Env, Outcome, Wait};
 
 use crate::Function;
 
@@ -54,74 +54,50 @@ struct Locks {
     rwlocks: HashMap<u32, Rwlock>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Owner {
-    context: CtxId,
-    depth: u32,
-    /// Another context failed to take the mutex and retries, so the release
-    /// is news to it (PROC-CLOCK-7).
-    contended: bool,
-}
-
-/// What a successful release did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Released {
-    /// The mutex is free, not one level less deep.
-    free: bool,
-    /// A retrying context may take it now.
-    contended: bool,
-}
-
 #[derive(Default)]
 struct Mutexes {
-    owners: HashMap<u32, Owner>,
+    owners: HashMap<u32, (CtxId, u32)>,
     users: Option<UserServices>,
 }
 
 impl Mutexes {
-    /// None leaves the mutex with its owner for the scheduler to retry.
+    /// None leaves the mutex untouched for the scheduler to retry.
     fn acquire(&mut self, mutex: u32, context: CtxId, kind: u32) -> Option<u32> {
         match self.owners.entry(mutex) {
             Entry::Vacant(slot) => {
-                slot.insert(Owner {
-                    context,
-                    depth: 1,
-                    contended: false,
-                });
+                slot.insert((context, 1));
             }
             Entry::Occupied(mut slot) => {
-                let owner = slot.get_mut();
-                if owner.context != context {
-                    owner.contended = true;
+                let (owner, depth) = slot.get_mut();
+                if *owner != context {
                     return None;
                 }
                 if kind & 3 != MUTEX_RECURSIVE {
                     return Some(EDEADLK);
                 }
-                let Some(next) = owner.depth.checked_add(1) else {
+                let Some(next) = depth.checked_add(1) else {
                     return Some(EAGAIN);
                 };
-                owner.depth = next;
+                *depth = next;
             }
         }
         Some(0)
     }
 
-    fn release(&mut self, mutex: u32, context: CtxId) -> Result<Released, u32> {
+    fn release(&mut self, mutex: u32, context: CtxId) -> Result<bool, u32> {
         let Entry::Occupied(mut slot) = self.owners.entry(mutex) else {
             return Err(EPERM);
         };
-        let owner = slot.get_mut();
-        if owner.context != context {
+        let (owner, depth) = slot.get_mut();
+        if *owner != context {
             return Err(EPERM);
         }
-        owner.depth -= 1;
-        let free = owner.depth == 0;
-        let contended = free && owner.contended;
-        if free {
+        *depth -= 1;
+        if *depth == 0 {
             slot.remove();
+            return Ok(true);
         }
-        Ok(Released { free, contended })
+        Ok(false)
     }
 }
 
@@ -161,11 +137,15 @@ fn direct_mutexes<M: Mem>(mem: &M) -> Result<&RefCell<Mutexes>, Stop> {
 fn direct_lock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop> {
     let kind = mem.u32(mutex.wrapping_add(MUTEX_KIND))?;
     let services = mem.services();
-    direct_mutexes(mem)?
+    let result = direct_mutexes(mem)?
         .borrow_mut()
         .acquire(mutex, services.context, kind)
-        .map(Ret::from)
-        .ok_or(Stop::Guest)
+        .ok_or(Stop::Guest)?;
+    if result == 0 {
+        // SAFETY: the body runs on the execution owner with live shared services.
+        unsafe { adv_machine::service::work(services) };
+    }
+    Ok(result.into())
 }
 
 fn direct_unlock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop> {
@@ -180,16 +160,12 @@ fn direct_unlock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop
     {
         return Err(Stop::Guest);
     }
-    match locks.release(mutex, services.context) {
-        Ok(released) => {
-            if released.contended {
-                // SAFETY: the body runs on the execution owner with live shared services.
-                unsafe { adv_machine::service::work(services) };
-            }
-            Ok(0u32.into())
-        }
-        Err(code) => Ok(code.into()),
+    if let Err(code) = locks.release(mutex, services.context) {
+        return Ok(code.into());
     }
+    // SAFETY: the body runs on the execution owner with live shared services.
+    unsafe { adv_machine::service::work(services) };
+    Ok(0u32.into())
 }
 
 #[derive(Default)]
@@ -271,15 +247,12 @@ fn lock_mutex(env: &mut Env<'_>, mutex: u32) -> Outcome {
         return Outcome::Fail(format!("mutex at {mutex:#x} is not readable"));
     };
     let context = env.context;
-    let taken = locks(env)
+    match locks(env)
         .mutexes
         .borrow_mut()
-        .acquire(mutex, context, kind);
-    match taken {
-        Some(code) => {
-            env.sys.poll_observation(Observation::Local);
-            Outcome::Return(code)
-        }
+        .acquire(mutex, context, kind)
+    {
+        Some(code) => Outcome::Return(code),
         None => retry(lock_mutex, mutex),
     }
 }
@@ -296,8 +269,7 @@ fn mutex_unlock(env: &mut Env<'_>) -> Outcome {
         Ok(released) => released,
         Err(code) => return Outcome::Return(code),
     };
-    let mut dirty = false;
-    if released.free
+    if released
         && let Some(surface) = env
             .ext
             .try_get::<adv_nt::native::UserServices>()
@@ -311,19 +283,13 @@ fn mutex_unlock(env: &mut Env<'_>) -> Outcome {
                 env.cpu.read_u32(at + 12).ok()? as i32,
             ])
         };
-        dirty = read_rect(surface + adv_nt::native::WINDOW_SURFACE_RECT)
+        let dirty = read_rect(surface + adv_nt::native::WINDOW_SURFACE_RECT)
             .zip(read_rect(surface + adv_nt::native::WINDOW_SURFACE_BOUNDS))
             .and_then(|(rect, bounds)| adv_nt::native::window_surface_dirty(rect, bounds))
             .is_some();
         env.ext
             .get::<adv_nt::native::UserServices>()
             .mark_surface_dirty(surface, dirty.then_some(context));
-    }
-    // Inside a peek an unclassified call is an observation, so name the work.
-    if released.contended || dirty {
-        env.sys.poll_work();
-    } else {
-        env.sys.poll_observation(Observation::Local);
     }
     Outcome::Return(0)
 }
@@ -435,25 +401,17 @@ fn mutexes_lock_recurse_unlock_and_block_contenders() {
     .unwrap();
     let (mutex, stack) = (0x410000, 0x410800);
     m.cpu.map(mutex, 4096, Prot::RW).unwrap();
-    m.sys.spawn(&mut m.cpu, "main", 0, &[], 4096).unwrap();
     m.cpu
         .write_u32(mutex + MUTEX_KIND, MUTEX_RECURSIVE)
         .unwrap();
     m.cpu.write_u32(stack + 4, mutex).unwrap();
     m.cpu.set_reg(Reg::Esp, stack);
     m.cpu.set_reg(Reg::Edx, 0x12345678);
-    let owner = |depth, contended| {
-        Some(Owner {
-            context: 0,
-            depth,
-            contended,
-        })
-    };
     for (name, context, result, held) in [
-        ("pthread_mutex_lock", 0, Some(0), owner(1, false)),
-        ("pthread_mutex_lock", 0, Some(0), owner(2, false)),
-        ("pthread_mutex_unlock", 0, Some(0), owner(1, false)),
-        ("pthread_mutex_lock", 1, None, owner(1, true)),
+        ("pthread_mutex_lock", 0, Some(0), Some((0, 1))),
+        ("pthread_mutex_lock", 0, Some(0), Some((0, 2))),
+        ("pthread_mutex_unlock", 0, Some(0), Some((0, 1))),
+        ("pthread_mutex_lock", 1, None, Some((0, 1))),
         ("pthread_mutex_unlock", 0, Some(0), None),
     ] {
         let entry = m.resolve_import(crate::LIBC, name).unwrap();
@@ -542,7 +500,6 @@ fn unlocking_a_tracked_window_surface_mutex_records_and_clears_dirty_writer() {
     let (surface, stack) = (0x410000, 0x410800);
     let mutex = surface + adv_nt::native::WINDOW_SURFACE_MUTEX;
     m.cpu.map(surface, 4096, Prot::RW).unwrap();
-    m.sys.spawn(&mut m.cpu, "main", 0, &[], 4096).unwrap();
     m.ext
         .get_or_default::<adv_nt::native::UserServices>()
         .surface(surface, true);
@@ -617,55 +574,5 @@ fn unlocking_a_tracked_window_surface_mutex_records_and_clears_dirty_writer() {
         !m.ext
             .get::<adv_nt::native::UserServices>()
             .has_dirty_surfaces()
-    );
-}
-
-#[cfg(test)]
-// spec: PROC-CLOCK-7
-#[test]
-fn only_contended_releases_are_news_to_polling_contexts() {
-    use adv_cpu::backend::{Guest, Prot};
-    use adv_cpu::body::{Body, GuestMem, Scratch};
-    use adv_machine::{Clock, Machine, layout::PARK_ADDR, service::Thread};
-    let mut m = Machine::new(
-        adv_cpu::JitCpu::new(PARK_ADDR, false).unwrap(),
-        crate::Platform,
-        Clock::virtual_time(),
-    )
-    .unwrap();
-    let mutex = 0x410000;
-    m.cpu.map(mutex, 4096, Prot::RW).unwrap();
-    m.ext.insert(UserServices::default());
-    for name in ["pthread_mutex_lock", "pthread_mutex_unlock"] {
-        m.resolve_import(crate::LIBC, name).unwrap();
-        let mut env = Env {
-            context: 0,
-            cpu: &mut m.cpu,
-            sys: &mut m.sys,
-            ext: &mut m.ext,
-            thunk: 0,
-        };
-        bind(&mut env, name);
-    }
-    let thread = Thread::default();
-    let mut services = m.sys.services(&m.ext);
-    services.thread_state = std::ptr::from_ref(&thread).cast();
-    let mut invoke = |body: Body, context| {
-        services.context = context;
-        let mut scratch = Scratch::default();
-        let mut mem = GuestMem::for_body(&mut m.cpu, &mut scratch, services);
-        let result = (body.full)(&mut mem, [mutex, 0, 0, 0, 0, 0, 0]).map(|ret| ret.value);
-        (result, thread.new_work.replace(false))
-    };
-    assert_eq!(invoke(LOCK, 1), (Ok(0), false));
-    assert_eq!(invoke(UNLOCK, 1), (Ok(0), false));
-    assert_eq!(invoke(LOCK, 1), (Ok(0), false));
-    assert_eq!(invoke(LOCK, 2), (Err(Stop::Guest), false));
-    assert_eq!(invoke(UNLOCK, 1), (Ok(0), true), "context 2 retries");
-    assert_eq!(invoke(LOCK, 2), (Ok(0), false));
-    assert_eq!(
-        invoke(UNLOCK, 2),
-        (Ok(0), false),
-        "the mark ends with its owner"
     );
 }
