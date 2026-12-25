@@ -9,6 +9,7 @@ import android.os.Build
 import android.util.SparseArray
 import android.util.SparseIntArray
 import android.view.ActionMode
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.RoundedCorner
 import android.view.SurfaceHolder
@@ -25,6 +26,7 @@ import kotlin.math.roundToInt
 private const val TARGET_OVERLAY = 0
 private const val TARGET_GAME = 1
 private const val TARGET_EDGE = 2
+private const val TARGET_MOUSE = 3
 
 /** `nativePen` actions beyond MotionEvent's own down, up, move and cancel. */
 private const val PEN_HOVER = 7
@@ -34,6 +36,28 @@ private const val PEN_BUTTONS = 11
 /** The stylus barrel buttons in `nativePen`'s button mask. */
 private const val PEN_PRIMARY = 1
 private const val PEN_SECONDARY = 2
+
+/** `nativeMouse`'s button mask. */
+private const val MOUSE_LEFT = 1
+private const val MOUSE_RIGHT = 2
+private const val MOUSE_MIDDLE = 4
+
+private fun mouseButtons(event: MotionEvent): Int {
+    val state = event.buttonState
+    var buttons = 0
+    if (state and MotionEvent.BUTTON_PRIMARY != 0) buttons = buttons or MOUSE_LEFT
+    if (state and MotionEvent.BUTTON_SECONDARY != 0) buttons = buttons or MOUSE_RIGHT
+    if (state and MotionEvent.BUTTON_TERTIARY != 0) buttons = buttons or MOUSE_MIDDLE
+    return buttons
+}
+
+/**
+ * A mouse or trackpad pointer. A trackpad's gestures, such as a two-finger
+ * swipe, are fingers with no button, which the finger gestures read as such.
+ */
+private fun isMouse(event: MotionEvent, index: Int): Boolean =
+    event.getToolType(index) == MotionEvent.TOOL_TYPE_MOUSE ||
+        (!isPen(event, index) && event.isFromSource(InputDevice.SOURCE_MOUSE) && event.buttonState != 0)
 
 private fun isPen(event: MotionEvent, index: Int): Boolean {
     val tool = event.getToolType(index)
@@ -163,11 +187,11 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         activity.nativeSurfaceDestroyed(holder.surface, frame.width(), frame.height())
     }
 
-    private fun routePointer(x: Float, y: Float, isPen: Boolean = false): Int {
+    private fun routePointer(x: Float, y: Float, precise: Boolean = false): Int {
         val density = resources.displayMetrics.density
         if (!activity.nativeRouteTouch(x / density, y / density)) return TARGET_OVERLAY
-        // A stylus tip is never a system edge-swipe gesture; route straight to the game.
-        if (isPen) return TARGET_GAME
+        // A stylus tip or a mouse is never a system edge-swipe gesture; route straight to the game.
+        if (precise) return TARGET_GAME
         // Let a system gesture or transient bar swipe start without sending motion to Wine.
         val edge = x < gestureInsets.left || x >= width - gestureInsets.right ||
             y < gestureInsets.top || y >= height - gestureInsets.bottom
@@ -183,8 +207,12 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         }
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
             val idx = event.actionIndex
-            val target = routePointer(event.getX(idx), event.getY(idx), isPen(event, idx))
-            pointerTargets.put(event.getPointerId(idx), target)
+            val mouse = isMouse(event, idx)
+            val target = routePointer(event.getX(idx), event.getY(idx), mouse || isPen(event, idx))
+            pointerTargets.put(
+                event.getPointerId(idx),
+                if (mouse && target == TARGET_GAME) TARGET_MOUSE else target,
+            )
         }
 
         fun targetOf(index: Int): Int =
@@ -203,6 +231,14 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
                 val radius = event.getTouchMajor(index) / 2f / resources.displayMetrics.density
                 activity.nativeTouch(event.getPointerId(index), pointerAction, x, y, radius)
             }
+        }
+
+        fun forwardMouse(index: Int, held: Boolean) {
+            // A press always holds something, even from a source that names no button.
+            val buttons = if (held) mouseButtons(event).takeIf { it != 0 } ?: MOUSE_LEFT else 0
+            activity.nativeMouse(
+                event.getX(index) - surfaceView.left, event.getY(index) - surfaceView.top, buttons,
+            )
         }
 
         // AND-APP-18: touches starting in system gesture or transient bar strips
@@ -225,6 +261,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
                 val idx = event.actionIndex
                 when (targetOf(idx)) {
                     TARGET_GAME -> forwardGame(idx, MotionEvent.ACTION_DOWN)
+                    TARGET_MOUSE -> forwardMouse(idx, true)
                     TARGET_EDGE -> {
                         val x = event.getX(idx)
                         val y = event.getY(idx)
@@ -242,6 +279,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
                 for (index in 0 until event.pointerCount) {
                     when (targetOf(index)) {
                         TARGET_GAME -> forwardGame(index, MotionEvent.ACTION_MOVE)
+                        TARGET_MOUSE -> forwardMouse(index, true)
                         TARGET_EDGE -> {
                             val edge = edgeTouches.get(event.getPointerId(index))
                             if (edge != null && !edge.moved &&
@@ -263,6 +301,7 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
                         idx,
                         if (canceled) MotionEvent.ACTION_CANCEL else MotionEvent.ACTION_UP,
                     )
+                    TARGET_MOUSE -> forwardMouse(idx, false)
                     TARGET_EDGE -> {
                         val pointerId = event.getPointerId(idx)
                         val edge = edgeTouches.get(pointerId)
@@ -284,7 +323,10 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
             }
             MotionEvent.ACTION_CANCEL -> {
                 for (index in 0 until event.pointerCount) {
-                    if (targetOf(index) == TARGET_GAME) forwardGame(index, MotionEvent.ACTION_CANCEL)
+                    when (targetOf(index)) {
+                        TARGET_GAME -> forwardGame(index, MotionEvent.ACTION_CANCEL)
+                        TARGET_MOUSE -> forwardMouse(index, false)
+                    }
                 }
                 edgeTouches.clear()
             }
@@ -316,11 +358,21 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
     }
 
     /**
-     * AND-APP-14: a pen hovering over the game moves its mouse; over the
-     * overlay it reaches the webview, so the quick radial can light a slot.
+     * AND-APP-14: a pen or mouse hovering over the game moves its mouse; over
+     * the overlay it reaches the webview, so the quick radial can light a slot.
      */
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
-        if (!isPen(event, 0)) return super.dispatchHoverEvent(event)
+        if (!isPen(event, 0)) {
+            // The exit before a press, or at the view's edge, moves nothing.
+            if (event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+                event.actionMasked != MotionEvent.ACTION_HOVER_EXIT &&
+                routePointer(event.x, event.y, true) == TARGET_GAME
+            ) {
+                activity.nativeMouse(event.x - surfaceView.left, event.y - surfaceView.top, 0)
+                return true
+            }
+            return super.dispatchHoverEvent(event)
+        }
         val over = event.actionMasked != MotionEvent.ACTION_HOVER_EXIT &&
             routePointer(event.x, event.y) != TARGET_OVERLAY
         if (over) {
@@ -349,6 +401,13 @@ class GameContainer(private val activity: MainActivity, val webView: WebView) :
         ) {
             activity.nativePen(PEN_BUTTONS, 0f, 0f, false, penButtons(event))
             if (penHover) return true
+        }
+        // AND-APP-14: a mouse wheel over the game turns the guest's.
+        if (action == MotionEvent.ACTION_SCROLL && event.isFromSource(InputDevice.SOURCE_MOUSE) &&
+            routePointer(event.x, event.y, true) == TARGET_GAME
+        ) {
+            activity.nativeWheel(event.getAxisValue(MotionEvent.AXIS_VSCROLL))
+            return true
         }
         return super.dispatchGenericMotionEvent(event)
     }

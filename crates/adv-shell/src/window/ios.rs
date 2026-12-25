@@ -1,28 +1,29 @@
 //! The iOS game view: a black `UIView` whose frame sublayer is the
-//! presentation `CAMetalLayer`, forwarding touches and hardware keys to the
+//! presentation `CAMetalLayer`, forwarding touches, a mouse and hardware keys to the
 //! shared mobile input policy. The host inserts it below its transparent
 //! webview. As on macOS, frames render at canvas size and Core Animation
 //! scales the layer, so no display-resolution pass runs (HOST-VIEW-9).
 use super::GameView;
 pub use crate::mobile::TouchAction;
 pub(crate) use crate::mobile::key_message as message;
-use crate::mobile::{Insets, Layout, Occlusion, Rect};
+use crate::mobile::{Insets, Layout, MouseButtons, Occlusion, Rect, WheelTurn, overlay_key};
 use crate::overlay::{Router, Target};
 use objc2::Message;
 use objc2::rc::{Allocated, Retained};
 use objc2::runtime::{AnyObject, NSObject, ProtocolObject};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
-use objc2_foundation::{NSObjectProtocol, NSSet, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSSet, NSString};
 
 use objc2_quartz_core::{CALayer, CATransaction};
 use objc2_ui_kit::UIViewAutoresizing;
 use objc2_ui_kit::{
-    UICanvasFeedbackGenerator, UIColor, UIEvent, UIGestureRecognizer, UIGestureRecognizerDelegate,
-    UIGestureRecognizerState, UIHoverGestureRecognizer, UIPencilInteraction,
-    UIPencilInteractionDelegate, UIPencilInteractionPhase, UIPencilInteractionSqueeze,
-    UIPencilInteractionTap, UIPencilPreferredAction, UIPress, UIPressesEvent, UIRectEdge,
-    UIResponder, UIScreenEdgePanGestureRecognizer, UITouch, UITouchPhase, UITouchType, UIView,
+    UICanvasFeedbackGenerator, UIColor, UIEvent, UIEventButtonMask, UIGestureRecognizer,
+    UIGestureRecognizerDelegate, UIGestureRecognizerState, UIHoverGestureRecognizer,
+    UIPanGestureRecognizer, UIPencilInteraction, UIPencilInteractionDelegate,
+    UIPencilInteractionPhase, UIPencilInteractionSqueeze, UIPencilInteractionTap,
+    UIPencilPreferredAction, UIPress, UIPressesEvent, UIRectEdge, UIResponder,
+    UIScreenEdgePanGestureRecognizer, UIScrollTypeMask, UITouch, UITouchPhase, UITouchType, UIView,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Weak;
@@ -38,6 +39,8 @@ pub struct Ivars {
     /// The trackpad or pen cursor, above the frame.
     cursor: Retained<UIView>,
     cursor_style: Cell<crate::mobile::CursorStyle>,
+    /// A mouse or trackpad button is down on the view.
+    mouse_down: Cell<bool>,
     /// An Apple Pencil hovers over the view.
     pencil_hover: Cell<bool>,
     /// Where the Pencil was last seen, in points, for its feedback.
@@ -97,24 +100,26 @@ define_class!(
             true
         }
         #[unsafe(method(touchesBegan:withEvent:))]
-        fn touches_began(&self, touches: &NSSet<UITouch>, _: Option<&UIEvent>) {
-            self.touches(touches);
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            // A tap on the overlay may have left the focus there.
+            self.take_keyboard();
+            self.touches(touches, event);
         }
         #[unsafe(method(touchesMoved:withEvent:))]
-        fn touches_moved(&self, touches: &NSSet<UITouch>, _: Option<&UIEvent>) {
-            self.touches(touches);
+        fn touches_moved(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.touches(touches, event);
         }
         #[unsafe(method(touchesEnded:withEvent:))]
-        fn touches_ended(&self, touches: &NSSet<UITouch>, _: Option<&UIEvent>) {
-            self.touches(touches);
+        fn touches_ended(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.touches(touches, event);
         }
         #[unsafe(method(touchesCancelled:withEvent:))]
-        fn touches_cancelled(&self, touches: &NSSet<UITouch>, _: Option<&UIEvent>) {
-            self.touches(touches);
+        fn touches_cancelled(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.touches(touches, event);
         }
         /// Pencil hover (iPadOS 16.1 or later on an iPad that senses it).
-        /// A mouse or trackpad also hovers, always at zero height; the
-        /// system draws its pointer, so it moves nothing here.
+        /// A mouse or trackpad also hovers, always at zero height; it moves
+        /// the guest's mouse under the pointer the system draws.
         #[unsafe(method(hover:))]
         fn hover(&self, recognizer: &UIHoverGestureRecognizer) {
             let Some(game) = self.ivars().game.upgrade() else {
@@ -133,18 +138,36 @@ define_class!(
                 }
                 return;
             }
+            let scale = self.contentScaleFactor();
+            let at = recognizer.locationInView(Some(self));
             if !self.ivars().pencil_hover.get() && recognizer.zOffset() <= 0.0 {
+                // While a button is down its touch reports the position.
+                if !self.ivars().mouse_down.get() {
+                    game.mouse_pointer(
+                        (at.x * scale) as f32,
+                        (at.y * scale) as f32,
+                        MouseButtons::default(),
+                    );
+                }
                 return;
             }
             self.ivars().pencil_hover.set(true);
-            let scale = self.contentScaleFactor();
-            let at = recognizer.locationInView(Some(self));
             self.ivars().pencil_at.set(at);
             game.pen_hover(
                 (at.x * scale) as f32,
                 (at.y * scale) as f32,
                 crate::mobile::PenButtons::default(),
             );
+        }
+        /// A mouse wheel, whose steps the system scales.
+        #[unsafe(method(wheel:))]
+        fn wheel(&self, recognizer: &UIPanGestureRecognizer) {
+            self.scrolled(recognizer, WheelTurn::Step);
+        }
+        /// Two fingers on a trackpad.
+        #[unsafe(method(scroll:))]
+        fn scroll(&self, recognizer: &UIPanGestureRecognizer) {
+            self.scrolled(recognizer, WheelTurn::Points);
         }
         #[unsafe(method(pressesBegan:withEvent:))]
         fn presses_began(&self, presses: &NSSet<UIPress>, event: Option<&UIPressesEvent>) {
@@ -180,6 +203,7 @@ impl HostView {
             next_pointer: Cell::new(0),
             cursor: cursor.clone(),
             cursor_style: Cell::new(crate::mobile::CursorStyle::Arrow),
+            mouse_down: Cell::new(false),
             pencil_hover: Cell::new(false),
             pencil_at: Cell::new(CGPoint::new(0.0, 0.0)),
             feedback: RefCell::new(None),
@@ -200,6 +224,23 @@ impl HostView {
             )
         };
         this.addGestureRecognizer(&hover);
+        for (action, kind) in [
+            (sel!(wheel:), UIScrollTypeMask::Discrete),
+            (sel!(scroll:), UIScrollTypeMask::Continuous),
+        ] {
+            // SAFETY: HostView implements both with the recognizer argument.
+            let pan = unsafe {
+                UIPanGestureRecognizer::initWithTarget_action(
+                    UIPanGestureRecognizer::alloc(mtm),
+                    Some(&this),
+                    Some(action),
+                )
+            };
+            pan.setAllowedScrollTypesMask(kind);
+            // Scroll events only: touches keep their own path.
+            pan.setAllowedTouchTypes(&NSArray::new());
+            this.addGestureRecognizer(&pan);
+        }
         let pencil = UIPencilInteraction::new(mtm);
         pencil.setDelegate(Some(ProtocolObject::from_ref(&*this)));
         this.addInteraction(ProtocolObject::from_ref(&*pencil));
@@ -290,12 +331,35 @@ impl HostView {
             game.notify(super::ViewEvent::Layout(layout));
         }
     }
-    fn touches(&self, touches: &NSSet<UITouch>) {
+    /// Whether the overlay takes key presses now.
+    fn keyboard_claimed(&self) -> bool {
+        self.superview()
+            .and_then(|parent| parent.downcast::<GameContainer>().ok())
+            .is_some_and(|container| container.keyboard() == Target::Overlay)
+    }
+    /// Makes the game the keyboard's target unless the overlay claims it.
+    fn take_keyboard(&self) {
+        if !self.isFirstResponder() && !self.keyboard_claimed() {
+            self.becomeFirstResponder();
+        }
+    }
+    fn scrolled(&self, recognizer: &UIPanGestureRecognizer, turn: fn(f32) -> WheelTurn) {
+        let travel = recognizer.translationInView(Some(self)).y;
+        recognizer.setTranslation_inView(CGPoint::new(0.0, 0.0), Some(self));
+        if let Some(game) = self.ivars().game.upgrade() {
+            game.mouse_wheel(turn(travel as f32));
+        }
+    }
+    fn touches(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
         let Some(game) = self.ivars().game.upgrade() else {
             return;
         };
         let scale = self.contentScaleFactor();
         for touch in touches.iter() {
+            if touch.r#type() == UITouchType::IndirectPointer {
+                self.mouse_touch(&game, &touch, event);
+                continue;
+            }
             let key = Retained::as_ptr(&touch) as usize;
             let action = match touch.phase() {
                 UITouchPhase::Began => TouchAction::Down,
@@ -329,6 +393,27 @@ impl HostView {
                 game.touch(pointer, action, x, y, touch.majorRadius() as f32);
             }
         }
+    }
+    /// A mouse or trackpad button is down, moved while down or lifted.
+    fn mouse_touch(&self, game: &GameView, touch: &UITouch, event: Option<&UIEvent>) {
+        let down = matches!(
+            touch.phase(),
+            UITouchPhase::Began | UITouchPhase::Moved | UITouchPhase::Stationary
+        );
+        self.ivars().mouse_down.set(down);
+        let mask = event.map_or(UIEventButtonMask::empty(), |event| event.buttonMask());
+        let held = |button| down && mask.contains(button);
+        let mut buttons = MouseButtons {
+            left: held(UIEventButtonMask::Primary),
+            right: held(UIEventButtonMask::Secondary),
+            // UIEventButtonMaskForButtonNumber(3).
+            middle: held(UIEventButtonMask(1 << 2)),
+        };
+        // A press always holds something: a trackpad tap may name no button.
+        buttons.left |= down && !buttons.any();
+        let scale = self.contentScaleFactor();
+        let at = touch.locationInView(Some(self));
+        game.mouse_pointer((at.x * scale) as f32, (at.y * scale) as f32, buttons);
     }
     /// Hands a Pencil double tap or squeeze to the game view, with where the
     /// Pencil hovers, in points, when the system knows.
@@ -375,14 +460,15 @@ impl HostView {
         let Some(game) = self.ivars().game.upgrade() else {
             return false;
         };
+        let claimed = self.keyboard_claimed();
         let mut handled = true;
         for press in presses.iter() {
             match press
                 .key(MainThreadMarker::from(self))
                 .map(|key| key.keyCode().0)
             {
-                Some(code) if key(code as i32).is_some() => game.key(code as i32, down),
-                _ => handled = false,
+                Some(code) => handled &= game.key(code as i32, down, false, claimed),
+                None => handled = false,
             }
         }
         handled
@@ -524,6 +610,16 @@ pub(crate) fn key(code: i32) -> Option<(u32, u32)> {
         0x50 => (0x25, 0x14b),
         0x51 => (0x28, 0x150),
         0x52 => (0x26, 0x148),
+        0x53 => return overlay_key(0x90),
+        0x54 => return overlay_key(0x6f),
+        0x55 => return overlay_key(0x6a),
+        0x56 => return overlay_key(0x6d),
+        0x57 => return overlay_key(0x6b),
+        0x58 => return overlay_key(0x10d),
+        0x59..=0x61 => return overlay_key(0x61 + (code - 0x59) as u32),
+        0x62 => return overlay_key(0x60),
+        0x63 => return overlay_key(0x6e),
+        0x65 => return overlay_key(0x5d),
         0xe0 => (0x11, 0x1d),
         0xe1 => (0x10, 0x2a),
         0xe2 => (0x12, 0x38),
@@ -654,6 +750,26 @@ impl GameContainer {
     pub fn set_overlay_visible(&self, visible: bool) {
         let game = self.ivars().game.borrow().is_some();
         self.ivars().webview.setHidden(game && !visible);
+    }
+
+    fn keyboard(&self) -> Target {
+        self.ivars().router.lock().unwrap().keyboard()
+    }
+
+    /// Gives the hardware keyboard to whoever the overlay's claim names, as
+    /// on macOS. Without a game the webview keeps it.
+    pub fn focus_keyboard(&self) {
+        let game = self.ivars().game.borrow().clone();
+        let Some(game) = game else {
+            return;
+        };
+        match self.keyboard() {
+            Target::Game => game.take_keyboard(),
+            Target::Overlay if game.isFirstResponder() => {
+                self.ivars().webview.becomeFirstResponder();
+            }
+            Target::Overlay => {}
+        }
     }
 
     /// Outside play, only the leading edge goes back, and only with a destination.

@@ -52,6 +52,8 @@ targets:
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp, _smb._tcp]
         NSFaceIDUsageDescription: Verify your identity before revealing, copying or exporting saved API keys.
         NSLocalNetworkUsageDescription: Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.
+        # A mouse reports its buttons and wheel instead of posing as a finger.
+        UIApplicationSupportsIndirectInputEvents: true
         UIStatusBarHidden: true
         UILaunchStoryboardName: LaunchScreen
         UIRequiredDeviceCapabilities: [arm64, metal]

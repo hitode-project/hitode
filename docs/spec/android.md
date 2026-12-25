@@ -67,6 +67,14 @@ Choreographer callbacks MUST publish display refresh timestamps and periods to t
 **Applies to**: Android
 **Verification**: Review — MotionEvent dispatch runs on a device; the overlay Router has unit tests.
 
+### AND-APP-20 Hardware keys
+
+**Rule**: A hardware key MUST reach the game unless the overlay claims the keyboard. Its release MUST go where its press went. Back, volume and media keys MUST stay with the system.
+**Applies to**: Android, iOS
+**Verification**: Test
+
+The system repeats a held key. A repeat stays out of the game when the game did not get the press. So the Enter that closes a prompt does not also advance the text. A keyboard or receiver may call itself a gamepad. It counts as one only with face buttons, and its arrow keys stay keys.
+
 ### AND-APP-13 Game sessions
 
 **Rule**: The launcher MUST create and drive game sessions on the activity's UI thread, at most one at a time, using the SurfaceView's current window. A session MUST be paused while the activity is paused, audio focus is lost or the overlay holds a pause. Game mode MUST begin when a session starts and end when it finishes, hiding the trackpad cursor.
@@ -87,6 +95,8 @@ The quick radial opens with a light haptic tick. The mean travel of the fingers 
 The overlay can lock Ctrl down, which a visual novel reads as skip. The next finger on the game lets it go and reaches the game no further, so stopping a skip never clicks. Fingers that land before that one lifts are ignored as well. A controller's confirm button or R1 also lets go, and that press is not sent. A pause lets go too, and the overlay clears every control that showed the lock.
 
 A pen is a precise mouse, outside the finger gestures. Its tip presses left where it lands and drags until it lifts, holding a quick tap for 100 ms. A pen in hover range moves the mouse and shows the cursor. Hovering, a side-button click clicks right there, and a 500 ms hold opens the quick radial above the tip. The tip touching with the side button held clicks right there, or opens the radial after 500 ms. A press ends without a click when the pen leaves range or the window loses focus. The second button makes the tip press middle, and the eraser presses right. Fingers are ignored while the tip touches, and wide contacts for 500 ms after the pen was seen. A pen that only hovers leaves two-finger gestures alone. Apple Pencil's double tap and squeeze move the mouse under a hovering Pencil, then run an overlay shortcut. By default a double tap clicks right and a squeeze opens the radial. A gesture set to do nothing in Settings is ignored. Apple Pencil Pro ticks as a radial choice moves and taps firmer as it runs.
+
+A mouse is a mouse, outside the finger gestures. It moves the guest's mouse without pressing. Its left, right and middle buttons press at once and hold until they lift, so a drag needs no wait. Its wheel turns the guest's in whole notches, with a partial turn waiting for the next. A trackpad's two fingers turn one notch per 16 points. The system draws its pointer, so the other cursors hide until a finger or a stick moves the mouse. A mouse press lets go of a locked Ctrl as a finger does. Pressing Ctrl on a hardware keyboard also ends the lock and then holds it. Clicks at the screen's edges are never system gestures.
 
 A Bluetooth S Pen's eight air actions reach the activity as `KEYCODE_BUTTON_1` onwards, declared in `spen_remote_actions.xml`. Each runs an overlay shortcut, like Apple Pencil's gestures. A click with Ctrl locked only lets Ctrl go. While paused, only a pen shortcut bound to the menu works, closing it. Settings and the pause menu list air actions only on Samsung devices with an S Pen. A note says the pen needs air actions and gives the settings path that enables them. Apple Pencil's gestures are listed only on an iPad. Settings edits the shared set, and the pause menu can also give a game its own.
 

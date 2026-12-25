@@ -19,13 +19,16 @@ pub use input::TouchAction;
 #[cfg(target_os = "android")]
 type SurfaceSink = Box<dyn Fn(Option<NonNull<ndk_sys::ANativeWindow>>) -> Result<(), String>>;
 use crate::mobile::{
-    ButtonState, CursorStyle, Gesture, Gestures, Pen, PenButtons, PenOutput, PenTool, TouchMode,
+    ButtonState, CursorStyle, Gesture, Gestures, HeldKeys, KeyOwner, Mouse, MouseButtons, Pen,
+    PenButtons, PenOutput, PenTool, TouchMode, WheelTurn,
 };
 
 use crate::radial::RadialInput;
 
 /// The pointer id the pen's tip takes in [`crate::mobile::CtrlLock`].
 const PEN_POINTER: i32 = i32::MIN;
+/// The pointer id a mouse takes there.
+const MOUSE_POINTER: i32 = i32::MIN + 1;
 
 /// What the game view tells its host.
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +93,9 @@ pub struct GameView {
     pen: RefCell<Pen>,
     /// How the pen's cursor shows while it hovers; None out of range.
     pen_cursor: Cell<Option<CursorStyle>>,
+    mouse: RefCell<Mouse>,
+    /// A mouse moved last. The system draws its pointer, so no other shows.
+    system_pointer: Cell<bool>,
     /// Fingers taken for a palm, ignored until they lift.
     palms: RefCell<Vec<i32>>,
     /// View pixels per point.
@@ -119,7 +125,7 @@ pub struct GameView {
     control: Cell<bool>,
     /// The overlay locked Ctrl down ([`GameView::set_ctrl_lock`]).
     ctrl_lock: RefCell<crate::mobile::CtrlLock>,
-    physical_keys: RefCell<std::collections::BTreeSet<i32>>,
+    physical_keys: RefCell<HeldKeys>,
     keys: RefCell<Arc<adv_sync::input::KeyState>>,
     pub(crate) frame_clock: Cell<bool>,
     pub(crate) period: Cell<i64>,
@@ -155,6 +161,8 @@ impl GameView {
             gestures: RefCell::new(Gestures::default()),
             pen: RefCell::default(),
             pen_cursor: Cell::new(None),
+            mouse: RefCell::default(),
+            system_pointer: Cell::new(false),
             palms: RefCell::default(),
             touch_scale: Cell::new(1.0),
             mode: Cell::new(TouchMode::Direct),
@@ -174,7 +182,7 @@ impl GameView {
             toggle_control: Cell::new(false),
             control: Cell::new(false),
             ctrl_lock: RefCell::default(),
-            physical_keys: RefCell::new(Default::default()),
+            physical_keys: RefCell::default(),
             keys: RefCell::new(Arc::default()),
             frame_clock: Cell::new(false),
             period: Cell::new(0),
@@ -304,7 +312,10 @@ impl GameView {
         {
             return;
         }
-        if self.mode.get() == TouchMode::Direct && self.gamepad_cursor.replace(false) {
+        let had_pointer = self.system_pointer.replace(false);
+        if (self.mode.get() == TouchMode::Direct && self.gamepad_cursor.replace(false))
+            || had_pointer
+        {
             self.show_cursor();
         }
         let now = self.now();
@@ -402,6 +413,41 @@ impl GameView {
         if !self.paused.get() {
             let out = self.pen.borrow_mut().set_buttons(buttons, self.now());
             self.pen_outputs(out);
+        }
+    }
+
+    /// A mouse or trackpad pointer moved to a point in view pixels, or
+    /// pressed or let go of a button there (AND-APP-14).
+    pub fn mouse_pointer(&self, x: f32, y: f32, buttons: MouseButtons) {
+        if self.paused.get() {
+            return;
+        }
+        let held = self.mouse.borrow().held().any();
+        let action = match (held, buttons.any()) {
+            (false, false) => None,
+            (false, true) => Some(TouchAction::Down),
+            (true, true) => Some(TouchAction::Move),
+            (true, false) => Some(TouchAction::Up),
+        };
+        let swallowed = action.is_some_and(|action| self.swallow(MOUSE_POINTER, action));
+        self.gamepad_cursor.set(false);
+        if !self.system_pointer.replace(true) {
+            self.show_cursor();
+        }
+        let gestures = self.mouse.borrow_mut().update(x, y, buttons, swallowed);
+        for gesture in gestures {
+            self.gesture(gesture);
+        }
+    }
+
+    /// A mouse wheel or trackpad scrolled over the game.
+    pub fn mouse_wheel(&self, turn: WheelTurn) {
+        if self.paused.get() {
+            return;
+        }
+        let gesture = self.mouse.borrow_mut().wheel(turn);
+        if let Some(gesture) = gesture {
+            self.gesture(gesture);
         }
     }
 
@@ -622,6 +668,7 @@ impl GameView {
         let ny = (y + dy).clamp(0.0, canvas.1.saturating_sub(1) as f32);
         self.cursor.set((nx, ny));
         self.gamepad_cursor.set(true);
+        self.system_pointer.set(false);
         self.show_cursor();
         self.mouse(0x200, self.buttons.get().held(), self.cursor_position());
     }
@@ -698,9 +745,9 @@ impl GameView {
     fn show_cursor(&self) {
         let pen = self.pen_cursor.get();
         let style = pen.unwrap_or(CursorStyle::Arrow);
-        let point = (self.mode.get() == TouchMode::Trackpad
-            || self.gamepad_cursor.get()
-            || pen.is_some())
+        let point = (pen.is_some()
+            || (!self.system_pointer.get()
+                && (self.mode.get() == TouchMode::Trackpad || self.gamepad_cursor.get())))
         .then(|| {
             let (x, y) = self.cursor.get();
             crate::mobile::touch::client_point_in(self.frame_rectangle(), self.canvas.get(), x, y)
@@ -712,21 +759,31 @@ impl GameView {
         #[cfg(target_os = "android")]
         self.notify(ViewEvent::Cursor(point, style));
     }
-    pub fn key(&self, key_code: i32, mut down: bool) {
+    /// Offers a physical key; true when the game took it. `repeat` says the
+    /// system repeats a key already down, and `claimed` that the overlay
+    /// takes new presses ([`HeldKeys`]).
+    pub fn key(&self, key_code: i32, mut down: bool, repeat: bool, claimed: bool) -> bool {
         if self.paused.get() {
-            return;
+            return false;
         }
         let Some((key, scan)) = input::key(key_code) else {
-            return;
+            return false;
         };
-        let repeat = !self.physical_keys.borrow_mut().insert(key_code);
-        if !down {
-            self.physical_keys.borrow_mut().remove(&key_code);
-        }
+        let owner = self
+            .physical_keys
+            .borrow_mut()
+            .event(key_code, down, repeat, claimed);
+        let KeyOwner::Game { repeat } = owner else {
+            return false;
+        };
         if key == 0x11 {
+            // The key takes over from the overlay's lock.
+            if down && self.ctrl_lock.borrow_mut().clear() {
+                self.notify(ViewEvent::CtrlUnlocked);
+            }
             if self.toggle_control.get() {
                 if !down || repeat {
-                    return;
+                    return true;
                 }
                 down = !self.control.get();
             }
@@ -741,6 +798,7 @@ impl GameView {
             wparam,
             lparam,
         });
+        true
     }
     pub(crate) fn bind_keys(&self, keys: Arc<adv_sync::input::KeyState>) {
         *self.keys.borrow_mut() = keys;
@@ -800,6 +858,7 @@ impl GameView {
             self.show_cursor();
         }
         self.palms.borrow_mut().clear();
+        *self.mouse.borrow_mut() = Mouse::default();
         self.buttons.set(ButtonState::default());
         self.events.borrow_mut().retain(|event| {
             !matches!(

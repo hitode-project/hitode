@@ -806,6 +806,45 @@ pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePen(
     crate::game::pen(action, x, y, eraser != 0, buttons);
 }
 
+/// A mouse or trackpad pointer over the game (AND-APP-14): where it is, and
+/// the left (1), right (2) and middle (4) buttons it holds.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeMouse(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    x: jfloat,
+    y: jfloat,
+    buttons: jint,
+) {
+    crate::game::mouse(x, y, buttons);
+}
+
+/// A mouse wheel over the game, in notches away from the user.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeWheel(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    notches: jfloat,
+) {
+    crate::game::wheel(notches);
+}
+
+/// A hardware key (AND-APP-20). Returns whether the game took it; the
+/// webview or the system gets the others.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeKey(
+    _env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    code: jint,
+    down: jboolean,
+    repeat: jboolean,
+) -> jboolean {
+    let claimed = APP
+        .get()
+        .is_none_or(|app| app.state::<OverlayState>().router().keyboard() == Target::Overlay);
+    crate::game::key(code, down != 0, repeat != 0, claimed).into()
+}
+
 /// A Bluetooth S Pen air action (AND-APP-14), in the order of
 /// `res/xml/spen_remote_actions.xml`: click, double click, swipe up, down,
 /// left and right, then a clockwise and a counterclockwise circle.
