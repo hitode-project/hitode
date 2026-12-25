@@ -147,6 +147,11 @@ pub struct SyncLocalState {
     /// Non-default set tombstones (`work_key -> sync_set_id -> deleted_at_ms`).
     #[serde(default)]
     pub tombstones: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Persistent monotonic device-head publish sequence shared across active
+    /// pushes and passive LAN head snapshots so `seq` never mixes timestamps
+    /// with small counters.
+    #[serde(default)]
+    pub local_head_seq: u64,
     /// Per-transport cached device head documents keyed by `transport_id::device_id`.
     #[serde(default)]
     pub remote_head_cache: BTreeMap<String, CachedDeviceHeads>,
@@ -709,7 +714,18 @@ pub enum HeadPut {
 /// wrappers and in-memory test backends.
 pub trait SyncTransport: Sync {
     fn transport_id(&self) -> &str;
+    /// True for read-only local inbox transports that must never record
+    /// external publish confirmations or mutate remote head caches for self.
+    fn is_local_only(&self) -> bool {
+        false
+    }
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String>;
+    /// Opens and verifies an already-initialized remote repository (unlocking
+    /// any E2EE cipher) without creating a brand-new repository. Used by
+    /// conflict and compatibility resolution paths (`HOST-SAVE-10`).
+    fn ensure_existing_repo(&self) -> Result<RemoteRepoMeta, String> {
+        self.ensure_repo()
+    }
     fn list_devices(&self) -> Result<Vec<String>, String>;
     fn get_device_heads(
         &self,
@@ -1503,6 +1519,29 @@ impl SetSyncOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportDisposition {
+    /// Every set in the game was confirmed synchronized (or skipped only for a
+    /// benign local policy such as a temporary set or locked-backup protection).
+    Confirmed,
+    /// At least one set needs explicit user conflict or compat resolution.
+    NeedsResolution,
+    /// At least one set failed to sync (or work identity is unresolved) and
+    /// MUST stay queued in the Outbox rather than being confirmed as uploaded.
+    IncompleteRetryable,
+}
+
+fn is_benign_skip_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "deleted locally"
+            | "temporary save set active; skipped until reverted"
+            | "temporary session progress; skipped from auto-push"
+            | "cannot delete active or last save set via remote tombstone"
+            | "local set has locked backups; kept despite remote tombstone"
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameSyncReport {
@@ -1540,6 +1579,48 @@ impl GameSyncReport {
                 None => self.outcomes.push(outcome),
             }
         }
+    }
+
+    pub fn disposition(&self) -> ReportDisposition {
+        if self.outcomes.iter().any(|o| {
+            matches!(
+                o,
+                SetSyncOutcome::Conflict(_) | SetSyncOutcome::CompatForkRequired(_)
+            )
+        }) {
+            return ReportDisposition::NeedsResolution;
+        }
+        if self.work_key.is_none() {
+            return ReportDisposition::IncompleteRetryable;
+        }
+        let has_retryable_skip = self.outcomes.iter().any(|o| match o {
+            SetSyncOutcome::Skipped { reason, .. } => !is_benign_skip_reason(reason),
+            _ => false,
+        });
+        if has_retryable_skip {
+            return ReportDisposition::IncompleteRetryable;
+        }
+        ReportDisposition::Confirmed
+    }
+
+    pub fn has_adopted_remote(&self) -> bool {
+        self.outcomes.iter().any(|o| {
+            matches!(
+                o,
+                SetSyncOutcome::Pulled { .. }
+                    | SetSyncOutcome::CreatedLocalSet { .. }
+                    | SetSyncOutcome::DeletedLocalSet { .. }
+            )
+        })
+    }
+
+    pub fn first_retryable_skip(&self) -> Option<&str> {
+        self.outcomes.iter().find_map(|o| match o {
+            SetSyncOutcome::Skipped { reason, .. } if !is_benign_skip_reason(reason) => {
+                Some(reason.as_str())
+            }
+            _ => None,
+        })
     }
 }
 
@@ -2175,6 +2256,17 @@ fn refresh_active_local_head(
     if !has_tracked {
         return Ok(());
     }
+    // Guard against unplugged external drives or revoked storage permissions:
+    // never capture an empty or partial snapshot when the game directory itself
+    // is inaccessible.
+    let tracks_game_dir = meta
+        .profile
+        .locations
+        .iter()
+        .any(|l| l.enabled && l.anchor == saves::Anchor::GameDir);
+    if tracks_game_dir && !roots.game_folder.is_dir() {
+        return Err("game folder is currently unavailable".into());
+    }
     let prev_head = meta.head_rev.clone();
     if prev_head.is_none() {
         let mut has_live_data = false;
@@ -2226,6 +2318,10 @@ fn refresh_active_local_head(
             rev.origin_device_name = Some(identity.device_name.clone());
             save_revision(roots.data_dir, &rev).map_err(|e| e.to_string())?;
         }
+        if meta.suppressed_push_rev.is_some() {
+            meta.suppressed_push_rev = None;
+            save_set_meta(roots.data_dir, &meta).map_err(|e| e.to_string())?;
+        }
         if meta.compat.is_none() && !roots.exe.is_empty() {
             let exe_path = roots.game_folder.join(roots.exe);
             if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
@@ -2233,6 +2329,7 @@ fn refresh_active_local_head(
                 save_set_meta(roots.data_dir, &meta).map_err(|e| e.to_string())?;
             }
         }
+        bump_local_head_seq(roots.data_dir);
     }
     Ok(())
 }
@@ -2290,11 +2387,9 @@ fn phase1_collect_local(
             meta.work_key = Some(work_key.clone());
             save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
         }
-        // Populate active set's launch fingerprint even before first play so a
-        // fresh install of edition B detects an executable mismatch against
-        // edition A before pulling.
+        // Always validate the active set against the currently installed launch
+        // executable so swapping game builds/patches never bypasses compat checks.
         if meta.set_id == index.active_set_id
-            && meta.compat.is_none()
             && let Some(ref fp) = live_compat
         {
             meta.compat = Some(fp.clone());
@@ -2383,6 +2478,7 @@ enum StagedSetCommit {
     DeleteLocalSet {
         sync_set_id: String,
         local_set_id: String,
+        expected_head_rev: Option<String>,
         deleted_at: u64,
     },
 }
@@ -2470,9 +2566,23 @@ fn phase2_process_one_set(
             reason: "temporary save set active; skipped until reverted".into(),
         }));
     }
+    // Temporary one-shot session progress that was reverted on exit MUST NOT
+    // auto-push until the player permanently uses or advances the set (`HOST-SAVE-8`).
+    if let Some(snap) = local_snap
+        && let (Some(head), Some(suppressed)) = (
+            snap.head_rev.as_ref(),
+            snap.meta.suppressed_push_rev.as_deref(),
+        )
+        && head.rev_id == suppressed
+    {
+        return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::Skipped {
+            sync_set_id: ssid.to_owned(),
+            reason: "temporary session progress; skipped from auto-push".into(),
+        }));
+    }
 
     // Remote tombstone propagation for non-default inactive sets without locked
-    // backups or unpublished offline local progress.
+    // backups, interrupted transactions, or unpublished offline local progress.
     let has_unpublished_local_progress = local_snap
         .and_then(|snap| snap.head_rev.as_ref())
         .is_some_and(|local_rev| {
@@ -2506,6 +2616,7 @@ fn phase2_process_one_set(
             })
     };
     if let (Some(snap), Some(del_at)) = (local_snap, remote_tombstone)
+        && !has_pending_tx
         && ssid != DEFAULT_SET_NAME
         && !snap.is_active
         && snap.pinned_revs.is_empty()
@@ -2516,6 +2627,7 @@ fn phase2_process_one_set(
         return Ok(StagedSetCommit::DeleteLocalSet {
             sync_set_id: ssid.to_owned(),
             local_set_id: snap.meta.set_id.clone(),
+            expected_head_rev: snap.head_rev.as_ref().map(|r| r.rev_id.clone()),
             deleted_at: del_at,
         });
     }
@@ -3295,15 +3407,34 @@ fn phase3_commit_one_set(
         StagedSetCommit::DeleteLocalSet {
             sync_set_id,
             local_set_id,
+            expected_head_rev,
             deleted_at,
         } => {
             let _guard = saves::lock_profiles();
+            if load_pending_tx(roots.data_dir, &game.id).is_some() {
+                return Ok(SetSyncOutcome::Skipped {
+                    sync_set_id,
+                    reason: "interrupted save transaction blocks remote tombstone deletion".into(),
+                });
+            }
             let index = ensure_game_sets(roots.data_dir, &game.id, Some(work_key.to_owned()))
                 .map_err(|e| e.to_string())?;
-            if index.active_set_id == local_set_id || index.set_ids.len() <= 1 {
+            if index.active_set_id == local_set_id
+                || index.temporary_revert_to.as_deref() == Some(local_set_id.as_str())
+                || index.set_ids.len() <= 1
+            {
                 return Ok(SetSyncOutcome::Skipped {
                     sync_set_id,
                     reason: "cannot delete active or last save set via remote tombstone".into(),
+                });
+            }
+            let current_head =
+                load_set_meta(roots.data_dir, &local_set_id).and_then(|m| m.head_rev);
+            if current_head != expected_head_rev {
+                return Ok(SetSyncOutcome::Skipped {
+                    sync_set_id,
+                    reason: "local save set changed concurrently; kept despite remote tombstone"
+                        .into(),
                 });
             }
             if list_set_revisions(roots.data_dir, &local_set_id)
@@ -3533,9 +3664,11 @@ fn sync_game_once(
     }
 
     // Publish updated self head document (unlocked network), then merge state updates under lock.
+    // Local-only inbox transports NEVER publish externally or fabricate self-head
+    // publication records (otherwise offline tombstones could misclassify unpublished progress).
     let mut put = None;
-    if dirty_self_doc {
-        self_doc.seq = self_doc.seq.saturating_add(1);
+    if dirty_self_doc && !transport.is_local_only() {
+        self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
         self_doc.updated_at = library::now();
         let seen = Seen::of(working_state.remote_head_cache.get(&self_ckey));
         put = Some(transport.put_device_heads(&self_doc, seen)?);
@@ -3566,7 +3699,9 @@ fn sync_game_once(
                 .or_default()
                 .extend(set);
         }
-        if let Some(put) = put {
+        if let Some(put) = put
+            && !transport.is_local_only()
+        {
             remember_put(state, self_ckey, put, self_doc);
         }
     })?;
@@ -3763,7 +3898,9 @@ pub fn resolve_conflict_core(
         (identity, local_rev, load_sync_state(data_dir))
     };
 
-    // Phase 2 (unlocked): download and strictly verify every remote branch in the conflict.
+    // Phase 2 (unlocked): verify & unlock existing remote repo before any
+    // encrypted reads/writes (`HOST-SAVE-10`), then download every remote branch.
+    transport.ensure_existing_repo()?;
     let mut remote_revs: HashMap<String, RemoteRevision> = HashMap::new();
     for branch in &conflict.remote_branches {
         let (rrev, _) = download_revision_and_blobs(
@@ -3900,6 +4037,18 @@ pub fn resolve_conflict_core(
             rev
         } else {
             let win_rrev = &remote_revs[&primary_remote_id];
+            if is_active {
+                let live_compat =
+                    compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage)
+                        .ok()
+                        .or_else(|| meta.compat.clone());
+                if compat_mismatches(live_compat.as_ref(), win_rrev.compat.as_ref()) {
+                    return Err(
+                        "selected remote branch has an incompatible executable fingerprint and cannot overwrite the active save set; keep local or fork instead"
+                            .into(),
+                    );
+                }
+            }
             let mut extra_parents: Vec<String> = Vec::new();
             if let Some(ref lrev) = local_rev_opt {
                 extra_parents.push(lrev.rev_id.clone());
@@ -4116,16 +4265,22 @@ pub fn resolve_conflict_core(
         fork_set_ids.push(forked_meta.set_id);
     }
 
-    self_doc.seq = self_doc.seq.saturating_add(1);
+    self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
     self_doc.updated_at = library::now();
     let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
     let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
-    let put = transport.put_device_heads(&self_doc, seen)?;
+    let put = if transport.is_local_only() {
+        None
+    } else {
+        Some(transport.put_device_heads(&self_doc, seen)?)
+    };
     with_sync_state_mut(data_dir, |state| {
         for (k, v) in state_snap.set_ancestors {
             state.set_ancestors.insert(k, v);
         }
-        remember_put(state, self_ckey, put, self_doc);
+        if let Some(put) = put {
+            remember_put(state, self_ckey, put, self_doc);
+        }
     })?;
 
     Ok(ConflictResolutionResult {
@@ -4166,7 +4321,9 @@ pub fn resolve_compat_mismatch_core(
         load_or_create_device_identity(data_dir).map_err(|e| e.to_string())?
     };
 
-    // Phase 2 (unlocked): download & strictly verify remote revision & blobs.
+    // Phase 2 (unlocked): verify & unlock existing remote repo (`HOST-SAVE-10`)
+    // before downloading & strictly verifying remote revision & blobs.
+    transport.ensure_existing_repo()?;
     let (remote_rev, blobs_downloaded) = download_revision_and_blobs(
         data_dir,
         transport,
@@ -4245,11 +4402,15 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
-            self_doc.seq = self_doc.seq.saturating_add(1);
+            self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
             self_doc.updated_at = library::now();
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
             let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
-            let put = transport.put_device_heads(&self_doc, seen)?;
+            let put = if transport.is_local_only() {
+                None
+            } else {
+                Some(transport.put_device_heads(&self_doc, seen)?)
+            };
             let scope = scope_key(&mismatch.work_key, &mismatch.sync_set_id);
             with_sync_state_mut(data_dir, |state| {
                 state
@@ -4260,7 +4421,9 @@ pub fn resolve_compat_mismatch_core(
                 for (k, v) in state_snap.set_ancestors {
                     state.set_ancestors.insert(k, v);
                 }
-                remember_put(state, self_ckey, put, self_doc);
+                if let Some(put) = put {
+                    remember_put(state, self_ckey, put, self_doc);
+                }
             })?;
 
             Ok(SetSyncOutcome::CreatedLocalSet {
@@ -4289,6 +4452,20 @@ pub fn resolve_compat_mismatch_core(
                     return Err("compatibility mismatch is stale; re-sync before resolving".into());
                 }
                 let is_active = index.active_set_id == meta.set_id;
+                if is_active {
+                    let live_compat = compute_launch_fingerprint(
+                        &roots.game_folder.join(roots.exe),
+                        roots.codepage,
+                    )
+                    .ok()
+                    .or_else(|| meta.compat.clone());
+                    if compat_mismatches(live_compat.as_ref(), remote_rev.compat.as_ref()) {
+                        return Err(
+                            "incompatible executable fingerprints cannot overwrite active save sets; fork to a separate set instead"
+                                .into(),
+                        );
+                    }
+                }
                 let local_rev = remote_to_local_revision(&remote_rev, &meta.set_id);
                 let ctx = ApplyCtx {
                     game_id: &game.id,
@@ -4329,16 +4506,22 @@ pub fn resolve_compat_mismatch_core(
                         Vec::new(),
                     ),
                 );
-            self_doc.seq = self_doc.seq.saturating_add(1);
+            self_doc.seq = next_local_head_seq(data_dir, self_doc.seq)?;
             self_doc.updated_at = library::now();
             let self_ckey = cache_key(transport.transport_id(), &identity.device_id);
             let seen = Seen::of(state_snap.remote_head_cache.get(&self_ckey));
-            let put = transport.put_device_heads(&self_doc, seen)?;
+            let put = if transport.is_local_only() {
+                None
+            } else {
+                Some(transport.put_device_heads(&self_doc, seen)?)
+            };
             with_sync_state_mut(data_dir, |state| {
                 for (k, v) in state_snap.set_ancestors {
                     state.set_ancestors.insert(k, v);
                 }
-                remember_put(state, self_ckey, put, self_doc);
+                if let Some(put) = put {
+                    remember_put(state, self_ckey, put, self_doc);
+                }
             })?;
 
             Ok(SetSyncOutcome::Pulled {
@@ -4351,6 +4534,23 @@ pub fn resolve_compat_mismatch_core(
             })
         }
     }
+}
+
+/// Allocates the next monotonic device-head publish sequence number, ensuring
+/// active pushes and passive LAN head reads share one unified sequence space.
+pub(crate) fn next_local_head_seq(data_dir: &Path, floor: u64) -> Result<u64, String> {
+    let mut allocated = 1u64;
+    with_sync_state_mut(data_dir, |state| {
+        allocated = state.local_head_seq.max(floor).saturating_add(1);
+        state.local_head_seq = allocated;
+    })?;
+    Ok(allocated)
+}
+
+/// Advances the persistent local head sequence when local saves change outside
+/// an active push so passive LAN peers observe a strictly newer head snapshot.
+pub(crate) fn bump_local_head_seq(data_dir: &Path) {
+    let _ = next_local_head_seq(data_dir, 0);
 }
 
 /// Records a local tombstone when a non-default save set is intentionally deleted
@@ -4370,6 +4570,7 @@ pub fn record_set_tombstone(
             .entry(work_key.to_owned())
             .or_default()
             .insert(sync_set_id.to_owned(), now);
+        state.local_head_seq = state.local_head_seq.saturating_add(1);
     })
 }
 
@@ -4501,6 +4702,9 @@ pub(crate) fn build_local_device_heads_doc(
             let Some(head_rev_id) = meta.head_rev.as_deref() else {
                 continue;
             };
+            if meta.suppressed_push_rev.as_deref() == Some(head_rev_id) {
+                continue;
+            }
             let Some(head_rev) = load_revision(data_dir, &meta.set_id, head_rev_id) else {
                 continue;
             };
@@ -4543,7 +4747,9 @@ pub(crate) fn build_local_device_heads_doc(
         device_id: identity.device_id,
         device_name: identity.device_name,
         platform: identity.platform,
-        seq: latest_updated,
+        // Share the unified monotonic publish sequence with active pushes so
+        // passive prefetch and active push never fight over timestamp vs counter seq.
+        seq: state.local_head_seq.max(1),
         updated_at: latest_updated,
         works,
     })
@@ -6104,5 +6310,159 @@ mod tests {
         );
         let phone_idx_after = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
         assert_eq!(phone_idx_after.set_ids.len(), 2);
+    }
+
+    // spec: HOST-SAVE-8
+    #[test]
+    fn p0_disposition_temp_suppression_restore_lineage_and_three_way_keep_both() {
+        // 1. ReportDisposition never marks retryable Skipped errors or missing work_key as Confirmed.
+        let incomplete = GameSyncReport {
+            game_id: "g1".into(),
+            work_key: Some("vndb:v1".into()),
+            outcomes: vec![SetSyncOutcome::Skipped {
+                sync_set_id: DEFAULT_SET_NAME.into(),
+                reason: "upload blob failed: timeout".into(),
+            }],
+            head_published: false,
+        };
+        assert_eq!(
+            incomplete.disposition(),
+            ReportDisposition::IncompleteRetryable
+        );
+        let no_key = GameSyncReport {
+            game_id: "g1".into(),
+            work_key: None,
+            outcomes: Vec::new(),
+            head_published: false,
+        };
+        assert_eq!(no_key.disposition(), ReportDisposition::IncompleteRetryable);
+
+        // 2. Restoring a historical backup creates a forward causal ActiveHead so sync pushes
+        // the deliberate rollback instead of overwriting it with the remote's old head.
+        let remote = MemorySyncTransport::new();
+        let a = TestDevice::new("Mac", "ga", Some("v77"), b"EXE77", 932);
+        let b = TestDevice::new("Phone", "gb", Some("v77"), b"EXE77", 932);
+        a.write_save("slot.sav", b"STATE_1");
+        a.sync(&remote).unwrap();
+        let set_id_a = ensure_game_sets(&a.data_dir, &a.game.id, None)
+            .unwrap()
+            .active_set_id;
+        let rev_v1 = load_set_meta(&a.data_dir, &set_id_a)
+            .unwrap()
+            .head_rev
+            .unwrap();
+        a.write_save("slot.sav", b"STATE_2");
+        a.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        assert_eq!(b.read_save("slot.sav").unwrap(), b"STATE_2");
+
+        // User restores STATE_1 on Mac -> causal child rev pushes STATE_1 to Phone.
+        crate::save_sets::restore_backup_core(
+            &a.game.id,
+            &set_id_a,
+            &rev_v1,
+            false,
+            &a.roots(),
+            &crate::save_sets::NoopRegistryIo,
+        )
+        .unwrap();
+        a.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        assert_eq!(b.read_save("slot.sav").unwrap(), b"STATE_1");
+
+        // 3. Temporary session progress marked with `suppressed_push_rev` does NOT auto-push
+        // even after `temporary_revert_to` has been cleared.
+        let temp_set = a.create_populated_set("vndb:v77", "TempCG", "cg.sav", b"TEMP_DATA");
+        let mut temp_meta = load_set_meta(&a.data_dir, &temp_set.set_id).unwrap();
+        temp_meta.suppressed_push_rev = temp_meta.head_rev.clone();
+        save_set_meta(&a.data_dir, &temp_meta).unwrap();
+        let rep_temp = a.sync(&remote).unwrap();
+        assert_eq!(rep_temp.disposition(), ReportDisposition::Confirmed);
+        assert!(
+            rep_temp.outcomes.iter().any(|o| matches!(
+                o,
+                SetSyncOutcome::Skipped { reason, .. }
+                    if reason == "temporary session progress; skipped from auto-push"
+            )),
+            "suppressed temporary progress must not push: {:?}",
+            rep_temp.outcomes
+        );
+
+        // 4. Three-device conflict resolved with KeepBoth preserves ALL 3 branches.
+        let remote3 = MemorySyncTransport::new();
+        let d1 = TestDevice::new("D1", "g1", Some("v88"), b"EXE88", 932);
+        let d2 = TestDevice::new("D2", "g2", Some("v88"), b"EXE88", 932);
+        let d3 = TestDevice::new("D3", "g3", Some("v88"), b"EXE88", 932);
+        d1.write_save("s.sav", b"BASE");
+        d1.sync(&remote3).unwrap();
+        d2.sync(&remote3).unwrap();
+        d3.sync(&remote3).unwrap();
+
+        d1.write_save("s.sav", b"BRANCH_1");
+        d2.write_save("s.sav", b"BRANCH_2");
+        d3.write_save("s.sav", b"BRANCH_3");
+        d1.sync(&remote3).unwrap();
+        d2.sync(&remote3).unwrap(); // D2 sees conflict with D1, wait: push D2 via separate branch?
+        // Actually D2 conflicted with D1 so D2 didn't push; push D2 directly via a fresh remote head
+        // or test directly with 2 remote branches on D3! Let's let D2 publish its own head cleanly:
+        let mut d2_doc =
+            build_local_device_heads_doc(&d2.data_dir, std::slice::from_ref(&d2.game)).unwrap();
+        // Ensure D2's head rev is uploaded to remote3 so D3 sees BOTH D1 and D2!
+        let d2_set_id = ensure_game_sets(&d2.data_dir, &d2.game.id, None)
+            .unwrap()
+            .active_set_id;
+        let d2_meta = load_set_meta(&d2.data_dir, &d2_set_id).unwrap();
+        let d2_rev = load_revision(
+            &d2.data_dir,
+            &d2_set_id,
+            d2_meta.head_rev.as_deref().unwrap(),
+        )
+        .unwrap();
+        let d2_ident = load_or_create_device_identity(&d2.data_dir).unwrap();
+        let ctx2 = UploadContext {
+            data_dir: &d2.data_dir,
+            transport: &remote3,
+            identity: &d2_ident,
+            work_key: "vndb:v88",
+            sync_set_id: DEFAULT_SET_NAME,
+        };
+        upload_revision_and_blobs(&ctx2, &d2_rev, &d2_meta, Vec::new(), SyncRevisionKind::Head)
+            .unwrap();
+        d2_doc.seq = 99;
+        assert!(matches!(
+            remote3.put_device_heads(&d2_doc, Seen::Untagged).unwrap(),
+            HeadPut::Written(_)
+        ));
+
+        let rep3 = d3.sync(&remote3).unwrap();
+        let conflict3 = rep3
+            .outcomes
+            .iter()
+            .find_map(|o| match o {
+                SetSyncOutcome::Conflict(c) => Some((**c).clone()),
+                _ => None,
+            })
+            .expect("D3 must see 3-way LocalVsRemote conflict");
+        assert_eq!(conflict3.remote_branches.len(), 2);
+
+        let res3 = resolve_conflict_core(
+            &d3.game,
+            &conflict3,
+            &ConflictResolution::KeepBoth {
+                launch_side: ConflictSide::Local,
+                remote_rev_id: Some(conflict3.remote_branches[0].rev_id.clone()),
+                fork_set_name: None,
+            },
+            &d3.roots(),
+            &crate::save_sets::NoopRegistryIo,
+            &remote3,
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(
+            res3.fork_set_ids.len(),
+            2,
+            "KeepBoth in a 3-way conflict MUST preserve BOTH remote branches as forks"
+        );
     }
 }

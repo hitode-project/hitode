@@ -1,6 +1,42 @@
-import { call, inTauri } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
+import {
+  classifyCloudErrorText,
+  cloudAttentionTone,
+  hasRetryablePending,
+  isCloudReportConfirmed,
+  LAN_HEARTBEAT_INTERVAL_MS,
+  nextRetryBackoffMs,
+  shouldProbeCloud,
+  UPLOAD_SUCCESS_TOAST_MS,
+  UPLOAD_TOAST_DELAY_MS,
+  type AttentionDotTone,
+  type CloudHealthStatus,
+  type CloudProbeView,
+  type CloudRetrySummary,
+  type CloudSyncEvent,
+  type CloudSyncToast,
+  type LanPeerPresenceView,
+  type LanProbeResult,
+  type PendingCloudEntry,
+  type PendingCloudReason,
+} from "./save-sync-health";
+
+export { hasRetryablePending, isCloudReportConfirmed };
+
+export type {
+  AttentionDotTone,
+  CloudHealthStatus,
+  CloudProbeView,
+  CloudRetrySummary,
+  CloudSyncEvent,
+  CloudSyncToast,
+  LanPeerPresenceView,
+  LanProbeResult,
+  PendingCloudEntry,
+  PendingCloudReason,
+};
 
 export type TrustedPeer = {
   deviceId: string;
@@ -306,6 +342,7 @@ let mockCloudSecrets = {
   s3SecretAccessKey: "",
   passphrase: "",
 };
+let mockPendingCloud: PendingCloudEntry[] = [];
 
 const MOCK_CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -661,6 +698,7 @@ export function sameCloudBackendIdentity(
   if (a.kind === "s3" && b.kind === "s3") {
     return (
       a.endpoint.trim().replace(/\/+$/, "") === b.endpoint.trim().replace(/\/+$/, "") &&
+      (a.region.trim() || "auto") === (b.region.trim() || "auto") &&
       a.bucket.trim() === b.bucket.trim() &&
       (a.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") ===
         (b.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") &&
@@ -717,6 +755,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
 export async function clearCloudConfig(): Promise<CloudStatusView> {
   if (!inTauri) {
     mockCloudSecrets = { webdavPassword: "", s3SecretAccessKey: "", passphrase: "" };
+    mockPendingCloud = [];
     mockCloudStatus = {
       enabled: false,
       backend: { kind: "none" },
@@ -853,6 +892,7 @@ export async function testCloudConnection(
 export async function syncGameCloud(gameId: string, quick = false): Promise<GameSyncReport> {
   if (!inTauri) {
     mockCloudStatus.lastSyncedAt = Date.now();
+    mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
     return {
       gameId,
       workKey: `vndb:v${gameId.replace(/\D/g, "") || "17"}`,
@@ -865,6 +905,97 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
     workKey: null,
     outcomes: [],
     headPublished: false,
+  });
+}
+
+export async function probeCloudHealth(): Promise<CloudProbeView> {
+  if (!inTauri) {
+    return {
+      status: mockCloudStatus.enabled ? "connected" : "disabled",
+      checkedAt: Date.now(),
+      error: null,
+    };
+  }
+  return call<CloudProbeView>("save_sync_cloud_probe", {}, {
+    status: "disabled",
+    checkedAt: Date.now(),
+    error: null,
+  });
+}
+
+export async function listPendingCloud(): Promise<PendingCloudEntry[]> {
+  if (!inTauri) {
+    return mockPendingCloud.map((entry) => ({ ...entry }));
+  }
+  return call<PendingCloudEntry[]>("save_sync_cloud_pending", {}, []);
+}
+
+export async function retryPendingCloud(
+  includeAuth = false,
+  gameId?: string | null,
+): Promise<CloudRetrySummary> {
+  if (!inTauri) {
+    const target = gameId ?? null;
+    const toRetry = mockPendingCloud.filter(
+      (entry) =>
+        (!target || entry.gameId === target) &&
+        entry.reason !== "conflict" &&
+        (includeAuth || entry.reason !== "auth"),
+    );
+    const attempted = toRetry.length;
+    const retriedIds = new Set(toRetry.map((e) => e.gameId));
+    mockPendingCloud = mockPendingCloud.filter((entry) => !retriedIds.has(entry.gameId));
+    if (attempted > 0) mockCloudStatus.lastSyncedAt = Date.now();
+    return {
+      attempted,
+      synced: attempted,
+      remaining: mockPendingCloud.map((e) => ({ ...e })),
+      health: {
+        status: mockCloudStatus.enabled ? "connected" : "disabled",
+        checkedAt: Date.now(),
+        error: null,
+      },
+    };
+  }
+  return call<CloudRetrySummary>(
+    "save_sync_cloud_retry_pending",
+    { includeAuth, gameId: gameId ?? null },
+    {
+      attempted: 0,
+      synced: 0,
+      remaining: [],
+      health: {
+        status: "disabled",
+        checkedAt: Date.now(),
+        error: null,
+      },
+    },
+  );
+}
+
+export async function probeLanPresence(full = false): Promise<LanProbeResult> {
+  if (!inTauri) {
+    const now = Date.now();
+    const peers: LanPeerPresenceView[] = mockStatus.enabled
+      ? mockStatus.peers.map((peer, idx) => ({
+          deviceId: peer.deviceId,
+          online: idx === 0,
+          lastSeenAt: idx === 0 ? now : peer.lastSeenAt,
+          addr: peer.lastAddr,
+        }))
+      : [];
+    return {
+      peers,
+      pulledGames: 0,
+      pushedGames: 0,
+      pendingGames: 0,
+    };
+  }
+  return call<LanProbeResult>("save_sync_lan_probe", { full }, {
+    peers: [],
+    pulledGames: 0,
+    pushedGames: 0,
+    pendingGames: 0,
   });
 }
 
@@ -909,12 +1040,86 @@ export async function resolveSyncCompatCloud(
 class LanSyncStore {
   status = $state<LanStatusView | null>(null);
   loaded = $state(false);
+  presence = $state<Record<string, LanPeerPresenceView>>({});
+  probing = $state(false);
+  probed = $state(false);
+  pendingGames = $state(0);
+
+  #inFlight: Promise<LanProbeResult | null> | null = null;
+  #inFlightFull = false;
+  #queuedFull = false;
 
   async refresh(): Promise<LanStatusView> {
     const view = await getLanStatus();
     this.status = view;
     this.loaded = true;
+    if (!view.enabled || view.peers.length === 0) {
+      this.presence = {};
+      this.pendingGames = 0;
+    }
     return view;
+  }
+
+  async probe(full = false): Promise<LanProbeResult | null> {
+    if (!this.loaded) {
+      try {
+        await this.refresh();
+      } catch {
+        return null;
+      }
+    }
+    if (!this.enabled || this.peerCount === 0) {
+      this.presence = {};
+      this.pendingGames = 0;
+      this.probed = true;
+      return null;
+    }
+    if (this.#inFlight) {
+      if (full && !this.#inFlightFull) {
+        this.#queuedFull = true;
+      }
+      return this.#inFlight;
+    }
+    this.probing = true;
+    this.#inFlightFull = full;
+    this.#queuedFull = false;
+    const task = probeLanPresence(full)
+      .then((res) => {
+        const next: Record<string, LanPeerPresenceView> = {};
+        for (const p of res.peers) {
+          next[p.deviceId] = p;
+        }
+        this.presence = next;
+        this.pendingGames = res.pendingGames;
+        this.probed = true;
+        if (this.status) {
+          this.status = {
+            ...this.status,
+            peers: this.status.peers.map((peer) => {
+              const live = next[peer.deviceId];
+              if (!live?.lastSeenAt) return peer;
+              return {
+                ...peer,
+                lastSeenAt: live.lastSeenAt,
+                lastAddr: live.addr ?? peer.lastAddr,
+              };
+            }),
+          };
+        }
+        return res;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this.probing = false;
+        this.#inFlight = null;
+        this.#inFlightFull = false;
+        if (this.#queuedFull) {
+          this.#queuedFull = false;
+          void this.probe(true);
+        }
+      });
+    this.#inFlight = task;
+    return task;
   }
 
   get peerCount(): number {
@@ -924,17 +1129,326 @@ class LanSyncStore {
   get enabled(): boolean {
     return this.status?.enabled ?? true;
   }
+
+  get onlineCount(): number {
+    const peers = this.status?.peers ?? [];
+    let n = 0;
+    for (const peer of peers) {
+      if (this.presence[peer.deviceId]?.online) n += 1;
+    }
+    return n;
+  }
+
+  isOnline(deviceId: string): boolean {
+    return Boolean(this.presence[deviceId]?.online);
+  }
 }
 
 class CloudSyncStore {
   status = $state<CloudStatusView | null>(null);
   loaded = $state(false);
+  health = $state<CloudHealthStatus>("unknown");
+  checkedAt = $state<number | null>(null);
+  lastError = $state<string | null>(null);
+  pending = $state<PendingCloudEntry[]>([]);
+  probing = $state(false);
+  retrying = $state(false);
+  toast = $state<CloudSyncToast | null>(null);
+
+  #configEpoch = 0;
+  #probeInFlight: Promise<CloudProbeView | null> | null = null;
+  #probeEpoch = 0;
+  #retryInFlight: Promise<CloudRetrySummary | null> | null = null;
+  #retryIncludeAuth = false;
+  #queuedRetryIncludeAuth = false;
+  #uploadDelayTimer: ReturnType<typeof setTimeout> | null = null;
+  #uploadDelayGameId: string | null = null;
+  #successDismissTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** Bumps config epoch so stale in-flight probes/retries from an older config are discarded. */
+  notifyConfigChanged(): void {
+    this.#configEpoch += 1;
+    this.checkedAt = null;
+    this.lastError = null;
+  }
 
   async refresh(): Promise<CloudStatusView> {
-    const view = await getCloudStatus();
+    const prevBackend = this.status?.backend;
+    const epoch = this.#configEpoch;
+    const [view, pending] = await Promise.all([
+      getCloudStatus(),
+      listPendingCloud().catch(() => [] as PendingCloudEntry[]),
+    ]);
+    const backendChanged =
+      prevBackend !== undefined && !sameCloudBackendIdentity(prevBackend, view.backend);
+    if (backendChanged) {
+      this.#configEpoch += 1;
+      this.checkedAt = null;
+      this.lastError = null;
+    }
     this.status = view;
     this.loaded = true;
+    if (!view.enabled) {
+      this.health = "disabled";
+      this.lastError = null;
+      this.pending = [];
+      this.checkedAt = null;
+    } else if (epoch === this.#configEpoch || backendChanged) {
+      this.pending = pending;
+      if (this.health === "disabled" || backendChanged) this.health = "unknown";
+    }
     return view;
+  }
+
+  async refreshPending(): Promise<PendingCloudEntry[]> {
+    if (!this.enabled) {
+      this.pending = [];
+      return [];
+    }
+    const epoch = this.#configEpoch;
+    try {
+      const list = await listPendingCloud();
+      if (epoch === this.#configEpoch) {
+        this.pending = list;
+      }
+      return this.pending;
+    } catch {
+      return this.pending;
+    }
+  }
+
+  async probe(force = false): Promise<CloudProbeView | null> {
+    if (!this.loaded) {
+      try {
+        await this.refresh();
+      } catch {
+        return null;
+      }
+    }
+    if (!this.enabled) {
+      this.health = "disabled";
+      this.lastError = null;
+      return null;
+    }
+    if (!shouldProbeCloud(this.enabled, this.checkedAt, Date.now(), force)) {
+      if (this.health === "connected" && hasRetryablePending(this.pending, false)) {
+        void this.retryPending(false);
+      }
+      return null;
+    }
+    const epoch = this.#configEpoch;
+    if (this.#probeInFlight && this.#probeEpoch === epoch && !force) {
+      return this.#probeInFlight;
+    }
+    this.probing = true;
+    this.#probeEpoch = epoch;
+    if (force || this.health === "unknown") {
+      this.health = "checking";
+    }
+    const task = probeCloudHealth()
+      .then((res) => {
+        if (epoch !== this.#configEpoch) return null;
+        this.health = res.status;
+        this.checkedAt = res.checkedAt;
+        this.lastError = res.error;
+        if (res.status === "connected" && hasRetryablePending(this.pending, false)) {
+          void this.retryPending(false);
+        }
+        return res;
+      })
+      .catch((err) => {
+        if (epoch !== this.#configEpoch) return null;
+        const msg = String(err);
+        const kind = classifyCloudErrorText(msg);
+        this.health = kind === "auth" ? "auth_error" : "offline";
+        this.checkedAt = Date.now();
+        this.lastError = msg;
+        return null;
+      })
+      .finally(() => {
+        if (this.#probeInFlight === task) {
+          this.probing = false;
+          this.#probeInFlight = null;
+        }
+      });
+    this.#probeInFlight = task;
+    return task;
+  }
+
+  async retryPending(
+    includeAuth = false,
+    gameId?: string | null,
+  ): Promise<CloudRetrySummary | null> {
+    if (!this.enabled) return null;
+    if (this.#retryInFlight) {
+      if (includeAuth && !this.#retryIncludeAuth) {
+        this.#queuedRetryIncludeAuth = true;
+      }
+      return this.#retryInFlight;
+    }
+    const epoch = this.#configEpoch;
+    this.retrying = true;
+    this.#retryIncludeAuth = includeAuth;
+    this.#queuedRetryIncludeAuth = false;
+    const task = retryPendingCloud(includeAuth, gameId)
+      .then((summary) => {
+        if (epoch !== this.#configEpoch) return null;
+        this.pending = summary.remaining;
+        this.health = summary.health.status;
+        this.checkedAt = summary.health.checkedAt;
+        this.lastError = summary.health.error;
+        if (summary.synced > 0 && this.status) {
+          this.status = { ...this.status, lastSyncedAt: Date.now() };
+        }
+        if (
+          this.toast &&
+          (this.toast.kind === "failed" || this.toast.kind === "uploading") &&
+          !summary.remaining.some((entry) => entry.gameId === this.toast?.gameId)
+        ) {
+          this.#showBriefSuccess(this.toast.gameId, this.toast.gameTitle);
+        }
+        return summary;
+      })
+      .catch((err) => {
+        if (epoch === this.#configEpoch) this.markError(String(err));
+        return null;
+      })
+      .finally(() => {
+        if (this.#retryInFlight === task) {
+          this.retrying = false;
+          this.#retryInFlight = null;
+          this.#retryIncludeAuth = false;
+          if (this.#queuedRetryIncludeAuth && epoch === this.#configEpoch) {
+            this.#queuedRetryIncludeAuth = false;
+            void this.retryPending(true);
+          }
+        }
+      });
+    this.#retryInFlight = task;
+    return task;
+  }
+
+  handleSyncEvent(event: CloudSyncEvent): void {
+    if (event.phase === "started") {
+      this.#clearUploadDelayTimer();
+      this.#uploadDelayGameId = event.gameId;
+      this.#uploadDelayTimer = setTimeout(() => {
+        this.#uploadDelayTimer = null;
+        this.#uploadDelayGameId = null;
+        this.toast = {
+          kind: "uploading",
+          gameId: event.gameId,
+          gameTitle: event.gameTitle,
+          reason: null,
+          error: null,
+        };
+      }, UPLOAD_TOAST_DELAY_MS);
+      return;
+    }
+
+    if (this.#uploadDelayGameId === event.gameId) {
+      this.#clearUploadDelayTimer();
+    }
+
+    if (event.phase === "succeeded") {
+      const wasShowingUploading =
+        this.toast?.kind === "uploading" && this.toast.gameId === event.gameId;
+      this.markSynced(event.gameId);
+      if (wasShowingUploading) {
+        this.#showBriefSuccess(event.gameId, event.gameTitle);
+      }
+      return;
+    }
+
+    if (event.phase === "conflict") {
+      this.#clearSuccessDismissTimer();
+      this.#upsertPending(event.gameId, "conflict", event.error);
+      void this.refreshPending();
+      this.toast = {
+        kind: "conflict",
+        gameId: event.gameId,
+        gameTitle: event.gameTitle,
+        reason: "conflict",
+        error: event.error,
+      };
+      return;
+    }
+
+    // phase === "failed"
+    this.#clearSuccessDismissTimer();
+    const reason: PendingCloudReason =
+      event.reason === "auth"
+        ? "auth"
+        : event.reason === "offline"
+          ? "offline"
+          : "error";
+    this.#upsertPending(event.gameId, reason, event.error);
+    void this.refreshPending();
+    if (reason === "auth") {
+      this.health = "auth_error";
+      this.checkedAt = Date.now();
+      this.lastError = event.error;
+    } else if (reason === "offline") {
+      this.health = "offline";
+      this.checkedAt = Date.now();
+      this.lastError = event.error;
+    }
+    this.toast = {
+      kind: "failed",
+      gameId: event.gameId,
+      gameTitle: event.gameTitle,
+      reason,
+      error: event.error,
+    };
+  }
+
+  dismissToast(): void {
+    this.#clearToastTimers();
+    this.toast = null;
+  }
+
+  /** Marks cloud endpoint reachable (e.g. after read-only connection test) without touching lastSyncedAt. */
+  markHealthy(): void {
+    if (!this.enabled) return;
+    this.health = "connected";
+    this.checkedAt = Date.now();
+    this.lastError = null;
+  }
+
+  /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
+  markSynced(gameId?: string): void {
+    if (!this.enabled) return;
+    const now = Date.now();
+    this.health = "connected";
+    this.checkedAt = now;
+    this.lastError = null;
+    if (this.status) {
+      this.status = { ...this.status, lastSyncedAt: now };
+    }
+    if (gameId) {
+      this.pending = this.pending.filter((entry) => entry.gameId !== gameId);
+      if (this.toast && this.toast.gameId === gameId && this.toast.kind !== "succeeded") {
+        this.toast = null;
+      }
+    }
+  }
+
+  markOffline(): void {
+    if (!this.enabled) return;
+    this.health = "offline";
+    this.checkedAt = Date.now();
+  }
+
+  markError(err: string): void {
+    if (!this.enabled) return;
+    const kind = classifyCloudErrorText(err);
+    this.health = kind === "auth" ? "auth_error" : "offline";
+    this.checkedAt = Date.now();
+    this.lastError = err;
+  }
+
+  pendingFor(gameId: string): PendingCloudEntry | undefined {
+    return this.pending.find((entry) => entry.gameId === gameId);
   }
 
   get enabled(): boolean {
@@ -947,7 +1461,200 @@ class CloudSyncStore {
     if (kind === "s3") return "S3";
     return "";
   }
+
+  get attentionTone(): AttentionDotTone {
+    return cloudAttentionTone(this.enabled, this.health, this.pending);
+  }
+
+  #upsertPending(gameId: string, reason: PendingCloudReason, lastError: string | null): void {
+    const next: PendingCloudEntry = {
+      gameId,
+      updatedAt: Date.now(),
+      reason,
+      lastError,
+    };
+    const rest = this.pending.filter((entry) => entry.gameId !== gameId);
+    this.pending = [...rest, next];
+  }
+
+  #showBriefSuccess(gameId: string, gameTitle: string): void {
+    this.#clearSuccessDismissTimer();
+    this.toast = {
+      kind: "succeeded",
+      gameId,
+      gameTitle,
+      reason: null,
+      error: null,
+    };
+    this.#successDismissTimer = setTimeout(() => {
+      this.#successDismissTimer = null;
+      if (this.toast?.kind === "succeeded") this.toast = null;
+    }, UPLOAD_SUCCESS_TOAST_MS);
+  }
+
+  #clearUploadDelayTimer(): void {
+    if (this.#uploadDelayTimer !== null) {
+      clearTimeout(this.#uploadDelayTimer);
+      this.#uploadDelayTimer = null;
+    }
+    this.#uploadDelayGameId = null;
+  }
+
+  #clearSuccessDismissTimer(): void {
+    if (this.#successDismissTimer !== null) {
+      clearTimeout(this.#successDismissTimer);
+      this.#successDismissTimer = null;
+    }
+  }
+
+  #clearToastTimers(): void {
+    this.#clearUploadDelayTimer();
+    this.#clearSuccessDismissTimer();
+  }
 }
 
 export const lanSync = new LanSyncStore();
 export const cloudSync = new CloudSyncStore();
+
+/**
+ * Coordinates one-shot startup/foreground/network-restore health probes,
+ * bounded exponential backoff retry ONLY while retryable cloud outbox items
+ * exist, and lightweight foreground-only LAN UDP heartbeats. Pauses while a
+ * game is active or the app is in the background.
+ */
+export function startSyncCoordinator(isGameActive: () => boolean): () => void {
+  let stopped = false;
+  let startupTimer: ReturnType<typeof setTimeout> | null = null;
+  let lanWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  let cloudBackoffTimer: ReturnType<typeof setTimeout> | null = null;
+  let cloudBackoffAttempt = 0;
+  let lanInterval: ReturnType<typeof setInterval> | null = null;
+
+  const clearCloudBackoff = () => {
+    if (cloudBackoffTimer !== null) {
+      clearTimeout(cloudBackoffTimer);
+      cloudBackoffTimer = null;
+    }
+  };
+
+  const scheduleCloudBackoff = () => {
+    clearCloudBackoff();
+    if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+      cloudBackoffAttempt = 0;
+      return;
+    }
+    const delay = nextRetryBackoffMs(cloudBackoffAttempt);
+    cloudBackoffTimer = setTimeout(() => {
+      cloudBackoffTimer = null;
+      if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+        cloudBackoffAttempt = 0;
+        return;
+      }
+      if (document.hidden || isGameActive()) {
+        // Re-check later once foregrounded; do not burn attempts while hidden or playing.
+        scheduleCloudBackoff();
+        return;
+      }
+      cloudBackoffAttempt += 1;
+      void cloudSync.retryPending(false).finally(() => {
+        if (!hasRetryablePending(cloudSync.pending, false)) {
+          cloudBackoffAttempt = 0;
+        } else {
+          scheduleCloudBackoff();
+        }
+      });
+    }, delay);
+  };
+
+  const unlisten = onHostEvent<CloudSyncEvent>("cloud_sync_status", (event) => {
+    cloudSync.handleSyncEvent(event);
+    if (event.phase === "failed" && event.reason !== "auth") {
+      cloudBackoffAttempt = 0;
+      scheduleCloudBackoff();
+    } else if (event.phase === "succeeded" && !hasRetryablePending(cloudSync.pending, false)) {
+      cloudBackoffAttempt = 0;
+      clearCloudBackoff();
+    }
+  });
+
+  const runInitial = async () => {
+    if (stopped) return;
+    await Promise.all([
+      lanSync.refresh().catch(() => null),
+      cloudSync.refresh().catch(() => null),
+    ]);
+    if (stopped || document.hidden || isGameActive()) return;
+    if (cloudSync.enabled) {
+      void cloudSync.probe(false).finally(() => {
+        if (hasRetryablePending(cloudSync.pending, false)) scheduleCloudBackoff();
+      });
+    }
+    if (lanSync.enabled && lanSync.peerCount > 0) {
+      void lanSync.probe(true);
+    }
+  };
+
+  // Defer initial probe slightly so first paint and library loading stay instant.
+  startupTimer = setTimeout(() => {
+    startupTimer = null;
+    void runInitial();
+  }, 600);
+
+  const onVisible = () => {
+    if (stopped || document.hidden || isGameActive()) return;
+    if (cloudSync.enabled) {
+      void cloudSync.probe(false).finally(() => {
+        if (hasRetryablePending(cloudSync.pending, false)) scheduleCloudBackoff();
+      });
+    }
+    if (lanWakeTimer !== null) clearTimeout(lanWakeTimer);
+    lanWakeTimer = setTimeout(() => {
+      lanWakeTimer = null;
+      if (stopped || document.hidden || isGameActive()) return;
+      if (lanSync.enabled && lanSync.peerCount > 0) {
+        void lanSync.probe(true);
+      }
+    }, 1500);
+  };
+
+  const onOnline = () => {
+    if (stopped || document.hidden || isGameActive()) return;
+    cloudBackoffAttempt = 0;
+    if (cloudSync.enabled) {
+      void cloudSync.probe(true).finally(() => {
+        if (hasRetryablePending(cloudSync.pending, false)) scheduleCloudBackoff();
+      });
+    }
+    if (lanSync.enabled && lanSync.peerCount > 0) {
+      void lanSync.probe(true);
+    }
+  };
+
+  const onOffline = () => {
+    if (stopped) return;
+    cloudSync.markOffline();
+  };
+
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("online", onOnline);
+  window.addEventListener("offline", onOffline);
+
+  lanInterval = setInterval(() => {
+    if (stopped || document.hidden || isGameActive()) return;
+    if (lanSync.enabled && lanSync.peerCount > 0) {
+      void lanSync.probe(false);
+    }
+  }, LAN_HEARTBEAT_INTERVAL_MS);
+
+  return () => {
+    stopped = true;
+    unlisten();
+    clearCloudBackoff();
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("online", onOnline);
+    window.removeEventListener("offline", onOffline);
+    if (startupTimer !== null) clearTimeout(startupTimer);
+    if (lanWakeTimer !== null) clearTimeout(lanWakeTimer);
+    if (lanInterval !== null) clearInterval(lanInterval);
+  };
+}
