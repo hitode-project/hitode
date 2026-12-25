@@ -1,8 +1,9 @@
 /* Authored native WinMM queue, callbacks, formats and named-sound checks.
- * Build: i686-w64-mingw32-gcc -O2 -Wall winmm_native.c -o winmm_native.exe -lwinmm -ladvapi32 */
+ * Build: i686-w64-mingw32-gcc -O2 -Wall winmm_native.c -o winmm_native.exe -lwinmm -ladvapi32 -lmsacm32 */
 #include <windows.h>
 #include <mmsystem.h>
 #include <mmreg.h>
+#include <msacm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -298,12 +299,56 @@ static void formats(void)
         check("format-close", !waveOutClose(output));
     }
 }
+/* spec: WINE-AUD-11 NAT-BODY-1 */
+static void mp3_streams(void)
+{
+    /* Four silent MPEG-1 Layer III frames, 128 kbit/s, mono, no padding. */
+    static unsigned char frames[4][417];
+    static unsigned char first[16384], pcm[16384];
+    DWORD used = 0;
+    HMODULE module = NULL;
+    MPEGLAYER3WAVEFORMAT src = {{WAVE_FORMAT_MPEGLAYER3, 1, 44100, 16000,
+        1, 0, MPEGLAYER3_WFX_EXTRA_BYTES}, MPEGLAYER3_ID_MPEG, 0, 417, 1, 0};
+    WAVEFORMATEX dst = {WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+
+    for (unsigned i = 0; i < 4; ++i) {
+        frames[i][0] = 0xff;
+        frames[i][1] = 0xfb;
+        frames[i][2] = 0x90;
+        frames[i][3] = 0xc0;
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        HACMSTREAM stream = NULL;
+        ACMSTREAMHEADER h = {0};
+        check("mp3-open", !acmStreamOpen(&stream, NULL, &src.wfx, &dst, NULL, 0, 0, 0));
+        memset(pcm, i + 1, sizeof(pcm));
+        h.cbStruct = sizeof(h);
+        h.pbSrc = frames[0];
+        h.cbSrcLength = sizeof(frames);
+        h.pbDst = pcm;
+        h.cbDstLength = sizeof(pcm);
+        check("mp3-prepare", !acmStreamPrepareHeader(stream, &h, 0));
+        check("mp3-convert", !acmStreamConvert(stream, &h, ACM_STREAMCONVERTF_BLOCKALIGN));
+        check("mp3-consumed", h.cbSrcLengthUsed == sizeof(frames) && h.cbDstLengthUsed > 0);
+        if (!i) {
+            used = h.cbDstLengthUsed;
+            memcpy(first, pcm, used);
+            module = GetModuleHandleW(L"l3codeca.acm");
+        }
+        check("mp3-pcm", used == h.cbDstLengthUsed && !memcmp(first, pcm, used));
+        check("mp3-unprepare", !acmStreamUnprepareHeader(stream, &h, 0));
+        check("mp3-close", !acmStreamClose(stream, 0));
+        check("mp3-resident", module && module == GetModuleHandleW(L"l3codeca.acm"));
+    }
+}
+
 int main(void)
 {
     callback_kinds();
     controls();
     formats();
     named_sound();
+    mp3_streams();
     CloseHandle(completed);
     puts("native winmm ok");
     return 0;
