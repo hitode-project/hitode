@@ -18,6 +18,15 @@ export const ISSUES = {
 export type Issue = keyof typeof ISSUES;
 export const PERF_ISSUES = ["stutter", "fast_forward", "first_launch", "loading", "audio_dropout", "input_latency"] as const;
 export type PerfIssue = (typeof PERF_ISSUES)[number];
+export const ISSUE_LABELS: Record<PerfIssue, string> = {
+  stutter: "卡顿",
+  fast_forward: "快进时卡",
+  first_launch: "首次启动慢",
+  loading: "加载慢",
+  audio_dropout: "声音断续",
+  input_latency: "输入延迟",
+};
+
 export type FailureAfter = "lt_1m" | "1m_10m" | "10m_1h" | "gt_1h";
 export type StopReason = "live_snapshot" | "guest_exit" | "guest_failure" | "host_error" | "panic" | "user_close" | "user_force_close";
 export type FailureKind = "api" | "nt_unsupported" | "missing_dll" | "cpu" | "host_error" | "host_panic" | "runtime";
@@ -220,7 +229,53 @@ export interface Report {
   timeline?: ReportTimeline;
 }
 export type Situation = Issue | "ok";
+/** Local history metadata. Withdrawal credentials never enter the webview. */
+export interface ReportReceipt {
+  id: string;
+  gameId: string;
+  crashEnded?: number;
+  created: number;
+  issue: Issue | null;
+  pending: boolean;
+}
+
+export function crashReceipt(receipts: ReportReceipt[], gameId: string, ended: number): ReportReceipt | undefined {
+  return receipts.find((r) => r.gameId === gameId && r.crashEnded === ended);
+}
 export type ReportBase = Pick<Report, "dedupe_key" | "app" | "platform" | "game">;
+
+export const FEEDBACK_ADDRESS = "feedback@hitode.moe"; // privacy: allow the public project mailbox
+
+/** Use only the reviewed fields, including for a title-free crash from history. */
+export function emailDraft(report: Report, symptom: string, t: (key: string) => string) {
+  const { title, platform, app } = report;
+  const subject = ["[Hitode]", symptom, title?.name].filter(Boolean).join(" ").replace(/\s+/g, " ");
+  const body = [
+    t("游戏全名") + " · " + (title?.name || "____"),
+    t("补丁名称和版本") + " · " + (title?.edition || "____"),
+    "Hitode " + app.version + " (" + app.build + ") · " + platform.os + " " + platform.os_major,
+    "",
+    report.perf_issues?.map((key) => t(ISSUE_LABELS[key])).join(" · ") || symptom,
+    report.note || t("请描述实际发生的情况。"),
+    "",
+    t("复现步骤"),
+    "1. ",
+  ].join("\n");
+  return { subject, body };
+}
+
+/** Reopen the captured run without importing free text or local receipt data. */
+export function crashDraft(report: Report) {
+  const { dedupe_key, app, platform, game, run, timeline, failure, hang, diagnostics, perf, api_gaps } = report;
+  const base: ReportBase = { dedupe_key, app, platform, game };
+  const situation: Situation = report.issues[0] ?? (timeline?.frames ? "crash" : "no_start");
+  const summary = {
+    run: run ?? null, timeline: timeline ?? null, failure: failure ?? null,
+    hang: hang ?? null, diagnostics: diagnostics ?? null, perf: perf ?? null, api_gaps: api_gaps ?? null,
+  };
+  return { base, situation, summary };
+}
+
 export interface ReportInput {
   situation: Situation;
   title: ReportTitle | null;

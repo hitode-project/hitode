@@ -246,7 +246,7 @@ impl Key {
         Some(Self(format!("{}:{}", work.source.key(), work.id)))
     }
 
-    #[cfg(any(not(windows), test))]
+    #[cfg(not(windows))]
     pub(crate) fn into_string(self) -> String {
         self.0
     }

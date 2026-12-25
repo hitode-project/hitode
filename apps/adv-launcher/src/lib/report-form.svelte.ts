@@ -7,10 +7,11 @@ import { reportedSystem } from "./advanced";
 import { prefs } from "./prefs.svelte";
 import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
+import type { CrashEntry } from "./failures.svelte";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
-import { vndbId } from "./metadata";
-import { buildReport, issueDraft, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
+import { vndbId, workKey } from "./metadata";
+import { buildReport, crashDraft, issueDraft, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
 import type { Game } from "./types";
 
 // The report form shared by the desktop and phone report screens: what the
@@ -28,18 +29,11 @@ export const SITUATIONS: [Situation, string][] = [
   ["other", "其他"], ["ok", "能正常玩"],
 ];
 
-export const ISSUE_LABELS: Record<PerfIssue, string> = {
-  stutter: "卡顿",
-  fast_forward: "快进时卡",
-  first_launch: "首次启动慢",
-  loading: "加载慢",
-  audio_dropout: "声音断续",
-  input_latency: "输入延迟",
-};
-
 /** What the report screen shows and sends besides the user's own choices. */
 export interface ReportContext {
+  gameId: string;
   base: ReportBase;
+  hasMetadata: boolean;
   title: ReportTitle | null;
   run: ReportRun | null;
   timeline: ReportTimeline | null;
@@ -138,14 +132,19 @@ export async function loadReportContext(
     fakeReportBase(game, phone),
   );
   base.platform.settings = settings;
+  return describeReport(game.id, game, base, summary);
+}
+
+function describeReport(gameId: string, game: Game | undefined, base: ReportBase, summary: RunSummary | null | undefined): ReportContext {
   const { app, platform } = base;
   const sha = base.game.exe_sha256;
   const vndb = vndbId(game);
-  const titleName = game.vndb?.title ?? game.works?.[0]?.title ?? game.title;
   const platformName = `${OS_NAMES[platform.os] ?? platform.os} ${platform.os_major} · ${platform.model}`;
   return {
+    gameId,
     base,
-    title: vndb ? { vndb, name: titleName, edition: base.game.file_version ?? "" } : null,
+    hasMetadata: !!game && workKey(game) !== null,
+    title: game && vndb ? { vndb, name: game.vndb?.title ?? game.works?.[0]?.title ?? game.title, edition: base.game.file_version ?? "" } : null,
     run: summary?.run ?? null,
     timeline: summary?.timeline ?? null,
     build: `hitode ${app.version} · ${platformName}`,
@@ -173,6 +172,32 @@ export interface ReportRow {
   optional?: Optional;
   /** The user left this row out. */
   removed: boolean;
+}
+
+export async function copyText(text: string, parent: HTMLElement = document.body): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to selection inside the active dialog on older webviews.
+  }
+  const area = document.createElement("textarea");
+  const focus = document.activeElement;
+  try {
+    area.value = text;
+    area.readOnly = true;
+    area.style.cssText = "position:fixed;opacity:0";
+    parent.appendChild(area);
+    area.select();
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    area.remove();
+    if (focus instanceof HTMLElement) focus.focus({ preventScroll: true });
+  }
 }
 
 export abstract class ReportDelivery {
@@ -238,30 +263,8 @@ export abstract class ReportDelivery {
     const json = this.savedJson || this.raw;
     if (!json) return false;
     const block = `\`\`\`json\n${json}\n\`\`\``;
-    try {
-      if (navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(block);
-        this.copied = true;
-        return true;
-      }
-    } catch {
-      // Fall through to legacy selection copy when clipboard permission is unavailable.
-    }
-    try {
-      const area = document.createElement("textarea");
-      area.value = block;
-      area.setAttribute("readonly", "");
-      area.style.position = "fixed";
-      area.style.opacity = "0";
-      document.body.appendChild(area);
-      area.select();
-      const ok = document.execCommand("copy");
-      document.body.removeChild(area);
-      this.copied = ok;
-      return ok;
-    } catch {
-      return false;
-    }
+    this.copied = await copyText(block);
+    return this.copied;
   }
 
   async share(): Promise<void> {
@@ -281,6 +284,8 @@ export abstract class ReportDelivery {
 const drafts = new Map<string, string>();
 
 export class ReportForm extends ReportDelivery {
+  readonly crashEnded: number | undefined;
+  submitError = $state("");
   situation = $state<Situation>("no_start");
   edition = $state("");
   issues = $state<Partial<Record<PerfIssue, boolean>>>({});
@@ -300,8 +305,19 @@ export class ReportForm extends ReportDelivery {
     summary: () => RunSummary | null | undefined,
     phone: boolean,
     isRunning: () => boolean = () => false,
+    crash: () => CrashEntry | undefined = () => undefined,
   ) {
     super();
+    // Do not consult the current executable, last run or unrelated unsent notes.
+    const entry = untrack(crash);
+    this.crashEnded = entry?.ended;
+    if (entry) {
+      const draft = crashDraft(entry.report);
+      this.context = describeReport(entry.id, untrack(game), draft.base, draft.summary);
+      this.situation = draft.situation;
+      this.edition = this.context.title?.edition ?? "";
+      return;
+    }
     const id = untrack(game)?.id;
     if (id) {
       this.note = drafts.get(id) ?? "";
@@ -342,6 +358,15 @@ export class ReportForm extends ReportDelivery {
   readonly isPerf = $derived(this.situation === "stutter");
   readonly hasFail = $derived(["no_start", "freeze", "crash"].includes(this.situation));
   readonly trimmed = $derived(this.note.trim());
+  readonly reportHint = $derived.by(() => {
+    const ctx = this.#ctx();
+    if (!ctx || ctx.title || this.off.note) return "";
+    if (ctx.hasMetadata) return t("请在补充说明里注明游戏名、补丁名称和版本。");
+    return [
+      t("报告不会自动带上游戏名。请在补充说明里写明游戏全名、补丁名称和版本，如「《示例游戏》＋某组汉化 v1.2」。"),
+      t("没打补丁可写「无补丁」，不清楚版本可写「版本未知」。"),
+    ].join(" ");
+  });
 
   readonly rows = $derived.by((): ReportRow[] => {
     const ctx = this.#ctx();
@@ -352,7 +377,10 @@ export class ReportForm extends ReportDelivery {
       { id: "plat", label: t("平台"), value: ctx.platformLabel, locked: true },
       { id: "cp", label: t("编码"), value: ctx.codepageLabel, locked: true },
     ];
-    if (ctx.title) list.push({ id: "title", label: t("作品与版本"), value: ctx.title.name, txt: true, locked: false, optional: "title" });
+    if (ctx.title) {
+      const value = [ctx.title.name, ctx.title.vndb, this.edition.trim()].filter(Boolean).join(" · ");
+      list.push({ id: "title", label: t("作品与版本"), value, txt: true, locked: false, optional: "title" });
+    }
     // Keep observed failures and performance regardless of which symptom tile the player picks.
     if (ctx.failure || this.hasFail)
       list.push({ id: "fail", label: t("失败信息"), value: ctx.failureLabel, locked: this.situation === "no_start", optional: "failure" });
@@ -391,10 +419,28 @@ export class ReportForm extends ReportDelivery {
 
   async submit(): Promise<void> {
     const report = this.report;
-    if (!report || this.sending) return;
+    const gameId = this.context?.gameId;
+    if (!report || !gameId || this.sending) return;
+    this.deliveryError = "";
+    this.submitError = "";
     this.view = "sending";
-    // There is no report service yet: only the browser preview offers sending.
-    this.view = await fakeSubmit(report);
+    try {
+      if (inTauri) await invokeHost("submit_report", { gameId, report, crashEnded: this.crashEnded ?? null });
+      else fakeSubmit(gameId, report, this.crashEnded);
+      this.view = "sent";
+    } catch (error) {
+      switch (error) {
+        case "submitted": this.view = "sent"; return;
+        case "pending": this.submitError = t("上次提交尚未确认。如需修改报告，请先在「报告记录」中撤回。"); break;
+        case "unavailable": this.submitError = t("报告服务暂不可用，本次未上传。请稍后重试。"); break;
+        case "large": this.submitError = t("报告超过 256 KiB，请精简内容或保存为文件。"); break;
+        case "invalid": this.submitError = t("报告格式有误，请检查内容或保存为文件。"); break;
+        case "limited": this.submitError = t("提交过于频繁，请稍后重试。"); break;
+        case "storage": this.submitError = t("无法保存提交记录，请检查设备存储空间。"); break;
+        default: this.submitError = t("未能确认提交结果。可重试，或在「报告记录」中撤回。");
+      }
+      this.view = "error";
+    }
   }
 
 }

@@ -43,6 +43,7 @@ export const icons = {
   warning: '<path d="M8 2.2L14.3 13H1.7z"/><path d="M8 6.5v3M8 11.2h.01"/>',
   keyboard: '<rect x="1.5" y="4" width="13" height="8" rx="1.5"/><path d="M4 6.5h.01M6.5 6.5h.01M9 6.5h.01M11.5 6.5h.01M5 9.5h6"/>',
   backspace: '<path d="M6 3.5h7a1.5 1.5 0 0 1 1.5 1.5v6a1.5 1.5 0 0 1-1.5 1.5H6L1.8 8z"/><path d="M8.3 6.2l3.4 3.6M11.7 6.2l-3.4 3.6"/>',
+  mail: '<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="m2 4 6 4.5L14 4"/>',
   exit: '<path d="M6 2.5H3.5a1 1 0 0 0-1 1v9a1 1 0 0 0 1 1H6M10.5 5l3 3-3 3M13.5 8H6"/>',
   menu: '<path d="M3 4.5h10M3 8h10M3 11.5h10"/>',
   gamepad: '<path d="M4.2 5.2h7.6a2.6 2.6 0 0 1 2.5 2l.5 2.8a1.7 1.7 0 0 1-2.8 1.5l-1.5-1.3H5.5L4 11.5A1.7 1.7 0 0 1 1.2 10l.5-2.8a2.6 2.6 0 0 1 2.5-2z"/><path d="M5.2 6.8v2.2M4.1 7.9h2.2M10.4 7.4h.01M11.8 8.6h.01"/>',

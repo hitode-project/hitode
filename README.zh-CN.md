@@ -69,6 +69,12 @@ Hitode 不针对某个游戏或引擎做适配，而是实现 32 位 Windows 视
 
 想知道自己的游戏能不能玩，直接导入试试就好。进不去、卡死、闪退、卡顿或者耗电异常，欢迎[告诉我们](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml)哪款游戏、出了什么问题，附上启动器生成的匿名报告更好。我们会把同一原因的问题归到一起，修复放进通用行为，一处修好，同类游戏都会受益。已知问题见 [issue 列表](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility)；能玩的游戏欢迎到 [Discussions](https://github.com/hitode-project/hitode/discussions) 分享。
 
+也可以在启动器的「报告问题」中检查原始数据，选择「匿名提交」。报告会发送到 `reports.hitode.moe` 的私有存储，设置为 90 天后过期。请勿在备注中填写个人信息。
+
+想私下沟通，可以在报告页或本地崩溃记录里选择「邮件反馈」。检查草稿后，在自己的邮件应用中附上导出的报告并发送。维护者能看到你的发件邮箱并回复。撤回匿名报告不会撤回邮件。
+
+打开同一台设备的「设置 → 反馈与隐私 → 报告记录」，可以撤回已提交的报告，也可以预览并匿名提交本地崩溃报告。清空本地崩溃记录不会撤回已提交的报告。清除应用数据会丢失撤回凭证，已单独发布的 GitHub 问题不受撤回影响。
+
 ## 支持的平台
 
 | 平台 | 状态 | 说明 |

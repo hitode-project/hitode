@@ -12,6 +12,7 @@
     route.name === "about" ||
     route.name === "advanced" ||
     route.name === "diagnostics" ||
+    route.name === "reports" ||
     route.name === "appearance" ||
     route.name === "covers" ||
       route.name === "game-storage" ||

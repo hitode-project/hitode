@@ -17,6 +17,13 @@ NativeActivity probe reads it on window creation. See
 [the Android tools](../tools/android/README.md#surfacecontrol-display-probe) for
 the build command and timing output.
 
+## Anonymous report delivery
+
+The launcher builds reqwest with SOCKS support so that report submission and withdrawal work when the configured HTTPS proxy uses `socks5h`. No launcher-specific proxy setting is required.
+
+The report Worker reads the verified destination address from the Cloudflare secret `DIGEST_TO`.
+There is no default address. The scheduled trigger runs at 01:00 UTC and skips days without active reports.
+
 ## Launcher upscaling
 
 The global filter offers Off, Anime4K, CuNNy, ArtCNN and k7_modernAnime; Off is the default.
@@ -119,7 +126,7 @@ Settings > Advanced settings stores global overrides in `adv-launcher.prefs`: `s
 The Windows environment covers region and interface language, time zone, Windows version, the date and environment variables. By default the region follows the game's encoding, the time zone follows the region, and games see Windows 10 and today's date. A date offset counts whole days, from 16800 back, which stays after 1980, to 36500 ahead; the page shows the date in the game's own time zone. Variables reach only the game's programs and do not configure Hitode or Wine. A game's variables join the global ones and win when names match; a value may name another variable as `%NAME%`. An imported SF2 or SF3 SoundFont replaces the bundled MIDI bank, which still plays when the file cannot be loaded.
 Reset restores JIT with fast compilation, tiering, region linking, asynchronous compilation and the code cache. Row batching and automatic worker selection are on by default. Workers range from 0 (inline) to 64. Time skipping and audio are on, Shader Model 3 is off, and codecs use native acceleration.
 
-Settings > Debugging & diagnostics shows the latest local crash report for each game. Highlight GPU redraw regions marks the areas updated each frame. On macOS and Android, enabling the local debugger allows inspection and control from the next game launch until the launcher exits. Android accepts adb shell or root peers. Both debug switches apply at the next game launch and reset on launcher exit.
+Settings > Feedback and privacy > Report history shows anonymous submissions and the latest local crash report for each game. Settings > Debugging & diagnostics links to the same history. Highlight GPU redraw regions marks the areas updated each frame. On macOS and Android, enabling the local debugger allows inspection and control from the next game launch until the launcher exits. Android accepts adb shell or root peers. Both debug switches apply at the next game launch and reset on launcher exit.
 
 Per-game settings in `adv-launcher.game-settings` override proportional scaling with integer, stretch or mobile custom aspect/zoom modes (`customAspect`, `customZoom`) and Ctrl hold with toggle mode. On mobile, selecting custom scaling also offers an interactive full-screen frame ratio editor from the pause drawer.
 Launch arguments are stored there for each executable. The launcher passes the text as typed when it starts that executable as the game's main program. An empty field keeps the default command line.

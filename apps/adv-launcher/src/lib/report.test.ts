@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { gameCrashed, buildReport, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import { gameCrashed, buildReport, crashDraft, crashReceipt, emailDraft, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -23,6 +23,53 @@ const input: ReportInput = {
   perf: { frame_ms_p50: 16.8, frame_ms_p95: 41.2, frame_ms_p99: 88.5 },
   apiGaps: { called: ["gdiplus.dll!GdipDrawCurve"], imported: ["ole32.dll!CoCreateGuid"] }, timeline: null,
 };
+// spec: REPORT-SAVE-5
+test("email respects the reviewed fields and keeps report identifiers out of the draft", () => {
+  const draft = (fields: ReportInput) => emailDraft(buildReport(base, fields), "Crash", (s) => s);
+  const full = draft({ ...input, note: "Starting a new game" });
+  assert.equal(full.subject, "[Hitode] Crash Example");
+  assert.match(full.body, /1.2 patch/);
+  assert.match(full.body, /Starting a new game/);
+  const crash = draft({ ...input, keepTitle: false });
+  assert.equal(crash.subject, "[Hitode] Crash");
+  assert.doesNotMatch(crash.body, /Example|1.2 patch|Starting a new game/);
+  assert.ok(!full.body.includes(base.dedupe_key) && !full.body.includes(base.game.exe_sha256));
+});
+
+// spec: REPORT-SAVE-4, REPORT-SEND-1
+test("a saved crash reopens with the original machine, executable and run evidence", { timeout: 1000 }, () => {
+  const archived = buildReport(base, {
+    ...input, keepTitle: false, timeline: { frames: 4, end: 9 },
+    diagnostics: { graphics: { d3d9_draws: 7 } }, hang: { exec_thread_responsive: true },
+  });
+  const original = structuredClone(archived);
+  const draft = crashDraft(archived);
+  const { api_gaps, ...evidence } = draft.summary;
+  const fields = { ...evidence, situation: draft.situation, apiGaps: api_gaps, title: null, keepTitle: false, note: null, perfIssues: [] };
+  assert.deepEqual(buildReport(draft.base, fields), original);
+  const edited = buildReport(draft.base, { ...fields, perf: null, note: "On startup" });
+  assert.equal(edited.note, "On startup");
+  assert.equal(edited.perf, undefined);
+  assert.deepEqual(archived, original);
+  const early = crashDraft(buildReport(base, { ...input, situation: "no_start", note: "discard" }));
+  assert.equal(early.situation, "no_start");
+  assert.equal("note" in early.base, false);
+  assert.equal("title" in early.base, false);
+});
+
+// spec: REPORT-SEND-1, REPORT-SEND-2
+test("only a receipt for the same game and crash marks an archive entry", { timeout: 1000 }, () => {
+  const ordinary = { id: "a", gameId: "g1", issue: "crash" as const, created: 100, pending: false };
+  const sent = { ...ordinary, id: "b", crashEnded: 99 };
+  const pending = { ...sent, id: "c", crashEnded: 101, pending: true };
+  const receipts = [ordinary, sent, pending];
+  assert.equal(crashReceipt(receipts, "g1", 99), sent);
+  assert.equal(crashReceipt(receipts, "g1", 101)?.pending, true);
+  assert.equal(crashReceipt(receipts, "g2", 99), undefined);
+  assert.equal(crashReceipt(receipts, "g1", 100), undefined);
+  assert.equal(crashReceipt([ordinary, pending], "g1", 99), undefined);
+});
+
 // spec: REPORT-FMT-2
 test("report uses /3 and Rust wire order", { timeout: 1000 }, () => {
   const report = buildReport(base, { ...input, keepTitle: false, situation: "no_start" });
@@ -42,9 +89,14 @@ test("form omits the title block when its row is unchecked", { timeout: 1000 }, 
   assert.ok(!url.searchParams.get("body")!.includes("vndb.org"));
   assert.ok(!url.searchParams.get("body")!.includes("1.2 patch"));
 });
+// spec: REPORT-ISSUE-1, REPORT-SAVE-5
 test("stutter retains only performance detail; never-run data stays absent", { timeout: 1000 }, () => {
   const report = buildReport(base, { ...input, situation: "stutter", perfIssues: ["loading", "stutter"], timeline: { frame: 10, frames: 4, last_frame: 70, end: 80 } });
   assert.deepEqual(report.perf_issues, ["stutter", "loading"]);
+  const draft = emailDraft(report, "Performance", (key) => key);
+  assert.match(draft.body, /卡顿 · 加载慢/);
+  assert.doesNotMatch(draft.body, /声音断续|快进时卡/);
+  assert.equal(draft.subject, "[Hitode] Performance Example");
   assert.equal(report.timeline?.frame, 10);
   assert.equal("perf_issues" in buildReport(base, input), false);
   assert.deepEqual(buildReport(base, { ...input, situation: "ok" }).issues, []);

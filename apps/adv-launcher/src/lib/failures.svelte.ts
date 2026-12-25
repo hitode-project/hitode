@@ -6,15 +6,15 @@ import { loadReportContext } from "./report-form.svelte";
 import type { Game } from "./types";
 
 const key = "adv-launcher.failures";
-interface Entry {
+export interface CrashEntry {
   id: string;
   ended: number;
   report: Report;
 }
 
-function read(): Entry[] {
+function read(): CrashEntry[] {
   try {
-    const entries: Entry[] = JSON.parse(localStorage.getItem(key) ?? "[]");
+    const entries: CrashEntry[] = JSON.parse(localStorage.getItem(key) ?? "[]");
     return entries.filter((entry) => entry.report.schema === REPORT_SCHEMA);
   } catch {
     return [];
@@ -30,18 +30,24 @@ export const failures = $state({
   stored: true,
 });
 
-function persist() {
+function persist(entries: CrashEntry[]): boolean {
   try {
-    localStorage.setItem(key, JSON.stringify(failures.entries));
-    failures.stored = true;
+    localStorage.setItem(key, JSON.stringify(entries));
+    return true;
   } catch {
-    failures.stored = false;
+    return false;
   }
 }
 
-export function clearFailures() {
-  failures.entries = [];
-  persist();
+export function deleteFailures(target: CrashEntry | "all"): boolean {
+  // Match the selected crash, not a later one from the same game.
+  const remaining = target === "all" ? [] : failures.entries.filter(
+    (entry) => entry.id !== target.id || entry.ended !== target.ended,
+  );
+  if (!persist(remaining)) return false;
+  failures.entries = remaining;
+  failures.stored = true;
+  return true;
 }
 
 export async function captureFailure(game: Game, summary: RunSummary) {
@@ -60,7 +66,7 @@ export async function captureFailure(game: Game, summary: RunSummary) {
     if (failures.pending.get(id) !== ended) return;
     failures.entries = [{ id, ended, report: JSON.parse(json) }, ...failures.entries.filter((entry) => entry.id !== id)];
     failures.unavailable.delete(id);
-    persist();
+    failures.stored = persist(failures.entries);
   } catch {
     if (failures.pending.get(id) === ended) failures.unavailable.add(id);
   } finally {

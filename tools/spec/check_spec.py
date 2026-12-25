@@ -35,7 +35,7 @@ BANNED = ("currently", "at present", "planned", "not yet", "TODO", "no longer",
 LOWERCASE = re.compile(r"\b(must|should|shall|SHALL)\b")
 # Controlled terms: what the glossary calls the thing instead.
 TERMS = {"client": "guest", "emulated program": "guest"}
-SCANNED = (".rs", ".py", ".md", ".ts", ".svelte", ".toml", ".ps1", ".c", ".kt")
+SCANNED = (".rs", ".py", ".md", ".ts", ".svelte", ".toml", ".ps1", ".c", ".kt", ".mjs")
 
 # A prefix, or one group of a prefix whose rules span several files.
 PREFIX_LINE = re.compile(r"^ID prefix: ([A-Z][A-Z0-9]*(?:-[A-Z0-9]+)?)$")

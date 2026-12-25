@@ -1,0 +1,21 @@
+{
+  "name": "hitode-reports",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-04-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "enabled": false },
+  "routes": [{ "pattern": "reports.hitode.moe", "custom_domain": true }],
+  "triggers": { "crons": ["0 1 * * *"] },
+  "send_email": [
+    { "name": "DAILY_MAIL", "allowed_sender_addresses": ["digest@notify.hitode.moe"] } // privacy: allow the project's public sender
+  ],
+  "r2_buckets": [{ "binding": "REPORTS", "bucket_name": "hitode-reports" }],
+  "ratelimits": [
+    { "name": "LIMIT", "namespace_id": "458362", "simple": { "limit": 5, "period": 60 } }
+  ],
+  "build": {
+    "command": "python3 build.py",
+    "watch_dir": ["worker.mjs", "digest.mjs", "../../crates/adv-report"]
+  }
+}

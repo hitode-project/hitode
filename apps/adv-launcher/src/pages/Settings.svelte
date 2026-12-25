@@ -29,7 +29,6 @@
   import { prefs, appearance } from "../lib/prefs.svelte";
   import { general, setPref as set } from "../lib/settings-form.svelte";
   import { motionMs } from "../lib/reduced-motion";
-  import { textLang } from "../lib/text-lang";
   import { updates } from "../lib/updates.svelte";
 
   let contentsOpen = $state(false);
@@ -209,24 +208,10 @@
 
     <section class="sec" aria-labelledby="g-fb">
       <h2 id="g-fb">{t("反馈与隐私")}</h2>
+      <button class="look" onclick={() => nav.go({ name: "reports" })}>
+        <Icon name="clock" /><span class="t">{t("报告记录")}</span><Icon name="chevron-right" />
+      </button>
       {#if preview}
-        {#each general.reports as r (r.id)}
-          {@const gone = !!general.withdrawn[r.id]}
-          <div class="row">
-            <span class="t two">
-              <span lang={textLang(r.title)} class="ellipsis">{r.title}</span>
-              <span class="meta">{r.date} · {r.kind}</span>
-            </span>
-            <button
-              class="quiet"
-              onclick={() => (general.withdrawn[r.id] = true)}
-              disabled={gone}
-              aria-label={t("撤回 {0} 的报告", r.title)}
-            >
-              {gone ? t("已撤回") : t("撤回")}
-            </button>
-          </div>
-        {/each}
         <div class="row">
           <span class="t two">
             <span>{t("重置报告密钥")}</span>
@@ -310,11 +295,6 @@
   .path {
     font-family: var(--font-mono);
     font-size: 13px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .ellipsis {
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;

@@ -1,11 +1,22 @@
 <script lang="ts">
+  import FeedbackMail from "./FeedbackMail.svelte";
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
+  import { workKey, type Linked } from "../lib/metadata";
   import { ReportDelivery } from "../lib/report-form.svelte";
-  import type { Report } from "../lib/report";
+  import type { CrashEntry } from "../lib/failures.svelte";
+  import type { ReceiptHistory } from "../lib/receipts.svelte";
+  import { nav } from "../lib/nav.svelte";
 
-  let { report }: { report: Report } = $props();
+  let { entry, game, history, inHistory = false }: {
+    entry: CrashEntry;
+    game: Linked | undefined;
+    history: ReceiptHistory;
+    inHistory?: boolean;
+  } = $props();
+  const receipt = $derived(history.forCrash(entry));
+  const report = $derived(entry.report);
   class QuickReport extends ReportDelivery {
     get report() { return report; }
   }
@@ -23,7 +34,10 @@
       busy = false;
     }
   }
+  let mail: FeedbackMail;
 </script>
+
+<FeedbackMail bind:this={mail} />
 
 <div class="diagnosis">
   <details>
@@ -33,9 +47,32 @@
     <pre class="mono">{delivery.raw}</pre>
     <button class="quiet" onclick={() => void delivery.copy()}>{t(delivery.copied ? "已复制" : "复制报告")}</button>
   </details>
+  <p>
+    {t("崩溃报告不含游戏名。请补充游戏全名、补丁名称和版本。")}
+    {#if !game || !workKey(game)}
+      {t("没打补丁可写「无补丁」，不清楚版本可写「版本未知」。")}
+    {/if}
+  </p>
   <div class="links">
     <button class="secondary" disabled={busy} onclick={() => void deliver(false)}><Icon name="file" />{t("导出报告")}</button>
-    <button class="secondary" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />{t("打开问题页")}</button>
+    <button class="secondary" disabled={busy} onclick={() => mail.open(report)}><Icon name="mail" />{t("邮件反馈")}</button>
+    <button class="secondary" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />GitHub Issue</button>
+    {#if receipt && !receipt.pending}
+      {#if !inHistory}
+        <button class="secondary status" onclick={() => nav.go({ name: "reports" })}>
+          <Icon name="check" /> {t("已匿名提交")} · {t("报告记录")} <Icon name="chevron-right" size={14} />
+        </button>
+      {/if}
+    {:else if history.failed}
+      {#if !inHistory}
+        <p role="alert">{t("无法读取提交记录。")} <button class="quiet" onclick={() => history.load()}>{t("重试")}</button></p>
+      {/if}
+    {:else if !history.loading}
+      {#if receipt && !inHistory}<p>{t("提交结果未确认，仍可撤回")}</p>{/if}
+      <button class="primary" disabled={busy} onclick={() => nav.go({ name: "report", gameId: entry.id, crash: entry })}>
+        {receipt ? t("预览并重试") : t("预览并匿名提交")} <Icon name="chevron-right" size={14} />
+      </button>
+    {/if}
   </div>
   <div role="status">
     {#if delivery.savedPath}<p>{delivery.savedLocation}</p>{/if}
@@ -53,4 +90,5 @@
   p { margin: 6px 0; font-size: 12px; color: var(--fg2); line-height: 1.6; user-select: text; }
   .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 16px; }
   .links button { min-height: 44px; flex: 1 0 auto; padding: 0 10px; border: 1px solid var(--line); }
+  .links .primary, .links .status { flex-basis: 100%; border: none; }
 </style>
