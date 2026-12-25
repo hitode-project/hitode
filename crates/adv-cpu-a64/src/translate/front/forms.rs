@@ -181,6 +181,13 @@ pub struct Strings {
 }
 
 impl Strings {
+    /// The width of a flat, unrepeated `lods`, which with DF clear is a load
+    /// through ESI and an addition to it.
+    pub fn load(self) -> Option<u8> {
+        (self.kind == StringKind::Lods && self.rep == Rep::None && !self.word && !self.fs)
+            .then_some(self.width)
+    }
+
     /// Whether it writes the arithmetic flags, which a REP of no elements
     /// leaves as they were.
     pub fn compares(self) -> bool {

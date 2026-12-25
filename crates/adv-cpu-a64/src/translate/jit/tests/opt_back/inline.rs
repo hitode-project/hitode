@@ -31,6 +31,7 @@ fn assumptions(cpu: &CpuState) -> Assumed {
         top: cpu.x87.top() as u8,
         tags: cpu.x87.tag,
         esp_low: None,
+        forward: false,
         ebp: None,
         denormal: cpu.x87.status & 2 != 0,
         x87: false,
@@ -409,14 +410,17 @@ fn opt_inline_entry_equivalence() {
         (1 << 63, 17407),
     ];
     let mut counts = [0; 3];
-    for (mask, x87, mmx) in [
-        (0xffc0, true, false),
-        (u32::MAX, true, false),
-        (0xffc0, false, true),
+    let mut backward = 0;
+    for (mask, x87, mmx, forward) in [
+        (0xffc0, true, false, false),
+        (u32::MAX, true, false, false),
+        (0xffc0, false, true, false),
+        (0xffc0, false, false, true),
     ] {
         assumed.mxcsr_mask = mask;
         assumed.x87 = x87;
         assumed.mmx = mmx;
+        assumed.forward = forward;
         let lowered = back::lower_inline(&f, &assumed, &f.entry);
         let save = [
             add_imm(
@@ -513,6 +517,7 @@ fn opt_inline_entry_equivalence() {
             } else {
                 assert_eq!(reason, MISS, "iteration {iteration}");
                 counts[2] += 1;
+                backward += u32::from(forward && cpu.eflags & crate::facts::DIRECTION != 0);
             }
             if reason != NORMAL {
                 assert_state(&h, &cpu);
@@ -523,6 +528,7 @@ fn opt_inline_entry_equivalence() {
         }
     }
     assert!(counts.into_iter().all(|count| count > 0), "{counts:?}");
+    assert!(backward > 0);
 }
 
 // spec: A64F-FP-4, A64-OPT-6

@@ -40,6 +40,10 @@ const MXCSR_STICKY: u64 = 0x3f << MXCSR_STICKY_SHIFT;
 const X87_EXACT_SHIFT: u32 = 53;
 const ESP: Reg = Reg::new(23);
 const EBP: Reg = Reg::new(24);
+const DF: Reg = Reg::new(12);
+
+/// DF in EFLAGS.
+pub(crate) const DIRECTION: u32 = 1 << 10;
 
 fn status_bits(status: u16) -> u16 {
     (status & 0x1f) | ((status >> 1) & 0x20) | ((status >> 2) & 0x1c0) | ((status >> 5) & 0x600)
@@ -80,6 +84,8 @@ pub(crate) fn tags(slots: u8) -> u64 {
 /// 64-bit value and context words (e.g., per-slot binary32 exactness).
 pub(crate) const EXTRA_X87_EXACT_F32_SHIFT: u32 = 0;
 pub(crate) const EXTRA_X87_EXACT_F32: u64 = 0xff << EXTRA_X87_EXACT_F32_SHIFT;
+/// DF, as in EFLAGS and x12.
+const EXTRA_DIRECTION: u64 = 1 << 8;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Key {
@@ -161,7 +167,7 @@ impl Key {
             value: floating_facts(assumed.control, status, assumed.tags, 0, assumed.mxcsr) & mask,
             context_mask,
             context,
-            extra_mask: 0,
+            extra_mask: if assumed.forward { EXTRA_DIRECTION } else { 0 },
             extra: 0,
         }
     }
@@ -188,6 +194,8 @@ impl Key {
             ((self.extra_mask & EXTRA_X87_EXACT_F32) >> EXTRA_X87_EXACT_F32_SHIFT) as u8;
         context & (self.context_mask & ((1 << X87_EXACT_SHIFT) - 1))
             == self.context & ((1 << X87_EXACT_SHIFT) - 1)
+            && (self.extra_mask & EXTRA_DIRECTION == 0
+                || (cpu.eflags & DIRECTION != 0) == (self.extra & EXTRA_DIRECTION != 0))
             && (0..8)
                 .all(|slot| exact & (1 << slot) == 0 || binary64(cpu.x87_register(slot)).is_some())
             && (0..8).all(|slot| {
@@ -331,6 +339,10 @@ impl Key {
 
     pub(crate) fn guard_resident(self, asm: &mut Asm, cpu: Reg, miss: Label) {
         self.guard_cpu(asm, cpu, true, miss);
+        if self.extra_mask & EXTRA_DIRECTION != 0 {
+            // Forms assume only a clear DF.
+            asm.cbz(W, true, DF, miss);
+        }
         if self.context_mask & ESP_LOW != 0 {
             asm.emit(and_imm(W, VALUE, ESP, 15));
             asm.emit(movz(
@@ -518,6 +530,8 @@ pub(crate) struct Assumed {
     /// EBP minus entry ESP when EBP addresses the frame.
     pub ebp: Option<i32>,
     pub denormal: bool,
+    /// Whether the form runs `cld` or string loads, which assume DF clear.
+    pub forward: bool,
     /// Whether the form runs x87 instructions, so that the x87 facts hold.
     pub x87: bool,
     /// Whether the form runs MMX or EMMS instructions, requiring no pending x87 exception.
@@ -892,6 +906,7 @@ mod tests {
             esp_low: None,
             ebp: None,
             denormal: false,
+            forward: false,
             x87: false,
             mmx: false,
             mxcsr_mask: 0xffff,
@@ -970,6 +985,7 @@ mod tests {
             esp_low: Some(4),
             ebp: Some(0x2c),
             denormal: true,
+            forward: false,
             x87: true,
             mmx: false,
             mxcsr_mask: u32::MAX,

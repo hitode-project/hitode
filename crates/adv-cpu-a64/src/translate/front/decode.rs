@@ -21,6 +21,7 @@ use crate::translate::front::flags::FlagSet;
 
 pub const ESP: u8 = 4;
 pub const EBP: u8 = 5;
+pub const ESI: u8 = 6;
 
 /// An operand of an 8-, 16- or 32-bit instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

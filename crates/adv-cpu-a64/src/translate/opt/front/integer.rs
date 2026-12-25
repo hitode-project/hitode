@@ -1,6 +1,6 @@
 use super::{
-    Cc, ConditionCode, EBP, ESP, FlagKind, Front, IntOp, IntUnary, M, Mem, Mode, Op, Part, Reject,
-    Src, Type, Value, decode,
+    Cc, ConditionCode, EBP, ESI, ESP, FlagKind, Front, IntOp, IntUnary, M, Mem, Mode, Op, Part,
+    Reject, Src, Type, Value, decode,
 };
 use crate::translate::front::decode::{Alu, Narrow8or16, ShiftKind};
 use crate::translate::front::forms::{Count, Integer, Parts};
@@ -43,7 +43,8 @@ impl Front<'_> {
         match inst.op {
             D::X87(x) => self.x87(x)?,
             D::Fild64(mem, _, opcode) => self.fild64(mem, opcode)?,
-            D::Nop | D::Jmp(_) | D::Jcc(Cc::Flags(_), _) => {}
+            // DF is clear throughout the form (`Assumed::forward`).
+            D::Nop | D::Jmp(_) | D::Jcc(Cc::Flags(_), _) | D::Direction(false) => {}
             D::Mov(dst, src) => {
                 let value = self.src(src)?;
                 self.put(dst, value)?;
@@ -280,6 +281,21 @@ impl Front<'_> {
             D::Push(src) => {
                 let value = self.src(src)?;
                 self.push(value)?;
+            }
+            D::Strings(s) if let Some(width) = s.load() => {
+                let mem = Mem {
+                    base: Some(ESI),
+                    index: None,
+                    scale: 1,
+                    address_bits: 32,
+                    disp: 0,
+                    fs: false,
+                };
+                let value = self.part(Part::Mem(mem), width)?;
+                self.put_part(Part::Reg(0), width, value)?;
+                let width = self.imm(width.into());
+                self.state.regs[ESI as usize] =
+                    self.int(IntOp::Add, self.state.regs[ESI as usize], width);
             }
             D::Pop(dst) => {
                 let value = self.pop()?;

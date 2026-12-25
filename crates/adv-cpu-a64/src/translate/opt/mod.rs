@@ -101,7 +101,8 @@ pub(crate) fn admit_into(
             && x87.tag == assumed.tags)
         && (!assumed.mmx || x87.status & 0x80 == 0)
         && (cpu.mxcsr ^ assumed.mxcsr) & assumed.mxcsr_mask == 0
-        && assumed.esp_low.is_none_or(|low| (esp & 15) as u8 == low);
+        && assumed.esp_low.is_none_or(|low| (esp & 15) as u8 == low)
+        && (!assumed.forward || cpu.eflags & crate::facts::DIRECTION == 0);
     if !holds {
         return false;
     }

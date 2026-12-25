@@ -904,6 +904,7 @@ fn wave2c_ir_slp_aos_ld2_ld1r_and_compact_window() {
             top: 0,
             tags: 0xffff,
             esp_low: None,
+            forward: false,
             ebp: None,
             denormal: false,
             x87: false,

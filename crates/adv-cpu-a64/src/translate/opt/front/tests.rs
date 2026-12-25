@@ -4889,3 +4889,79 @@ fn wave2c_pow2_div_to_mul_loop_reduction_and_a64_mem1_guard_band_vs_compact() {
         "compact window MUST NOT fold [esi+16] into immediate LDR W [x17, #16]"
     );
 }
+
+// spec: A64-OPT-1, A64-OPT-6, A64-OPT-9
+#[test]
+fn string_loads_assume_a_clear_direction_flag() {
+    let code = resident_loop(|a| {
+        a.cld().unwrap();
+        a.lodsd().unwrap();
+        a.add(ebx, eax).unwrap();
+        a.lodsb().unwrap();
+        a.add(ebx, eax).unwrap();
+        a.cmp(ebx, 0x4000_0000).unwrap();
+        a.lodsw().unwrap();
+        // The loads leave the comparison's flags.
+        a.adc(ebx, eax).unwrap();
+        a.mov(dword_ptr(edi), ebx).unwrap();
+        a.add(edi, 4).unwrap();
+    });
+    let bytes: Vec<u8> = (0..64u32).map(|i| (i * 73 + 41) as u8).collect();
+    let mut at = initial();
+    at.regs[1] = 5;
+    let unit = resident_unit(&code);
+    let built = build_with(&unit, None, &at, &|_| false, &|_| false).unwrap();
+    assert_eq!(verify::verify(&built.func), Ok(()));
+    assert!(built.assumed.forward);
+    super::super::back::lower_resident(&built.func, &built.assumed, &built.func.entry, false);
+
+    let mut optimized = memory(&code);
+    optimized.write(DATA, &bytes).unwrap();
+    let params = params(&built.func, &at, &mut optimized);
+    let run = eval::run(&built.func, &params, &mut optimized, 1000);
+    let eval::Outcome::Exit(exit) = run.outcome else {
+        panic!("{:?}", run.outcome);
+    };
+    let mut expected = memory(&code);
+    expected.write(DATA, &bytes).unwrap();
+    let mut cpu = at.clone();
+    let mut interpreter = Interpreter::new();
+    while cpu.eip != CODE + code.len() as u32 {
+        assert_eq!(interpreter.step(&mut cpu, &mut expected), Step::Executed);
+    }
+    assert_eq!(built.func.records[exit.0 as usize].eip, cpu.eip);
+    let output = |memory: &mut Memory| {
+        let mut out = [0; 20];
+        memory.read_into(DATA + 256, &mut out).unwrap();
+        out
+    };
+    assert_eq!(output(&mut optimized), output(&mut expected));
+
+    // The facts do not hold backward, and no form is built there.
+    at.eflags |= crate::facts::DIRECTION;
+    let entry = &built.func.entry;
+    assert!(super::super::admit(entry, &built.assumed, &at, |_, _| 0).is_none());
+    assert!(!crate::facts::Key::resident(&built.assumed, 0).holds(&at));
+    assert!(matches!(
+        build_with(&unit, None, &at, &|_| false, &|_| false),
+        Err(Reject::Mode(0))
+    ));
+
+    // Setting DF and repeated loads stay in Tier-1.
+    for (at, code) in [
+        (
+            1,
+            resident_loop(|a| {
+                a.lodsd().unwrap();
+                a.std().unwrap();
+            }),
+        ),
+        (0, resident_loop(|a| a.rep().lodsd().unwrap())),
+    ] {
+        let unit = resident_unit(&code);
+        assert!(matches!(
+            build_with(&unit, None, &initial(), &|_| false, &|_| false),
+            Err(Reject::Unsupported(i)) if i == at
+        ));
+    }
+}
