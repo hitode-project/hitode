@@ -186,6 +186,8 @@ fn work_id(id: &str) -> Result<(Source, &str), String> {
     }
 }
 
+// Only saves and their sync identify works, and Windows builds have neither.
+#[cfg(any(not(windows), test))]
 impl Work {
     pub fn identity(&self) -> &str {
         self.vndb_id
