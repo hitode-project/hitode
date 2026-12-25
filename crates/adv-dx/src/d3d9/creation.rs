@@ -25,9 +25,10 @@ impl State {
         if flags & 0x10 != 0 && mode != Mode::Hardware {
             return Err(INVALID);
         }
-        // PURE and other unimplemented creation policies must not silently
-        // become an ordinary device. MULTITHREADED uses the existing M:1 owner.
-        if flags & !(2 | 4 | 0xe0) != 0 {
+        // Windows answers every call on a PURE device as on any other hardware
+        // device. MULTITHREADED uses the existing M:1 owner. Unimplemented
+        // creation policies must not silently become an ordinary device.
+        if flags & !(2 | 4 | 0x10 | 0xe0) != 0 {
             return Err(UNAVAILABLE);
         }
         Ok(Self {
@@ -53,6 +54,9 @@ impl State {
     }
     pub(super) fn allows_buffer_usage(&self, usage: u32) -> bool {
         self.mode != Mode::Hardware || usage & 0x10 == 0
+    }
+    pub(super) fn focus(&self) -> u32 {
+        self.parameters.hFocusWindow
     }
     pub(super) fn software(&self) -> bool {
         self.software

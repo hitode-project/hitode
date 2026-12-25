@@ -277,8 +277,9 @@ class Runner:
             for line in self.process.stdout:
                 log.write(line)
                 log.flush()
-                if line.startswith("control "):
-                    self.acknowledgement.put(line.strip())
+                # The guest shares this stream and can leave a line unfinished.
+                if found := re.search(r"control (?:ok|error)\b.*", line):
+                    self.acknowledgement.put(found.group().strip())
         finally:
             self.acknowledgement.put(None)
 

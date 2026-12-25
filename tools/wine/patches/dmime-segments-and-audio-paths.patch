@@ -1,0 +1,61 @@
+dmime: load short RIFF waves and create audio paths on DirectSound's terms
+
+Windows 11 loads, downloads and plays a wave whose RIFF size ends inside its
+data chunk, as long as the data chunk's header lies inside the RIFF chunk.
+
+DirectSound creates a buffer with DSBCAPS_CTRLFX only if it holds at least
+DSBSIZE_FX_MIN, 150 ms. A shorter one fails with DSERR_BUFFERTOOSMALL, which
+left a performance without any audio path.
+
+--- a/dlls/dmusic/dmobject.c
++++ b/dlls/dmusic/dmobject.c
+@@ -316,7 +316,7 @@
+     assert(!(chunk->offset.QuadPart & 1));
+     if (chunk->parent) {
+         p_end = chunk->parent->offset.QuadPart + CHUNK_HDR_SIZE + ((chunk->parent->size + 1) & ~1);
+-        if (chunk->offset.QuadPart == p_end)
++        if (chunk->offset.QuadPart >= p_end)
+             return S_FALSE;
+         ck_end = chunk->offset.QuadPart + CHUNK_HDR_SIZE;
+         if (ck_end > p_end) {
+@@ -331,11 +331,9 @@
+         return hr;
+     if (chunk->parent) {
+         ck_end += (chunk->size + 1) & ~1;
+-        if (ck_end > p_end) {
++        if (ck_end > p_end)
+             WARN_(dmfile)("No space for sub-chunk data in parent chunk: ends at offset %s > %s\n",
+                     wine_dbgstr_longlong(ck_end), wine_dbgstr_longlong(p_end));
+-            return E_FAIL;
+-        }
+     }
+ 
+     if (chunk->id != FOURCC_LIST && chunk->id != FOURCC_RIFF)
+--- a/dlls/dmime/performance.c
++++ b/dlls/dmime/performance.c
+@@ -26,6 +26,9 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dmime);
+ 
++/* The shortest effect buffer DirectSound creates, in milliseconds. */
++#define DSBSIZE_FX_MIN 150
++
+ enum dmus_internal_message_type
+ {
+     DMUS_PMSGT_INTERNAL_FIRST = 0x10,
+@@ -1718,6 +1721,7 @@
+     if (FAILED(hr))
+         return hr;
+ 
++    desc.dwBufferBytes = format.nAvgBytesPerSec / 1000 * DSBSIZE_FX_MIN;
+     hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
+     if (FAILED(hr))
+         return DSERR_BUFFERLOST;
+@@ -1810,6 +1814,7 @@
+         if (FAILED(hr = perf_dmport_create(This, &params)))
+                 return hr;
+ 
++        desc.dwBufferBytes = format.nAvgBytesPerSec / 1000 * DSBSIZE_FX_MIN;
+         hr = IDirectSound_CreateSoundBuffer(This->dsound, &desc, &buffer, NULL);
+ 	if (FAILED(hr))
+ 	        return DSERR_BUFFERLOST;

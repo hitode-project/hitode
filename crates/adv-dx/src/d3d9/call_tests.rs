@@ -1147,7 +1147,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
         fast_forward: |_| false,
         display: |_| (16, 12, 60),
         monitor: 0x0001_0001,
-        mode_changed: |_, _, _| Outcome::Return(0),
+        mode_changed: |_, _, _, _| Outcome::Return(0),
         device_released: |_, _| {},
         completed: |_, _| None,
     };

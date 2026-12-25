@@ -888,13 +888,39 @@ fn placement_keeps_only_what_the_position_reads() {
 #[test]
 // spec: GFX-REC-4
 fn batched_placements_match_the_scalar_interpreter() {
+    for (relative, defined) in [(false, false), (true, false), (true, true)] {
+        batched_placement_matches(relative, defined);
+    }
+}
+
+/// With `relative`, each vertex picks a constant row, from a table of the
+/// program's own when it also defines a constant.
+fn batched_placement_matches(relative: bool, defined: bool) {
     let negated = |token: u32| token | 1 << 24;
     let masked = |token: u32, mask: u32| token & !(15 << 16) | mask << 16;
     let mut body = instruction(Opcode::Dcl, &[0x80000000, dst(1, 0)]);
     body.extend(instruction(Opcode::Dcl, &[0x80000005, dst(1, 1)]));
     body.extend(instruction(Opcode::Dcl, &[0x8000000a, dst(1, 5)]));
     let mut op = |opcode, operands: &[u32]| body.extend(instruction(opcode, operands));
+    if defined {
+        op(Opcode::Def, &[dst(2, 6), 1.5f32.to_bits(), 0, 0, 0]);
+    }
     op(Opcode::Mov, &[dst(0, 0), src(1, 0)]);
+    if relative {
+        op(Opcode::Mova, &[dst(3, 0), src(1, 1)]);
+        let row = src(2, 3) | 0x2000;
+        op(
+            Opcode::Mad,
+            &[
+                dst(0, 0),
+                src(0, 0),
+                row,
+                reg(3, 0),
+                negated(row),
+                reg(3, 0),
+            ],
+        );
+    }
     op(
         Opcode::Mad,
         &[dst(0, 0), src(0, 0), src(2, 1), negated(src(1, 1))],

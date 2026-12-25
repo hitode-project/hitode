@@ -1,6 +1,7 @@
 /* Host input probe: a decorated window at a nonzero screen origin waits
  * for mouse and keyboard hardware input, then exits on F12's release.
- * The D3D9 variant switches modes on F11's release, and on F9's shrinks its
+ * The D3D9 variant switches modes on F11's release, entering fullscreen with
+ * its window hidden, and on F9's shrinks its
  * fullscreen window or gives it back its size.
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -o input.exe input.c -lgdi32 -luser32
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -DINPUT_DDRAW -o input_ddraw.exe input.c -lgdi32 -luser32 -lddraw -ldxguid
@@ -137,7 +138,17 @@ static int toggle_mode(HWND window)
     const RECT *expected_client = windowed ? &fullscreen_client : &windowed_client;
     POINT expected_origin = windowed ? (POINT){0} : windowed_origin;
     D3DPRESENT_PARAMETERS params = parameters(window, !windowed);
-    HRESULT result = IDirect3DDevice9_Reset(device, &params);
+    HRESULT result;
+    /* Entering fullscreen shows and activates even a hidden window. */
+    if (windowed) ShowWindow(window, SW_HIDE);
+    result = IDirect3DDevice9_Reset(device, &params);
+    if (!IsWindowVisible(window) || GetForegroundWindow() != window
+        || GetActiveWindow() != window || GetFocus() != window)
+    {
+        printf("inactive after reset=%08lx\n", result);
+        fflush(stdout);
+        return 0;
+    }
     if (FAILED(result))
     {
         printf("reset=%08lx\n", result);
