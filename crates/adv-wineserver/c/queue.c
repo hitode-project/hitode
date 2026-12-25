@@ -15,7 +15,14 @@ int hitode_server_key_state( unsigned int tid, unsigned int key )
     if (thread->queue)
     {
         struct thread_input *input = thread->queue->input;
-        sync_input_keystate( input );
+        /* A keyboard scan asks for many keys between desktop updates.
+         * Compare against the last desktop snapshot, not the queue's local
+         * state (SetKeyboardState may have changed that independently). */
+        if (input->desktop && !input->shared->keystate_lock &&
+            (input->shared->keystate_serial != input->desktop->shared->keystate_serial ||
+             memcmp( input->desktop_keystate, (const void *)input->desktop->shared->keystate,
+                     sizeof(input->desktop_keystate) )))
+            sync_input_keystate( input );
         state = input->shared->keystate[key & 0xff];
     }
     release_object( thread );

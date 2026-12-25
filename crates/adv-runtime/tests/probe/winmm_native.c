@@ -1,8 +1,9 @@
 /* Authored native WinMM queue, callbacks, formats and named-sound checks.
- * Build: i686-w64-mingw32-gcc -O2 -Wall winmm_native.c -o winmm_native.exe -lwinmm -ladvapi32 */
+ * Build: i686-w64-mingw32-gcc -O2 -Wall winmm_native.c -o winmm_native.exe -lwinmm -ladvapi32 -lmsacm32 */
 #include <windows.h>
 #include <mmsystem.h>
 #include <mmreg.h>
+#include <msacm.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -298,12 +299,106 @@ static void formats(void)
         check("format-close", !waveOutClose(output));
     }
 }
+/* Write a field of the MPEG-1 Layer III side information, MSB first. */
+static void put_bits(unsigned char *frame, unsigned bit, unsigned width, unsigned value)
+{
+    for (unsigned i = 0; i < width; ++i, ++bit)
+        frame[bit / 8] |= ((value >> (width - i - 1)) & 1) << (7 - bit % 8);
+}
+
+/* spec: WINE-AUD-11 */
+static void mp3_streams(void)
+{
+    /* Four mono frames at 128 kbit/s and 44.1 kHz, without a bit reservoir. */
+    static unsigned char frames[4][417];
+    static unsigned char first[16384], pcm[16384];
+    DWORD used = 0;
+    HMODULE module = NULL;
+    MPEGLAYER3WAVEFORMAT src = {{WAVE_FORMAT_MPEGLAYER3, 1, 44100, 16000,
+        1, 0, MPEGLAYER3_WFX_EXTRA_BYTES}, MPEGLAYER3_ID_MPEG, 0, 417, 1, 0};
+    WAVEFORMATEX dst = {WAVE_FORMAT_PCM, 1, 44100, 88200, 2, 16, 0};
+
+    for (unsigned i = 0; i < 4; ++i) {
+        frames[i][0] = 0xff;
+        frames[i][1] = 0xfb;
+        frames[i][2] = 0x90;
+        frames[i][3] = 0xc0;
+        for (unsigned granule = 0; granule < 2; ++granule) {
+            unsigned bit = 32 + 18 + 59 * granule;
+            put_bits(frames[i], bit, 12, 3);       /* part2_3_length */
+            put_bits(frames[i], bit + 12, 9, 1);   /* one big_values pair */
+            put_bits(frames[i], bit + 21, 8, 202); /* global_gain */
+            put_bits(frames[i], bit + 34, 5, 1);   /* Huffman table 1 */
+        }
+    }
+    for (unsigned i = 0; i < 3; ++i) {
+        HACMSTREAM stream = NULL;
+        ACMSTREAMHEADER h = {0};
+        /* Table 1 encodes (1,0) as 01 plus a sign bit. Reverse both
+         * granules in the middle stream, then repeat the first input. */
+        for (unsigned j = 0; j < 4; ++j)
+            frames[j][21] = i == 1 ? 0x68 : 0x4c;
+        check("mp3-open", !acmStreamOpen(&stream, NULL, &src.wfx, &dst, NULL, 0, 0, 0));
+        memset(pcm, i + 1, sizeof(pcm));
+        h.cbStruct = sizeof(h);
+        h.pbSrc = frames[0];
+        h.cbSrcLength = sizeof(frames);
+        h.pbDst = pcm;
+        h.cbDstLength = sizeof(pcm);
+        check("mp3-prepare", !acmStreamPrepareHeader(stream, &h, 0));
+        check("mp3-convert", !acmStreamConvert(stream, &h, ACM_STREAMCONVERTF_BLOCKALIGN));
+        check("mp3-consumed", h.cbSrcLengthUsed == sizeof(frames) &&
+              h.cbDstLengthUsed > 0 && h.cbDstLengthUsed <= sizeof(pcm));
+        DWORD n = 0;
+        while (n < h.cbDstLengthUsed && !pcm[n]) ++n;
+        check("mp3-nonzero", n < h.cbDstLengthUsed);
+        if (!i) {
+            used = h.cbDstLengthUsed;
+            memcpy(first, pcm, used);
+            module = GetModuleHandleW(L"l3codeca.acm");
+        }
+        check("mp3-pcm", used == h.cbDstLengthUsed &&
+              (memcmp(first, pcm, used) != 0) == (i == 1));
+        check("mp3-unprepare", !acmStreamUnprepareHeader(stream, &h, 0));
+        check("mp3-close", !acmStreamClose(stream, 0));
+        check("mp3-resident", module && module == GetModuleHandleW(L"l3codeca.acm"));
+    }
+}
+
+/* spec: WINE-AUD-11 */
+static void adpcm_streams(void)
+{
+    /* Mono 256-byte blocks at 8 kHz. Microsoft ADPCM includes the seven
+     * standard predictor pairs after the fixed part of ADPCMWAVEFORMAT. */
+    struct {
+        WAVEFORMATEX wfx;
+        WORD samples_per_block, coefficients;
+        ADPCMCOEFSET pairs[7];
+    } ms = {{WAVE_FORMAT_ADPCM, 1, 8000, 4096, 256, 4, 32}, 500, 7,
+            {{256, 0}, {512, -256}, {0, 0}, {192, 64}, {240, 0},
+             {460, -208}, {392, -232}}};
+    DVIADPCMWAVEFORMAT ima = {{WAVE_FORMAT_DVI_ADPCM, 1, 8000, 8000 * 256 / 505,
+                               256, 4, 2}, 505};
+    WAVEFORMATEX dst = {WAVE_FORMAT_PCM, 1, 8000, 16000, 2, 16, 0};
+    WAVEFORMATEX *src[] = {&ms.wfx, &ima.wfx};
+    const WCHAR *names[] = {L"msadp32.acm", L"imaadp32.acm"};
+    for (unsigned i = 0; i < 2; ++i) {
+        HACMSTREAM stream = NULL;
+        check("adpcm-open", !acmStreamOpen(&stream, NULL, src[i], &dst, NULL, 0, 0, 0));
+        HMODULE module = GetModuleHandleW(names[i]);
+        check("adpcm-close", !acmStreamClose(stream, 0));
+        check("adpcm-resident", module && module == GetModuleHandleW(names[i]));
+    }
+}
+
 int main(void)
 {
     callback_kinds();
     controls();
     formats();
     named_sound();
+    mp3_streams();
+    adpcm_streams();
     CloseHandle(completed);
     puts("native winmm ok");
     return 0;

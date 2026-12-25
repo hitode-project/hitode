@@ -108,6 +108,8 @@ D3DX checks an admitted CRT entry against the exact relocated bytes saved at bin
 **Rule**: The `win32u.dll!NtUserGetKeyState` body MUST return Wine's synchronized queue key state, masked and sign-extended, to the guest. A thread without a queue MAY return to guest code under A64-CALL-6, without creating a queue or leaving server errors or references.
 **Verification**: Test
 
+Repeated reads MAY skip synchronization when the desktop serial and the last desktop key snapshot both match. Queue-local changes from `SetKeyboardState` MUST survive those reads.
+
 ### NAT-BODY-13 Statically linked helpers
 
 **Rule**: Runtime helpers that game images link statically MUST bind only where an executable section holds their exact bytes, each copy under its own thunk. Borland's division bodies MUST return EDX:EAX, pop the divisor, zero ECX, and raise `EXCEPTION_INT_DIVIDE_BY_ZERO` under A64-CALL-4 for a zero divisor. Its copies MUST set EAX, ECX, EDX and overlapping bytes as its code does.

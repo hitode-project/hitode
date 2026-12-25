@@ -951,9 +951,15 @@ impl Table {
 
     pub(super) fn allocation_key(self, objects: &Objects, pointer: u32) -> Option<(u64, u64)> {
         #[cfg(feature = "gpu")]
-        if let Some(shared) = self.get(objects, pointer).and_then(Object::shared) {
-            return Some(shared.identity);
+        {
+            let (identity, object) = self.com.resolve_alias::<Object>(objects, pointer)?;
+            Some(
+                object
+                    .shared()
+                    .map_or_else(|| identity.key(), |shared| shared.identity),
+            )
         }
+        #[cfg(not(feature = "gpu"))]
         self.key(objects, pointer)
     }
 

@@ -372,7 +372,9 @@ impl Objects {
         if ns == Namespace::DEFAULT {
             return Some(0);
         }
-        (ns.table == self.table && self.namespaces.contains_key(&ns.id)).then_some(ns.id)
+        // Namespace IDs are allocated consecutively and never removed.
+        // Validate the token without hashing the namespace on every COM call.
+        (ns.table == self.table && ns.id <= self.next_namespace).then_some(ns.id)
     }
 
     fn token<T: Any>(&self, id: u64) -> Identity<T> {
