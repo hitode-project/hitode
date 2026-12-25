@@ -87,7 +87,7 @@ Failed SetColorKey calls retain the previous key. A destination-keyed Blt return
 
 ### GFX-DDRAW-13 Clipper, DC and surface metadata queries
 
-**Rule**: `DirectDrawCreateClipper` and `DirectDrawEnumerateExA`/`W` MUST construct clippers and enumerate the virtual display. `IDirectDraw7::{GetGDISurface, GetSurfaceFromDC}` and `IDirectDrawClipper::{GetClipList, IsClipListChanged}` MUST query live surfaces, leased DCs and clip regions. `IDirectDrawSurface7::{GetDDInterface, PageLock, PageUnlock, GetUniquenessValue, ChangeUniquenessValue, GetCaps}` MUST maintain surface links and counters.
+**Rule**: `DirectDrawCreateClipper` and `DirectDrawEnumerateExA`/`W` MUST construct clippers and enumerate the virtual display. `IDirectDraw7::{GetGDISurface, GetSurfaceFromDC}`, the exported `GetSurfaceFromDC` and `IDirectDrawClipper::{GetClipList, IsClipListChanged}` MUST query live surfaces, leased DCs and clip regions. `IDirectDrawSurface7::{GetDDInterface, PageLock, PageUnlock, GetUniquenessValue, ChangeUniquenessValue, GetCaps}` MUST maintain surface links and counters.
 **Verification**: Test
 **Basis**: Measured on Windows 11 DirectDraw 7.
 

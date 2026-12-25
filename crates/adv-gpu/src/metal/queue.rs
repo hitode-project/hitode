@@ -6,7 +6,7 @@ pub(crate) struct Queue {
     device: crate::Device,
     raw: Object<dyn MTLCommandQueue>,
     event: Object<dyn MTLSharedEvent>,
-    listener: Retained<MTLSharedEventListener>,
+    completions: Arc<Completions>,
     next: u64,
     bindings: Option<Box<encode::Bindings>>,
     visibility_pool: VecDeque<(u64, Object<dyn MTLBuffer>)>,
@@ -62,8 +62,12 @@ impl Device {
             inner: Queue {
                 device: device.clone(),
                 raw: queue,
+                completions: Arc::new(Completions {
+                    event: event.clone(),
+                    waiting: Mutex::default(),
+                    main: Mutex::default(),
+                }),
                 event,
-                listener: MTLSharedEventListener::new(),
                 next: 1,
                 bindings: None,
                 visibility_pool: VecDeque::new(),
@@ -141,6 +145,7 @@ impl Queue {
         let pending = Mutex::new(follow.clone().map(|follow| (follow, resolves)));
         let lost = self.device.inner.0.lost.clone();
         let event = self.event.clone();
+        let completions = self.completions.clone();
         let block = block2::RcBlock::new(
             move |command: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 let error = unsafe { command.as_ref() }.error();
@@ -152,6 +157,7 @@ impl Queue {
                     }
                     event.setSignaledValue(event.signaledValue().max(token.0));
                 }
+                completions.run();
                 let Some((follow, resolves)) = pending.lock().unwrap().take() else {
                     return;
                 };
@@ -159,6 +165,11 @@ impl Queue {
                     resolve(&follow, &resolves);
                 }
                 follow.encodeSignalEvent_value(ProtocolObject::from_ref(&*event), token.0);
+                let completions = completions.clone();
+                let block = block2::RcBlock::new(
+                    move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| completions.run(),
+                );
+                unsafe { follow.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
                 follow.commit();
             },
         );
@@ -220,20 +231,11 @@ impl Queue {
         }
         Ok(self.poll()? >= token)
     }
-    pub(crate) fn on_complete(&mut self, token: Token, callback: Box<dyn FnOnce() + Send>) {
-        notify(&self.event, &self.listener, token, callback);
+    pub(crate) fn on_complete(&mut self, token: Token, callback: Callback) {
+        self.completions.add(token, callback);
     }
     pub(crate) fn main_notifier(&self) -> MainNotifier {
-        let listener = unsafe {
-            MTLSharedEventListener::initWithDispatchQueue(
-                <MTLSharedEventListener as objc2::AnyThread>::alloc(),
-                dispatch2::DispatchQueue::main(),
-            )
-        };
-        MainNotifier {
-            event: self.event.clone(),
-            listener,
-        }
+        MainNotifier(self.completions.clone())
     }
     /// Metal tracks hazards and Core Animation needs no queue transfer, so a
     /// hand-off is a plain submit and there is no acquire fence.
@@ -377,36 +379,63 @@ impl QuerySet {
 unsafe impl Send for QueryData {}
 unsafe impl Sync for QueryData {}
 
-/// Completion callbacks delivered on the main dispatch queue: the shared
-/// event's listener runs them there, with no thread of ours in between.
-pub(crate) struct MainNotifier {
+type Callback = Box<dyn FnOnce() + Send>;
+
+/// Callbacks waiting for the shared event to reach their token. Each command
+/// buffer's completion handler runs the ones it retired. Metal's own
+/// `notifyListener:atValue:block:` crashes on macOS 13.5.
+struct Completions {
     event: Object<dyn MTLSharedEvent>,
-    listener: Retained<MTLSharedEventListener>,
+    waiting: Mutex<Vec<(u64, Callback)>>,
+    /// Callbacks for the main dispatch queue, in registration order.
+    main: Mutex<VecDeque<(u64, Callback)>>,
 }
-// SAFETY: shared events and their listeners are thread-safe Metal objects.
-unsafe impl Send for MainNotifier {}
-unsafe impl Sync for MainNotifier {}
-impl MainNotifier {
-    pub(crate) fn on_complete(&self, token: Token, callback: Box<dyn FnOnce() + Send>) {
-        notify(&self.event, &self.listener, token, callback);
+// SAFETY: MTLSharedEvent is a thread-safe Metal object.
+unsafe impl Send for Completions {}
+unsafe impl Sync for Completions {}
+impl Completions {
+    fn add(&self, token: Token, callback: Callback) {
+        let mut waiting = self.waiting.lock().unwrap();
+        // The event is signaled before `run` takes the lock, so a token still
+        // pending here has its `run` ahead of it.
+        if self.event.signaledValue() < token.0 {
+            waiting.push((token.0, callback));
+        } else {
+            drop(waiting);
+            callback();
+        }
+    }
+    fn run(&self) {
+        self.run_main();
+        let ready: Vec<_> = {
+            let mut waiting = self.waiting.lock().unwrap();
+            let completed = self.event.signaledValue();
+            waiting
+                .extract_if(.., |(token, _)| *token <= completed)
+                .collect()
+        };
+        for (_, callback) in ready {
+            callback();
+        }
+    }
+    /// Hands retired callbacks to the main queue. The lock covers the hand-off
+    /// and a later callback never passes an earlier one, so layer commits stay
+    /// in order.
+    fn run_main(&self) {
+        let mut main = self.main.lock().unwrap();
+        let completed = self.event.signaledValue();
+        while let Some((_, callback)) = main.pop_front_if(|(token, _)| *token <= completed) {
+            dispatch2::DispatchQueue::main().exec_async(callback);
+        }
     }
 }
 
-fn notify(
-    event: &Object<dyn MTLSharedEvent>,
-    listener: &MTLSharedEventListener,
-    token: Token,
-    callback: Box<dyn FnOnce() + Send>,
-) {
-    let callback = Mutex::new(Some(callback));
-    let block = block2::RcBlock::new(
-        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
-            if let Some(callback) = callback.lock().unwrap().take() {
-                callback();
-            }
-        },
-    );
-    unsafe {
-        event.notifyListener_atValue_block(listener, token.0, block2::RcBlock::as_ptr(&block));
+/// Completion callbacks delivered on the main dispatch queue in the order
+/// they were registered.
+pub(crate) struct MainNotifier(Arc<Completions>);
+impl MainNotifier {
+    pub(crate) fn on_complete(&self, token: Token, callback: Callback) {
+        self.0.main.lock().unwrap().push_back((token.0, callback));
+        self.0.run_main();
     }
 }

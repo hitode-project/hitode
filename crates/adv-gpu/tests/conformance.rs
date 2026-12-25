@@ -554,6 +554,13 @@ fn ring_reports_busy_until_spans_retire() {
 #[test]
 fn tokens_are_ordered_and_callbacks_fire() {
     let mut gpu = gpu!();
+    // Token 0 precedes every submission, so it has completed on a new queue.
+    let (sender, receiver) = mpsc::channel();
+    gpu.queue
+        .on_complete(Token(0), Box::new(move || sender.send(()).unwrap()));
+    receiver
+        .recv_timeout(TIMEOUT)
+        .expect("callback before any submission");
     let tokens: Vec<Token> = (0..3)
         .map(|_| {
             let encoder = gpu.queue.encoder("empty");

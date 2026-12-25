@@ -68,21 +68,26 @@ fn get_surface_from_dc(
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    let provider = env.ext.get::<State>().provider;
-    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
-    let Some(com) = state.draw.com else {
+    let state = env.ext.get::<State>();
+    let Some(object) = state
+        .draw
+        .com
+        .and_then(|com| com.get::<ComState>(&env.sys.objects, this.addr()))
+        .filter(|object| matches!(object.kind, Kind::Device))
+    else {
         return Outcome::Return(INVALID);
     };
-    let Some(object) = com.get::<ComState>(&env.sys.objects, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    if !matches!(object.kind, Kind::Device) {
-        return Outcome::Return(INVALID);
-    }
     if !object.initialized {
         return Outcome::Return(0x800401f0);
     }
     let version = surface_version(object.version(this.addr()));
+    leased_surface(env, hdc, version, output)
+}
+
+/// Write interface `version` of the surface whose `GetDC` leased `hdc`.
+fn leased_surface(env: &mut Env<'_>, hdc: Handle, version: u8, output: GuestPtr<u32>) -> Outcome {
+    let provider = env.ext.get::<State>().provider;
+    let (state, store) = env.ext.get2_installed_mut::<State, SurfaceStore>();
     let Some(&sid) = state.draw.surface_dcs.get(&hdc.0) else {
         return Outcome::Return(NOT_FOUND);
     };
@@ -100,6 +105,25 @@ fn get_surface_from_dc(
         Ok(()) => Outcome::Return(0),
         Err(_) => Outcome::Return(INVALID),
     }
+}
+
+/// The exported form searches the surfaces of every device and returns the
+/// original `IDirectDrawSurface`. A leased DC draws on its surface directly,
+/// so it is its own driver DC. Win32Metadata does not describe this export.
+fn get_surface_from_dc_export(env: &mut Env<'_>) -> Outcome {
+    let hdc = Handle(env.arg(0));
+    let [output, driver_dc] = [1, 2].map(|i| GuestPtr::<u32>::new(env.arg(i)));
+    if output.addr() == 0 || output.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    if driver_dc.addr() == 0 || driver_dc.write(env.cpu, 0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    let found = leased_surface(env, hdc, 1, output);
+    if matches!(found, Outcome::Return(0)) && driver_dc.write(env.cpu, hdc.0).is_err() {
+        return Outcome::Return(INVALID);
+    }
+    found
 }
 
 #[win32(ddraw, name = "IDirectDrawClipper::GetClipList", level = implement)]
@@ -1166,6 +1190,12 @@ fn get_lod(env: &mut Env<'_>, this: GuestPtr<()>, lod: GuestPtr<u32>) -> Outcome
 }
 
 pub(super) fn register(registry: &mut Registry) {
+    registry.add(
+        "ddraw.dll",
+        "GetSurfaceFromDC",
+        adv_machine::Conv::Stdcall { argc: 3 },
+        get_surface_from_dc_export,
+    );
     for api in [
         get_surface_from_dc_ABI,
         clipper_get_clip_list_ABI,

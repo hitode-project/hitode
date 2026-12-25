@@ -60,7 +60,7 @@ const DXGI: usize = 2;
 #[cfg(feature = "gpu")]
 const D3D11: usize = 3;
 const GDI32: &str = "gdi32.dll";
-const DDRAW_EXPORTS: [&str; 7] = [
+const DDRAW_EXPORTS: [&str; 8] = [
     "DirectDrawCreate",
     "DirectDrawCreateClipper",
     "DirectDrawCreateEx",
@@ -68,6 +68,7 @@ const DDRAW_EXPORTS: [&str; 7] = [
     "DirectDrawEnumerateExA",
     "DirectDrawEnumerateExW",
     "DirectDrawEnumerateW",
+    "GetSurfaceFromDC",
 ];
 #[cfg(feature = "gpu")]
 const D3D9_EXPORTS: [&str; 3] = ["Direct3DCreate9", "Direct3DCreate9Ex", "DebugSetMute"];
