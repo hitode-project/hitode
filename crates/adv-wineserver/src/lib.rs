@@ -8,7 +8,9 @@
 //!
 //! The server keeps its state in C globals, so one server runs per host
 //! process. It listens on Wine's usual master socket, which clients find
-//! through [`Server::socket_dir`]. The shim keeps request, reply and wait
+//! through [`Server::socket_dir`]. If the Android shell denies socket files,
+//! the server uses an abstract socket restricted to in-process clients.
+//! The shim keeps request, reply and wait
 //! bytes in shared memory, retaining the pipes as descriptor identities.
 //! Its close and SCM_RIGHTS wrappers keep each duplicate attached to its queue;
 //! clients use the same wrappers, serialized with the server by the execution owner.
@@ -20,6 +22,7 @@
 
 use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -153,9 +156,16 @@ unsafe extern "C" {
     fn hitode_server_file_position(
         tid: u32,
         handle: u32,
+        regular_only: c_int,
         create: extern "C" fn(i64) -> *mut c_void,
         release: extern "C" fn(*mut c_void),
     ) -> *const Cell<i64>;
+    fn hitode_server_duplicate_file(
+        tid: u32,
+        handle: u32,
+        access: *mut u32,
+        options: *mut u32,
+    ) -> i32;
     fn hitode_server_file_kind(tid: u32, handle: u32) -> i32;
     fn hitode_server_sync_fd(
         tid: u32,
@@ -234,6 +244,15 @@ pub fn sync_fd(tid: u32, handle: u32, access: u32, kind: i32) -> Result<i32, u32
     if status == 0 { Ok(fd) } else { Err(status) }
 }
 
+/// A duplicate of a cacheable disk file, with granted access and open options.
+pub fn duplicate_file(tid: u32, handle: u32) -> Option<(OwnedFd, u32, u32)> {
+    let (mut access, mut options) = (0, 0);
+    // SAFETY: the execution owner serializes clients with the suspended server.
+    let fd = unsafe { hitode_server_duplicate_file(tid, handle, &mut access, &mut options) };
+    // SAFETY: a successful dup transfers ownership of the new descriptor.
+    (fd >= 0).then(|| (unsafe { OwnedFd::from_raw_fd(fd) }, access, options))
+}
+
 /// File kind without transferring a Unix descriptor.
 pub fn file_kind(tid: u32, handle: u32) -> i32 {
     // SAFETY: clients and the server run serially on the execution owner.
@@ -243,6 +262,15 @@ pub fn file_kind(tid: u32, handle: u32) -> i32 {
 /// A cursor retained by the server fd until its final inherited/duplicate owner
 /// retires, even when no client has admitted a descriptor.
 pub fn file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
+    cursor(tid, handle, false)
+}
+
+/// Only files whose client will use this cursor once it admits the descriptor.
+pub fn regular_file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
+    cursor(tid, handle, true)
+}
+
+fn cursor(tid: u32, handle: u32, regular_only: bool) -> Option<Rc<Cell<i64>>> {
     extern "C" fn create(offset: i64) -> *mut c_void {
         Rc::into_raw(Rc::new(Cell::new(offset))).cast_mut().cast()
     }
@@ -252,7 +280,8 @@ pub fn file_position(tid: u32, handle: u32) -> Option<Rc<Cell<i64>>> {
     }
     // SAFETY: the execution owner serializes fd access; C retains its reference
     // until the server fd is destroyed, and returns a live Cell allocation.
-    let position = unsafe { hitode_server_file_position(tid, handle, create, release) };
+    let position =
+        unsafe { hitode_server_file_position(tid, handle, regular_only.into(), create, release) };
     if position.is_null() {
         return None;
     }
@@ -416,7 +445,7 @@ impl Server {
         self.state
     }
 
-    /// The directory holding the master socket named `socket`.
+    /// The server directory. It holds `socket` when the master uses a file.
     pub fn socket_dir(&self) -> Option<PathBuf> {
         // SAFETY: the server sets `server_dir` once, before it first waits,
         // and never frees it.

@@ -17,14 +17,44 @@ pub(super) struct BufferCore {
     allocation: Option<Allocation>,
     pub(super) uniforms: Mutex<HashMap<u64, vk::DescriptorSet>>,
     // One descriptor covers the whole buffer for the allocation's lifetime.
-    pub(super) storage: Option<u32>,
+    pub(super) storage: OnceLock<u32>,
+}
+impl BufferCore {
+    // COPY buffers only need a heap entry if a shader performs the copy.
+    pub(super) fn storage_index(&self) -> Result<u32> {
+        self.try_storage_index(false)
+            .ok_or_else(|| Error::OutOfMemory(Some("bindless heap".into())))
+    }
+    pub(super) fn try_storage_index(&self, optional: bool) -> Option<u32> {
+        if let Some(&index) = self.storage.get() {
+            return Some(index);
+        }
+        let Some(heap) = &self.context.heap else {
+            return Some(0);
+        };
+        let index = heap.try_insert(
+            &self.context,
+            3,
+            Some(
+                vk::DescriptorBufferInfo::default()
+                    .buffer(self.handle)
+                    .range(self.desc.size),
+            ),
+            None,
+            optional,
+        )?;
+        if self.storage.set(index).is_err() {
+            heap.free(3, index);
+        }
+        Some(*self.storage.get().unwrap())
+    }
 }
 impl Drop for BufferCore {
     fn drop(&mut self) {
         self.context.retire(Retired::Buffer {
             handle: self.handle,
             allocation: self.allocation.take().unwrap(),
-            storage: self.storage,
+            storage: self.storage.take(),
             uniforms: self
                 .uniforms
                 .get_mut()
@@ -39,13 +69,13 @@ impl Buffer {
     pub(crate) fn desc(&self) -> &BufferDesc {
         &self.0.desc
     }
-    pub(crate) fn mapped(&self) -> Option<std::ptr::NonNull<[u8]>> {
+    pub(crate) fn mapped(&self, len: u64) -> Option<std::ptr::NonNull<[u8]>> {
         if self.0.desc.memory == Memory::Device {
             return None;
         }
         let pointer = self.0.allocation.as_ref()?.mapped_ptr()?;
         if self.0.desc.memory == Memory::Readback
-            && let Some(range) = self.noncoherent(0..self.0.desc.size)
+            && let Some(range) = self.noncoherent(0..len)
         {
             // SAFETY: the range lies in this buffer's mapped allocation.
             unsafe {
@@ -58,7 +88,7 @@ impl Buffer {
         }
         Some(std::ptr::NonNull::slice_from_raw_parts(
             pointer.cast(),
-            self.0.desc.size as usize,
+            len as usize,
         ))
     }
     pub(crate) fn flush(&self, ranges: impl IntoIterator<Item = std::ops::Range<u64>>) {
@@ -607,6 +637,14 @@ impl Device {
         if desc.size == 0 {
             return Err(Error::Invalid("zero buffer size".into()));
         }
+        let requested = desc.usage;
+        let mut desc = *desc;
+        if self.0.shader_copies
+            && desc.size <= u64::from(self.0.native_limits.max_storage_buffer_range)
+            && requested.intersects(BufferUsage::COPY_SRC | BufferUsage::COPY_DST)
+        {
+            desc.usage |= BufferUsage::STORAGE;
+        }
         let mut usage = vk::BufferUsageFlags::empty();
         for (public, native) in [
             (BufferUsage::VERTEX, vk::BufferUsageFlags::VERTEX_BUFFER),
@@ -653,29 +691,16 @@ impl Device {
             self.0.free(allocation);
             return Err(e);
         }
-        let mut core = BufferCore {
+        let core = BufferCore {
             context: self.0.clone(),
             handle,
-            desc: *desc,
+            desc,
             allocation: Some(allocation),
             uniforms: Mutex::new(HashMap::new()),
-            storage: None,
+            storage: OnceLock::new(),
         };
-        if desc.usage.contains(BufferUsage::STORAGE)
-            && let Some(heap) = &self.0.heap
-        {
-            core.storage = Some(
-                heap.insert(
-                    &self.0,
-                    3,
-                    Some(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(handle)
-                            .range(desc.size),
-                    ),
-                    None,
-                )?,
-            );
+        if requested.contains(BufferUsage::STORAGE) {
+            core.storage_index()?;
         }
         Ok(crate::Buffer {
             inner: Buffer(Arc::new(core), std::sync::OnceLock::new()),

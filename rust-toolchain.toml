@@ -1,0 +1,6 @@
+# The one Rust version for development, CI and releases. A new stable brings
+# new lints, so raise it on purpose, with the fixes its lints ask for.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["clippy", "rustfmt"]

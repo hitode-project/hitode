@@ -1,9 +1,11 @@
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
   import type { Snippet } from "svelte";
   import { androidStorage, permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
 
@@ -12,6 +14,7 @@
   } = $props();
   const blocked = $derived(permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
+  const pendingCloud = $derived(cloudSync.pendingFor(game.id));
 </script>
 
 {#if variant !== "collage" && (game.offline || blocked)}
@@ -22,6 +25,7 @@
         {blocked ? t("需要文件访问权限") : game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹")}
       </div>
       <div class="mono" style="margin-top: 2px">{game.path}</div>
+      {#if library.relocateError?.id === game.id}<div style="margin-top: 6px">{library.relocateError.message}</div>{/if}
     </div>
   </div>
 {/if}
@@ -37,7 +41,7 @@
       <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
       <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
     </button>
-  {:else}
+  {:else if !libraryOnly}
     <button
       class="primary"
       data-pad-default
@@ -48,10 +52,17 @@
       <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
     </button>
   {/if}
-  {#if variant === "immersive"}
+  {#if variant === "immersive" && !libraryOnly}
     <button class="ghost saves" aria-label={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>
+      {#if pendingCloud}
+        <span
+          class="sync-dot"
+          class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+          aria-hidden="true"
+        ></span>
+      {/if}
     </button>
   {/if}
   <button
@@ -83,6 +94,20 @@
   .game-actions.phone { margin-top: 26px; }
   .game-actions.tight, :global([data-layout="floating"]) .game-actions { margin-top: 12px; }
   .game-actions .primary { font-size: 13px; }
+  .saves { position: relative; }
+  .saves .sync-dot {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .saves .sync-dot.danger {
+    background: var(--danger);
+  }
   .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
   .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
   :global([data-layout="floating"]) .phone { margin-top: 18px; }

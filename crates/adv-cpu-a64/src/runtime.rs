@@ -130,6 +130,9 @@ pub struct Runtime {
     pub fpsr_owner: u8,
     /// Canonical owner exit stub, used by interrupted resident checkpoints.
     pub(crate) resident_checkpoint_exit: usize,
+    /// Whether an inner loop of a resident form renewed the slice since the
+    /// form last checked that its accesses stay apart (A64-OPT-3).
+    pub slice_renewed: u32,
 }
 
 /// Generated-code FP counters owned by one execution `Runtime` (owner or worker).
@@ -222,6 +225,7 @@ impl Runtime {
             completed_limit: u64::MAX,
             head_exit: 0,
             deferred: 0,
+            slice_renewed: 0,
             opt_params: 0,
             recovery: Recovery::default(),
             rep_pending: 0,
@@ -716,6 +720,7 @@ pub(crate) const RECOVERY_CELLS: u32 = field(offset_of!(Runtime, recovery.cells)
 pub(crate) const RECOVERY_HEAD: u32 = field(offset_of!(Runtime, recovery.head));
 pub(crate) const OFFER_GATE: u32 = field(offset_of!(Runtime, offer_gate));
 pub(crate) const DEFERRED: u32 = field(offset_of!(Runtime, deferred));
+pub(crate) const SLICE_RENEWED: u32 = field(offset_of!(Runtime, slice_renewed));
 pub(crate) const RESIDENT_CHECKPOINT_EXIT: u32 =
     field(offset_of!(Runtime, resident_checkpoint_exit));
 /// Inner checkpoints a recall waits through before it leaves where it is:

@@ -29,6 +29,12 @@ target/scratch/<agent>/          # one-off scripts and intermediate files
 | Wrong behavior after some interaction | Explore to that step in a `hitode_control.py` session, then replay its `schedule.jsonl` with `play_session.py` | `--trace` keeps `api.trace`. The control command `memory ADDR LEN` reads guest memory. |
 | Wrong picture | A `checkpoint` or `capture` | `--gpu-software` compares adapters, and `trace_hresult.py` shows rendering failures. |
 
+For a black DirectShow or Windows Media picture, the final `--report` includes count-only `native_media` diagnostics. WMV sample-request calls, polls, waits, invalid arguments, no-stream and no-data results distinguish an absent request from a request waiting for media. Decoded video frame counts, DirectShow publication counts, layer updates and the last visible layer geometry distinguish decode, delivery and composition boundaries. The report does not include media bytes or frame pixels.
+
+The WMV `reader_events` array retains up to 512 numeric tuples `[reader, event, first, second]`. Event codes are 0 for open and stream count, 1 for stream number and media kind (audio 1, video 2), 2 for stream-to-output mapping, 3 for output format count, 5 for selected stream and selection value, 6 for stream and compressed-read mode, 8 for close and stream count, 9 for a stream's selected and compressed state at close, 10 for the format index (high 32 bits) and stream number (low 32 bits) followed by packed rate/channel or width/height from `GetOutputFormat`, and 11 for the guest return address and process context at `Close`. `reader_event_drops` counts events beyond the cap. Address values remain in local run reports.
+
+The WMV report also counts `IStream` seek and read calls, failures, bytes, empty reads, and read loops that reached their terminal read. These counters retain no stream data.
+
 Authored fixtures and generators for one area:
 
 | Symptom | First | Then |
@@ -93,6 +99,101 @@ The local `--report` audio section counts `CreateSoundBuffer` failures by reason
 
 **Tier verification.** `ADV_JIT_VERIFY=1` interprets the first native entries before running them natively and counts the comparisons in the report's `tier_verification`; `strict` stops at the first mismatch. The a64 engine checks the first runs from each entry PC by their retired instruction count. Mismatch reports carry guest addresses and stay local.
 
+## Development sessions
+
+Use `python3 tools/dev.py` from the checkout (`python tools/dev.py` on Windows).
+Each worktree keeps its selection
+and one active session under `target/dev/`. Changing `use` affects the next
+launch. Concurrent launches return `session_busy` while the first is starting.
+Each run gets a directory in `target/investigations/dev/`. Keep it
+local, including screenshots, text, logs and paths. Wine can write in the
+original game folder even with a separate prefix.
+
+```sh
+python3 tools/dev.py doctor
+python3 tools/dev.py use mac --game NAME
+python3 tools/dev.py up --headless
+python3 tools/dev.py wait frames 5 --timeout 15
+python3 tools/dev.py ctl windows
+python3 tools/dev.py rec
+python3 tools/dev.py ctl key enter
+python3 tools/dev.py live --count 5
+python3 tools/dev.py stop
+python3 tools/dev.py shot
+python3 tools/dev.py triage slow --seconds 5
+python3 tools/dev.py down
+```
+
+- **Mac** uses a name from the smoke configuration or `use mac --exe PATH`.
+  Supply `--wine PATH` to override the normal Wine distribution. Omit
+  `--headless` to open a window. `up --seed-data DIR` copies a data root into
+  the run. Runner input includes `ctl click X Y`, `ctl key enter` and
+  `ctl text TEXT`. Use `wait window TEXT` or `wait hit X Y [TEXT]` for UI state.
+- **Android** runs on the device's screen. Start with `doctor android`,
+  `devices` and `use android --serial SERIAL --exe PATH`, where PATH is
+  absolute on the device and readable by apps, such as a folder pushed to
+  `/data/local/tmp`. With one authorized device the serial is optional. Unlock
+  the screen. `up` installs the development APK, adds the executable to its
+  library and starts it through the launcher, then waits for the debugger. It
+  asks that process for a debugger through its private cache using `run-as`,
+  and reaches the launcher page through its DevTools socket. `--app` instead
+  of `--exe` only opens the launcher: start a game on the phone, then use
+  `wait ready`. An installed development APK signed with another key has to be
+  uninstalled first, which deletes its library and saves. The phone supports
+  one active debugger. `ctl tap X Y`, `ctl swipe X Y X2 Y2`, `ctl keyevent KEY`,
+  `ctl text TEXT` and `shot` require the development app in front. `down`
+  force-stops that app. Save in the game first. After `down` reports `exited`,
+  you can unplug the device. If the connection is already lost, reconnect
+  or use `down --forget` to detach locally. This leaves the app running if
+  it was still open.
+- **Android runner on screen** is `up --runner`, with
+  `use android --exe PATH --wine DIR` and paths readable by apps. It runs
+  adv-run with sound in the app `org.hitode.runner` without the launcher and shows the
+  frame rate, the mean frame time and the 99th percentile of the last second.
+  Use it to repeat builds of native code. The small app installs once; each
+  `up` copies the new library into it. `--binary` takes `libadv_run_screen.so`.
+  Recreating the Activity reattaches the window to the same session. A normal
+  exit records the guest exit code for `wait exit` and ends the runner process.
+  A forced stop has no guest exit code.
+  Touch, `ctl`, `shot` and `down` work as for the launcher. Guest dialogs are
+  only logged. Its saves and Wine prefix stay in the app between runs, apart
+  from the launcher's. Close a running launcher first.
+- **Android headless** needs `up --headless` and `use android --exe PATH --wine DIR`
+  with absolute paths already accessible to the device shell. Use it for
+  unattended mechanism checks; it draws nothing on the screen. It pushes the arm64 runner
+  and uses the same controls as on Mac. The broker accepts commands over a
+  Windows named pipe or a Unix socket. Keep the same temporary directory
+  across invocations. The Android runner's temporary prefix and data are
+  removed at exit.
+- **Build and observe** with `up` or skip the build with `up --binary PATH`
+  pointing to a matching local runner or APK. Runner `up` and `wait ready`
+  wait for the debugger. For visible progress use `wait frames N` (additional
+  frames). `wait exit` includes the runner exit code. `status` and `live`
+  report lifecycle flags and ages of the last frame and execution step.
+  A still screen can be normal. Ctrl+C ends monitoring. Use `logs` for stderr
+  or APK logcat and `logs build` for the latest build.
+- **Measure** with `rec` and `stop` during one game. Stop leaves it running.
+  The interval folder holds both counter snapshots, deltas, timeline and
+  samples between the two target timestamps. Histories are bounded.
+  `sample_coverage` is `start_retained` when a preceding sample is present,
+  `unknown_start` otherwise, or `none` without samples. Check first and last
+  sample times. Counter deltas are independent of sample retention.
+- **Diagnose** with `triage stall` (threads and API gaps), `slow` (retirement,
+  modules and slow paths), `graphics` (D3D9, API gaps and screenshot) or
+  `audio` (device and PCM counters). `--seconds` scopes histories. Reports
+  show current session totals. If the guest cannot answer, inspect
+  `partial` and `errors` in `summary.json` alongside the immediate evidence.
+
+Add `--json` for UTF-8 stdout with `command` and `ok` on each result.
+`live` emits one object per line. Other commands emit one object on completion.
+Exit codes are 0 for success, 1 for operational errors and 2 for usage errors.
+Failures include `error.code`, `error.message` and, when available, a suggested
+`action`, `log` or `run`. Use bounded waits and `live --count N` in automation.
+`wait --timeout` gives device checks and debugger polling one shared deadline.
+A reply arriving after that deadline is a timeout.
+A successful wait for exit means the process ended. Inspect `exit_code`
+for its outcome.
+
 ## Live sessions: the debugger
 
 For a stall, freeze or stutter the user sees, attach to the session they are playing instead of replaying it. Start `adv-run --debug`, or the launcher or `adv-run` with `ADV_DEBUG=1`. The session serves a socket under the temp folder's `hitode-debug/` and prints its path. Serving changes nothing in execution, so samples and timelines show the game as played. `observe on` records every host call, for `calls` and `boundary`, at the cost of direct bodies and computation (EXEC-CALL-1); `observe off` restores them.
@@ -102,9 +203,9 @@ python3 tools/debug/hitode_debug.py list               # sessions, newest first
 python3 tools/debug/hitode_debug.py [--pid PID]        # prompt; or append one command
 ```
 
-On Android, run `adb shell setprop debug.hitode.debug 1` before starting the game; the session then serves the abstract socket `hitode-debug`, and `hitode_debug.py --adb` forwards to it. Host functions are named from the unstripped `target/aarch64-linux-android/release/` library of the same build (or `HITODE_ANDROID_LIB`) through the NDK's `llvm-symbolizer` (`ANDROID_NDK_HOME`).
+For Android sessions started outside the development CLI, run `adb shell setprop debug.hitode.debug 1` before starting the game; the session then serves the abstract socket `hitode-debug`, and `hitode_debug.py --adb` forwards to it. Host functions are named from the unstripped `target/aarch64-linux-android/release/` library of the same build (or `HITODE_ANDROID_LIB`) through the NDK's `llvm-symbolizer` (`llvm-symbolizer.exe` on Windows, under `NDK_HOME` or `ANDROID_NDK_HOME`). The debugger honors `CARGO_TARGET_DIR`. For `tools/dev.py build android` set `HITODE_ANDROID_LIB` to that build's `aarch64-linux-android/debug/libadv_launcher.so`.
 
-- **At once, even while the guest is wedged:** `info` (build, platform, media and GPU features), `timeline` (one row per presented frame with execution-thread busy time), `samples` (the in-process sampler, 500 Hz by default, one minute kept; arm64 hosts. Linux and Android interrupt the running thread with SIGPROF and count a sleeping one as waiting), `profile off|HZ`, `mark`, `marks`, `snaps` and `pull`.
+- **At once, even while the guest is wedged:** `info` (build, platform, media and GPU features), `timeline` (one row per presented frame with execution-thread busy time, stamped when its execution slice of up to 20 ms ends; on Android, `dumpsys SurfaceFlinger --timestats` gives the intervals on the display), `samples` (the in-process sampler, 500 Hz by default, one minute kept; arm64 hosts. Linux and Android interrupt the running thread with SIGPROF and count a sleeping one as waiting), `profile off|HZ`, `mark`, `marks`, `snaps` and `pull`.
 - **At the next guest boundary, or a timeout that says the execution thread is stuck:** `observe on|off`, `threads` (state, waits, wait objects, parked API, caller and scanned return addresses), `stack`, `calls` (the last 256 host calls, while observing), `gaps` (unavailable and missing APIs, stubs, message boxes, failed lookups), `modules`, `mem`, `dis`, `slow [reset]` (helper and interpreter runs by EIP) and `report`.
 - **Shaped by the client:** `tl` lists frame gaps and whether the thread was busy or waiting; `prof` splits samples into slices (`--range A:B` narrows to one stall) and names the hottest guest units (module+offset), guest instructions with the part of their code (body, cold, x87-entry, x87-publish, x87-wide for integer x87 arithmetic, fp-status for the SSE slow path through FPSR, host below them, or a shared stub such as `stub:lookup`) and host functions. A snapshot also lists its hottest instructions with their form and host code size by part, and `prof` and `analyze` group samples by instruction family, so scattered hot instructions add up by mechanism.
 - **Effective speed:** `speed [SECONDS]` joins execution-thread sample shares with cumulative retired counts by execution form. `--range A:B` selects seconds from the first counter checkpoint, `--marks A:B` selects two mark indices, and `--frame N` selects the gap ending at frame N. Snapshots support the same command. The table gives samples, shares, retired instructions, estimated ns/instruction and effective MIPS, followed by the hottest guest units for each form and host calls by function. Translated code, operation helpers, interpret calls and interpreter execution have instruction denominators; Interpreted REP elements have their own work denominator and do not enter the instruction total twice; native REP elements count as translated work, since telling them apart would cost emitted code. Access, host calls, memory, waiting and other host work have time but no instruction denominator. Windows trim inward to recorded execution boundaries; the printed checkpoints define the measured interval. Missing samples or zero denominators produce `n/a`. Sampling estimates wall time on the execution thread, including scheduling effects; total active time excludes sampled waits. Engine and frame reports store `retired_forms` in the order translated, apply, interpret, interpreter, REP elements. Wine units retain raw guest addresses because samples lack process identity. Samples without a recoverable unit are listed as unattributed.

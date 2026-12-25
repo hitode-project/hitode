@@ -58,7 +58,10 @@ This spec covers the native audio and video API front ends: DirectSound storage,
 
 ### MEDIA-GRAPH-3 Render negotiation
 
-**Rule**: Render MUST validate an unconnected output pin's graph ownership and direction before invoking guest Connect. It MUST prefer existing guest video renderers before the built-in renderer and connect audio output. Allocator refusal MUST disconnect and release the failed candidate before retrying.
+**Rule**: Render MUST validate an unconnected output pin's graph ownership and direction before invoking guest Connect. It MUST prefer existing guest video renderers before the built-in renderer and connect audio output.
+Render MUST continue through free outputs of a connected guest intermediate filter and undo the connection if enumeration or all downstream connections fail.
+Allocator refusal MUST disconnect and release the failed candidate before retrying.
+Connected host video outputs MUST enumerate their negotiated type first.
 **Verification**: Test
 
 ### MEDIA-GRAPH-4 Append-only RenderFile
@@ -125,7 +128,9 @@ Hooked reads MUST use bounded guest buffers and keep seekable backing bytes on d
 
 ### MEDIA-GRAPH-16 Intelligent connect
 
-**Rule**: Connect and Render of a guest pin MUST try a direct connection, then graph members newest first, then the mapper's matching filters, added on demand. Recursion MUST stop at depth five, and a connection closing a loop MUST fail with VFW_E_CANNOT_CONNECT. A filter added for a failed attempt MUST be removed again.
+**Rule**: Connect and Render of a guest pin MUST try a direct connection, then graph members newest first, then the mapper's matching filters, added on demand.
+Recursion MUST stop at depth five, and a connection closing a loop MUST fail with VFW_E_CANNOT_CONNECT. A filter added for a failed attempt MUST be removed again.
+When the mapper is unavailable or exhausted, only guest outputs successfully enumerating video MAY use host video fallback under MEDIA-GRAPH-5.
 **Verification**: Test
 
 ### MEDIA-GRAPH-17 Control delegation
@@ -184,7 +189,7 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 
 ### MEDIA-STREAM-1 Pull delivery
 
-**Rule**: IAsyncReader sources MUST connect through host filters and negotiate RGB32, RGB24, RGB565, RGB555, or PCM with guest renderers and host allocators. Guest delivery MUST use graph time on dedicated guest threads, one per guest audio renderer, feeding it paused or running with EndOfStream after its samples. Host-rendered audio MUST enter the shared mixer, and rewinding MUST restart decoding at the first packet of every container.
+**Rule**: IAsyncReader sources MUST connect through host filters and negotiate RGB32, RGB24, RGB565, RGB555, even-width UYVY, or PCM with guest renderers and host allocators. Guest delivery MUST use graph time on dedicated guest threads, one per guest audio renderer, feeding it paused or running with EndOfStream after its samples. Host-rendered audio MUST enter the shared mixer, and rewinding MUST restart decoding at the first packet of every container.
 **Verification**: Test
 
 ### MEDIA-STREAM-2 Rejected push
@@ -290,7 +295,7 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-WMV-3 Output properties
 
-**Rule**: Synchronous readers MUST number audio outputs before video and return independent output-property snapshots. Output formats MUST default to PCM audio and RGB24 video, with full source and target rectangles. Format negotiation MUST reject incompatible major types, unsupported video layouts, changed video dimensions, and audio channel expansion with Windows HRESULTs.
+**Rule**: Synchronous readers MUST number audio outputs before video and return independent output-property snapshots. Readers MUST enumerate PCM audio and RGB24 then RGB32 video with full source and target rectangles. Format negotiation MUST reject incompatible major types, unsupported video layouts, changed video dimensions, and audio channel expansion with Windows HRESULTs.
 **Verification**: Test
 
 ### MEDIA-WMV-4 Reader arguments
@@ -342,7 +347,7 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-VIDEO-7 Native video planes
 
-**Rule**: With GPU rendering, decoded host pictures MUST use four reusable presentable buffers per stream: NV12 on Apple, NV21 on Android. Display MUST transfer each picture's presentable lease at most once. Guest pixel requests MUST convert on demand using the stream matrix and range.
+**Rule**: With GPU rendering, decoded host pictures MUST use four reusable presentable buffers per stream: NV12 on Apple, NV21 on Android. Display MUST transfer each picture's presentable lease at most once. Guest pixels MUST use the stream matrix and range, converted on demand or ahead into the negotiated RGB layout.
 **Verification**: Test
 
 ### MEDIA-VIDEO-8 VMR configuration and interfaces
@@ -377,7 +382,9 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-VIDEO-14 Renderless VMR ownership
 
-**Rule**: Renderless VMR MUST retain the guest allocator-presenter and DirectDraw device and allocate surfaces during allocator configuration. Samples MUST populate those surfaces and invoke PrepareSurface followed by PresentImage with their timestamps. Renderless VMR MUST NOT publish frames through the host video provider.
+**Rule**: Renderless VMR MUST retain the guest allocator-presenter and DirectDraw device and allocate RGB32 surfaces during allocator configuration.
+It MUST retain shared surfaces until the last input disconnects and MUST NOT publish frames through the host video provider.
+Samples MUST populate those surfaces and invoke PrepareSurface followed by PresentImage with their timestamps.
 **Verification**: Test
 
 Withdrawn: MEDIA-VIDEO-15

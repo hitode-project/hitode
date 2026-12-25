@@ -95,6 +95,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
             &["iso", "cue", "bin", "img", "ccd", "mds", "mdf", "nrg"],
         ),
         "font" => picker.add_filter("Font", &["ttf", "ttc", "otf", "otc"]),
+        "sound_bank" => picker.add_filter("SoundFont", &["sf2", "sf3"]),
         "registry" => picker.add_filter("Registry file", &["reg", "bat", "cmd"]),
         "run" => picker.add_filter(
             "Executable, script or registry",
@@ -103,9 +104,9 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         "component" => picker.add_filter("Runtime installer or DLL", &["exe", "dll", "cab"]),
         _ => return Err("unknown file type".into()),
     };
-    // A font is copied, so moving or deleting the picked file keeps it
-    // installed; the copy shows among the imported files to delete.
-    let files = if kind == "font" {
+    // A font or SoundFont is copied, so moving or deleting the picked file
+    // keeps it installed; the copy shows among the imported files to delete.
+    let files = if matches!(kind.as_str(), "font" | "sound_bank") {
         use tauri::Manager;
         Some(
             app.path()
@@ -123,7 +124,9 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
         let path = file.into_path().map_err(|e| e.to_string())?;
         let path = match files {
             Some(files) => {
-                if font_file(path.clone()).families.is_empty() {
+                if kind == "sound_bank" {
+                    check_sound_bank(&path)?;
+                } else if font_file(path.clone()).families.is_empty() {
                     return Err("the file contains no usable font faces".into());
                 }
                 keep_copy(&files, &path)?
@@ -134,6 +137,17 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Whether the game's MIDI synthesizer can play the SoundFont at `path`.
+#[cfg(not(windows))]
+fn check_sound_bank(path: &Path) -> Result<(), String> {
+    adv_shell::check_sound_bank(path)
+}
+
+#[cfg(windows)]
+fn check_sound_bank(_path: &Path) -> Result<(), String> {
+    Err("games do not run on this platform".into())
 }
 
 /// A copy of `source` in its own folder under `files`: an earlier copy with
@@ -178,6 +192,7 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
             &["iso", "bin", "img", "mdf", "nrg"],
         ),
         "font" => (&["ttf", "ttc", "otf", "otc"], &["ttf", "ttc", "otf", "otc"]),
+        "sound_bank" => (&["sf2", "sf3"], &["sf2", "sf3"]),
         "registry" => (&["reg", "bat", "cmd"], &["reg", "bat", "cmd"]),
         "run" => (&["exe", "bat", "cmd", "reg"], &["exe", "bat", "cmd", "reg"]),
         "component" => (&["exe", "dll", "cab"], &["exe", "dll", "cab"]),
@@ -211,6 +226,16 @@ pub async fn pick_game_file(app: tauri::AppHandle, kind: String) -> Result<Optio
     if !matches {
         cleanup_rejected_pick(&files, &path, cfg!(target_os = "ios"));
         return Err(format!("choose a .{} file", allowed.join(" / .")));
+    }
+    if kind == "sound_bank" {
+        let bank = path.clone();
+        let checked = tauri::async_runtime::spawn_blocking(move || check_sound_bank(&bank))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        if let Err(error) = checked {
+            cleanup_rejected_pick(&files, &path, cfg!(target_os = "ios"));
+            return Err(error);
+        }
     }
     #[cfg(target_os = "ios")]
     let path = {
@@ -279,6 +304,19 @@ pub async fn font_families(path: Option<PathBuf>) -> Result<Vec<String>, String>
     tauri::async_runtime::spawn_blocking(move || {
         // The game's renderer discovers installed fonts, including Android's.
         let Some(path) = path else {
+            #[cfg(windows)]
+            {
+                let mut fonts = fontdb::Database::new();
+                fonts.load_system_fonts();
+                let mut names: Vec<_> = fonts
+                    .faces()
+                    .flat_map(|face| face.families.iter().map(|(name, _)| name.clone()))
+                    .collect();
+                names.sort();
+                names.dedup();
+                return Ok(names);
+            }
+            #[cfg(not(windows))]
             return Ok(adv_shell::system_font_families());
         };
         Ok(font_file(path).families)
@@ -329,6 +367,7 @@ pub async fn read_font_file(path: PathBuf) -> Result<FontFile, String> {
         .map_err(|e| e.to_string())
 }
 
+#[cfg(not(windows))]
 #[derive(serde::Serialize)]
 pub struct GameFonts {
     /// The player's imported files, in the order given.
@@ -340,6 +379,7 @@ pub struct GameFonts {
 
 /// The game's imported and shipped font files, as the next start installs
 /// them.
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn game_fonts(
     app: tauri::AppHandle,
@@ -372,6 +412,7 @@ pub async fn game_fonts(
 
 /// The font files in drive C:'s Fonts folder, by name, which every game
 /// installs at its start.
+#[cfg(not(windows))]
 #[tauri::command]
 pub async fn drive_fonts(app: tauri::AppHandle) -> Result<Vec<FontFile>, String> {
     let drive = crate::drive::drive(&app).map_err(|e| e.to_string())?;

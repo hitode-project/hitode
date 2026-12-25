@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { libraryOnly } from "../lib/bridge";
   import { onMount } from "svelte";
   import { workLabel } from "../lib/metadata.svelte";
   import { MediaQuery } from "svelte/reactivity";
@@ -25,7 +26,7 @@
   const reimporting = $derived(library.relocating === record.id);
 
   onMount(() => {
-    void saveOverview.refresh().catch(() => {});
+    if (!libraryOnly) void saveOverview.refresh().catch(() => {});
   });
 
   function dismiss() {

@@ -1,21 +1,27 @@
 use super::{
     Asm, COUNT, Cond, Emitter, Extend, Host, IntOp, Label, Lsl, Op, RT, Reg, T, Type, U, VReg,
     Value, W, X, X0, X1, X2, X3, add, add_ext, add_imm, add_immediate, and_imm, cmp, csel, eor_imm,
-    int_immediate, ldr, loops, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub, sub_imm,
-    subs, subs_imm, udiv, umulh,
+    int_immediate, ldr, loops, lsl_imm, lsr_imm, mov, movz, mul, mvn, page_crossing, runtime, sub,
+    sub_imm, subs, subs_imm, udiv, umulh,
 };
 use crate::translate::lower::{X4, X5};
 
 use crate::translate::front::tags::ConditionCode as Cc;
-use loops::{Affine, Batch, Span, Trip};
+use loops::{Address, Batch, Span, Trip};
 
 use super::Counter;
-use crate::encode::{Shift, and, orr, vumov};
-use loops::vector::ClassPath;
+use crate::encode::{
+    Arr, Logic, Shift, VMem, and, bfi, clz, cmp_imm, dup_high, eor, fmov_d, fmov_from_v, fmov_to_v,
+    orr, rbit, rorv, shiftv, uaddlv, ubfx, vext, vins_general, vldr_reg, vlogic, vshrn, vstr_reg,
+    vumov,
+};
+use loops::vector::Work;
+
+/// An instruction on two registers, the second shifted.
+type Combine = fn(crate::encode::Size, Reg, Reg, Reg, Shift, u32) -> u32;
 
 pub(super) struct ClassPrice {
-    pub first: ClassPath,
-    pub second: ClassPath,
+    pub work: Work,
     pub words: u32,
 }
 
@@ -30,7 +36,7 @@ pub(super) struct Price {
 /// invariant SSA inputs. It cannot change the scalar CFG or recovery records.
 pub(in crate::translate::opt) struct BatchEmitter<'b, 'f> {
     emitter: &'b mut Emitter<'f>,
-    head: u32,
+    batch: &'b Batch,
     bail: Option<Label>,
 }
 
@@ -40,8 +46,7 @@ impl BatchEmitter<'_, '_> {
     }
 
     /// Lazily allocates a mid-strip bail target (`A64-TR-9` / `A64-OPT-10`):
-    /// charges only completed strips `X3 - X4`, publishes recovery operands
-    /// when at least one strip ran, and falls into `scalar` so the failing
+    /// charges only completed strips `X3 - X4` and falls into `scalar` so the failing
     /// strip executes in exact guest order.
     pub fn bail(&mut self) -> Label {
         if let Some(label) = self.bail {
@@ -65,22 +70,24 @@ impl BatchEmitter<'_, '_> {
         self.emitter.vr(value, scratch)
     }
 
-    pub fn adjust_charge(&mut self, count: Reg, extra: i32) {
-        self.emitter.imm(U, i64::from(extra) as u64);
-        self.asm()
-            .emit_all(&[mul(X, U, count, U), add(X, X5, X5, U, Lsl, 0)]);
-    }
-
     pub fn count_class(&mut self, class: u8) {
-        self.emitter.count(self.head, Counter::Class(class));
+        self.emitter
+            .count(self.batch.loop_.eip, Counter::Class(class));
     }
 
-    pub fn price_class(&mut self, first: ClassPath, second: ClassPath, words: u32) {
-        self.emitter.class_prices.push(ClassPrice {
-            first,
-            second,
-            words,
-        });
+    /// A repeated input has no stores and only idempotent register updates.
+    /// The batch has already reserved the base charge for every strip.
+    pub fn repeat_class(&mut self, class: u8, cost: i32, extra: u32) {
+        let head = self.batch.loop_.eip;
+        self.emitter.count_many(head, Counter::Batch, extra);
+        self.emitter.count_many(head, Counter::Class(class), extra);
+        self.debit(cost * extra as i32);
+        self.emitter.advance_batch(self.batch, Some(extra));
+        self.asm().emit(sub_imm(X, X4, X4, extra, false));
+    }
+
+    pub fn price_class(&mut self, work: Work, words: u32) {
+        self.emitter.class_prices.push(ClassPrice { work, words });
     }
 
     pub fn publish(&mut self, value: Value, lane: u32, ty: Type, from: VReg) {
@@ -91,8 +98,8 @@ impl BatchEmitter<'_, '_> {
             self.emitter.copy(loc, Host::Register(out), ty);
         } else {
             let out = self.emitter.vd(value);
-            self.asm().emit(vumov(3, T, from, lane));
-            self.asm().emit(super::fmov_to_v(X, out, T));
+            let select = if lane == 0 { fmov_d } else { dup_high };
+            self.asm().emit(select(out, from));
             self.emitter.copy(loc, Host::Vector(out), ty);
         }
     }
@@ -103,34 +110,205 @@ impl BatchEmitter<'_, '_> {
         if keep == 0 {
             self.emitter.imm(out, u64::from(set));
         } else {
-            let old = self.emitter.gp_at(loc, T);
-            if keep != u32::MAX {
-                self.emitter.imm(U, u64::from(keep));
-                self.asm().emit(and(W, out, old, U, Shift::Lsl, 0));
-            } else if out != old {
-                self.asm().emit(mov(W, out, old));
-            }
-            if set != 0 {
-                self.emitter.imm(U, u64::from(set));
-                self.asm().emit(orr(W, out, out, U, Shift::Lsl, 0));
+            let mut src = self.emitter.gp_at(loc, T);
+            // Bits set by the OR need no clearing in the AND.
+            for (op, bits, identity) in [(IntOp::And, keep | set, u32::MAX), (IntOp::Or, set, 0)] {
+                if bits == identity {
+                    continue;
+                }
+                let word = int_immediate(op, W, out, src, u64::from(bits)).unwrap_or_else(|| {
+                    self.emitter.imm(U, u64::from(bits));
+                    let reg = if op == IntOp::And { and } else { orr };
+                    reg(W, out, src, U, Lsl, 0)
+                });
+                self.asm().emit(word);
+                src = out;
             }
         }
         self.emitter.copy(loc, Host::Register(out), Type::I32);
     }
 
     pub fn debit(&mut self, cost: i32) {
-        self.emitter.imm(T, cost.unsigned_abs() as u64);
-        self.asm().emit(if cost >= 0 {
-            add(X, X5, X5, T, Lsl, 0)
-        } else {
-            sub(X, X5, X5, T, Lsl, 0)
-        });
+        let size = cost.unsigned_abs();
+        if size == 0 {
+            return;
+        }
+        if size < 4096 {
+            let op = if cost < 0 { sub_imm } else { add_imm };
+            self.asm().emit(op(X, X5, X5, size, false));
+            return;
+        }
+        self.emitter.imm(T, u64::from(size));
+        let op = if cost < 0 { sub } else { add };
+        self.asm().emit(op(X, X5, X5, T, Lsl, 0));
     }
 
-    pub fn address(&mut self, addr: Affine) -> Reg {
-        self.emitter.batch_address(addr, T, U);
+    /// Puts the low `bits` of a lane of `1 << log2` bytes in a register.
+    pub fn retain(&mut self, value: Value, bits: u32, (from, log2, lane): (VReg, u32, u32)) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(vumov(log2, out, from, lane));
+        } else {
+            self.emitter.gp_at(loc, out);
+            self.asm()
+                .emit_all(&[vumov(log2, U, from, lane), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+    }
+
+    /// Puts the low `bits` of the last lane that a mask selects in a
+    /// register. Lanes run down in memory if `backwards`.
+    pub fn retain_last(
+        &mut self,
+        value: Value,
+        bits: u32,
+        (from, mask, ones): (VReg, VReg, bool),
+        (log2, backwards): (u32, bool),
+    ) {
+        let (at, low, narrow) = (X0, X1, VReg::new(28));
+        let next = self.asm().label();
+        self.asm()
+            .emit_all(&[vshrn(Arr::B8, narrow, mask, 4), fmov_from_v(X, at, narrow)]);
+        if !ones {
+            self.asm().emit(mvn(X, at, at));
+        }
+        self.asm().cbz(X, false, at, next);
+        // Four bits for each byte: the lane starts at twice their position.
+        if backwards {
+            self.asm()
+                .emit_all(&[rbit(X, at, at), clz(X, at, at), lsl_imm(X, at, at, 1)]);
+        } else {
+            self.asm().emit_all(&[
+                clz(X, at, at),
+                movz(W, low, 128 - (8 << log2), 0),
+                sub(X, at, low, at, Lsl, 1),
+            ]);
+        }
+        self.asm().emit_all(&[
+            fmov_from_v(X, low, from),
+            vumov(3, U, from, 1),
+            cmp_imm(X, at, 64, false),
+            csel(X, low, U, low, Cond::Hs),
+            shiftv(X, Shift::Lsr, low, low, at),
+        ]);
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        if bits == 32 {
+            self.asm().emit(ubfx(W, out, low, 0, 8 << log2));
+        } else {
+            self.emitter.gp_at(loc, out);
+            self.asm().emit(bfi(W, out, low, 0, bits));
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+        self.asm().bind(next);
+    }
+
+    /// Multiplies the low `bits` of a register by a constant.
+    pub fn scale(&mut self, value: Value, bits: u32, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, bits, |size, rd, rn, rm, _, _| mul(size, rd, rn, rm));
+    }
+
+    pub fn add_constant(&mut self, value: Value, n: u32) {
+        self.emitter.imm(U, u64::from(n));
+        self.combine(value, 32, add);
+    }
+
+    /// Adds another register this many times.
+    pub fn add_multiple(&mut self, value: Value, other: Value, times: u32) {
+        let loc = self.emitter.locations[other.0 as usize];
+        let from = self.emitter.gp_at(loc, U);
+        if times.is_power_of_two() {
+            let shift = times.trailing_zeros();
+            self.asm().emit(lsl_imm(W, U, from, shift));
+        } else {
+            self.emitter.imm(X0, u64::from(times));
+            self.asm().emit(mul(W, U, from, X0));
+        }
+        self.combine(value, 32, add);
+    }
+
+    pub fn vector_constant(&mut self, dst: VReg, all: u128) {
+        self.emitter.imm(U, all as u64);
+        self.asm().emit(fmov_to_v(X, dst, U));
+        self.emitter.imm(U, (all >> 64) as u64);
+        self.asm().emit(vins_general(3, dst, 1, U));
+    }
+
+    /// Rotates a register to the right.
+    pub fn rotate(&mut self, value: Value, by: u32) {
+        self.emitter.imm(U, u64::from(by));
+        self.combine(value, 32, |size, rd, rn, rm, _, _| rorv(size, rd, rn, rm));
+    }
+
+    /// Adds the sum of all lanes to the low `bits` of a register, or
+    /// subtracts it.
+    pub fn reduce_sum(&mut self, value: Value, bits: u32, from: VReg, arr: Arr, negated: bool) {
+        let sum = VReg::new(28);
+        self.asm()
+            .emit_all(&[uaddlv(arr, sum, from), fmov_from_v(W, U, sum)]);
+        self.combine(value, bits, if negated { sub } else { add });
+    }
+
+    /// Combines all lanes with the low `bits` of a register by exclusive or.
+    pub fn reduce_xor(&mut self, value: Value, bits: u32, from: VReg, arr: Arr) {
+        let half = VReg::new(28);
+        self.asm().emit_all(&[
+            vext(half, from, from, 8),
+            vlogic(Logic::Eor, false, half, half, from),
+            fmov_from_v(X, U, half),
+        ]);
+        let mut width = 64;
+        while width > arr.bits() {
+            width /= 2;
+            self.asm().emit(eor(X, U, U, U, Shift::Lsr, width));
+        }
+        if width < bits {
+            self.asm().emit(ubfx(W, U, U, 0, width));
+        }
+        self.combine(value, bits, eor);
+    }
+
+    /// Replaces the low `bits` of a register by `op` of them and `U`.
+    fn combine(&mut self, value: Value, bits: u32, op: Combine) {
+        let loc = self.emitter.locations[value.0 as usize];
+        let out = self.emitter.rd(value);
+        self.emitter.gp_at(loc, out);
+        if bits == 32 {
+            self.asm().emit(op(W, out, out, U, Shift::Lsl, 0));
+        } else {
+            self.asm()
+                .emit_all(&[op(W, U, out, U, Shift::Lsl, 0), bfi(W, out, U, 0, bits)]);
+        }
+        self.emitter.copy(loc, Host::Register(out), Type::I32);
+    }
+
+    pub fn address(&mut self, addr: Address) -> Reg {
+        self.address_in(T, addr);
+        T
+    }
+
+    pub fn address_in(&mut self, dst: Reg, addr: Address) {
+        let at = self.guest_address(addr);
         let view = self.emitter.data_view();
-        self.asm().emit(add_ext(X, T, view, T, Extend::Uxtw, 0));
+        self.asm().emit(add_ext(X, dst, view, at, Extend::Uxtw, 0));
+    }
+
+    /// Moves one register to or from `addr`.
+    pub fn transfer(&mut self, addr: Address, size: VMem, reg: VReg, write: bool) {
+        let at = self.guest_address(addr);
+        let view = self.emitter.data_view();
+        let op = if write { vstr_reg } else { vldr_reg };
+        self.asm().emit(op(size, reg, view, at));
+    }
+
+    /// The low 32 bits of the returned register hold `addr`.
+    fn guest_address(&mut self, addr: Address) -> Reg {
+        if let (Some(base), None, 0) = (addr.base, addr.index, addr.offset) {
+            return self.emitter.batch_gp(base, T);
+        }
+        self.emitter.batch_address(addr, T, U);
         T
     }
 
@@ -151,6 +329,27 @@ impl BatchEmitter<'_, '_> {
 }
 
 impl Emitter<'_> {
+    fn advance_batch(&mut self, batch: &Batch, strips: Option<u32>) {
+        let lanes = u32::from(batch.plan.lanes);
+        for iv in &batch.loop_.ivs {
+            let loc = self.locations[iv.base.0 as usize];
+            let src = self.gp_at(loc, T);
+            let dst = match loc {
+                Host::Register(r) => r,
+                _ => T,
+            };
+            let step = (iv.stride as u32).wrapping_mul(lanes);
+            if let Some(n) = strips {
+                self.batch_add(dst, src, step.wrapping_mul(n), U);
+            } else {
+                // X3 still holds the number of complete, precharged strips.
+                self.imm(U, u64::from(step));
+                self.asm.emit(crate::encode::madd(W, dst, X3, U, src));
+            }
+            self.copy(loc, Host::Register(dst), Type::I32);
+        }
+    }
+
     pub(super) fn batch(
         &mut self,
         batch: &Batch,
@@ -180,11 +379,7 @@ impl Emitter<'_> {
                 str(X, T, RT, entries),
             ]);
         }
-        if !self.resident && self.func.head_exit == Some(batch.loop_.head) {
-            // Split jobs and deferred recalls still stop at their scalar edge.
-            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
-            self.asm.cbz(W, true, T, scalar);
-        }
+        let bounded = !self.resident && self.func.head_exit == Some(batch.loop_.head);
         if prefix != 0 {
             self.imm(T, prefix);
             self.asm.emit(sub(X, X3, COUNT, T, Lsl, 0));
@@ -194,8 +389,22 @@ impl Emitter<'_> {
         self.asm.tbz(true, X3, 63, scalar);
         self.batch_div(X3, X3, charge + u64::from(lanes) * prefix);
         self.batch_trip(batch.loop_.trip, lanes, scalar);
+        if bounded {
+            // Leave the final iteration to the scalar latch, which publishes
+            // canonical state on a split boundary or deferred recall. Zero
+            // denotes a whole job and wraps to the largest unsigned bound.
+            self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+            self.asm.emit(sub_imm(W, T, T, 1, false));
+            self.batch_div(T, T, u64::from(lanes));
+            self.batch_min(T);
+        }
         self.batch_minimum(price, scalar);
 
+        for &addr in &batch.alignments {
+            self.batch_address(addr, T, U);
+            self.asm.emit(and_imm(W, T, T, 15));
+            self.asm.cbz(W, true, T, scalar);
+        }
         if self.row_budget.is_none() {
             for &span in &batch.spans {
                 self.batch_range(span, batch.backwards, pages, scalar, batch.loop_.eip);
@@ -214,7 +423,7 @@ impl Emitter<'_> {
         for frame in &batch.frame {
             for &span in batch.spans.iter().filter(|s| s.write) {
                 let frame = Span {
-                    start: frame.start,
+                    start: frame.start.into(),
                     width: frame.bytes,
                     step: 0,
                     write: false,
@@ -239,7 +448,7 @@ impl Emitter<'_> {
         let mut bail = {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail: None,
             };
             batch.plan.body.lower_preheader(&mut emitter);
@@ -261,23 +470,14 @@ impl Emitter<'_> {
                 // to the scalar tail.
                 let mut emitter = BatchEmitter {
                     emitter: self,
-                    head: batch.loop_.eip,
+                    batch,
                     bail: Some(inner),
                 };
                 batch.plan.body.lower_unroll2(&mut emitter);
             }
             self.count(batch.loop_.eip, Counter::Batch);
             self.count(batch.loop_.eip, Counter::Batch);
-            for iv in &batch.loop_.ivs {
-                let loc = self.locations[iv.base.0 as usize];
-                let src = self.gp_at(loc, T);
-                let dst = match loc {
-                    Host::Register(r) => r,
-                    _ => T,
-                };
-                self.batch_add(dst, src, (iv.stride as u32).wrapping_mul(lanes * 2), U);
-                self.copy(loc, Host::Register(dst), Type::I32);
-            }
+            self.advance_batch(batch, Some(2));
             self.asm.emit_all(&[
                 sub_imm(X, X4, X4, 2, false),
                 super::cmp_imm(X, X4, 2, false),
@@ -293,36 +493,38 @@ impl Emitter<'_> {
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail,
             };
             batch.plan.body.lower(&mut emitter);
             bail = emitter.bail;
         }
         let body_end = self.asm.offset();
-        for iv in &batch.loop_.ivs {
-            let loc = self.locations[iv.base.0 as usize];
-            let src = self.gp_at(loc, T);
-            let dst = match loc {
-                Host::Register(r) => r,
-                _ => T,
-            };
-            self.batch_add(dst, src, (iv.stride as u32).wrapping_mul(lanes), U);
-            self.copy(loc, Host::Register(dst), Type::I32);
+        let deferred = batch.plan.body.advances_pointers();
+        if !deferred {
+            self.advance_batch(batch, Some(1));
         }
         self.asm.emit(sub_imm(X, X4, X4, 1, false));
         self.asm.cbz(X, true, X4, inner);
+        let words = self.words_since(inner_start);
         self.asm.bind(strips_done);
+        let epilogue_start = self.asm.offset();
+        if deferred {
+            self.advance_batch(batch, None);
+        }
         {
             let mut emitter = BatchEmitter {
                 emitter: self,
-                head: batch.loop_.eip,
+                batch,
                 bail,
             };
             batch.plan.body.lower_epilogue(&mut emitter);
             bail = emitter.bail;
         }
-        let words = self.words_since(inner_start);
+        if bounded {
+            self.advance_head_exit(lanes);
+        }
+        let epilogue = self.words_since(epilogue_start);
         let is_float = batch.plan.body.is_float();
         if is_float {
             // Count completed FP strips once per batch outside the inner loop
@@ -340,18 +542,6 @@ impl Emitter<'_> {
                 T,
             );
         }
-        let recovery_start = self.asm.offset();
-        // Publish the last logical latch's recovery operands once per strip.
-        for &(param, value) in &batch.recovery {
-            let dst = self.rd(param);
-            self.batch_address(value, dst, U);
-            self.copy(
-                self.locations[param.0 as usize],
-                Host::Register(dst),
-                Type::I32,
-            );
-        }
-        let words = words + self.words_since(recovery_start);
         self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
         self.asm.b(entry);
 
@@ -377,7 +567,7 @@ impl Emitter<'_> {
             {
                 let mut emitter = BatchEmitter {
                     emitter: self,
-                    head: batch.loop_.eip,
+                    batch,
                     bail: None,
                 };
                 batch.plan.body.lower_epilogue(&mut emitter);
@@ -398,14 +588,8 @@ impl Emitter<'_> {
             }
             self.imm(T, charge);
             self.asm.emit(mul(X, X5, X3, T));
-            for &(param, value) in &batch.recovery {
-                let dst = self.rd(param);
-                self.batch_address(value, dst, U);
-                self.copy(
-                    self.locations[param.0 as usize],
-                    Host::Register(dst),
-                    Type::I32,
-                );
+            if bounded {
+                self.advance_head_exit(lanes);
             }
             self.asm.emit(sub(X, COUNT, COUNT, X5, Lsl, 0));
             self.asm.b(scalar);
@@ -424,7 +608,7 @@ impl Emitter<'_> {
         self.reciprocal_division = false;
         // Include the bounded long-range search and the scalar tail transfer,
         // without charging the 2x unrolled body as preheader admission overhead.
-        let prefix = ((preheader_end - admission) / 4) as u32 + 3;
+        let prefix = ((preheader_end - admission) / 4) as u32 + 3 + epilogue;
         let words = unroll2_words.unwrap_or(words);
         let pages = pages.map_or(0, |_| {
             crate::policy::proved::SPAN_SEARCH_WORDS * batch.spans.len() as u32
@@ -445,6 +629,16 @@ impl Emitter<'_> {
                 classes,
             }),
         )
+    }
+
+    /// X3 counts only committed strips, including on a mid-batch bail.
+    fn advance_head_exit(&mut self, lanes: u32) {
+        let whole = self.asm.label();
+        self.asm.emit(ldr(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.cbz(W, false, T, whole);
+        self.asm.emit(sub(W, T, T, X3, Lsl, lanes.trailing_zeros()));
+        self.asm.emit(super::str(W, T, RT, runtime::HEAD_EXIT));
+        self.asm.bind(whole);
     }
 
     fn batch_minimum(&mut self, price: Option<Label>, scalar: Label) {
@@ -479,8 +673,21 @@ impl Emitter<'_> {
         }
     }
 
-    fn batch_address(&mut self, addr: Affine, dst: Reg, scratch: Reg) {
-        let src = self.batch_gp(addr.base, dst);
+    fn batch_address(&mut self, addr: impl Into<Address>, dst: Reg, scratch: Reg) {
+        let addr = addr.into();
+        let base = addr.base.map(|v| self.batch_gp(v, dst));
+        let src = match (base, addr.index) {
+            (Some(base), None) => base,
+            (base, index) => {
+                let (index, shift) = index.expect("an address has a value");
+                let index = self.batch_gp(index, scratch);
+                self.asm.emit(match base {
+                    Some(base) => add(W, dst, base, index, Lsl, shift),
+                    None => lsl_imm(W, dst, index, shift),
+                });
+                dst
+            }
+        };
         self.batch_add(dst, src, addr.offset, scratch);
     }
 

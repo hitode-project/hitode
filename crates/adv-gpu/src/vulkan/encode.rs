@@ -1042,6 +1042,9 @@ impl Encoder {
         dst: ImageCopy<'_>,
         size: Extent,
     ) {
+        if self.write_texels(src, dst, size) {
+            return;
+        }
         self.memory_barrier();
         self.copy_transition(
             dst,
@@ -1130,6 +1133,9 @@ impl Encoder {
         dst: BufferCopy<'_>,
         size: Extent,
     ) {
+        if self.read_texels(src, dst, size) {
+            return;
+        }
         self.memory_barrier();
         self.copy_transition(
             src,
@@ -1173,6 +1179,128 @@ impl Encoder {
             vk::PipelineStageFlags2::TRANSFER,
         );
     }
+    pub(crate) fn resolve(&mut self, source: &crate::ImageView, destination: &crate::ImageView) {
+        // Vulkan resolves use the allocation's format. Pass reinterpreted bits
+        // through images of the view's format, so sRGB samples average linearly.
+        let native = |view: &crate::ImageView| {
+            formats::vk(view.format()) == formats::vk(view.image().desc().format)
+        };
+        let mut scratch = |view: &crate::ImageView, samples| {
+            use crate::resource::{Dimension, ImageDesc, Usage};
+            Device(self.shared.context.clone())
+                .create_image(&ImageDesc {
+                    dimension: Dimension::D2,
+                    size: view.size(),
+                    format: view.format(),
+                    mips: 1,
+                    samples,
+                    usage: Usage::COPY_SRC | Usage::COPY_DST | Usage::COLOR,
+                    view_formats: &[],
+                    label: "resolve view",
+                })
+                .map_err(|error| self.error = Some(error))
+        };
+        let samples = if native(source) {
+            None
+        } else {
+            let Ok(image) = scratch(source, source.image().desc().samples) else {
+                return;
+            };
+            Some(image)
+        };
+        let resolved = if native(destination) {
+            None
+        } else {
+            let Ok(image) = scratch(destination, 1) else {
+                return;
+            };
+            Some(image)
+        };
+        fn first(view: &crate::ImageView) -> ImageCopy<'_> {
+            let desc = &view.inner.0.desc;
+            ImageCopy {
+                image: view.image(),
+                mip: desc.mips.start,
+                layer: desc.layers.start,
+                origin: (0, 0, 0),
+            }
+        }
+        if let Some(samples) = &samples {
+            self.copy_image(first(source), first(samples.view()), source.size());
+        }
+        self.resolve_image(
+            samples.as_ref().map_or(source, |image| image.view()),
+            resolved.as_ref().map_or(destination, |image| image.view()),
+        );
+        if let Some(resolved) = &resolved {
+            self.copy_image(
+                first(resolved.view()),
+                first(destination),
+                destination.size(),
+            );
+        }
+    }
+
+    fn resolve_image(&mut self, source: &crate::ImageView, destination: &crate::ImageView) {
+        self.memory_barrier();
+        let mut barriers = Vec::with_capacity(2);
+        for (view, layout, access) in [
+            (
+                source,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::AccessFlags2::TRANSFER_READ,
+            ),
+            (
+                destination,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                vk::AccessFlags2::TRANSFER_WRITE,
+            ),
+        ] {
+            let desc = &view.inner.0.desc;
+            self.push_transition(
+                &mut barriers,
+                &view.image().inner.core,
+                desc.mips.clone(),
+                desc.layers.clone(),
+                layout,
+                access,
+                vk::PipelineStageFlags2::TRANSFER,
+            );
+        }
+        self.flush_image_barriers(&barriers);
+        if !self.ready() {
+            return;
+        }
+        let layers = |view: &crate::ImageView| {
+            let desc = &view.inner.0.desc;
+            vk::ImageSubresourceLayers::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR)
+                .mip_level(desc.mips.start)
+                .base_array_layer(desc.layers.start)
+                .layer_count(desc.layers.len() as u32)
+        };
+        self.synced = false;
+        let size = source.size();
+        let region = vk::ImageResolve::default()
+            .src_subresource(layers(source))
+            .dst_subresource(layers(destination))
+            .extent(vk::Extent3D {
+                width: size.width,
+                height: size.height,
+                depth: 1,
+            });
+        unsafe {
+            self.shared.context.device.cmd_resolve_image(
+                self.command,
+                source.image().inner.core.handle,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                destination.image().inner.core.handle,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+    }
+
     pub(crate) fn generate_mips(&mut self, view: &crate::ImageView) {
         let image = view.image();
         let desc = &view.inner.0.desc;

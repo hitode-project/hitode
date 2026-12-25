@@ -259,6 +259,11 @@ pub const fn mul(size: Size, rd: Reg, rn: Reg, rm: Reg) -> u32 {
     0x1B00_7C00 | size.sf() | rm.number() << 16 | rn.number() << 5 | rd.number()
 }
 
+/// `madd rd, rn, rm, ra`: `ra + rn * rm`.
+pub const fn madd(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
+    0x1B00_0000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
+}
+
 /// `msub rd, rn, rm, ra`: `ra - rn * rm`.
 pub const fn msub(size: Size, rd: Reg, rn: Reg, rm: Reg, ra: Reg) -> u32 {
     0x1B00_8000 | size.sf() | rm.number() << 16 | ra.number() << 10 | rn.number() << 5 | rd.number()
@@ -980,6 +985,10 @@ pub enum Logic {
     Orr = 2,
     Eor = 4,
     Bsl = 5,
+    /// Inserts vn where vm is set.
+    Bit = 6,
+    /// Inserts vn where vm is clear.
+    Bif = 7,
 }
 
 /// `<op> vd, vn, vm` over 8 or 16 bytes.
@@ -1374,6 +1383,11 @@ pub const fn umaxv(rd: VReg, rn: VReg) -> u32 {
     0x6EB0_A800 | rn.number() << 5 | rd.number()
 }
 
+/// `uaddlv <v>d, vn.<t>`: the sum of all lanes, in one twice as wide.
+pub const fn uaddlv(arr: Arr, rd: VReg, rn: VReg) -> u32 {
+    0x2E30_3800 | arr.q() | arr.log2() << 22 | rn.number() << 5 | rd.number()
+}
+
 /// `<op> sd, sn, sm`: the scalar single-precision form.
 pub const fn sfloat(op: Float, rd: VReg, rn: VReg, rm: VReg) -> u32 {
     let opcode = match op {
@@ -1617,6 +1631,12 @@ pub const fn vld_interleaved(channels: u32, arr: Arr, rt: VReg, rn: Reg) -> u32 
 /// `ld2/ld3/ld4 {vt.<arr>, ...}, [rn], #imm`: post-increment de-interleaved load.
 pub const fn vld_interleaved_post(channels: u32, arr: Arr, rt: VReg, rn: Reg) -> u32 {
     vld_interleaved(channels, arr, rt, rn) | 0x009F_0000
+}
+
+/// `ld1/st1 {vt.16b, ..., vt+3.16b}, [rn], #64`: four consecutive vectors.
+pub const fn vtransfer_four_post(write: bool, rt: VReg, rn: Reg) -> u32 {
+    let base = if write { 0x4C9F_2000 } else { 0x4CDF_2000 };
+    base | rn.number() << 5 | rt.number()
 }
 
 /// `ld1r {vt.<arr>}, [rn]`: load one element and replicate to every lane.
@@ -1933,6 +1953,9 @@ mod tests {
             (fcvt_int_mode(W, 2, r(0), v(1)), "fcvtps w0, d1"),
             (msr_fpsr(Reg::ZR), "msr fpsr, xzr"),
             (umaxv(v(0), v(0)), "umaxv s0, v0.4s"),
+            (uaddlv(Arr::B16, v(28), v(17)), "uaddlv h28, v17.16b"),
+            (uaddlv(Arr::H8, v(28), v(17)), "uaddlv s28, v17.8h"),
+            (uaddlv(Arr::S4, v(28), v(17)), "uaddlv d28, v17.4s"),
             (vfromint(v(0), v(1)), "scvtf v0.4s, v1.4s"),
             (vwiden(v(0), v(1)), "fcvtl v0.2d, v1.2s"),
             (vext(v(0), v(1), v(2), 3), "ext v0.16b, v1.16b, v2.16b, #3"),
@@ -2146,6 +2169,14 @@ mod tests {
             (
                 vlogic(Logic::Bsl, true, v(0), v(1), v(2)),
                 "bsl v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bit, true, v(0), v(1), v(2)),
+                "bit v0.16b, v1.16b, v2.16b",
+            ),
+            (
+                vlogic(Logic::Bif, true, v(0), v(1), v(2)),
+                "bif v0.16b, v1.16b, v2.16b",
             ),
             (vmov(false, v(9), v(8)), "mov v9.8b, v8.8b"),
             (
@@ -2473,6 +2504,14 @@ mod tests {
             (
                 vld_interleaved_post(4, Arr::B16, v(0), r(16)),
                 "ld4 { v0.16b, v1.16b, v2.16b, v3.16b }, [x16], #64",
+            ),
+            (
+                vtransfer_four_post(false, v(16), r(0)),
+                "ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64",
+            ),
+            (
+                vtransfer_four_post(true, v(20), r(1)),
+                "st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64",
             ),
             (vld1r(Arr::S4, v(0), r(16)), "ld1r { v0.4s }, [x16]"),
             (vld1r(Arr::D2, v(1), r(17)), "ld1r { v1.2d }, [x17]"),

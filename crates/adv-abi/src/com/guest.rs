@@ -2,10 +2,98 @@
 //! references vanish. The storage is worker-confined and survives guest unmap.
 use super::*;
 use adv_cpu::backend::{GuestExt, Prot};
+use std::cell::Cell;
+use std::rc::Rc;
 
 pub use adv_machine::GuestWord as GuestReferences;
 
+pub(super) enum GuestCounter {
+    Public(GuestReferences),
+    Shared(Rc<BindingReferences>),
+}
+
+impl std::ops::Deref for GuestCounter {
+    type Target = GuestReferences;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Public(counter) => counter,
+            Self::Shared(counts) => &counts.public,
+        }
+    }
+}
+
+/// The execution owner can change a binding without borrowing Objects. The
+/// public counter and all bindings keep the same single table owner alive.
+pub struct BindingReferences {
+    public: GuestReferences,
+    pub(super) internal: Cell<u32>,
+}
+
+impl BindingReferences {
+    pub(super) fn retain(&self) -> bool {
+        let limit = self.public.limit();
+        if self.public.load() >= limit {
+            return false;
+        }
+        self.public.set_limit(limit - 1);
+        self.internal.set(self.internal.get() + 1);
+        true
+    }
+
+    pub(super) fn is_final(&self) -> bool {
+        self.internal.get() == 1 && self.public.load() == 0
+    }
+
+    pub(super) fn release(&self) {
+        self.internal.set(self.internal.get() - 1);
+        self.public.set_limit(self.public.limit() + 1);
+    }
+
+    /// Acquire the entire incoming set before releasing any outgoing slot.
+    /// A public owner on each outgoing object excludes destruction even when
+    /// several slots bind the same object. Leave zero edges to the handler.
+    pub fn replace(changes: &[(Option<&Self>, Option<&Self>)]) -> bool {
+        for (i, &(old, new)) in changes.iter().enumerate() {
+            if old.is_some_and(|o| o.public.load() == 0) || new.is_some_and(|n| !n.retain()) {
+                for (_, acquired) in &changes[..i] {
+                    if let Some(counts) = acquired {
+                        counts.release();
+                    }
+                }
+                return false;
+            }
+        }
+        for (old, _) in changes {
+            if let Some(counts) = old {
+                counts.release();
+            }
+        }
+        true
+    }
+}
+
 impl Com {
+    /// Enroll a guest-counted object before publishing its first binding.
+    pub fn share_bindings<T: Any>(
+        &self,
+        objects: &mut Objects,
+        id: ComIdentity<T>,
+    ) -> Option<Rc<BindingReferences>> {
+        let object = objects.owned_in_mut(self.namespace, id)?;
+        if object.internal != 0 || !object.separate.is_empty() {
+            return None;
+        }
+        let counts = match object.guest.take()? {
+            GuestCounter::Public(public) => Rc::new(BindingReferences {
+                public,
+                internal: Cell::new(0),
+            }),
+            GuestCounter::Shared(counts) => counts,
+        };
+        object.guest = Some(GuestCounter::Shared(counts.clone()));
+        Some(counts)
+    }
+
     /// A borrowed surface delegates public references to its controlling texture.
     /// Its own internal metadata ownership remains independent.
     pub fn alias_guest<T: Any>(
@@ -80,7 +168,7 @@ impl Com {
             counter.store(count.host);
             count.guest = Some(counter);
         }
-        object.guest = Some(shared);
+        object.guest = Some(GuestCounter::Public(shared));
         true
     }
 }

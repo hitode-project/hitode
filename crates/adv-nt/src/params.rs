@@ -16,8 +16,10 @@ pub struct Startup<'a> {
     /// `NAME=value` pairs, before the ones Wine adds
     /// ([`crate::environment`]).
     pub environment: &'a [(&'a str, &'a str)],
-    /// The LCID of the system and user locales.
+    /// The LCID of the system locale, which sets the ANSI code page; the
+    /// user's follows it unless `profile` says otherwise.
     pub locale: u32,
+    pub profile: &'a crate::profile::Profile,
     /// Wine debug channels, in WINEDEBUG syntax.
     pub debug: &'a str,
     /// Host descriptors for the standard handles; none leaves a handle 0.

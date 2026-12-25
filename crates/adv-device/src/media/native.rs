@@ -7,7 +7,8 @@ use ff::{Rational, codec, format, frame, media, software};
 use ffmpeg_next as ff;
 
 use super::{
-    AudioFrame, AudioInfo, Error, ReadSeek, Stats, StreamInfo, Update, VideoFrame, VideoInfo,
+    AudioFrame, AudioInfo, Error, ReadSeek, RgbLayout, Stats, StreamInfo, Update, VideoFrame,
+    VideoInfo,
 };
 
 impl From<ff::Error> for Error {
@@ -210,6 +211,7 @@ struct Audio {
     next_us: u64,
     pcm_next_us: u64,
     sample_clock: Option<super::audio_clock::AudioClock>,
+    packet_delay: Option<super::audio_clock::PacketDelay>,
 }
 
 struct Video {
@@ -223,6 +225,9 @@ struct Video {
     output: Option<super::planes::Output>,
     #[cfg(feature = "gpu")]
     device: adv_gpu::Device,
+    /// Set while a guest renderer takes RGB pictures.
+    #[cfg(feature = "gpu")]
+    rgb: Option<super::planes::RgbOutput>,
     frame_duration_us: u64,
 }
 
@@ -442,12 +447,16 @@ fn convert(
         let height = decoded.height();
         let color = super::planes::color(video.decoder.color_space(), video.decoder.color_range());
         let frame = std::mem::replace(decoded, frame::Video::empty());
+        let rgb = video
+            .rgb
+            .as_ref()
+            .and_then(|output| output.convert(&frame, color));
         return Ok(VideoFrame {
             pts_us,
             width,
             height,
             picture: None,
-            cpu: Some(super::CpuFrame { frame, color }),
+            cpu: Some(super::CpuFrame { frame, color, rgb }),
         });
     }
     if video.output.is_none() {
@@ -495,6 +504,8 @@ fn open_video(
         output: None,
         #[cfg(feature = "gpu")]
         device,
+        #[cfg(feature = "gpu")]
+        rgb: None,
         frame_duration_us,
     })
 }
@@ -521,8 +532,13 @@ fn open_audio(stream: &format::stream::Stream<'_>, asf: bool) -> Result<Audio, E
         layout,
         decoder.rate(),
     )?;
-    let sample_clock = (asf && matches!(decoder.id(), codec::Id::WMAV1 | codec::Id::WMAV2))
-        .then(super::audio_clock::AudioClock::default);
+    let sample_clock = (asf
+        && matches!(
+            decoder.id(),
+            codec::Id::WMAV1 | codec::Id::WMAV2 | codec::Id::WMALOSSLESS
+        ))
+    .then(super::audio_clock::AudioClock::default);
+    let packet_delay = super::audio_clock::PacketDelay::of(decoder.id());
     Ok(Audio {
         decoder,
         stream: stream.index(),
@@ -531,6 +547,7 @@ fn open_audio(stream: &format::stream::Stream<'_>, asf: bool) -> Result<Audio, E
         next_us: 0,
         pcm_next_us: 0,
         sample_clock,
+        packet_delay,
     })
 }
 
@@ -825,8 +842,12 @@ impl Native {
         }
     }
 
-    fn send_audio_packet(&mut self, packet: &ff::Packet) -> Result<(), Error> {
-        match self.audio.as_mut().unwrap().decoder.send_packet(packet) {
+    fn send_audio_packet(&mut self, mut packet: ff::Packet) -> Result<(), Error> {
+        let audio = self.audio.as_mut().unwrap();
+        if let Some(delay) = &mut audio.packet_delay {
+            delay.stamp(&mut packet);
+        }
+        match audio.decoder.send_packet(&packet) {
             Ok(()) => self.receive_audio(),
             // Seeking MPEG-PS can expose a partial audio PES packet.
             Err(ff::Error::InvalidData) => {
@@ -867,7 +888,7 @@ impl Native {
         {
             if let Some(packet) = self.audio_packets.pop_front() {
                 self.audio_packet_bytes -= packet.size();
-                self.send_audio_packet(&packet)?;
+                self.send_audio_packet(packet)?;
                 continue;
             }
             let Some(packet) = self.read_source_packet()? else {
@@ -890,13 +911,19 @@ impl Native {
                 .as_ref()
                 .is_some_and(|audio| audio.stream == packet.stream())
             {
-                self.send_audio_packet(&packet)?;
+                self.send_audio_packet(packet)?;
             }
         }
         Ok(())
     }
 
-    pub fn set_cpu_only(&mut self, cpu_only: bool) {
+    pub fn set_cpu_only(&mut self, cpu_only: bool, rgb: Option<RgbLayout>) {
+        #[cfg(feature = "gpu")]
+        if let Some(video) = self.video.as_mut() {
+            video.rgb = rgb.filter(|_| cpu_only).map(super::planes::RgbOutput::new);
+        }
+        #[cfg(not(feature = "gpu"))]
+        let _ = rgb;
         if self.cpu_only == cpu_only {
             return;
         }
@@ -943,6 +970,9 @@ impl Native {
             a.pcm_next_us = media_us;
             if let Some(clock) = &mut a.sample_clock {
                 *clock = super::audio_clock::AudioClock::default();
+            }
+            if let Some(delay) = &mut a.packet_delay {
+                delay.reset();
             }
         }
         #[cfg(feature = "gpu")]

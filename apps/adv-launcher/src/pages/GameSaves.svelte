@@ -8,9 +8,11 @@
   import { inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import {
+    cloudSync,
     firstCompatMismatch,
     firstSyncConflict,
     getGameSyncInfo,
+    isCloudReportConfirmed,
     resolveSyncCompat,
     resolveSyncCompatCloud,
     resolveSyncConflict,
@@ -129,6 +131,7 @@
   const primaryRevealLocation = $derived.by(() => {
     return profile?.locations.find((l) => l.enabled && canRevealLocation(l)) ?? null;
   });
+  const pendingCloud = $derived(cloudSync.pendingFor(gameId));
 
   async function doRevealLocation(loc: ResolvedLocationView) {
     error = "";
@@ -223,6 +226,12 @@
     if (ask) await ask.act();
   }
 
+  /** Names a few devices and counts the rest. */
+  function peerNames(names: string[]): string {
+    if (names.length <= 3) return names.join("、");
+    return t("{0} 等 {1} 台设备", names.slice(0, 2).join("、"), String(names.length));
+  }
+
   async function doLanSync() {
     if (busy || syncing) return;
     syncing = true;
@@ -249,11 +258,11 @@
       if (skipped && skipped.action === "skipped") {
         error = skipped.reason;
       } else if (summary.syncedPeers.length > 0) {
-        status = t("已与 {0} 同步存档", summary.syncedPeers.join("、"));
+        status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
       } else if (summary.appliedFromInbox) {
         status = t("已应用局域网收件箱中的新存档");
       } else if (summary.unreachablePeers.length > 0) {
-        status = t("附近设备暂时离线：{0}", summary.unreachablePeers.join("、"));
+        status = t("附近设备暂时离线：{0}", peerNames(summary.unreachablePeers));
       } else {
         status = t("存档已是最新");
       }
@@ -277,13 +286,20 @@
       if (conflict) {
         conflictSource = "cloud";
         activeConflict = conflict;
+        void cloudSync.refreshPending();
         return;
       }
       const compat = firstCompatMismatch(report);
       if (compat) {
         conflictSource = "cloud";
         activeCompat = compat;
+        void cloudSync.refreshPending();
         return;
+      }
+      if (isCloudReportConfirmed(report)) {
+        cloudSync.markSynced(gameId);
+      } else {
+        void cloudSync.refreshPending();
       }
       await refresh();
       const skipped = report.outcomes.find((o) => o.action === "skipped");
@@ -301,7 +317,9 @@
         status = t("云端存档已是最新");
       }
     } catch (e) {
-      error = String(e);
+      const msg = String(e);
+      cloudSync.markError(msg);
+      error = msg;
     } finally {
       syncing = false;
     }
@@ -314,6 +332,7 @@
     await run(async () => {
       if (source === "cloud") {
         await resolveSyncConflictCloud(gameId, target, resolution);
+        cloudSync.markSynced(gameId);
       } else {
         await resolveSyncConflict(gameId, target, resolution);
       }
@@ -328,6 +347,7 @@
     await run(async () => {
       if (source === "cloud") {
         await resolveSyncCompatCloud(gameId, target, resolution);
+        cloudSync.markSynced(gameId);
       } else {
         await resolveSyncCompat(gameId, target, resolution);
       }
@@ -777,7 +797,22 @@
             {@const hasCloud = syncInfo.cloudEnabled}
             <section class="sec">
               <div class="sec-head">
-                <h2>{t("跨设备同步")}</h2>
+                <div class="head-left">
+                  <h2>{t("跨设备同步")}</h2>
+                  {#if pendingCloud}
+                    <span
+                      class="sync-pending-tag"
+                      class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+                    >
+                      <span
+                        class="pending-dot"
+                        class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+                        aria-hidden="true"
+                      ></span>
+                      <span>{t("待上传")}</span>
+                    </span>
+                  {/if}
+                </div>
                 <div class="head-acts">
                   {#if hasLan}
                     <button
@@ -1287,6 +1322,27 @@
     font-size: 12px;
     color: var(--fg3);
     padding: 0 6px;
+  }
+  .sync-pending-tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 12px;
+    color: var(--warn);
+    white-space: nowrap;
+  }
+  .sync-pending-tag.danger {
+    color: var(--danger);
+  }
+  .pending-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    flex: 0 0 auto;
+  }
+  .pending-dot.danger {
+    background: var(--danger);
   }
   .sub-acts {
     display: flex;

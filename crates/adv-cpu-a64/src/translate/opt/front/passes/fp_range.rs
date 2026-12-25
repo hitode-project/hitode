@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     Block, End, FlagKind, Func, IntOp, IntUnary, Location, Op, Recipe, Type, Value, apply_aliases,
-    dominators,
+    dominates, dominators,
 };
 use crate::translate::front::tags::ConditionCode;
 use crate::translate::opt::ir::{
@@ -3425,11 +3425,7 @@ pub(super) fn infer_domain_guards(
     func: &mut Func,
     refused_domain: &dyn Fn(u32) -> bool,
 ) -> Option<DomainSeeds> {
-    if !func.resident
-        || func.blocks.len() <= 1
-        || func.domain_guards.len() >= MAX_DOMAIN_GUARDS
-        || !func.domain_guards.is_empty()
-    {
+    if !func.resident || func.blocks.len() <= 1 || func.domain_guards.len() >= MAX_DOMAIN_GUARDS {
         return None;
     }
     // Block(0) must be a one-shot entry prologue (never a loop head).
@@ -3482,7 +3478,6 @@ pub(super) fn infer_domain_guards(
     }
 
     let dom = dominators(func);
-    let has_dom = |b: usize, d: usize| dom[b][d / 64] >> (d % 64) & 1 != 0;
 
     // Locate all single-entry, single-backedge natural loops.
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); func.blocks.len()];
@@ -3496,7 +3491,7 @@ pub(super) fn infer_domain_guards(
         let mut non_back = Vec::new();
         let mut backedges = Vec::new();
         for &p in head_preds {
-            if has_dom(p, head) {
+            if dominates(&dom, head, p) {
                 backedges.push(p);
             } else {
                 non_back.push(p);
@@ -3528,7 +3523,7 @@ pub(super) fn infer_domain_guards(
         in_loop[head] = true;
         let mut work = vec![latch];
         while let Some(b) = work.pop() {
-            if !in_loop[b] && has_dom(b, head) {
+            if !in_loop[b] && dominates(&dom, head, b) {
                 in_loop[b] = true;
                 for &p in &preds[b] {
                     if !in_loop[p] {

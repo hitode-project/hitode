@@ -192,8 +192,10 @@ pub(crate) fn finished(
         },
     };
     let _ = window.emit("game_finished", payload);
-    let needs_post_save =
-        save_mode != crate::saves::MergeMode::Disabled || revert_to_set_id.is_some();
+    let network_game = crate::network::ended();
+    let needs_post_save = save_mode != crate::saves::MergeMode::Disabled
+        || revert_to_set_id.is_some()
+        || network_game.is_some();
     if needs_post_save {
         let app = window.app_handle().clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -214,12 +216,43 @@ pub(crate) fn finished(
             if let Some(revert_to) = revert_to_set_id {
                 crate::save_sets::revert_temporary_set_after_run(&app, &save_id, &revert_to);
             }
-            // Hold the Activity lease across local save settlement and temporary-set
-            // revert so a fast relaunch cannot race them, then release before sync.
+            if let Some(game) = &network_game
+                && let Err(error) = crate::network::clear_after_play(&app, game)
+            {
+                log::warn!("network: {error}");
+            }
+            // Hold the Activity lease across local save settlement, temporary-set
+            // revert, active-head capture, and durable Outbox enqueue so neither a
+            // rapid relaunch nor an abrupt app quit can race or drop pending uploads.
+            let cloud_queued = if save_mode != crate::saves::MergeMode::Disabled {
+                crate::sync_lan::capture_head_after_run(&app, &save_id);
+                crate::sync_lan::mark_all_peers_pending_for_game(&app, &save_id);
+                crate::sync_cloud::enqueue_after_game_exit(&app, &save_id)
+            } else {
+                None
+            };
+            if let Some(copy) = &network_game
+                && save_mode != crate::saves::MergeMode::Disabled
+            {
+                let quitting = exit_code.is_some();
+                crate::network::saves::after_play(&app, copy, &save_id, lease.take(), quitting);
+            }
             drop(lease.take());
-            if exit_code.is_none() && save_mode != crate::saves::MergeMode::Disabled {
-                crate::sync_lan::push_after_game_exit(&app, &save_id);
-                crate::sync_cloud::push_after_game_exit(&app, &save_id);
+            if save_mode != crate::saves::MergeMode::Disabled {
+                if exit_code.is_some() {
+                    // Whole-app quit: LAN outbox is already persisted above; give
+                    // Cloud a bounded flush (persisting pending on timeout/error).
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, true, cloud_queued);
+                } else {
+                    // Normal game exit: push LAN in its own thread so sleeping peers never delay
+                    // WebDAV/S3 upload or post-exit feedback.
+                    let lan_app = app.clone();
+                    let lan_id = save_id.clone();
+                    std::thread::spawn(move || {
+                        crate::sync_lan::push_after_game_exit(&lan_app, &lan_id);
+                    });
+                    crate::sync_cloud::push_after_game_exit(&app, &save_id, false, cloud_queued);
+                }
             }
             if let Some(code) = exit_code {
                 let exit_app = app.clone();
@@ -246,9 +279,25 @@ pub(crate) fn upscaler(name: &str) -> Result<adv_shell::Upscaler, String> {
     }
 }
 
+/// The Windows a game sees, as the advanced settings store it.
+#[derive(Clone, Default, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct System {
+    region: Option<adv_report::Region>,
+    time_zone: Option<String>,
+    windows: Option<adv_report::Windows>,
+    date_offset_days: i32,
+    variables: Vec<(String, String)>,
+    sound_bank: Option<PathBuf>,
+}
+
 #[derive(Clone, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Playback {
+    #[serde(default)]
+    tuning: adv_report::Tuning,
+    #[serde(default)]
+    system: System,
     scale: String,
     #[serde(default)]
     custom_aspect: Option<u16>,
@@ -343,6 +392,14 @@ impl Playback {
                 _ => candidate.to_path_buf(),
             }
         });
+        // Before the check below: this brings back a program that is missing.
+        #[cfg(not(windows))]
+        let network = {
+            let (app, exe, discs) = (app.clone(), exe.clone(), self.discs.clone());
+            tauri::async_runtime::spawn_blocking(move || crate::network::attach(&app, &exe, &discs))
+                .await
+                .map_err(|e| e.to_string())??
+        };
         match std::fs::metadata(program.as_deref().unwrap_or(&exe)) {
             _ if setup.is_some() => {}
             Ok(meta) if meta.is_file() => {}
@@ -356,6 +413,10 @@ impl Playback {
             }
         }
         let mut options = self.options(exe, data_dir.clone(), codepage)?;
+        #[cfg(not(windows))]
+        {
+            options.network = network;
+        }
         options.main_arguments = main_arguments;
         options.program = program.map(|path| adv_shell::Program {
             image: adv_shell::ProgramImage::Host(path),
@@ -391,6 +452,12 @@ impl Playback {
         options.install_dir = program_files;
         crate::drive::apply(app, &mut options)?;
         if let Ok(cache_root) = app.path().app_cache_dir() {
+            // tools/dev.py opts in just this launcher process via adb run-as.
+            #[cfg(all(target_os = "android", debug_assertions))]
+            {
+                options.debug |= std::fs::read_to_string(cache_root.join("hitode-debug"))
+                    .is_ok_and(|pid| pid.trim() == std::process::id().to_string());
+            }
             let gpu_root = cache_root.join("gpu");
             options.gpu_health_dir = Some(gpu_root.clone());
             if let Some(game_id) = data_dir.file_name() {
@@ -430,7 +497,16 @@ impl Playback {
     ) -> Result<adv_shell::Options, String> {
         let mut options = adv_shell::Options::new(exe, data_dir);
         options.codepage = Some(codepage);
-        options.audio = true;
+        options.apply_playback(self.tuning)?;
+        let system = self.system.clone();
+        options.apply_system(adv_shell::System {
+            region: system.region,
+            time_zone: system.time_zone,
+            windows: system.windows,
+            date_offset_days: system.date_offset_days,
+            variables: system.variables,
+            sound_bank: system.sound_bank,
+        })?;
         // Mount up to four discs simultaneously on D:–G:; any additional discs
         // remain swappable into D: at runtime (WINE-SES-13).
         options.cdroms = self
@@ -529,6 +605,7 @@ pub async fn live_summary_wait(
                     exit_code: None,
                     processes: 1,
                     failed_is_child: false,
+                    crash: None,
                     dialogs_shown: 0,
                     present_size: None,
                 }),

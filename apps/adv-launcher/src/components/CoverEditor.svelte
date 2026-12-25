@@ -185,6 +185,7 @@
     drag = { x: e.clientX, y: e.clientY, box, w: rect.width, h: rect.height, handle };
   }
   function end(e: PointerEvent) {
+    if (e.type === "lostpointercapture" && e.target !== e.currentTarget) return;
     if (!points.delete(e.pointerId)) return;
     pinch = undefined;
     drag = undefined;

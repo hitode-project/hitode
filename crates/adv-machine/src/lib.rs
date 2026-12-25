@@ -225,6 +225,8 @@ pub struct Sys {
     offer_input: Option<(Arc<KeyState>, Arc<HeldListener>)>,
     /// Owner work per frame, which selects loop splitting (PROC-MACH-1).
     load: frame_load::FrameLoad,
+    /// The context that completed the last frame.
+    frame_context: Option<CtxId>,
     offer: Arc<PublishedOffer>,
     offer_policy: (bool, bool, bool, Option<u64>),
     pub schedule_trace: schedule_trace::ScheduleTrace,
@@ -1179,8 +1181,30 @@ impl Sys {
     /// The host slept with no ready context, until its timeout or a signal:
     /// pacing slack, not owner work (PROC-MACH-1).
     pub fn host_idle(&mut self, time: std::time::Duration, timed_out: bool) {
-        self.load.idle(time, timed_out);
+        self.load
+            .idle(time, timed_out && self.frame_context_pacing());
         self.publish_split();
+    }
+
+    /// Whether the context that completes frames slept to its own deadline.
+    /// Another context's timer may end a sleep in which this one waits for
+    /// the GPU, which says nothing about the frame rate the game wants. A
+    /// context that is ready sleeps only for the limit on spinning frames.
+    fn frame_context_pacing(&self) -> bool {
+        let Some(context) = self
+            .frame_context
+            .and_then(|id| self.contexts.get(id as usize))
+        else {
+            return false;
+        };
+        let soon = self.clock.now_us().saturating_add(sched::TICK_US);
+        match context.waiting_on() {
+            // A pure sleep has no signal to await. Other timers divide
+            // that same sleep into shorter host waits.
+            Some(Wait::Until(_)) => true,
+            Some(wait) => wait.deadline().is_some_and(|at| at <= soon),
+            None => context.is_ready(),
+        }
     }
 
     fn computed_on_owner(&mut self, helpers: Duration) {
@@ -1197,6 +1221,7 @@ impl Sys {
         if let Some(budget) = &mut self.stats.frame_budget {
             budget.mark_frame(u64::from(self.completed_frames));
         }
+        self.frame_context = Some(self.current);
         let (work, actual) = self.load.frame(std::time::Instant::now());
         if let Some(observer) = &self.frame_observer {
             observer(actual);
@@ -1345,7 +1370,13 @@ impl Sys {
                 && let Some(reason) = self.poll_wait(i, now)
             {
                 if self.scheduling.missed_signal_wakes == 0 {
-                    log::warn!("context {i}: a wait object changed without a signal");
+                    let wait = match &self.contexts[i].state {
+                        State::Blocked { wait, .. } => format!("{wait:?}"),
+                        _ => unreachable!(),
+                    };
+                    log::warn!(
+                        "context {i}: wait became ready without a signal; wait={wait}, reason={reason:?}, now_us={now}"
+                    );
                 }
                 self.scheduling.missed_signal_wakes += 1;
                 self.release_waiter(i, reason, now, None);
@@ -2605,6 +2636,7 @@ impl<B: Backend> Machine<B> {
             frame_observer: None,
             offer_input: None,
             load: frame_load::FrameLoad::default(),
+            frame_context: None,
             offer: Sys::new_offer(),
             offer_policy: Default::default(),
             pid: 0x1000,
@@ -3157,7 +3189,9 @@ impl<B: Backend> Machine<B> {
             budget.enter_scheduler();
         }
         let result = self.run_scheduler_inner(slice, started, hard_budget);
-        self.computation.release(&self.sys);
+        if !matches!(result, SliceResult::Yielded) {
+            self.computation.release(&self.sys);
+        }
         self.restore_computation_current();
         if let Some(budget) = &mut self.sys.stats.frame_budget {
             budget.leave_scheduler();
@@ -3219,13 +3253,9 @@ impl<B: Backend> Machine<B> {
                 self.sys.scheduling.external_interrupts += 1;
                 return SliceResult::Yielded;
             }
-            let deadline = self.computation.real_deadline(&self.sys);
+            self.computation.begin_turn(&self.sys);
             self.sys.wake();
-            if deadline.is_some_and(|at| at <= self.sys.clock.now_us())
-                || self.computation.delivery_changed(&self.sys)
-            {
-                self.computation.release(&self.sys);
-            } else if self.computation.collected(&self.sys) {
+            if self.computation.collected(&self.sys) {
                 self.run_computation_round(slice, started, hard_budget);
                 continue;
             }
@@ -3323,7 +3353,7 @@ impl<B: Backend> Machine<B> {
                 return SliceResult::Complete(RunResult::Idle { next_deadline });
             };
             let id = selection.id;
-            self.computation.select(id, &self.sys);
+            self.computation.select(id);
             self.sys
                 .wakes
                 .mark_turn(id, self.sys.contexts[id as usize].yielded);

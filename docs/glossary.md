@@ -14,6 +14,7 @@ These terms have one meaning across the docs, specs, code comments and reports. 
 | overlay input region | 覆盖层输入区域 | A rectangle the launcher overlay claims for input. A press inside a region, or any press while the overlay is modal, goes to the webview. |
 | text record | 文本记录 | A line the host font frontend drew, glyph bytes it wrote for the guest, or a host copy that moved drawn text, kept while a host consumer extracts text. It marks where a character becomes pixels or glyph bytes, or its pixels move. |
 | save set | 存档集 | A game's isolated collection of tracked save files, registry keys and snapshot history, materialized onto its host paths only while active. |
+| network game | 网络存储游戏 | A game whose files stay on a server. Its folder holds sparse files, and the blocks the guest reads are cached in them up to a limit. |
 
 ## Execution
 

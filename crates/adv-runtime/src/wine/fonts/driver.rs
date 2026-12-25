@@ -1,5 +1,6 @@
 //! Mandatory native bodies at the font driver and the text entry points.
 use super::*;
+use adv_cpu::backend::{Fault, FaultKind, Reg};
 
 fn read_units(env: &Env<'_>, pointer: u32, count: u32) -> Vec<u16> {
     placement::units(placement::read(env, pointer, count * 2, false).unwrap())
@@ -126,6 +127,9 @@ fn code_page_table(env: &Env<'_>, data: u32) -> [u8; layout::cptable::SIZE] {
 pub(super) fn run(env: &mut Env<'_>, name: &'static str) -> Outcome {
     let (module, name) = name.split_once('!').expect("font body identity");
     resource::sync(env.ext.get_mut::<Fonts>());
+    if name == "normalize_nonclientmetrics" {
+        return nonclient_metrics(env);
+    }
     let args: [u32; 10] = std::array::from_fn(|i| env.arg(i as u32));
     let a = args.as_slice();
     if module == "dwrite.so" {
@@ -511,6 +515,52 @@ pub(super) fn positions(
     }
     Ok((dx, total))
 }
+/// Raises the sizes of the NONCLIENTMETRICSW at EAX to what Windows allows and
+/// to what its fonts need. A program may ask for the caption height many times
+/// a frame, and Wine creates, selects and measures three fonts each time.
+pub(super) fn nonclient_metrics(env: &mut Env<'_>) -> Outcome {
+    match raise_nonclient_sizes(env, env.cpu.reg(Reg::Eax)) {
+        Ok(()) => Outcome::Return(0),
+        Err(kind) => Outcome::Raise(Fault {
+            kind,
+            pc: env.cpu.reg(Reg::Eip),
+        }),
+    }
+}
+fn raise_nonclient_sizes(env: &mut Env<'_>, metrics: u32) -> Result<(), FaultKind> {
+    const FLOORS: [(u32, i32); 4] = [(4, 1), (16, 8), (8, 8), (12, 8)];
+    // Each font, the height it bounds, and whether external leading counts.
+    const FONTS: [(u32, u32, bool); 3] = [(224, 220, true), (24, 20, false), (124, 120, false)];
+    let raise = |env: &mut Env<'_>, at: u32, least: i32| {
+        let at = metrics.wrapping_add(at);
+        let value = env.cpu.read_u32(at).map_err(|f| FaultKind::Read(f.addr))?;
+        if (value as i32) < least {
+            env.cpu
+                .write_u32(at, least as u32)
+                .map_err(|f| FaultKind::Write(f.addr))?;
+        }
+        Ok(())
+    };
+    for (at, least) in FLOORS {
+        raise(env, at, least)?;
+    }
+    // A font that cannot be measured leaves the sizes of the one before.
+    let (mut cell, mut leading) = (0, 0);
+    for (font, height, spaced) in FONTS {
+        let mut raw = [0; 92];
+        env.cpu
+            .read(metrics.wrapping_add(font), &mut raw)
+            .map_err(|f| FaultKind::Read(f.addr))?;
+        let mut request = super::request_for_logfont(env, raw);
+        request.glyph_angle = request.baseline_angle;
+        match env.ext.get_mut::<Fonts>().text.metrics(&request) {
+            Ok(size) => (cell, leading) = (size.height, size.external_leading),
+            Err(_) => set_last_error(env, 50),
+        }
+        raise(env, height, 2 + cell + if spaced { leading } else { 0 })?;
+    }
+    Ok(())
+}
 fn extent(env: &mut Env<'_>, a: &[u32]) -> Outcome {
     if reject_dc(env, a[0]) || (a[2] as i32) < 0 {
         return Outcome::Return(0);
@@ -536,7 +586,10 @@ fn extent(env: &mut Env<'_>, a: &[u32]) -> Outcome {
             .height
     };
     if a[4] != 0 {
-        let fit = dx.iter().take_while(|&&x| x <= a[3] as i32).count();
+        let mut fit = dx.iter().take_while(|&&x| x <= a[3] as i32).count();
+        if a[7] == 0 && text::splits_pair(&units, fit) {
+            fit -= 1;
+        }
         let _ = env.cpu.write_u32(a[4], fit as u32);
     }
     if a[5] != 0 {

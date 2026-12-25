@@ -7,6 +7,7 @@
 host is the workspace Clippy gate CI runs (.github/workflows/core-performance.yml
 calls this script). ios and android lint adv-launcher and every workspace crate
 it reaches, for aarch64-apple-ios and, through cargo-ndk, aarch64-linux-android.
+Android also checks adv-run, headless and on screen.
 Each target runs in the environment tools/env.py prepares; the mobile ones build
 their static FFmpeg once per checkout first. Warnings fail the run.
 Tests: python3 -m unittest tools/test_lint.py
@@ -37,7 +38,8 @@ def command(target: str) -> tuple[str, list[str]]:
         return "ios", ["cargo", "clippy", "--locked", "-p", "adv-launcher",
                        "--target", "aarch64-apple-ios", "--", "-D", "warnings"]
     return "android", ["cargo", "ndk", "-t", "arm64-v8a", "--platform", toolchain.android_api(),
-                       "clippy", "--locked", "-p", "adv-launcher", "--", "-D", "warnings"]
+                       "clippy", "--locked", "-p", "adv-launcher", "-p", "adv-run",
+                       "--lib", "--bins", "--example", "adv_run_screen", "--", "-D", "warnings"]
 
 
 def lint(target: str, dry_run: bool = False) -> bool:

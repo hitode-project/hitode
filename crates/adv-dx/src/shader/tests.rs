@@ -884,3 +884,165 @@ fn placement_keeps_only_what_the_position_reads() {
     validate(&s);
     assert_eq!(placed(&s, &mut constants, &inputs), 2);
 }
+
+#[test]
+// spec: GFX-REC-4
+fn batched_placements_match_the_scalar_interpreter() {
+    let negated = |token: u32| token | 1 << 24;
+    let masked = |token: u32, mask: u32| token & !(15 << 16) | mask << 16;
+    let mut body = instruction(Opcode::Dcl, &[0x80000000, dst(1, 0)]);
+    body.extend(instruction(Opcode::Dcl, &[0x80000005, dst(1, 1)]));
+    body.extend(instruction(Opcode::Dcl, &[0x8000000a, dst(1, 5)]));
+    let mut op = |opcode, operands: &[u32]| body.extend(instruction(opcode, operands));
+    op(Opcode::Mov, &[dst(0, 0), src(1, 0)]);
+    op(
+        Opcode::Mad,
+        &[dst(0, 0), src(0, 0), src(2, 1), negated(src(1, 1))],
+    );
+    op(Opcode::Rcp, &[masked(dst(0, 1), 1), src(1, 1)]);
+    op(Opcode::Rsq, &[masked(dst(0, 1), 2), src(2, 1)]);
+    op(Opcode::Frc, &[masked(dst(0, 1), 4), src(1, 0)]);
+    op(Opcode::Dp3, &[masked(dst(0, 1), 8), src(1, 0), src(1, 1)]);
+    op(Opcode::Max, &[dst(0, 2), src(0, 1), negated(src(2, 2))]);
+    op(Opcode::Min, &[dst(0, 2), src(0, 2), src(2, 1)]);
+    op(Opcode::Slt, &[dst(0, 3), src(0, 2), src(1, 0)]);
+    op(Opcode::Exp, &[masked(dst(0, 4), 1), src(1, 1)]);
+    op(Opcode::Mad, &[dst(0, 0), src(0, 0), src(0, 3), src(0, 2)]);
+    op(Opcode::Add, &[masked(dst(0, 0), 7), src(0, 0), src(0, 4)]);
+    op(
+        Opcode::Mul,
+        &[masked(dst(0, 0), 2), src(0, 0), negated(src(2, 2))],
+    );
+    op(Opcode::M4x4, &[dst(4, 0), src(0, 0), src(2, 4)]);
+    op(Opcode::Mul, &[dst(4, 1), src(0, 1), src(2, 1)]);
+    op(Opcode::Mov, &[dst(5, 0), src(1, 5)]);
+    let s = shader(Stage::Vertex, 2, 0, &body);
+    validate(&s);
+    let program = Program::new(&s).unwrap();
+    assert!(program.batched());
+    assert_eq!(program.placement_inputs(), 0b11);
+    let mut constants = Constants::default();
+    constants.f[1] = [0.5, -1.25, 1.5, 2.0];
+    constants.f[2] = [0.25, 0.0, -3.0, 1.0];
+    for row in 0..4 {
+        constants.f[4 + row] = std::array::from_fn(|n| (row * 4 + n) as f32 * 0.375 - 2.0);
+    }
+    // Zeros, denormals, infinities and NaN among ordinary values.
+    let special = [0.0, -0.0, 1.0e-40, f32::INFINITY, f32::NAN, -7.5, 3.0e30];
+    let mut state = 1u32;
+    let mut value = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        match state >> 28 {
+            0 => special[(state >> 8) as usize % special.len()],
+            _ => (state >> 8) as f32 / (1 << 20) as f32 - 8.0,
+        }
+    };
+    let mut scratch = Scratch::default();
+    for count in (1..=PLACED).chain([PLACED; 40]) {
+        let inputs: Vec<Inputs> = (0..count)
+            .map(|_| {
+                let mut input = Inputs::default();
+                for v in &mut input.v[..2] {
+                    *v = std::array::from_fn(|_| value());
+                }
+                input
+            })
+            .collect();
+        let placed = program
+            .place_all(&inputs, &constants, &mut scratch)
+            .unwrap();
+        for (input, placed) in inputs.iter().zip(placed) {
+            let scalar = program
+                .place_in(input, &constants, &mut NoTextures, &mut scratch)
+                .unwrap();
+            for (a, b) in placed.position.into_iter().zip(scalar.position) {
+                assert!(
+                    a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan(),
+                    "{a} is not {b} for {:?}",
+                    &input.v[..2]
+                );
+            }
+        }
+        // The whole program agrees on every output, not only the position.
+        let bits = |o: &Outputs| {
+            let vectors = o.colors.iter().chain(&o.texcoords).chain(&o.generic);
+            vectors
+                .chain([&o.position])
+                .flatten()
+                .chain([&o.depth, &o.point_size, &o.fog])
+                .map(|v| if v.is_nan() { f32::NAN } else { *v }.to_bits())
+                .collect::<Vec<_>>()
+        };
+        let whole = program.run_all(&inputs, &constants, &mut scratch).unwrap();
+        assert_eq!(whole.len(), count);
+        for (input, output) in inputs.iter().zip(&whole) {
+            let scalar = program
+                .run_in(input, &constants, &mut NoTextures, &mut scratch)
+                .unwrap();
+            assert_eq!(bits(output), bits(&scalar));
+        }
+    }
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn conditional_output_mask_uses_shader_definitions_calls_and_loop_counts() {
+    let mut body = instruction(Opcode::Defb, &[dst(14, 2), 1]);
+    body.extend(instruction(Opcode::CallNz, &[src(18, 0), src(14, 2)]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    body.extend(instruction(Opcode::Label, &[src(18, 0)]));
+    body.extend(instruction(Opcode::Rep, &[src(7, 0)]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndRep, &[]));
+    body.extend(instruction(Opcode::Ret, &[]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut ints = [[0; 4]; 16];
+    let bools = [0; 16];
+    assert_eq!(ps.active_color_outputs(3, &bools, &ints), Some(0));
+    ints[0][0] = 3;
+    assert_eq!(ps.active_color_outputs(3, &bools, &ints), Some(2));
+    assert_eq!(ps.active_color_outputs(1, &bools, &ints), Some(0));
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn uncertain_pixel_output_presence_fails_closed_only_for_bound_slots() {
+    let mut body = instruction(Opcode::Ifc, &[src(1, 0), src(2, 1)]);
+    body[0] |= 1 << 16; // if_gt
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndIf, &[]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 0), src(2, 0)]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    assert_eq!(ps.active_color_outputs(3, &[0; 16], &[[0; 4]; 16]), None);
+    assert_eq!(ps.active_color_outputs(1, &[0; 16], &[[0; 4]; 16]), Some(1));
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn watchdog_exhaustion_cannot_turn_a_skipped_output_into_a_write() {
+    let mut body = instruction(Opcode::Rep, &[src(7, 0)]);
+    body.extend(instruction(Opcode::EndRep, &[]));
+    body.extend(instruction(Opcode::Rep, &[src(7, 1)]));
+    body.extend(instruction(Opcode::Mov, &[dst(8, 1), src(2, 0)]));
+    body.extend(instruction(Opcode::EndRep, &[]));
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut integers = [[0; 4]; 16];
+    integers[0][0] = MAX_EXECUTION_STEPS as i32;
+    integers[1][0] = 1;
+    assert_eq!(ps.active_color_outputs(3, &[0; 16], &integers), None);
+}
+
+// spec: GFX-SHADER-3
+#[test]
+fn consecutive_loops_share_an_additive_watchdog_budget() {
+    let mut body = Vec::new();
+    for dest in [dst(0, 0), dst(0, 1), dst(8, 0)] {
+        body.extend(instruction(Opcode::Rep, &[src(7, 0)]));
+        body.extend(instruction(Opcode::Mov, &[dest, src(2, 0)]));
+        body.extend(instruction(Opcode::EndRep, &[]));
+    }
+    let ps = shader(Stage::Pixel, 3, 0, &body);
+    let mut ints = [[0; 4]; 16];
+    ints[0][0] = 40;
+    assert_eq!(ps.active_color_outputs(1, &[0; 16], &ints), Some(1));
+}

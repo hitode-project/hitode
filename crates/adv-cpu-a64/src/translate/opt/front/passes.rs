@@ -2,14 +2,16 @@
 //! read by execution or recovery. Floating operations remain until validation.
 pub(in crate::translate::opt) mod fp_range;
 mod head_flags;
+mod reach;
 pub(in crate::translate::opt) mod slp;
 
 use super::{
     BTreeMap, Block, ESP, End, Facts, FlagKind, Func, Head, IntOp, IntUnary, IrRecord, Location, M,
-    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Source, Target, Type, Value, VecOp, VecUnary,
-    disjoint_ranges, facts,
+    MAX_PLAIN_FACTS, Op, Recipe, RecordId, Reject, Source, Target, Type, Value, VecOp, VecUnary,
+    affine, disjoint_ranges, facts,
 };
 use crate::translate::front::flags::FlagSet;
+use crate::translate::opt::verify::{dominates, dominators};
 use adv_cpu_core::integer::{self, CF, OF};
 use adv_cpu_core::memory::PAGE_SIZE;
 pub(crate) use fp_range::{exact_integer_facts, exhaustive_budget_exceeded};
@@ -20,6 +22,12 @@ pub(super) struct Resident<'a> {
     pub regions: &'a BTreeMap<RecordId, RecordId>,
     pub frame_guards: &'a std::collections::BTreeSet<RecordId>,
     pub frame_range: Option<(i32, i32)>,
+    /// Whether the form is to gain from guards that hold for one slice.
+    pub sliced: bool,
+    /// The entry guard that must keep all other accesses off the frame.
+    pub off_frame: Option<u32>,
+    /// The entry guard that may keep stores off what loads read each time.
+    pub off_reads: Option<u32>,
     pub frame_reads: &'a BTreeMap<u32, Vec<(i32, u8)>>,
     pub plain_sites: &'a mut Vec<u32>,
 }
@@ -32,7 +40,7 @@ pub(super) fn run(
     written_frame: &std::collections::BTreeSet<i32>,
     frame_hoist_safe: bool,
     mut resident: Option<&mut Resident<'_>>,
-) {
+) -> Result<(), Reject> {
     if let Some(i) = func.entry.iter().position(|s| *s == Source::Eflags) {
         let base = func.blocks[0].params[i];
         for block in &mut func.blocks {
@@ -73,10 +81,22 @@ pub(super) fn run(
     while entry_flags(func, demand.as_deref()) {
         settle(func);
     }
+    // Before hoisting, which relies on it: deferred writes are not in the IR.
+    if let Some(r) = &resident
+        && let Some(guard) = r.off_frame
+        && !entry_register(func, ESP)
+            .zip(r.frame_range)
+            .is_some_and(|(esp, frame)| reach::keep_off_frame(func, esp, frame, guard))
+    {
+        return Err(Reject::Frame);
+    }
     hoist(func, facts, loads, stores, resident.as_deref_mut());
+    if resident.as_ref().is_some_and(|r| r.sliced) && func.slice.is_none() {
+        return Err(Reject::Slice);
+    }
     settle(func);
     if let Some(r) = &resident {
-        store_guards(func, facts, loads, stores, r);
+        store_guards(func, loads, r);
         for block in &func.blocks {
             if let Some(&pc) = block.pcs.first() {
                 func.cold_pcs
@@ -113,6 +133,10 @@ pub(super) fn run(
     } else {
         None
     };
+    if let Some(r) = &resident {
+        let ids: Vec<_> = r.off_frame.into_iter().chain(r.off_reads).collect();
+        reach::number_last(func, &ids);
+    }
     group_stores(func, facts, loads, stores, resident.is_some());
     sse_inputs(func);
     dead(func);
@@ -123,11 +147,20 @@ pub(super) fn run(
         dead(func);
     }
     validations(func);
+    Ok(())
+}
+
+/// The parameter that holds a guest register at entry.
+fn entry_register(func: &Func, register: u8) -> Option<Value> {
+    let at = |&s: &Source| s == Source::Reg(register);
+    let i = func.entry.iter().position(at)?;
+    Some(func.blocks[0].params[i])
 }
 
 fn map_op(op: &mut Op, aliases: &[Value]) {
     let f = |v: &mut Value| *v = resolve(*v, aliases);
     match op {
+        Op::Fused(_) => unreachable!("selection follows the passes"),
         Op::Constant(..) | Op::Validate | Op::ScopeWritten(_) => {}
         Op::FpValidate { values, .. } => {
             for v in values.iter_mut().flatten() {
@@ -174,6 +207,8 @@ fn map_op(op: &mut Op, aliases: &[Value]) {
         | Op::PageCross { addr: a, .. }
         | Op::Host(a)
         | Op::Aligned { addr: a, .. }
+        | Op::Expect { value: a, .. }
+        | Op::Private { addr: a, .. }
         | Op::FrameLoad { base: a, .. }
         | Op::X87Load { bits: a, .. }
         | Op::Test { flags: a, .. } => f(a),
@@ -314,13 +349,16 @@ fn entry_flags(func: &mut Func, demand: Option<&[FlagSet]>) -> bool {
         }
         let Some(Op::Flags {
             kind,
+            width,
+            b,
             prior: Some(prior),
             ..
         }) = defs[v.0 as usize]
         else {
             return false;
         };
-        if bits.minus(kept(kind)).any(FlagSet::ALL) {
+        let (kept, _) = head_flags::dependence(kind, width, constant(&defs, b));
+        if bits.minus(FlagSet::of_bits(kept)).any(FlagSet::ALL) {
             return false;
         }
         v = prior;
@@ -473,21 +511,15 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
         for (v, def) in defs.iter().enumerate() {
             if let Some(Op::Flags {
                 kind,
+                width,
+                b,
                 prior: Some(prior),
                 ..
             }) = *def
             {
-                let read = match kind {
-                    FlagKind::AddCarry | FlagKind::SubBorrow => FlagSet::CF,
-                    FlagKind::Shl
-                    | FlagKind::Shr
-                    | FlagKind::Sar
-                    | FlagKind::Rol
-                    | FlagKind::Ror => seen[v],
-                    _ => FlagSet::NONE,
-                };
-                let passed = seen[v].minus(seen[v].minus(kept(kind)));
-                changed |= join(&mut seen, prior, read.or(passed));
+                let (always, wanted) = head_flags::needed(kind, width, constant(defs, b));
+                let wanted = seen[v].and(FlagSet::of_bits(wanted));
+                changed |= join(&mut seen, prior, wanted.or(FlagSet::of_bits(always)));
             }
         }
         for block in &func.blocks {
@@ -502,19 +534,6 @@ fn observed(func: &Func, defs: &[Option<Op>], demand: Option<&[FlagSet]>) -> Vec
         if !changed {
             return seen;
         }
-    }
-}
-
-/// The status flags a kind leaves as its prior had them.
-fn kept(kind: FlagKind) -> FlagSet {
-    match kind {
-        FlagKind::Increment | FlagKind::Decrement => FlagSet::CF,
-        FlagKind::CarryBit => FlagSet::ALL.minus(FlagSet::CF),
-        FlagKind::MulSigned | FlagKind::MulUnsigned | FlagKind::Rol | FlagKind::Ror => {
-            FlagSet::ALL.minus(FlagSet::CF.or(FlagSet::OF))
-        }
-        FlagKind::Sahf | FlagKind::X87CompareFold => FlagSet::OF,
-        _ => FlagSet::NONE,
     }
 }
 
@@ -545,22 +564,19 @@ fn propagate(func: &mut Func) -> bool {
         }
     }
     let mut changed = false;
-    for b in 1..func.blocks.len() {
-        for (p, &param) in func.blocks[b].params.iter().enumerate() {
-            let arrivals: Vec<Value> = func
-                .blocks
-                .iter()
-                .flat_map(|b| b.end.targets())
-                .filter(|t| t.block.0 as usize == b)
-                .map(|t| resolve(t.args[p], &alias))
-                .filter(|&v| v != param)
-                .collect();
-            if let Some(&first) = arrivals.first() {
-                let same = arrivals.iter().all(|&v| v == first);
-                if same {
-                    alias[param.0 as usize] = first;
-                    changed = true;
-                }
+    let mut arrivals = vec![Vec::new(); func.blocks.len()];
+    for target in func.blocks.iter().flat_map(|b| b.end.targets()) {
+        arrivals[target.block.0 as usize].push(target.args.as_slice());
+    }
+    for (block, arrivals) in func.blocks.iter().zip(&arrivals).skip(1) {
+        for (p, &param) in block.params.iter().enumerate() {
+            let arrivals = arrivals.iter().map(|args| resolve(args[p], &alias));
+            let mut others = arrivals.filter(|&v| v != param);
+            if let Some(first) = others.next()
+                && others.all(|v| v == first)
+            {
+                alias[param.0 as usize] = first;
+                changed = true;
             }
         }
     }
@@ -712,7 +728,7 @@ fn constant(defs: &[Option<Op>], v: Value) -> Option<u128> {
 }
 
 /// How many low bits of an integer value may be set: the rest are zero.
-fn significant(defs: &[Option<Op>], v: Value, depth: u8) -> u32 {
+pub(in crate::translate::opt) fn significant(defs: &[Option<Op>], v: Value, depth: u8) -> u32 {
     let bits = |v| {
         if depth == 0 {
             64
@@ -784,6 +800,21 @@ fn identity(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<Value> {
         Op::Int(IntOp::And, a, b) if constant(defs, a).is_some_and(|m| keeps(b, m)) => Some(b),
         Op::IntUnary(IntUnary::ZeroExtend8, a) if keeps(a, 0xff) => Some(a),
         Op::IntUnary(IntUnary::ZeroExtend16, a) if keeps(a, 0xffff) => Some(a),
+        // Narrow vector loads already clear all lanes above the access.
+        Op::VecUnary(VecUnary::Low64, a)
+            if matches!(
+                defs[a.0 as usize],
+                Some(
+                    Op::Load {
+                        ty: Type::V128,
+                        width: 1..=8,
+                        ..
+                    } | Op::VecUnary(VecUnary::Low64 | VecUnary::High64, _)
+                )
+            ) =>
+        {
+            Some(a)
+        }
         Op::Int(
             IntOp::Add | IntOp::Sub | IntOp::Or | IntOp::Xor | IntOp::Shl | IntOp::Shr | IntOp::Sar,
             a,
@@ -869,6 +900,8 @@ fn fold(op: Op, defs: &[Option<Op>], types: &[Type]) -> Option<u128> {
                     IntUnary::High32 => x >> 32,
                     IntUnary::Widen => x & u128::from(u32::MAX),
                     IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
+                    IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
+                    IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
                     IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
                 },
                 if matches!(op, IntUnary::Low32 | IntUnary::High32) {
@@ -1633,7 +1666,13 @@ fn hoist(
     stores: &BTreeMap<RecordId, usize>,
     mut resident: Option<&mut Resident<'_>>,
 ) {
-    let every = per_iteration(func, resident.is_some());
+    let off_reads = resident.as_ref().and_then(|r| r.off_reads);
+    let early = per_iteration(func, resident.is_some(), true);
+    // Where no store can write what a load reads, it may come after one.
+    let every = match off_reads {
+        Some(_) => per_iteration(func, true, false),
+        None => early.clone(),
+    };
     let mut available = vec![false; func.types.len()];
     for (&p, source) in func.blocks[0].params.iter().zip(&func.entry) {
         available[p.0 as usize] = resident.is_none() || matches!(source, Source::Reg(_));
@@ -1661,7 +1700,16 @@ fn hoist(
         b.insts
             .iter()
             .any(|(_, op)| matches!(op, Op::FrameStore { .. }))
-    });
+    }) && resident.as_ref().is_none_or(|r| r.off_frame.is_none());
+    // The stores that may write what a load reads.
+    let conflicts = |i: usize, addr: Value, width: u8| {
+        let defs = &defs;
+        let apart = move |&(store, bytes, site): &(Value, u8, usize)| {
+            relation(defs, store, bytes, addr, width) == Some(true)
+                || facts.disjoint_effects(site, i)
+        };
+        writes.iter().filter(move |w| !apart(w))
+    };
     let invariant = |r: Value, op: Op| {
         let Op::Load {
             addr,
@@ -1677,10 +1725,7 @@ fn hoist(
             facts.invariant_read(i)
                 || resident.is_some()
                     && !frame_commits
-                    && writes.iter().all(|&(store, bytes, site)| {
-                        relation(&defs, store, bytes, addr, width) == Some(true)
-                            || facts.disjoint_effects(site, i)
-                    })
+                    && conflicts(i, addr, width).next().is_none()
         })
     };
     // What could move, then what hoisted loads need.
@@ -1706,11 +1751,48 @@ fn hoist(
             break;
         }
     }
+    let mut kept = std::collections::BTreeSet::new();
+    if let (Some(id), Some(resident)) = (off_reads.filter(|_| !frame_commits), &resident) {
+        let mut repeated = Vec::new();
+        for (b, block) in func.blocks.iter().enumerate().skip(1) {
+            let mut before_effect = early[b];
+            for &(r, op) in &block.insts {
+                if let (
+                    Some(load),
+                    Op::Load {
+                        addr,
+                        width,
+                        pc,
+                        clock: false,
+                        scope: None,
+                        ..
+                    },
+                ) = (r, op)
+                    && every[b]
+                    && !(before_effect && invariant(load, op))
+                    && movable[addr.0 as usize]
+                    && !(resident.refused)(pc)
+                    && let Some(&i) = loads.get(&load)
+                {
+                    let stores = conflicts(i, addr, width).map(|&(addr, width, _)| (addr, width));
+                    repeated.push(reach::Repeated {
+                        load,
+                        addr,
+                        width,
+                        stores: stores.collect(),
+                    });
+                }
+                before_effect &= !hoist_effect(op);
+            }
+        }
+        kept = reach::keep_off_reads(func, &repeated, id);
+        available.resize(func.types.len(), false);
+    }
     let mut spans = Vec::<PlainRead>::new();
     if let Some(resident) = &resident {
         let mut remaining = MAX_PLAIN_FACTS - resident.plain_sites.len();
         for (b, block) in func.blocks.iter().enumerate().skip(1) {
-            let mut before_effect = every[b];
+            let mut before_effect = early[b];
             for &(r, op) in &block.insts {
                 if let (
                     Some(r),
@@ -1718,8 +1800,7 @@ fn hoist(
                         addr, width, pc, ..
                     },
                 ) = (r, op)
-                    && before_effect
-                    && invariant(r, op)
+                    && (before_effect && invariant(r, op) || kept.contains(&r))
                     && movable[addr.0 as usize]
                 {
                     let (base, start) = address(&defs, addr);
@@ -1865,39 +1946,6 @@ fn apply_aliases(func: &mut Func, alias: &[Value]) {
     }
 }
 
-fn dominators(func: &Func) -> Vec<Vec<u64>> {
-    let count = func.blocks.len();
-    let words = count.div_ceil(64);
-    let mut predecessors = vec![Vec::new(); count];
-    for (b, data) in func.blocks.iter().enumerate() {
-        for t in data.end.targets() {
-            predecessors[t.block.0 as usize].push(b);
-        }
-    }
-    let mut dom = vec![vec![u64::MAX; words]; count];
-    dom[0] = vec![0; words];
-    dom[0][0] = 1;
-    loop {
-        let mut changed = false;
-        for b in 1..count {
-            let mut set = vec![u64::MAX; words];
-            for &p in &predecessors[b] {
-                for (s, d) in set.iter_mut().zip(&dom[p]) {
-                    *s &= d;
-                }
-            }
-            set[b / 64] |= 1 << (b % 64);
-            if set != dom[b] {
-                dom[b] = set;
-                changed = true;
-            }
-        }
-        if !changed {
-            return dom;
-        }
-    }
-}
-
 /// Hoist unit-invariant `X87Load`s (from `Block(0)` values or invariant
 /// `FrameLoad`s) and direct `F64` frame loads out of loops into `Block(0)`,
 /// budgeting hoisted `F64` values against allocatable vector registers rather
@@ -1911,18 +1959,17 @@ fn hoist_frame_loads(
         return false;
     }
     let dom = dominators(func);
-    let has = |set: &[u64], b: usize| set[b / 64] >> (b % 64) & 1 != 0;
     let count = func.blocks.len();
     let mut every_iter = vec![false; count];
     let mut has_backedge = false;
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !has(&dom[latch], head) {
+            if !dominates(&dom, head, latch) {
                 continue;
             }
             has_backedge = true;
-            for b in 0..count {
-                every_iter[b] |= has(&dom[b], head) && has(&dom[latch], b);
+            for (b, every) in every_iter.iter_mut().enumerate() {
+                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
@@ -1935,7 +1982,7 @@ fn hoist_frame_loads(
         .enumerate()
         .filter_map(|(b, data)| matches!(data.end, End::Exit(_)).then_some(b))
         .collect();
-    let runs_on_entry = |b: usize| exits.iter().all(|&e| has(&dom[e], b));
+    let runs_on_entry = |b: usize| exits.iter().all(|&e| dominates(&dom, b, e));
 
     let insert_pos = func.blocks[0]
         .insts
@@ -2197,10 +2244,11 @@ fn hoist_frame_loads(
 
 /// Blocks that run on every iteration of a loop that encloses them: the
 /// loop head dominates them and they dominate one of its backedges.
-fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
+/// The blocks that every iteration runs, and in a resident form with `early`,
+/// before any effect.
+fn per_iteration(func: &Func, resident: bool, early: bool) -> Vec<bool> {
     let count = func.blocks.len();
-    let has = |set: &[u64], b: usize| set[b / 64] >> (b % 64) & 1 != 0;
-    let dominators = dominators(func);
+    let dom = dominators(func);
     if resident {
         let mut required = Vec::new();
         let mut has_backedge = false;
@@ -2208,45 +2256,28 @@ fn per_iteration(func: &Func, resident: bool) -> Vec<bool> {
             let backedge = block
                 .end
                 .targets()
-                .any(|t| has(&dominators[b], t.block.0 as usize));
+                .any(|t| dominates(&dom, t.block.0 as usize, b));
             has_backedge |= backedge;
-            if backedge || block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
+            if backedge || early && block.insts.iter().any(|&(_, op)| hoist_effect(op)) {
                 required.push(b);
             }
         }
         return (0..count)
-            .map(|b| has_backedge && required.iter().all(|&end| has(&dominators[end], b)))
+            .map(|b| has_backedge && required.iter().all(|&end| dominates(&dom, b, end)))
             .collect();
     }
     let mut every = vec![false; count];
     for (latch, data) in func.blocks.iter().enumerate() {
         for head in data.end.targets().map(|t| t.block.0 as usize) {
-            if !has(&dominators[latch], head) {
+            if !dominates(&dom, head, latch) {
                 continue;
             }
-            for b in 0..count {
-                every[b] |= has(&dominators[b], head) && has(&dominators[latch], b);
+            for (b, every) in every.iter_mut().enumerate() {
+                *every |= dominates(&dom, head, b) && dominates(&dom, b, latch);
             }
         }
     }
     every
-}
-
-fn addr_base_offset(defs: &[Option<Op>], addr: Value) -> (Value, i32) {
-    match defs[addr.0 as usize] {
-        Some(Op::Int(IntOp::Add, base, off)) => match defs[off.0 as usize] {
-            Some(Op::Constant(Type::I32, c)) => (base, c as u32 as i32),
-            _ => match defs[base.0 as usize] {
-                Some(Op::Constant(Type::I32, c)) => (off, c as u32 as i32),
-                _ => (addr, 0),
-            },
-        },
-        Some(Op::Int(IntOp::Sub, base, off)) => match defs[off.0 as usize] {
-            Some(Op::Constant(Type::I32, c)) => (base, (c as u32 as i32).wrapping_neg()),
-            _ => (addr, 0),
-        },
-        _ => (addr, 0),
-    }
 }
 
 /// Whether `[base + a_off, base + a_off + a_width)` and
@@ -2258,9 +2289,9 @@ fn addr_base_offset(defs: &[Option<Op>], addr: Value) -> (Value, i32) {
 /// preserve byte offsets modulo `PAGE_SIZE`. Checking disjointness modulo
 /// `PAGE_SIZE` therefore rules out both direct virtual overlap and shared
 /// file-mapping aliases.
-fn disjoint_mod_page(a_off: i32, a_width: u8, b_off: i32, b_width: u8) -> bool {
+fn disjoint_mod_page(a_off: u32, a_width: u8, b_off: u32, b_width: u8) -> bool {
     let page = PAGE_SIZE as u32;
-    let d = (b_off as u32).wrapping_sub(a_off as u32) & (page - 1);
+    let d = b_off.wrapping_sub(a_off) & (page - 1);
     d >= u32::from(a_width) && d + u32::from(b_width) <= page
 }
 
@@ -2275,8 +2306,9 @@ fn forward_stores(func: &mut Func) -> bool {
     let mut forwarded = false;
 
     for block in &mut func.blocks {
-        // (addr, base, offset, width, scope, value)
-        let mut recent: Vec<(Value, Value, i32, u8, Option<u8>, Value)> = Vec::new();
+        // Address, width, scope and value.
+        type Stored = ((Option<Value>, u32), u8, Option<u8>, Value);
+        let mut recent: Vec<Stored> = Vec::new();
         let mut out = Vec::with_capacity(block.insts.len());
         for &(result, op) in &block.insts {
             match (result, op) {
@@ -2291,15 +2323,15 @@ fn forward_stores(func: &mut Func) -> bool {
                         ..
                     },
                 ) => {
-                    let (base, off) = addr_base_offset(&defs, addr);
-                    recent.retain(|&(_, pb, poff, pw, _, _)| {
+                    let (base, off) = address(&defs, addr);
+                    recent.retain(|&((pb, poff), pw, ..)| {
                         pb == base && disjoint_mod_page(poff, pw, off, width)
                     });
                     if !checked {
                         if recent.len() == 16 {
                             recent.remove(0);
                         }
-                        recent.push((addr, base, off, width, scope, value));
+                        recent.push(((base, off), width, scope, value));
                     }
                     out.push((result, op));
                 }
@@ -2319,15 +2351,14 @@ fn forward_stores(func: &mut Func) -> bool {
                         ..
                     },
                 ) => {
-                    let (base, off) = addr_base_offset(&defs, addr);
-                    let hit = recent.iter().rev().find_map(
-                        |&(s_addr, s_base, s_off, s_width, s_scope, s_val)| {
-                            ((s_addr == addr || (s_base == base && s_off == off))
-                                && s_width == width
-                                && s_scope == scope)
+                    let (base, off) = address(&defs, addr);
+                    let hit = recent
+                        .iter()
+                        .rev()
+                        .find_map(|&(s_addr, s_width, s_scope, s_val)| {
+                            (s_addr == (base, off) && s_width == width && s_scope == scope)
                                 .then_some(s_val)
-                        },
-                    );
+                        });
                     if let Some(s_val) = hit {
                         match (width, types[s_val.0 as usize], ty) {
                             (1, Type::I32, Type::I32) => {
@@ -2463,10 +2494,11 @@ fn group_stores(
                         else {
                             unreachable!()
                         };
-                        (!resident || !checked && !store_checked)
-                            && (facts.disjoint_effects(stores[&after], load)
-                                || resident
-                                    && relation(&defs, store, bytes, addr, width) == Some(true))
+                        if resident {
+                            !checked && !store_checked && apart(&defs, store, bytes, addr, width)
+                        } else {
+                            facts.disjoint_effects(stores[&after], load)
+                        }
                     })
                 }),
                 (
@@ -2501,17 +2533,12 @@ fn definitions(func: &Func) -> Vec<Option<Op>> {
 }
 
 /// An SSA base plus a constant displacement in guest address arithmetic.
-fn address(defs: &[Option<Op>], mut addr: Value) -> (Option<Value>, u32) {
-    let mut offset = 0u32;
-    loop {
-        match defs[addr.0 as usize] {
-            Some(Op::Constant(Type::I32, n)) => return (None, offset.wrapping_add(n as u32)),
-            Some(Op::Int(IntOp::Add, base, c)) if constant(defs, c).is_some() => {
-                offset = offset.wrapping_add(constant(defs, c).unwrap() as u32);
-                addr = base;
-            }
-            _ => return (Some(addr), offset),
-        }
+/// `addr` as an optional base and an offset; a constant address has no base.
+fn address(defs: &[Option<Op>], addr: Value) -> (Option<Value>, u32) {
+    let (base, offset) = affine(|v| defs[v.0 as usize], addr);
+    match constant(defs, base) {
+        Some(n) => (None, offset.wrapping_add(n as u32)),
+        None => (Some(base), offset),
     }
 }
 
@@ -2521,20 +2548,17 @@ fn relation(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> Option<b
     (ab == bb).then(|| facts::disjoint(a, aw, b, bw))
 }
 
+/// Whether two accesses cannot meet even through two views of one file.
+fn apart(defs: &[Option<Op>], a: Value, aw: u8, b: Value, bw: u8) -> bool {
+    let (ab, a) = address(defs, a);
+    let (bb, b) = address(defs, b);
+    ab == bb && disjoint_mod_page(a, aw, b, bw)
+}
+
 /// A partial store must not change a load that replay from the region would read.
-fn store_guards(
-    func: &mut Func,
-    facts: &dyn Facts,
-    loads: &BTreeMap<Value, usize>,
-    stores: &BTreeMap<RecordId, usize>,
-    resident: &Resident<'_>,
-) {
+fn store_guards(func: &mut Func, loads: &BTreeMap<Value, usize>, resident: &Resident<'_>) {
     let defs = definitions(func);
-    let esp = func
-        .entry
-        .iter()
-        .position(|&s| s == Source::Reg(ESP))
-        .map(|i| func.blocks[0].params[i]);
+    let esp = entry_register(func, ESP);
     let mut incoming = vec![std::collections::BTreeSet::new(); func.blocks.len()];
     let mut work: Vec<_> = (1..func.blocks.len()).rev().collect();
     let load = |r: Option<Value>, op: Op| match (r, op) {
@@ -2609,8 +2633,7 @@ fn store_guards(
                         if guarded_frame && site.is_none() {
                             return false;
                         }
-                        !(source == base && facts::disjoint(offset, width, at, size)
-                            || site.is_some_and(|i| facts.disjoint_effects(stores[&after], i)))
+                        source != base || !disjoint_mod_page(offset, width, at, size)
                     })
                 {
                     block.insts.push((

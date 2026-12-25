@@ -68,10 +68,7 @@ pub(crate) fn info(env: &Env<'_>, graph: u32) -> Option<media::VideoInfo> {
         .get(&renderer)?
         .pins
         .iter()
-        .find_map(|id| state.pins.get(id).filter(|p| p.dir == INPUT))?;
-    if input.peer == 0 {
-        return None;
-    }
+        .find_map(|id| state.pins.get(id).filter(|p| p.dir == INPUT && p.peer != 0))?;
     if state.pins.contains_key(&input.peer)
         && let Some(source) = filter::upstream_source(env, input.peer)
         && let Some(video) = state
@@ -201,10 +198,44 @@ fn update(env: &mut Env<'_>, graph: u32) -> Result<u64, u32> {
             Err(E_NOINTERFACE)
         };
     };
-    let serial = (provider.update)(env.ext, env.cpu, key(graph), layer).map_err(|error| {
-        adv_abi::warn_unavailable(env, "DirectShowVideoRenderer", &error);
-        0x8000_4005u32
-    })?;
+    let visible = layer.as_ref().map(|layer| super::VideoLayerDiagnostics {
+        frame_width: layer.frame.width,
+        frame_height: layer.frame.height,
+        source: [
+            layer.source.x,
+            layer.source.y,
+            layer.source.w,
+            layer.source.h,
+        ],
+        destination: [
+            layer.destination.x,
+            layer.destination.y,
+            i64::from(layer.destination.w),
+            i64::from(layer.destination.h),
+        ],
+        clip: [layer.clip.x, layer.clip.y, layer.clip.w, layer.clip.h],
+        canvas: [layer.canvas.0, layer.canvas.1],
+    });
+    env.ext
+        .get_or_default::<super::VideoDiagnostics>()
+        .layer_updates += 1;
+    let serial = match (provider.update)(env.ext, env.cpu, key(graph), layer) {
+        Ok(serial) => serial,
+        Err(error) => {
+            env.ext
+                .get_or_default::<super::VideoDiagnostics>()
+                .layer_errors += 1;
+            adv_abi::warn_unavailable(env, "DirectShowVideoRenderer", &error);
+            return Err(0x8000_4005u32);
+        }
+    };
+    let diagnostics = env.ext.get_or_default::<super::VideoDiagnostics>();
+    if let Some(visible) = visible {
+        diagnostics.visible_updates += 1;
+        diagnostics.last_visible_layer = Some(visible);
+    } else {
+        diagnostics.empty_updates += 1;
+    }
     if let Some(g) = state(env).graphs.get_mut(&graph) {
         g.video_geometry = geometry;
     }
@@ -222,6 +253,12 @@ pub(crate) fn publish(
 ) -> Result<Option<Outcome>, u32> {
     if !connected(env, graph) {
         return Err(VFW_E_NOT_CONNECTED);
+    }
+    {
+        let diagnostics = env.ext.get_or_default::<super::VideoDiagnostics>();
+        diagnostics.published_frames += 1;
+        diagnostics.last_frame_width = frame.width;
+        diagnostics.last_frame_height = frame.height;
     }
     state(env).graphs.get_mut(&graph).unwrap().video_frame = Some(frame.into_surface());
     let visible = layer(env, graph).is_some();

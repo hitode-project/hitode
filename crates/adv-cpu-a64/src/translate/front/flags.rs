@@ -22,6 +22,10 @@ impl FlagSet {
         Self(self.0 | other.0)
     }
 
+    pub const fn and(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
     pub const fn minus(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
@@ -29,6 +33,19 @@ impl FlagSet {
     /// Whether any flag of `other` is in the set.
     pub const fn any(self, other: Self) -> bool {
         self.0 & other.0 != 0
+    }
+
+    /// The status flags among the bits of EFLAGS.
+    pub const fn of_bits(eflags: u32) -> Self {
+        use adv_cpu_core::integer::{AF, CF, OF, PF, SF, ZF};
+        let bits = [CF, PF, AF, ZF, SF, OF];
+        let mut set = 0;
+        let mut i = 0;
+        while i < bits.len() {
+            set |= ((eflags & bits[i] != 0) as u8) << i;
+            i += 1;
+        }
+        Self(set)
     }
 
     /// The flags a condition code reads.

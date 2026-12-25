@@ -1,0 +1,15 @@
+[package]
+name = "adv-codepage"
+description = "Detect the guest ANSI code page from a PE image and its name"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+adv-pe.workspace = true
+encoding_rs.workspace = true
+
+[lints]
+workspace = true

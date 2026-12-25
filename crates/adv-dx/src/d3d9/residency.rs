@@ -24,10 +24,11 @@ fn surfaces(env: &mut Env<'_>, id: Id, views: &[Option<u32>], dirty: bool) {
         };
         r.surface = views.first().copied().flatten();
         let mut aliases = Vec::new();
-        for (level, &surface) in r.levels.iter_mut().zip(views) {
+        let public = r.public_levels().len();
+        for (index, (level, &surface)) in r.levels.iter_mut().zip(views).enumerate() {
             level.surface = surface;
             level.upload_probe = None;
-            if dirty {
+            if dirty && index < public {
                 level.mark_all();
             }
             if let Some(alias) = level.interface {
@@ -62,7 +63,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
             .collect()
     };
     let recording = d.recording.is_some();
-    let identities: Vec<_> = d.children.values().copied().collect();
+    let identities: Vec<_> = d.hot.borrow().children.values().copied().collect();
     let mut textures = Vec::new();
     // Admission covers the entire device before removing a single GPU view.
     for id in identities {
@@ -93,7 +94,7 @@ pub(super) fn evict(env: &mut Env<'_>, this: GuestPtr<()>) -> u32 {
                 "managed texture lock, DC lease or texture transfer prevents eviction",
             );
         }
-        for level in &r.levels {
+        for level in r.public_levels() {
             let Some(bytes) =
                 format::length(level.desc.Format, level.desc.Width, level.desc.Height)
             else {
@@ -201,7 +202,7 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     }
     // A cold allocation may have had its guest protection changed since
     // eviction. Validate the complete CPU chain before allocating any GPU view.
-    for level in &r.levels {
+    for level in r.public_levels() {
         let Some(bytes) = format::length(level.desc.Format, level.desc.Width, level.desc.Height)
         else {
             return INVALID;
@@ -216,12 +217,8 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     let id = com(env)
         .identity::<Payload>(&env.sys.objects, pointer)
         .unwrap();
-    let (width, height, format, count) = (
-        r.desc.Width,
-        r.desc.Height,
-        r.desc.Format,
-        r.levels.len() as u32,
-    );
+    let format = r.desc.Format;
+    let count = r.levels.len() as u32;
     let old: Vec<_> = r.levels.iter().filter_map(|level| level.surface).collect();
     let Some(gpu) = env.ext.get::<State>().gpu.as_ref() else {
         adv_abi::warn_unavailable(
@@ -234,7 +231,7 @@ pub(super) fn ensure(env: &mut Env<'_>, pointer: u32) -> u32 {
     let Some(storage) = format::storage(gpu, format, format::Usage::Sampled) else {
         return UNAVAILABLE;
     };
-    let target = match storage.allocate(gpu, width, height, count) {
+    let target = match storage.allocate_texture(gpu, r.desc, count) {
         Ok(target) => target,
         Err(error) => {
             return match gpu_error(error) {

@@ -4,7 +4,8 @@
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { call } from "../lib/bridge";
+  import { call, libraryOnly, preview } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import { chooseInstallDisc, chooseInstallError } from "../lib/import-flow.svelte";
 
   const reduced = new MediaQuery("(prefers-reduced-motion: reduce)");
@@ -24,7 +25,7 @@
     if (open) return nav.onBack(() => { close(); return true; });
   });
 
-  function pick(name: "import" | "scan") {
+  function pick(name: "import" | "scan" | "network") {
     open = false;
     nav.go({ name });
   }
@@ -55,7 +56,9 @@
     <div class="options" role="group" aria-label={t("添加游戏")} transition:scale={{ start: 0.94, duration: reduced.current ? 0 : 150 }}>
       <button class="quiet" bind:this={first} onclick={() => pick("import")}>{t("导入单个游戏")}</button>
       <button class="quiet" onclick={() => pick("scan")}>{t("批量导入")}</button>
-      <button class="quiet" onclick={() => void install()}>{t("从光盘安装…")}</button>
+      <!-- Desktops mount servers themselves. -->
+      {#if device.touch || preview}<button class="quiet" onclick={() => pick("network")}>{t("从网络添加")}</button>{/if}
+      {#if !libraryOnly}<button class="quiet" onclick={() => void install()}>{t("从光盘安装…")}</button>{/if}
     </div>
   {/if}
 </div>

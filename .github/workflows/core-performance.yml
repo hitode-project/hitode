@@ -62,7 +62,7 @@ jobs:
           persist-credentials: false
       - name: Record source and environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = aarch64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; lscpu; } > "$RUNNER_TEMP/core-environment.txt"
           cat "$RUNNER_TEMP/core-environment.txt"
@@ -89,6 +89,26 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+  windows:
+    name: Windows x64 development
+    if: github.event_name != 'schedule'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+      - name: Install launcher dependencies
+        run: |
+          $manager = (Get-Content -Raw apps/adv-launcher/package.json | ConvertFrom-Json).packageManager
+          npm install --global $manager
+          pnpm --dir apps/adv-launcher install --frozen-lockfile
+      - name: Check the repository, launcher frontend and portable crates
+        run: python tools/dev.py gate
+
   workspace-format:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
@@ -98,7 +118,7 @@ jobs:
           persist-credentials: false
       - name: Check formatting
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           cargo fmt --all -- --check
       - name: Test runtime comparison gates
         if: ${{ !cancelled() }}
@@ -137,7 +157,7 @@ jobs:
           persist-credentials: false
       - name: Record native ARM64 environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           test "$(uname -m)" = arm64
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; sw_vers; getconf PAGESIZE; } | tee "$RUNNER_TEMP/workspace-environment.txt"
       - name: Cache pinned FFmpeg
@@ -178,6 +198,7 @@ jobs:
           npm install --global "$(node --print "require('./apps/adv-launcher/package.json').packageManager")"
           pnpm --dir apps/adv-launcher install --frozen-lockfile
           pnpm --dir apps/adv-launcher check
+          pnpm --dir apps/adv-launcher test
           pnpm --dir apps/adv-launcher build
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:

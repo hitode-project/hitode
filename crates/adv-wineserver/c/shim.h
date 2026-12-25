@@ -114,6 +114,10 @@ int hitode_NSGetExecutablePath( char *buf, uint32_t *size );
 #define readlink(...) hitode_readlink(__VA_ARGS__)
 #define chmod(...) hitode_chmod(__VA_ARGS__)
 #define realpath(...) hitode_realpath(__VA_ARGS__)
+#ifdef __ANDROID__
+int hitode_accept( int fd, struct sockaddr *addr, socklen_t *len );
+#define accept(...) hitode_accept(__VA_ARGS__)
+#endif
 #define bind(...) hitode_bind(__VA_ARGS__)
 #define connect(...) hitode_connect(__VA_ARGS__)
 

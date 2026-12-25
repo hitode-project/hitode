@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""The one pre-commit check: formatting, whitespace, privacy, layering, specs, docs and the launcher frontend.
+"""Check staged files, changes on this branch or the full workspace.
 
   python tools/check.py                 # what is staged (the pre-commit hook runs this)
   python tools/check.py --all           # every workspace crate (cargo fmt --check)
-  python tools/check.py --ci            # --all plus the Clippy gates of CI; run before pushing
+  python tools/check.py --affected      # branch checks, including Clippy and tests for affected crates
+  python tools/check.py --ci            # optional workspace checks, including cargo check and Clippy
   python tools/check.py --fix           # apply formatting and regenerate generated tables
   python tools/check.py --install-hook  # run the staged check before every commit
 
@@ -13,7 +14,7 @@ and third-party sources keep their own layout. The hook is shared by every
 worktree of this repository and skips checkouts that predate this script.
 
 When staged changes touch apps/adv-launcher (and always with --all), its
-frontend is type-checked with svelte-check and built with Vite through pnpm.
+frontend is type-checked, tested and built through pnpm.
 These run on the working copy and need `pnpm install --frozen-lockfile` in
 apps/adv-launcher once.
 
@@ -27,7 +28,9 @@ through pull requests, so its checks run (CONTRIBUTING.md).
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -122,24 +125,29 @@ def run(name: str, command: list[str], env: dict[str, str] | None = None) -> boo
     return False
 
 
-def branch_names() -> list[str]:
-    """Files changed since this branch left origin/master, committed or not."""
-    try:
-        base = git("merge-base", "HEAD", "origin/master").decode().strip()
-        out = git("diff", "--name-only", "-z", base).decode()
-    except subprocess.CalledProcessError:
-        return []
-    return [n for n in out.split("\0") if n]
+def branch_names(target: str, *, include_new: bool = False) -> list[str]:
+    """Compare with the branch point, including both owners of moves for local checks."""
+    base = git("merge-base", "HEAD", target).decode().strip()
+    options = ["--no-renames"] if include_new else []
+    paths = git("diff", "--name-only", "-z", *options, base, "--")
+    if include_new:
+        paths += git("ls-files", "--others", "--exclude-standard", "-z")
+    return sorted(set(os.fsdecode(paths).split("\0")) - {""})
 
 
 def launcher(everything: bool, ci: bool = False) -> bool:
-    """svelte-check and the Vite build of the launcher frontend, when it changed."""
+    """Type-check, test and build the launcher frontend when it changed."""
     if not everything and not touches_launcher(staged_names()):
         return True
     installed = (ROOT / LAUNCHER / "node_modules").is_dir()
-    if ci and not installed and not touches_launcher(branch_names()):
-        print("skip  launcher: unchanged on this branch and not installed here")
-        return True
+    if ci and not installed:
+        try:
+            names = branch_names("origin/master")
+        except subprocess.CalledProcessError:
+            names = []
+        if not touches_launcher(names):
+            print("skip  launcher: unchanged on this branch and not installed here")
+            return True
     pnpm = shutil.which("pnpm")
     if pnpm is None:
         print("FAIL  launcher: pnpm not found; install it (see apps/adv-launcher/package.json)")
@@ -148,6 +156,7 @@ def launcher(everything: bool, ci: bool = False) -> bool:
         print(f"FAIL  launcher: run `pnpm --dir {LAUNCHER} install --frozen-lockfile` first")
         return False
     ok = run("svelte-check (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "check"])
+    ok &= run("node tests (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "test"])
     return run("vite build (adv-launcher)", [pnpm, "--dir", LAUNCHER, "run", "build"]) and ok
 
 
@@ -179,7 +188,7 @@ def fix() -> bool:
     return ok
 
 
-def check(everything: bool, ci: bool = False) -> bool:
+def check(everything: bool, ci: bool = False, changes: list[str] | None = None) -> bool:
     ok = True
     if not everything:
         master_note()
@@ -204,7 +213,124 @@ def check(everything: bool, ci: bool = False) -> bool:
     ok &= run("wine syscalls", [sys.executable, "tools/wine/syscalls.py", "--check"])
     ok &= run("wine probes", [sys.executable, "tools/wine/probes.py", "--check"])
     ok &= run("docs", [sys.executable, "tools/docs/check_docs.py"])
-    ok &= launcher(everything, ci)
+    if changes is None or touches_launcher(changes):
+        ok &= launcher(everything, ci)
+    return ok
+
+
+def affected_crates(names: list[str], packages: list[dict], extra: list[str]) -> set[str]:
+    """Follow production changes through local dependencies. Tests end the chain."""
+    roots = {Path(p["manifest_path"]).parent.relative_to(ROOT): p["name"] for p in packages}
+    selected = set(extra)
+    unknown = selected.difference(roots.values())
+    if unknown:
+        raise ValueError(f"Unknown workspace packages: {', '.join(sorted(unknown))}")
+    changed = set()
+    for name in names:
+        path = Path(name)
+        if path.suffix == ".md":
+            continue
+        root = next((parent for parent in path.parents if parent in roots), None)
+        if root is None:
+            continue
+        crate = roots[root]
+        selected.add(crate)
+        if path.relative_to(root).parts[0] not in ("tests", "benches", "examples"):
+            changed.add(crate)
+
+    # A dev-dependency can change a consumer's tests but not its library.
+    consumers = {}
+    for package in packages:
+        for dep in package["dependencies"]:
+            if dep.get("path"):
+                consumers.setdefault(dep["name"], []).append((package["name"], dep["kind"]))
+    pending = list(changed)
+    while pending:
+        for name, kind in consumers.get(pending.pop(), []):
+            selected.add(name)
+            if kind != "dev" and name not in changed:
+                changed.add(name)
+                pending.append(name)
+    return selected
+
+
+def cargo_checks(crates: set[str], packages: list[dict]) -> list[list[str]]:
+    """Keep default builds, lint features and test features separate as in CI."""
+    if not crates:
+        return []
+
+    def args(names: set[str], features: set[str]) -> list[str]:
+        flags = ["--locked"]
+        for name in sorted(names):
+            flags.extend(["-p", name])
+        enabled = sorted(f"{p['name']}/{f}" for p in packages if p["name"] in names
+                         for f in features.intersection(p["features"]))
+        if enabled:
+            flags.extend(["--features", ",".join(enabled)])
+        return flags
+
+    commands = []
+    default = crates - {"adv-launcher"}
+    if default:
+        commands.append(["cargo", "check", "--all-targets", *args(default, set())])
+    features = {"gpu", "media", "device"}
+    commands.append(["cargo", "clippy", "--all-targets", "--no-deps",
+                     *args(crates, features | {"slow-tests"}), "--", "-D", "warnings"])
+    commands.append(["cargo", "test", "--tests", "--no-fail-fast", *args(crates, features)])
+    # The workspace feature union otherwise excludes the software-only tests.
+    software = crates.intersection({"adv-device", "adv-dx"})
+    if software:
+        commands.append(["cargo", "test", "--tests", "--no-fail-fast",
+                         *args(software, {"device", "media"})])
+    return commands
+
+
+def affected(target: str, extra: list[str], dry_run: bool) -> bool:
+    names = branch_names(target, include_new=True)
+    metadata = subprocess.check_output(
+        ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], cwd=ROOT)
+    packages = json.loads(metadata)["packages"]
+    crates = affected_crates(names, packages, extra)
+    print(f"Compared with {target}, including local edits: {len(names)} changed files")
+    print("Rust packages:", ", ".join(sorted(crates)) or "none")
+    if not crates and any(n.endswith((".rs", "Cargo.toml", "Cargo.lock")) for n in names):
+        raise ValueError("No workspace owner for these Rust changes. Select affected crates with -p.")
+    folders = {Path(n).parent for n in names if n.startswith("tools/") and n.endswith(".py")}
+    if "tools/dev.py" in names:
+        folders.add(Path("tools/debug"))
+    commands = [[sys.executable, "-m", "unittest", "discover", "-s", str(folder)]
+                for folder in sorted(folders) if any((ROOT / folder).glob("test*.py"))]
+    commands.extend(cargo_checks(crates, packages))
+    print("Workspace formatting and repository checks")
+    if touches_launcher(names):
+        print("Launcher frontend checks, tests and build")
+    wine = toolchain.apple() and bool(crates & {"adv-nt", "adv-runtime", "adv-shell"})
+    gpu = bool(crates & {"adv-gpu", "adv-display", "adv-device", "adv-dx"})
+    if wine:
+        print("Wine tests require ADV_WINE_DIST or the cached Wine installation")
+    if gpu:
+        print("GPU tests require a backend (ADV_GPU_REQUIRE_BACKEND=1)")
+    if dry_run:
+        for command in commands:
+            print(shlex.join(command))
+        return True
+
+    media = crates & {"adv-device", "adv-dx", "adv-runtime", "adv-shell", "adv-launcher"}
+    env = cargo_env() if media else os.environ.copy()
+    if wine:
+        dist = toolchain.wine_dist(env, download=False)
+        if not dist.is_dir():
+            raise ValueError("Set ADV_WINE_DIST to the pinned Wine installation to run the Wine tests.")
+        env["ADV_WINE_DIST"] = str(dist)
+    if gpu:
+        env["ADV_GPU_REQUIRE_BACKEND"] = "1"
+    for key, value in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_TEST_DEBUG", "0"),
+                       ("CARGO_PROFILE_TEST_OPT_LEVEL", "1"), ("CARGO_INCREMENTAL", "0")):
+        env.setdefault(key, value)
+    ok = check(True, changes=names)
+    for command in commands:
+        print(shlex.join(command), flush=True)
+        ok &= subprocess.run(command, cwd=ROOT, env=env).returncode == 0
     return ok
 
 
@@ -225,10 +351,22 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--all", action="store_true", help="check every workspace crate")
-    group.add_argument("--ci", action="store_true", help="--all plus the Clippy gates of CI")
+    group.add_argument("--ci", action="store_true", help="run workspace checks, including cargo check and Clippy")
     group.add_argument("--fix", action="store_true", help="apply formatting and regenerate tables")
     group.add_argument("--install-hook", action="store_true", help="install the pre-commit hook")
+    group.add_argument("--affected", action="store_true", help="check affected crates and tests on this host")
+    scope = parser.add_argument_group("options for --affected")
+    scope.add_argument("--base", help="target branch (default: origin/master)")
+    scope.add_argument("-p", "--package", action="append", help="include an additional workspace package")
+    scope.add_argument("--dry-run", action="store_true", help="show the plan without building or running checks")
     args = parser.parse_args(argv)
+    if args.affected:
+        try:
+            return 0 if affected(args.base or "origin/master", args.package or [], args.dry_run) else 1
+        except (ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+    if args.base or args.package or args.dry_run:
+        parser.error("--base, --package and --dry-run require --affected")
     if args.install_hook:
         install_hook()
         return 0

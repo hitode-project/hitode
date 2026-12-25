@@ -8,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import { preview } from "../lib/bridge";
+  import { libraryOnly, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import UpscalingSelect from "./UpscalingSelect.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -98,12 +98,14 @@
               ]}
             />
           </div>
-          <div class="row">
-            <span class="t">{t("存档")}</span>
-            <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
-              {t("管理存档")}
-            </button>
-          </div>
+          {#if !libraryOnly}
+            <div class="row">
+              <span class="t">{t("存档")}</span>
+              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+                {t("管理存档")}
+              </button>
+            </div>
+          {/if}
           {#if device.gameView || preview}
             <div class="row">
               <span class="t">{t("光盘")}</span>
@@ -127,6 +129,13 @@
                 <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
               {/if}
               <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+                {t("打开…")}
+              </button>
+            </div>
+            <div class="row">
+              <span class="t">{t("高级设置")}</span>
+              {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}
+              <button class="quiet" style="margin-right: -10px" onclick={() => nav.go({ name: "game-advanced", gameId: game.id })}>
                 {t("打开…")}
               </button>
             </div>
@@ -211,7 +220,7 @@
         </section>
       </div>
 
-      {#if device.gameView || preview}
+      {#if device.gameView || libraryOnly || preview}
         <div class="section-stack">
           <section class="sec" aria-labelledby="gs-font">
             <h2 id="gs-font">{t("字体")}</h2>
@@ -300,7 +309,7 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || preview}
+      {#if device.gameView || libraryOnly || preview}
         <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>

@@ -144,6 +144,7 @@ struct Shared {
     #[cfg(any(host_view, feature = "gpu"))]
     display: Option<Arc<crate::display::Shared>>,
     info: String,
+    suspension: AtomicU32,
     timeline: Mutex<VecDeque<FrameRow>>,
     retirement: Mutex<VecDeque<(u64, [u64; 5])>>,
     marks: Mutex<Vec<(u64, String)>>,
@@ -192,6 +193,7 @@ impl Debugger {
             #[cfg(any(host_view, feature = "gpu"))]
             display,
             info: format!("{info}\n{}", host_image()),
+            suspension: AtomicU32::new(0),
             timeline: Mutex::new(VecDeque::with_capacity(1024)),
             retirement: Mutex::default(),
             marks: Mutex::default(),
@@ -239,6 +241,14 @@ impl Debugger {
             stall_snapshots: 0,
             observing: false,
         })
+    }
+
+    /// Keep lifecycle reasons observable even while the guest cannot answer.
+    #[cfg(host_view)]
+    pub(crate) fn suspension(&self, state: &crate::Suspension, frozen: bool) {
+        let flags =
+            u32::from(state.paused) | (u32::from(state.sleeping) << 1) | (u32::from(frozen) << 2);
+        self.shared.suspension.store(flags, Ordering::Relaxed);
     }
 
     /// Answers queued guest-state requests at this boundary.
@@ -535,17 +545,20 @@ impl Debugger {
         format!(
             "executions: clipped {clipped}, full {full}, mean area {area:.3}; repeated frames {}\n\
              per frame: commands {:.1}, GPU draws {:.1}, uncoalesced draws {:.1}, fast path {:.1}, general path {:.1}\n\
+             readback: {} bytes, {:.0} bytes per frame\n\
              per present: submissions {:.1}, pixels {:.0}, vertices {:.0}, repeated vertices {:.0}\n\
              backbuffer per present: delta {:.0} px, E {:.0} px, E\\delta {:.0} px\n\
              chains run whole: intermediate read {}, late demand {}\n\
              whole changes: content flush {}, presentation {}, copy {}, analysis {}\n\
-             flushes: present {}, readback {}, lock {}, dc {}, reset {}, release {}, limit {}, wait {}",
+             flushes: present {}, readback {}, lock {}, dc {}, reset {}, release {}, limit {}, wait {}, handoff {}",
             now.eliminated_frames - base.eliminated_frames,
             (now.recorded_commands - base.recorded_commands) as f64 / frames,
             (now.gpu_draws - base.gpu_draws) as f64 / frames,
             (now.uncoalesced_gpu_draws - base.uncoalesced_gpu_draws) as f64 / frames,
             (now.fast_path_draws - base.fast_path_draws) as f64 / frames,
             (now.general_path_draws - base.general_path_draws) as f64 / frames,
+            now.readback_bytes - base.readback_bytes,
+            (now.readback_bytes - base.readback_bytes) as f64 / frames,
             (now.submissions - base.submissions) as f64 / presents as f64,
             (now.submitted_pixels - base.submitted_pixels) as f64 / presents as f64,
             (now.submitted_vertices - base.submitted_vertices) as f64 / presents as f64,
@@ -567,6 +580,7 @@ impl Debugger {
             flushes[5],
             flushes[6],
             flushes[7],
+            flushes[8],
         )
     }
 
@@ -1283,17 +1297,44 @@ fn immediate(shared: &Shared, command: &str, args: &[&str]) -> Option<Result<Str
         }),
         "ping" => Ok("pong".into()),
         "help" => Ok(HELP.into()),
-        "info" => Ok(format!(
-            "{}\nsampler_hz={}\nframes={}",
-            shared.info,
-            shared.profiler.hz(),
-            shared
+        "info" => {
+            let flags = shared.suspension.load(Ordering::Relaxed);
+            let last = shared
                 .timeline
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .back()
-                .map_or(0, |row| row.frame)
-        )),
+                .copied();
+            let retired = shared
+                .retirement
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .back()
+                .copied();
+            let (step, [translated, apply, interpret, interpreter, rep_elements]) =
+                retired.unwrap_or_default();
+            Ok(format!(
+                concat!(
+                    "{}\nsampler_hz={}\nframes={}\nunix_us={}\nlast_frame_us={}",
+                    "\npaused={}\nsleeping={}\nfrozen={}\nlast_step_us={}",
+                    "\ntranslated={}\napply={}\ninterpret={}\ninterpreter={}\nrep_elements={}"
+                ),
+                shared.info,
+                shared.profiler.hz(),
+                last.map_or(0, |row| row.frame),
+                unix_us(),
+                last.map_or(0, |row| row.unix_us),
+                flags & 1 != 0,
+                flags & 2 != 0,
+                flags & 4 != 0,
+                step,
+                translated,
+                apply,
+                interpret,
+                interpreter,
+                rep_elements
+            ))
+        }
         "timeline" => Ok(timeline_text(shared, seconds_back(30))),
         "retirement" => Ok(retirement_text(shared, seconds_back(30))),
         "marks" => Ok(marks_text(shared, 0)),
@@ -1383,6 +1424,10 @@ fn listen(directory: &Path, socket: &Path, shared: Arc<Shared>) -> Result<(), St
             while !shared.stopped.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
+                        #[cfg(target_os = "android")]
+                        if !adb_peer(&stream) {
+                            continue;
+                        }
                         let shared = shared.clone();
                         let _ = stream.set_nonblocking(false);
                         let _ = std::thread::Builder::new()
@@ -1404,6 +1449,25 @@ fn listen(_: &Path, _: &Path, _: Arc<Shared>) -> Result<(), String> {
 
 #[cfg(target_os = "android")]
 const ANDROID_SOCKET: &[u8] = b"hitode-debug";
+
+/// An abstract socket has no filesystem permissions. Only accept adb (shell or root).
+#[cfg(target_os = "android")]
+fn adb_peer(stream: &std::os::unix::net::UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut peer = std::mem::MaybeUninit::<libc::ucred>::uninit();
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: the buffer can hold a ucred and SO_PEERCRED fills it on success.
+    unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            peer.as_mut_ptr().cast(),
+            &mut len,
+        ) == 0
+            && matches!(peer.assume_init().uid, 0 | 2000)
+    }
+}
 
 #[cfg(unix)]
 fn connection(stream: std::os::unix::net::UnixStream, shared: &Shared) {

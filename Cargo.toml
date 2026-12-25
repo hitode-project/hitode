@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/adv-abi",
     "crates/adv-abi-macros",
+    "crates/adv-codepage",
     "crates/adv-cpu",
     "crates/adv-cpu-core",
     "crates/adv-cpu-a64",
@@ -39,6 +40,7 @@ publish = false
 
 [workspace.dependencies]
 adv-abi = { path = "crates/adv-abi" }
+adv-codepage = { path = "crates/adv-codepage" }
 adv-pe = { path = "crates/adv-pe" }
 adv-machine = { path = "crates/adv-machine" }
 adv-os = { path = "crates/adv-os" }

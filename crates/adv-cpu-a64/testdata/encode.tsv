@@ -132,6 +132,8 @@ cb30c211	sub x17, x16, w16, sxtw
 4ea21c20	orr v0.16b, v1.16b, v2.16b
 2e2f1d08	eor v8.8b, v8.8b, v15.8b
 6e621c20	bsl v0.16b, v1.16b, v2.16b
+6ea21c20	bit v0.16b, v1.16b, v2.16b
+6ee21c20	bif v0.16b, v1.16b, v2.16b
 0ea81d09	mov v9.8b, v8.8b
 4e32d630	fadd v16.4s, v17.4s, v18.4s
 4ea2d420	fsub v0.4s, v1.4s, v2.4s
@@ -207,6 +209,9 @@ dac01231	clz x17, x17
 d53b4431	mrs x17, fpsr
 d51b443f	msr fpsr, xzr
 6eb0a800	umaxv s0, v0.4s
+6e303a3c	uaddlv h28, v17.16b
+6e703a3c	uaddlv s28, v17.8h
+6eb03a3c	uaddlv d28, v17.4s
 0e21a820	fcvtns v0.2s, v1.2s
 0ea1b820	fcvtzs v0.2s, v1.2s
 4ea1b820	fcvtzs v0.4s, v1.4s
@@ -376,3 +381,5 @@ d500403f	xaflag
 4c000e00	st4 { v0.2d, v1.2d, v2.2d, v3.2d }, [x16]
 0f20a420	sxtl v0.2d, v1.2s
 4e61d820	scvtf v0.2d, v1.2d
+4cdf2010	ld1 { v16.16b, v17.16b, v18.16b, v19.16b }, [x0], #64
+4c9f2034	st1 { v20.16b, v21.16b, v22.16b, v23.16b }, [x1], #64

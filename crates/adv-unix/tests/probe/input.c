@@ -1,6 +1,7 @@
 /* Host input probe: a decorated window at a nonzero screen origin waits
  * for mouse and keyboard hardware input, then exits on F12's release.
- * The D3D9 variant switches modes on F11's release.
+ * The D3D9 variant switches modes on F11's release, and on F9's shrinks its
+ * fullscreen window or gives it back its size.
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -o input.exe input.c -lgdi32 -luser32
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -DINPUT_DDRAW -o input_ddraw.exe input.c -lgdi32 -luser32 -lddraw -ldxguid
  * Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O1 -DINPUT_D3D9 -o input_d3d9.exe input.c -lgdi32 -luser32 -ld3d9 */
@@ -16,6 +17,7 @@
 
 #ifdef INPUT_D3D9
 static int toggle_mode(HWND window);
+static int toggle_size(HWND window);
 #endif
 
 static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPARAM lparam)
@@ -41,6 +43,7 @@ static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wparam, LPAR
         fflush(stdout);
 #ifdef INPUT_D3D9
         if (message == WM_KEYUP && wparam == VK_F11 && !toggle_mode(window)) PostQuitMessage(5);
+        if (message == WM_KEYUP && wparam == VK_F9 && !toggle_size(window)) PostQuitMessage(6);
 #endif
         if (message == WM_KEYUP && wparam == VK_F12) PostQuitMessage(0);
         return 0;
@@ -154,7 +157,34 @@ static int toggle_mode(HWND window)
         fflush(stdout);
         return 0;
     }
+    /* Direct3D undoes the first size once the window handles messages, even
+     * when input was polled before the window got it. */
+    GetAsyncKeyState(VK_LBUTTON);
+    if (!windowed && !SetWindowPos(window, NULL, 0, 0, 400, 300, SWP_NOMOVE | SWP_NOZORDER)) return 0;
     printf("mode=%s\n", windowed ? "windowed" : "fullscreen");
+    fflush(stdout);
+    return 1;
+}
+
+/* A later resize stays, while the frame still covers the whole screen. */
+static int toggle_size(HWND window)
+{
+    static RECT full;
+    static BOOL small;
+    int width = 400, height = 300;
+    RECT rect;
+    GetWindowRect(window, &rect);
+    if (!small) full = rect;
+    else
+    {
+        if (rect.right - rect.left != width || rect.bottom - rect.top != height) return 0;
+        width = full.right - full.left;
+        height = full.bottom - full.top;
+    }
+    small = !small;
+    if (!SetWindowPos(window, NULL, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER)
+        || !present_d3d9_frame()) return 0;
+    printf("mode=%s\n", small ? "small" : "full");
     fflush(stdout);
     return 1;
 }

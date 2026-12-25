@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - name: Record source and environment
         run: |
-          rustup update stable --no-self-update
+          rustup toolchain install --no-self-update
           { git rev-parse HEAD; rustc -Vv; cargo --version; uname -a; echo "page size: $(getconf PAGESIZE)"; lscpu; } > "$RUNNER_TEMP/environment.txt"
           cat "$RUNNER_TEMP/environment.txt"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2

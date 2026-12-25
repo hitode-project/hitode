@@ -106,6 +106,9 @@ pub(crate) struct Legacy {
     pub line_pattern: bool,
 }
 
+pub(crate) const SECOND_COLOR_TARGET: u32 = 1 << 9;
+pub(crate) const OMIT_PRIMARY_COLOR: u32 = 1 << 10;
+
 fn build_program(
     [vs, ps]: [Option<&Shader>; 2],
     [vt, pt]: [Option<&Translation>; 2],
@@ -388,21 +391,31 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
     }
     s.push_str(");}\n");
     let depth = pt.is_some_and(|p| p.writes_depth) || fixed & 128 != 0;
-    if depth {
-        s.push_str(
-            "struct FragmentOutput {@location(0) color:vec4<f32>,@builtin(frag_depth) depth:f32}\n",
-        );
-    }
-    writeln!(
-        s,
-        "@fragment fn fragment_main(input:Interpolated,@builtin(front_facing) front:bool)->{} {{",
-        if depth {
-            "FragmentOutput"
-        } else {
-            "@location(0) vec4<f32>"
+    let second_color =
+        fixed & SECOND_COLOR_TARGET != 0 && pt.is_some_and(|p| p.writes_color_mask & 2 != 0);
+    let primary = fixed & OMIT_PRIMARY_COLOR == 0;
+    let structured = depth || second_color;
+    if structured {
+        s.push_str("struct FragmentOutput {");
+        if primary {
+            s.push_str("@location(0) color:vec4<f32>,");
         }
-    )
-    .unwrap();
+        if second_color {
+            s.push_str("@location(1) color1:vec4<f32>,");
+        }
+        if depth {
+            s.push_str("@builtin(frag_depth) depth:f32");
+        }
+        s.push_str("}\n");
+    }
+    let signature = if structured {
+        "->FragmentOutput"
+    } else if primary {
+        "->@location(0) vec4<f32>"
+    } else {
+        ""
+    };
+    writeln!(s,"@fragment fn fragment_main(input:Interpolated,@builtin(front_facing) front:bool){signature} {{").unwrap();
     if line_pattern {
         s.push_str("let pattern=draw_parameters.values[14].y;let step=u32(max(0.0,dot(floor(input.position.xy)-input.line.xy,input.line.zw)));if ((pattern>>(16u+((step/max(1u,pattern&65535u))&15u)))&1u)==0u {discard;}\n");
     }
@@ -489,20 +502,42 @@ fn adv_apply_stage(op: u32, args: u32, current: vec4<f32>, diffuse: vec4<f32>, t
     if legacy.is_some() {
         s.push_str("let masks=draw_parameters.values[39];if masks.x!=0u {color=packed_decode(packed_encode(color,masks),packed_storage_masks(masks));}\n");
     }
+    if second_color {
+        s.push_str("var color1=result.colors[1];\n");
+    }
     if fixed & 16 != 0 {
         s.push_str("let linear=clamp(color.rgb,vec3<f32>(0.0),vec3<f32>(1.0));color=vec4<f32>(select(1.055*pow(linear,vec3<f32>(1.0/2.4))-0.055,12.92*linear,linear<=vec3<f32>(0.0031308)),color.a);\n");
+        if second_color {
+            s.push_str("let linear1=clamp(color1.rgb,vec3<f32>(0.0),vec3<f32>(1.0));color1=vec4<f32>(select(1.055*pow(linear1,vec3<f32>(1.0/2.4))-0.055,12.92*linear1,linear1<=vec3<f32>(0.0031308)),color1.a);\n");
+        }
     }
-    if depth && fixed & 128 == 0 {
-        s.push_str("return FragmentOutput(color,clamp(result.depth,0.0,1.0));}\n");
-    } else if depth {
-        let original = if pt.is_some_and(|p| p.writes_depth) {
-            "result.depth"
-        } else {
-            "input.position.z"
-        };
-        writeln!(s,"let depth_bias=bitcast<vec4<f32>>(draw_parameters.values[38]);let z={original}+depth_bias.x+depth_bias.y*max(abs(dpdx(input.position.z)),abs(dpdy(input.position.z)));return FragmentOutput(color,clamp(z,0.0,1.0));}}").unwrap();
-    } else {
+    if structured {
+        let mut values = Vec::new();
+        if primary {
+            values.push("color");
+        }
+        if second_color {
+            values.push("color1");
+        }
+        if depth {
+            if fixed & 128 == 0 {
+                values.push("clamp(result.depth,0.0,1.0)");
+            } else {
+                let original = if pt.is_some_and(|p| p.writes_depth) {
+                    "result.depth"
+                } else {
+                    "input.position.z"
+                };
+                writeln!(s,"let depth_bias=bitcast<vec4<f32>>(draw_parameters.values[38]);let z={original}+depth_bias.x+depth_bias.y*max(abs(dpdx(input.position.z)),abs(dpdy(input.position.z)));").unwrap();
+                values.push("clamp(z,0.0,1.0)");
+            }
+        }
+        writeln!(s, "return FragmentOutput({});}}", values.join(",")).unwrap();
+    } else if primary {
         s.push_str("return color;}\n");
+    } else {
+        // Keep a fragment stage (and its discard/depth/stencil behavior).
+        s.push_str("}\n");
     }
     Ok(s)
 }

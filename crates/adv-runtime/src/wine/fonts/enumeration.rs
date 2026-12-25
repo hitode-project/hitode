@@ -203,8 +203,8 @@ pub(super) fn start_w(
     };
     start(env, dc, face, callback, param, mode, true)
 }
-/// The language whose localized family names enumeration lists for `locale`.
-fn language(locale: u32) -> &'static str {
+/// The language whose localized family names GDI reports for `locale`.
+pub(super) fn language(locale: u32) -> &'static str {
     match locale {
         0x804 => "zh-Hans",
         0x404 => "zh-Hant",
@@ -244,9 +244,7 @@ pub(super) fn start(
         set_last_error(env, 87);
         return Outcome::Return(0);
     }
-    let language = language(env.ext.get::<Fonts>().locale);
-    let text = &mut env.ext.get_mut::<Fonts>().text;
-    text.set_language(language);
+    let text = &env.ext.get::<Fonts>().text;
     let api = match (mode, wide) {
         (FontEnumeration::Families, false) => "gdi32.dll!EnumFontFamiliesA",
         (FontEnumeration::Families, true) => "gdi32.dll!EnumFontFamiliesW",
@@ -555,9 +553,7 @@ pub(super) fn driver(env: &mut Env<'_>, _dc: u32, a: &[u32]) -> Outcome {
             .collect::<Vec<_>>(),
     );
     let mode = FontEnumeration::FamiliesEx(decode_encoding(raw[23]));
-    let language = language(env.ext.get::<Fonts>().locale);
-    let text = &mut env.ext.get_mut::<Fonts>().text;
-    text.set_language(language);
+    let text = &env.ext.get::<Fonts>().text;
     let Ok(fonts) = text.enumeration_snapshot((!face.is_empty()).then_some(face.as_str()), mode)
     else {
         return Outcome::Return(0);

@@ -3,7 +3,7 @@ use super::*;
 use adv_device::surface::{Rect, Region};
 use key::hash;
 use smallvec::SmallVec;
-use std::{hash::Hash, marker::PhantomData, sync::OnceLock};
+use std::{marker::PhantomData, sync::OnceLock};
 
 pub(crate) struct Op<'a, P> {
     pub payload: P,
@@ -80,7 +80,7 @@ pub(crate) struct Cursor {
 }
 
 pub(crate) struct Plan<P> {
-    selected: Option<HashMap<usize, Vec<ResourceKey>>>,
+    selected: Option<damage::Selection>,
     clipped: bool,
     pub promotions: [u64; 2],
     pub dead_passes: u64,
@@ -266,13 +266,20 @@ impl<P> Recording<P> {
                     .map(|(key, _)| self.contents.get(key).copied())
                     .collect()
             });
-        let read_versions: SmallVec<[Option<u128>; 2]> = if shared.is_none() {
+        let set = if shared.is_none() {
+            self.damage.read_set(p, &self.contents)
+        } else {
+            None
+        };
+        let read_versions: damage::Inputs<_> = if let Some(set) = &set {
+            set.versions.clone()
+        } else if shared.is_none() {
             p.reads
                 .iter()
                 .map(|key| self.contents.get(key).copied())
                 .collect()
         } else {
-            SmallVec::new()
+            damage::Inputs::Empty
         };
         // An earlier occurrence's core holds while this one reads the same versions.
         let core = if shared.is_some() {
@@ -280,7 +287,7 @@ impl<P> Recording<P> {
         } else {
             op.reuse
                 .and_then(|r| r.core.or(retained.map(|saved| &saved.core)))
-                .filter(|core| core.reads == read_versions)
+                .filter(|core| *core.pass.read_versions == *read_versions)
         };
         let mut key_hashes = 0;
         let mut keys = None;
@@ -298,19 +305,21 @@ impl<P> Recording<P> {
             (core.command, core.attachment, None)
         } else {
             key_hashes += 1;
-            let mut command = key::SmallXxh3::new();
-            p.key.hash(&mut command);
-            p.reads.len().hash(&mut command);
-            for (&key, &version) in p.reads.iter().zip(&read_versions) {
-                (key, version.unwrap_or(0)).hash(&mut command);
-            }
-            let command = command.digest128();
+            let command = if p.reads.len() < 2 {
+                hash((p.key, p.reads, &*read_versions))
+            } else {
+                let digest = set
+                    .as_ref()
+                    .map_or_else(|| hash((p.reads, &*read_versions)), |set| set.digest);
+                hash((p.key, digest))
+            };
             let attachment = p.attachment_command(command, &read_versions);
             let damage = self.damage.record(
                 p,
                 [command, attachment],
                 &self.contents,
                 &read_versions,
+                set.as_deref(),
                 destinations.is_some(),
             );
             let damage = damage.map(|(damage, occurrence)| {
@@ -364,10 +373,13 @@ impl<P> Recording<P> {
                 });
             }
         } else {
-            let reads = destinations.is_some().then(|| read_versions.clone());
+            let reads = match set {
+                Some(set) => damage::Inputs::Many(set.keys.clone()),
+                None => p.reads.iter().copied().collect(),
+            };
             let pass = self.passes.record(
                 p.kind,
-                SmallVec::from_slice(p.reads),
+                reads,
                 read_versions,
                 SmallVec::from_slice(p.writes),
                 p.bounds,
@@ -380,7 +392,6 @@ impl<P> Recording<P> {
                         attachment,
                         damage: damage.unwrap(),
                         pass: pass.unwrap(),
-                        reads: reads.unwrap(),
                     }),
                     keys: keys.unwrap(),
                     destinations,
@@ -450,7 +461,9 @@ impl<P> Recording<P> {
                     }));
                 }
             }
-            Reason::Readback(target) => plan.selected = Some(self.damage.closure(target)),
+            Reason::Readback(target) => {
+                plan.selected = Some(self.damage.closure(target, &self.nodes))
+            }
             Reason::Map | Reason::Barrier | Reason::Release => self.invalidate_damage(),
             Reason::Query | Reason::Wait | Reason::CommandLimit => (),
         }

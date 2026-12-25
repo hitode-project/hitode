@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::translate::front::{
-    summary::Summary,
+    summary::{MemoryUse, RegisterUse, Summary},
     tags::{OpAccess, Register},
 };
 
@@ -48,42 +48,62 @@ pub(super) struct Access {
     pub write: bool,
 }
 
-/// Memory uses of each decoded instruction, or unknown when unavailable.
-pub(super) fn accesses(unit: &Unit, facts: &dyn Facts) -> Vec<Option<Vec<Access>>> {
-    unit.trace
-        .insts
-        .iter()
-        .enumerate()
+/// What an instruction accesses in memory, or a register it may write, by the
+/// number and width of `Part::Reg`.
+#[derive(Clone, Copy)]
+pub(super) enum Use {
+    Memory(Access),
+    Written(u8, u8),
+}
+
+impl Use {
+    pub fn memory(&self) -> Option<Access> {
+        match *self {
+            Use::Memory(access) => Some(access),
+            Use::Written(..) => None,
+        }
+    }
+}
+
+/// The uses of each decoded instruction, or nothing where they are unknown.
+pub(super) fn uses(unit: &Unit, facts: &dyn Facts) -> Vec<Option<Vec<Use>>> {
+    use OpAccess::*;
+    let writes = |access| matches!(access, Write | CondWrite | ReadWrite | ReadCondWrite);
+    let memory = |used: &MemoryUse| {
+        let reg = |r: Register| r.is_gpr().then(|| r.full_register32().number() as u8);
+        let read = matches!(used.access, Read | CondRead | ReadWrite | ReadCondWrite);
+        let write = writes(used.access);
+        (read || write).then(|| {
+            Use::Memory(Access {
+                mem: Mem {
+                    base: reg(used.base),
+                    index: reg(used.index),
+                    scale: used.scale,
+                    disp: used.displacement,
+                    address_bits: used.address_bits,
+                    fs: used.segment == Register::FS,
+                },
+                width: used.width as u8,
+                read,
+                write,
+            })
+        })
+    };
+    let written = |used: &RegisterUse| {
+        let r = used.register;
+        (r.is_gpr() && writes(used.access)).then(|| Use::Written(r.number() as u8, r.size() as u8))
+    };
+    let insts = unit.trace.insts.iter().enumerate();
+    insts
         .map(|(i, inst)| {
             if inst.op == decode::Op::Nop {
                 return Some(Vec::new());
             }
             let ins = instruction(unit, facts, i)?;
+            let memory = ins.memory.iter().filter_map(memory);
             Some(
-                ins.memory
-                    .iter()
-                    .filter_map(|used| {
-                        use OpAccess::*;
-                        let read =
-                            matches!(used.access, Read | CondRead | ReadWrite | ReadCondWrite);
-                        let write =
-                            matches!(used.access, Write | CondWrite | ReadWrite | ReadCondWrite);
-                        let reg =
-                            |r: Register| r.is_gpr().then(|| r.full_register32().number() as u8);
-                        (read || write).then(|| Access {
-                            mem: Mem {
-                                base: reg(used.base),
-                                index: reg(used.index),
-                                scale: used.scale,
-                                disp: used.displacement,
-                                address_bits: used.address_bits,
-                                fs: used.segment == Register::FS,
-                            },
-                            width: used.width as u8,
-                            read,
-                            write,
-                        })
-                    })
+                memory
+                    .chain(ins.registers.iter().filter_map(written))
                     .collect(),
             )
         })

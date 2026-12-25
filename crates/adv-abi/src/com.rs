@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use adv_machine::{Env, Identity, Namespace, Objects};
 
 mod guest;
-pub use guest::GuestReferences;
+use guest::GuestCounter;
+pub use guest::{BindingReferences, GuestReferences};
 
 /// Bytes in the guest GUID's little-endian in-memory layout.
 pub type Iid = [u8; 16];
@@ -55,7 +56,7 @@ pub struct ComObject<T: Any> {
     internal: u32,
     /// Once queried, the observable interface set must remain static.
     sealed: bool,
-    guest: Option<GuestReferences>,
+    guest: Option<GuestCounter>,
     /// Separately counted interface pointers. Every other alias shares the
     /// object's count.
     separate: BTreeMap<u32, Count>,
@@ -75,9 +76,16 @@ impl Count {
 }
 
 impl<T: Any> ComObject<T> {
+    fn internal_count(&self) -> u32 {
+        match &self.guest {
+            Some(GuestCounter::Shared(counts)) => counts.internal.get(),
+            _ => self.internal,
+        }
+    }
     fn counters(&self) -> impl Iterator<Item = &GuestReferences> {
         self.guest
-            .iter()
+            .as_deref()
+            .into_iter()
             .chain(self.separate.values().filter_map(|c| c.guest.as_ref()))
     }
     fn at_limit(&self) -> bool {
@@ -300,7 +308,7 @@ impl Com {
         objects: &Objects,
         id: ComIdentity<T>,
     ) -> Option<u32> {
-        Some(self.object(objects, id)?.internal)
+        Some(self.object(objects, id)?.internal_count())
     }
 
     pub fn references<T: Any>(&self, objects: &Objects, id: ComIdentity<T>) -> Option<u32> {
@@ -342,13 +350,16 @@ impl Com {
     /// the guest. A zero-public-reference object can remain bound and later be
     /// returned by a getter. Frontends manage parent ownership on that 0/1 edge.
     pub fn retain_internal<T: Any>(&self, objects: &mut Objects, id: ComIdentity<T>) -> bool {
-        let Some(internal) = self
-            .object(objects, id)
-            .and_then(|o| o.internal.checked_add(1))
-        else {
+        let Some(object) = self.object(objects, id) else {
             return false;
         };
-        if self.object(objects, id).is_some_and(ComObject::at_limit) {
+        if let Some(GuestCounter::Shared(counts)) = &object.guest {
+            return counts.retain();
+        }
+        let Some(internal) = object.internal.checked_add(1) else {
+            return false;
+        };
+        if object.at_limit() {
             return false;
         }
         if !objects.retain(id) {
@@ -366,7 +377,16 @@ impl Com {
         objects: &mut Objects,
         id: ComIdentity<T>,
     ) -> Option<Option<Destroyed<T>>> {
-        let internal = self.object(objects, id)?.internal.checked_sub(1)?;
+        let object = self.object(objects, id)?;
+        if let Some(GuestCounter::Shared(counts)) = &object.guest {
+            counts.internal.get().checked_sub(1)?;
+            if counts.is_final() {
+                return Some(Some(self.destroy(objects, id)?));
+            }
+            counts.release();
+            return Some(None);
+        }
+        let internal = object.internal.checked_sub(1)?;
         let references = self.references(objects, id)?;
         if internal == 0 && references == 0 {
             if self.object(objects, id)?.guest.is_some() {
@@ -497,7 +517,7 @@ impl Com {
         references: u32,
         guest: bool,
     ) -> Option<Released<T>> {
-        if remaining != 0 || self.object(objects, id)?.internal != 0 {
+        if remaining != 0 || self.object(objects, id)?.internal_count() != 0 {
             if !guest {
                 objects.release(id)?;
             }

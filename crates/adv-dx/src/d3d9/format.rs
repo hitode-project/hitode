@@ -42,7 +42,7 @@ fn layout(format: u32) -> Option<Layout> {
     })
 }
 
-fn texel(format: u32) -> Option<TexelFormat> {
+pub(super) fn texel(format: u32) -> Option<TexelFormat> {
     match layout(format)? {
         Layout::Texel(t) => Some(t),
         _ => None,
@@ -139,6 +139,25 @@ pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
     })
 }
 impl Storage {
+    /// Each generated mip is a color attachment sampled by the next level.
+    pub(super) fn generates_mips(&self) -> bool {
+        matches!(self.usage, Usage::Sampled)
+            && matches!(self.texel, TexelFormat::Bgra8 | TexelFormat::Bgrx8)
+    }
+    pub(super) fn allocate_texture(
+        self,
+        gpu: &Gpu,
+        desc: adv_abi::types::D3DSURFACE_DESC,
+        levels: u32,
+    ) -> Result<Target, Error> {
+        if desc.Usage & super::resources::AUTOGEN != 0 && levels > 1 {
+            return gpu
+                .color_target_levels(desc.Width, desc.Height, levels, self.texel)
+                .map(|target| target.with_alpha_mode(self.alpha));
+        }
+        self.allocate(gpu, desc.Width, desc.Height, levels)
+    }
+
     pub(super) fn allocate(
         self,
         gpu: &Gpu,
@@ -497,8 +516,8 @@ fn pack565(pixel: [u8; 4]) -> [u8; 2] {
 }
 
 /// Clear and ColorFill discard the same low bits before the GPU encodes UNORM.
-pub(super) fn clear_color(image: &Image, color: u32) -> [f64; 4] {
-    if image.texel_format() == TexelFormat::B5g6r5 {
+pub(super) fn clear_color(target: &Target, color: u32) -> [f64; 4] {
+    if target.extra_colors().is_empty() && target.image.texel_format() == TexelFormat::B5g6r5 {
         let [r, g, b] = rgb565(color.to_le_bytes()).map(f64::from);
         [r / 31., g / 63., b / 31., 1.]
     } else {

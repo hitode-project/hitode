@@ -122,6 +122,8 @@ fn step(
                 IntUnary::Low32 | IntUnary::Widen => narrow(x),
                 IntUnary::High32 => narrow(x >> 32),
                 IntUnary::ByteSwap => u128::from((x as u32).swap_bytes()),
+                IntUnary::ReverseBits => u128::from((x as u32).reverse_bits()),
+                IntUnary::LeadingZeros => u128::from((x as u32).leading_zeros()),
                 IntUnary::SignWiden => u128::from(x as u32 as i32 as i64 as u64),
             }
         }
@@ -166,6 +168,7 @@ fn step(
         )?),
         Op::Test { flags, cond } => u128::from(integer::condition_true(cond, get(flags) as u32)),
         Op::Select { cond, a, b } => get(if get(cond) != 0 { a } else { b }),
+        Op::Fused(_) => unreachable!("selection follows evaluation"),
         Op::Bits { to, value } => {
             let bits = get(value);
             match to {
@@ -1090,6 +1093,19 @@ fn step(
         }
         // The host address of guest memory is the guest address itself.
         Op::Host(addr) => get(addr) & 0xffff_ffff,
+        Op::Private { addr, width, .. } => {
+            let (addr, width) = (get(addr) as u32, u32::from(width));
+            if addr % width != 0 || memory.shared_range(addr, width as usize) {
+                return None;
+            }
+            0
+        }
+        Op::Expect { value, bits, .. } => {
+            if get(value) as u32 != bits {
+                return None;
+            }
+            0
+        }
         Op::Aligned { addr, .. } => {
             if get(addr) & 15 != 0 {
                 return None;
@@ -1338,6 +1354,11 @@ pub(super) fn flags(kind: FlagKind, width: u8, a: u128, b: u128, prior: u32) -> 
             }
         }
         FlagKind::CarryBit => out = out & !CF | (x & 1),
+        FlagKind::Zero => out = out & !ZF | if x == 0 { ZF } else { 0 },
+        FlagKind::DoubleShift => {
+            integer::szp(&mut out, x, 4);
+            out = out & !CF | (y >> width) & 1;
+        }
         FlagKind::MulUnsigned => {
             out = out & !(CF | OF) | if x != 0 { CF | OF } else { 0 };
         }

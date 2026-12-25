@@ -8,11 +8,13 @@
 //! replace part of the range and hand it back as inaccessible when dropped.
 //!
 //! A compact window (IOS-MEM-1) gives the guest only the low 2 GiB, the
-//! user space of 32-bit Windows, and holds the always-accessible alias of
-//! that memory in its upper half. Both views then fit one 4 GiB reservation,
-//! which an iOS app without extended virtual addressing can make. Such an
-//! app has room for one, so the processes of a family share it and each
-//! maps its memory there while it runs (IOS-MEM-2). An app reserves it
+//! user space of 32-bit Windows. Its upper half stays inaccessible, so an
+//! access past the guest's space faults, and the alias of the guest's memory
+//! lies elsewhere. An iOS app without extended virtual addressing has no room
+//! for that: its window is tight and holds the alias in its upper half, open
+//! only where the guest has committed pages. Such an app has room for one
+//! window, so the processes of a family share it and each maps its memory
+//! there while it runs (IOS-MEM-2). An app reserves it
 //! before anything else can take that range and keeps it (IOS-MEM-3).
 
 use std::cell::RefCell;
@@ -34,6 +36,8 @@ pub struct GuestWindow {
     /// Host address of guest address 0, 4 GiB aligned.
     base: usize,
     compact: bool,
+    /// Host address of the alias of guest address 0 in a compact window.
+    alias: usize,
     /// The memory whose views a compact window holds; 0 when none does.
     tenant: AtomicUsize,
     /// Kept for the next family when the last memory drops (IOS-MEM-3).
@@ -98,7 +102,7 @@ impl std::fmt::Display for AddressSpace {
 }
 
 fn missed(from: usize) -> String {
-    format!("no 4 GiB-aligned guest window fits the address space above {from:#x}")
+    format!("no 4 GiB-aligned guest window fits the address space starting at {from:#x}")
 }
 
 // SAFETY: the window only owns an address range; the views placed in it
@@ -113,13 +117,56 @@ impl GuestWindow {
     }
 
     /// Whether windows are compact: always on iOS, elsewhere with
-    /// `ADV_A64_COMPACT_WINDOW=1` to run the same layout.
+    /// `ADV_A64_COMPACT_WINDOW=1` to run the same layout, or `=tight` to run
+    /// the one that holds its alias.
     pub fn compact() -> bool {
         static COMPACT: OnceLock<bool> = OnceLock::new();
         *COMPACT.get_or_init(|| {
             cfg!(target_os = "ios")
+                || Self::forced_tight()
                 || std::env::var_os("ADV_A64_COMPACT_WINDOW").is_some_and(|value| value == "1")
         })
+    }
+
+    fn forced_tight() -> bool {
+        std::env::var_os("ADV_A64_COMPACT_WINDOW").is_some_and(|value| value == "tight")
+    }
+
+    /// Whether the app may map far more than a window, so that 2 GiB for
+    /// the alias take nothing it needs.
+    fn roomy(base: usize) -> bool {
+        #[cfg(target_vendor = "apple")]
+        {
+            darwin::max_address() >= (base + 4 * SPAN) as u64
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = base;
+            true
+        }
+    }
+
+    /// Moves the alias out of the upper half if the address space has room.
+    fn part(mut self) -> Self {
+        if !Self::forced_tight() && Self::roomy(self.base) {
+            // SAFETY: a fresh inaccessible reservation at an OS-chosen address.
+            let raw = unsafe { reserve(std::ptr::null_mut(), HALF, 0) };
+            if raw != libc::MAP_FAILED {
+                self.alias = raw as usize;
+            }
+        }
+        self
+    }
+
+    /// Whether the window is compact and holds its own alias.
+    pub fn tight(&self) -> bool {
+        self.compact && self.alias == self.base + HALF
+    }
+
+    /// A compact window that holds its alias, as in a small address space.
+    #[doc(hidden)]
+    pub fn new_tight() -> Result<Self, String> {
+        Self::search().map_err(missed)
     }
 
     /// A window for one more memory. Compact windows are shared by the
@@ -151,7 +198,7 @@ impl GuestWindow {
     pub fn preserve() -> Result<(), String> {
         let mut slot = PRESERVED.lock().unwrap_or_else(PoisonError::into_inner);
         if slot.is_none() {
-            let found = Self::search();
+            let found = Self::search().map(Self::part);
             #[cfg(target_vendor = "apple")]
             let _ = LAUNCH.set(AddressSpace::observe(&found));
             let mut window = found.map_err(missed)?;
@@ -196,7 +243,12 @@ impl GuestWindow {
     pub(crate) unsafe fn claim(&self, tenant: usize) {
         if self.compact && self.tenant.swap(tenant, Ordering::Relaxed) != tenant {
             // SAFETY: forwarded; the range is the window's own.
-            unsafe { vacate(self.base as *mut u8, SPAN) };
+            unsafe {
+                vacate(self.base as *mut u8, SPAN);
+                if !self.tight() {
+                    vacate(self.alias as *mut u8, HALF);
+                }
+            };
         }
     }
 
@@ -207,7 +259,7 @@ impl GuestWindow {
 
     pub fn with_layout(compact: bool) -> Result<Self, String> {
         if compact {
-            return Self::search().map_err(missed);
+            return Self::search().map(Self::part).map_err(missed);
         }
         // Over-reserve by one span so an aligned window fits, then trim.
         let over = LEN + SPAN;
@@ -236,16 +288,17 @@ impl GuestWindow {
             len: LEN,
             base: start + GUARD,
             compact: false,
+            alias: 0,
             tenant: AtomicUsize::new(0),
             preserved: false,
         })
     }
 
-    /// Tries aligned bases upward from where the kernel places a window
+    /// Tries aligned bases from where the kernel places a window
     /// itself, never reserving more than one window: an iOS app's whole
     /// address space may hold little more. Darwin ignores hints outside
     /// the range it allocates from, so the search starts inside it.
-    /// Failing, it returns where the lowest candidate's guard starts.
+    /// Failing, it returns where the first candidate's guard starts.
     fn search() -> Result<Self, usize> {
         // SAFETY: a fresh inaccessible reservation at an OS-chosen address.
         let raw = unsafe { reserve(std::ptr::null_mut(), LEN, 0) };
@@ -253,7 +306,14 @@ impl GuestWindow {
             return Err(SPAN - GUARD);
         }
         release(raw, LEN);
-        let first = (raw as usize).next_multiple_of(SPAN);
+        // Linux normally maps top-down. Rounding the hint up can put every
+        // candidate beyond the highest gap, especially on 39-bit Android.
+        let descending = cfg!(any(target_os = "android", target_os = "linux"));
+        let first = if descending {
+            ((raw as usize + GUARD) / SPAN).max(1) * SPAN
+        } else {
+            (raw as usize).next_multiple_of(SPAN)
+        };
         let mut base = first;
         for _ in 0..64 {
             let low = base - GUARD;
@@ -263,6 +323,13 @@ impl GuestWindow {
                 return Ok(Self::found(low, LEN, base));
             }
             release(raw, LEN);
+            if descending {
+                if base == SPAN {
+                    break;
+                }
+                base -= SPAN;
+                continue;
+            }
             // The kernel searches upward from a taken hint, so nothing fits
             // between the hint and the range it chose instead.
             let next = if raw == libc::MAP_FAILED {
@@ -292,6 +359,7 @@ impl GuestWindow {
             len,
             base,
             compact: true,
+            alias: base + HALF,
             tenant: AtomicUsize::new(0),
             preserved: false,
         }
@@ -316,7 +384,7 @@ impl GuestWindow {
     /// `place(offset, len)`; other windows leave the alias to the OS.
     pub(super) fn alias_place(&self, offset: usize) -> Option<NonNull<u8>> {
         self.compact
-            .then(|| NonNull::new((self.base() + HALF + offset) as *mut u8).unwrap())
+            .then(|| NonNull::new((self.alias + offset) as *mut u8).unwrap())
     }
 }
 
@@ -334,7 +402,12 @@ impl Drop for GuestWindow {
         }
         // SAFETY: the window owns exactly this range; placed reservations
         // have already been handed back.
-        unsafe { libc::munmap(self.start.as_ptr().cast(), self.len) };
+        unsafe {
+            libc::munmap(self.start.as_ptr().cast(), self.len);
+            if self.compact && !self.tight() {
+                libc::munmap(self.alias as *mut _, HALF);
+            }
+        };
     }
 }
 
@@ -567,7 +640,7 @@ mod tests {
 
     #[test]
     fn the_window_is_aligned_and_placements_stay_inside_it() {
-        let window = GuestWindow::new().unwrap();
+        let window = GuestWindow::with_layout(false).unwrap();
         assert_eq!(window.base() % SPAN, 0);
         assert!(window.place(SPAN - 4096, 4096).is_ok());
         assert!(window.place(SPAN - 4096, 8192).is_err());
@@ -596,29 +669,55 @@ mod tests {
 
     // spec: IOS-MEM-1
     #[test]
-    fn a_compact_window_holds_the_alias_in_its_upper_half() {
-        let window = GuestWindow::with_layout(true).unwrap();
-        assert_eq!(window.base() % SPAN, 0);
-        assert!(window.place(HALF - 4096, 4096).is_ok());
-        assert!(window.place(HALF - 4096, 8192).is_err());
+    fn a_compact_window_keeps_the_alias_apart_or_in_its_upper_half() {
         let page = crate::virtual_memory::os::page_size().unwrap();
-        let reservation = Reservation::new_direct_in(&window, 2 * page, 2 * page).unwrap();
-        let alias = reservation.alias().unwrap();
-        assert_eq!(alias.as_ptr() as usize, window.base() + HALF + 2 * page);
-        reservation
-            .commit_direct(0, 2 * page, GuestPageProtection::READ)
-            .unwrap();
-        // SAFETY: both views map the committed bytes.
-        unsafe {
-            alias.as_ptr().add(page + 8).write(0x5a);
-            assert_eq!(*reservation.ptr.as_ptr().add(page + 8), 0x5a);
+        for window in [
+            GuestWindow::with_layout(true).unwrap(),
+            GuestWindow::new_tight().unwrap(),
+        ] {
+            assert_eq!(window.base() % SPAN, 0);
+            assert!(window.place(HALF - 4096, 4096).is_ok());
+            assert!(window.place(HALF - 4096, 8192).is_err());
+            let reservation = Reservation::new_direct_in(&window, 2 * page, 2 * page).unwrap();
+            let alias = reservation.alias().unwrap();
+            let address = alias.as_ptr() as usize;
+            let upper = window.base() + HALF..window.base() + SPAN;
+            assert_eq!(upper.contains(&address), window.tight());
+            assert_eq!(address, window.alias + 2 * page);
+            let commit = |protection| reservation.commit_direct(page, page, protection);
+            commit(GuestPageProtection::READ).unwrap();
+            // SAFETY: both views map the committed bytes.
+            unsafe {
+                alias.as_ptr().add(page + 8).write(0x5a);
+                assert_eq!(*reservation.ptr.as_ptr().add(page + 8), 0x5a);
+            }
+            // A tight window opens its alias only where pages are committed.
+            assert_eq!(readable(address), !window.tight());
+            assert!(readable(address + page));
+            reservation.decommit_direct(page, page).unwrap();
+            assert_eq!(readable(address + page), !window.tight());
+            commit(GuestPageProtection::NONE).unwrap();
+            // SAFETY: the alias maps the committed page.
+            assert_eq!(unsafe { *alias.as_ptr().add(page + 8) }, 0);
+            drop(reservation);
+            // Both ranges are inaccessible reservation again, owned by the window.
+            assert!(!unmapped(address, page));
+            let again = Reservation::new_direct_in(&window, 2 * page, page).unwrap();
+            assert_eq!(again.alias().unwrap().as_ptr() as usize, address);
         }
-        drop(reservation);
-        // Both halves are inaccessible reservation again, owned by the window.
-        let address = window.base() + HALF + 2 * page;
-        assert!(!unmapped(address, page));
-        let again = Reservation::new_direct_in(&window, 2 * page, page).unwrap();
-        assert_eq!(again.alias().unwrap().as_ptr() as usize, address);
+    }
+
+    /// Whether the kernel can read the byte at `address`.
+    fn readable(address: usize) -> bool {
+        let mut ends = [0; 2];
+        // SAFETY: a pipe of our own; `write` reports an unreadable buffer.
+        unsafe {
+            assert_eq!(libc::pipe(ends.as_mut_ptr()), 0);
+            let written = libc::write(ends[1], address as *const _, 1);
+            libc::close(ends[0]);
+            libc::close(ends[1]);
+            written == 1
+        }
     }
 
     // spec: IOS-MEM-3

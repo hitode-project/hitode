@@ -12,6 +12,7 @@ const EXPORTS: &[&str] = &[
     "hitode_server_user",
     "hitode_server_close_handle",
     "hitode_server_file_position",
+    "hitode_server_duplicate_file",
     "hitode_server_sync_fd",
     "hitode_server_file_kind",
     "server_dir",

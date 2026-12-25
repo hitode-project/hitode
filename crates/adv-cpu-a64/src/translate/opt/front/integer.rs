@@ -3,15 +3,21 @@ use super::{
     Src, Type, Value, decode,
 };
 use crate::translate::front::decode::{Alu, Narrow8or16, ShiftKind};
-use crate::translate::front::forms::Integer;
+use crate::translate::front::forms::{Count, Integer, Parts};
 use crate::translate::front::tags::Mnemonic;
 
 impl Front<'_> {
     pub(super) fn instruction(&mut self) -> Result<(), Reject> {
         use decode::Op as D;
         let inst = self.unit.trace.insts[self.index];
-        if inst.call.is_some() || inst.locked.is_some() {
+        let locked = inst.locked.is_some();
+        if inst.call.is_some() || locked && self.checked.is_none() {
             return Err(Reject::Helper(self.index));
+        }
+        if let (Some(src), D::Call(bits) | D::Jmp(bits)) = (inst.expects, inst.op) {
+            let value = self.src(src)?;
+            let pc = inst.pc;
+            self.func.push(self.block, Op::Expect { value, bits, pc });
         }
         let eax_before = self.state.regs[0];
         let is_fnstsw_ax = matches!(
@@ -19,6 +25,10 @@ impl Front<'_> {
             D::X87(x) if x.fast == adv_cpu_core::floating::fast::Fast::StoreStatus && x.mem.is_none()
         );
         let result = self.instruction_body(inst);
+        if locked && let Some((width, addr, _)) = self.pending_store {
+            let pc = inst.pc;
+            self.func.push(self.block, Op::Private { addr, width, pc });
+        }
         if result.is_ok() && !is_fnstsw_ax && self.state.regs[0] != eax_before {
             self.state.ax_x87_cmp = None;
         }
@@ -99,16 +109,130 @@ impl Front<'_> {
                 self.cmov(cc, Part::Reg(dst), part(src), 4)?;
             }
             D::Setcc(cc, dst) => self.setcc(cc, Part::Reg(dst))?,
-            D::Parts(p) if matches!(p.kind, Mnemonic::Adc | Mnemonic::Sbb) => self.binary(
-                if p.kind == Mnemonic::Adc {
-                    M::Adc
+            D::Parts(p) => self.parts(p)?,
+            D::Integer(Integer::Xchg(dst, src)) => {
+                self.exchange(part(dst), Part::Reg(src), 4)?;
+            }
+            D::Integer(Integer::Exchange(M::Xchg, dst, src, width)) => {
+                self.exchange(dst, Part::Reg(src), width)?;
+            }
+            D::Integer(Integer::Cbw) => {
+                let value = self.extend(Part::Reg(0), 1, true)?;
+                self.put_part(Part::Reg(0), 2, value)?;
+            }
+            D::Integer(Integer::Cwd) => {
+                let value = self.extend(Part::Reg(0), 2, true)?;
+                let count = self.imm(31);
+                let value = self.int(IntOp::Sar, value, count);
+                self.put_part(Part::Reg(2), 2, value)?;
+            }
+            D::Integer(Integer::NarrowNeg(dst, width)) => {
+                self.unary(M::Neg, Part::Reg(dst), width)?;
+            }
+            D::Integer(Integer::MemoryNeg(dst, width)) => self.unary(M::Neg, dst, width)?,
+            D::Integer(Integer::Complement(dst, width)) => self.unary(M::Not, dst, width)?,
+            D::Integer(Integer::ClearWord(dst)) => {
+                let zero = self.imm(0);
+                self.put_part(Part::Reg(dst), 2, zero)?;
+            }
+            D::Integer(Integer::Exchange(kind, dst, src, width)) => {
+                self.exchange_add(kind, dst, src, width)?;
+            }
+            D::Integer(Integer::Xadd(dst, src)) => {
+                self.exchange_add(M::Xadd, part(dst), src, 4)?;
+            }
+            D::Integer(Integer::Scan(reverse, dst, src, width)) => {
+                let value = self.part(part(src), width)?;
+                let old = self.part(Part::Reg(dst), width)?;
+                let zeros =
+                    |f: &mut Self, value| f.value(Op::IntUnary(IntUnary::LeadingZeros, value));
+                let index = if reverse {
+                    let last = self.imm(31);
+                    let zeros = zeros(self, value);
+                    self.int(IntOp::Xor, zeros, last)
                 } else {
-                    M::Sbb
-                },
-                p.dst,
-                p.source.unwrap().0,
-                p.width,
-            )?,
+                    let value = self.value(Op::IntUnary(IntUnary::ReverseBits, value));
+                    zeros(self, value)
+                };
+                self.flags(FlagKind::Zero, 4, value, value);
+                let cond = self.test(ConditionCode::e);
+                let (a, b) = (old, index);
+                let value = self.value(Op::Select { cond, a, b });
+                self.put_part(Part::Reg(dst), width, value)?;
+            }
+            // An index in a register reaches past an operand in memory.
+            D::Integer(Integer::Bit(kind, dst, index, width))
+                if matches!((dst, index), (Part::Reg(_), _) | (_, Part::Imm(_))) =>
+            {
+                let value = self.part(dst, width)?;
+                let index = self.part(index, width)?;
+                let mask = self.imm(u32::from(width) * 8 - 1);
+                let index = self.int(IntOp::And, index, mask);
+                let bit = self.int(IntOp::Shr, value, index);
+                self.flags(FlagKind::CarryBit, 4, bit, bit);
+                if kind != M::Bt {
+                    let one = self.imm(1);
+                    let bit = self.int(IntOp::Shl, one, index);
+                    let result = match kind {
+                        M::Bts => self.int(IntOp::Or, value, bit),
+                        M::Btc => self.int(IntOp::Xor, value, bit),
+                        _ => {
+                            let rest = self.value(Op::IntUnary(IntUnary::Not, bit));
+                            self.int(IntOp::And, value, rest)
+                        }
+                    };
+                    self.put_part(dst, width, result)?;
+                }
+            }
+            D::Integer(Integer::CarryFlag(kind)) => {
+                let carry = match kind {
+                    M::Clc => self.imm(0),
+                    M::Stc => self.imm(1),
+                    _ => self.test(ConditionCode::ae),
+                };
+                self.flags(FlagKind::CarryBit, 4, carry, carry);
+            }
+            D::Integer(Integer::Through(left, dst, count)) => {
+                self.rotate_through(left, Part::Reg(dst), count)?;
+            }
+            D::Integer(Integer::Lea16(dst, mem)) if !mem.fs => {
+                let value = self.address(mem)?;
+                self.put_part(Part::Reg(dst), 2, value)?;
+            }
+            D::Integer(Integer::Touch(mem)) => {
+                self.read(mem, 1, Type::I32)?;
+            }
+            D::Integer(Integer::Quotient(src, signed, width, _)) => {
+                self.narrow_quotient(src, signed, width)?;
+            }
+            // Two or three operands.
+            D::Integer(Integer::Product(dst, Some((src, by)), _, width @ 1..=2)) => {
+                let a = self.extend(src, width, true)?;
+                let b = match by {
+                    Some(by) => self.imm(adv_cpu_core::integer::signed(by, width) as u32),
+                    None => self.extend(dst, width, true)?,
+                };
+                let product = self.int(IntOp::Mul, a, b);
+                self.flags(FlagKind::MulSigned, width, a, b);
+                self.put_part(dst, width, product)?;
+            }
+            // AL into AX.
+            D::Integer(Integer::Product(src, None, signed, width @ 1..=2)) => {
+                let a = self.extend(Part::Reg(0), width, signed)?;
+                let b = self.extend(src, width, signed)?;
+                let product = self.int(IntOp::Mul, a, b);
+                let count = self.imm(u32::from(width) * 8);
+                let high = self.int(IntOp::Shr, product, count);
+                if signed {
+                    self.flags(FlagKind::MulSigned, width, a, b);
+                } else {
+                    self.flags(FlagKind::MulUnsigned, 4, high, high);
+                }
+                self.put_part(Part::Reg(0), 2, product)?;
+                if width == 2 {
+                    self.put_part(Part::Reg(2), 2, high)?;
+                }
+            }
             D::Integer(Integer::Cmov(cc, dst, src, width)) => self.cmov(cc, dst, src, width)?,
             D::Integer(Integer::Set(cc, dst)) => self.setcc(cc, dst)?,
             D::Integer(Integer::Extend(dst, src, width, dst_width, signed)) => {
@@ -166,26 +290,18 @@ impl Front<'_> {
                 self.push(ret)?;
             }
             D::Ret(release) if matches!(inst.mode, Mode::Inline(_)) => {
-                let mem = Mem {
-                    base: Some(ESP),
-                    index: None,
-                    scale: 1,
-                    address_bits: 32,
-                    disp: 0,
-                    fs: false,
-                };
-                let Mode::Inline(expected) = inst.mode else {
-                    unreachable!()
-                };
-                if self
+                let known = self
                     .scope_access
-                    .is_none_or(|access| access[self.index].is_none())
-                    && self.models[self.index].load(mem, 4, &self.offsets[self.index])
-                        != Some(u64::from(expected))
-                {
+                    .is_some_and(|access| access[self.index].is_some())
+                    || self.models[self.index].returns(inst.mode, &self.offsets[self.index]);
+                if !known && self.checked.is_none() {
                     return Err(Reject::Dynamic(self.index));
                 }
-                self.pop()?;
+                let value = self.pop()?;
+                if let (false, Mode::Inline(bits)) = (known, inst.mode) {
+                    let pc = inst.pc;
+                    self.func.push(self.block, Op::Expect { value, bits, pc });
+                }
                 if release != 0 {
                     let release = self.imm(u32::from(release));
                     self.state.regs[ESP as usize] =
@@ -424,6 +540,204 @@ impl Front<'_> {
             cond: cc,
         });
         self.put_part(dst, 1, value)
+    }
+
+    fn test(&mut self, cond: ConditionCode) -> Value {
+        let flags = self.state.flags;
+        self.value(Op::Test { flags, cond })
+    }
+
+    /// `xadd` or `cmpxchg`.
+    fn exchange_add(&mut self, kind: M, dst: Part, src: u8, width: u8) -> Result<(), Reject> {
+        let (src, eax) = (Part::Reg(src), Part::Reg(0));
+        let old = self.part(dst, width)?;
+        let new = self.part(src, width)?;
+        if kind == M::Xadd {
+            let sum = self.int(IntOp::Add, old, new);
+            self.flags(FlagKind::Add, width, old, new);
+            self.put_part(src, width, old)?;
+            return self.put_part(dst, width, sum);
+        }
+        let expected = self.part(eax, width)?;
+        self.flags(FlagKind::Sub, width, expected, old);
+        let cond = self.test(ConditionCode::e);
+        let (a, b) = (new, old);
+        let value = self.value(Op::Select { cond, a, b });
+        // It writes its operand either way.
+        self.put_part(dst, width, value)?;
+        let a = self.part(eax, width)?;
+        let value = self.value(Op::Select { cond, a, b });
+        self.put_part(eax, width, value)
+    }
+
+    /// `rcl` or `rcr` of a dword by 1 to 31.
+    fn rotate_through(&mut self, left: bool, dst: Part, n: u32) -> Result<(), Reject> {
+        let value = self.part(dst, 4)?;
+        let carry = self.test(ConditionCode::b);
+        let (first, last) = if left {
+            (IntOp::Shl, IntOp::Shr)
+        } else {
+            (IntOp::Shr, IntOp::Shl)
+        };
+        let count = self.imm(n);
+        let moved = self.int(first, value, count);
+        let at = self.imm(if left { n - 1 } else { 32 - n });
+        let carry_in = self.int(IntOp::Shl, carry, at);
+        let mut result = self.int(IntOp::Or, moved, carry_in);
+        if n > 1 {
+            let count = self.imm(33 - n);
+            let around = self.int(last, value, count);
+            result = self.int(IntOp::Or, result, around);
+        }
+        let at = self.imm(if left { 32 - n } else { n - 1 });
+        let out = self.int(IntOp::Shr, value, at);
+        if n > 1 {
+            self.flags(FlagKind::CarryBit, 4, out, out);
+        } else {
+            // OF is whether the sign changed. What `ror` leaves has CF as its
+            // top bit, and OF is whether the next one differs.
+            let (one, thirty, top) = (self.imm(1), self.imm(30), self.imm(31));
+            let out = self.int(IntOp::And, out, one);
+            let turned = self.int(IntOp::Xor, value, result);
+            let changed = self.int(IntOp::Shr, turned, top);
+            let second = self.int(IntOp::Xor, out, changed);
+            let second = self.int(IntOp::Shl, second, thirty);
+            let first = self.int(IntOp::Shl, out, top);
+            let rotated = self.int(IntOp::Or, first, second);
+            self.flags(FlagKind::Ror, 4, rotated, one);
+        }
+        self.put_part(dst, 4, result)
+    }
+
+    /// `rol` or `ror` of a byte or word.
+    fn narrow_rotate(
+        &mut self,
+        left: bool,
+        dst: Part,
+        count: Value,
+        width: u8,
+    ) -> Result<(), Reject> {
+        let value = self.part(dst, width)?;
+        // The operand repeated turns as the operand does.
+        let copies = self.imm(if width == 1 { 0x0101_0101 } else { 0x0001_0001 });
+        let repeated = self.int(IntOp::Mul, value, copies);
+        let right = if left {
+            self.value(Op::IntUnary(IntUnary::Neg, count))
+        } else {
+            count
+        };
+        // Its own end bits are also those of the whole.
+        let result = self.int(IntOp::Ror, repeated, right);
+        let kind = if left { FlagKind::Rol } else { FlagKind::Ror };
+        self.flags(kind, 4, result, count);
+        self.put_part(dst, width, result)
+    }
+
+    fn narrow_quotient(&mut self, src: Part, signed: bool, width: u8) -> Result<(), Reject> {
+        let divisor = self.extend(src, width, signed)?;
+        let dividend = if width == 1 {
+            self.extend(Part::Reg(0), 2, signed)?
+        } else {
+            let low = self.part(Part::Reg(0), 2)?;
+            let high = self.part(Part::Reg(2), 2)?;
+            let count = self.imm(16);
+            let high = self.int(IntOp::Shl, high, count);
+            self.int(IntOp::Or, high, low)
+        };
+        let widen = if signed {
+            IntUnary::SignWiden
+        } else {
+            IntUnary::Widen
+        };
+        let dividend = self.value(Op::IntUnary(widen, dividend));
+        let quotient = self.value(Op::Div {
+            signed,
+            dividend,
+            divisor,
+            proved: false,
+        });
+        // One that does not fit raises #DE too.
+        let narrow = match (signed, width) {
+            (true, 1) => IntUnary::SignExtend8,
+            (true, _) => IntUnary::SignExtend16,
+            (false, 1) => IntUnary::ZeroExtend8,
+            (false, _) => IntUnary::ZeroExtend16,
+        };
+        let low = self.value(Op::IntUnary(narrow, quotient));
+        let value = self.int(IntOp::Xor, quotient, low);
+        let pc = self.unit.trace.insts[self.index].pc;
+        self.func
+            .push(self.block, Op::Expect { value, bits: 0, pc });
+        let remainder = self.value(Op::Remainder {
+            quotient,
+            dividend,
+            divisor,
+        });
+        self.put_part(Part::Reg(0), width, quotient)?;
+        // AH is register 4 among the bytes.
+        self.put_part(Part::Reg(if width == 1 { 4 } else { 2 }), width, remainder)
+    }
+
+    fn exchange(&mut self, a: Part, b: Part, width: u8) -> Result<(), Reject> {
+        let (x, y) = (self.part(a, width)?, self.part(b, width)?);
+        self.put_part(a, width, y)?;
+        self.put_part(b, width, x)
+    }
+
+    fn parts(&mut self, p: Parts) -> Result<(), Reject> {
+        let kind = match p.kind {
+            Mnemonic::Shl | Mnemonic::Sal => ShiftKind::Shl,
+            Mnemonic::Shr => ShiftKind::Shr,
+            Mnemonic::Sar => ShiftKind::Sar,
+            Mnemonic::Rol => ShiftKind::Rol,
+            Mnemonic::Ror => ShiftKind::Ror,
+            Mnemonic::Rcl | Mnemonic::Rcr if p.width == 4 => {
+                let Some(Count::Imm(n @ 1..)) = p.count else {
+                    return Err(Reject::Unsupported(self.index));
+                };
+                return self.rotate_through(p.kind == Mnemonic::Rcl, p.dst, n.into());
+            }
+            Mnemonic::Shld | Mnemonic::Shrd => return self.double_shift(p),
+            kind => {
+                let (source, _) = p.source.ok_or(Reject::Unsupported(self.index))?;
+                return self.binary(kind, p.dst, source, p.width);
+            }
+        };
+        let count = match p.count {
+            Some(Count::Imm(n)) if n != 0 => self.imm(n.into()),
+            Some(Count::Cl) => self.state.regs[1],
+            _ => return Err(Reject::Unsupported(self.index)),
+        };
+        if p.width < 4 && matches!(kind, ShiftKind::Rol | ShiftKind::Ror) {
+            return self.narrow_rotate(kind == ShiftKind::Rol, p.dst, count, p.width);
+        }
+        self.shift(kind, p.dst, count, p.width)
+    }
+
+    /// `shld` or `shrd` of dwords by a constant, as fixed-point products use it.
+    fn double_shift(&mut self, p: Parts) -> Result<(), Reject> {
+        let (Some((source, 4)), Some(Count::Imm(n @ 2..))) = (p.source, p.count) else {
+            return Err(Reject::Unsupported(self.index));
+        };
+        let right = if p.kind == Mnemonic::Shrd { n } else { 32 - n };
+        let (a, b) = (self.part(p.dst, 4)?, self.part(source, 4)?);
+        let (low, high) = if p.kind == Mnemonic::Shrd {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let (right, left) = (self.imm(right.into()), self.imm((32 - right).into()));
+        let low = self.int(IntOp::Shr, low, right);
+        let high = self.int(IntOp::Shl, high, left);
+        let result = self.int(IntOp::Or, high, low);
+        // The last bit shifted out: from the bottom for `shrd`, else the top.
+        let carry = if p.kind == Mnemonic::Shrd {
+            n - 1
+        } else {
+            32 - n
+        };
+        self.flags(FlagKind::DoubleShift, carry, result, a);
+        self.put_part(p.dst, 4, result)
     }
 
     fn shift(&mut self, kind: ShiftKind, dst: Part, count: Value, width: u8) -> Result<(), Reject> {

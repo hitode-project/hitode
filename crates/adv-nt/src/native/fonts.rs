@@ -58,6 +58,7 @@ bodies! {
     "win32u.so", Cdecl, 8, "NtGdiGetTextExtentExW";
     "win32u.so", Cdecl, 3, "NtGdiSetTextJustification";
     "win32u.so", Cdecl, 5, "DrawTextW";
+    "win32u.so", Cdecl, 0, "normalize_nonclientmetrics";
     "gdi32.dll", Stdcall, 1, "EnableEUDC";
     "gdi32.dll", Stdcall, 1, "AddFontResourceA";
     "gdi32.dll", Stdcall, 1, "AddFontResourceW";

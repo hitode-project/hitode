@@ -77,6 +77,26 @@
           </button>
           <button class="quiet" disabled={busy} onclick={() => prompt.resolve(null)}>{t("取消")}</button>
         </div>
+      {:else if prompt.mode !== "copy"}
+        <div class="badge" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.2l2 2h8.8A1.5 1.5 0 0 1 21 8.5v9a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5z"></path></svg>
+        </div>
+        <h2 id="folder-choice-title" class="ttl">
+          {t(prompt.mode === "mismatch" ? "可能无法直接读取游戏文件夹" : prompt.mode === "empty" ? "点“打开”没有反应？" : "无法访问游戏文件夹")}
+        </h2>
+        <p class="line">
+          {t(prompt.mode === "mismatch"
+            ? "当前安装的包名与签名不一致，在“文件”里点“打开”可能没有反应。可以改为复制到 Hitode 后导入，副本会额外占用空间。"
+            : "当前签名可能不允许直接读取外部文件夹。可以改为复制到 Hitode 后导入，副本会额外占用空间。")}
+        </p>
+        <div class="acts">
+          <button class="primary" onclick={() => prompt.resolve("copy")}>{t("复制后导入")}</button>
+          {#if prompt.mode === "mismatch"}
+            <button class="quiet" onclick={() => prompt.resolve("direct")}>{t("直接选择")}</button>
+          {:else}
+            <button class="quiet" onclick={() => prompt.resolve(null)}>{t("取消")}</button>
+          {/if}
+        </div>
       {:else}
         <div class="badge" aria-hidden="true">
           <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"><rect x="6" y="2.5" width="12" height="19" rx="2.5"></rect><path d="M12 7.5v7M9 11.5l3 3 3-3"></path></svg>

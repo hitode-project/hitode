@@ -79,11 +79,17 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.environment = dict(os.environ, TMPDIR=str(self.root))
-        runner = self.root / "runner"
-        runner.write_text(f"#!{sys.executable}\n{STAND_IN}", encoding="utf-8")
-        runner.chmod(0o755)
-        (self.root / "game.exe").write_bytes(b"authored guest, never executed")
+        # Python runs the authored script as the first positional argument on both hosts.
+        (self.root / "game.exe").write_text(STAND_IN, encoding="utf-8")
         self.output = self.root / "run"
+
+    def wait_broker(self, pid):
+        # The close acknowledgement precedes the broker releasing its log.
+        if os.name == "nt":
+            deadline = time.monotonic() + 10
+            while hitode_control.alive({"pid": int(pid)}):
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(0.05)
 
     def tool(self, *args, check=True):
         result = subprocess.run([sys.executable, str(TOOL), *args], env=self.environment,
@@ -93,7 +99,7 @@ class SessionTests(unittest.TestCase):
         return result
 
     def test_commands_reach_the_running_session_and_explored_steps_replay(self):
-        started = self.tool("start", "--binary", str(self.root / "runner"), "--exe", str(self.root / "game.exe"),
+        started = self.tool("start", "--binary", sys.executable, "--exe", str(self.root / "game.exe"),
                             "--wine", str(self.root), "--output", str(self.output))
         pid = started.stdout.split()[1]
         self.assertIn(pid, self.tool("list").stdout)
@@ -118,6 +124,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("unsupported menus", failed.stderr)
         self.assertIn("frames", self.tool(*session, "windows").stdout)
         self.assertIn("runner exited with 0", self.tool(*session, "close").stdout)
+        self.wait_broker(pid)
         deadline = time.monotonic() + 10
         while self.tool("list").stdout and time.monotonic() < deadline:
             time.sleep(0.1)
@@ -134,7 +141,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(metadata["exit_code"], 0)
 
     def test_prompt_reads_commands_until_close(self):
-        started = self.tool("start", "--binary", str(self.root / "runner"), "--exe", str(self.root / "game.exe"),
+        started = self.tool("start", "--binary", sys.executable, "--exe", str(self.root / "game.exe"),
                             "--wine", str(self.root), "--output", str(self.output), "--seconds", "600")
         pid = started.stdout.split()[1]
         result = subprocess.run([sys.executable, str(TOOL), "--pid", pid], input="key space\nbogus\nclose\n",
@@ -143,6 +150,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("key 32", result.stdout)
         self.assertIn("unsupported bogus", result.stderr)
         self.assertIn("runner exited with 0", result.stdout)
+        self.wait_broker(pid)
         command = json.loads((self.output / "session.json").read_text(encoding="utf-8"))["command"]
         self.assertEqual(command[command.index("--seconds") + 1], "600.0")
 

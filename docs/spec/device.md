@@ -94,6 +94,8 @@ Comparing against the last publication keeps every slot's damage history complet
 **Rule**: UpdateTexture MUST validate and snapshot matching mip levels before submission. Busy or failed updates MUST retain reservations and restore dirty marks for retry. Completion MUST update guest shadows.
 **Verification**: Test
 
+An AUTOGENMIPMAP destination takes only the source level that matches its level zero. The transaction completes after its sublevels are derived.
+
 ### DEV-UPDATE-2 Snapshot semantics
 
 **Rule**: BGRA8 and A8 upload and shadow writeback MUST share an immutable snapshot; A8 texels MUST expand to black BGRA on the GPU. X8R8G8B8 MUST preserve original X bytes in the shadow while normalizing GPU alpha separately.
@@ -123,6 +125,7 @@ Comparing against the last publication keeps every slot's damage history complet
 
 **Rule**: DirectSound and waveOut MUST share mixing and playback time. Stable PCM views, generations, and retirement acknowledgments MUST prevent reads from retired or reused storage.
 With live output, the mixer MUST stage up to 30 ms or half the buffer, and write MUST follow committed bytes. Without live output, a playing write cursor MUST lead play by that window, and an ended buffer's cursors MUST match.
+An explicit Unlock MUST replace unconsumed staged PCM in the committed range only when the original Lock starts ahead of play and excludes play. Its exclusive end MAY equal play. Both pieces of a wrapped Lock MUST use that same range test.
 A stopped buffer's cursors MUST both hold where it stopped, and Play MUST resume there.
 A one-shot buffer MUST report itself stopped, with both cursors at 0, once the mixer's end for its playback reached the device position.
 DirectShow graph time and WASAPI's IAudioClock MUST follow the heard position: the device position less the output latency, never stepping back. Graph time MUST count from the device position at its start or seek, so video waits out the output latency. Host-rendered graph audio MUST be timed by the device position since that start, a latency ahead of graph time. IAudioClock MUST stay within the frames written.
@@ -260,9 +263,10 @@ Replacement caches stay below observable API entry points and drop on any change
 ### DEV-FONT-4 Missing family fallback
 
 **Rule**: Portable enumeration and logical font queries for a missing named family MUST keep the requested name while reporting the substitute face. Hosts MUST record a diagnostic when this happens. A full enumeration MUST likewise report each standard Windows family the host lacks, named in the guest UI language when Windows localizes it.
+Outline metrics MUST name the family as enumeration does, except for the aliases Windows registers as font substitutes, which report the real family.
 A catalog substitute missing the requested CJK charset’s sample glyph MUST lose its catalog priority in both selection and enumeration.
 When generic fallbacks tie for that request, a face mapping the sample glyph MUST take precedence over one that lacks it.
-An automatic substitute for SimHei MUST use regular weight for lighter requests.
+An automatic substitute for a standard Windows family MUST use regular weight for lighter requests.
 **Verification**: Test
 
 ### DEV-FONT-5 Full family enumeration

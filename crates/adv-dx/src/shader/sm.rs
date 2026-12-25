@@ -2128,6 +2128,7 @@ fn samples(opcode: Opcode) -> bool {
 pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, Error> {
     let mut samplers = BTreeMap::new();
     let mut writes_depth = false;
+    let mut writes_color_mask = 0u8;
     let mut writes_point_size = shader.outputs.iter().any(|d| d.usage == 4);
     for ins in &shader.instructions {
         if let Some(d) = &ins.destination {
@@ -2135,6 +2136,15 @@ pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, 
                 || matches!(ins.opcode, Opcode::Texdepth | Opcode::Texm3x2depth);
             writes_point_size |=
                 d.register.kind == RegisterKind::RasterOutput && d.register.index == 2;
+            if shader.stage == Stage::Pixel
+                && matches!(
+                    d.register.kind,
+                    RegisterKind::ColorOutput | RegisterKind::ColorOutputLegacy
+                )
+                && d.register.index < 2
+            {
+                writes_color_mask |= 1 << d.register.index;
+            }
         }
         if samples(ins.opcode) {
             let index = if shader.version.major == 1 {
@@ -2206,6 +2216,7 @@ pub(super) fn translate(shader: &Shader, ieee_f32: bool) -> Result<Translation, 
             .collect(),
         writes_depth,
         writes_point_size,
+        writes_color_mask,
     };
     translation.validate(shader.stage)?;
     Ok(translation)
@@ -2269,6 +2280,18 @@ pub struct Inputs {
     pub t: [Vec4; 8],
     pub position: Vec4,
     pub front_face: bool,
+}
+
+impl Inputs {
+    /// The lowered program's input register `n`.
+    fn register(&self, n: u32) -> Vec4 {
+        match n {
+            0..16 => self.v[n as usize],
+            16..24 => self.t[(n - INPUT_TEXCOORD) as usize],
+            INPUT_POSITION => self.position,
+            _ => [if self.front_face { 1.0 } else { -1.0 }; 4],
+        }
+    }
 }
 
 impl Default for Inputs {
@@ -2362,9 +2385,14 @@ impl Sampler for NoTextures {
 #[derive(Clone, Debug)]
 pub struct Program {
     prepared: ir::interpreter::Prepared,
+    /// `prepared` for many vertices at once, when it has no branches.
+    whole: Option<ir::interpreter::batch::Batch>,
     /// Only the statements the position and point size depend on, for a
     /// program that writes either.
     placement: Option<ir::interpreter::Prepared>,
+    /// `placement` for many vertices at once, when it has no branches.
+    batch: Option<ir::interpreter::batch::Batch>,
+    placement_fields: smallvec::SmallVec<[Field; 2]>,
     inputs: Vec<u32>,
     fields: Vec<Field>,
 }
@@ -2374,7 +2402,18 @@ pub struct Program {
 pub struct Scratch {
     inputs: ir::interpreter::Inputs,
     machine: ir::interpreter::Scratch,
+    slots: ir::interpreter::batch::Slots,
 }
+
+/// Where [`Program::place_all`] puts one vertex.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Placement {
+    pub position: Vec4,
+    pub point_size: f32,
+}
+
+/// Vertices one [`Program::place_all`] call takes at most.
+pub const PLACED: usize = ir::interpreter::batch::WIDTH;
 
 struct Buffers<'a, C: ?Sized>(&'a C);
 
@@ -2485,18 +2524,24 @@ impl Program {
                 .map(|p| p.with_fuel(MAX_EXECUTION_STEPS * expansion))
                 .map_err(|e| Error::new(0, format!("lowered shader: {e}")))
         };
-        let placement: Vec<u32> = lowered
+        let placement_fields: smallvec::SmallVec<[Field; 2]> = lowered
             .fields
             .iter()
+            .copied()
             .filter(|f| matches!(f.target, Target::Position | Target::PointSize))
-            .map(|f| f.register)
             .collect();
+        let placement: Vec<u32> = placement_fields.iter().map(|f| f.register).collect();
+        let placement = match placement.is_empty() {
+            true => None,
+            false => Some(prepare(&ir::passes::slice(&lowered.module, &placement))?),
+        };
+        let prepared = prepare(&lowered.module)?;
         Ok(Self {
-            prepared: prepare(&lowered.module)?,
-            placement: match placement.is_empty() {
-                true => None,
-                false => Some(prepare(&ir::passes::slice(&lowered.module, &placement))?),
-            },
+            whole: prepared.batch(&lowered.inputs),
+            prepared,
+            batch: placement.as_ref().and_then(|p| p.batch(&lowered.inputs)),
+            placement,
+            placement_fields,
             inputs: lowered.inputs,
             fields: lowered.fields,
         })
@@ -2536,6 +2581,110 @@ impl Program {
         self.execute(prepared, input, constants, sampler, scratch)
     }
 
+    /// Whether [`Program::place_all`] computes vertices together.
+    #[cfg(test)]
+    pub(crate) fn batched(&self) -> bool {
+        self.batch.is_some()
+    }
+
+    /// Vertex input registers the position and point size can read.
+    pub(crate) fn placement_inputs(&self) -> u32 {
+        self.batch.as_ref().map_or(u32::MAX, |b| b.input_mask())
+    }
+
+    /// The placements of at most [`PLACED`] vertices without textures.
+    pub fn place_all<C: ConstantSource + ?Sized>(
+        &self,
+        inputs: &[Inputs],
+        constants: &C,
+        scratch: &mut Scratch,
+    ) -> Result<[Placement; PLACED], Error> {
+        self.place_bits_with(inputs.len(), constants, scratch, |n, register| {
+            inputs[n].register(register).map(f32::to_bits)
+        })
+    }
+
+    /// Read only the registers used by the placement slice.
+    pub(crate) fn place_bits_with<C: ConstantSource + ?Sized>(
+        &self,
+        count: usize,
+        constants: &C,
+        scratch: &mut Scratch,
+        read: impl Fn(usize, u32) -> [u32; 4],
+    ) -> Result<[Placement; PLACED], Error> {
+        let mut placed = [Placement::default(); PLACED];
+        let Some(batch) = &self.batch else {
+            let mut input = Inputs::default();
+            for (n, out) in placed[..count].iter_mut().enumerate() {
+                for &reg in &self.inputs {
+                    let v = read(n, reg).map(f32::from_bits);
+                    match reg {
+                        0..=15 => input.v[reg as usize] = v,
+                        16..=23 => input.t[(reg - 16) as usize] = v,
+                        INPUT_POSITION => input.position = v,
+                        INPUT_FACE => input.front_face = v[0] > 0.0,
+                        _ => {}
+                    }
+                }
+                let output = self.place_in(&input, constants, &mut NoTextures, scratch)?;
+                *out = Placement {
+                    position: output.position,
+                    point_size: output.point_size,
+                };
+            }
+            return Ok(placed);
+        };
+        let slots = &mut scratch.slots;
+        batch.run(&Buffers(constants), slots, count, read);
+        for f in &self.placement_fields {
+            let slot = || {
+                batch
+                    .output_slot(slots, f.register)
+                    .unwrap_or(&[[0; PLACED]; 4])
+            };
+            match f.target {
+                Target::Position => {
+                    let values = slot();
+                    for (n, out) in placed[..count].iter_mut().enumerate() {
+                        for lane in (0..4).filter(|lane| f.mask & (1 << lane) != 0) {
+                            out.position[lane] = f32::from_bits(values[lane][n]);
+                        }
+                    }
+                }
+                Target::PointSize => {
+                    let values = &slot()[f.mask.trailing_zeros() as usize];
+                    for (out, &bits) in placed[..count].iter_mut().zip(values) {
+                        out.point_size = f32::from_bits(bits);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(placed)
+    }
+
+    /// The outputs of at most [`PLACED`] vertices without textures.
+    pub fn run_all<C: ConstantSource + ?Sized>(
+        &self,
+        inputs: &[Inputs],
+        constants: &C,
+        scratch: &mut Scratch,
+    ) -> Result<smallvec::SmallVec<[Outputs; PLACED]>, Error> {
+        let Some(batch) = &self.whole else {
+            return inputs
+                .iter()
+                .map(|input| self.run_in(input, constants, &mut NoTextures, scratch))
+                .collect();
+        };
+        let slots = &mut scratch.slots;
+        batch.run(&Buffers(constants), slots, inputs.len(), |n, register| {
+            inputs[n].register(register).map(f32::to_bits)
+        });
+        Ok((0..inputs.len())
+            .map(|n| self.outputs(|register| batch.output(slots, n, register), false))
+            .collect())
+    }
+
     fn execute<C: ConstantSource + ?Sized>(
         &self,
         prepared: &ir::interpreter::Prepared,
@@ -2547,18 +2696,14 @@ impl Program {
         let Scratch {
             inputs: registers,
             machine,
+            ..
         } = scratch;
         registers.registers.clear();
         for &n in &self.inputs {
-            let value = match n {
-                0..16 => input.v[n as usize],
-                16..24 => input.t[(n - INPUT_TEXCOORD) as usize],
-                INPUT_POSITION => input.position,
-                _ => [if input.front_face { 1.0 } else { -1.0 }; 4],
-            };
-            registers
-                .registers
-                .insert((ir::Register::Input, n), value.map(f32::to_bits));
+            registers.registers.insert(
+                (ir::Register::Input, n),
+                input.register(n).map(f32::to_bits),
+            );
         }
         let mut textures = Textures {
             sampler,
@@ -2573,15 +2718,19 @@ impl Program {
                 .get(&(ir::Register::Output, register))
                 .copied()
                 .unwrap_or_default()
-                .map(f32::from_bits)
         };
+        Ok(self.outputs(read, result.discarded))
+    }
+
+    /// The guest's outputs from the lowered program's output registers.
+    fn outputs(&self, read: impl Fn(u32) -> ir::Vector, discarded: bool) -> Outputs {
         let mut outputs = Outputs {
             fog: 1.0,
-            discarded: result.discarded,
+            discarded,
             ..Outputs::default()
         };
         for f in &self.fields {
-            let value = read(f.register);
+            let value = read(f.register).map(f32::from_bits);
             let vector = match f.target {
                 Target::Position => &mut outputs.position,
                 Target::Color(k) => &mut outputs.colors[k],
@@ -2606,6 +2755,6 @@ impl Program {
                 }
             }
         }
-        Ok(outputs)
+        outputs
     }
 }

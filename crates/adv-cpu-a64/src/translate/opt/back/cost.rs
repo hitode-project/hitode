@@ -1,6 +1,7 @@
 //! Static resident loop costs for the owner's probation decision and
 //! microarchitecture-aware FP validation strategy selection (A64-OPT-4/5).
 
+use super::loops::vector::Work;
 use super::{Block, Func};
 use std::sync::OnceLock;
 
@@ -241,24 +242,34 @@ fn longest(
     best
 }
 
-/// The cheapest returning path pays for the check and the batch, including
+/// The cheapest returning path that avoids `through` and the cheapest that
+/// passes one of them. The first pays for the check and the batch, including
 /// cases where a scalar branch skips all effects.
-pub(super) fn cheapest(func: &Func, costs: &[BlockCost], lp: &super::loops::Loop) -> u32 {
-    let mut work = vec![0; func.blocks.len()];
+fn cheapest(
+    func: &Func,
+    costs: &[BlockCost],
+    lp: &super::loops::Loop,
+    through: &[Block],
+) -> [Option<u32>; 2] {
+    let mut work = vec![[None; 2]; func.blocks.len()];
     for &block in lp.blocks.iter().rev() {
         let i = block.0 as usize;
-        work[i] = costs[i].body
-            + if block == lp.latch {
-                costs[i].edges[usize::from(!lp.latch_taken)]
-            } else {
-                func.blocks[i]
-                    .end
-                    .targets()
-                    .enumerate()
-                    .map(|(edge, target)| costs[i].edges[edge] + work[target.block.0 as usize])
-                    .min()
-                    .unwrap()
-            };
+        let cost = costs[i];
+        let mut rest = [None; 2];
+        if block == lp.latch {
+            rest[0] = Some(cost.edges[usize::from(!lp.latch_taken)]);
+        } else {
+            for (edge, target) in func.blocks[i].end.targets().enumerate() {
+                for (rest, next) in rest.iter_mut().zip(work[target.block.0 as usize]) {
+                    let next = next.map(|next: u32| cost.edges[edge] + next);
+                    *rest = [*rest, next].into_iter().flatten().min();
+                }
+            }
+        }
+        if through.contains(&block) {
+            rest = [None, rest.into_iter().flatten().min()];
+        }
+        work[i] = rest.map(|rest| rest.map(|rest| cost.body + rest));
     }
     work[lp.head.0 as usize]
 }
@@ -270,26 +281,34 @@ pub(super) fn batch_savings(
     words: u32,
     price: Option<&super::batch::Price>,
 ) -> u32 {
+    let through = batch.plan.body.through();
+    let cheapest = cheapest(func, costs, &batch.loop_, through);
     if let Some(price) = price.filter(|price| !price.classes.is_empty()) {
         price
             .classes
             .iter()
             .map(|class| {
-                let scalar = class
-                    .first
-                    .iter()
-                    .chain(&class.second)
-                    .map(|(block, edge)| {
-                        let cost = costs[block.0 as usize];
-                        cost.body + cost.edges[*edge]
-                    })
-                    .sum::<u32>();
+                let scalar = match &class.work {
+                    Work::Paths(paths) => paths
+                        .iter()
+                        .flatten()
+                        .map(|(block, edge)| {
+                            let cost = costs[block.0 as usize];
+                            cost.body + cost.edges[*edge]
+                        })
+                        .sum::<u32>(),
+                    Work::Stores(lanes) => cheapest
+                        .iter()
+                        .zip(lanes)
+                        .map(|(work, lanes)| work.unwrap() * lanes)
+                        .sum(),
+                };
                 scalar.saturating_sub(price.common + class.words)
             })
             .min()
             .unwrap()
     } else {
-        let scalar = cheapest(func, costs, &batch.loop_) * u32::from(batch.plan.lanes);
+        let scalar = cheapest[0].unwrap() * u32::from(batch.plan.lanes);
         scalar.saturating_sub(words)
     }
 }

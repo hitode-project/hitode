@@ -1,6 +1,7 @@
 /* Scene colors stay inside the collage library. */
 :root[data-accent="pink"][data-theme="light"] .gallery-page.collage {
   --sky-top: #ffe3ec;
+  --sky-bottom: #fff4f7;
   --frame: #ffffff;
   --ring: #bb4080;
   --bar: #bb4080;
@@ -12,6 +13,7 @@
 
 :root[data-accent="pink"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #191c3d;
+  --sky-bottom: #33305f;
   --frame: #d8cbdc;
   --ring: #ef9ec2;
   --bar: #bb4080;
@@ -23,6 +25,7 @@
 
 :root[data-accent="sky"][data-theme="light"] .gallery-page.collage {
   --sky-top: #a9defa;
+  --sky-bottom: #e3f6ff;
   --frame: #ffffff;
   --ring: #0075ae;
   --bar: #0075ae;
@@ -34,6 +37,7 @@
 
 :root[data-accent="sky"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #0f1a42;
+  --sky-bottom: #2a4684;
   --frame: #bccbe8;
   --ring: #89c3e9;
   --bar: #0075ae;
@@ -45,6 +49,7 @@
 
 :root[data-accent="teal"][data-theme="light"] .gallery-page.collage {
   --sky-top: #c3f0ea;
+  --sky-bottom: #a3e1d9;
   --frame: #ffffff;
   --ring: #067b77;
   --bar: #067b77;
@@ -56,6 +61,7 @@
 
 :root[data-accent="teal"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #0a222e;
+  --sky-bottom: #124150;
   --frame: #bcd6d6;
   --ring: #91c7c2;
   --bar: #067b77;
@@ -67,6 +73,7 @@
 
 :root[data-accent="green"][data-theme="light"] .gallery-page.collage {
   --sky-top: #d2efd6;
+  --sky-bottom: #f0faf0;
   --frame: #ffffff;
   --ring: #2d7556;
   --bar: #2d7556;
@@ -78,6 +85,7 @@
 
 :root[data-accent="green"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #0e211c;
+  --sky-bottom: #1a392b;
   --frame: #c3d6c8;
   --ring: #9ac7ac;
   --bar: #2d7556;
@@ -89,6 +97,7 @@
 
 :root[data-accent="amber"][data-theme="light"] .gallery-page.collage {
   --sky-top: #ffe6c4;
+  --sky-bottom: #fff5e4;
   --frame: #ffffff;
   --ring: #a25e11;
   --bar: #a25e11;
@@ -100,6 +109,7 @@
 
 :root[data-accent="amber"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #181a30;
+  --sky-bottom: #42303a;
   --frame: #dccab5;
   --ring: #deb089;
   --bar: #a25e11;
@@ -111,6 +121,7 @@
 
 :root[data-accent="violet"][data-theme="light"] .gallery-page.collage {
   --sky-top: #e1dafb;
+  --sky-bottom: #f4f1fe;
   --frame: #ffffff;
   --ring: #7c5bc5;
   --bar: #7c5bc5;
@@ -122,6 +133,7 @@
 
 :root[data-accent="violet"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #171634;
+  --sky-bottom: #2a2857;
   --frame: #cbc2e8;
   --ring: #bfaef4;
   --bar: #7c5bc5;
@@ -133,6 +145,7 @@
 
 :root[data-accent="blue"][data-theme="light"] .gallery-page.collage {
   --sky-top: #cfe0f7;
+  --sky-bottom: #eef4fd;
   --frame: #ffffff;
   --ring: #3767d6;
   --bar: #3767d6;
@@ -144,6 +157,7 @@
 
 :root[data-accent="blue"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #0f1936;
+  --sky-bottom: #263f72;
   --frame: #bfcbe7;
   --ring: #98baff;
   --bar: #3767d6;
@@ -155,6 +169,7 @@
 
 :root[data-accent="graphite"][data-theme="light"] .gallery-page.collage {
   --sky-top: #e7e7eb;
+  --sky-bottom: #e7e7eb;
   --frame: #ffffff;
   --ring: #3f3f44;
   --bar: #3f3f44;
@@ -166,6 +181,7 @@
 
 :root[data-accent="graphite"][data-theme="dark"] .gallery-page.collage {
   --sky-top: #222228;
+  --sky-bottom: #2b2b33;
   --frame: #cfccd8;
   --ring: #dcdcdf;
   --bar: #4b4b55;

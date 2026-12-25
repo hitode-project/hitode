@@ -220,6 +220,20 @@ fn callback(env: &mut Env<'_>) -> Outcome {
         }
         // IMediaFilter::SetSyncSource.
         17 => r(S_OK),
+        // EnumMediaTypes succeeds with no mapper candidates.
+        18 => {
+            let faces = crate::dshow::create(
+                env,
+                &[Face::EnumMediaTypes],
+                Obj::EnumTypes {
+                    types: Vec::new(),
+                    position: 0,
+                },
+            )
+            .unwrap();
+            env.cpu.write_u32(env.arg(1), faces[0]).unwrap();
+            r(S_OK)
+        }
         _ => unreachable!(),
     }
 }
@@ -248,6 +262,7 @@ fn fixture(bytes: Vec<u8>) -> (Machine<JitCpu>, u32) {
         (15, 4),
         (16, 3),
         (17, 2),
+        (18, 2),
     ] {
         registry.add_with_data(
             "authored-pull-source.dll",
@@ -293,7 +308,7 @@ fn fixture(bytes: Vec<u8>) -> (Machine<JitCpu>, u32) {
         enum_next: false,
     });
     let mut methods = BTreeMap::new();
-    for op in 0..=17 {
+    for op in 0..=18 {
         methods.insert(
             op,
             m.resolve_import("authored-pull-source.dll", &format!("method{op}"))
@@ -328,6 +343,7 @@ fn fixture(bytes: Vec<u8>) -> (Machine<JitCpu>, u32) {
                 (6, 5),
                 (8, 6),
                 (9, 7),
+                (12, 18),
             ],
         ),
         (READER, DATA + 0xb00, vec![(1, 1), (2, 2), (7, 9), (8, 8)]),

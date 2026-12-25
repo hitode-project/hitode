@@ -464,10 +464,121 @@ fn callback(
     Outcome::call(target, args, then)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ReadMode {
+    Observe,
+    SingleByte,
+    Probe,
+    Bytes,
+    Block,
+}
+
+// Some fread callbacks use size alone as the byte count. Try one larger
+// item only after two single-byte reads from a seekable source. Streaming
+// sources and ordinary fread callbacks keep their byte-sized items.
+fn read_callback(
+    e: &mut Env<'_>,
+    id: Identity<StreamSlot>,
+    request: u32,
+    then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+) -> Outcome {
+    let Some(s) = Provider::at(&e.sys.objects, id) else {
+        return then(e, u32::MAX);
+    };
+    let (source, scratch, [read, seek, _, tell]) = (s.datasource, s.arena, s.callbacks);
+    let args = [scratch, 1, request, source];
+    if !s.seekable || request == 1 || s.read_mode == ReadMode::Bytes {
+        return callback(e, Callback::Read, read, args, move |e, r| {
+            then(e, r.value())
+        });
+    }
+    if matches!(s.read_mode, ReadMode::Observe | ReadMode::SingleByte) {
+        return callback(e, Callback::Read, read, args, move |e, r| {
+            if let Some(s) = Provider::at_mut(&mut e.sys.objects, id) {
+                s.read_mode = match (s.read_mode, r.value()) {
+                    (ReadMode::Observe, 1) => ReadMode::SingleByte,
+                    (ReadMode::SingleByte, 1) => ReadMode::Probe,
+                    _ => ReadMode::Observe,
+                };
+            }
+            then(e, r.value())
+        });
+    }
+    callback(e, Callback::Tell, tell, [source], move |e, r| {
+        let start = r.value();
+        let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+            return then(e, u32::MAX);
+        };
+        if (start as i32) < 0 {
+            s.read_mode = ReadMode::Bytes;
+            return read_callback(e, id, request, then);
+        }
+        let probing = s.read_mode == ReadMode::Probe;
+        let size = if probing { 2 } else { request.min(4096) };
+        let args = [scratch, size, 1, source];
+        callback(e, Callback::Read, read, args, move |e, r| {
+            let n = r.value();
+            if n > size || Provider::at(&e.sys.objects, id).is_none() {
+                return then(e, u32::MAX);
+            }
+            callback(e, Callback::Tell, tell, [source], move |e, r| {
+                let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+                    return then(e, u32::MAX);
+                };
+                let advanced = r.value().checked_sub(start);
+                // One complete item and a byte count are both unambiguous
+                // when the source confirms how far it moved.
+                if n == 1 && advanced == Some(size) {
+                    s.read_mode = ReadMode::Block;
+                    return then(e, size);
+                }
+                if advanced == Some(n) {
+                    if n == 0 {
+                        // A source that only returns complete items may still
+                        // have a short tail. Confirm EOF with byte-sized items.
+                        let args = [scratch, 1, request, source];
+                        return callback(e, Callback::Read, read, args, move |e, r| {
+                            if r.value() != 0
+                                && let Some(s) = Provider::at_mut(&mut e.sys.objects, id)
+                            {
+                                s.read_mode = ReadMode::Bytes;
+                            }
+                            then(e, r.value())
+                        });
+                    }
+                    s.read_mode = if n == 1 {
+                        ReadMode::Bytes
+                    } else {
+                        ReadMode::Block
+                    };
+                    return then(e, n);
+                }
+                // fread may consume an incomplete item without returning it.
+                // Seek back and request just the part the source could supply.
+                let retry = match advanced {
+                    Some(len) if n == 0 && len > 1 && len < size => len,
+                    _ => {
+                        s.read_mode = ReadMode::Bytes;
+                        request
+                    }
+                };
+                let args = [source, start, 0, 0];
+                callback(e, Callback::Seek, seek, args, move |e, r| {
+                    if r.value() != 0 {
+                        return then(e, u32::MAX);
+                    }
+                    read_callback(e, id, retry, then)
+                })
+            })
+        })
+    })
+}
+
 struct Stream {
     datasource: u32,
     callbacks: [u32; 4],
     arena: u32,
+    read_mode: ReadMode,
     seekable: bool,
     partial: bool,
     busy: bool,
@@ -645,6 +756,7 @@ fn open(e: &mut Env<'_>, partial: bool) -> Outcome {
             datasource,
             callbacks,
             arena,
+            read_mode: ReadMode::Observe,
             seekable: false,
             partial,
             busy: true,
@@ -878,33 +990,26 @@ fn advance(e: &mut Env<'_>, vf: u32, op: Operation) -> Outcome {
             }
             Next::More => {
                 s.codec.compact_input();
-                let (read, datasource, scratch) = (s.callbacks[0], s.datasource, s.arena);
+                let scratch = s.arena;
                 Provider::put(&mut e.sys.objects, identity, s);
-                return callback(
-                    e,
-                    Callback::Read,
-                    read,
-                    [scratch, 1, READ_SIZE, datasource],
-                    move |e, r| {
-                        if Provider::at(&e.sys.objects, identity).is_none() {
-                            return error(OV_EINVAL);
-                        }
-                        let length = r.value();
-                        if length > READ_SIZE {
-                            return abandon(e, vf, OV_EREAD, opening);
-                        }
-                        e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
-                        let mut bytes = vec![0; length as usize];
-                        if e.cpu.read(scratch, &mut bytes).is_err() {
-                            return abandon(e, vf, OV_EREAD, opening);
-                        }
-                        let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
-                            return error(OV_EINVAL);
-                        };
-                        s.codec.feed(bytes);
-                        advance(e, vf, op)
-                    },
-                );
+                return read_callback(e, identity, READ_SIZE, move |e, length| {
+                    if Provider::at(&e.sys.objects, identity).is_none() {
+                        return error(OV_EINVAL);
+                    }
+                    if length > READ_SIZE {
+                        return abandon(e, vf, OV_EREAD, opening);
+                    }
+                    e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
+                    let mut bytes = vec![0; length as usize];
+                    if e.cpu.read(scratch, &mut bytes).is_err() {
+                        return abandon(e, vf, OV_EREAD, opening);
+                    }
+                    let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+                        return error(OV_EINVAL);
+                    };
+                    s.codec.feed(bytes);
+                    advance(e, vf, op)
+                });
             }
             Next::Eof => {
                 Provider::put(&mut e.sys.objects, identity, s);
@@ -1159,96 +1264,89 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
         return bisect_step(e, bisect);
     }
     let request = remaining.min(READ_SIZE as usize) as u32;
-    callback(
-        e,
-        Callback::Read,
-        bisect.callbacks[0],
-        [bisect.scratch, 1, request, bisect.datasource],
-        move |e, r| {
-            let mut bisect = bisect;
-            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
-                return error(OV_EINVAL);
-            }
-            let length = r.value();
-            if length > request {
-                return seek_linear(
-                    e,
-                    bisect.vf,
-                    bisect.identity,
-                    bisect.callbacks[1],
-                    bisect.datasource,
-                    bisect.target,
-                );
-            }
-            if length == 0 {
+    read_callback(e, bisect.identity, request, move |e, length| {
+        let mut bisect = bisect;
+        if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+            return error(OV_EINVAL);
+        }
+        if length > request {
+            return seek_linear(
+                e,
+                bisect.vf,
+                bisect.identity,
+                bisect.callbacks[1],
+                bisect.datasource,
+                bisect.target,
+            );
+        }
+        if length == 0 {
+            bisect.hi = bisect.probe_at;
+            return bisect_step(e, bisect);
+        }
+        e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
+        let old_len = bisect.probe.len();
+        bisect.probe.resize(old_len + length as usize, 0);
+        if e.cpu
+            .read(bisect.scratch, &mut bisect.probe[old_len..])
+            .is_err()
+        {
+            return seek_linear(
+                e,
+                bisect.vf,
+                bisect.identity,
+                bisect.callbacks[1],
+                bisect.datasource,
+                bisect.target,
+            );
+        }
+        // Inspect any CRC-verified Ogg pages already in the probe buffer.
+        let mut scan_pos = 0usize;
+        while let Some(page) = adv_device::vorbis::scan_page(&bisect.probe[scan_pos..]) {
+            let page_rel = scan_pos + page.offset;
+            let page_abs = bisect.probe_at + page_rel as u64;
+            if page.serial != bisect.serial || (page.flags & 2 != 0) {
+                // Chained Ogg stream after our bitstream: search earlier.
                 bisect.hi = bisect.probe_at;
                 return bisect_step(e, bisect);
             }
-            e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
-            let old_len = bisect.probe.len();
-            bisect.probe.resize(old_len + length as usize, 0);
-            if e.cpu
-                .read(bisect.scratch, &mut bisect.probe[old_len..])
-                .is_err()
-            {
-                return seek_linear(
-                    e,
-                    bisect.vf,
-                    bisect.identity,
-                    bisect.callbacks[1],
-                    bisect.datasource,
-                    bisect.target,
-                );
+            if page.granule == u64::MAX {
+                scan_pos = page_rel + page.len;
+                continue;
             }
-            // Inspect any CRC-verified Ogg pages already in the probe buffer.
-            let mut scan_pos = 0usize;
-            while let Some(page) = adv_device::vorbis::scan_page(&bisect.probe[scan_pos..]) {
-                let page_rel = scan_pos + page.offset;
-                let page_abs = bisect.probe_at + page_rel as u64;
-                if page.serial != bisect.serial || (page.flags & 2 != 0) {
-                    // Chained Ogg stream after our bitstream: search earlier.
-                    bisect.hi = bisect.probe_at;
-                    return bisect_step(e, bisect);
+            if page.granule <= bisect.target {
+                if page.granule > 0
+                    && page.has_local_packet
+                    && bisect
+                        .best
+                        .as_ref()
+                        .is_none_or(|b| page.granule > b.granule)
+                {
+                    bisect.best = Some(BisectBest {
+                        offset: page_abs,
+                        granule: page.granule,
+                        bytes: bisect.probe[page_rel..page_rel + page.len].to_vec(),
+                    });
                 }
-                if page.granule == u64::MAX {
-                    scan_pos = page_rel + page.len;
-                    continue;
-                }
-                if page.granule <= bisect.target {
-                    if page.granule > 0
-                        && page.has_local_packet
-                        && bisect
-                            .best
-                            .as_ref()
-                            .is_none_or(|b| page.granule > b.granule)
-                    {
-                        bisect.best = Some(BisectBest {
-                            offset: page_abs,
-                            granule: page.granule,
-                            bytes: bisect.probe[page_rel..page_rel + page.len].to_vec(),
-                        });
-                    }
-                    let next_lo = (page_abs + page.len as u64).min(bisect.hi);
-                    if next_lo <= bisect.lo {
-                        return bisect_finish(e, bisect);
-                    }
-                    bisect.lo = next_lo;
-                    return bisect_step(e, bisect);
-                }
-                let next_hi = if page_abs < bisect.hi {
-                    page_abs
-                } else {
-                    bisect.probe_at
-                };
-                if next_hi >= bisect.hi {
+                let next_lo = (page_abs + page.len as u64).min(bisect.hi);
+                if next_lo <= bisect.lo {
                     return bisect_finish(e, bisect);
                 }
-                bisect.hi = next_hi;
+                bisect.lo = next_lo;
                 return bisect_step(e, bisect);
             }
-            bisect_read(e, bisect)
-        },
-    )
+            let next_hi = if page_abs < bisect.hi {
+                page_abs
+            } else {
+                bisect.probe_at
+            };
+            if next_hi >= bisect.hi {
+                return bisect_finish(e, bisect);
+            }
+            bisect.hi = next_hi;
+            return bisect_step(e, bisect);
+        }
+        bisect_read(e, bisect)
+    })
 }
 
 fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
@@ -1466,29 +1564,22 @@ fn scan_read(e: &mut Env<'_>, scan: Scan) -> Outcome {
         return restore_scan(e, scan, total.filter(|&n| n != u64::MAX).ok_or(OV_EBADLINK));
     }
     let request = remaining.min(u64::from(READ_SIZE)) as u32;
-    callback(
-        e,
-        Callback::Read,
-        scan.callbacks[0],
-        [scan.scratch, 1, request, scan.datasource],
-        move |e, r| {
-            let mut scan = scan;
-            if Provider::at(&e.sys.objects, scan.identity).is_none() {
-                return total_error(&scan.name, OV_EINVAL);
-            }
-            let length = r.value();
-            if length == 0 || length > request {
-                return restore_scan(e, scan, Err(OV_EREAD));
-            }
-            e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
-            let mut bytes = vec![0; length as usize];
-            if e.cpu.read(scan.scratch, &mut bytes).is_err() {
-                return restore_scan(e, scan, Err(OV_EREAD));
-            }
-            scan.bytes.extend(bytes);
-            scan_read(e, scan)
-        },
-    )
+    read_callback(e, scan.identity, request, move |e, length| {
+        let mut scan = scan;
+        if Provider::at(&e.sys.objects, scan.identity).is_none() {
+            return total_error(&scan.name, OV_EINVAL);
+        }
+        if length == 0 || length > request {
+            return restore_scan(e, scan, Err(OV_EREAD));
+        }
+        e.ext.get_mut::<Provider>().stats.callback_bytes += u64::from(length);
+        let mut bytes = vec![0; length as usize];
+        if e.cpu.read(scan.scratch, &mut bytes).is_err() {
+            return restore_scan(e, scan, Err(OV_EREAD));
+        }
+        scan.bytes.extend(bytes);
+        scan_read(e, scan)
+    })
 }
 
 fn restore_scan(e: &mut Env<'_>, scan: Scan, result: Result<u64, i32>) -> Outcome {

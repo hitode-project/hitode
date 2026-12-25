@@ -161,8 +161,14 @@ fn probe(name: &str, expected: &str) {
             }
             "wm" => {
                 let stats = session.machine.ext.get::<adv_dx::wmvcore::NativeSamples>();
-                assert_eq!(stats.readers, 1);
-                assert_eq!(stats.samples, 31);
+                assert_eq!(stats.readers, 2);
+                assert_eq!(stats.samples, 62);
+                assert_eq!(stats.stream_seek_calls, 1);
+                assert_eq!(stats.stream_seek_failures, 0);
+                assert!(stats.stream_read_calls >= 1);
+                assert_eq!(stats.stream_read_failures, 0);
+                assert!(stats.stream_read_bytes > 0);
+                assert_eq!(stats.stream_read_streams_finished, 1);
             }
             _ => {}
         }
@@ -189,10 +195,10 @@ fn probe(name: &str, expected: &str) {
     assert!(text.contains(expected), "{text}");
 }
 
-// spec: WINE-MEDIA-1, WINE-MEDIA-2, WINE-MEDIA-3, WINE-MEDIA-6, WINE-MEDIA-9
+// spec: MEDIA-WMV-2, WINE-MEDIA-1, WINE-MEDIA-2, WINE-MEDIA-3, WINE-MEDIA-6, WINE-MEDIA-9
 #[test]
 fn windows_media_samples() {
-    probe("wm", "media wm ok");
+    probe("wm", "media wm file and stream ok");
 }
 
 // spec: WINE-MEDIA-1, WINE-MEDIA-2

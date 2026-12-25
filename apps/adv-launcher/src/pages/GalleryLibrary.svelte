@@ -5,6 +5,7 @@
   import AddGameButton from "../components/AddGameButton.svelte";
   import AndroidStorageBanner from "../components/AndroidStorageBanner.svelte";
   import JitBanner from "../components/JitBanner.svelte";
+  import UnsentNotice from "../components/UnsentNotice.svelte";
   import UpdateNotice from "../components/UpdateNotice.svelte";
   import EmptyLibrary from "../components/EmptyLibrary.svelte";
   import PhoneManageSheet from "../components/PhoneManageSheet.svelte";
@@ -24,11 +25,13 @@
   import { device } from "../lib/device.svelte";
   import { library, type LibraryView } from "../lib/library.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
+  import { cloudSync } from "../lib/save-sync.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import { CardSize } from "../lib/card-size.svelte";
+  import { COLLAGE_GEARS, collageGearIndex } from "../lib/collage";
   import { columnsFor } from "../lib/arrange";
   import { gridZoom } from "../lib/grid-zoom";
   import { adjacentCard } from "../lib/card-drag";
@@ -189,12 +192,13 @@
     if (!feature && (e.ctrlKey || e.metaKey) && ["+", "=", "-", "0"].includes(e.key)) {
       e.preventDefault();
       const delta = e.key === "-" ? -1 : 1;
-      if (collage)
+      if (collage) {
+        const idx = collageGearIndex(prefs.stickerScale);
         setPref(
           "stickerScale",
-          e.key === "0" ? 1 : Math.max(0.65, Math.min(1.55, Math.round(prefs.stickerScale * 20 + delta * 2) / 20)),
+          e.key === "0" ? 1 : COLLAGE_GEARS[Math.max(0, Math.min(COLLAGE_GEARS.length - 1, idx + delta))]!,
         );
-      else if (e.key === "0") size.set(columnsFor(size.width, Math.max(size.minimum, phone ? 96 : 144), size.gap));
+      } else if (e.key === "0") size.set(columnsFor(size.width, Math.max(size.minimum, phone ? 96 : 144), size.gap));
       else size.set(size.columns - delta);
       return;
     }
@@ -243,7 +247,7 @@
           <button class="tool" aria-label={t("搜索")} onclick={search}><Icon name="search" size={18} /></button>
         {/if}
         {#if !home}
-          {#if collage}<StickerSize compact onsize={(value, commit) => shelf?.slider(value, commit)} />{/if}
+          {#if collage}<StickerSize compact onsize={(value) => setPref("stickerScale", value)} />{/if}
           <button class="tool" aria-label={t("排列")} title={t("排列")} onclick={() => (sorting = true)}>
             <span class="sort"
               >{t(
@@ -272,9 +276,17 @@
           <button class="tool" aria-label={t("游玩统计")} onclick={() => nav.go({ name: "stats" })}
             ><Icon name="chart" size={18} /></button
           >
-          <button class="tool" aria-label={t("设置")} onclick={() => nav.go({ name: "settings" })}
-            ><Icon name="sliders" size={18} /></button
+          <button
+            class="tool settings-tool"
+            aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+            title={cloudSync.attentionTone === "danger" ? t("凭据异常") : cloudSync.attentionTone === "warn" ? t("待上传") : undefined}
+            onclick={() => nav.go({ name: "settings" })}
           >
+            <Icon name="sliders" size={18} />
+            {#if cloudSync.attentionTone !== "none"}
+              <span class="sync-dot" class:danger={cloudSync.attentionTone === "danger"} aria-hidden="true"></span>
+            {/if}
+          </button>
           {#if library.games.length}<AddGameButton compact />{/if}
         {/if}
       </div>
@@ -282,7 +294,7 @@
   </header>
 {/snippet}
 
-{#if phone}<JitBanner /><UpdateNotice /><AndroidStorageBanner />{/if}
+{#if phone}<JitBanner /><UpdateNotice /><UnsentNotice /><AndroidStorageBanner />{/if}
 <div
   class="gallery-page"
   class:collage
@@ -430,7 +442,7 @@
 {/if}
 {#if sorting}
   <PhoneArrangeSheet
-    onsize={collage ? (value, commit) => shelf?.slider(value, commit) : undefined}
+    onsize={collage ? (value) => setPref("stickerScale", value) : undefined}
     choices={collage ? [] : size.choices}
     columns={size.columns}
     oncolumns={(n) => size.set(n)}
@@ -490,6 +502,7 @@
   .tool,
   .search,
   .tools :global(.add-game > .icon-btn) {
+    position: relative;
     border: 0;
     padding: 0;
     border-radius: 99px;
@@ -506,6 +519,19 @@
     font-size: 14px;
     box-sizing: border-box;
     flex: none;
+  }
+  .settings-tool .sync-dot {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--warn);
+    pointer-events: none;
+  }
+  .settings-tool .sync-dot.danger {
+    background: var(--danger);
   }
   .tool:hover,
   .tool[aria-pressed="true"] {
@@ -587,7 +613,7 @@
     --cover-radius: 16px;
   }
   .collage {
-    background: var(--sky-top);
+    background: linear-gradient(180deg, var(--sky-top), var(--sky-bottom, var(--sky-top)));
   }
   .collage .search {
     width: clamp(150px, 14vw, 244px);

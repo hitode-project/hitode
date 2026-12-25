@@ -3,8 +3,8 @@
 //! the front end or a pass, so translation asserts success.
 
 use super::ir::{
-    Block, DomainGuardKind, End, Func, MAX_DOMAIN_GUARDS, MAX_PLAIN_FACTS, Op, RecordId, Source,
-    Type, Value,
+    Block, DomainGuardKind, End, Func, Fused, MAX_DOMAIN_GUARDS, MAX_PLAIN_FACTS, Op, RecordId,
+    Source, Type, Value,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,6 +243,14 @@ fn typed(func: &Func, op: &Op) -> bool {
         }
         Op::Test { flags, .. } => is(flags, Type::Flags),
         Op::Select { cond, a, b } => is(cond, Type::I32) && func.ty(a) == func.ty(b),
+        Op::Fused(fused) => match fused {
+            Fused::Shifted { a, b, .. } => int(a) && func.ty(a) == func.ty(b),
+            Fused::Extract { value, .. } => is(value, Type::I32),
+            Fused::Product { a, b, c, .. } => {
+                int(a) && func.ty(a) == func.ty(b) && func.ty(a) == func.ty(c)
+            }
+            Fused::Choose { flags, a, b, .. } => is(flags, Type::Flags) && func.ty(a) == func.ty(b),
+        },
         Op::Fp32(_, a, b) | Op::SsePackedFp { a, b, .. } | Op::SseMinMax { a, b, .. } => {
             is(a, Type::V128) && is(b, Type::V128)
         }
@@ -286,7 +294,9 @@ fn typed(func: &Func, op: &Op) -> bool {
         Op::Load { addr, .. }
         | Op::Store { addr, .. }
         | Op::Host(addr)
-        | Op::Aligned { addr, .. } => is(addr, Type::I32),
+        | Op::Aligned { addr, .. }
+        | Op::Private { addr, .. }
+        | Op::Expect { value: addr, .. } => is(addr, Type::I32),
         Op::FrameLoad { ty, base, .. } => (int_ty(ty) || ty == Type::F64) && is(base, Type::I64),
         Op::FrameStore { base, value, .. } => {
             (int(value) || is(value, Type::F64)) && is(base, Type::I64)

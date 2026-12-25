@@ -114,6 +114,11 @@ impl CredentialStore {
     }
 }
 
+pub(crate) fn write_private_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let json = Zeroizing::new(serde_json::to_vec(value).map_err(io::Error::other)?);
+    replace(path, &json)
+}
+
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -136,6 +141,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
+        crate::save_sets::sync_parent_dir(path);
         Ok(())
     })();
     if res.is_err() {

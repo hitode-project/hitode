@@ -7,6 +7,7 @@ use std::cell::Cell;
 pub(crate) mod rows;
 use std::collections::{BTreeMap, VecDeque};
 
+use crate::encode::{Logic, Narrowing, ShiftImm};
 use crate::translate::front::{summary::Summary, tags::ConditionCode as Cond};
 use adv_cpu_core::CpuState;
 use adv_cpu_core::floating::fast::{Fast, Source};
@@ -17,7 +18,7 @@ use crate::translate::front::decode::{
     Alu, Cc, EBP, ESP, Mem, Narrow8or16, Op, Part, ShiftKind, Src,
 };
 use crate::translate::front::forms::{Division, Integer};
-use crate::translate::front::forms::{Loc, SimdKind as Kind};
+use crate::translate::front::forms::{Loc, Simd, SimdKind as Kind};
 use crate::translate::front::trace::{Edge, Mode, Next, Trace};
 pub(crate) use crate::translate::lower::access::ScopeCell;
 use crate::translate::lower::access::{FrameCache, ScopeFrame};
@@ -45,6 +46,11 @@ enum Expr {
     /// `len >> 2` and `len & 3`.
     Shr(ExprId, u32),
     And(ExprId, u32),
+    /// The sign-extended low (false) or high (true) word of an invariant.
+    Half(ExprId, bool),
+    /// The bits a dword masked by this invariant may have after signed
+    /// saturation to a word.
+    Saturated(ExprId),
 }
 
 // An affine sum in the guest's modulo-2^32 address arithmetic. Coefficients
@@ -64,10 +70,15 @@ impl Form {
 type Value = Option<Form>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Limit {
-    var: VarId,
-    // Narrow an unsigned normalized remainder from n-1 to n-2.
-    trim: u32,
+enum Limit {
+    /// The unsigned normalized remainder is at most n-2, not n-1.
+    Trim(VarId),
+    /// The path is taken only when the invariant is zero, or only when it
+    /// is not: every iteration agrees, and admission knows which.
+    Zero(ExprId, bool),
+    /// The path is taken only when the signed word plus the constant is,
+    /// as an unsigned dword, below the invariant.
+    Below(VarId, u32, ExprId),
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +91,12 @@ enum Var {
     /// A value in 0..=max that no address depends on beyond its range: a
     /// zero extension, a right shift, a mask, or their sum or union.
     Bounded(u32),
+    /// A signed word, such as a pixel coordinate a packed step computes.
+    Word,
+    /// An unknown dword by its low and high signed words.
+    Pair([VarId; 2]),
+    /// A value with no bits outside an invariant mask.
+    Masked(ExprId),
     /// The dword at an address that varies within the segment: an entry of
     /// a table the computation reads, such as row or column pointers.
     /// Admission reads the entries it can reach and bounds it by them.
@@ -227,6 +244,8 @@ struct State {
     regs: [Value; 8],
     // A missing slot has not been touched; a present None is opaque.
     slots: BTreeMap<Slot, Value>,
+    /// The dwords of each MMX register, outside row proofs.
+    mmx: [[Value; 2]; 8],
     limits: Vec<Limit>,
     test: Option<Test>,
     cdq: bool,
@@ -259,6 +278,9 @@ struct Graph {
     order: Vec<usize>,
     loops: Vec<Loop>,
     heads: Vec<Option<usize>>,
+    /// Instructions of a loop with none nested in it. The optimizer may
+    /// batch such a loop, and a batch makes accesses its branches skip.
+    leaf: Vec<bool>,
 }
 
 impl Graph {
@@ -445,11 +467,26 @@ impl Graph {
         if order.len() != n {
             return refuse("graph: order", 0);
         }
+        let mut leaf = vec![false; n];
+        for (i, lp) in loops.iter().enumerate() {
+            let nests = |(j, other): (usize, &Loop)| i != j && lp.inside[other.head];
+            if lp.nested.is_none()
+                && !loops
+                    .iter()
+                    .enumerate()
+                    .any(|l| nests(l) && l.1.head != lp.head)
+            {
+                for (leaf, &inside) in leaf.iter_mut().zip(&lp.inside) {
+                    *leaf |= inside;
+                }
+            }
+        }
         Ok(Self {
             edges,
             order,
             loops,
             heads,
+            leaf,
         })
     }
 }
@@ -623,6 +660,56 @@ impl Builder<'_> {
         Some(max)
     }
 
+    /// The variable a value is exactly equal to.
+    fn single(&self, value: &Value) -> Option<&Var> {
+        let value = value.as_ref()?;
+        match value.terms.as_slice() {
+            &[(var, k)] if value.base == self.zero && k == self.one => Some(&self.vars[var]),
+            _ => None,
+        }
+    }
+
+    fn mask(&self, value: &Value) -> Option<ExprId> {
+        match *self.single(value)? {
+            Var::Masked(mask) => Some(mask),
+            _ => None,
+        }
+    }
+
+    fn masked(&mut self, mask: ExprId) -> Value {
+        let var = self.variable(Var::Masked(mask));
+        Some(self.term(var))
+    }
+
+    fn masked_and(&mut self, mask: ExprId, bits: u32) -> ExprId {
+        match self.exprs[mask] {
+            Expr::Constant(mask) => self.constant(mask & bits),
+            _ => self.expr(Expr::And(mask, bits)),
+        }
+    }
+
+    fn masked_shr(&mut self, mask: ExprId, n: u32) -> ExprId {
+        match self.exprs[mask] {
+            Expr::Constant(mask) => self.constant(mask >> n),
+            _ => self.expr(Expr::Shr(mask, n)),
+        }
+    }
+
+    /// The signed words of an unknown dword.
+    fn words(&self, value: &Value) -> Option<[VarId; 2]> {
+        match *self.single(value)? {
+            Var::Pair(words) => Some(words),
+            _ => None,
+        }
+    }
+
+    fn half(&mut self, id: ExprId, high: bool) -> ExprId {
+        match self.exprs[id] {
+            Expr::Constant(value) => self.constant(half(value, high)),
+            _ => self.expr(Expr::Half(id, high)),
+        }
+    }
+
     fn term(&self, var: VarId) -> Form {
         Form {
             base: self.zero,
@@ -688,7 +775,11 @@ impl Builder<'_> {
             let index = self.scale(self.register(state, index)?, s);
             a = self.plus(a, index);
         }
-        Some(a)
+        // An unknown dword bounds no address.
+        (!a.terms
+            .iter()
+            .any(|&(var, _)| matches!(self.vars[var], Var::Pair(_))))
+        .then_some(a)
     }
 
     fn frame_offset(&self, form: &Form) -> Option<i32> {
@@ -772,17 +863,19 @@ impl Builder<'_> {
         if bytes != 4 {
             return None;
         }
-        if let Some(slot) = self.slot_of(&addr)
-            && let Some(value) = state.slots.get(&slot)
-        {
-            return value.clone();
-        }
-        Some(match addr.invariant() {
-            Some(addr) => self.word(addr),
-            None => {
-                let var = self.variable(Var::Gathered(addr));
-                self.term(var)
-            }
+        self.followed_dword(state, &addr).unwrap_or_else(|| {
+            let var = self.variable(Var::Gathered(addr));
+            Some(self.term(var))
+        })
+    }
+
+    /// The dword at an invariant address, by the unit's own stores.
+    fn followed_dword(&mut self, state: &State, addr: &Form) -> Option<Value> {
+        let id = addr.invariant()?;
+        let stored = self.slot_of(addr).and_then(|slot| state.slots.get(&slot));
+        Some(match stored {
+            Some(value) => value.clone(),
+            None => Some(self.word(id)),
         })
     }
 
@@ -883,6 +976,16 @@ impl Builder<'_> {
         Some(value)
     }
 
+    /// A masked value and a constant mask.
+    fn masked_with(&mut self, a: &Form, b: &Form) -> Value {
+        let Expr::Constant(bits) = self.exprs[b.invariant()?] else {
+            return None;
+        };
+        let mask = self.mask(&Some(a.clone()))?;
+        let mask = self.masked_and(mask, bits);
+        self.masked(mask)
+    }
+
     fn alu(&mut self, op: Alu, a: Value, b: Value) -> Value {
         let (a, b) = (a?, b?);
         Some(match op {
@@ -913,6 +1016,7 @@ impl Builder<'_> {
                 };
                 match folded {
                     Some(value) => value,
+                    None if let Some(value) = self.masked_with(&a, &b) => value,
                     None => {
                         let max = match (self.bound(&a), self.bound(&b)) {
                             (Some(x), Some(y)) => x.min(y),
@@ -964,6 +1068,10 @@ impl Builder<'_> {
         }
         if inst.effects.writes != crate::translate::front::flags::FlagSet::NONE {
             state.test = None;
+        }
+        // Only a target that entry registers name can be checked once.
+        if inst.expects.is_some() {
+            return None;
         }
         match inst.op {
             Op::Nop | Op::Jmp(_) | Op::Jcc(Cc::Flags(_), _) => {}
@@ -1074,6 +1182,16 @@ impl Builder<'_> {
                             }
                         })
                     }
+                    (ShiftKind::Shr, a, Some(n))
+                        if n != 0
+                            && let Some(mask) = self.mask(&a) =>
+                    {
+                        let mask = self.masked_shr(mask, n);
+                        self.masked(mask)
+                    }
+                    (ShiftKind::Sar, a, Some(16)) => {
+                        self.words(&a).map(|[_, high]| self.term(high))
+                    }
                     (ShiftKind::Shr, a, Some(n)) if n != 0 => {
                         let max = a.and_then(|a| self.bound(&a)).unwrap_or(u32::MAX);
                         Some(self.bounded(max >> n))
@@ -1137,8 +1255,19 @@ impl Builder<'_> {
                     Narrow8or16::Byte(_) => false,
                     Narrow8or16::Word(_) => true,
                 };
-                let value = (!signed).then(|| self.bounded(if word { 0xffff } else { 0xff }));
+                let value = match source {
+                    _ if !signed => Some(self.bounded(if word { 0xffff } else { 0xff })),
+                    Narrow8or16::Word(reg) => {
+                        let value = self.register(state, reg);
+                        self.words(&value).map(|[low, _]| self.term(low))
+                    }
+                    _ => None,
+                };
                 state.put(dst, value);
+            }
+            Op::Integer(Integer::Complement(dst, width)) => {
+                self.part(state, dst, width, record)?;
+                self.put_part(state, dst, width, record)?;
             }
             Op::Narrow(op, width, dst, src) => {
                 if op.is_some() {
@@ -1197,6 +1326,10 @@ impl Builder<'_> {
                     Fast::Sqrt | Fast::Leaf(_) => return None,
                     _ => (0, false),
                 };
+                state.mmx = Default::default();
+                if x.flag_compare().is_some() {
+                    state.test = None;
+                }
                 if let Some(mem) = x.mem {
                     if width == 0 {
                         return None;
@@ -1212,6 +1345,7 @@ impl Builder<'_> {
                 }
             }
             Op::Fild64(mem, ..) => {
+                state.mmx = Default::default();
                 let addr = self.address(state, mem)?;
                 self.read(state, addr, 8, record);
             }
@@ -1226,6 +1360,7 @@ impl Builder<'_> {
                 self.write(state, addr, s.width, None, record);
             }
             Op::Simd(s) => {
+                let value = self.packed(state, s);
                 if s.memory() {
                     let addr = self.address(state, s.mem)?;
                     if s.aligned && self.rows.is_some() {
@@ -1240,8 +1375,13 @@ impl Builder<'_> {
                         self.read(state, addr, s.width, record);
                     }
                 }
-                if let Loc::Gpr(reg) = s.dst {
-                    state.put(reg, None);
+                match s.dst {
+                    Loc::Gpr(reg) => {
+                        let [low, _] = value;
+                        state.put(reg, low);
+                    }
+                    Loc::Mmx(reg) => state.mmx[usize::from(reg)] = value,
+                    _ => {}
                 }
             }
             _ => return None,
@@ -1249,10 +1389,107 @@ impl Builder<'_> {
         Some(())
     }
 
+    /// The dwords an instruction leaves in an MMX register, or the one it
+    /// moves to a general register: words, products of words and masks, as
+    /// texture steps compute pixel addresses and weights. Row entries
+    /// evaluate only the original expressions, so row proofs follow none.
+    fn packed(&mut self, state: &mut State, s: Simd) -> [Value; 2] {
+        const NONE: [Value; 2] = [None, None];
+        if self.rows.is_some() || !s.mmx() {
+            return NONE;
+        }
+        let old = match s.dst {
+            Loc::Mmx(reg) => state.mmx[usize::from(reg)].clone(),
+            _ => NONE,
+        };
+        match (s.kind, s.dst, s.src) {
+            (Kind::Move, Loc::Mmx(_), Loc::Mmx(src)) if s.width == 8 => {
+                state.mmx[usize::from(src)].clone()
+            }
+            (Kind::Move, Loc::Gpr(_), Loc::Mmx(src)) => {
+                let [low, _] = &mut state.mmx[usize::from(src)];
+                if low.is_none() {
+                    let words = std::array::from_fn(|_| self.variable(Var::Word));
+                    let pair = self.variable(Var::Pair(words));
+                    *low = Some(self.term(pair));
+                }
+                [low.clone(), None]
+            }
+            // Products wrap to a dword, as addresses do.
+            (Kind::MulAdd, Loc::Mmx(_), Loc::Mem) => {
+                let product = self.words(&old[0]).and_then(|words| {
+                    let [factor, _] = self.parameters(state, s.mem)?;
+                    let mut sum = self.form(self.zero);
+                    for (word, high) in words.into_iter().zip([false, true]) {
+                        let factor = self.half(factor, high);
+                        let term = self.scale(self.term(word), factor);
+                        sum = self.plus(sum, term);
+                    }
+                    Some(sum)
+                });
+                [product, None]
+            }
+            (Kind::Logic(Logic::And), Loc::Mmx(_), Loc::Mem) => self
+                .parameters(state, s.mem)
+                .map_or(NONE, |masks| masks.map(|mask| self.masked(mask))),
+            (Kind::ShiftImm(ShiftImm::Ushr, 1), ..) if (1..16).contains(&s.imm) => {
+                let n = u32::from(s.imm);
+                old.map(|value| {
+                    let mask = self.mask(&value)?;
+                    let mask = self.masked_shr(mask, n);
+                    let mask = self.masked_and(mask, (0xffff >> n) * 0x1_0001);
+                    self.masked(mask)
+                })
+            }
+            // The saturated dwords of dst become the words of the low dword.
+            (Kind::Pack(Narrowing::Sqxtn, 1), ..) => {
+                let mask = match old.map(|value| self.mask(&value)) {
+                    [Some(low), Some(high)] => {
+                        let low = self.expr(Expr::Saturated(low));
+                        let high = self.expr(Expr::Saturated(high));
+                        let shift = self.constant(1 << 16);
+                        let high = self.mul(high, shift);
+                        let mask = self.add(low, high);
+                        self.masked(mask)
+                    }
+                    _ => None,
+                };
+                [mask, None]
+            }
+            _ => NONE,
+        }
+    }
+
+    /// The two dwords of an 8-byte operand that no iteration changes.
+    fn parameters(&mut self, state: &mut State, mem: Mem) -> Option<[ExprId; 2]> {
+        let low = self.address(state, mem)?;
+        let four = self.imm(4);
+        let high = self.plus(low.clone(), four);
+        let mut dword = |addr| self.followed_dword(state, &addr)??.invariant();
+        Some([dword(low)?, dword(high)?])
+    }
+
     fn refine(&self, at: usize, taken: bool, state: &mut State) {
         let Op::Jcc(Cc::Flags(cond), _) = self.trace.insts[at].op else {
             return;
         };
+        if matches!(cond, Cond::e | Cond::ne) {
+            if self.graph.leaf[at] {
+                return;
+            }
+            let value = match &state.test {
+                Some(Test::Zero(a)) => a.invariant(),
+                Some(Test::Compare(a, b)) if b.invariant() == Some(self.zero) => a.invariant(),
+                _ => None,
+            };
+            if let Some(value) = value {
+                let limit = Limit::Zero(value, taken == (cond == Cond::e));
+                if !state.limits.contains(&limit) {
+                    state.limits.push(limit);
+                }
+            }
+            return;
+        }
         if !matches!((cond, taken), (Cond::b, true) | (Cond::ae, false)) {
             return;
         }
@@ -1262,11 +1499,22 @@ impl Builder<'_> {
         let [(v, coefficient)] = a.terms.as_slice() else {
             return;
         };
+        if let (Var::Word, Expr::Constant(offset), Some(bound)) =
+            (&self.vars[*v], self.exprs[a.base], b.invariant())
+            && *coefficient == self.one
+            && (offset as i32).unsigned_abs() <= 1 << 16
+        {
+            let limit = Limit::Below(*v, offset, bound);
+            if !state.limits.contains(&limit) {
+                state.limits.push(limit);
+            }
+            return;
+        }
         if a.base == self.one
             && *coefficient == self.one
             && matches!(self.vars[*v], Var::Remainder { divisor, normalized: true } if b.invariant() == Some(divisor))
         {
-            state.limits.push(Limit { var: *v, trim: 1 });
+            state.limits.push(Limit::Trim(*v));
         }
     }
 
@@ -1369,6 +1617,16 @@ impl Builder<'_> {
             let b = Some(self.slot_word(offset));
             let value = self.join_value(a, &state.limits, b, &incoming.limits, 0);
             state.slots.insert(offset, value);
+        }
+        for (a, b) in state
+            .mmx
+            .iter_mut()
+            .flatten()
+            .zip(incoming.mmx.iter().flatten())
+        {
+            if a != b {
+                *a = None;
+            }
         }
         state.cdq &= incoming.cdq;
         state.entry_reads |= incoming.entry_reads;
@@ -1580,9 +1838,7 @@ impl Builder<'_> {
             {
                 self.add(a.base, self.one)
             }
-            (Test::Zero(a), Cond::ns, true) | (Test::Zero(a), Cond::s, false)
-                if self.rows.is_some() =>
-            {
+            (Test::Zero(a), Cond::ns, true) | (Test::Zero(a), Cond::s, false) => {
                 let [(induction, scale)] = *a.terms.as_slice() else {
                     return None;
                 };
@@ -1699,7 +1955,10 @@ impl Builder<'_> {
                     if let Some(word) = known
                         .or_else(|| self.reloaded_word(a, first.regs[r].as_ref()?))
                         .or_else(|| {
-                            self.mirrored_word(a, first.regs[r].as_ref()?, &first, &initial.slots)
+                            // A register the loop only saves and restores
+                            // needs no word to follow it.
+                            let back = first.regs[r].as_ref().filter(|&back| back != a)?;
+                            self.mirrored_word(a, back, &first, &initial.slots)
                         })
                         && &word != a
                     {
@@ -1719,6 +1978,7 @@ impl Builder<'_> {
         let mut before = initial.clone();
         before.test = None;
         before.cdq = false;
+        before.mmx = Default::default();
         for (r, recurrence) in recurring.iter_mut().enumerate() {
             *recurrence = self.recurrence(initial.regs[r].clone(), first.regs[r].clone(), var);
             before.regs[r] = recurrence.as_ref().map(|(v, _)| v.clone());
@@ -1788,6 +2048,7 @@ impl Builder<'_> {
         after.cdq = false;
         after.entry_reads |= used | initial.entry_reads;
         after.limits = initial.limits;
+        after.mmx = Default::default();
         if head == 0 {
             let mut affine = [None; 8];
             let starts = slots.iter().filter_map(|(&slot, recurrence)| {
@@ -2012,10 +2273,28 @@ fn observe_expr(exprs: &[Expr], regs: &[u32; 8], id: ExprId) -> Option<u32> {
             Expr::SignTrip(a, shift) => values[a].map(|a| sign_trip(a, shift)),
             Expr::Shr(a, n) => values[a].map(|a| a >> n),
             Expr::And(a, mask) => values[a].map(|a| a & mask),
+            Expr::Half(a, high) => values[a].map(|a| half(a, high)),
+            Expr::Saturated(a) => values[a].map(saturated),
         };
         values.push(value);
     }
     values[id]
+}
+
+/// A sign-extended word of `value`.
+fn half(value: u32, high: bool) -> u32 {
+    let word = if high { value >> 16 } else { value };
+    i32::from(word as i16) as u32
+}
+
+/// The bits a dword without bits outside `mask` has as a saturated word: its
+/// own if it cannot saturate.
+fn saturated(mask: u32) -> u32 {
+    if mask <= i16::MAX as u32 {
+        mask
+    } else {
+        0xffff
+    }
 }
 
 fn sign_trip(first: u32, shift: u32) -> u32 {
@@ -2102,6 +2381,7 @@ impl Proof {
             State {
                 regs,
                 slots: BTreeMap::new(),
+                mmx: Default::default(),
                 limits: Vec::new(),
                 test: None,
                 cdq: false,
@@ -2167,14 +2447,21 @@ impl Proof {
         let mut vars = Vec::new();
         let outer = b.outer;
         for effect in &mut effects {
-            effect
-                .limits
-                .retain(|l| effect.addr.terms.iter().any(|&(var, _)| var == l.var));
+            // The optimizer may hoist a read of one address past the branch
+            // that guards it, so only a varying address stays conditional.
+            effect.limits.retain(|l| match *l {
+                Limit::Trim(v) | Limit::Below(v, ..) => {
+                    effect.addr.terms.iter().any(|&(var, _)| var == v)
+                }
+                Limit::Zero(..) => !effect.addr.terms.is_empty(),
+            });
             for (v, _) in &mut effect.addr.terms {
                 *v = renumber(&b.vars, *v, &mut ids, &mut vars);
             }
             for l in &mut effect.limits {
-                l.var = ids[&l.var];
+                if let Limit::Trim(v) | Limit::Below(v, ..) = l {
+                    *v = ids[v];
+                }
             }
         }
         let mut checks = Vec::new();
@@ -2811,6 +3098,13 @@ impl Proof {
         scratch: &mut Evaluation,
         read: &mut impl FnMut(u32) -> Option<u32>,
     ) -> Option<Option<(i64, i64)>> {
+        for limit in limits {
+            if let Limit::Zero(value, zero) = *limit
+                && (self.value(value, cpu, scratch, read)? == 0) != zero
+            {
+                return Some(None);
+            }
+        }
         let base = i64::from(self.value(form.base, cpu, scratch, read)?);
         let (mut lo, mut hi) = (base, base);
         for &(var, coefficient) in &form.terms {
@@ -2824,15 +3118,27 @@ impl Proof {
                     normalized,
                 } => {
                     let n = i64::from(self.value(divisor, cpu, scratch, read)?);
-                    let trim = limits
-                        .iter()
-                        .filter(|l| l.var == var)
-                        .map(|l| l.trim)
-                        .max()
-                        .unwrap_or(0);
-                    (if normalized { 0 } else { 1 - n }, n - 1 - i64::from(trim))
+                    let trim = i64::from(limits.contains(&Limit::Trim(var)));
+                    (if normalized { 0 } else { 1 - n }, n - 1 - trim)
                 }
                 Var::Bounded(max) => (0, i64::from(max)),
+                Var::Masked(mask) => (0, i64::from(self.value(mask, cpu, scratch, read)?)),
+                Var::Word => {
+                    let mut range = (i64::from(i16::MIN), i64::from(i16::MAX));
+                    for limit in limits {
+                        let Limit::Below(word, offset, bound) = *limit else {
+                            continue;
+                        };
+                        let bound = i64::from(self.value(bound, cpu, scratch, read)?);
+                        // Past this no sign follows from the compare.
+                        if word == var && bound <= 1 << 31 {
+                            let offset = i64::from(offset as i32);
+                            range.0 = range.0.max(-offset);
+                            range.1 = range.1.min(bound - 1 - offset);
+                        }
+                    }
+                    range
+                }
                 Var::Gathered(_) => self.gathered(var, cpu, scratch, read)?,
                 _ => return None,
             };
@@ -2949,6 +3255,8 @@ impl Proof {
             Expr::SignTrip(a, shift) => sign_trip(self.value(a, cpu, scratch, read)?, shift),
             Expr::Shr(a, n) => self.value(a, cpu, scratch, read)? >> n,
             Expr::And(a, mask) => self.value(a, cpu, scratch, read)? & mask,
+            Expr::Half(a, high) => half(self.value(a, cpu, scratch, read)?, high),
+            Expr::Saturated(a) => saturated(self.value(a, cpu, scratch, read)?),
         };
         scratch.values[id] = Some(value);
         Some(value)
@@ -3170,6 +3478,52 @@ pub(crate) mod tests {
 
     // spec: A64-TR-9
     #[test]
+    fn rows_that_fill_their_pitch_split_when_they_skip_the_odd_pixel() {
+        // Each row copies EDX dwords and, when a frame flag is set, one more
+        // past them, which is the next row's first.
+        let proof = proved(|a: &mut CodeAssembler| {
+            let (mut row, mut pixel, mut even) =
+                (a.create_label(), a.create_label(), a.create_label());
+            a.set_label(&mut row).unwrap();
+            a.mov(ebx, edx).unwrap();
+            a.set_label(&mut pixel).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ebx).unwrap();
+            a.jne(pixel).unwrap();
+            a.cmp(dword_ptr(esp + 8), 0).unwrap();
+            a.je(even).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut even).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(row).unwrap();
+            a.int3().unwrap();
+        })
+        .expect("rows with an optional tail");
+        assert!(proof.splits());
+        let cpu = CpuState {
+            regs: [0, 3, 8, 0, FRAME, 0, INPUT, OUTPUT],
+            ..CpuState::default()
+        };
+        let mut scratch = Evaluation::default();
+        let mut rows = |odd: u32| {
+            let read = |addr| (addr == FRAME + 8).then_some(odd);
+            let ranges = proof.evaluate(&cpu, &mut scratch, read).unwrap().to_vec();
+            (ranges, proof.plan(&cpu, &mut scratch, read))
+        };
+        let (ranges, plan) = rows(0);
+        assert_eq!(plan.expect("even rows").iterations, 3);
+        assert!(ranges.contains(&range(OUTPUT, 3 * 32, true)));
+        let (ranges, plan) = rows(1);
+        assert!(plan.is_none(), "a row writes the next one's first dword");
+        assert!(ranges.contains(&range(OUTPUT, 3 * 32 + 4, true)));
+    }
+
+    // spec: A64-TR-9
+    #[test]
     fn iterations_that_exchange_state_do_not_split() {
         let exchanges: [&dyn Fn(&mut CodeAssembler); 4] = [
             // An integer accumulator.
@@ -3365,6 +3719,205 @@ pub(crate) mod tests {
                 .is_none_or(|proof| proof.evaluate(&cpu, &mut scratch, read).is_none()),
             "a sign-extended index is unbounded"
         );
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn a_saved_and_restored_pointer_needs_no_stack_word() {
+        let proof = Proof::build(&trace(|a| {
+            let (mut row, mut pixel) = (a.create_label(), a.create_label());
+            a.set_label(&mut row).unwrap();
+            a.push(ecx).unwrap();
+            a.push(esi).unwrap();
+            a.mov(ecx, 5).unwrap();
+            a.set_label(&mut pixel).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(pixel).unwrap();
+            a.pop(esi).unwrap();
+            a.pop(ecx).unwrap();
+            a.dec(ecx).unwrap();
+            a.jne(row).unwrap();
+            a.int3().unwrap();
+        }))
+        .expect("saved pointer proof");
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = 8;
+        cpu.regs[4] = FRAME;
+        cpu.regs[6] = INPUT;
+        cpu.regs[7] = OUTPUT;
+        let mut scratch = Evaluation::default();
+        // The words below ESP hold anything before the first row.
+        let ranges = proof.evaluate(&cpu, &mut scratch, |_| Some(0)).unwrap();
+        assert!(ranges.contains(&range(INPUT, 5 * 4, false)));
+        assert!(ranges.contains(&range(OUTPUT, 8 * 5 * 4, true)));
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn an_x87_compare_ends_the_bounds_of_an_integer_compare() {
+        let store = |compare: bool| {
+            Proof::build(&trace(|a| {
+                let (mut head, mut skip) = (a.create_label(), a.create_label());
+                a.set_label(&mut head).unwrap();
+                a.movd(edx, mm7).unwrap();
+                a.movsx(eax, dx).unwrap();
+                a.cmp(eax, 4).unwrap();
+                if compare {
+                    a.fcomi(st0, st1).unwrap();
+                }
+                a.jae(skip).unwrap();
+                a.mov(dword_ptr(edi + eax * 4), ebx).unwrap();
+                a.set_label(&mut skip).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(head).unwrap();
+                a.int3().unwrap();
+            }))
+        };
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = 5;
+        cpu.regs[7] = OUTPUT;
+        let mut scratch = Evaluation::default();
+        let mut written = |compare: bool| {
+            store(compare)
+                .expect("word store proof")
+                .evaluate(&cpu, &mut scratch, |_| None)
+                .map(<[_]>::to_vec)
+                .unwrap()
+        };
+        assert!(written(false).contains(&range(OUTPUT, 4 * 4, true)));
+        // Without the compare, the index is any signed word.
+        let any = range(OUTPUT - 0x8000 * 4, 0x1_0000 * 4, true);
+        assert_eq!(written(true), [any]);
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn an_x87_load_ends_the_bounds_of_mmx_registers() {
+        // FILD writes a register that MMX shares, so its mask is gone.
+        let table = |load: bool| {
+            Proof::build(&trace(|a| {
+                let mut head = a.create_label();
+                a.set_label(&mut head).unwrap();
+                a.pand(mm7, qword_ptr(ebp + 0x10)).unwrap();
+                if load {
+                    a.fild(qword_ptr(ebp + 0x18)).unwrap();
+                }
+                a.movd(eax, mm7).unwrap();
+                a.mov(edx, dword_ptr(esi + eax)).unwrap();
+                a.mov(dword_ptr(edi), edx).unwrap();
+                a.add(edi, 4).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(head).unwrap();
+                a.int3().unwrap();
+            }))
+        };
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = 5;
+        cpu.regs[4..8].copy_from_slice(&[FRAME, PARAMS, INPUT, OUTPUT]);
+        let mut scratch = Evaluation::default();
+        let ranges = table(false)
+            .expect("masked table proof")
+            .evaluate(&cpu, &mut scratch, |_| Some(0xfc))
+            .unwrap();
+        assert!(ranges.contains(&range(INPUT, 0xfc + 4, false)));
+        assert!(
+            table(true).ok().is_none_or(|proof| {
+                proof.evaluate(&cpu, &mut scratch, |_| Some(0xfc)).is_none()
+            })
+        );
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn bounds_texels_addressed_by_packed_coordinates() {
+        const WEIGHTS: u32 = 0x60000;
+        // Pixels sampled at 16.16 coordinates: words y and x, checked against
+        // the height and, unless `open`, the width, address the texel and its
+        // right neighbor; bits of x's fraction pick a weight.
+        let sample = |open: bool| {
+            trace(|a| {
+                let (mut pixel, mut edge, mut skip) =
+                    (a.create_label(), a.create_label(), a.create_label());
+                a.set_label(&mut pixel).unwrap();
+                a.movq(mm1, mm7).unwrap();
+                a.movq(mm2, mm7).unwrap();
+                a.psrad(mm1, 16).unwrap();
+                a.packssdw(mm1, mm6).unwrap();
+                a.movd(edx, mm1).unwrap();
+                a.pmaddwd(mm1, qword_ptr(ebp + 0x10)).unwrap();
+                a.movd(ebx, mm1).unwrap();
+                a.movsx(eax, dx).unwrap();
+                a.sar(edx, 16).unwrap();
+                a.pand(mm2, qword_ptr(ebp + 0x18)).unwrap();
+                a.psrlw(mm2, 9).unwrap();
+                a.packssdw(mm2, mm6).unwrap();
+                a.paddd(mm7, qword_ptr(ebp + 0x20)).unwrap();
+                a.cmp(edx, dword_ptr(ebp + 0x28)).unwrap();
+                a.jae(skip).unwrap();
+                if !open {
+                    a.cmp(eax, dword_ptr(ebp + 0x2c)).unwrap();
+                    a.jae(edge).unwrap();
+                }
+                a.movd(mm0, dword_ptr(esi + ebx)).unwrap();
+                a.set_label(&mut edge).unwrap();
+                a.inc(eax).unwrap();
+                a.cmp(eax, dword_ptr(ebp + 0x2c)).unwrap();
+                a.jae(skip).unwrap();
+                a.movd(mm3, dword_ptr(esi + ebx + 4)).unwrap();
+                a.movd(edx, mm2).unwrap();
+                a.mov(eax, edx).unwrap();
+                a.and(edx, 0xffff).unwrap();
+                a.shr(eax, 16).unwrap();
+                a.pmulhw(mm0, qword_ptr(edx + WEIGHTS as i32)).unwrap();
+                a.pmulhw(mm3, qword_ptr(eax + WEIGHTS as i32 + 0x1000))
+                    .unwrap();
+                a.paddw(mm0, mm3).unwrap();
+                a.movd(dword_ptr(edi), mm0).unwrap();
+                a.set_label(&mut skip).unwrap();
+                a.add(edi, 4).unwrap();
+                a.dec(ecx).unwrap();
+                a.jne(pixel).unwrap();
+                a.int3().unwrap();
+            })
+        };
+        const PITCH: u32 = 0x100;
+        let mut cpu = CpuState::default();
+        cpu.regs[1] = 5;
+        cpu.regs[4..8].copy_from_slice(&[FRAME, PARAMS, INPUT, OUTPUT]);
+        let mut scratch = Evaluation::default();
+        let mut evaluate = |open: bool, pitch: u32, fraction: u32, height: u32| {
+            let proof = Proof::build(&sample(open)).expect("texel proof");
+            let read = |addr: u32| match addr.wrapping_sub(PARAMS) {
+                0x10 => Some(pitch << 16 | 4),
+                0x18 => Some(fraction),
+                0x1c => Some(0),
+                0x28 => Some(height),
+                0x2c => Some(20),
+                _ => None,
+            };
+            proof.evaluate(&cpu, &mut scratch, read).map(<[_]>::to_vec)
+        };
+        let ranges = evaluate(false, PITCH, 0xf000, 10).unwrap();
+        assert!(ranges.contains(&range(INPUT, 9 * PITCH + 20 * 4, false)));
+        // Weights 0..=0x78 by eights, and the entry at zero for the high word.
+        assert!(ranges.contains(&range(WEIGHTS, 0x78 + 8, false)));
+        assert!(ranges.contains(&range(WEIGHTS + 0x1000, 8, false)));
+        assert!(ranges.contains(&range(OUTPUT, 5 * 4, true)));
+        // A bottom-up image, whose rows go down from its base.
+        let ranges = evaluate(false, PITCH.wrapping_neg(), 0xf000, 10).unwrap();
+        assert!(ranges.contains(&range(INPUT - 9 * PITCH, 9 * PITCH + 20 * 4, false)));
+        // A mask past the signed words saturates; its index may be any word.
+        let ranges = evaluate(false, PITCH, 0xf000_0000, 10).unwrap();
+        assert!(ranges.contains(&range(WEIGHTS, 0x1_0007, false)));
+        // A bound with its sign bit set admits negative words.
+        assert!(evaluate(false, PITCH, 0xf000, u32::MAX).is_none());
+        // Without a compare the word keeps its whole range, here past zero.
+        let ranges = evaluate(true, PITCH, 0xf000, 10).unwrap();
+        assert!(ranges.contains(&range(INPUT - 0x2_0000, 9 * PITCH + 0x4_0000, false)));
     }
 
     // spec: A64-TR-9
@@ -3878,5 +4431,36 @@ pub(crate) mod tests {
         let ranges = proof.evaluate(&cpu, &mut scratch, read).unwrap();
         assert!(ranges.contains(&range(INPUT, 0x200 + 16, false)));
         assert!(ranges.contains(&range(OUTPUT, 0x200 + 16, true)));
+    }
+
+    // spec: A64-TR-9
+    #[test]
+    fn sign_trip_head_loop_splits_outside_row_proofs() {
+        let proof = proved(|a| {
+            let mut loop_head = a.create_label();
+            a.set_label(&mut loop_head).unwrap();
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.xor(eax, 0x55aa_1234).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.add(esi, 4).unwrap();
+            a.add(edi, 4).unwrap();
+            a.dec(ecx).unwrap();
+            a.jns(loop_head).unwrap();
+            a.int3().unwrap();
+        })
+        .expect("1D sign-trip head loop");
+        assert!(proof.splits());
+        let cpu = CpuState {
+            regs: [0, 7, 0, 0, FRAME, 0, INPUT, OUTPUT],
+            ..CpuState::default()
+        };
+        let mut scratch = Evaluation::default();
+        let ranges = proof.evaluate(&cpu, &mut scratch, |_| None).unwrap();
+        assert!(ranges.contains(&range(INPUT, 8 * 4, false)));
+        assert!(ranges.contains(&range(OUTPUT, 8 * 4, true)));
+        let plan = proof
+            .plan(&cpu, &mut scratch, |_| None)
+            .expect("split plan");
+        assert_eq!(plan.iterations, 8);
     }
 }

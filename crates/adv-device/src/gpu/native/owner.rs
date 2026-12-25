@@ -6,7 +6,8 @@ use super::resources::Storage;
 use super::stream::{Binding, Bytes, Chunk, Command, Consumer, Draw, UploadSource, Waker};
 use super::{Depth, Image, backing, modern, pass};
 use crate::frame::{Base, Frame, Presenter, SwapImage};
-use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy};
+use crate::gpu::AlphaMode;
+use adv_gpu::encode::{Bind, BufferCopy, ColorAttachment, DepthAttachment, ImageCopy, Load};
 use adv_gpu::resource::BufferSlice;
 use adv_gpu::{Encoder, Extent, Queue, Rect, RenderPassDesc, Span, Token};
 use std::collections::VecDeque;
@@ -124,7 +125,7 @@ struct State {
     expansion: super::expand::Ring,
     uniforms: Vec<super::UniformWindow>,
     timestamp_pipeline: Option<adv_gpu::ComputePipeline>,
-    depths: Vec<Depth>,
+    depths: Vec<std::sync::Weak<backing::DepthBuffer>>,
     run: Run,
     chunks: VecDeque<Chunk>,
     cursor: (usize, usize),
@@ -746,7 +747,7 @@ impl State {
                     extent(rect),
                 );
             }
-            Command::DiscardDepth(depth) => depth.0.owner.lock().unwrap().discard(),
+            Command::DiscardDepth(depth) => self.track_depth(&depth).discard(),
             Command::Readback {
                 image,
                 regions,
@@ -986,10 +987,23 @@ impl State {
             .write_timestamp(&slot.set, slot.index, &pipeline)
     }
 
-    fn end_frame(&mut self) {
-        for depth in self.depths.drain(..) {
-            depth.0.owner.lock().unwrap().end_frame();
+    fn track_depth<'a>(
+        &mut self,
+        depth: &'a Depth,
+    ) -> std::sync::MutexGuard<'a, backing::DepthBacking> {
+        let mut backing = depth.0.owner.lock().unwrap();
+        if !backing.tracked {
+            self.depths.push(Arc::downgrade(&depth.0));
+            backing.tracked = true;
         }
+        backing
+    }
+    fn end_frame(&mut self) {
+        self.depths.retain(|depth| {
+            depth
+                .upgrade()
+                .is_some_and(|depth| depth.owner.lock().unwrap().end_frame())
+        });
     }
     fn submit(&mut self, image: Option<&mut adv_gpu::PresentImage>) -> adv_gpu::Result<Token> {
         let encoder = self
@@ -1025,18 +1039,7 @@ impl State {
         let depth_image = depth
             .as_ref()
             .map(|depth| {
-                if !self
-                    .depths
-                    .iter()
-                    .any(|other| Arc::ptr_eq(&other.0, &depth.0))
-                {
-                    self.depths.push(depth.clone());
-                }
-                depth
-                    .0
-                    .owner
-                    .lock()
-                    .unwrap()
+                self.track_depth(depth)
                     .attachment(depth, self.queue.device(), &run.passes)
             })
             .transpose()?;
@@ -1060,11 +1063,29 @@ impl State {
             let desc = RenderPassDesc {
                 colors: colors
                     .iter()
-                    .map(|view| ColorAttachment {
-                        view,
-                        load: plan.color.0,
-                        store: plan.color.1,
-                        resolve: None,
+                    .zip(&targets)
+                    .map(|(view, image)| {
+                        let mut load = plan.color.0;
+                        if let Load::Clear(color) = &mut load {
+                            if view.format() == adv_gpu::Format::B5g6r5Unorm {
+                                let quantize = |value: f64, shift: u32, max: f64| {
+                                    let channel = (value.clamp(0., 1.) * 255.).round() as u8;
+                                    f64::from(channel >> shift) / max
+                                };
+                                color[0] = quantize(color[0], 3, 31.);
+                                color[1] = quantize(color[1], 2, 63.);
+                                color[2] = quantize(color[2], 3, 31.);
+                                color[3] = 1.;
+                            } else if image.alpha_mode() == AlphaMode::Opaque {
+                                color[3] = 1.;
+                            }
+                        }
+                        ColorAttachment {
+                            view,
+                            load,
+                            store: plan.color.1,
+                            resolve: None,
+                        }
                     })
                     .collect(),
                 depth_stencil: depth_image.as_ref().map(|image| DepthAttachment {
@@ -2126,7 +2147,7 @@ struct Color {rgba:vec4<f32>}
 
     // spec: GFX-PASS-2
     #[test]
-    fn depth_is_transient_until_stored_and_becomes_transient_again() {
+    fn depth_is_transient_until_stored_and_a_discard_keeps_its_image() {
         let Some((device, queue)) = open() else {
             return;
         };
@@ -2168,10 +2189,24 @@ struct Color {rgba:vec4<f32>}
             Some((Load::Clear(1.), Store::Store))
         );
         h.producer.push(clear_depth());
-        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(Command::DiscardDepth(depth.clone()));
         h.producer.push(present(&image, whole(&image), 3));
         h.drain();
-        assert!(h.state.passes[2].transient);
+        assert!(!h.state.passes[2].transient);
+        assert_eq!(h.state.depths.len(), 1);
+        for _ in 0..backing::DEPTH_IDLE_FRAMES {
+            h.state.end_frame();
+        }
+        assert!(h.state.depths.is_empty());
+        h.producer.push(clear_depth());
+        h.producer.push(Command::DiscardDepth(depth));
+        h.producer.push(present(&image, whole(&image), 4));
+        h.drain();
+        assert!(h.state.passes[3].transient);
+        assert_eq!(
+            h.state.passes[2].depth,
+            Some((Load::Clear(1.), Store::DontCare))
+        );
     }
 
     // spec: GFX-INPUT-7, GFX-INPUT-1

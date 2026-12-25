@@ -1542,6 +1542,87 @@ fn bindless_128_sampled_images_use_cached_sets_with_128_push_constant_bytes() {
 
 // spec: GFX-CAP-4
 #[test]
+fn storage_aggregates_and_lanes_load_through_the_heap() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let source = "
+        struct Item { a: vec4<u32>, b: vec2<u32>, c: u32, d: array<u32, 5> }
+        @group(3) @binding(0) var<storage, read> items: array<Item>;
+        @group(3) @binding(1) var<storage, read_write> results: array<u32>;
+        fn whole(item: Item) -> u32 {
+            var sum = item.a.w + item.b.y + item.c;
+            for (var i = 0u; i < 5u; i++) { sum += item.d[i]; }
+            return sum;
+        }
+        @compute @workgroup_size(2) fn main(@builtin(local_invocation_id) id: vec3<u32>) {
+            let i = id.x;
+            results[i * 4u] = whole(items[i]);
+            results[i * 4u + 1u] = items[i].a.z;
+            results[i * 4u + 2u] = items[i].b[i];
+            let item = items[i];
+            results[i * 4u + 3u] = item.c;
+        }";
+    let shader = device
+        .create_shader(ShaderDesc {
+            source: Source::CompactIr(Box::new(naga::front::wgsl::parse_str(source).unwrap())),
+            identity: 117,
+            label: "storage loads",
+        })
+        .unwrap();
+    let pipeline = device
+        .create_compute_pipeline(
+            &ComputePipelineDesc {
+                entry: shader.entry("main", Stage::Compute).unwrap(),
+                bindings: [false, true]
+                    .into_iter()
+                    .zip(0..)
+                    .map(|(writable, slot)| Binding {
+                        slot,
+                        kind: BindingKind::StorageBuffer { writable },
+                        stages: Stages::COMPUTE,
+                    })
+                    .collect(),
+                label: "storage loads",
+            },
+            None,
+        )
+        .unwrap();
+    assert!(!device.caps().modern.contains(Modern::BINDLESS) || !pipeline.inner.compiled.classic);
+    let buffer = |usage, memory| {
+        device
+            .create_buffer(&BufferDesc {
+                size: 96,
+                usage,
+                memory,
+                label: "storage loads",
+            })
+            .unwrap()
+    };
+    // Each item spans twelve words, numbered in order.
+    let items = buffer(BufferUsage::STORAGE, Memory::Upload);
+    let words: Vec<u8> = (0..24u32).flat_map(u32::to_ne_bytes).collect();
+    // No submission reads the buffer yet.
+    let mapped = unsafe { &mut *items.mapped().unwrap().as_ptr() };
+    mapped[..96].copy_from_slice(&words);
+    let results = buffer(BufferUsage::STORAGE | BufferUsage::COPY_SRC, Memory::Device);
+    let output = readback(&device, 32);
+    let mut encoder = queue.encoder("storage loads");
+    let mut pass = encoder.compute_pass(&ComputePassDesc {
+        timestamps: None,
+        label: "storage loads",
+    });
+    pass.set_pipeline(&pipeline);
+    pass.bind(0, Bind::StorageBuffer(items.slice(0..96)));
+    pass.bind(1, Bind::StorageBuffer(results.slice(0..32)));
+    pass.dispatch(1, 1, 1);
+    drop(pass);
+    encoder.copy_buffer(results.slice(0..32), &output, 0);
+    finish(&mut queue, encoder);
+    let expected = [59u32, 2, 4, 6, 155, 14, 17, 18];
+    assert_eq!(bytes(&output), expected.map(u32::to_ne_bytes).concat());
+}
+
+// spec: GFX-CAP-4
+#[test]
 fn compact_storage_length_tracks_the_bound_slice() {
     for (disable, component) in [
         (Modern::empty(), false),
@@ -1707,8 +1788,8 @@ fn storage_slice_struct_atomics_keep_dispatch_offsets() {
         let records = buffer(stride * 5, "atomic records");
         let output = buffer(64 * 4, "atomic returns");
         if device.caps().modern.contains(Modern::BINDLESS) {
-            assert_eq!(zero.inner.0.storage, Some(0));
-            assert!(records.inner.0.storage.unwrap() >= 1);
+            assert_eq!(zero.inner.0.storage.get().copied(), Some(0));
+            assert!(*records.inner.0.storage.get().unwrap() >= 1);
         }
         let bindings: Vec<_> = (0..2)
             .map(|slot| Binding {
@@ -1969,7 +2050,7 @@ fn startup_canaries_and_health_cache_round_trip() {
                     label: "first storage slot",
                 })
                 .unwrap();
-            assert_eq!(first.inner.0.storage, Some(0));
+            assert_eq!(first.inner.0.storage.get().copied(), Some(0));
             drop(first);
             queue.poll().unwrap();
         }
@@ -2512,4 +2593,189 @@ fn oom_reaps_completed_work_ahead_of_the_waiter() {
         assert!(context.retired.lock().unwrap().is_empty());
         drop(resume);
     }
+}
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
+fn optional_copy_descriptors_leave_room_for_required_storage() {
+    let (device, mut queue) = gpu!(Modern::empty());
+    let Some(heap) = &device.inner.0.heap else {
+        return;
+    };
+    let _first = device.ring(65536).unwrap();
+    let before = heap.used(3);
+    let extra = heap.counts[3].saturating_sub(1024) as usize;
+    let mut held = Vec::new();
+    for _ in 0..=extra {
+        let buffer = device
+            .create_buffer(&BufferDesc {
+                size: 8192,
+                usage: BufferUsage::COPY_SRC,
+                memory: Memory::Shared,
+                label: "optional upload",
+            })
+            .unwrap();
+        if !buffer.desc().usage.contains(BufferUsage::STORAGE)
+            || buffer.inner.0.try_storage_index(true).is_none()
+        {
+            break;
+        }
+        held.push(buffer);
+    }
+    assert_eq!(held.len(), extra);
+    assert_eq!(heap.used(3), before + extra);
+    let _ring = device.ring(65536).unwrap();
+    assert_eq!(heap.used(3), before + extra + 1);
+    drop(held);
+    queue.trim().unwrap();
+    assert_eq!(heap.used(3), before + 1);
+    let result = readback(&device, 8192);
+    assert_eq!(result.mapped_prefix(64).unwrap().len(), 64);
+    if extra > 0 {
+        assert!(result.inner.0.try_storage_index(true).is_some());
+    }
+}
+
+// spec: GFX-SAMPLER-4 GFX-REC-10
+#[test]
+fn shader_copies_move_the_same_bytes_as_native_ones() {
+    for disable in [Modern::empty(), Modern::all()] {
+        let (device, mut queue) = gpu!(disable);
+        let size = Extent {
+            width: 61,
+            height: 47,
+            depth_or_layers: 2,
+        };
+        let image = |view_formats| {
+            device
+                .create_image(&ImageDesc {
+                    dimension: Dimension::D2,
+                    size,
+                    format: Format::Bgra8Unorm,
+                    mips: 2,
+                    samples: 1,
+                    usage: Usage::COLOR | Usage::SAMPLED | Usage::COPY_SRC | Usage::COPY_DST,
+                    view_formats,
+                    label: "copied image",
+                })
+                .unwrap()
+        };
+        // Declared view formats keep the reference on native commands.
+        let (shaded, native) = (image(&[]), image(&[Format::Bgra8Srgb]));
+        let buffer = |memory| {
+            device
+                .create_buffer(&BufferDesc {
+                    size: 1 << 15,
+                    usage: BufferUsage::COPY_SRC | BufferUsage::COPY_DST | BufferUsage::STORAGE,
+                    memory,
+                    label: "copied bytes",
+                })
+                .unwrap()
+        };
+        let source = buffer(Memory::Upload);
+        // SAFETY: No submission uses the buffer yet.
+        for (i, byte) in unsafe { &mut *source.mapped().unwrap().as_ptr() }
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = (i * 7 + (i >> 8) * 13) as u8;
+        }
+        let results: Vec<_> = (0..3).map(|_| buffer(Memory::Readback)).collect();
+        // SAFETY: As above.
+        for result in &results {
+            unsafe { &mut *result.mapped().unwrap().as_ptr() }.fill(0xa5);
+        }
+        for (mip, whole) in [(0, (61, 47)), (1, (30, 23))] {
+            let at = |image, origin| ImageCopy {
+                image,
+                mip,
+                layer: 1,
+                origin,
+            };
+            let bytes_at = |buffer, offset, row_pitch| BufferCopy {
+                buffer,
+                offset,
+                row_pitch,
+                rows: 0,
+            };
+            let extent = |(width, height)| Extent {
+                width,
+                height,
+                depth_or_layers: 1,
+            };
+            let part = extent((17, 9));
+            let mut encoder = queue.encoder("shader copies");
+            for image in [&shaded, &native] {
+                for (from, to, size) in [
+                    (bytes_at(&source, 0, 0), (0, 0, 0), extent(whole)),
+                    (bytes_at(&source, 1028, 100), (5, 3, 0), part),
+                ] {
+                    if std::ptr::eq(image, &shaded) {
+                        assert!(encoder.inner.draw_texels(from, at(image, to), size));
+                    } else {
+                        encoder.copy_buffer_to_image(from, at(image, to), size);
+                    }
+                }
+            }
+            for (offset, pitch, origin, size) in [
+                (0, 0, (0, 0, 0), extent(whole)),
+                (16388, 100, (7, 2, 0), part),
+            ] {
+                let to = |result| bytes_at(result, offset, pitch);
+                assert!(
+                    encoder
+                        .inner
+                        .dispatch_texels(at(&shaded, origin), to(&results[0]), size)
+                );
+                encoder.copy_image_to_buffer(at(&native, origin), to(&results[1]), size);
+            }
+            // The native image receives what the pass drew.
+            encoder.copy_image(
+                at(&shaded, (0, 0, 0)),
+                at(&native, (0, 0, 0)),
+                extent(whole),
+            );
+            encoder.copy_image_to_buffer(
+                at(&native, (0, 0, 0)),
+                bytes_at(&results[2], 0, 0),
+                extent(whole),
+            );
+            finish(&mut queue, encoder);
+            assert!(bytes(&results[0]) == bytes(&results[1]), "mip {mip}");
+            let len = (whole.0 * whole.1 * 4) as usize;
+            assert!(
+                bytes(&results[2])[..len] == bytes(&results[0])[..len],
+                "mip {mip} image"
+            );
+            assert_ne!(bytes(&results[0])[..64], [0xa5; 64]);
+        }
+    }
+}
+
+#[test]
+fn mali_granularity_covers_the_largest_tile_of_its_architecture() {
+    let reported = |side| open::TileGranularity {
+        tile: (side, side),
+        render_area: (side, side),
+    };
+    // Device IDs from user reports.
+    for (name, device, side) in [
+        ("Mali-G72", 0x6221_0030, 16),
+        ("Mali-G57", 0x9093_0010, 16),
+        ("Mali-G610", 0xa867_0000, 32),
+        ("Mali-G720", 0xc870_0000, 64),
+        ("Mali-G925", 0xd830_0010, 64),
+    ] {
+        for driver in [1, 16, side] {
+            assert_eq!(
+                reported(driver).cover_mali_tile(ARM, device),
+                reported(side),
+                "{name} reporting {driver}"
+            );
+        }
+    }
+    assert_eq!(
+        reported(1).cover_mali_tile(QUALCOMM, 0xa867_0000),
+        reported(1)
+    );
 }

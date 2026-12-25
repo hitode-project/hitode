@@ -93,6 +93,7 @@ export interface PendingTransaction {
   extraRegRoots: string[];
   managedRegRoots: string[];
   removeScope: RemoveScope;
+  removed: [Anchor, string][];
   stagingDir: string;
   createdAt: number;
 }
@@ -636,6 +637,7 @@ function getPreviewState(gameId: string): PreviewGameState {
         extraRegRoots: [],
         managedRegRoots: [],
         removeScope: "all",
+        removed: [],
         stagingDir: "",
         createdAt: now - 600_000,
       },
@@ -1060,11 +1062,15 @@ export async function exportSavesBatch(
   );
 }
 
+function pickFailed(error: unknown): never {
+  throw String(error) === "folder_access_denied" ? t("系统未授予此文件夹的读取权限。") : error;
+}
+
 export async function pickImportSources(folder: boolean): Promise<string[]> {
   if (!inTauri) {
     return [folder ? "/preview/all_cg_save" : "/preview/all_cg_save.zip"];
   }
-  return call<string[]>("save_pick_import_sources", { folder }, []);
+  return call<string[]>("save_pick_import_sources", { folder }, []).catch(pickFailed);
 }
 
 export async function previewImport(
@@ -1266,7 +1272,7 @@ export async function pickSaveLocation(gameId: string): Promise<ResolvedPickedLo
     void gameId;
     return { anchor: "userProfile", path: "Documents/MySaves", kind: "directory" };
   }
-  return call<ResolvedPickedLocation | null>("save_pick_location", { gameId }, null);
+  return call<ResolvedPickedLocation | null>("save_pick_location", { gameId }, null).catch(pickFailed);
 }
 
 export async function addManualSaveLocation(

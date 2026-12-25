@@ -300,7 +300,8 @@ fn decode(bytes: &[u8], key: &str, stage: Stage) -> Option<Translation> {
     }
     let mut parts = payload.splitn(4, '\n');
     let flags = parts.next()?.parse::<u8>().ok()?;
-    if flags > 3 {
+    // Depth, point size, and the two color-output bits are the only defined flags.
+    if flags & !0b1111 != 0 {
         return None;
     }
     let samplers_text = parts.next()?;
@@ -343,12 +344,15 @@ fn decode(bytes: &[u8], key: &str, stage: Stage) -> Option<Translation> {
         samplers,
         writes_depth: flags & 1 != 0,
         writes_point_size: flags & 2 != 0,
+        writes_color_mask: (flags >> 2) & 0x3,
     };
     translation.validate(stage).ok()?;
     Some(translation)
 }
 fn enqueue_save(directory: &Path, path: &Path, key: &str, tr: &Translation) {
-    let flags = u8::from(tr.writes_depth) | u8::from(tr.writes_point_size) << 1;
+    let flags = u8::from(tr.writes_depth)
+        | u8::from(tr.writes_point_size) << 1
+        | (tr.writes_color_mask & 0x3) << 2;
     let samplers = tr
         .samplers
         .iter()
@@ -441,6 +445,33 @@ mod tests {
         }
         std::fs::remove_dir(dir).unwrap();
     }
+    #[test]
+    // spec: GFX-CACHE-2
+    fn disk_cache_round_trips_pixel_color_outputs() {
+        let dir = std::env::temp_dir().join(format!("adv-output-cache-{}", std::process::id()));
+        for mask in [1, 3] {
+            // ps_2_0: mov oC0, c0; optionally mov oC1, c1.
+            let mut words = vec![0xffff0200, 0x02000001, 0x800f0800, 0xa0e40000];
+            if mask == 3 {
+                words.extend([0x02000001, 0x800f0801, 0xa0e40001]);
+            }
+            words.push(0xffff);
+            let shader = Shader::parse(&words).unwrap();
+            let key = key(&shader, false);
+            shader.translate_cached(&dir, false).unwrap();
+            sync_writer();
+            let bytes = std::fs::read(dir.join(format!("{key}.wgsl-cache"))).unwrap();
+            // A second translate_cached call alone could silently fall back to translation.
+            assert_eq!(
+                decode(&bytes, &key, Stage::Pixel)
+                    .unwrap()
+                    .writes_color_mask,
+                mask
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     // spec: GFX-CACHE-3
     fn aggregate_wgsl_eviction_leaves_unrelated_files() {

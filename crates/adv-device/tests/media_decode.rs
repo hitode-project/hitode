@@ -230,3 +230,35 @@ fn movie_audio_decodes_half_second_ahead() {
         "expected >= 500 ms audio frontier, got end_us={end_us} ({samples} samples)"
     );
 }
+
+/// Two seconds of 44.1 kHz stereo at 16 bits, encoded losslessly by Windows'
+/// own encoder: silence except for a noisy tone from 1.0 s to 1.5 s. The
+/// silence shares one packet, so the decoder's packet of delay is 1.2 s here.
+#[test]
+fn lossless_movie_audio_keeps_its_place() {
+    let clip = include_bytes!("fixtures/lossless.wma").to_vec();
+    let mut decoder = Decoder::open_memory(clip).unwrap();
+    assert_eq!(decoder.info().audio.as_ref().unwrap().codec, "wmalossless");
+    let mut samples = Vec::new();
+    for time in (0..=2_500_000).step_by(100_000) {
+        let update = decoder.frame_at(time).unwrap();
+        for frame in update.audio {
+            let position = samples.len() as u64 / 2 * 1_000_000 / 44_100;
+            assert!(
+                frame.pts_us.abs_diff(position) <= 2_000,
+                "{} at {position}",
+                frame.pts_us
+            );
+            samples.extend(frame.samples);
+        }
+        if update.ended {
+            break;
+        }
+    }
+    assert_eq!(samples.len(), 88_200 * 2);
+    let loud = |sample: &f32| sample.abs() > 0.001;
+    let first = samples.iter().position(loud).unwrap() / 2;
+    let last = samples.iter().rposition(loud).unwrap() / 2;
+    assert!((44_100..44_110).contains(&first), "{first}");
+    assert!((66_140..66_150).contains(&last), "{last}");
+}

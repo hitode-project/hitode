@@ -4,8 +4,7 @@ use encoding_rs::{BIG5, Encoding, GBK, SHIFT_JIS, UTF_8, WINDOWS_1252};
 
 mod case_table;
 mod cp950;
-mod evidence;
-pub use evidence::{TextScore, text_score};
+pub use adv_codepage::{TextScore, text_score};
 
 pub const CP_ACP: u32 = 0;
 pub const CP_OEMCP: u32 = 1;

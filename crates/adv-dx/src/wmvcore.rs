@@ -7,7 +7,7 @@ use adv_device::media::{self, CodecFormat, Demuxed};
 use adv_machine::{Env, Outcome};
 use adv_os::com::{Com, Iid, QueryError};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use crate::dshow::{
@@ -219,6 +219,7 @@ struct Stream {
 
 #[derive(Default)]
 struct Reader {
+    diagnostic_id: u64,
     /// The opened IStream with one reference held, or 0.
     source: u32,
     file: Option<u32>,
@@ -230,6 +231,37 @@ struct Reader {
     /// Machine event signaled by `wmvcore::pump` when any decode worker produces output.
     decode_wake: Option<adv_machine::Handle>,
     decode_ready: Arc<AtomicBool>,
+}
+
+const MAX_READER_EVENTS: usize = 512;
+
+// Keep the numeric codes stable for existing report readers.
+#[repr(u64)]
+enum ReaderEvent {
+    Open = 0,
+    Stream = 1,
+    OutputMapping = 2,
+    FormatCount = 3,
+    Selection = 5,
+    CompressedMode = 6,
+    Close = 8,
+    ClosingStream = 9,
+    OutputFormat = 10,
+    CloseCaller = 11,
+}
+
+fn reader_event(env: &mut Env<'_>, this: u32, event: ReaderEvent, first: u64, second: u64) {
+    let Some(id) = reader(env, this).map(|reader| reader.diagnostic_id) else {
+        return;
+    };
+    let diagnostics = env.ext.get_or_default::<NativeSamples>();
+    if diagnostics.reader_events.len() < MAX_READER_EVENTS {
+        diagnostics
+            .reader_events
+            .push([id, event as u64, first, second]);
+    } else {
+        diagnostics.reader_event_drops += 1;
+    }
 }
 
 impl Reader {
@@ -249,7 +281,7 @@ impl Reader {
                 allocator: 0,
                 output_allocator: 0,
                 allocator_used: false,
-                output_type: output_type(&s.format),
+                output_type: output_type(&s.format, output_subtypes(&s.format)[0]),
                 settings: BTreeMap::new(),
                 epoch: 0,
                 decoded: None,
@@ -468,7 +500,9 @@ fn create_sync_reader(
     output: GuestPtr<u32>,
 ) -> Outcome {
     let output = output.addr();
-    env.ext.get_or_default::<NativeSamples>().readers += 1;
+    let diagnostics = env.ext.get_or_default::<NativeSamples>();
+    diagnostics.readers += 1;
+    let diagnostic_id = diagnostics.readers;
     if output == 0 || !env.cpu.accessible(output, 4, Prot::WRITE) {
         return Outcome::Return(E_POINTER);
     }
@@ -485,6 +519,7 @@ fn create_sync_reader(
         return Outcome::Return(E_OUTOFMEMORY);
     };
     let reader = Reader {
+        diagnostic_id,
         scratch,
         ..Reader::default()
     };
@@ -647,6 +682,31 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             if !opened {
                 return r(NS_E_INVALID_REQUEST);
             }
+            let caller = env.caller();
+            let context = env.context;
+            reader_event(
+                env,
+                this,
+                ReaderEvent::CloseCaller,
+                u64::from(caller),
+                u64::from(context),
+            );
+            let stream_states: Vec<(u16, bool, bool)> = reader(env, this)
+                .unwrap()
+                .streams
+                .iter()
+                .map(|stream| (stream.number, stream.selected, stream.compressed))
+                .collect();
+            reader_event(env, this, ReaderEvent::Close, stream_states.len() as u64, 0);
+            for (number, selected, compressed) in stream_states {
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::ClosingStream,
+                    u64::from(number),
+                    u64::from(selected) | (u64::from(compressed) << 1),
+                );
+            }
             let file = reader(env, this)?.file.take();
             if let Some(file) = file {
                 dshow::host::close(env, file);
@@ -689,6 +749,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 let Some(index) = stream_index(env, this, number) else {
                     return r(NS_E_INVALID_REQUEST);
                 };
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::Selection,
+                    u64::from(number),
+                    u64::from(selection),
+                );
                 chosen.push((index, selection != 0));
             }
             let reader = reader(env, this)?;
@@ -712,8 +779,15 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             let Some(index) = stream_index(env, this, a1 as u16) else {
                 return r(E_INVALIDARG);
             };
-            let stream = &mut reader(env, this)?.streams[index];
             let compressed = a2 != 0;
+            reader_event(
+                env,
+                this,
+                ReaderEvent::CompressedMode,
+                u64::from(a1 as u16),
+                u64::from(compressed),
+            );
+            let stream = &mut reader(env, this)?.streams[index];
             if stream.compressed != compressed {
                 stream.compressed = compressed;
                 stream.epoch = stream.epoch.wrapping_add(1);
@@ -738,8 +812,18 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             let Some(index) = output_index(reader(env, this)?, a1) else {
                 return r(E_INVALIDARG);
             };
+            let source = &reader(env, this)?.media.as_ref()?.streams[index].format;
+            let subtypes = output_subtypes(source);
             if method == "GetOutputFormatCount" {
-                return r(if write_u32(env, a2, 1) {
+                let count = subtypes.len() as u32;
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::FormatCount,
+                    u64::from(a1),
+                    u64::from(count),
+                );
+                return r(if write_u32(env, a2, count) {
                     S_OK
                 } else {
                     E_INVALIDARG
@@ -766,7 +850,7 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                         if mt.major != dshow::MEDIATYPE_VIDEO {
                             return r(NS_E_INCOMPATIBLE_FORMAT);
                         }
-                        if ![dshow::MEDIASUBTYPE_RGB24, dshow::MEDIASUBTYPE_RGB32].contains(&mt.sub)
+                        if !subtypes.contains(&mt.sub)
                             || mt.format.len() < 60
                             || u32::from_le_bytes(mt.format[52..56].try_into().unwrap()) != *width
                             || u32::from_le_bytes(mt.format[56..60].try_into().unwrap()) != *height
@@ -785,14 +869,27 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 stream.output_type = mt;
                 return r(S_OK);
             }
-            if method == "GetOutputFormat" && a2 != 0 {
-                return r(NS_E_INVALID_OUTPUT_FORMAT);
-            }
             let output = if method == "GetOutputProps" { a2 } else { a3 };
             let mt = if method == "GetOutputProps" {
                 reader(env, this)?.streams[index].output_type.clone()
             } else {
-                output_type(&reader(env, this)?.media.as_ref()?.streams[index].format)
+                let Some(&subtype) = subtypes.get(a2 as usize) else {
+                    return r(NS_E_INVALID_OUTPUT_FORMAT);
+                };
+                let mt = output_type(source, subtype);
+                let (first, second) = match source {
+                    CodecFormat::Audio { rate, channels, .. } => (*rate, u32::from(*channels)),
+                    CodecFormat::Video { width, height, .. } => (*width, *height),
+                };
+                let stream_number = reader(env, this)?.streams[index].number;
+                reader_event(
+                    env,
+                    this,
+                    ReaderEvent::OutputFormat,
+                    u64::from(stream_number) | (u64::from(a2) << 32),
+                    (u64::from(first) << 32) | u64::from(second),
+                );
+                mt
             };
             r(match create(env, &[Face::OutputProps], Obj::Output(mt)) {
                 Ok(pointer) => {
@@ -818,6 +915,13 @@ fn reader_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
                 return r(NS_E_INVALID_STREAM);
             };
             let output = output_number(reader(env, this)?, index);
+            reader_event(
+                env,
+                this,
+                ReaderEvent::OutputMapping,
+                u64::from(a1 as u16),
+                u64::from(output),
+            );
             r(if write_u32(env, a2, output) {
                 S_OK
             } else {
@@ -1006,6 +1110,9 @@ fn open_stream(env: &mut Env<'_>, this: u32, stream: u32) -> Outcome {
     };
     // IStream::Seek(0, STREAM_SEEK_SET, NULL)
     guest_call(env, stream, 5, vec![0, 0, 0, 0], move |env, hr| {
+        let diagnostics = env.ext.get_or_default::<NativeSamples>();
+        diagnostics.stream_seek_calls += 1;
+        diagnostics.stream_seek_failures += u64::from(hr & 0x8000_0000 != 0);
         if hr & 0x8000_0000 != 0 {
             dshow::free(env, buffer);
             return Outcome::Return(hr);
@@ -1030,6 +1137,11 @@ fn read_chunks(
         vec![buffer, READ_CHUNK, count],
         move |env, hr| {
             let read = env.cpu.read_u32(count).unwrap_or(0).min(READ_CHUNK);
+            let diagnostics = env.ext.get_or_default::<NativeSamples>();
+            diagnostics.stream_read_calls += 1;
+            diagnostics.stream_read_failures += u64::from(hr & 0x8000_0000 != 0);
+            diagnostics.stream_read_bytes += u64::from(read);
+            diagnostics.stream_read_empty += u64::from(read == 0);
             if hr & 0x8000_0000 != 0 {
                 dshow::free(env, buffer);
                 return Outcome::Return(hr);
@@ -1052,6 +1164,9 @@ fn read_chunks(
             if read == READ_CHUNK && hr == S_OK {
                 return read_chunks(env, this, stream, buffer, bytes);
             }
+            env.ext
+                .get_or_default::<NativeSamples>()
+                .stream_read_streams_finished += 1;
             dshow::free(env, buffer);
             finish_open(env, this, stream, bytes)
         },
@@ -1134,7 +1249,34 @@ fn set_range(env: &mut Env<'_>, this: u32, start: u64, duration: i64) {
 #[derive(Default)]
 pub struct NativeSamples {
     pub readers: u64,
+    pub stream_seek_calls: u64,
+    pub stream_seek_failures: u64,
+    pub stream_read_calls: u64,
+    pub stream_read_failures: u64,
+    pub stream_read_bytes: u64,
+    pub stream_read_empty: u64,
+    pub stream_read_streams_finished: u64,
+    /// Bounded tuples `[reader id, event code, first value, second value]`.
+    pub reader_events: Vec<[u64; 4]>,
+    pub reader_event_drops: u64,
     pub samples: u64,
+    pub compressed_samples: u64,
+    pub decoded_samples: u64,
+    pub sample_bytes: u64,
+    pub next_sample_calls: u64,
+    pub next_sample_polls: u64,
+    pub next_sample_waits: u64,
+    pub next_sample_invalid_args: u64,
+    pub next_sample_no_stream: u64,
+    pub next_sample_no_data: u64,
+    pub decode_stats: Arc<DecodeStats>,
+}
+
+#[derive(Default)]
+pub struct DecodeStats {
+    pub decoded_frames: AtomicU64,
+    pub decoded_video_frames: AtomicU64,
+    pub decode_errors: AtomicU64,
 }
 
 fn demux(bytes: Vec<u8>) -> Result<Demuxed, media::Error> {
@@ -1306,6 +1448,7 @@ fn spawn_decoded(
     initial_output_type: MediaType,
     decode_ready: Arc<AtomicBool>,
     poll_wake: Option<adv_sync::WakeEvent>,
+    stats: Arc<DecodeStats>,
 ) -> DecodedStream {
     let (tx, rx) = mpsc::sync_channel(DECODE_AHEAD);
     let (recycle_tx, recycle_rx) = mpsc::sync_channel::<Vec<u8>>(DECODE_AHEAD + 2);
@@ -1325,6 +1468,7 @@ fn spawn_decoded(
             Ok(decoder) => decoder,
             Err(error) => {
                 log::warn!("IWMSyncReader::GetNextSample: {error}");
+                stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
                 notifier.signal();
                 return;
@@ -1343,6 +1487,7 @@ fn spawn_decoded(
                 .unwrap_or_else(|poison| poison.into_inner())
                 .clone();
             let item = decoded_item(frame, &input.format, &mt, &mut buf);
+            let video = item.video_layout.is_some();
             if item.time_100ns < start_100ns {
                 if let Ok(vec) = Arc::try_unwrap(item.data) {
                     spare = vec;
@@ -1352,6 +1497,10 @@ fn spawn_decoded(
             if tx.send(Ok(item)).is_err() {
                 return false;
             }
+            stats.decoded_frames.fetch_add(1, Ordering::Relaxed);
+            if video {
+                stats.decoded_video_frames.fetch_add(1, Ordering::Relaxed);
+            }
             notifier.signal();
             true
         };
@@ -1360,6 +1509,7 @@ fn spawn_decoded(
                 Ok(frames) => frames,
                 Err(error) => {
                     log::warn!("IWMSyncReader::GetNextSample: {error}");
+                    stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                     let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
                     notifier.signal();
                     return;
@@ -1381,6 +1531,7 @@ fn spawn_decoded(
             }
             Err(error) => {
                 log::warn!("IWMSyncReader::GetNextSample: {error}");
+                stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 let _ = tx.send(Err(NS_E_INVALID_INPUT_FORMAT));
                 notifier.signal();
             }
@@ -1463,6 +1614,22 @@ fn prepared_native(
                 return Outcome::Return(E_UNEXPECTED);
             };
             reader.open(demuxed, true);
+            let stream_types: Vec<(u16, u64)> = reader
+                .streams
+                .iter()
+                .zip(reader.media.as_ref().unwrap().streams.iter())
+                .map(|(stream, source)| {
+                    let kind = match source.format {
+                        CodecFormat::Audio { .. } => 1,
+                        CodecFormat::Video { .. } => 2,
+                    };
+                    (stream.number, kind)
+                })
+                .collect();
+            reader_event(env, this, ReaderEvent::Open, stream_types.len() as u64, 0);
+            for (number, kind) in stream_types {
+                reader_event(env, this, ReaderEvent::Stream, u64::from(number), kind);
+            }
             Outcome::Return(S_OK)
         }
         Ok(Err(hr)) => {
@@ -1491,13 +1658,20 @@ fn prepared_native(
 }
 
 fn next_sample(env: &mut Env<'_>, this: u32) -> Outcome {
+    env.ext.get_or_default::<NativeSamples>().next_sample_calls += 1;
     let number = env.arg(1) as u16;
     let outputs: [u32; 6] = std::array::from_fn(|i| env.arg(2 + i as u32));
     let [sample_out, time_out, duration_out, flags_out, _, _] = outputs;
     if number == 0 && outputs[4] == 0 && outputs[5] == 0 {
+        env.ext
+            .get_or_default::<NativeSamples>()
+            .next_sample_invalid_args += 1;
         return Outcome::Return(E_INVALIDARG);
     }
     if sample_out == 0 || time_out == 0 || duration_out == 0 || flags_out == 0 {
+        env.ext
+            .get_or_default::<NativeSamples>()
+            .next_sample_invalid_args += 1;
         return Outcome::Return(E_INVALIDARG);
     }
     let _ = env.cpu.write_u32(sample_out, 0);
@@ -1535,6 +1709,7 @@ fn ensure_decode_wake(
 }
 
 fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]) -> Outcome {
+    env.ext.get_or_default::<NativeSamples>().next_sample_polls += 1;
     let [
         sample_out,
         time_out,
@@ -1543,6 +1718,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         output_out,
         number_out,
     ] = outputs;
+    let stats = Arc::clone(&env.ext.get_or_default::<NativeSamples>().decode_stats);
     let poll_wake = env.sys.poll_wake.clone();
     let needs_decode_wake = reader(env, this).is_some_and(|r| {
         r.can_decode
@@ -1594,6 +1770,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
                     stream.output_type.clone(),
                     Arc::clone(&decode_ready),
                     poll_wake.clone(),
+                    Arc::clone(&stats),
                 ));
             }
             let decoded = stream.decoded.as_mut().unwrap();
@@ -1607,6 +1784,9 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         }
     }
     if !any {
+        env.ext
+            .get_or_default::<NativeSamples>()
+            .next_sample_no_stream += 1;
         return Outcome::Return(if number == 0 {
             NS_E_NO_MORE_SAMPLES
         } else {
@@ -1614,6 +1794,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         });
     }
     if waiting {
+        env.ext.get_or_default::<NativeSamples>().next_sample_waits += 1;
         if let Some((handle, ready)) = decode_wake {
             if ready.load(Ordering::SeqCst) {
                 return poll_next_sample(env, this, number, outputs);
@@ -1661,6 +1842,9 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         }
     }
     let Some((index, _)) = chosen else {
+        env.ext
+            .get_or_default::<NativeSamples>()
+            .next_sample_no_data += 1;
         return Outcome::Return(NS_E_NO_MORE_SAMPLES);
     };
     let stream = &streams[index];
@@ -1751,6 +1935,7 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
         } else {
             0
         };
+    let sample_bytes = data.as_slice().len() as u64;
     let finish = move |env: &mut Env<'_>, buffer: u32| {
         // Another thread may have moved this stream meanwhile; only advance it from
         // the sample just delivered.
@@ -1774,7 +1959,14 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
                 stream.discontinuity = false;
             }
         }
-        env.ext.get_or_default::<NativeSamples>().samples += 1;
+        let samples = env.ext.get_or_default::<NativeSamples>();
+        samples.samples += 1;
+        samples.sample_bytes += sample_bytes;
+        if compressed {
+            samples.compressed_samples += 1;
+        } else {
+            samples.decoded_samples += 1;
+        }
         let _ = env.cpu.write_u32(sample_out, buffer);
         write_u64(env, time_out, time);
         write_u64(env, duration_out, duration);
@@ -1887,7 +2079,14 @@ fn poll_next_sample(env: &mut Env<'_>, this: u32, number: u16, outputs: [u32; 6]
     )
 }
 
-fn output_type(format: &CodecFormat) -> MediaType {
+fn output_subtypes(format: &CodecFormat) -> &'static [Iid] {
+    match format {
+        CodecFormat::Audio { .. } => &[dshow::MEDIASUBTYPE_PCM],
+        CodecFormat::Video { .. } => &[dshow::MEDIASUBTYPE_RGB24, dshow::MEDIASUBTYPE_RGB32],
+    }
+}
+
+fn output_type(format: &CodecFormat, subtype: Iid) -> MediaType {
     match *format {
         CodecFormat::Audio { rate, channels, .. } => MediaType::audio_pcm(rate, channels),
         CodecFormat::Video {
@@ -1896,8 +2095,7 @@ fn output_type(format: &CodecFormat) -> MediaType {
             frame_100ns,
             ..
         } => {
-            let mut mt =
-                MediaType::video_rgb(dshow::MEDIASUBTYPE_RGB24, width, height, frame_100ns as i64);
+            let mut mt = MediaType::video_rgb(subtype, width, height, frame_100ns as i64);
             for (at, value) in [(8, width), (12, height), (24, width), (28, height), (32, 0)] {
                 mt.format[at..at + 4].copy_from_slice(&value.to_le_bytes());
             }

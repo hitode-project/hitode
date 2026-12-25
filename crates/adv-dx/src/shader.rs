@@ -14,6 +14,7 @@
 //! Translation deliberately fails for semantics requiring unavailable host state.
 pub mod analysis;
 mod cache;
+mod color_writes;
 pub mod dxbc;
 #[cfg(feature = "gpu")]
 pub mod expand;
@@ -31,7 +32,7 @@ pub const MAX_SHADER_TOKENS: usize = 65_536;
 pub const MAX_EXECUTION_STEPS: usize = 65_536;
 pub const MAX_FLOW_DEPTH: usize = 32;
 pub const MAX_TRANSLATION_BYTES: usize = 4 * 1024 * 1024;
-pub const TRANSLATOR_ABI: &str = "adv-d3d9-wgsl-9";
+pub const TRANSLATOR_ABI: &str = "adv-d3d9-wgsl-10";
 /// Read a guest token stream without mistaking immediate or comment data for END.
 /// The callback's index is in DWORDs, and is always below MAX_SHADER_TOKENS.
 pub fn read_bytecode<E: std::fmt::Display>(
@@ -257,6 +258,7 @@ pub struct Shader {
     pub inputs: Vec<Declaration>,
     pub outputs: Vec<Declaration>,
     pub(crate) tokens: Vec<u32>,
+    color_writes: color_writes::Plan,
     pub(crate) program: std::sync::OnceLock<Option<sm::Program>>,
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -271,6 +273,7 @@ pub struct Translation {
     pub samplers: Vec<SamplerBinding>,
     pub writes_depth: bool,
     pub writes_point_size: bool,
+    pub writes_color_mask: u8,
 }
 impl Translation {
     /// Verify library code with declarations and stage entrypoint supplied as a test wrapper.

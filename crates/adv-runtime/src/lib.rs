@@ -1,7 +1,9 @@
 //! Assembly of the Wine userland with the host fronts, devices and execution.
+pub use adv_codepage as codepage;
+pub use adv_device::midi::check_bank as check_sound_bank;
 pub use adv_device::text::Overrides as FontOverrides;
 pub use adv_device::text::system_font_families;
-pub mod codepage;
+pub use adv_nt::file::network;
 mod debug_views;
 pub mod disc;
 mod graphics;

@@ -12,6 +12,15 @@ toolchain is NDK r28c, cargo-ndk 4.1.2, Rust 1.98.1 and JDK 21. The Unicorn test
 oracle additionally uses the existing MSYS shell at `C:/msys64/usr/bin/sh.exe`.
 Test-only Unicorn never enters an application's dependency graph.
 
+## On-screen runner
+
+`screen-runner/` holds the activity, the JNI library around adv-run and the
+script that packs the APK. The APK contains no native code. `tools/dev.py`
+builds both, installs the APK when its version, a hash of its sources, differs
+and copies the library in with `run-as`. See `up --runner` in
+[Development sessions](../../docs/investigation.md#development-sessions).
+Startup errors and the exit reason go to the logcat tag `adv-run`.
+
 ## SurfaceControl display probe
 
 The Java-free NativeActivity probe needs SDK platform and build-tools 36, NDK

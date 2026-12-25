@@ -15,6 +15,7 @@
   import { pauser, runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { network, networkError } from "../lib/network.svelte";
   import { canReveal, reveal, revealLabel } from "../lib/reveal";
   import { modal, onOverlayInput, region, shown, type Rect } from "../lib/overlay";
   import { screen, trackScreen, type GameLayout } from "../lib/screen.svelte";
@@ -82,10 +83,6 @@
   );
   /** The menu was opened by the back gesture; shows the edge hint briefly. */
   let backHint = $state<DrawerSide | null>(null);
-  const preferredSide = $derived(preferredDrawerSide(screen.layout));
-  let drawerSide = $state<DrawerSide>("right");
-  const drawerInset = $derived(drawerEdgeInset(screen.layout, drawerSide));
-  const gripInset = $derived(drawerEdgeInset(screen.layout, preferredSide));
   let pendingRecallHint = $state(false);
   let recallHint = $state(false);
   let textBar = $state(false);
@@ -320,32 +317,41 @@
 
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 844);
   let vh = $state(typeof window !== "undefined" ? window.innerHeight : 390);
+  const camera = import.meta.env.DEV && preview ? new URLSearchParams(location.search).get("cutout") : null;
   const previewLayout = $derived.by((): GameLayout | null => {
     if (gameView || !phone) return null;
+    const cutouts = [];
+    if (camera !== null) {
+      const hole = camera === "hole";
+      const depth = hole ? 26 : 36;
+      const span = hole ? 26 : 132;
+      const offset = hole ? 10 : 0;
+      cutouts.push(vw >= vh
+        ? { x: vw - depth - offset, y: (vh - span) / 2, width: depth, height: span }
+        : { x: (vw - span) / 2, y: offset, width: span, height: depth });
+    }
     const base = {
       width: vw,
       height: vh,
-      cutouts: [],
+      cutouts,
       cornerRadius: 20,
       gestures: { top: 0, right: 0, bottom: 21, left: 0 },
     };
-    if (scale === "stretch") {
-      return { ...base, game: { x: 0, y: 0, width: vw, height: vh } };
-    }
-    if (scale === "custom") {
-      return {
-        ...base,
-        game: customRect({ x: 0, y: 0, width: vw, height: vh }, customAspect, customZoom),
-      };
-    }
-    const gw = Math.min(vw, Math.round((vh * 4) / 3));
-    const gh = Math.min(vh, Math.round((gw * 3) / 4));
+    const area = contentArea(base);
+    if (scale === "stretch") return { ...base, game: area };
+    if (scale === "custom") return { ...base, game: customRect(area, customAspect, customZoom) };
+    const gw = Math.min(area.width, Math.round((area.height * 4) / 3));
+    const gh = Math.min(area.height, Math.round((gw * 3) / 4));
     return {
       ...base,
       game: { x: Math.round((vw - gw) / 2), y: Math.round((vh - gh) / 2), width: gw, height: gh },
     };
   });
   const effectiveLayout = $derived(screen.layout ?? previewLayout);
+  const preferredSide = $derived(preferredDrawerSide(effectiveLayout));
+  let drawerSide = $state<DrawerSide>("right");
+  const drawerInset = $derived(drawerEdgeInset(effectiveLayout, drawerSide));
+  const gripInset = $derived(drawerEdgeInset(effectiveLayout, preferredSide));
   $effect(() => {
     if (
       (scale === "fit" || scale === "int") &&
@@ -553,8 +559,8 @@
   const titleBar = $derived(gameView && !phone);
 
   onMount(() => {
-    void call("set_pause_available", { available: true }, null).catch(() => {});
     if (titleBar) {
+      void call("set_pause_available", { available: true }, null).catch(() => {});
       const title = untrack(() => game?.title) ?? null;
       void call("set_title_bar", { title }, null).catch(() => {});
     }
@@ -590,8 +596,10 @@
     });
     return () => {
       stopBackspace(true);
-      void call("set_pause_available", { available: false }, null).catch(() => {});
-      if (titleBar) void call("set_title_bar", { title: null }, null).catch(() => {});
+      if (titleBar) {
+        void call("set_pause_available", { available: false }, null).catch(() => {});
+        void call("set_title_bar", { title: null }, null).catch(() => {});
+      }
       stopPause();
       stopGamepadSys();
       stopGamepadLost();
@@ -751,9 +759,12 @@
 <div class="game" class:phone>
   {#if !gameView}
     <!-- Stand-in for the native game view when none is attached (browser, Linux). -->
-    {@const cg = scale === "custom" ? previewLayout?.game : null}
+    {#each previewLayout?.cutouts ?? [] as c}
+      <div class="camera" aria-hidden="true" style="left: {c.x}px; top: {c.y}px; width: {c.width}px; height: {c.height}px"></div>
+    {/each}
+    {@const cg = previewLayout?.game}
     <div
-      class="scene {cg ? '' : `f-${phone && scale === 'int' ? 'fit' : scale}`}"
+      class="scene {cg ? '' : `f-${scale}`}"
       style={cg ? `width: ${cg.width}px; height: ${cg.height}px` : undefined}
       aria-hidden="true"
     >
@@ -779,8 +790,8 @@
       <span class="damage-ratio producer" aria-label={`Damage: ${ratio(damageRatios[0])}`}>{ratio(damageRatios[0])}</span>
       <span class="damage-ratio upscale" aria-label={`Upscale recomputed: ${ratio(damageRatios[1])}`}>{ratio(damageRatios[1])}</span>
     </div>
-  {:else if fps && phone && screen.layout}
-    {@const g = screen.layout.game}
+  {:else if fps && phone && effectiveLayout}
+    {@const g = effectiveLayout.game}
     <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini} bind:clientHeight={hudHeight}
       aria-label={t("性能")} onclick={() => (hudMini = !hudMini)} {@attach region}>
       {#if hudMini}
@@ -797,6 +808,16 @@
     </button>
   {:else if fps}
     <div class="fps mono" {@attach shown}>{measuredFps.toFixed(0)} FPS</div>
+  {/if}
+
+  {#if network.waiting && !stopping}
+    {@const { trouble, detail } = network.waiting}
+    <div class="quitting network surface fade" role="status" {@attach region}>
+      <span>{trouble === null ? t("正在从网络读取…")
+        : trouble === "offline" ? detail === "network_unreachable" ? t("无法连接服务器，正在重试…") : `${networkError(detail)} ${t("正在重试…")}`
+        : networkError(trouble === "changed" ? "network_changed" : "network_storage")}</span>
+      <button class="quiet" onclick={leave}>{t("退出游戏")}</button>
+    </div>
   {/if}
 
   {#if gameView && stopping}
@@ -1269,7 +1290,7 @@
     playing={view === "closed" && !textBar && !editingKeys && !editingFrame && !dialogSet.dialogs.length && !stopping}
     compact={phone && !touchHidden && prefs.touchControls}
     frame={effectiveLayout?.game}
-    inset={fps && phone && screen.layout ? hudHeight + 18 : fps || damageRatios ? 44 : 0}
+    inset={fps && phone && effectiveLayout ? hudHeight + 18 : fps || damageRatios ? 44 : 0}
     onopen={openSubtitles}
     onback={subtitleParent === "menu" ? dismissLayer : undefined}
     onresume={() => (view = "closed")}
@@ -1446,6 +1467,14 @@
     --danger: #ff8b7e;
     color-scheme: dark;
     color: var(--fg);
+  }
+  .camera {
+    position: absolute;
+    z-index: 100;
+    pointer-events: none;
+    border-radius: 16px;
+    background: black;
+    outline: 1px solid #555;
   }
   .scene {
     position: relative;
@@ -2817,6 +2846,15 @@
     font-size: 12px;
     white-space: nowrap;
   }
+  .network {
+    /* Half the screen is all that `left: 50%` would leave for the text. */
+    inset-inline: 12px;
+    width: fit-content;
+    max-width: 420px;
+    margin-inline: auto;
+    transform: none;
+    white-space: normal;
+  }
   .quitting span {
     margin-right: 4px;
     color: var(--fg2);
@@ -2827,6 +2865,14 @@
     font-size: 12px;
     letter-spacing: 0.02em;
     white-space: nowrap;
+  }
+  .quitting.network button {
+    flex: none;
+    height: 44px;
+  }
+  .quitting.network button {
+    height: 44px;
+    font-size: 14px;
   }
   .grip {
     all: unset;

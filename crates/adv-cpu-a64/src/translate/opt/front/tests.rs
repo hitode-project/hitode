@@ -998,16 +998,7 @@ fn nested_inline_frames_restore_the_callers_base_pointer() {
 }
 
 fn rejected(code: &[u8], at: &CpuState) -> Reject {
-    let mut memory = memory(code);
-    let mut unit = Unit::default();
-    unit.build(
-        &mut memory,
-        CODE,
-        &[CODE + code.len() as u32],
-        &|_, _| None,
-        &|_| None,
-        true,
-    );
+    let unit = resident_unit(code);
     let proof = Proof::build(&unit.trace).expect("rejection fixture is an ordinary computation");
     match build(&unit, &proof, at) {
         Err(reason) => reason,
@@ -1177,6 +1168,20 @@ fn loop_heads_take_unobserved_flags_from_entry() {
     }
     assert!(splits > 0);
 
+    // A shift by a constant writes ZF, so the first test reads nothing old.
+    let shifted = assemble(|a| {
+        let mut skip = a.create_label();
+        row(a, |a| {
+            a.mov(eax, dword_ptr(esi)).unwrap();
+            a.mov(edx, eax).unwrap();
+            a.shr(edx, 24).unwrap();
+            a.jz(skip).unwrap();
+            a.mov(dword_ptr(edi), eax).unwrap();
+            a.set_label(&mut skip).unwrap();
+        })
+    });
+    differential(&shifted, &initial(), |_| {});
+
     // ADC reads the carry the previous iteration's ADD wrote.
     let carried = assemble(|a| {
         row(a, |a| {
@@ -1204,7 +1209,7 @@ fn resident_pointer_loop_keeps_its_fast_path_instruction_count() {
     let built = build_with(&unit, None, &initial(), &|_| false, &|_| false).unwrap();
     let lowered =
         super::super::back::lower_resident(&built.func, &built.assumed, &built.func.entry, false);
-    assert_eq!((lowered.iteration_retired, lowered.iteration_words), (3, 9));
+    assert_eq!((lowered.iteration_retired, lowered.iteration_words), (3, 8));
 }
 
 // spec: A64-OPT-2, A64-OPT-6
@@ -1285,6 +1290,8 @@ fn narrow_integer_forms_and_two_operand_product() {
             a.mov(al, byte_ptr(esi)).unwrap();
             a.add(al, 17).unwrap();
             a.sub(ah, 3).unwrap();
+            a.not(ah).unwrap();
+            a.adc(eax, 0).unwrap();
             a.and(ax, 0x7fff).unwrap();
             a.or(ah, 0x20).unwrap();
             a.xor(al, 0x55).unwrap();
@@ -1292,6 +1299,7 @@ fn narrow_integer_forms_and_two_operand_product() {
             a.movzx(edx, al).unwrap();
             a.imul_2(eax, edx).unwrap();
             a.mov(dword_ptr(edi), eax).unwrap();
+            a.not(word_ptr(edi)).unwrap();
         })
     });
     differential(&code, &initial(), |m| {

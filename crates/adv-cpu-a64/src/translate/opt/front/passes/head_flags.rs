@@ -19,8 +19,20 @@ struct RecipePhi {
     operands: BTreeMap<Value, Vec<Value>>,
 }
 
-/// Status bits the producer always keeps, and bits it conditionally keeps or reads.
-fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
+/// The older status bits the producer always needs, and those it needs only for
+/// the same bits of its result.
+pub(super) fn needed(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
+    let (kept, read) = dependence(kind, width, count);
+    if matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
+        (read, kept)
+    } else {
+        (0, kept | read)
+    }
+}
+
+/// Status bits the producer always keeps, and bits it conditionally keeps or
+/// reads. Only a count known not to be zero makes a shift write its flags.
+pub(super) fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
     use FlagKind::*;
     let count = count.map(|n| n as u32 & 31);
     match kind {
@@ -28,6 +40,7 @@ fn dependence(kind: FlagKind, width: u8, count: Option<u128>) -> (u32, u32) {
         CarryBit => (STATUS & !CF, 0),
         MulSigned | MulUnsigned => (STATUS & !(CF | OF), 0),
         AddCarry | SubBorrow => (0, CF),
+        Sahf | X87CompareFold => (OF, 0),
         Shl | Shr | Sar | Rol | Ror if count == Some(0) => (STATUS, 0),
         Shl | Shr | Sar => {
             let cf_kept = kind != Sar && count.is_some_and(|n| n > u32::from(width) * 8);
@@ -98,13 +111,12 @@ impl Flow<'_> {
                 b,
                 prior,
             }) => {
-                let (kept, read) = dependence(kind, width, constant(self.defs, b));
-                let needed = (kept & mask)
-                    | if matches!(kind, FlagKind::AddCarry | FlagKind::SubBorrow) {
-                        read
-                    } else {
-                        read & mask
-                    };
+                // A logical operation clears both, whatever its result.
+                if kind == FlagKind::Logic && mask & !(CF | OF) == 0 {
+                    return FlagExpr::Constant(0);
+                }
+                let (always, wanted) = needed(kind, width, constant(self.defs, b));
+                let needed = always | wanted & mask;
                 let prior = prior
                     .filter(|_| needed != 0)
                     .map_or(FlagExpr::Constant(0), |prior| {

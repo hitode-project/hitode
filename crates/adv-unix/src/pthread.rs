@@ -6,7 +6,11 @@
 //! that finds a lock taken yields and tries again, since the machine's
 //! threads are its own contexts.
 
-use std::collections::HashMap;
+use adv_cpu::body::{EAX, Input, Mem, Ret, Stop};
+use adv_nt::native::UserServices;
+use std::cell::RefCell;
+use std::collections::{HashMap, hash_map::Entry};
+use std::rc::Rc;
 
 use adv_cpu::backend::GuestExt;
 use adv_machine::{Conv, CtxId, Env, Outcome, Wait};
@@ -18,6 +22,7 @@ const MUTEX_KIND: u32 = 12;
 const MUTEX_SIZE: usize = 24;
 const MUTEX_RECURSIVE: u32 = 1;
 const RWLOCK_SIZE: usize = 32;
+const EAGAIN: u32 = 11;
 const EDEADLK: u32 = 35;
 const EPERM: u32 = 1;
 const ONCE_RUNNING: u32 = 1;
@@ -45,9 +50,122 @@ pub fn function(name: &str) -> Option<Function> {
 
 #[derive(Default)]
 struct Locks {
-    /// Each held mutex's owner and depth.
-    mutexes: HashMap<u32, (CtxId, u32)>,
+    mutexes: Rc<RefCell<Mutexes>>,
     rwlocks: HashMap<u32, Rwlock>,
+}
+
+#[derive(Default)]
+struct Mutexes {
+    owners: HashMap<u32, (CtxId, u32)>,
+    users: Option<UserServices>,
+}
+
+impl Mutexes {
+    /// None leaves the mutex untouched for the scheduler to retry.
+    fn acquire(&mut self, mutex: u32, context: CtxId, kind: u32) -> Option<u32> {
+        match self.owners.entry(mutex) {
+            Entry::Vacant(slot) => {
+                slot.insert((context, 1));
+            }
+            Entry::Occupied(mut slot) => {
+                let (owner, depth) = slot.get_mut();
+                if *owner != context {
+                    return None;
+                }
+                if kind & 3 != MUTEX_RECURSIVE {
+                    return Some(EDEADLK);
+                }
+                let Some(next) = depth.checked_add(1) else {
+                    return Some(EAGAIN);
+                };
+                *depth = next;
+            }
+        }
+        Some(0)
+    }
+
+    fn release(&mut self, mutex: u32, context: CtxId) -> Result<bool, u32> {
+        let Entry::Occupied(mut slot) = self.owners.entry(mutex) else {
+            return Err(EPERM);
+        };
+        let (owner, depth) = slot.get_mut();
+        if *owner != context {
+            return Err(EPERM);
+        }
+        *depth -= 1;
+        if *depth == 0 {
+            slot.remove();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+adv_cpu::body!(LOCK = direct_lock, inputs: &[Input::Stack(0)], outputs: EAX, pop: 0);
+adv_cpu::body!(UNLOCK = direct_unlock, inputs: &[Input::Stack(0)], outputs: EAX, pop: 0);
+
+/// Bind only after ELF symbol resolution has selected our libc thunk.
+pub(super) fn bind(env: &mut Env<'_>, name: &str) {
+    let body = match name {
+        "pthread_mutex_lock" => LOCK,
+        "pthread_mutex_unlock" => UNLOCK,
+        _ => return,
+    };
+    let Some(index) = env.sys.thunks.published_index(crate::LIBC, name) else {
+        return;
+    };
+    let users = env
+        .ext
+        .try_get::<UserServices>()
+        .map(|u| UserServices(u.0.clone()));
+    if name == "pthread_mutex_unlock" && users.is_none() {
+        return;
+    }
+    locks(env).mutexes.borrow_mut().users = users;
+    env.sys.add_body_services(|_, ext, services| {
+        services.mutex_state = Rc::as_ptr(&ext.get::<Locks>().mutexes).cast();
+    });
+    env.sys.bind_thunk_body(index, body.direct);
+}
+
+fn direct_mutexes<M: Mem>(mem: &M) -> Result<&RefCell<Mutexes>, Stop> {
+    let pointer = mem.services().mutex_state.cast::<RefCell<Mutexes>>();
+    // SAFETY: the execution owner keeps Locks' shared allocation alive throughout the call.
+    unsafe { pointer.as_ref() }.ok_or(Stop::Guest)
+}
+
+fn direct_lock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    let kind = mem.u32(mutex.wrapping_add(MUTEX_KIND))?;
+    let services = mem.services();
+    let result = direct_mutexes(mem)?
+        .borrow_mut()
+        .acquire(mutex, services.context, kind)
+        .ok_or(Stop::Guest)?;
+    if result == 0 {
+        // SAFETY: the body runs on the execution owner with live shared services.
+        unsafe { adv_machine::service::work(services) };
+    }
+    Ok(result.into())
+}
+
+fn direct_unlock<M: Mem>(mem: &mut M, [mutex, ..]: [u32; 7]) -> Result<Ret, Stop> {
+    let services = mem.services();
+    let mut locks = direct_mutexes(mem)?.borrow_mut();
+    // The full release publishes window dirt for the next wait (WINE-GFX-7).
+    if locks
+        .users
+        .as_ref()
+        .and_then(|u| u.surface_for_mutex(mutex))
+        .is_some()
+    {
+        return Err(Stop::Guest);
+    }
+    if let Err(code) = locks.release(mutex, services.context) {
+        return Ok(code.into());
+    }
+    // SAFETY: the body runs on the execution owner with live shared services.
+    unsafe { adv_machine::service::work(services) };
+    Ok(0u32.into())
 }
 
 #[derive(Default)]
@@ -107,7 +225,7 @@ fn mutex_init(env: &mut Env<'_>) -> Outcome {
             .write_u32(mutex + MUTEX_KIND, kind)
             .map_err(|error| error.to_string())
     });
-    locks(env).mutexes.remove(&mutex);
+    locks(env).mutexes.borrow_mut().owners.remove(&mutex);
     match initialized {
         Ok(()) => Outcome::Return(0),
         Err(error) => Outcome::Fail(error),
@@ -116,7 +234,7 @@ fn mutex_init(env: &mut Env<'_>) -> Outcome {
 
 fn mutex_destroy(env: &mut Env<'_>) -> Outcome {
     let mutex = env.arg(0);
-    locks(env).mutexes.remove(&mutex);
+    locks(env).mutexes.borrow_mut().owners.remove(&mutex);
     Outcome::Return(0)
 }
 
@@ -129,45 +247,27 @@ fn lock_mutex(env: &mut Env<'_>, mutex: u32) -> Outcome {
         return Outcome::Fail(format!("mutex at {mutex:#x} is not readable"));
     };
     let context = env.context;
-    match locks(env).mutexes.get_mut(&mutex) {
-        None => {
-            locks(env).mutexes.insert(mutex, (context, 1));
-            Outcome::Return(0)
-        }
-        Some((owner, depth)) if *owner == context => {
-            if kind & 3 == MUTEX_RECURSIVE {
-                *depth += 1;
-                Outcome::Return(0)
-            } else {
-                Outcome::Return(EDEADLK)
-            }
-        }
-        Some(_) => retry(lock_mutex, mutex),
+    match locks(env)
+        .mutexes
+        .borrow_mut()
+        .acquire(mutex, context, kind)
+    {
+        Some(code) => Outcome::Return(code),
+        None => retry(lock_mutex, mutex),
     }
 }
 
 /// Whether `mutex` is currently held by any guest context.
 pub fn mutex_locked(ext: &adv_machine::Ext, mutex: u32) -> bool {
     ext.try_get::<Locks>()
-        .is_some_and(|locks| locks.mutexes.contains_key(&mutex))
+        .is_some_and(|locks| locks.mutexes.borrow().owners.contains_key(&mutex))
 }
 
 fn mutex_unlock(env: &mut Env<'_>) -> Outcome {
     let (mutex, context) = (env.arg(0), env.context);
-    let released = {
-        let mutexes = &mut locks(env).mutexes;
-        match mutexes.get_mut(&mutex) {
-            Some((owner, depth)) if *owner == context => {
-                *depth -= 1;
-                if *depth == 0 {
-                    mutexes.remove(&mutex);
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => return Outcome::Return(EPERM),
-        }
+    let released = match locks(env).mutexes.borrow_mut().release(mutex, context) {
+        Ok(released) => released,
+        Err(code) => return Outcome::Return(code),
     };
     if released
         && let Some(surface) = env
@@ -329,9 +429,59 @@ fn mutexes_lock_recurse_unlock_and_block_contenders() {
             _ => None,
         };
         assert_eq!(returned, result);
-        assert_eq!(locks(&mut env).mutexes.get(&mutex).copied(), held);
+        assert_eq!(
+            locks(&mut env).mutexes.borrow().owners.get(&mutex).copied(),
+            held
+        );
         assert_eq!(env.cpu.reg(Reg::Esp), stack);
     }
+}
+
+#[cfg(test)]
+// spec: NAT-BODY-18, WINE-GFX-7, A64-CALL-6
+#[test]
+fn direct_mutex_calls_share_ownership_and_defer_contention_and_surface_unlock() {
+    use adv_cpu::backend::{Guest, Prot};
+    use adv_cpu::body::{Body, GuestMem, Scratch};
+    use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+    let mut m = Machine::new(
+        adv_cpu::JitCpu::new(PARK_ADDR, false).unwrap(),
+        crate::Platform,
+        Clock::virtual_time(),
+    )
+    .unwrap();
+    let surface = 0x410000;
+    let mutex = surface + adv_nt::native::WINDOW_SURFACE_MUTEX;
+    m.cpu.map(surface, 4096, Prot::RW).unwrap();
+    m.ext.insert(UserServices::default());
+    for name in ["pthread_mutex_lock", "pthread_mutex_unlock"] {
+        let address = m.resolve_import(crate::LIBC, name).unwrap();
+        let mut env = Env {
+            context: 0,
+            cpu: &mut m.cpu,
+            sys: &mut m.sys,
+            ext: &mut m.ext,
+            thunk: 0,
+        };
+        bind(&mut env, name);
+        assert!(m.sys.direct_bodies.contains_key(&address));
+    }
+    let mut services = m.sys.services(&m.ext);
+    let mut invoke = |body: Body, context| {
+        services.context = context;
+        let mut scratch = Scratch::default();
+        let mut mem = GuestMem::for_body(&mut m.cpu, &mut scratch, services);
+        (body.full)(&mut mem, [mutex, 0, 0, 0, 0, 0, 0]).map(|ret| ret.value)
+    };
+    assert_eq!(invoke(LOCK, 1), Ok(0));
+    assert_eq!(invoke(LOCK, 2), Err(Stop::Guest));
+    assert_eq!(invoke(UNLOCK, 2), Ok(u64::from(EPERM)));
+    m.ext.get::<UserServices>().surface(surface, true);
+    assert_eq!(invoke(UNLOCK, 1), Err(Stop::Guest));
+    assert!(mutex_locked(&m.ext, mutex));
+    m.ext.get::<UserServices>().surface(surface, false);
+    assert_eq!(invoke(UNLOCK, 1), Ok(0));
+    assert!(!mutex_locked(&m.ext, mutex));
 }
 
 #[cfg(test)]

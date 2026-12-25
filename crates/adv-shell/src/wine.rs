@@ -8,6 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use adv_runtime::wine::session::{Config, Host as WineHost, Session, SessionOptions, Stop};
@@ -423,6 +424,7 @@ fn session_options(options: &Options) -> SessionOptions {
         },
         font_files: options.font_files.clone(),
         cdroms: options.cdroms.clone(),
+        network: options.network.clone(),
         install_dir: options.install_dir.clone(),
         main_arguments: options.main_arguments.clone(),
         program: options.program.as_ref().map(|program| Program {
@@ -441,6 +443,8 @@ fn session_options(options: &Options) -> SessionOptions {
             })
         }),
         replacements: Vec::new(),
+        profile: options.system.profile(),
+        sound_bank: options.system.sound_bank.clone(),
     }
 }
 
@@ -498,7 +502,7 @@ fn display_timings_requested(options: &Options) -> bool {
         || super::debug::requested(options.debug)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "android"))]
 pub(super) fn run(options: &Options, dist: &Path) -> Result<u8, String> {
     crate::execution::raise_open_file_limit();
     let wake = WakeEvent::new().map_err(|e| e.to_string())?;
@@ -592,6 +596,9 @@ pub(super) fn run_execution(
         .display
         .take()
         .map(|mut startup| {
+            if options.tuning.is_some_and(|t| t.damage_overlay) {
+                startup.debug_settings().damage(true);
+            }
             if display_timings_requested(options) {
                 startup.set_timings(true);
             }
@@ -1063,6 +1070,93 @@ fn report(
         ));
     }
     fields.push(format!("\"codec\": {codec}"));
+    let (wmv, video) = adv_runtime::wine::media_diagnostics(&session.machine.ext);
+    let last_visible_layer = video.last_visible_layer.map_or_else(
+        || "null".into(),
+        |layer| {
+            format!(
+                concat!(
+                    "{{\"frame_size\":[{},{}],\"source\":[{},{},{},{}],",
+                    "\"destination\":[{},{},{},{}],\"clip\":[{},{},{},{}],",
+                    "\"canvas\":[{},{}]}}"
+                ),
+                layer.frame_width,
+                layer.frame_height,
+                layer.source[0],
+                layer.source[1],
+                layer.source[2],
+                layer.source[3],
+                layer.destination[0],
+                layer.destination[1],
+                layer.destination[2],
+                layer.destination[3],
+                layer.clip[0],
+                layer.clip[1],
+                layer.clip[2],
+                layer.clip[3],
+                layer.canvas[0],
+                layer.canvas[1],
+            )
+        },
+    );
+    let wmv_reader_events = wmv
+        .reader_events
+        .iter()
+        .map(|[reader, event, first, second]| format!("[{reader},{event},{first},{second}]"))
+        .collect::<Vec<_>>()
+        .join(",");
+    fields.push(format!(
+        concat!(
+            "\"native_media\": {{\"wmv\": {{\"readers\": {}, ",
+            "\"stream_seek_calls\": {}, \"stream_seek_failures\": {}, ",
+            "\"stream_read_calls\": {}, \"stream_read_failures\": {}, ",
+            "\"stream_read_bytes\": {}, \"stream_read_empty\": {}, ",
+            "\"stream_read_streams_finished\": {}, \"samples\": {}, ",
+            "\"compressed_samples\": {}, \"decoded_samples\": {}, \"sample_bytes\": {}, ",
+            "\"decoded_frames\": {}, \"decoded_video_frames\": {}, ",
+            "\"decode_errors\": {}, \"next_sample_calls\": {}, ",
+            "\"next_sample_polls\": {}, \"next_sample_waits\": {}, ",
+            "\"next_sample_invalid_args\": {}, \"next_sample_no_stream\": {}, ",
+            "\"next_sample_no_data\": {}, \"reader_events\": [{}], ",
+            "\"reader_event_drops\": {}}}, ",
+            "\"directshow_video\": {{\"published_frames\": {}, \"layer_updates\": {}, ",
+            "\"visible_updates\": {}, \"empty_updates\": {}, \"layer_errors\": {}, ",
+            "\"last_frame_size\": [{},{}], \"last_visible_layer\": {}}}}}"
+        ),
+        wmv.readers,
+        wmv.stream_seek_calls,
+        wmv.stream_seek_failures,
+        wmv.stream_read_calls,
+        wmv.stream_read_failures,
+        wmv.stream_read_bytes,
+        wmv.stream_read_empty,
+        wmv.stream_read_streams_finished,
+        wmv.samples,
+        wmv.compressed_samples,
+        wmv.decoded_samples,
+        wmv.sample_bytes,
+        wmv.decode_stats.decoded_frames.load(Ordering::Relaxed),
+        wmv.decode_stats
+            .decoded_video_frames
+            .load(Ordering::Relaxed),
+        wmv.decode_stats.decode_errors.load(Ordering::Relaxed),
+        wmv.next_sample_calls,
+        wmv.next_sample_polls,
+        wmv.next_sample_waits,
+        wmv.next_sample_invalid_args,
+        wmv.next_sample_no_stream,
+        wmv.next_sample_no_data,
+        wmv_reader_events,
+        wmv.reader_event_drops,
+        video.published_frames,
+        video.layer_updates,
+        video.visible_updates,
+        video.empty_updates,
+        video.layer_errors,
+        video.last_frame_width,
+        video.last_frame_height,
+        last_visible_layer,
+    ));
     if let Some(diagnostics) = &sys.stats.wait_diagnostics {
         fields.push(format!("\"wait_diagnostics\": {}", diagnostics.json()));
     }
@@ -1538,6 +1632,7 @@ fn drive(
                 break;
             }
             if let Some(debugger) = debugger.as_mut() {
+                debugger.suspension(&suspension, metrics.gate.frozen());
                 debugger.serve(&DebugSession {
                     session: &session,
                     options,
@@ -1771,9 +1866,7 @@ fn build_run_summary(
 ) -> adv_report::RunSummary {
     session.sync_api_diagnostics();
     let process = session.failed_process.unwrap_or(session.machine.sys.pid);
-    let failed_is_child = session
-        .failed_process
-        .is_some_and(|failed| failed != session.machine.sys.pid);
+    let mut crash = None;
     let mut failure = None;
     if let Some(outcome) = outcome {
         session.debug_processes(|machine| {
@@ -1786,6 +1879,27 @@ fn build_run_summary(
                     &session.stub_gaps.borrow(),
                     Duration::from_millis(ended),
                 );
+                // Never infer a crash from a nonzero exit, loss of the host, or
+                // a previous first-chance fault that the guest may have handled.
+                if options.program.is_none()
+                    && !user_closed
+                    && !user_force_closed
+                    && !is_live_snapshot
+                {
+                    use adv_report::CrashOrigin;
+                    use adv_runtime::wine::session::{Postmortem, Record};
+                    if machine.ext.try_get::<Postmortem>().is_some() {
+                        crash = Some(CrashOrigin::Winedbg);
+                    } else if process == session.main_process
+                        && (machine.ext.try_get::<Record>().is_some()
+                            || outcome
+                                .failure
+                                .as_deref()
+                                .is_some_and(|s| s.contains("unhandled CPU")))
+                    {
+                        crash = Some(CrashOrigin::Main);
+                    }
+                }
             }
         });
     }
@@ -1822,6 +1936,7 @@ fn build_run_summary(
         .map(|at| at.duration_since(session.milestones.started).as_millis() as u64);
     let frames = metrics.performance.run_frames;
     let should_capture_hang = is_live_snapshot
+        || crash.is_some()
         || user_force_closed
         || (frames == 0 && ended >= 5_000)
         || last_frame.is_some_and(|lf| ended.saturating_sub(lf) >= 5_000);
@@ -2062,7 +2177,8 @@ fn build_run_summary(
             stop,
             exit_code: outcome.and_then(|o| o.exit_code).map(|c| format!("{c:#x}")),
             processes: session.processes_spawned,
-            failed_is_child,
+            failed_is_child: failure.is_some() && process != session.main_process,
+            crash,
             dialogs_shown,
             present_size,
         }),

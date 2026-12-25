@@ -123,6 +123,11 @@ pub struct SaveSetMeta {
     pub profile: SaveProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head_rev: Option<String>,
+    /// Revision captured while this set was used as a temporary one-shot set.
+    /// Auto-sync MUST NOT push this revision until the user permanently uses
+    /// or advances the set (`HOST-SAVE-8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suppressed_push_rev: Option<String>,
     pub created_at: u64,
     pub updated_at: u64,
 }
@@ -237,6 +242,9 @@ pub struct PendingTransaction {
     /// Which rollback files Step 4 removed before installing the target.
     #[serde(default)]
     pub remove_scope: RemoveScope,
+    /// More files that Step 4 removes.
+    #[serde(default)]
+    pub removed: Vec<(Anchor, String)>,
     pub staging_dir: PathBuf,
     pub created_at: u64,
 }
@@ -605,7 +613,7 @@ fn pending_tx_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
     Ok(data_dir.join("games").join(game_id).join(PENDING_TX_FILE))
 }
 
-fn sync_parent_dir(path: &Path) {
+pub(crate) fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent()
         && let Ok(dir) = File::open(parent)
@@ -1095,6 +1103,7 @@ pub fn ensure_game_sets(
         compat: None,
         profile: existing_profile,
         head_rev: None,
+        suppressed_push_rev: None,
         created_at: now,
         updated_at: now,
     };
@@ -1347,7 +1356,7 @@ fn system_time_ms(meta: &fs::Metadata) -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-fn is_ignored_in(ignored: &[IgnoredRule], anchor: Anchor, rel_path: &str) -> bool {
+pub(crate) fn is_ignored_in(ignored: &[IgnoredRule], anchor: Anchor, rel_path: &str) -> bool {
     let rel_l = rel_path.to_ascii_lowercase();
     ignored.iter().any(|rule| {
         if rule.anchor != anchor {
@@ -1386,6 +1395,7 @@ fn collect_files_for_location(
         return Ok(Vec::new());
     }
 
+    let mut source = crate::network::Reader::new(roots.data_dir);
     let mut out = Vec::new();
     match loc.kind {
         LocationKind::File => {
@@ -1408,7 +1418,9 @@ fn collect_files_for_location(
                     "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                 ));
             }
-            let data = fs::read(&host).map_err(|e| format!("read {}: {e}", host.display()))?;
+            let data = source
+                .read(&host)
+                .map_err(|e| format!("read {}: {e}", host.display()))?;
             let (sha, _) = cas.put_blob(&loc.path, &data)?;
             let size = data.len() as u64;
             *total_bytes = total_bytes.saturating_add(size);
@@ -1463,8 +1475,9 @@ fn collect_files_for_location(
                                 "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                             ));
                         }
-                        let data =
-                            fs::read(entry.path()).map_err(|e| format!("read {rel}: {e}"))?;
+                        let data = source
+                            .read(&entry.path())
+                            .map_err(|e| format!("read {rel}: {e}"))?;
                         let (sha, _) = cas.put_blob(&rel, &data)?;
                         let size = data.len() as u64;
                         *total_bytes = total_bytes.saturating_add(size);
@@ -1855,17 +1868,34 @@ struct Removal {
     prune_stop: Option<PathBuf>,
 }
 
-/// Lists the files of `old_rev` that `scope` removes before `target` installs,
-/// never including executables, game assets, symlinks or paths `target`
-/// rewrites. Fails if a directory that would be cleaned is unsafe.
+/// Lists `removed` and the files of `old_rev` that `scope` removes before
+/// `target` installs, never including executables, game assets, symlinks or
+/// paths `target` rewrites. Fails if a directory that would be cleaned is unsafe.
 fn plan_removals(
     old_rev: &SaveRevision,
     target: &SaveRevision,
     scope: RemoveScope,
+    removed: &[(Anchor, String)],
     roots: &HostRoots<'_>,
     keep_paths: &BTreeSet<PathBuf>,
 ) -> Result<Vec<Removal>, String> {
-    let mut out = Vec::new();
+    let removable = |anchor, rel: &str| -> Option<PathBuf> {
+        if is_blocked_executable_path(rel) || is_protected_asset_path(rel) {
+            return None;
+        }
+        let (game, drive_c) = (roots.game_folder, roots.drive_c);
+        let host = resolve_host_path(anchor, rel, game, drive_c, roots.program_files)?;
+        let file = fs::symlink_metadata(&host).is_ok_and(|meta| meta.is_file());
+        (file && !keep_paths.contains(&host)).then_some(host)
+    };
+    let mut out: Vec<_> = removed
+        .iter()
+        .filter_map(|(anchor, rel)| removable(*anchor, rel))
+        .map(|host| Removal {
+            host,
+            prune_stop: None,
+        })
+        .collect();
     if scope == RemoveScope::Keep {
         return Ok(out);
     }
@@ -1900,27 +1930,9 @@ fn plan_removals(
                 }
                 checked_dir = true;
             }
-            if is_blocked_executable_path(&rel) || is_protected_asset_path(&rel) {
-                continue;
-            }
-            let Some(host) = resolve_host_path(
-                group.hint.anchor,
-                &rel,
-                roots.game_folder,
-                roots.drive_c,
-                roots.program_files,
-            ) else {
+            let Some(host) = removable(group.hint.anchor, &rel) else {
                 continue;
             };
-            if keep_paths.contains(&host) {
-                continue;
-            }
-            let Ok(meta) = fs::symlink_metadata(&host) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
             out.push(Removal {
                 host,
                 prune_stop: match group.hint.kind {
@@ -1983,6 +1995,8 @@ pub struct TxOptions<'a> {
     pub backup_kind: RevisionKind,
     pub allow_empty_overwrite: bool,
     pub remove_scope: RemoveScope,
+    /// Files to remove beyond that.
+    pub removed: &'a [(Anchor, String)],
     pub extra_reg_imports: &'a [TxRegImport],
 }
 
@@ -2201,6 +2215,7 @@ where
         &rollback_rev,
         target_rev,
         opts.remove_scope,
+        opts.removed,
         roots,
         &keep_paths,
     )?;
@@ -2237,6 +2252,7 @@ where
         extra_reg_roots,
         managed_reg_roots: managed_reg_roots.clone(),
         remove_scope: opts.remove_scope,
+        removed: opts.removed.to_vec(),
         staging_dir: stage_dir.clone(),
         created_at: library::now(),
     };
@@ -2569,12 +2585,16 @@ pub fn switch_active_set_core(
         }
     }
     let mut committed_target = target_meta.clone();
+    let cleared_suppressed = !revert_after_run && committed_target.suppressed_push_rev.is_some();
+    if cleared_suppressed {
+        committed_target.suppressed_push_rev = None;
+    }
     if inherit_profile_from_occupant && let Some(occ) = occupant.as_ref() {
         committed_target.profile = occ.profile.clone();
         committed_target.updated_at = library::now();
     }
     let commit_index = || -> Result<(), String> {
-        if inherit_profile_from_occupant {
+        if inherit_profile_from_occupant || cleared_suppressed {
             save_set_meta(roots.data_dir, &committed_target).map_err(|e| e.to_string())?;
         }
         save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
@@ -2613,6 +2633,7 @@ pub fn switch_active_set_core(
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             commit_index,
@@ -2642,6 +2663,7 @@ pub fn switch_active_set_core(
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             commit_index,
@@ -2724,7 +2746,8 @@ pub fn recover_pending_tx_core(
     let removals = match action {
         RecoveryAction::Rollback => match &target_rev {
             Some(target) => {
-                plan_removals(target, &apply_rev, RemoveScope::All, roots, &keep_paths)?
+                let all = RemoveScope::All;
+                plan_removals(target, &apply_rev, all, &[], roots, &keep_paths)?
             }
             None => Vec::new(),
         },
@@ -2732,6 +2755,7 @@ pub fn recover_pending_tx_core(
             &rollback_rev,
             &apply_rev,
             tx.remove_scope,
+            &tx.removed,
             roots,
             &keep_paths,
         )?,
@@ -2995,6 +3019,7 @@ pub fn create_save_set_core(
         compat,
         profile: base_profile,
         head_rev: None,
+        suppressed_push_rev: None,
         created_at: now,
         updated_at: now,
     };
@@ -3031,14 +3056,46 @@ pub fn restore_backup_core(
     } else {
         RevisionKind::PreRestore
     };
+    let now = library::now();
+    // Create a forward causal ActiveHead revision reusing the restored content
+    // so cross-device sync recognizes an intentional rollback as new progress
+    // rather than an outdated head to overwrite.
+    let restored_rev = if target_meta.head_rev.as_deref() == Some(target_rev.rev_id.as_str()) {
+        target_rev.clone()
+    } else {
+        let mut extra_parents = Vec::new();
+        if target_meta.head_rev.as_deref() != Some(target_rev.rev_id.as_str()) {
+            extra_parents.push(target_rev.rev_id.clone());
+        }
+        let child = SaveRevision {
+            version: STORE_VERSION,
+            rev_id: new_random_id("rev"),
+            parent_rev: target_meta.head_rev.clone(),
+            extra_parents,
+            set_id: set_id.to_owned(),
+            kind: RevisionKind::ActiveHead,
+            pinned: false,
+            label: None,
+            origin_device_id: None,
+            origin_device_name: None,
+            created_at: now,
+            groups: target_rev.groups.clone(),
+            registry_groups: target_rev.registry_groups.clone(),
+            total_bytes: target_rev.total_bytes,
+            content_digest: target_rev.content_digest.clone(),
+        };
+        save_revision(roots.data_dir, &child).map_err(|e| e.to_string())?;
+        child
+    };
     let mut next_target_meta = target_meta.clone();
-    next_target_meta.head_rev = Some(target_rev.rev_id.clone());
-    next_target_meta.updated_at = library::now();
+    next_target_meta.head_rev = Some(restored_rev.rev_id.clone());
+    next_target_meta.suppressed_push_rev = None;
+    next_target_meta.updated_at = now;
     let (pre_backup, _) = apply_revision_transactional(
         game_id,
         &mut occupant,
         &next_target_meta,
-        &target_rev,
+        &restored_rev,
         roots,
         reg_io,
         &TxOptions {
@@ -3046,10 +3103,12 @@ pub fn restore_backup_core(
             backup_kind,
             allow_empty_overwrite,
             remove_scope: RemoveScope::All,
+            removed: &[],
             extra_reg_imports: &[],
         },
         || {
             save_set_meta(roots.data_dir, &next_target_meta).map_err(|e| e.to_string())?;
+            crate::save_sync::bump_local_head_seq(roots.data_dir);
             // Keep active_set_id and launch binding synchronized with what is now on disk!
             if switching_set {
                 index.active_set_id = set_id.to_owned();
@@ -3378,6 +3437,7 @@ pub fn execute_import_core(
                     ImportMode::Replace => RemoveScope::Overlapping,
                     ImportMode::Merge => RemoveScope::Keep,
                 },
+                removed: &[],
                 extra_reg_imports: &tx_reg_imports,
             },
             || {
@@ -3472,6 +3532,7 @@ pub fn execute_import_core(
             backup_kind: RevisionKind::PreSwitch,
             allow_empty_overwrite: req.allow_empty_overwrite,
             remove_scope: RemoveScope::All,
+            removed: &[],
             extra_reg_imports: &tx_reg_imports,
         },
         || {
@@ -3972,6 +4033,7 @@ pub fn prune_and_gc(
             }
         }
     }
+    crate::save_sync::drop_unnamed_revisions(data_dir, crate::save_sync::REVISION_CACHE_GRACE);
     crate::save_sync::collect_sync_reachable_blobs(data_dir, &mut reachable);
     crate::sync_lan::collect_inflight_blobs(&mut reachable);
 
@@ -5540,13 +5602,17 @@ pub(crate) async fn prepare_for_launch(
     let game = lookup_game(app, game_id)?;
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = saves::lock_profiles();
+        let guard = saves::lock_profiles();
         let roots = build_roots(&data_dir, &drive_c, &game);
         let prepared = with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             prepare_launch_save_set(&game, &exe_path, &roots, reg_io)
         });
         match prepared {
-            Ok((set_id, revert_to)) => Ok((Some(set_id), revert_to)),
+            Ok((set_id, revert_to)) => {
+                drop(guard);
+                crate::network::saves::before_start(&app_clone, &game.id)?;
+                Ok((Some(set_id), revert_to))
+            }
             // Only an interrupted transaction blocks the launch; the frontend
             // maps this code to its recovery screen.
             Err(error) if load_pending_tx(&data_dir, &game.id).is_some() => {
@@ -5575,6 +5641,7 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
         return;
     };
     let _guard = saves::lock_profiles();
+    let outgoing_set_id = read_existing_game_sets(&data_dir, game_id).map(|i| i.active_set_id);
     let roots = build_roots(&data_dir, &drive_c, &game);
     let result = with_registry_io(app, &data_dir, &game, |reg_io| {
         switch_active_set_core(
@@ -5583,8 +5650,22 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
             &roots, reg_io,
         )
     });
-    if let Err(error) = result {
-        eprintln!("could not revert temporary save set for {game_id}: {error}");
+    match result {
+        Ok(_) => {
+            if let Some(out_id) = outgoing_set_id
+                && out_id != revert_to
+                && let Some(mut out_meta) = load_set_meta(&data_dir, &out_id)
+                && out_meta.head_rev.is_some()
+            {
+                // Mark the revision captured from the temporary session so
+                // automatic cross-device sync does not push temporary progress.
+                out_meta.suppressed_push_rev = out_meta.head_rev.clone();
+                let _ = save_set_meta(&data_dir, &out_meta);
+            }
+        }
+        Err(error) => {
+            eprintln!("could not revert temporary save set for {game_id}: {error}");
+        }
     }
 }
 
@@ -6255,6 +6336,7 @@ mod tests {
             extra_reg_roots: vec![r"HKCU\Software\Brand\ExtraKey".into()],
             managed_reg_roots: Vec::new(),
             remove_scope: RemoveScope::All,
+            removed: Vec::new(),
             staging_dir: staging_root(&data).join("tx_a"),
             created_at: 1,
         };
@@ -6367,6 +6449,7 @@ mod tests {
                 backup_kind: RevisionKind::PreRestore,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             || Ok(()),
@@ -7574,6 +7657,7 @@ mod tests {
                 extra_reg_roots: Vec::new(),
                 managed_reg_roots: Vec::new(),
                 remove_scope: RemoveScope::Keep,
+                removed: Vec::new(),
                 staging_dir: staging_root(&data).join("tx_merge"),
                 created_at: 1,
             },
@@ -7701,6 +7785,7 @@ mod tests {
             extra_reg_roots: Vec::new(),
             managed_reg_roots: Vec::new(),
             remove_scope: RemoveScope::All,
+            removed: Vec::new(),
             staging_dir: PathBuf::from("/s"),
             created_at: 1,
         };
@@ -8158,6 +8243,7 @@ mod tests {
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::Keep,
+                removed: &[],
                 extra_reg_imports: &[],
             },
             || Err("simulated crash before metadata commit".into()),

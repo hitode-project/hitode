@@ -9,7 +9,9 @@ fn git(args: &[&str]) -> Option<String> {
 }
 
 fn main() {
-    wine::bundle();
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        wine::bundle();
+    }
     // The report's app.build: the commit the launcher was built from. The
     // reflog changes with every commit and checkout of this worktree.
     if let Some(log) = git(&[

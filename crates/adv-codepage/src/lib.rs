@@ -3,7 +3,8 @@
 //! characters that Shift_JIS lacks, or by non-executable sections
 //! holding clearly more GB2312 text than Shift_JIS text. Everything else runs
 //! as Japanese. Text that lives only in archives is not visible here.
-use adv_os::nls;
+mod evidence;
+pub use evidence::{TextScore, text_score};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::Path;
@@ -62,14 +63,13 @@ pub fn detect(name: &str, image: &[u8]) -> u32 {
 /// A kana-free name with a CJK character that GBK has and Shift_JIS lacks,
 /// such as 时 or 线, is a Simplified Chinese title.
 fn simplified_name(stem: &str) -> bool {
-    let codec = nls::Codec::new(JAPANESE);
-    let mut units = [0; 2];
+    let mut bytes = [0; 4];
     !stem.chars().any(|c| matches!(c, '\u{3040}'..='\u{30ff}'))
         && stem.chars().any(|c| {
-            let units = c.encode_utf16(&mut units);
+            let text = c.encode_utf8(&mut bytes);
             matches!(c, '\u{4e00}'..='\u{9fff}')
-                && codec.from_utf16(JAPANESE, units).1
-                && !codec.from_utf16(SIMPLIFIED_CHINESE, units).1
+                && encoding_rs::SHIFT_JIS.encode(text).2
+                && !encoding_rs::GBK.encode(text).2
         })
 }
 
@@ -102,7 +102,7 @@ fn text_evidence(image: &[u8]) -> (usize, usize) {
                 (JAPANESE, &mut japanese),
                 (SIMPLIFIED_CHINESE, &mut chinese),
             ] {
-                if let Some(score) = nls::text_score(codepage, text)
+                if let Some(score) = text_score(codepage, text)
                     && score.is_text(3)
                 {
                     found.extend(score.common);

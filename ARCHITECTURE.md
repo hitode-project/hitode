@@ -31,7 +31,7 @@ The workspace is layered. Each layer may depend only on the layers below it, and
 | Host shell | `adv-shell`, `apps/adv-run`, `apps/adv-launcher`, `apps/adv-jit-helper` | Host windows, input, audio output, platform lifecycle, reports | Compatibility logic |
 | Assembly | `adv-runtime` | Wine sessions: wiring the Wine userland, the native device fronts and devices | API behavior |
 | Device fronts | `adv-dx` | Parameters, observable behavior and object state of the DirectX COM fronts | Drawing, mixing, decoding |
-| System services | `adv-os` | Heaps, virtual file system, COM activation, NLS tables and host key mapping for native fronts | |
+| System services | `adv-os`, `adv-codepage` | Heaps, virtual file system, COM activation, NLS tables, executable code page detection and host key mapping for native fronts | |
 | ABI | `adv-abi`, `adv-abi-macros` | Signatures, calling conventions, argument decoding, registration, stubs, API diagnostics, COM identities and vtables; native computation contracts, adaptation proposals and admission proofs | API behavior and native computation |
 | NT platform | `adv-nt` | The NT services under Wine's PE modules in the Wine userland port: image mapping, process startup, the system call and Unix call dispatchers, the server protocol client, boundary counters, and the code identity of distribution modules with the native bodies it admits | Windows behavior above the NT interface |
 | Wine server | `adv-wineserver` | Wine's server built in process for the Wine userland port ([#58](https://github.com/hitode-project/hitode/issues/58), [docs/spec/wine.md](docs/spec/wine.md)): handles, namespace, registry and timers, resumed by its caller with time from its caller | Waiting, time, host processes and signals |
@@ -56,7 +56,7 @@ adv-dx / adv-runtime / adv-shell → adv-os (transitional: services of the nativ
 adv-cpu → adv-cpu-a64 → adv-cpu-core
 adv-shell → adv-device
 adv-cpu-core / adv-machine / adv-device / adv-shell → adv-sync
-adv-shell → adv-report;  adv-os → adv-pe;  adv-abi → adv-abi-macros / adv-pe
+adv-shell → adv-report;  adv-runtime / adv-os → adv-codepage → adv-pe;  adv-abi → adv-abi-macros / adv-pe
 adv-run / adv-launcher → adv-shell
 ```
 
@@ -228,7 +228,7 @@ The four crates a guest call crosses, one row per role. The rules stay in the sp
 | [`file`](crates/adv-nt/src/file.rs), [`directory`](crates/adv-nt/src/directory.rs), [`path`](crates/adv-nt/src/path.rs), [`object`](crates/adv-nt/src/object.rs), [`journal`](crates/adv-nt/src/journal.rs) | File system calls, directory listings, NT names to host paths, object attributes and passive session write journaling (NT-FILE-6) | Save-path classification, which `adv-runtime` owns |
 | [`sync`](crates/adv-nt/src/sync.rs), [`ntsync`](crates/adv-nt/src/ntsync.rs) | Waits and synchronization objects, over an in-process ntsync device | Parking, which the machine does |
 | [`registry`](crates/adv-nt/src/registry.rs), [`token`](crates/adv-nt/src/token.rs), [`atom`](crates/adv-nt/src/atom.rs) | Calls on the registry, tokens and atoms that the server holds |  |
-| [`information`](crates/adv-nt/src/information.rs), [`system`](crates/adv-nt/src/system.rs), [`kuser`](crates/adv-nt/src/kuser.rs), [`timezone`](crates/adv-nt/src/timezone.rs), [`nls`](crates/adv-nt/src/nls.rs), [`debug`](crates/adv-nt/src/debug.rs) | Process, thread and system information, KUSER_SHARED_DATA, the time zone, NLS sections and Wine's debug channels |  |
+| [`information`](crates/adv-nt/src/information.rs), [`system`](crates/adv-nt/src/system.rs), [`kuser`](crates/adv-nt/src/kuser.rs), [`timezone`](crates/adv-nt/src/timezone.rs), [`nls`](crates/adv-nt/src/nls.rs), [`profile`](crates/adv-nt/src/profile.rs), [`debug`](crates/adv-nt/src/debug.rs) | Process, thread and system information, KUSER_SHARED_DATA, the time zone, NLS sections, the Windows a player chooses for a session and Wine's debug channels |  |
 | [`status`](crates/adv-nt/src/status.rs), [`counters`](crates/adv-nt/src/counters.rs) | NTSTATUS values and boundary counters |  |
 
 ## Execution
@@ -250,7 +250,7 @@ The machine owns the virtual clock. Holding Ctrl to skip may advance time to the
 
 Wine provides the Windows personality. Hitode serves the device fronts DirectDraw, Direct3D 8 and 9, DirectSound, DirectMusic synthesis, DirectShow, Windows Media and XAudio2 natively, as host-module images whose exports follow the native contracts; every other module is Wine's own code. The rules are in [docs/spec/wine.md](docs/spec/wine.md), [docs/spec/graphics.md](docs/spec/graphics.md) and [docs/spec/media.md](docs/spec/media.md).
 
-Games share one Wine prefix, whose registry keeps their settings, and run in place from their own folders. Read-only ISO 9660, Joliet and UDF images can be attached as CD drives through `adv-nt`'s read-only volume interface.
+Games share one Wine prefix, whose registry keeps their settings, and run in place from their own folders. Read-only ISO 9660, Joliet and UDF images can be attached as CD drives through `adv-nt`'s read-only volume interface. A network game's folder holds sparse files; [`Store`](crates/adv-nt/src/file/network.rs) fetches the blocks the guest reads from a server the shell supplies and evicts them past a limit (HOST-NET-1, HOST-NET-2, HOST-NET-3).
 Sparse identity files retain wineserver handle and section ownership; data and lazy
 mapping pages come directly from the shared ISO reader. Installation directories are
 NT path redirects, so the prefix's original Program Files directory remains intact.
@@ -302,9 +302,9 @@ messages and block ends; error-message addresses resolve when the module binds.
 ## Front ends
 
 - **`adv-run`** is the command-line runner used for development and testing, with or without a window.
-- **`apps/adv-launcher`** is the player front end, built with Tauri and Svelte. It shows the game library, and draws its overlay as a transparent webview on top of the native game view. The overlay publishes the regions it wants input for, and the shell routes each pointer or key to the overlay or to the game. Save-set snapshots and cross-device synchronization live in [`save_sets.rs`](apps/adv-launcher/src-tauri/src/save_sets.rs), [`save_sync.rs`](apps/adv-launcher/src-tauri/src/save_sync.rs), [`sync_lan.rs`](apps/adv-launcher/src-tauri/src/sync_lan.rs) and [`sync_cloud.rs`](apps/adv-launcher/src-tauri/src/sync_cloud.rs) (HOST-SAVE-7, HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-10).
+- **`apps/adv-launcher`** is the player front end, built with Tauri and Svelte. It shows the game library, and draws its overlay as a transparent webview on top of the native game view. The overlay publishes the regions it wants input for, and the shell routes each pointer or key to the overlay or to the game. Save-set snapshots and cross-device synchronization live in [`save_sets.rs`](apps/adv-launcher/src-tauri/src/save_sets.rs), [`save_sync.rs`](apps/adv-launcher/src-tauri/src/save_sync.rs), [`sync_lan.rs`](apps/adv-launcher/src-tauri/src/sync_lan.rs) and [`sync_cloud.rs`](apps/adv-launcher/src-tauri/src/sync_cloud.rs) (HOST-SAVE-7, HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-10). [`network.rs`](apps/adv-launcher/src-tauri/src/network.rs) supplies games from SMB and WebDAV servers (HOST-NET-5).
   - Launcher styles live in [`src/lib/skins.ts`](apps/adv-launcher/src/lib/skins.ts). Add a preset to `SKINS` with a stable id and a translated label in [`messages.ts`](apps/adv-launcher/src/lib/messages.ts). A preset can reuse the library layout, secondary panels and game menu independently. The appearance picker follows registry order. The first preset (Float) is the default for new profiles and unknown ids.
-  - [GalleryLibrary.svelte](apps/adv-launcher/src/pages/GalleryLibrary.svelte) owns search, filters, selection, sorting and management for full-canvas libraries on desktop and phone. Immersive reuses the library grid in its All games drawer and samples visible covers in `cover-hue.ts`. Collage uses `collage.ts` for sticker geometry and loads its decorative SVG scenes on demand. Both grids use `card-drag.ts` for pointer and keyboard reordering and `grid-zoom.ts` for pinch gestures.
+  - [GalleryLibrary.svelte](apps/adv-launcher/src/pages/GalleryLibrary.svelte) owns search, filters, selection, sorting and management for full-canvas libraries on desktop and phone. Immersive reuses the library grid in its All games drawer and samples visible covers in `cover-hue.ts`. Collage uses `collage.ts` for stepped sticker geometry, `collage-motion.ts` for pinch reflow and canvas theme reveals, and loads its seamless decorative SVG motifs on demand. Both grids use `card-drag.ts` for pointer and keyboard reordering and `grid-zoom.ts` for pinch gestures.
   - [`themes.css`](apps/adv-launcher/src/themes.css) defines colors, surfaces, spacing and shadows. Scope visual overrides to `:root[data-skin="..."]`. Keep layout choices in the preset and use its grid gaps for both card sizing and CSS. The phone and sidebar share the filters, grid and detail components. Settings and statistics share `SectionPage`, while secondary screens use `Subpage`.
 - **`apps/adv-jit-helper`** runs in the iOS player's embedded extension. It uses idevice to connect to the paired local device, mount its developer disk image and prepare the player's JIT pool as a separate debugger process (IOS-JIT-2). It has no runtime crate dependencies.
 - On Android, the same launcher runs in a Tauri Android app. Its webview sits above a SurfaceView that adv-shell presents into ([docs/spec/android.md](docs/spec/android.md)).

@@ -43,8 +43,9 @@ static int check_face(HDC dc, const WCHAR *name)
     GLYPHMETRICS glyph = {0};
     MAT2 transform = {{0, 1}, {0, 0}, {0, 0}, {0, 1}};
     WCHAR face[LF_FACESIZE] = {0};
-    DWORD length;
-    int face_len;
+    union { OUTLINETEXTMETRICW metrics; BYTE bytes[2048]; } outline = {{0}};
+    DWORD length, outlined;
+    int face_len, family;
     HFONT font, old;
     query.lfCharSet = SHIFTJIS_CHARSET;
     lstrcpyW(query.lfFaceName, name);
@@ -53,11 +54,14 @@ static int check_face(HDC dc, const WCHAR *name)
                        OUT_TT_ONLY_PRECIS, 0, NONANTIALIASED_QUALITY, 0, name);
     old = SelectObject(dc, font);
     face_len = GetTextFaceW(dc, LF_FACESIZE, face);
+    outlined = GetOutlineTextMetricsW(dc, sizeof(outline), &outline.metrics);
+    family = outlined && !lstrcmpW((WCHAR *)(outline.bytes +
+                                  (UINT_PTR)outline.metrics.otmpFamilyName), name);
     length = GetGlyphOutlineW(dc, 0x3042, GGO_GRAY8_BITMAP, &glyph, 0, NULL, &transform);
     SelectObject(dc, old);
     DeleteObject(font);
     return result.count > 0 && result.truetype && length != GDI_ERROR && length > 0
-        && face_len == lstrlenW(name) + 1 && !lstrcmpW(face, name);
+        && face_len == lstrlenW(name) + 1 && !lstrcmpW(face, name) && family;
 }
 
 int main(int argc, char **argv)

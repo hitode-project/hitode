@@ -10,12 +10,12 @@ use std::sync::{Arc, Mutex};
 use adv_sync::WakeEvent;
 
 use super::native::Native;
-use super::{Error, ReadSeek, Stats, StreamInfo, Update};
+use super::{Error, ReadSeek, RgbLayout, Stats, StreamInfo, Update};
 
 enum Request {
     At { media_us: u64, preroll: bool },
     Seek(u64),
-    CpuOnly(bool),
+    CpuOnly(bool, Option<RgbLayout>),
 }
 
 type Reply = (Result<Option<Update>, Error>, Stats);
@@ -167,8 +167,8 @@ impl Worker {
         self.call(Request::Seek(media_us)).map(drop)
     }
 
-    pub fn set_cpu_only(&mut self, cpu_only: bool) -> Result<(), Error> {
-        self.call(Request::CpuOnly(cpu_only)).map(drop)
+    pub fn set_cpu_only(&mut self, cpu_only: bool, rgb: Option<RgbLayout>) -> Result<(), Error> {
+        self.call(Request::CpuOnly(cpu_only, rgb)).map(drop)
     }
 }
 
@@ -198,7 +198,7 @@ fn serve(
                 Err(_) => return,
             }
         };
-        let should_prefetch = !matches!(request, Request::CpuOnly(_));
+        let should_prefetch = !matches!(request, Request::CpuOnly(..));
         let result = match request {
             Request::At { media_us, preroll } => if preroll {
                 native.preroll_at(media_us)
@@ -207,8 +207,8 @@ fn serve(
             }
             .map(Some),
             Request::Seek(media_us) => native.seek(media_us).map(|()| None),
-            Request::CpuOnly(cpu_only) => {
-                native.set_cpu_only(cpu_only);
+            Request::CpuOnly(cpu_only, rgb) => {
+                native.set_cpu_only(cpu_only, rgb);
                 Ok(None)
             }
         };
@@ -379,7 +379,7 @@ mod tests {
         assert_eq!(native.prefetched_decoded_len(), 0);
 
         // CPU-only mode also buffers 4 converted frames and clears on seek.
-        native.set_cpu_only(true);
+        native.set_cpu_only(true, None);
         let first_cpu = native.preroll_at(0).unwrap();
         assert!(first_cpu.video.is_some());
         native.prefetch();

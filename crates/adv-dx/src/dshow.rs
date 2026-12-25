@@ -43,6 +43,29 @@ pub struct Playback {
     pub completions: u64,
 }
 
+/// Count-only observations of DirectShow video publication and layer geometry.
+#[derive(Default)]
+pub struct VideoDiagnostics {
+    pub published_frames: u64,
+    pub layer_updates: u64,
+    pub visible_updates: u64,
+    pub empty_updates: u64,
+    pub layer_errors: u64,
+    pub last_frame_width: u32,
+    pub last_frame_height: u32,
+    pub last_visible_layer: Option<VideoLayerDiagnostics>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct VideoLayerDiagnostics {
+    pub frame_width: u32,
+    pub frame_height: u32,
+    pub source: [u32; 4],
+    pub destination: [i64; 4],
+    pub clip: [u32; 4],
+    pub canvas: [u32; 2],
+}
+
 pub(crate) const S_OK: u32 = 0;
 pub(crate) const S_FALSE: u32 = 1;
 pub(crate) const E_NOTIMPL: u32 = 0x8000_4001;
@@ -192,6 +215,7 @@ pub(crate) const MEDIASUBTYPE_RGB565: Iid = amovie(0xe436_eb7b);
 pub(crate) const MEDIASUBTYPE_RGB555: Iid = amovie(0xe436_eb7c);
 pub(crate) const MEDIASUBTYPE_RGB24: Iid = amovie(0xe436_eb7d);
 pub(crate) const MEDIASUBTYPE_RGB32: Iid = amovie(0xe436_eb7e);
+pub(crate) const MEDIASUBTYPE_UYVY: Iid = fourcc_type(u32::from_le_bytes(*b"UYVY"));
 pub(crate) const MEDIASUBTYPE_PCM: Iid = fourcc_type(0x0000_0001);
 pub(crate) const FORMAT_VIDEOINFO: Iid = guid(
     0x0558_9f80,
@@ -1155,6 +1179,33 @@ impl MediaType {
             s if s == MEDIASUBTYPE_RGB24 => 24,
             _ => 16,
         };
+        Self::video_info(
+            sub,
+            width,
+            height,
+            frame_100ns,
+            bits,
+            if sub == MEDIASUBTYPE_RGB565 { 3 } else { 0 },
+        )
+    }
+    pub fn video_uyvy(width: u32, height: u32, frame_100ns: i64) -> Self {
+        Self::video_info(
+            MEDIASUBTYPE_UYVY,
+            width,
+            height,
+            frame_100ns,
+            16,
+            u32::from_le_bytes(*b"UYVY"),
+        )
+    }
+    fn video_info(
+        sub: Iid,
+        width: u32,
+        height: u32,
+        frame_100ns: i64,
+        bits: u16,
+        compression: u32,
+    ) -> Self {
         let stride = (width * u32::from(bits) / 8 + 3) & !3;
         let image = stride * height;
         let masks = sub == MEDIASUBTYPE_RGB565;
@@ -1169,8 +1220,7 @@ impl MediaType {
         header[8..12].copy_from_slice(&height.to_le_bytes());
         header[12..14].copy_from_slice(&1u16.to_le_bytes());
         header[14..16].copy_from_slice(&bits.to_le_bytes());
-        // BI_BITFIELDS for 565; BI_RGB otherwise.
-        header[16..20].copy_from_slice(&(if masks { 3u32 } else { 0 }).to_le_bytes());
+        header[16..20].copy_from_slice(&compression.to_le_bytes());
         header[20..24].copy_from_slice(&image.to_le_bytes());
         if masks {
             for (i, mask) in [0xf800u32, 0x07e0, 0x001f].into_iter().enumerate() {

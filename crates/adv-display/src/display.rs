@@ -485,6 +485,15 @@ impl Display {
     pub(crate) fn upscaler_ready(&mut self, queue: &mut Queue) -> bool {
         self.install(queue).unwrap() || self.upscaled.is_some()
     }
+    /// Service until the upscaler is installed and has drawn the shown frame.
+    /// `upscaler_ready` alone installs it without drawing.
+    #[cfg(test)]
+    pub(crate) fn service_upscaler(&mut self, queue: &mut Queue) {
+        while self.upscaled.is_none() || self.deferred.is_some() {
+            self.service(queue).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
     #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn inject_failed_build(&mut self, choice: Upscaler, canvas: (u32, u32), half: bool) {
         let (send, result) = std::sync::mpsc::sync_channel(1);

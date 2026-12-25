@@ -3,6 +3,7 @@
 
 pub(crate) mod information;
 mod io;
+pub mod network;
 mod probes;
 mod recent;
 mod socket;
@@ -73,6 +74,9 @@ pub fn write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     };
     if volume::mounts(env).info(fd.fd).is_some() {
         return Outcome::Return(volume::WRITE_PROTECTED);
+    }
+    if let Some(outcome) = network::guest::before_change(env, fd.fd, args, write) {
+        return outcome;
     }
     let result = (|| {
         let asynchronous = fd.options & FILE_SYNCHRONOUS_IO == 0;
@@ -340,18 +344,24 @@ impl Open {
     /// Opens the file and returns the Information value.
     fn open(&self, env: &mut Env<'_>) -> Result<u32, Error> {
         let attributes = Attributes::read(env, self.attributes)?;
-        if attributes.name.is_none() {
-            return Err(status::INVALID_PARAMETER.into());
-        }
+        let name = attributes
+            .name
+            .as_deref()
+            .ok_or(status::INVALID_PARAMETER)?;
         if self.options & FILE_OPEN_BY_FILE_ID != 0 {
             return Err(Error::Unsupported("opening a file by its id".into()));
         }
-        let lookup = lookup_attributes(env, &attributes)?;
+        let read_only = self.disposition == FILE_OPEN
+            && self.access & 0x5001_0156 == 0
+            && self.options & 0x1000 == 0;
+        let lookup = if read_only && attributes.root == 0 {
+            volume::mounts(env).read_path(name, || lookup_name(env, name))?
+        } else {
+            lookup_attributes(env, &attributes)?
+        };
         if let Lookup::Found(host) | Lookup::Missing(host) = &lookup
+            && !read_only
             && volume::mounts(env).read_only(host)
-            && (self.access & 0x5001_0156 != 0
-                || self.disposition != FILE_OPEN
-                || self.options & 0x1000 != 0)
         {
             return Err(volume::WRITE_PROTECTED.into());
         }
@@ -402,8 +412,18 @@ impl Open {
             probes::invalidate_all();
         }
         let host_bytes = host.as_os_str().as_bytes();
+        let mounts = volume::mounts(env);
+        let cut = matches!(self.disposition, 0 | 4 | 5);
+        let network = if cut || self.options & 0x1000 != 0 {
+            network::guest::before_replace(&mounts, &host)?
+        } else {
+            None
+        };
         let (reply, _) = server::request(env, &mut request, &[&objattr, host_bytes], &mut [])?;
         status::check(reply.header.error)?;
+        if cut && let Some(file) = network {
+            network::guest::cut(&mounts, &file)?;
+        }
         write_u32(env, self.handle, reply.handle)?;
         let information = match self.disposition {
             _ if created => FILE_CREATED,
@@ -923,6 +943,7 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         if volume::mounts(env).read_only(&host) {
             return Err(volume::WRITE_PROTECTED.into());
         }
+        network::guest::before_replace(&volume::mounts(env), &host)?;
         let mut request = CreateFileRequest {
             access: 0xc001_0000, // GENERIC_READ | GENERIC_WRITE | DELETE
             sharing: 7,

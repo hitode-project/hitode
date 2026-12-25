@@ -34,7 +34,45 @@ export type Upscaler = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 export type Scaling = "fit" | "integer" | "stretch" | "custom";
 export type FastForward = "hold" | "toggle";
 export type TouchMode = "direct" | "trackpad";
+export interface Tuning {
+  interpreter?: boolean;
+  speed?: boolean;
+  no_code_cache?: boolean;
+  no_tiering?: boolean;
+  no_region_linking?: boolean;
+  sync_compilation?: boolean;
+  no_row_batching?: boolean;
+  row_workers?: number | null;
+  no_time_skip?: boolean;
+  d3d9_sm3?: boolean;
+  no_audio?: boolean;
+  codec?: "native" | "guest" | "verify";
+}
+export type Region = "ja-JP" | "zh-CN" | "zh-TW" | "en-US";
+export type WindowsVersion = "win98" | "win2000" | "winxp" | "win7" | "win10";
+/** The Windows a game sees, as settings store it and the host takes it. */
+export interface GuestSystem {
+  /** Region and interface language; null follows the game's encoding. */
+  region?: Region | null;
+  /** `host` or a Windows time zone key; null follows the region. */
+  timeZone?: string | null;
+  windows?: WindowsVersion;
+  dateOffsetDays?: number;
+  variables?: [string, string][];
+  /** An imported SoundFont's path; null plays the bundled bank. */
+  soundBank?: string | null;
+}
+export interface ReportedSystem {
+  region?: Region;
+  time_zone?: "host" | "named";
+  windows?: WindowsVersion;
+  date_offset_days: number;
+  variables: number;
+  sound_bank: boolean;
+}
 export interface ReportSettings {
+  tuning?: Tuning & { debug?: boolean; damage_overlay?: boolean };
+  system?: ReportedSystem;
   upscaler?: Upscaler;
   scaling?: Scaling;
   fast_forward?: FastForward;
@@ -81,6 +119,7 @@ export interface ReportRun {
   exit_code?: string;
   processes: number;
   failed_is_child?: boolean;
+  crash?: "main" | "winedbg";
   dialogs_shown?: number;
   present_size?: [number, number];
 }
@@ -196,6 +235,12 @@ export interface ReportInput {
   apiGaps: ReportApiGaps | null;
   timeline: ReportTimeline | null;
 }
+/** Only the runtime can distinguish a terminal exception from an ordinary exit. */
+export function gameCrashed({ run, failure }: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
+  if (stopped || !failure || !run || (run.stop !== "guest_exit" && run.stop !== "guest_failure")) return false;
+  return run.crash === "winedbg" || (run.crash === "main" && !run.failed_is_child);
+}
+
 export function situationOutcome(situation: Situation): Outcome {
   if (situation === "ok") return "ok";
   return ["no_start", "freeze", "crash"].includes(situation) ? "failed" : "issues";

@@ -96,7 +96,7 @@ fn add(env: &mut Env<'_>, this: GuestPtr<()>, rectangle: GuestPtr<RECT>) -> Outc
         return Outcome::Return(INVALID);
     };
     // AddDirtyRect names a level-zero region; D3D9 scales it to every level.
-    for (index, level) in r.levels.iter_mut().enumerate() {
+    for (index, level) in r.public_levels_mut().iter_mut().enumerate() {
         match region {
             Some(rect) => level.mark_scaled(rect, index as u32),
             None => level.mark_all(),
@@ -343,8 +343,28 @@ fn next(env: &mut Env<'_>, id: Id) -> Outcome {
     uploaded(env, id, index, rectangle, outcome)
 }
 
+/// Upload all of level zero again before its next use, when it has CPU storage.
+pub(super) fn retry_level_zero(env: &mut Env<'_>, id: Id) {
+    let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
+        return;
+    };
+    if !resources::has_cpu_dirty_storage(r) {
+        return;
+    }
+    let owner = r.device;
+    let whole = r.levels[0].whole();
+    r.levels[0].mark(whole);
+    r.levels[0].upload_probe = None;
+    mark_pending(env, owner, id);
+    resources::invalidate_hot_texture(env, id);
+}
+
 fn uploaded(env: &mut Env<'_>, id: Id, index: u32, rectangle: Rect, outcome: Outcome) -> Outcome {
     match outcome {
+        Outcome::Return(0) if index == 0 => {
+            let outcome = resources::level_zero_written(env, id);
+            recording::follow(env, outcome, move |env| next(env, id))
+        }
         Outcome::Return(0) => next(env, id),
         Outcome::Return(error) => {
             let mut owner = None;

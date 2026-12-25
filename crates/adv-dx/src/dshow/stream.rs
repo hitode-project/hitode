@@ -8,7 +8,7 @@
 //! finish pausing.
 use std::collections::VecDeque;
 
-use adv_device::media::{AudioFrame, VideoFrame};
+use adv_device::media::{AudioFrame, RgbFormat, RgbLayout, VideoFrame};
 use adv_device::mixer::PcmBlock;
 use adv_machine::{Env, Handle, Object, Outcome, Wait};
 
@@ -185,13 +185,18 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
         return 0;
     }
     let poll_wake = env.sys.poll_wake.clone();
+    let guest_video = match video {
+        Some(VideoTarget::Guest(pin)) => Some(pin),
+        _ => None,
+    };
+    let rgb = guest_video.and_then(|pin| rgb_layout(state(env).pins[&pin].mt.as_ref()?));
     if let Some(decoder) = state(env)
         .filters
         .get_mut(&filter)
         .and_then(|f| f.source.as_mut()?.decoder.as_mut())
     {
         decoder.set_wake(poll_wake);
-        let _ = decoder.set_cpu_only(matches!(video, Some(VideoTarget::Guest(_))));
+        let _ = decoder.set_cpu_only(guest_video.is_some(), rgb);
     }
     let audio = audio_renderer
         .then(|| env.ext.try_get_mut::<Sound>())
@@ -1288,15 +1293,10 @@ pub(crate) fn convert_into(frame: &VideoFrame, mt: &MediaType, out: &mut Vec<u8>
     }
 }
 
-fn convert_rgb<'a>(
-    frame: &VideoFrame,
-    mt: &MediaType,
-    buffer: impl FnOnce(usize) -> Option<&'a mut [u8]>,
-) -> Option<usize> {
-    use adv_device::media::RgbFormat;
-
+/// The RGB layout of a media type; `None` for UYVY and other depths.
+fn rgb_layout(mt: &MediaType) -> Option<RgbLayout> {
     let (width, height, bits) = mt.video_geometry()?;
-    if width != frame.width || height.unsigned_abs() != frame.height {
+    if mt.sub == MEDIASUBTYPE_UYVY {
         return None;
     }
     let format = match bits {
@@ -1306,11 +1306,43 @@ fn convert_rgb<'a>(
         16 => RgbFormat::Rgb555,
         _ => return None,
     };
+    Some(RgbLayout {
+        format,
+        bottom_up: height > 0,
+        stride: (width as usize * format.bytes_per_pixel() + 3) & !3,
+    })
+}
+
+fn convert_rgb<'a>(
+    frame: &VideoFrame,
+    mt: &MediaType,
+    buffer: impl FnOnce(usize) -> Option<&'a mut [u8]>,
+) -> Option<usize> {
+    let (width, height, bits) = mt.video_geometry()?;
+    if width != frame.width || height.unsigned_abs() != frame.height {
+        return None;
+    }
+    if mt.sub == MEDIASUBTYPE_UYVY {
+        if bits != 16 || !width.is_multiple_of(2) {
+            return None;
+        }
+        let stride = width as usize * 2;
+        let total = stride * frame.height as usize;
+        let out = buffer(total)?;
+        if !frame.write_uyvy(stride, out) {
+            return None;
+        }
+        return Some(total);
+    }
+    let RgbLayout {
+        format,
+        bottom_up,
+        stride,
+    } = rgb_layout(mt)?;
     let row_bytes = width as usize * format.bytes_per_pixel();
-    let stride = (row_bytes + 3) & !3;
     let total = stride * frame.height as usize;
     let out = buffer(total)?;
-    if !frame.write_rgb(format, height > 0, stride, out) {
+    if !frame.write_rgb(format, bottom_up, stride, out) {
         return None;
     }
     if stride > row_bytes {
@@ -1332,6 +1364,11 @@ pub(crate) fn convert_bgra_into(
         out.clear();
         return;
     };
+    let uyvy = mt.sub == MEDIASUBTYPE_UYVY;
+    if uyvy && (bits != 16 || !width.is_multiple_of(2)) {
+        out.clear();
+        return;
+    }
     let rows = height.unsigned_abs();
     let bytes_per = usize::from(bits / 8);
     let stride = ((width as usize * bytes_per) + 3) & !3;
@@ -1342,7 +1379,37 @@ pub(crate) fn convert_bgra_into(
         rows.min(frame_height) as usize,
     );
     if w < width as usize || h < rows as usize || stride > w * bytes_per {
-        out.fill(0);
+        if uyvy {
+            out.as_chunks_mut::<4>().0.fill([128, 16, 128, 16]);
+        } else {
+            out.fill(0);
+        }
+    }
+    if uyvy {
+        let w = w & !1;
+        for y in 0..h {
+            let src = &bgra[y * frame_width as usize * 4..];
+            let dst = &mut out[y * stride..];
+            for x in (0..w).step_by(2) {
+                let (b0, g0, r0) = (
+                    i32::from(src[x * 4]),
+                    i32::from(src[x * 4 + 1]),
+                    i32::from(src[x * 4 + 2]),
+                );
+                let (b1, g1, r1) = (
+                    i32::from(src[(x + 1) * 4]),
+                    i32::from(src[(x + 1) * 4 + 1]),
+                    i32::from(src[(x + 1) * 4 + 2]),
+                );
+                let y0 = (((66 * r0 + 129 * g0 + 25 * b0 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let y1 = (((66 * r1 + 129 * g1 + 25 * b1 + 128) >> 8) + 16).clamp(0, 255) as u8;
+                let (r, g, b) = ((r0 + r1) / 2, (g0 + g1) / 2, (b0 + b1) / 2);
+                let u = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                let v = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128).clamp(0, 255) as u8;
+                dst[x * 2..x * 2 + 4].copy_from_slice(&[u, y0, v, y1]);
+            }
+        }
+        return;
     }
     let rgb565 = mt.sub == MEDIASUBTYPE_RGB565;
     for y in 0..h {
@@ -1621,6 +1688,41 @@ mod tests {
     use crate::dshow::tests::{activate, env, machine, method, query};
 
     const OUTPUT: u32 = 0x500000;
+
+    // spec: MEDIA-STREAM-1
+    #[test]
+    fn uyvy_padding_is_limited_range_black() {
+        let mut out = vec![255; 16];
+        convert_bgra_into(
+            2,
+            1,
+            &[255; 8],
+            &MediaType::video_uyvy(4, 2, 333333),
+            &mut out,
+        );
+        assert_eq!(&out[4..], &[128, 16, 128, 16].repeat(3));
+    }
+    #[test]
+    // spec: MEDIA-VIDEO-7
+    fn bgra_to_uyvy_uses_limited_bt601() {
+        let mt = MediaType::video_uyvy(4, 1, 333_333);
+        let pixels = [
+            0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        // Black/white share neutral chroma; red/red shares chroma 90/240.
+        assert_eq!(
+            convert_bgra(4, 1, &pixels, &mt),
+            [128, 16, 128, 235, 90, 82, 240, 82]
+        );
+    }
+
+    #[test]
+    fn uyvy_fallback_rejects_an_odd_negotiated_width() {
+        let mt = MediaType::video_uyvy(3, 1, 333_333);
+        let mut out = vec![42; 8];
+        convert_bgra_into(3, 1, &[0; 12], &mt, &mut out);
+        assert!(out.is_empty());
+    }
 
     fn failure_session() -> (Machine<JitCpu>, u32, u32, Handle) {
         let mut m = machine();

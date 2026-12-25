@@ -772,6 +772,131 @@ pub(crate) fn legalize(words: &mut Vec<u32>, ieee_f32: bool) {
     *words = kept;
 }
 
+/// Replace the lanes extracted from constant vectors with their scalar constants.
+/// Adreno's compiler crashes when such a lane is the comparator of an atomic
+/// compare-exchange.
+#[cfg(any(test, all(feature = "backend", not(target_vendor = "apple"))))]
+pub(crate) fn fold_constant_lanes(words: &mut Vec<u32>) {
+    let mut lanes = HashMap::<u32, Vec<u32>>::new();
+    let mut vectors = HashMap::new();
+    let mut next = words[3];
+    let mut output = Vec::with_capacity(words.len());
+    output.extend_from_slice(&words[..5]);
+    for i in instructions(words) {
+        match *i {
+            // OpTypeVector
+            [op, id, scalar, count] if op & 0xffff == 23 => {
+                vectors.insert(id, (scalar, count));
+            }
+            // OpConstantNull
+            [op, ty, id] if op & 0xffff == 46 => {
+                if let Some(&(scalar, count)) = vectors.get(&ty) {
+                    output.extend([op, scalar, next]);
+                    lanes.insert(id, vec![next; count as usize]);
+                    next += 1;
+                }
+            }
+            // OpConstantComposite
+            [op, _, id, ref parts @ ..] if op & 0xffff == 44 => {
+                lanes.insert(id, parts.to_vec());
+            }
+            // OpVectorShuffle
+            [op, _, id, a, b, ref picks @ ..] if op & 0xffff == 79 => {
+                if let (Some(a), Some(b)) = (lanes.get(&a), lanes.get(&b)) {
+                    let source = [&a[..], b].concat();
+                    let picked = picks.iter().map(|&at| source.get(at as usize).copied());
+                    if let Some(picked) = picked.collect() {
+                        lanes.insert(id, picked);
+                    }
+                }
+            }
+            // OpCompositeExtract with one index -> OpCopyObject
+            [op, ty, id, source, at] if op & 0xffff == 81 => {
+                if let Some(&lane) = lanes.get(&source).and_then(|lanes| lanes.get(at as usize)) {
+                    output.extend([(4 << 16) | 83, ty, id, lane]);
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        output.extend_from_slice(i);
+    }
+    output[3] = next;
+    *words = output;
+}
+
+/// Move the clip distance output into a built-in block, as `gl_PerVertex` does.
+/// Adreno ignores a clip distance declared as a separate variable.
+#[cfg(any(test, all(feature = "backend", not(target_vendor = "apple"))))]
+pub(crate) fn clip_distance_block(words: &mut Vec<u32>) {
+    const DECORATE: u32 = (4 << 16) | 71;
+    const VARIABLE: u32 = (4 << 16) | 59;
+    const POINTER: u32 = (4 << 16) | 32;
+    const INT: u32 = (4 << 16) | 21;
+    let find = |matches: &dyn Fn(&[u32]) -> Option<u32>| instructions(words).find_map(matches);
+    let Some(variable) = find(&|i| match *i {
+        [DECORATE, id, 11, 3] => Some(id), // BuiltIn ClipDistance
+        _ => None,
+    }) else {
+        return;
+    };
+    let Some(pointer) = find(&|i| match *i {
+        [VARIABLE, ty, id, 3] if id == variable => Some(ty),
+        _ => None,
+    }) else {
+        return; // Only an output needs the block.
+    };
+    let array = find(&|i| match *i {
+        [POINTER, id, _, ty] if id == pointer => Some(ty),
+        _ => None,
+    })
+    .unwrap();
+    // The array's length constant has this type.
+    let uint = find(&|i| match *i {
+        [INT, id, 32, 0] => Some(id),
+        _ => None,
+    })
+    .unwrap();
+    let mut id = || {
+        words[3] += 1;
+        words[3] - 1
+    };
+    let (block, block_pointer, zero) = (id(), id(), id());
+    let mut next = words[3];
+    let mut output = words[..5].to_vec();
+    for i in instructions(words) {
+        match i[0] & 0xffff {
+            71 if i == [DECORATE, variable, 11, 3] => {
+                output.extend([(3 << 16) | 71, block, 2]); // OpDecorate Block
+                output.extend([(5 << 16) | 72, block, 0, 11, 3]); // OpMemberDecorate
+            }
+            59 if i[2] == variable => {
+                output.extend([(3 << 16) | 30, block, array]); // OpTypeStruct
+                output.extend([(4 << 16) | 32, block_pointer, 3, block]); // OpTypePointer
+                output.extend([(4 << 16) | 43, uint, zero, 0]); // OpConstant
+                output.extend([(4 << 16) | 59, block_pointer, variable, 3]);
+            }
+            // OpLoad, OpStore, OpAccessChain and OpInBoundsAccessChain must
+            // still address the original array. Preserve memory operands.
+            op @ (61 | 62 | 65 | 66) => {
+                let operand = if op == 62 { 1 } else { 3 };
+                if i[operand] == variable {
+                    output.extend([(5 << 16) | 65, pointer, next, variable, zero]);
+                    output.extend_from_slice(&i[..operand]);
+                    output.push(next);
+                    output.extend_from_slice(&i[operand + 1..]);
+                    next += 1;
+                } else {
+                    output.extend_from_slice(i);
+                }
+            }
+            _ => output.extend_from_slice(i),
+        }
+    }
+    output[3] = next;
+    *words = output;
+}
+
 /// Naga emits separate WGSL textures and samplers. External-format sampling
 /// requires an OpTypeSampledImage variable in one combined descriptor instead.
 /// Only the reserved video pair is rewritten; the binding tiers are unchanged.
@@ -843,6 +968,93 @@ pub(crate) fn combine_video_sampler(words: &mut Vec<u32>, set: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: GFX-CAP-4
+    #[test]
+    fn constant_vector_lanes_fold_to_scalar_constants() {
+        let op = |code: u32, operands: &[u32]| {
+            let mut words = vec![((operands.len() as u32 + 1) << 16) | code];
+            words.extend(operands);
+            words
+        };
+        let declarations = [
+            op(21, &[1, 32, 0]),          // %1 = OpTypeInt 32 0
+            op(23, &[2, 1, 2]),           // %2 = OpTypeVector %1 2
+            op(43, &[1, 3, 7]),           // %3 = OpConstant %1 7
+            op(43, &[1, 4, 8]),           // %4 = OpConstant %1 8
+            op(44, &[2, 5, 3, 4]),        // %5 = OpConstantComposite %2 %3 %4
+            op(46, &[2, 6]),              // %6 = OpConstantNull %2
+            op(79, &[2, 7, 5, 6, 1, 2]),  // %7 = OpVectorShuffle %2 %5 %6 1 2
+            op(79, &[2, 8, 5, 5, 0, !0]), // One lane is undefined.
+        ];
+        let extracts = [[9, 5, 1], [10, 6, 1], [11, 7, 0], [12, 7, 1], [13, 8, 0]];
+        let mut words = vec![0x0723_0203, 0x0001_0300, 0, 14, 0];
+        words.extend(declarations.concat());
+        for [id, source, at] in extracts {
+            words.extend(op(81, &[1, id, source, at]));
+        }
+        fold_constant_lanes(&mut words);
+        assert_eq!(words[3], 15);
+        let found: Vec<_> = instructions(&words).map(<[u32]>::to_vec).collect();
+        assert_eq!(found[5], op(46, &[1, 14]));
+        assert_eq!(
+            found[found.len() - 5..],
+            [
+                op(83, &[1, 9, 4]),
+                op(83, &[1, 10, 14]),
+                op(83, &[1, 11, 4]),
+                op(83, &[1, 12, 14]),
+                op(81, &[1, 13, 8, 0]),
+            ]
+        );
+    }
+
+    // spec: GFX-CAP-4
+    #[cfg(feature = "backend")]
+    #[test]
+    fn clip_distances_are_members_of_a_built_in_block() {
+        let source = "
+            enable clip_distances;
+            struct Out {
+                @builtin(position) position: vec4<f32>,
+                @builtin(clip_distances) distances: array<f32, 2>,
+            }
+            @vertex fn main() -> Out {
+                var out: Out;
+                out.position = vec4(1.0);
+                out.distances = array(0.5, -0.5);
+                return out;
+            }";
+        let module = naga::front::wgsl::parse_str(source).unwrap();
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::CLIP_DISTANCES,
+        );
+        let info = validator.validate(&module).unwrap();
+        let options = naga::back::spv::Options::default();
+        let mut words = naga::back::spv::write_vec(&module, &info, &options, None).unwrap();
+        let find = |words: &[u32], prefix: &[u32]| {
+            let found = instructions(words).find(|i| i.starts_with(prefix));
+            found.map(<[u32]>::to_vec)
+        };
+        let variable = instructions(&words)
+            .find(|i| i[0] & 0xffff == 71 && i[2..] == [11, 3])
+            .unwrap()[1];
+        clip_distance_block(&mut words);
+        assert!(instructions(&words).all(|i| i[0] & 0xffff != 71 || i[2..] != [11, 3]));
+        let member = instructions(&words)
+            .find(|i| i[0] & 0xffff == 72 && i[2..] == [0, 11, 3])
+            .unwrap()[1];
+        assert!(find(&words, &[(3 << 16) | 71, member, 2]).is_some());
+        // The variable points at the block, and stores reach its first member.
+        let pointer = instructions(&words)
+            .find(|i| i[0] == (4 << 16) | 59 && i[2] == variable)
+            .unwrap()[1];
+        assert!(find(&words, &[(4 << 16) | 32, pointer, 3, member]).is_some());
+        assert!(instructions(&words).all(|i| i[0] & 0xffff != 62 || i[1] != variable));
+        assert!(instructions(&words).any(|i| i[0] & 0xffff == 65 && i[3] == variable));
+    }
+
     #[test]
     fn metal_depth_test_modes() {
         let source = "

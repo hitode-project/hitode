@@ -949,10 +949,16 @@ fn forward_surface_destroyed(_window: NonNull<ANativeWindow>, _width: u32, _heig
 
 fn forward_pause() {
     crate::game::lifecycle(false);
+    if let Some(app) = APP.get() {
+        crate::sync_lan::on_background(app);
+    }
 }
 
 fn forward_resume() {
     crate::game::lifecycle(true);
+    if let Some(app) = APP.get() {
+        crate::sync_lan::on_foreground(app);
+    }
 }
 
 fn forward_audio_focus(active: bool) {

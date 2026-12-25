@@ -437,6 +437,15 @@ pub(super) fn backing(
             execution.gpu.transfer(transfer)?;
         }
     }
+    // Keep small index tables for vertex bounds. Index-only buffers cannot
+    // be shader or stream outputs, so only explicit transfers can replace them.
+    if let Resource::Buffer(buffer) = resource
+        && buffer.desc().BindFlags == Bind::INDEX
+        && buffer.size() <= 64 * 1024
+        && matches!(resource.usage(), Usage::Default | Usage::Immutable)
+    {
+        object.set_initial_data(initial);
+    }
     if map::coherent(resource) {
         let storage = object.mapping().unwrap();
         for index in 0..resource.subresources() {
@@ -453,7 +462,7 @@ fn replace_constants(env: &mut Env<'_>, pointer: u32, window: UniformWindow) {
     object.take_initial_data();
     *object.backing().unwrap() = Some(Backing::Constant(window));
     if let Some(shadow) = object.mapping() {
-        shadow.dynamic_uploaded(0);
+        shadow.dynamic_uploaded(0, None);
     }
 }
 
@@ -1027,6 +1036,15 @@ impl Location {
         Ok(backing)
     }
 
+    fn invalidate_indices(self, env: &mut Env<'_>) {
+        if self.resource.bind().contains(Bind::INDEX) {
+            table(env)
+                .get_mut(&mut env.sys.objects, self.pointer)
+                .unwrap()
+                .take_initial_data();
+        }
+    }
+
     fn written(self, env: &mut Env<'_>, backing: &Backing, whole: bool) -> Result<(), Error> {
         if self.resource.usage() == Usage::Dynamic {
             let table = table(env);
@@ -1038,6 +1056,7 @@ impl Location {
                 .dynamic_gpu_write(self.subresource);
             return Ok(());
         }
+        self.invalidate_indices(env);
         if !map::coherent(self.resource) {
             return Ok(());
         }
@@ -1357,7 +1376,7 @@ pub(super) fn write_dynamic(
         .unwrap()
         .mapping()
         .unwrap()
-        .dynamic_uploaded(subresource);
+        .dynamic_uploaded(subresource, None);
     Ok(())
 }
 
@@ -1551,7 +1570,9 @@ fn update_pixels(env: &mut Env<'_>) -> Result<(), Error> {
             },
             None,
             write,
-        )
+        )?;
+        destination.invalidate_indices(env);
+        Ok(())
     } else {
         destination.written(env, &backing, whole)
     }
@@ -1970,7 +1991,8 @@ pub(super) fn present(
                     samples: 1,
                     usage: adv_gpu::resource::Usage::COLOR
                         | adv_gpu::resource::Usage::SAMPLED
-                        | adv_gpu::resource::Usage::COPY_SRC,
+                        | adv_gpu::resource::Usage::COPY_SRC
+                        | adv_gpu::resource::Usage::COPY_DST,
                     ..*image.desc()
                 })
                 .map_err(|error| GpuError::Device(error.to_string()))?;

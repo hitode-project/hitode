@@ -1,7 +1,9 @@
 /** Persisted launcher-wide preferences. */
 import type { MetadataSource } from "./metadata.svelte";
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
+import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
+import { snapCollageScale } from "./collage";
 
 export type Theme = "system" | "light" | "dark";
 export type Accent = "blue" | "sky" | "teal" | "green" | "amber" | "pink" | "violet" | "graphite";
@@ -65,6 +67,8 @@ export interface Prefs {
   fastForward: FastForward;
   pauseInBackground: boolean;
   showFps: boolean;
+  tuning: Tuning;
+  system: GuestSystem;
   subtitleStyle: SubtitleStyle;
   metadataSource: MetadataSource;
   /** Automatic lookup applies only to the chosen source. */
@@ -84,6 +88,10 @@ export interface Prefs {
   hideControlsHintSeen: boolean;
   /** iOS: ask for JIT whenever the launcher opens, once a pairing file is imported. */
   autoJit: boolean;
+  /** iOS: Files copies picked game folders into the app, for signatures that get no access to them. */
+  copyImports: boolean;
+  /** iOS: a folder was read in place, or the advice to copy it instead has been shown. */
+  folderAccessHintSeen: boolean;
   /** iOS: the LiveContainer folder-import guidance has been shown. */
   liveContainerImportHintSeen: boolean;
   /** iOS: permanently dismiss library and game-launch JIT warnings. */
@@ -120,6 +128,8 @@ const defaults: Prefs = {
   fastForward: "hold",
   pauseInBackground: true,
   showFps: false,
+  tuning: {},
+  system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
   metadataSource: "vndb",
   fetchVndb: false,
@@ -133,6 +143,8 @@ const defaults: Prefs = {
   hideControls: false,
   hideControlsHintSeen: false,
   autoJit: true,
+  copyImports: false,
+  folderAccessHintSeen: false,
   liveContainerImportHintSeen: false,
   hideJitWarnings: false,
   hideMemoryWarning: false,
@@ -157,8 +169,9 @@ function load(): Prefs {
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
-      if (!Number.isFinite(values.stickerScale) || values.stickerScale < .65 || values.stickerScale > 1.55)
+      if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;
+      else values.stickerScale = snapCollageScale(values.stickerScale);
       // Older profiles stored Columns even when the player never chose a style.
       // Start them on Float once, then honor any subsequent choice.
       if (skinVersion === undefined) {
@@ -173,6 +186,8 @@ function load(): Prefs {
   return { ...defaults };
 }
 
+// A local debugger grants control of the game. Do not persist the opt-in.
+export const debugging = $state({ enabled: false, damage: false });
 export const prefs = $state<Prefs>(load());
 
 export function translationColor(language: string, profile: string): string {

@@ -83,6 +83,11 @@ static int checks(void) {
     CHECK(ReleaseSemaphore(sem,1,NULL)); CHECK(WaitForSingleObject(thread,1000)==WAIT_OBJECT_0);
     CHECK(GetExitCodeThread(thread,&code) && code==0);
     CloseHandle(thread); CloseHandle(ready);
+    /* A first seek can see pseudo-handles and non-file objects. */
+    CHECK(SetFilePointer(INVALID_HANDLE_VALUE,0,NULL,FILE_CURRENT)==INVALID_SET_FILE_POINTER && GetLastError()==ERROR_INVALID_HANDLE);
+    distance.QuadPart=0;
+    CHECK(!SetFilePointerEx(GetCurrentThread(),distance,NULL,FILE_BEGIN) && GetLastError()==ERROR_INVALID_HANDLE);
+    CHECK(SetFilePointer(event,0,NULL,FILE_CURRENT)==INVALID_SET_FILE_POINTER && GetLastError()==ERROR_INVALID_HANDLE);
     CloseHandle(event); CloseHandle(sem); CloseHandle(mutex);
     printf("CHECK objects: events, semaphores, mutexes, zero waits, APCs, wakeups\n");
     file=CreateFileW(L"service-file.tmp",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_READ|FILE_SHARE_WRITE,NULL,CREATE_ALWAYS,0,NULL);

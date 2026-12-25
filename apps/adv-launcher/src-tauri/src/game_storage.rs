@@ -27,6 +27,7 @@ impl Activity {
         Ok(Lease(self.0.clone()))
     }
 
+    #[cfg(not(windows))]
     pub(crate) fn is_busy(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
@@ -231,6 +232,7 @@ fn run_startup_maintenance(
     let _ = prune_wine_mount_temps(&data_dir.join("wine"));
     let _ = clear_legacy_gpu_caches(&data_dir.join("games"));
     let _ = prune_orphan_gpu_caches(&cache_dir.join("gpu"), known_games);
+    #[cfg(not(windows))]
     let _ =
         crate::save_sets::prune_and_gc_locked(data_dir, None, std::time::Duration::from_secs(600));
     #[cfg(target_os = "ios")]
@@ -254,7 +256,7 @@ pub(crate) fn exclude_from_backup(path: &Path) {
 /// Excludes large rebuildable or re-importable directories from iCloud backup.
 #[cfg(target_os = "ios")]
 pub(crate) fn mark_backup_exclusions(data_dir: &Path) {
-    for name in ["runtime", "imports", "files", crate::covers::DIR] {
+    for name in ["runtime", "imports", "network", "files", crate::covers::DIR] {
         let dir = data_dir.join(name);
         if real_directory(&dir).unwrap_or(false) {
             exclude_from_backup(&dir);
@@ -279,7 +281,6 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
     #[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
     let current_runtime_id: Option<&str> = None;
     tauri::async_runtime::spawn_blocking(move || {
-        let _files = files;
         let known_games = {
             let state = app.state::<Mutex<Library>>();
             let library = state.lock().unwrap();
@@ -287,6 +288,16 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
             library.game_ids()
         };
         run_startup_maintenance(&data_dir, &cache_dir, &known_games, current_runtime_id);
+        #[cfg(not(windows))]
+        {
+            let library = crate::network::saves::library(&app);
+            if let Err(error) = crate::network::settle(&data_dir, &library) {
+                log::warn!("network: {error}");
+            }
+            crate::network::saves::resume(&app, files);
+        }
+        #[cfg(windows)]
+        drop(files);
     });
 }
 
@@ -553,6 +564,9 @@ fn measure_storage(
             screenshots_bytes.saturating_add(real_dir_bytes(&documents.join("Screenshots"))?);
     }
 
+    #[cfg(windows)]
+    let save_backups_bytes = 0;
+    #[cfg(not(windows))]
     let save_backups_bytes = crate::save_sets::total_save_store_bytes(data_dir);
     Ok(StorageSummary {
         data_dir: data_dir.to_path_buf(),
@@ -574,6 +588,7 @@ fn imported_file_kind(path: &Path) -> &'static str {
     {
         Some("iso" | "bin" | "img" | "mdf" | "nrg" | "cue" | "ccd" | "mds") => "disc",
         Some("ttf" | "ttc" | "otf" | "otc") => "font",
+        Some("sf2" | "sf3") => "sound_bank",
         _ => "other",
     }
 }
@@ -768,10 +783,21 @@ fn folder_bytes(folder: &Path) -> io::Result<u64> {
         if kind.is_dir() {
             bytes += folder_bytes(&item.path())?;
         } else if kind.is_file() {
-            bytes += item.metadata()?.len();
+            bytes += used_bytes(&item.metadata()?);
         }
     }
     Ok(bytes)
+}
+
+/// What a file takes on the disk. A network game's files are sparse.
+fn used_bytes(meta: &fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.len().min(meta.blocks() * 512)
+    }
+    #[cfg(not(unix))]
+    meta.len()
 }
 
 fn describe(id: String, directory: PathBuf) -> io::Result<GameCopy> {
@@ -971,7 +997,10 @@ pub(crate) async fn delete_game_copy(app: AppHandle, id: String) -> Reply<()> {
     let root = imports(&app).map_err(error)?;
     worker(move || {
         let _files = files;
-        delete_copy(&root, &id)
+        delete_copy(&root, &id)?;
+        #[cfg(not(windows))]
+        crate::network::forget(root.parent().unwrap(), &id)?;
+        Ok(())
     })
     .await
 }
@@ -1016,6 +1045,14 @@ pub(crate) async fn export_game_copy(app: AppHandle, id: String) -> Reply<Option
     let _files = app.state::<Activity>().acquire()?;
     let root = imports(&app).map_err(error)?;
     let source = checked_copy(&root, &id).map_err(error)?;
+    #[cfg(not(windows))]
+    {
+        let data_dir = root.parent().unwrap().to_owned();
+        let whole = move || crate::network::complete(&data_dir, &id).map_err(io::Error::other);
+        if !worker(whole).await? {
+            return Err("network_incomplete".into());
+        }
+    }
     let source = export_source(&source).map_err(error)?;
     let name = source.file_name().unwrap().to_string_lossy().into_owned();
     #[cfg(desktop)]

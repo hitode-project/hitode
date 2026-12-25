@@ -120,6 +120,9 @@ fn combine<'a>(
     let mut merged = first.clone();
     let topology = first.state.topology;
     merged.state.topology = list(topology);
+    if merged.state.topology != topology {
+        merged.raster_key = None;
+    }
     if let Some(program) = &first.programmable {
         let programs = draws
             .clone()

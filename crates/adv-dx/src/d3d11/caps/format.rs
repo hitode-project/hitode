@@ -526,7 +526,11 @@ mod production_tests {
     // spec: GFX-CAP-5
     #[test]
     fn production_format_paths_are_derived_from_the_device() {
-        let gpu = adv_device::gpu::Gpu::request(!cfg!(target_vendor = "apple")).unwrap();
+        let gpu = adv_device::gpu::Gpu::request(!cfg!(any(
+            target_vendor = "apple",
+            target_os = "android"
+        )))
+        .unwrap();
         let caps = gpu.device().caps();
         let formats = production(caps);
         let paths: Vec<_> = formats.iter().map(ProductionFormat::path).collect();

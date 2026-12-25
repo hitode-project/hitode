@@ -4,7 +4,7 @@ use adv_device::media::{Packet, PacketStream};
 use adv_machine::Machine;
 
 use super::*;
-use crate::dshow::tests::{DATA, env, handle, machine};
+use crate::dshow::tests::{DATA, STACK, env, handle, machine};
 
 const AUDIO: u16 = 1;
 const VIDEO: u16 = 2;
@@ -553,6 +553,77 @@ fn native_reader_decodes_uncompressed_streams_on_demand_and_drops_on_mode_switch
             .decoded
             .is_none()
     );
+    let samples = m.ext.get::<NativeSamples>();
+    assert_eq!(samples.next_sample_calls, 1);
+    assert!(
+        samples
+            .reader_events
+            .iter()
+            .any(|event| event[1..] == [ReaderEvent::CompressedMode as u64, u64::from(AUDIO), 1])
+    );
+}
+
+#[test]
+// spec: MEDIA-WMV-3
+fn enumerated_rgb32_can_be_selected_for_video() {
+    let mut m = machine();
+    let reader = reader_with(&mut m, Some(media()));
+    for (output, count) in [(0, 1), (1, 2)] {
+        assert_eq!(
+            call(
+                &mut m,
+                "IWMSyncReader2::GetOutputFormatCount",
+                &[reader, output, DATA]
+            ),
+            S_OK
+        );
+        assert_eq!(m.cpu.read_u32(DATA).unwrap(), count);
+        assert_eq!(
+            call(
+                &mut m,
+                "IWMSyncReader2::GetOutputFormat",
+                &[reader, output, count, DATA]
+            ),
+            NS_E_INVALID_OUTPUT_FORMAT
+        );
+    }
+    assert_eq!(
+        call(
+            &mut m,
+            "IWMSyncReader2::GetOutputFormat",
+            &[reader, 1, 1, DATA]
+        ),
+        S_OK
+    );
+    let props = m.cpu.read_u32(DATA).unwrap();
+    assert_eq!(
+        call(
+            &mut m,
+            "IWMSyncReader2::SetOutputProps",
+            &[reader, 1, props]
+        ),
+        S_OK
+    );
+    assert_eq!(call(&mut m, "IWMOutputMediaProps::Release", &[props]), 0);
+    assert_eq!(
+        call(&mut m, "IWMSyncReader2::GetOutputProps", &[reader, 1, DATA]),
+        S_OK
+    );
+    let selected = m.cpu.read_u32(DATA).unwrap();
+    m.cpu.write_u32(DATA + 4, MEDIA_TYPE_SIZE + 88).unwrap();
+    assert_eq!(
+        call(
+            &mut m,
+            "IWMOutputMediaProps::GetMediaType",
+            &[selected, DATA + 128, DATA + 4]
+        ),
+        S_OK
+    );
+    let mt = MediaType::read(&env(&mut m), DATA + 128).unwrap();
+    assert_eq!(mt.sub, dshow::MEDIASUBTYPE_RGB32);
+    assert_eq!(mt.video_geometry(), Some((640, 480, 32)));
+    assert_eq!(mt.sample_size, 640 * 480 * 4);
+    assert_eq!(call(&mut m, "IWMOutputMediaProps::Release", &[selected]), 0);
 }
 
 #[test]
@@ -571,6 +642,26 @@ fn output_properties_are_independent_snapshots_in_audio_first_order() {
         S_OK
     );
     assert_eq!(m.cpu.read_u32(DATA).unwrap(), 1);
+    assert_eq!(
+        call(
+            &mut m,
+            "IWMSyncReader2::GetOutputFormat",
+            &[reader, 1, 0, DATA]
+        ),
+        S_OK
+    );
+    let format = m.cpu.read_u32(DATA).unwrap();
+    let format_event = m
+        .ext
+        .get::<NativeSamples>()
+        .reader_events
+        .iter()
+        .find(|event| event[1] == ReaderEvent::OutputFormat as u64)
+        .copied()
+        .unwrap();
+    assert_eq!(format_event[2], u64::from(VIDEO));
+    assert_eq!(format_event[3], (640u64 << 32) | 480);
+    assert_eq!(call(&mut m, "IWMOutputMediaProps::Release", &[format]), 0);
     assert_eq!(
         call(
             &mut m,
@@ -602,9 +693,25 @@ fn output_properties_are_independent_snapshots_in_audio_first_order() {
     assert_eq!(m.cpu.read_u32(DATA + 4).unwrap(), MEDIA_TYPE_SIZE + 88);
     let mut mt = MediaType::read(&env(&mut m), DATA + 128).unwrap();
     assert_eq!(mt.sub, dshow::MEDIASUBTYPE_RGB24);
+    assert_eq!(u32::from_le_bytes(mt.format[0..4].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(mt.format[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(mt.format[8..12].try_into().unwrap()),
+        640
+    );
+    assert_eq!(
+        u32::from_le_bytes(mt.format[12..16].try_into().unwrap()),
+        480
+    );
+    assert_eq!(u32::from_le_bytes(mt.format[16..20].try_into().unwrap()), 0);
+    assert_eq!(u32::from_le_bytes(mt.format[20..24].try_into().unwrap()), 0);
     assert_eq!(
         u32::from_le_bytes(mt.format[24..28].try_into().unwrap()),
         640
+    );
+    assert_eq!(
+        u32::from_le_bytes(mt.format[28..32].try_into().unwrap()),
+        480
     );
     assert_eq!(u32::from_le_bytes(mt.format[32..36].try_into().unwrap()), 0);
     mt.sub = dshow::MEDIASUBTYPE_RGB32;
@@ -656,13 +763,37 @@ fn output_properties_are_independent_snapshots_in_audio_first_order() {
         call(
             &mut m,
             "IWMSyncReader2::GetOutputFormat",
-            &[reader, 1, 1, DATA]
+            &[reader, 1, 2, DATA]
         ),
         NS_E_INVALID_OUTPUT_FORMAT
     );
     for props in snapshots {
         assert_eq!(call(&mut m, "IWMOutputMediaProps::Release", &[props]), 0);
     }
+}
+
+#[test]
+fn close_records_the_guest_call_site() {
+    let mut m = machine();
+    let reader = reader_with(&mut m, Some(media()));
+    read_compressed(&mut m, reader);
+    for _ in 0..600 {
+        let _ = next(&mut m, reader, VIDEO);
+    }
+    assert_eq!(m.ext.get::<NativeSamples>().next_sample_calls, 600);
+    let caller = 0x1234_5678;
+    m.cpu.write_u32(STACK, caller).unwrap();
+    assert_eq!(call(&mut m, "IWMSyncReader2::Close", &[reader]), S_OK);
+    let close_event = m
+        .ext
+        .get::<NativeSamples>()
+        .reader_events
+        .iter()
+        .find(|event| event[1] == ReaderEvent::CloseCaller as u64)
+        .copied()
+        .unwrap();
+    assert_eq!(close_event[2], u64::from(caller));
+    assert_eq!(close_event[3], u64::from(m.sys.current));
 }
 
 #[test]
@@ -858,8 +989,14 @@ fn reader_interface_aliases_share_identity_and_references() {
 
 #[cfg(feature = "media")]
 #[test]
-// spec: MEDIA-WMV-3, WINE-MEDIA-2, WINE-MEDIA-9
+// spec: MEDIA-WMV-1, MEDIA-WMV-3, WINE-MEDIA-2, WINE-MEDIA-9
 fn native_reader_signals_wake_event_and_converts_video_on_worker() {
+    check_video_frame(3);
+    check_video_frame(4);
+}
+
+#[cfg(feature = "media")]
+fn check_video_frame(bytes_per_pixel: u32) {
     use adv_cpu::backend::Reg;
     use adv_machine::{Resume, Wait};
 
@@ -875,6 +1012,26 @@ fn native_reader_signals_wake_event_and_converts_video_on_worker() {
     let wake = adv_sync::WakeEvent::new().unwrap();
     m.sys.poll_wake = Some(wake.clone());
     let reader = reader_mode(&mut m, Some(demuxed), true);
+    if bytes_per_pixel == 4 {
+        assert_eq!(
+            call(
+                &mut m,
+                "IWMSyncReader2::GetOutputFormat",
+                &[reader, 1, 1, DATA]
+            ),
+            S_OK
+        );
+        let props = m.cpu.read_u32(DATA).unwrap();
+        assert_eq!(
+            call(
+                &mut m,
+                "IWMSyncReader2::SetOutputProps",
+                &[reader, 1, props]
+            ),
+            S_OK
+        );
+        assert_eq!(call(&mut m, "IWMOutputMediaProps::Release", &[props]), 0);
+    }
 
     m.resolve_import("wmvcore.dll", "IWMSyncReader2::GetNextSample")
         .unwrap();
@@ -953,8 +1110,27 @@ fn native_reader_signals_wake_event_and_converts_video_on_worker() {
         ),
         S_OK
     );
-    // 64x48 default RGB24 output -> 64 * 3 * 48 = 9216 bytes, converted on worker thread.
-    assert_eq!(m.cpu.read_u32(DATA + 44).unwrap(), 64 * 3 * 48);
+    let size = 64 * bytes_per_pixel * 48;
+    assert_eq!(m.cpu.read_u32(DATA + 44).unwrap(), size);
+    let mut pixels = vec![0; size as usize];
+    m.cpu
+        .read(m.cpu.read_u32(DATA + 40).unwrap(), &mut pixels)
+        .unwrap();
+    // The first frame of the authored ramp has limited-range luma 40 and neutral chroma.
+    for pixel in pixels.chunks_exact(bytes_per_pixel as usize) {
+        assert!(
+            pixel[..3].iter().all(|value| (25..=31).contains(value)),
+            "{pixel:?}"
+        );
+    }
     assert_eq!(call(&mut m, "INSSBuffer::Release", &[buffer]), 0);
     assert_eq!(call(&mut m, "IWMSyncReader2::Release", &[reader]), 0);
+    let stats = m.ext.get::<NativeSamples>();
+    assert_eq!(stats.samples, 1);
+    assert_eq!(stats.decoded_samples, 1);
+    assert_eq!(stats.sample_bytes, u64::from(size));
+    let stats = &stats.decode_stats;
+    assert!(stats.decoded_frames.load(Ordering::Relaxed) > 0);
+    assert!(stats.decoded_video_frames.load(Ordering::Relaxed) > 0);
+    assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 0);
 }

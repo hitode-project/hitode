@@ -13,7 +13,7 @@ import {
   type LibraryRoot,
   type OverrideKey,
 } from "./fake-settings";
-import { call, inTauri } from "./bridge";
+import { call, inTauri, libraryOnly } from "./bridge";
 import { missingFonts, type FontFile, type FontSlot, type MissingFont } from "./font-setup";
 import { libraryInspect, type Codepage, type ExeCandidate } from "./host";
 import { library } from "./library.svelte";
@@ -112,7 +112,13 @@ export class GameForm {
     ff: prefs.fastForward,
     ...GAME_DEFAULTS,
   });
-  readonly anyOverridden = $derived((Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)));
+  /** Advanced settings this game changes on its own page. */
+  get advancedCount(): number {
+    return Object.keys(this.setup.tuning ?? {}).length + Object.keys(this.setup.system ?? {}).length;
+  }
+  readonly anyOverridden = $derived(
+    this.advancedCount > 0 || (Object.keys(this.global) as OverrideKey[]).some((k) => this.overridden(k)),
+  );
   /** The game's title as it reads with the current code page. */
   readonly encPreview: string;
   /** The imported files still found, whose families a run has. */
@@ -169,7 +175,7 @@ export class GameForm {
     if (inTauri) {
       void this.#inspect();
       void Promise.all([
-        call<FontFile[]>("drive_fonts", {}, []),
+        libraryOnly ? [] : call<FontFile[]>("drive_fonts", {}, []),
         call<string[]>("font_families", { path: null }, []),
       ]).then(([drive, host]) => this.systemFonts = [...drive.flatMap((f) => f.families), ...host].sort())
         .catch((e) => this.error = String(e));
@@ -198,7 +204,10 @@ export class GameForm {
   async #readFonts(): Promise<void> {
     try {
       const paths = this.setup.fontFiles.map((f) => f.path);
-      const found = await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
+      const found = libraryOnly
+        ? { imported: await Promise.all(paths.map((path) =>
+            call<FontFile>("read_font_file", { path }, { path, families: [], aliases: [] }))), shipped: [] }
+        : await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
       this.shippedFonts = found.shipped;
       this.unavailableFonts = found.imported.filter((f) => f.families.length === 0).map((f) => f.path);
       for (const file of found.imported) {
@@ -267,6 +276,8 @@ export class GameForm {
 
   resetAll(): void {
     this.setup.overrides = {};
+    delete this.setup.tuning;
+    delete this.setup.system;
     setGameFilter(this.game.id, "inherit");
   }
 
