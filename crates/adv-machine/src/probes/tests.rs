@@ -107,8 +107,9 @@ fn request(id: u32, rva: u32, bytes: &[u8]) -> Request {
             word: false,
             fs: false,
         },
+        follow: [None; 2],
         operand: false,
-        length: Length::Terminated { unit: 1 },
+        length: Length::terminated(1),
     };
     Request {
         id,
@@ -195,6 +196,43 @@ fn probes_are_bound_only_where_the_guest_runs_their_bytes() {
     );
     // Translated code cannot see an indirect call commit.
     assert!(matches!(at[7], Err(Unbound::Refused(_))), "{:?}", at[7]);
+}
+
+// spec: EXEC-PROBE-1 A64-CTL-16
+#[test]
+fn entry_observers_preserve_redirects_and_indirect_calls() {
+    for native in [true, false] {
+        let mut machine = machine(native);
+        let pc = CODE + LOAD;
+        let mut bytes = [0; LOAD as usize + 2];
+        machine.cpu.read(CODE, &mut bytes).unwrap();
+        let (call, load) = bytes.split_at(LOAD as usize);
+        // Skip the load while retaining both calls to the host.
+        machine.sys.redirects.insert(pc, (pc + 2, load.into()));
+        let mut call = request(1, 0, call);
+        call.timing = Timing::Entry;
+        let mut redirect = request(2, LOAD, load);
+        redirect.timing = Timing::Entry;
+        let bindings = install(&mut machine, &[call, redirect]);
+        assert!(bindings.iter().all(|binding| binding.at.is_ok()));
+        for _ in 0..4 {
+            run(&mut machine);
+        }
+        let records = text_records::take(&mut machine.ext).records;
+        assert_eq!(records.len(), 17);
+        for round in records[1..].chunks(4) {
+            let [
+                TextRecord::Probe(call),
+                TextRecord::Glyph(_),
+                TextRecord::Probe(redirect),
+                TextRecord::Glyph(_),
+            ] = round
+            else {
+                panic!("native {native}: {round:?}");
+            };
+            assert_eq!((call.pc, redirect.pc), (CODE, pc));
+        }
+    }
 }
 
 // spec: EXEC-PROBE-1 WINE-UNIX-8

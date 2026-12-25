@@ -177,8 +177,8 @@
             <span>{t("更换封面")}</span>
           </button>
           <button class="si" role="menuitem" onclick={() => metadata = true}>
-            <span class="ic vndb-tag" aria-hidden="true">VN</span>
-            <span>VNDB {t("搜索／关联资料…")}</span>
+            <span class="ic"><Icon name="search" size={20} stroke={1.3} /></span>
+            <span>{t("搜索／关联资料…")}</span>
           </button>
           <button class="si" role="menuitem" onclick={() => (editing = true)}>
             <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M10.6 2.6l2.8 2.8-7.7 7.7-3.4.6.6-3.4z"></path></svg>
@@ -352,15 +352,6 @@
     display: grid;
     place-items: center;
     color: var(--fg2);
-  }
-  .vndb-tag {
-    font-size: 10px;
-    font-weight: 700;
-    letter-spacing: -0.02em;
-    line-height: 1;
-    padding: 3px 0;
-    border-radius: 4px;
-    border: 1.2px solid currentColor;
   }
   .si .r {
     margin-left: auto;

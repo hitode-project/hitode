@@ -3,6 +3,10 @@ package org.hitode.storage
 import android.Manifest
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ClipboardManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.PersistableBundle
 import android.content.ClipData
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -37,6 +41,11 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import kotlin.concurrent.thread
+
+@InvokeArg
+class CredentialArgs {
+    lateinit var text: String
+}
 
 @InvokeArg
 class FolderArgs {
@@ -110,6 +119,54 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     private val resolver = activity.contentResolver
     @Volatile private var copying: CopyJob? = null
     private var pendingCancel: String? = null
+
+    @Command
+    fun authorizeCredential(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val prompt = BiometricPrompt.Builder(activity)
+                    .setTitle(invoke.parseArgs(CredentialArgs::class.java).text)
+                if (Build.VERSION.SDK_INT >= 30) {
+                    prompt.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    prompt.setDeviceCredentialAllowed(true)
+                }
+                prompt.build().authenticate(
+                    CancellationSignal(), activity.mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                            invoke.resolve()
+                        }
+                        override fun onAuthenticationError(code: Int, message: CharSequence) {
+                            invoke.reject("verification")
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                invoke.reject("verification")
+            }
+        }
+    }
+
+    @Command
+    fun copyCredential(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val clip = ClipData.newPlainText("Hitode", invoke.parseArgs(CredentialArgs::class.java).text)
+                clip.description.extras = PersistableBundle().apply {
+                    putBoolean("android.content.extra.IS_SENSITIVE", true)
+                }
+                activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                invoke.resolve()
+            } catch (_: Exception) {
+                invoke.reject("clipboard")
+            }
+        }
+    }
 
     @Command
     fun shareFile(invoke: Invoke) {

@@ -1,3 +1,4 @@
+import { vndbId } from "./metadata.svelte";
 import { t } from "./i18n.svelte";
 import { call, inTauri, invokeHost } from "./bridge";
 import { device } from "./device.svelte";
@@ -138,10 +139,11 @@ export async function loadReportContext(
   base.platform.settings = settings;
   const { app, platform } = base;
   const sha = base.game.exe_sha256;
+  const vndb = game.vndb && vndbId(game.vndb);
   const platformName = `${OS_NAMES[platform.os] ?? platform.os} ${platform.os_major} · ${platform.model}`;
   return {
     base,
-    title: game.vndb ? { vndb: game.vndb.id, name: game.vndb.title, edition: base.game.file_version ?? "" } : null,
+    title: game.vndb && vndb ? { vndb, name: game.vndb.title, edition: base.game.file_version ?? "" } : null,
     run: summary?.run ?? null,
     timeline: summary?.timeline ?? null,
     build: `hitode ${app.version} · ${platformName}`,

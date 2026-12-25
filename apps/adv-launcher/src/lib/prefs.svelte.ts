@@ -1,4 +1,5 @@
 /** Persisted launcher-wide preferences. */
+import type { MetadataSource } from "./metadata.svelte";
 import { DEFAULT_SKIN, resolveSkin, type SkinId, type ImmersiveBackground, type Backdrop } from "./skins";
 import type { GuestSystem, Tuning } from "./report";
 import type { LibrarySort } from "./arrange";
@@ -14,6 +15,39 @@ export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
 export type FastForward = "hold" | "toggle";
 /** Phones and tablets: touches click where they land, or move a cursor. */
 export type TouchMode = "direct" | "trackpad";
+
+export interface SubtitleStyle {
+  translationOnly: boolean;
+  align?: "left" | "center";
+  selectLocked?: boolean;
+  position: { x: number; y: number } | null;
+  locked: boolean;
+  scale: number;
+  width: number;
+  lines: number;
+  background: string;
+  transparency: number;
+  colorBy: "language" | "source";
+  original: string;
+  language: Record<string, string>;
+  source: Record<string, string>;
+}
+
+export const defaultSubtitleStyle: SubtitleStyle = {
+  // The game already shows the original in its own text box.
+  translationOnly: true,
+  position: null,
+  locked: false,
+  scale: 100,
+  width: 90,
+  lines: 3,
+  background: "#111824",
+  transparency: 24,
+  colorBy: "language",
+  original: "#ffffff",
+  language: { zh: "#ffe29a", en: "#99deff" },
+  source: { "1": "#9cf1cc" },
+};
 
 export interface Prefs {
   skin: SkinId;
@@ -37,7 +71,9 @@ export interface Prefs {
   showFps: boolean;
   tuning: Tuning;
   system: GuestSystem;
-  /** Fetch titles and covers from VNDB. */
+  subtitleStyle: SubtitleStyle;
+  metadataSource: MetadataSource;
+  /** Automatic lookup applies only to the chosen source. */
   fetchVndb: boolean;
   coverQuality: "high" | "medium" | "low";
   /** Whether the user has chosen automatic or manual VNDB lookup. */
@@ -96,6 +132,8 @@ const defaults: Prefs = {
   showFps: false,
   tuning: {},
   system: {},
+  subtitleStyle: structuredClone(defaultSubtitleStyle),
+  metadataSource: "vndb",
   fetchVndb: false,
   coverQuality: "high",
   vndbAsked: false,
@@ -131,7 +169,7 @@ function load(): Prefs {
         saved.cardText = saved.showCardTitles === false ? "hidden" : defaults.cardText;
       }
       delete saved.showCardTitles;
-      const values = { ...defaults, ...saved };
+      const values = { ...defaults, ...saved, subtitleStyle: { ...defaultSubtitleStyle, ...saved.subtitleStyle } };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
       if (!Number.isFinite(values.stickerScale) || values.stickerScale < .5 || values.stickerScale > 2)
         values.stickerScale = defaults.stickerScale;
@@ -154,6 +192,17 @@ function load(): Prefs {
 export const debugging = $state({ enabled: false, damage: false });
 export const prefs = $state<Prefs>(load());
 
+export function translationColor(language: string, profile: string): string {
+  const style = prefs.subtitleStyle;
+  return style.colorBy === "source"
+    ? style.source[profile] ?? style.source["1"] ?? defaultSubtitleStyle.source["1"]!
+    : style.language[language] ?? defaultSubtitleStyle.language.zh!;
+}
+
+export function subtitleBackground(): string {
+  const { background, transparency } = prefs.subtitleStyle;
+  return background + Math.round((100 - transparency) * 255 / 100).toString(16).padStart(2, "0");
+}
 export const appearance = {
   get skin() { return resolveSkin(prefs.skin); },
   get gallery() { return this.skin.layout === "immersive" || this.skin.layout === "collage"; },

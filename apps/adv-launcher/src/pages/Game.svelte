@@ -1,6 +1,7 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
   import { onMount, untrack } from "svelte";
+  import SubtitleHud from "../components/SubtitleHud.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
   import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
@@ -61,7 +62,9 @@
 
   const game = $derived(library.get(gameId));
 
-  type View = "closed" | "menu" | "gamepad" | "radial" | "confirm";
+  type View = "closed" | "menu" | "gamepad" | "radial" | "subtitles" | "confirm";
+  let subtitleParent = $state<"closed" | "menu">("closed");
+  let subtitles: SubtitleHud;
   let view = $state<View>(untrack(() => runs.takePauseAfterReport(gameId)) ? "menu" : "closed");
   let gamepadPicking = $state(false);
   let radialPicking = $state(false);
@@ -177,6 +180,7 @@
   /** Milliseconds between the presents of the last second, for the phone HUD. */
   let frames = $state<number[]>([]);
   let hudMini = $state(false);
+  let hudHeight = $state(0);
   $effect(() => {
     if (!gameView || !fps) return;
     const hud = phone;
@@ -414,6 +418,11 @@
     view = "menu";
   }
 
+  function openSubtitles() {
+    subtitleParent = view === "menu" ? "menu" : "closed";
+    view = "subtitles";
+  }
+
   function openKeyEditor() {
     if (!activeProfileId) {
       setGameKeyProfile(gameId, keyProfiles()[0]?.id ?? "rpg");
@@ -441,6 +450,9 @@
     else if (editingKeys) editingKeys = false;
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
+    else if (view === "subtitles") {
+      if (subtitles.finishEditing()) view = subtitleParent;
+    }
     else if (view === "confirm") view = "menu";
     else if (view === "gamepad" || view === "radial") view = "menu";
     else if (view === "menu") view = "closed";
@@ -651,6 +663,7 @@
   });
 
   function openTextBar() {
+    if (view === "subtitles" && !subtitles.finishEditing()) return;
     view = "closed";
     editingKeys = false;
     editingFrame = false;
@@ -779,7 +792,7 @@
     </div>
   {:else if fps && phone && effectiveLayout}
     {@const g = effectiveLayout.game}
-    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini}
+    <button class="hud mono fade" style="left: {g.x + 10}px; top: {g.y + 10}px" class:mini={hudMini} bind:clientHeight={hudHeight}
       aria-label={t("性能")} onclick={() => (hudMini = !hudMini)} {@attach region}>
       {#if hudMini}
         {frameStats.fps.toFixed(1)}
@@ -827,6 +840,7 @@
         <div
           class="panel"
           class:floatingMenu
+          class:pause={!phone && !floatingMenu}
           class:drawer={phone && floating}
           class:pop={!phone}
           class:slide={phone}
@@ -899,6 +913,10 @@
               <button class="atile" aria-label={t("快捷轮盘")} onclick={() => (view = "radial")}>
                 <Icon name="radial" size={15} />
                 <span>{t(floating ? "轮盘" : "快捷轮盘")}</span>
+              </button>
+              <button class="atile" aria-label={t("字幕与翻译")} onclick={openSubtitles}>
+                <Icon name="captions" size={15} />
+                <span>{t("字幕")}</span>
               </button>
               <button class="atile" onclick={() => void takeScreenshot()}>
                 <Icon name="camera" size={15} />
@@ -1086,6 +1104,10 @@
                 <span>{t("快捷轮盘…")}</span>
                 <span class="end"><Icon name="radial" /></span>
               </button>
+              <button class="qrow" onclick={openSubtitles}>
+                <span>{t("字幕与翻译")}</span>
+                <span class="end"><Icon name="captions" /></span>
+              </button>
               <button class="qrow" onclick={openTextBar}>
                 <span>{t("输入文字…")}</span>
                 <span class="end"><Icon name="keyboard" /></span>
@@ -1174,7 +1196,7 @@
             <RadialEditor {gameId} onpickingchange={(v) => (radialPicking = v)} />
           </div>
         </div>
-      {:else}
+      {:else if view === "confirm"}
         <div
           class="panel confirm"
           class:drawer={phone && floating}
@@ -1233,6 +1255,7 @@
         profile={activeProfile}
         layout={effectiveLayout}
         editing={false}
+        onsubtitle={action => subtitles.shortcut(action)}
         latchCtrl={ff === "toggle"}
         onmenu={() => openMenu()}
         onkeyboard={openTextBar}
@@ -1258,6 +1281,21 @@
     </button>
   {/if}
 
+  <SubtitleHud
+    bind:this={subtitles}
+    {gameId}
+    work={game?.vndb}
+    codepage={game?.codepage ?? 932}
+    panel={view === "subtitles"}
+    playing={view === "closed" && !textBar && !editingKeys && !editingFrame && !dialogSet.dialogs.length && !stopping}
+    compact={phone && !touchHidden && prefs.touchControls}
+    frame={effectiveLayout?.game}
+    inset={fps && phone && effectiveLayout ? hudHeight + 18 : fps || damageRatios ? 44 : 0}
+    onopen={openSubtitles}
+    onback={subtitleParent === "menu" ? dismissLayer : undefined}
+    onresume={() => (view = "closed")}
+  />
+
   {#if gameView}
     <QuickRadial
       {gameId}
@@ -1276,6 +1314,7 @@
       onkeyboard={openTextBar}
       onhide={toggleHideControls}
       onscreenshot={() => void takeScreenshot()}
+      onsubtitle={action => subtitles.shortcut(action)}
     />
   {/if}
 
@@ -1528,6 +1567,14 @@
     font-size: 15px;
     line-height: 1.4;
     font-weight: 600;
+  }
+  .game:not(.phone) .pause {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 32px);
+  }
+  .pause .middle {
+    overflow-y: auto;
   }
   .title {
     display: flex;

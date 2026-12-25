@@ -1309,7 +1309,12 @@ impl Native {
     }
 
     pub(super) fn is_stop(&self, eip: u32) -> bool {
+        // Linked edges must visit the execution owner before guest readers.
         self.stops.contains(&eip)
+            || self
+                .probes
+                .binary_search_by_key(&eip, |&(pc, _)| pc)
+                .is_ok_and(|i| self.probes[i].1 == adv_cpu_core::probe::Begin::Owner)
     }
 
     /// Whether the instruction at `eip` is probed.

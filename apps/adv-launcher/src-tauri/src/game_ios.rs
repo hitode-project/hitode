@@ -197,6 +197,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
         }
         let router = handle.state::<OverlayState>().router.clone();
         let back = handle.clone();
+        crate::subtitle_menu::install(webview, handle.clone());
         let container = match GameContainer::new(webview, router, move |edge| {
             // Wake a hidden WebView so it can publish the new overlay.
             HOST.with_borrow_mut(|host| {
@@ -811,6 +812,27 @@ pub async fn game_screenshot(
     })
     .await?;
     crate::screenshot::wait(pending).await
+}
+
+#[tauri::command]
+pub async fn game_set_subtitles(
+    window: WebviewWindow,
+    subscription: Option<u32>,
+) -> Result<(), String> {
+    let sink = subscription.map(|id| crate::play::subtitle_sink(window.clone(), id));
+    on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_subtitles(sink))
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
+    let pending = on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_text_hook(code))
+    })
+    .await?;
+    crate::play::hook_changed(pending).await
 }
 
 #[tauri::command]

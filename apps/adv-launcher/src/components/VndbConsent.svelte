@@ -1,10 +1,12 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { sourceInfo, type MetadataSource } from "../lib/metadata.svelte";
   import { nav } from "../lib/nav.svelte";
   import Portal from "./Portal.svelte";
 
   /** Called once with the user's choice; dismissing chooses manual search. */
-  let { onchoose }: { onchoose: (automatic: boolean) => void } = $props();
+  let { source, onchoose }: { source: MetadataSource; onchoose: (automatic: boolean) => void } = $props();
+  const provider = $derived(sourceInfo(source));
   let dialog = $state<HTMLElement>();
   $effect(() => dialog?.focus({ preventScroll: true }));
   $effect(() => nav.onBack(() => { onchoose(false); return true; }));
@@ -28,8 +30,8 @@
       }
     }}
   >
-    <h2 id="vndb-consent-title">{t("导入时自动搜索 VNDB？")}</h2>
-    <p>{t("导入游戏时，Hitode 可以把游戏名发送到 VNDB（vndb.org），搜索候选作品供你选择。只发送游戏名，不发送文件、路径或游玩记录。")}</p>
+    <h2 id="vndb-consent-title">{t("导入时自动搜索 {0}？", provider.label)}</h2>
+    <p>{t("导入游戏时，Hitode 可以把游戏名发送到 {0}（{1}），搜索候选作品供你选择。只发送游戏名，不发送文件、路径或游玩记录。", provider.label, provider.host)}</p>
     <p class="hint">{t("你可以随时在设置中更改。")}</p>
     <div class="actions">
       <button type="button" class="quiet" onclick={() => onchoose(false)}>{t("仅手动搜索")}</button>

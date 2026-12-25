@@ -43,6 +43,17 @@ export interface BridgeDeps {
   onError?: ((message: string, error: unknown) => void) | undefined;
 }
 
+/** Keep related commands in order across concurrent webview requests.
+ * Each caller owns its queue, so unrelated UI operations never wait. */
+export function commandQueue() {
+  let previous: Promise<unknown> = Promise.resolve();
+  return function enqueue<T>(send: () => Promise<T>) {
+    const next = previous.then(send, send);
+    previous = next;
+    return next;
+  };
+}
+
 /**
  * On Android, wry's `RustWebViewClient.currentUrl` starts as `"about:blank"`
  * until UI-thread `onPageStarted` runs. IPC calls sent during initial module
@@ -100,11 +111,11 @@ export function createHostBridge(deps: BridgeDeps) {
     return pendingInfo;
   }
 
-  function onHostEvent<T = unknown>(name: string, handler: (payload: T) => void): () => void {
-    if (!deps.inTauri) return () => {};
+  function subscribeHost<T = unknown>(name: string, handler: (payload: T) => void) {
+    if (!deps.inTauri) return { ready: Promise.resolve(), close() {} };
     let unlisten: (() => void) | null = null;
     let dropped = false;
-    void runWithStartupRetry(
+    const listening = runWithStartupRetry(
       () =>
         deps.listen<T>(name, (payload) => {
           if (!dropped) handler(payload);
@@ -116,16 +127,25 @@ export function createHostBridge(deps: BridgeDeps) {
         else unlisten = stop;
       },
       (error) => {
-        if (!dropped) onError(`listen(${name}) failed`, error);
+        if (!dropped) throw error;
       },
     );
-    return () => {
-      dropped = true;
-      unlisten?.();
+    return {
+      ready: listening,
+      close() {
+        dropped = true;
+        unlisten?.();
+      },
     };
   }
 
-  return { invokeHost, call, hostInfo, onHostEvent };
+  function onHostEvent<T = unknown>(name: string, handler: (payload: T) => void): () => void {
+    const listener = subscribeHost(name, handler);
+    void listener.ready.catch(error => onError(`listen(${name}) failed`, error));
+    return listener.close;
+  }
+
+  return { invokeHost, call, hostInfo, subscribeHost, onHostEvent };
 }
 
 const bridge = createHostBridge({
@@ -148,6 +168,9 @@ export function call<T>(command: string, args: Record<string, unknown>, fallback
 export function hostInfo(): Promise<HostInfo> {
   return bridge.hostInfo();
 }
+
+/** Await registration before starting a producer that can immediately emit its first result. */
+export const subscribeHost = bridge.subscribeHost;
 
 /** Subscribes to an event the Rust side emits (e.g. "pause" from the menu); a no-op outside Tauri. */
 export function onHostEvent<T = unknown>(name: string, handler: (payload: T) => void): () => void {

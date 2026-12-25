@@ -99,9 +99,7 @@ fn span(text: &str, instruction: &[u8]) -> Result<Span, String> {
         memory(address)?
     };
     let length = if let Some(unit) = length.strip_prefix('z') {
-        Length::Terminated {
-            unit: unit.parse().map_err(|_| format!("unit {unit:?}"))?,
-        }
+        Length::terminated(unit.parse().map_err(|_| format!("unit {unit:?}"))?)
     } else if let Some((reg, unit)) = length.split_once('*') {
         let unit = unit.parse().map_err(|_| format!("unit {unit:?}"))?;
         Length::Register {
@@ -113,6 +111,7 @@ fn span(text: &str, instruction: &[u8]) -> Result<Span, String> {
     };
     Ok(Span {
         address,
+        follow: [None; 2],
         operand,
         length,
     })
@@ -239,7 +238,7 @@ mod tests {
             (register("edi").ok(), 2)
         );
         assert_eq!(text.address.displacement, 0x10u32.wrapping_neg());
-        assert_eq!(text.length, Length::Terminated { unit: 2 });
+        assert_eq!(text.length, Length::terminated(2));
         assert_eq!(
             (operand.address.base, operand.address.displacement),
             (Some(esi), 4)

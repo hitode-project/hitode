@@ -720,7 +720,10 @@ pub fn arbitrate_cross_game(data_dir: &Path, current_id: &str, games: &[LibraryG
     if current.locations.is_empty() && current.registry_keys.is_empty() {
         return;
     }
-    let current_vndb = current_game.vndb.as_ref().map(|v| v.id.as_str());
+    let current_work = current_game
+        .vndb
+        .as_ref()
+        .map(crate::metadata::Work::identity);
     let current_folder =
         fs::canonicalize(&current_game.folder).unwrap_or_else(|_| current_game.folder.clone());
 
@@ -733,9 +736,11 @@ pub fn arbitrate_cross_game(data_dir: &Path, current_id: &str, games: &[LibraryG
         if peer.id == current_id {
             continue;
         }
-        // Two library entries linked to the exact same VNDB visual novel are
+        // Two library entries linked to the same work are
         // allowed to share save directories intentionally.
-        if current_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == current_vndb {
+        if current_work.is_some()
+            && peer.vndb.as_ref().map(crate::metadata::Work::identity) == current_work
+        {
             continue;
         }
         let peer_folder = fs::canonicalize(&peer.folder).unwrap_or_else(|_| peer.folder.clone());
@@ -857,7 +862,7 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
         if !has_flagged {
             continue;
         }
-        let cur_vndb = game.vndb.as_ref().map(|v| v.id.as_str());
+        let current_work = game.vndb.as_ref().map(crate::metadata::Work::identity);
         let mut changed = false;
 
         for cur_key in &mut profile.registry_keys {
@@ -868,7 +873,9 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
                 if i == j {
                     return false;
                 }
-                if cur_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == cur_vndb {
+                if current_work.is_some()
+                    && peer.vndb.as_ref().map(crate::metadata::Work::identity) == current_work
+                {
                     return false;
                 }
                 profiles[j]
@@ -891,7 +898,9 @@ pub fn reconcile_all_shared_conflicts(data_dir: &Path, games: &[LibraryGame]) {
                 if i == j {
                     return false;
                 }
-                if cur_vndb.is_some() && peer.vndb.as_ref().map(|v| v.id.as_str()) == cur_vndb {
+                if current_work.is_some()
+                    && peer.vndb.as_ref().map(crate::metadata::Work::identity) == current_work
+                {
                     return false;
                 }
                 let same_folder = folders[i] == folders[j];
@@ -1714,7 +1723,7 @@ pub(crate) fn record_observation(
     let now = library::now();
     let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
     let game = games.iter().find(|g| g.id == game_id);
-    let work_key = game.and_then(|g| g.vndb.as_ref().map(|v| format!("vndb:{}", v.id)));
+    let work_key = game.and_then(|g| g.vndb.as_ref().and_then(crate::metadata::Work::vndb_key));
     let drive_c = drive_c_for(app);
     let roots = game.map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g));
     let is_active_target = set_id.is_none()
@@ -1931,7 +1940,7 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                 game.program_files.as_deref(),
                 now,
             ) {
-                let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+                let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
                 let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
                 if crate::save_sets::update_set_profile(
                     &data_dir,
@@ -2322,7 +2331,7 @@ mod tests {
             title: id.into(),
             folder,
             exe: "game.exe".into(),
-            vndb: vndb_id.map(|vid| crate::vndb::Novel {
+            vndb: vndb_id.map(|vid| crate::metadata::Work {
                 id: vid.into(),
                 ..Default::default()
             }),

@@ -6,6 +6,8 @@ pub mod android;
 #[cfg(any(target_os = "macos", test))]
 mod close;
 mod covers;
+#[cfg(not(windows))]
+mod credentials;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -28,6 +30,7 @@ mod jit_ios;
 mod library;
 #[cfg(desktop)]
 mod menu;
+mod metadata;
 #[cfg(mobile)]
 mod mobile_view;
 #[cfg(not(windows))]
@@ -54,17 +57,19 @@ mod saves;
 mod screenshot;
 #[cfg(any(desktop, mobile))]
 mod settings;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod subtitle_menu;
 #[cfg(not(windows))]
 mod sync_cloud;
 #[cfg(not(windows))]
 mod sync_lan;
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+mod translation;
 mod update;
-mod vndb;
 
 use serde::Serialize;
 #[cfg(target_os = "macos")]
 mod chrome;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 use game::{post_text, start_game, stop_game};
 
@@ -179,6 +184,8 @@ pub fn run() {
         drive::apply_pending_reset(app.handle());
         #[cfg(not(windows))]
         gamepad::init(app.handle().clone(), &data_dir);
+        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+        app.manage(translation::Translations::new(&data_dir));
         app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
         #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
@@ -209,6 +216,7 @@ pub fn run() {
             .on_window_event(game::window_event)
             .invoke_handler(tauri::generate_handler![
                 host_info,
+                settings::glossary_file,
                 settings::pick_game_file,
                 settings::font_families,
                 settings::game_fonts,
@@ -221,6 +229,19 @@ pub fn run() {
                 game::pause_game,
                 game::change_disc,
                 game::game_screenshot,
+                game::game_set_subtitles,
+                game::game_set_text_hook,
+                subtitle_menu::set_subtitle_menu,
+                translation::profiles::translation_config,
+                translation::profiles::recovery::access_translation_credentials,
+                translation::profiles::recovery::import_translation_profiles,
+                translation::profiles::save_translation_config,
+                translation::profiles::switch_translation_profile,
+                translation::profiles::delete_translation_profile,
+                translation::profiles::list_translation_models,
+                translation::profiles::test_translation_config,
+                translation::clear_translation_context,
+                translation::game_translate,
                 play::script_input,
                 game::set_game_filter,
                 stop_game,
@@ -234,14 +255,15 @@ pub fn run() {
                 chrome::set_title_bar,
                 library::library_pick_folder,
                 library::library_list,
-                vndb::vndb_search,
-                vndb::vndb_apply,
-                vndb::vndb_covers,
-                vndb::vndb_cover_source,
-                vndb::cover_set,
-                vndb::cover_current,
-                vndb::vndb_refresh_cover,
-                vndb::vndb_unlink,
+                metadata::metadata_search,
+                metadata::metadata_characters,
+                metadata::metadata_apply,
+                metadata::metadata_unlink,
+                metadata::vndb_covers,
+                metadata::vndb_cover_source,
+                metadata::cover_set,
+                metadata::cover_current,
+                metadata::vndb_refresh_cover,
                 update::check_update,
                 update::install_update,
                 library::set_tracking,
@@ -348,6 +370,7 @@ pub fn run() {
                 sync_lan::save_sync_lan_pair_peer,
                 sync_lan::save_sync_lan_remove_peer,
                 sync_lan::save_sync_lan_discover,
+                save_sync::set_subtitle_sync,
                 sync_lan::save_sync_lan_probe,
                 sync_lan::save_sync_game_info,
                 sync_lan::save_sync_set_work_key,
@@ -373,6 +396,7 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
         post_text,
+        settings::glossary_file,
         settings::pick_game_file,
         settings::font_families,
         settings::read_font_file,
@@ -384,14 +408,15 @@ pub fn run() {
         menu::set_menu_language,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_covers,
-        vndb::vndb_cover_source,
-        vndb::cover_set,
-        vndb::cover_current,
-        vndb::vndb_refresh_cover,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
+        metadata::vndb_covers,
+        metadata::vndb_cover_source,
+        metadata::cover_set,
+        metadata::cover_current,
+        metadata::vndb_refresh_cover,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -435,14 +460,15 @@ pub fn run() {
         menu::set_menu_language,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_covers,
-        vndb::vndb_cover_source,
-        vndb::cover_set,
-        vndb::cover_current,
-        vndb::vndb_refresh_cover,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
+        metadata::vndb_covers,
+        metadata::vndb_cover_source,
+        metadata::cover_set,
+        metadata::cover_current,
+        metadata::vndb_refresh_cover,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -534,6 +560,7 @@ pub fn run() {
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
+        save_sync::set_subtitle_sync,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,
@@ -560,6 +587,7 @@ pub fn run() {
         host_info,
         android::open_issue_in_browser,
         android::set_launcher_back,
+        android::set_subtitle_menu,
         report::share_report,
         post_text,
         start_game,
@@ -567,6 +595,18 @@ pub fn run() {
         game::pause_game,
         game::change_disc,
         game::game_screenshot,
+        game::game_set_subtitles,
+        game::game_set_text_hook,
+        translation::profiles::translation_config,
+        translation::profiles::recovery::access_translation_credentials,
+        translation::profiles::recovery::import_translation_profiles,
+        translation::profiles::save_translation_config,
+        translation::profiles::switch_translation_profile,
+        translation::profiles::delete_translation_profile,
+        translation::profiles::list_translation_models,
+        translation::profiles::test_translation_config,
+        translation::clear_translation_context,
+        translation::game_translate,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -587,6 +627,7 @@ pub fn run() {
         report::save_report,
         report::report_json,
         game::live_report_summary,
+        settings::glossary_file,
         settings::pick_game_file,
         settings::font_families,
         settings::game_fonts,
@@ -594,14 +635,15 @@ pub fn run() {
         settings::drive_fonts,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_covers,
-        vndb::vndb_cover_source,
-        vndb::cover_set,
-        vndb::cover_current,
-        vndb::vndb_refresh_cover,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
+        metadata::vndb_covers,
+        metadata::vndb_cover_source,
+        metadata::cover_set,
+        metadata::cover_current,
+        metadata::vndb_refresh_cover,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -703,6 +745,7 @@ pub fn run() {
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
+        save_sync::set_subtitle_sync,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,
@@ -733,6 +776,19 @@ pub fn run() {
         game::pause_game,
         game::change_disc,
         game::game_screenshot,
+        game::game_set_subtitles,
+        game::game_set_text_hook,
+        subtitle_menu::set_subtitle_menu,
+        translation::profiles::translation_config,
+        translation::profiles::recovery::access_translation_credentials,
+        translation::profiles::recovery::import_translation_profiles,
+        translation::profiles::save_translation_config,
+        translation::profiles::switch_translation_profile,
+        translation::profiles::delete_translation_profile,
+        translation::profiles::list_translation_models,
+        translation::profiles::test_translation_config,
+        translation::clear_translation_context,
+        translation::game_translate,
         play::script_input,
         game::set_game_filter,
         game::set_game_playback,
@@ -760,6 +816,7 @@ pub fn run() {
         report::save_report,
         report::report_json,
         game::live_report_summary,
+        settings::glossary_file,
         settings::pick_game_file,
         settings::font_families,
         settings::game_fonts,
@@ -767,14 +824,15 @@ pub fn run() {
         settings::drive_fonts,
         library::library_pick_folder,
         library::library_list,
-        vndb::vndb_search,
-        vndb::vndb_apply,
-        vndb::vndb_covers,
-        vndb::vndb_cover_source,
-        vndb::cover_set,
-        vndb::cover_current,
-        vndb::vndb_refresh_cover,
-        vndb::vndb_unlink,
+        metadata::metadata_search,
+        metadata::metadata_characters,
+        metadata::metadata_apply,
+        metadata::metadata_unlink,
+        metadata::vndb_covers,
+        metadata::vndb_cover_source,
+        metadata::cover_set,
+        metadata::cover_current,
+        metadata::vndb_refresh_cover,
         update::check_update,
         update::install_update,
         library::set_tracking,
@@ -876,6 +934,7 @@ pub fn run() {
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
+        save_sync::set_subtitle_sync,
         sync_lan::save_sync_lan_probe,
         sync_lan::save_sync_game_info,
         sync_lan::save_sync_set_work_key,

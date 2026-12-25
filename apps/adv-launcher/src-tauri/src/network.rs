@@ -363,14 +363,14 @@ impl Home {
         Ok(read_json(&self.dir().join("config.json"))?.unwrap_or_default())
     }
     fn save_config(&self, config: &Config) -> io::Result<()> {
-        crate::sync_cloud::write_private_json(&self.dir().join("config.json"), config)
+        crate::credentials::write_private_json(&self.dir().join("config.json"), config)
     }
     fn secrets(&self) -> io::Result<BTreeMap<String, Secret>> {
         Ok(read_json(&self.dir().join("secrets.json"))?.unwrap_or_default())
     }
     fn save_secrets(&self, secrets: &BTreeMap<String, Secret>) -> io::Result<()> {
         let path = self.dir().join("secrets.json");
-        crate::sync_cloud::write_private_json(&path, secrets)?;
+        crate::credentials::write_private_json(&path, secrets)?;
         // A backup never holds a password.
         #[cfg(target_os = "ios")]
         crate::game_storage::exclude_from_backup(&self.dir());
@@ -387,7 +387,7 @@ impl Home {
         read_json(&self.dir().join(id).join("origin.json"))
     }
     fn save_origin(&self, id: &str, origin: &Origin) -> io::Result<()> {
-        crate::sync_cloud::write_private_json(&self.dir().join(id).join("origin.json"), origin)
+        crate::credentials::write_private_json(&self.dir().join(id).join("origin.json"), origin)
     }
     fn connect(&self, server: &str) -> Reply<Arc<dyn Remote>> {
         let config = self.config().map_err(|e| e.to_string())?;

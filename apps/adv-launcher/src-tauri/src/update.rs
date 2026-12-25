@@ -188,7 +188,7 @@ fn current_installable_bundle() -> Option<PathBuf> {
 }
 
 fn fetch_latest() -> Result<Option<Release>, String> {
-    let response = crate::vndb::client()?
+    let response = crate::metadata::client()?
         .get(LATEST)
         .header(reqwest::header::ACCEPT, "application/vnd.github+json")
         .send()

@@ -3,7 +3,7 @@ import { call, inTauri } from "./bridge";
 import type { Game } from "./types";
 import type { LibraryGame, Novel } from "./host";
 import { library } from "./library.svelte";
-import { previewNovels } from "./fake-import";
+import { sourceOf } from "./metadata.svelte";
 import { t } from "./i18n.svelte";
 import { coverQuery, cropBox, type Crop } from "./cover-crop";
 
@@ -17,12 +17,6 @@ export type Choice = {
 };
 type Choices = { results: Choice[]; more: boolean };
 export type CoverDraft = { choice: Choice; box: Crop; ratio: number; mode: number; zoom: number };
-export type Candidates = { results: Novel[]; more: boolean };
-
-export async function searchNovels(query: string, page = 1): Promise<Candidates> {
-  if (!inTauri) return { results: previewNovels(query), more: false };
-  return call<Candidates>("vndb_search", { query, page }, { results: [], more: false });
-}
 
 export async function decodeImage(src: string) {
   const image = new Image();
@@ -59,6 +53,7 @@ function render(image: HTMLImageElement, box: Crop, maxEdge: number) {
 }
 
 export async function versions(vn: Novel, page: number): Promise<Choices> {
+  if (sourceOf(vn.id) !== "vndb") return { results: [], more: false };
   if (inTauri) return call<Choices>("vndb_covers", { vn: vn.id, page }, { results: [], more: false });
   // Render alternate layouts from the same local sample without contacting VNDB.
   const src = vn.cover || vn.image?.thumbnail;

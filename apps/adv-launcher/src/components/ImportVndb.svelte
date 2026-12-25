@@ -5,29 +5,24 @@
   import { inTauri } from "../lib/bridge";
   import type { Novel } from "../lib/host";
   import type { ImportPick } from "../lib/import-flow.svelte";
-  import { searchNovels } from "../lib/cover-art";
   import { previewNovels } from "../lib/fake-import";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
+  import { MetadataSearch, metadataSources, sourceOf, workLabel, workTitles, type MetadataSource } from "../lib/metadata.svelte";
+  import SettingsSeg from "./SettingsSeg.svelte";
   import ImportOption from "./ImportOption.svelte";
   import CoverEditor from "./CoverEditor.svelte";
   import VndbConsent from "./VndbConsent.svelte";
+  import AdultGap from "./AdultGap.svelte";
 
   let { pick, phone = false }: { pick: ImportPick; phone?: boolean } = $props();
 
   const floating = $derived(appearance.cardPanels);
-  let query = $state(untrack(() => inTauri ? pick.title : ""));
-  let results = $state<Novel[]>([]);
-  let more = $state(false);
-  let page = 0;
-  let activeQuery = "";
-  let searched = $state(false);
-  let busy = $state(false);
-  let error = $state("");
-  let asking = $state(false);
+  let query = $state(untrack(() => pick.title));
+  const lookup = new MetadataSearch(untrack(() => prefs.metadataSource));
+  const results = $derived(lookup.results);
   let editingCover = $state(false);
-  /** Answers from an older search are dropped. */
-  let request = 0;
+  let asking = $state(false);
 
   /** The chosen work stays listed even when a new search does not return it. */
   const rows = $derived(pick.vndb && !results.some((vn) => vn.id === pick.vndb!.id) ? [pick.vndb, ...results] : results);
@@ -43,28 +38,21 @@
     collapsed = vn !== null;
   }
 
-  async function search(next = false): Promise<void> {
-    const text = next ? activeQuery : query.trim();
-    if (inTauri && !text) return;
-    const id = ++request;
-    const number = next ? page + 1 : 1;
-    busy = true;
-    error = "";
+  function changeSource(source: MetadataSource) {
+    if (source === lookup.source) return;
+    lookup.select(source);
+    collapsed = expanded = false;
+  }
+
+  function search(next = false) {
     collapsed = false;
     if (!next) expanded = false;
-    try {
-      const found = await searchNovels(text, number);
-      if (id !== request || !found) return;
-      results = next ? [...results, ...found.results] : found.results;
-      more = found.more;
-      page = number;
-      activeQuery = text;
-      searched = true;
-    } catch (e) {
-      if (id === request) error = String(e);
-    } finally {
-      if (id === request) busy = false;
-    }
+    return lookup.search(query, next);
+  }
+
+  function searchVndb() {
+    changeSource("vndb");
+    void search();
   }
 
   function choose(automatic: boolean): void {
@@ -75,7 +63,7 @@
 
   onMount(() => {
     if (!inTauri) {
-      results = previewNovels().slice(0, 3);
+      lookup.results = previewNovels().slice(0, 3);
       return;
     }
     if (!prefs.vndbAsked) asking = true;
@@ -86,14 +74,16 @@
 </script>
 
 <fieldset class:floating>
-  <legend class="lbl">VNDB{#if !inTauri} · {t("本地预览")}{/if}</legend>
+  <legend class="lbl">{t("游戏资料")}</legend>
   {#if !collapsed || !floating || !pick.vndb}
-    <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
-      <input type="search" lang="ja" aria-label={t("名称或 VNDB 链接")} placeholder={t("名称或 VNDB 链接")} bind:value={query} maxlength="200" />
-      <button class="quiet" disabled={busy || (inTauri && !query.trim())}>{t("搜索")}</button>
-    </form>
+  <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={lookup.source}
+    options={metadataSources} onpick={changeSource} />
+  <form class="linkf" class:phone onsubmit={(e) => { e.preventDefault(); void search(); }}>
+    <input type="search" aria-label={lookup.placeholder} placeholder={lookup.placeholder} bind:value={query} maxlength="200" />
+    <button class="quiet" disabled={lookup.busy || !query.trim()}>{t("搜索")}</button>
+  </form>
   {/if}
-  <div class="stack" aria-busy={busy}>
+  <div class="stack" aria-busy={lookup.busy}>
     {#if !collapsed || pick.vndb === null}
       <div class="item" transition:slide={{ duration: 180 }}>
         <ImportOption name="vndb" checked={pick.vndb === null} onpick={() => pickNovel(null)}>
@@ -102,6 +92,7 @@
       </div>
     {/if}
     {#each shown as vn (vn.id)}
+      {@const names = workTitles(vn)}
       {@const image = vn.id === pick.vndb?.id ? pick.cover?.choice.image ?? vn.image : vn.image}
       <div class="item" transition:slide={{ duration: 180 }}>
       <ImportOption name="vndb" checked={pick.vndb?.id === vn.id} onpick={() => pickNovel(vn)}>
@@ -109,8 +100,8 @@
           {#if image}<img src={image.thumbnail} alt="" class:blur={prefs.blurAdult && image.sexual >= 1} referrerpolicy="no-referrer" />{/if}
         </span>
         <span class="text">
-          <span class="name" lang="ja">{vn.alttitle || vn.title}</span>
-          <span class="meta" lang="ja">{[year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
+          <span class="name" lang={names.lang}>{names.main}</span>
+          <span class="meta">{[workLabel(vn.id), sourceOf(vn.id) !== "vndb" && names.other, year(vn), vn.developers.map((d) => d.name).join(" / ")].filter(Boolean).join(" · ")}</span>
         </span>
       </ImportOption>
       </div>
@@ -121,24 +112,25 @@
   {/if}
   {#if collapsed && rows.length > 0}
     <button class="quiet more" onclick={() => (collapsed = false)}>{t("更换作品")}</button>
-  {:else if busy}
+  {:else if lookup.busy}
     <div class="note" role="status">{t("正在搜索…")}</div>
-  {:else if error}
-    <div class="note err" role="alert">{error}</div>
-  {:else if searched && results.length === 0}
+  {:else if lookup.error}
+    <div class="note err" role="alert">{lookup.error}</div>
+  {:else if lookup.searched && results.length === 0}
     <div class="note" role="status">{t("没有找到作品")}</div>
   {:else if !expanded && rows.length > FIRST}
     <button class="quiet more" onclick={() => (expanded = true)}>{t("显示全部 {0} 个结果", rows.length)}</button>
-  {:else if more}
+  {:else if lookup.more}
     <button class="quiet more" onclick={() => void search(true)}>{t("加载更多")}</button>
   {/if}
+  {#if !collapsed}<div class="gap"><AdultGap {lookup} onswitch={searchVndb} /></div>{/if}
   {#if pick.linkError}<div class="note err" role="alert">{pick.linkError}</div>{/if}
 </fieldset>
 
 {#if editingCover && pick.vndb}
   <CoverEditor novel={pick.vndb} draft={pick.cover} onpick={(draft) => pick.setCover(draft)} onclose={() => editingCover = false} />
 {/if}
-{#if asking}<VndbConsent onchoose={choose} />{/if}
+{#if asking}<VndbConsent source={lookup.source} onchoose={choose} />{/if}
 
 <style>
   fieldset {
@@ -164,7 +156,7 @@
     align-items: center;
     gap: 8px;
     height: 44px;
-    margin-bottom: 8px;
+    margin: 8px 0;
     padding: 0 6px 0 14px;
     border-radius: 10px;
     background: var(--field);
@@ -241,6 +233,9 @@
   }
   .note.err {
     color: var(--danger);
+  }
+  .gap {
+    padding: 6px 16px 0;
   }
   .select-art { color: var(--accent); background: var(--sel); padding: 7px 14px; border-radius: 20px; font-weight: 600; }
   .more {

@@ -7,7 +7,8 @@
   import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
-  import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
+  import { refreshCover } from "../lib/cover-art";
+  import { explainMetadata, searchNovels, type Candidates } from "../lib/metadata.svelte";
   import type { Game } from "../lib/types";
   import Cover from "./Cover.svelte";
   import CoverEditor from "./CoverEditor.svelte";
@@ -87,14 +88,14 @@
           await refreshCover(game, replace);
           outcomes[game.id] = { state: "done" };
         } else {
-          const candidates = await searchNovels(coverQuery(game));
+          const candidates = await searchNovels(prefs.metadataSource, coverQuery(game));
           outcomes[game.id] = { state: "review", candidates };
         }
       } catch (e) {
-        outcomes[game.id] = { state: "failed", error: String(e) };
+        outcomes[game.id] = { state: "failed", error: explainMetadata(e) };
         if (String(e).includes("rate limit")) {
           stopping = true;
-          error = String(e);
+          error = explainMetadata(e);
           break;
         }
       }
@@ -152,7 +153,7 @@
   <small
     >{includeNames
       ? t("未关联游戏仅发送游戏名，确认作品后才会关联。")
-      : t("仅按 VNDB ID 更新已关联游戏，保留游戏库名称。")}</small
+      : t("仅按作品 ID 更新已关联游戏，保留游戏库名称。")}</small
   >
   {#if total}
     <div role="status" class="status">

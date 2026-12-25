@@ -103,6 +103,47 @@ bank and mixer. The authored `tests/probe/midi.c` and `tests/probe/dmusic.c` in
 `cargo test --release -p adv-runtime --test wine_midi --test wine_dmusic` with
 `ADV_WINE_DIST` set.
 
+## Text reader DLL
+
+The pinned Wine distribution contains the x86 reader, so tests, local builds
+and releases use the same file. After changing `tools/text_reader`, build it
+again, publish a new distribution in `hitode-wine` with the LunaTranslator
+source archive attached, and update `tools/release/wine.json`. Use an x86 MSVC
+developer prompt with Ninja and CMake 3.20 or newer.
+Set `LUNATRANSLATOR` to a checkout of [LunaTranslator at
+`1cafa7beee2548a8ad82ff26151bab092378fc88`](https://github.com/HIllya51/LunaTranslator/tree/1cafa7beee2548a8ad82ff26151bab092378fc88).
+Set `ADV_WINE_DIST` to an independent copy of the complete stripped Wine
+installation. Run from the Hitode root.
+
+```bat
+python tools/fixtures/check_hcode.py "%LUNATRANSLATOR%"
+cmake -S tools/text_reader -B target/scratch/text_reader -G Ninja -DCMAKE_BUILD_TYPE=Release "-DLUNAHOOK_ROOT=%LUNATRANSLATOR%/src/NativeImpl/LunaHook"
+cmake --build target/scratch/text_reader
+cmake --install target/scratch/text_reader --prefix "%ADV_WINE_DIST%"
+```
+
+On the test and packaging host, point `ADV_WINE_DIST` at that same installation.
+Run `cargo test -p adv-shell --lib subtitles` to check the x86 engine callbacks
+and that the installed adapter sources match `tools/text_reader`.
+The installation keeps `lib/wine/i386-windows/LunaHook32.dll` together with its
+original GPLv3 license, attribution and adapter sources in
+`share/hitode/licenses/LunaHook/`. The release license archive copies that
+directory, whose notice names the exact LunaTranslator revision.
+When updating the checkout, update `upstream_revision` and the modification
+notice in `tools/text_reader/CMakeLists.txt` and verify the upstream terms.
+
+The adapter exposes
+`HitodeAttach` and `HitodeRead` to the emulator. It compiles the x86 engine
+collection against a local observation registry and excludes paths that need
+code patches, injected scripts or managed helpers. Bakin requires its CLR
+helper. The DLL embeds the upstream PiAS, early Leaf and x86 MAGES character
+tables. When updating LunaHook, check the table selection in CMake against
+the x86 readers and the upstream resource manifest. Ren'Py uses the Python 2
+Unicode path, Light.vn uses its read-only sites, V8 uses string hooks and
+PPSSPP uses HLE hooks. The reader binds instructions in mapped x86 images.
+It cannot bind anonymous JIT code,
+including dynamically compiled Mono methods, or run x64 engines.
+
 ## Tests
 
 `python3 tools/check.py --affected` compares the working tree with the merge
@@ -142,6 +183,7 @@ python3 -m unittest discover -s tools/<folder>
 - Media tests need the FFmpeg variables above: `cargo test -p adv-device --features media`.
 - Direct3D 9 builds only with the `gpu` feature, so `cargo test -p adv-dx` skips it without a word: test it with `cargo test -p adv-dx --features gpu`. Test files pulled in with `include!` are outside `cargo fmt`; format them with `rustfmt --edition 2024 <file>`.
 - The workspace suite builds the launcher, so it needs the FFmpeg variables too.
+- For a LunaHook update, run `python tools/fixtures/check_hcode.py PATH_TO_LUNATRANSLATOR` from an x86 MSVC developer prompt. This compares the checkout's PC H-Code parser and x86 payload limit with the same synthetic cases that `cargo test --release -p adv-shell --lib subtitles` checks on the host. The upstream checkout and the reference executable stay outside the player.
 - The default suite must pass on every supported host, so any failure in it is real. A test that needs particular hardware, a GPU backend or an architecture states it with `required-features`, a `cfg` or `#[ignore = "reason"]`. A test that fails intermittently gets its cause fixed, not a retry.
 
 Every pull request runs the workspace on Apple Silicon (`macos-15`), with

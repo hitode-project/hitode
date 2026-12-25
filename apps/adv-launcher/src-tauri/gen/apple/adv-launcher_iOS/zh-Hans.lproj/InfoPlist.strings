@@ -1,0 +1,2 @@
+"NSFaceIDUsageDescription" = "显示、复制或导出已保存的 API 密钥前，需要验证你的身份。";
+"NSLocalNetworkUsageDescription" = "用于通过 LocalDevVPN 启用 JIT、同步游戏存档、读取你自己服务器上的游戏，以及连接你设置的翻译服务。";

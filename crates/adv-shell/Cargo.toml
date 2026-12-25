@@ -22,6 +22,7 @@ adv-os = { path = "../adv-os" }
 adv-sync = { path = "../adv-sync" }
 adv-report = { path = "../adv-report" }
 png = "0.17"
+siphasher = "1"
 
 [target.'cfg(not(any(target_os = "macos", target_os = "android")))'.dependencies]
 adv-device = { path = "../adv-device", optional = true }

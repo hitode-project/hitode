@@ -14,6 +14,7 @@ import {
 import { loadGameSetup, saveGameSetup } from "./fake-settings";
 import { libraryAdd, libraryAddInstall, libraryInspect, libraryInspectDisc, libraryInstalled, libraryPickFolder, libraryScan, libraryUpdate, type Codepage, type ExeCandidate, type FolderInspection, type LibraryGame, type Novel, type ScanFound } from "./host";
 import { library } from "./library.svelte";
+import { explainMetadata } from "./metadata.svelte";
 import { nav } from "./nav.svelte";
 import { network } from "./network.svelte";
 import { copyExternalFolder, storageSize, takeCopyableUri, takeNetworkFolder, type FolderPickOptions } from "./storage";
@@ -277,7 +278,7 @@ export class ImportPick {
   exe = $state(-1);
   enc = $state<Enc>("ja");
   title = $state("");
-  /** The VNDB work the user chose; none links nothing. */
+  /** The work the user chose; none links nothing. */
   vndb = $state<Novel | null>(null);
   cover = $state.raw<CoverDraft | null>(null);
   /** Why linking the chosen work failed after the game was added. */
@@ -467,7 +468,7 @@ export class ImportPick {
         try {
           custom = await prepareCover(vn, this.cover);
         } catch (error) {
-          this.linkError = String(error);
+          this.linkError = explainMetadata(error);
           return;
         }
       }
@@ -480,10 +481,10 @@ export class ImportPick {
         // The game stays added if its metadata cannot be fetched.
         if (added && vn) {
           try {
-            const linked = await call<LibraryGame | null>("vndb_apply", { id: added.id, vn: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
+            const linked = await call<LibraryGame | null>("metadata_apply", { id: added.id, work: vn.id, title, custom, useDefault: false, quality: prefs.coverQuality }, null);
             if (linked) library.put(linked);
           } catch (error) {
-            this.linkError = String(error);
+            this.linkError = explainMetadata(error);
           }
         }
       } else {

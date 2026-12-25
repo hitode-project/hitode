@@ -5,7 +5,7 @@
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
 
-  let { game, title, prefix }: { game: Game; title: string; prefix: string } = $props();
+  let { game, title, prefix, onclose }: { game: Game; title: string; prefix: string; onclose?: () => void } = $props();
 </script>
 
 <header>
@@ -14,7 +14,7 @@
     <h1 id="{prefix}-title">{title}</h1>
     <div id="{prefix}-game" class="name" lang="ja">{game.title}</div>
   </div>
-  <button class="icon-btn" aria-label={t("关闭")} onclick={() => nav.back()}><Icon name="close" stroke={1.5} /></button>
+  <button class="icon-btn" aria-label={t("关闭")} onclick={onclose ?? (() => nav.back())}><Icon name="close" stroke={1.5} /></button>
 </header>
 
 <style>

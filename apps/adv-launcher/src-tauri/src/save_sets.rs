@@ -2881,7 +2881,7 @@ pub fn inspect_launch_save_set(
     if let Some(tx) = load_pending_tx(data_dir, &game.id) {
         return Ok((LaunchSaveCheck::PendingTxBlocked { tx }, None));
     }
-    let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+    let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
     let index = ensure_game_sets(data_dir, &game.id, work_key).map_err(|e| e.to_string())?;
     let fp = compute_launch_fingerprint(exe_path, game.codepage)
         .map_err(|e| format!("fingerprint executable: {e}"))?;
@@ -3139,7 +3139,7 @@ pub fn export_save_set_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<u64, String> {
-    let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+    let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
     let index = ensure_game_sets(roots.data_dir, &game.id, work_key).map_err(|e| e.to_string())?;
     let target_id = set_id.unwrap_or(&index.active_set_id);
     let mut meta = load_set_meta(roots.data_dir, target_id)
@@ -3205,7 +3205,7 @@ pub fn execute_import_core(
     if load_pending_tx(roots.data_dir, &game.id).is_some() {
         return Err("cannot import while a previous save transaction needs recovery".into());
     }
-    let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+    let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
     let index =
         ensure_game_sets(roots.data_dir, &game.id, work_key.clone()).map_err(|e| e.to_string())?;
     let base_set_id = req.target_set_id.as_deref().unwrap_or(&index.active_set_id);
@@ -4215,7 +4215,7 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
     let game = lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+        let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
         let index = ensure_game_sets(&data_dir, &game_id, work_key).map_err(|e| e.to_string())?;
         let mut sets = Vec::new();
         for set_id in &index.set_ids {
@@ -4329,7 +4329,7 @@ pub async fn save_set_create(
     let game = lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+        let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
         let meta = create_save_set_core(
             &data_dir,
             &game_id,
@@ -4536,7 +4536,7 @@ pub async fn save_backup_create(
     let app_clone = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+        let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
         let index = ensure_game_sets(&data_dir, &game_id, work_key).map_err(|e| e.to_string())?;
         let mut meta = load_set_meta(&data_dir, &index.active_set_id)
             .ok_or_else(|| "active save set missing".to_owned())?;
@@ -5490,7 +5490,7 @@ pub async fn save_import_preview(
     let game = lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let work_key = game.vndb.as_ref().map(|v| format!("vndb:{}", v.id));
+        let work_key = game.vndb.as_ref().and_then(crate::metadata::Work::vndb_key);
         let index =
             ensure_game_sets(&data_dir, &game_id, work_key.clone()).map_err(|e| e.to_string())?;
         let target_id = set_id.as_deref().unwrap_or(&index.active_set_id);
@@ -5760,7 +5760,7 @@ mod tests {
             folder,
             exe: exe.into(),
             codepage,
-            vndb: Some(crate::vndb::Novel {
+            vndb: Some(crate::metadata::Work {
                 id: "v17".into(),
                 ..Default::default()
             }),

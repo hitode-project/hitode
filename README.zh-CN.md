@@ -37,8 +37,9 @@
 - 文字编码按游戏自动识别（日文 / 简体中文），也可切换繁体中文（Big5）；支持视频播放、注册表导入，以及光盘镜像安装与多盘挂载（最多 4 张，支持 ISO、UDF、BIN/CUE、CCD、MDS/MDF、NRG，游玩中可换盘）。
 
 **播放器**
-- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/) 资料与封面，并记录游玩统计。
+- 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/)、[NextMoe](https://developer.nextmoe.dev/docs) 或 [Bangumi](https://bgm.tv/) 的资料与封面，并记录游玩统计。
 - 自动追踪游戏存档与注册表，支持多存档集与备份，以及局域网和云端（S3 / WebDAV）端到端加密同步。
+- 实时字幕从运行中的游戏读取对白，来源包括适配的 LunaHook 引擎读取器、H-Code 和 GDI 文本；可选翻译使用你自己的 OpenAI、Gemini、Claude 或兼容服务，并支持按游戏设置术语表和人名表。
 - 内置 Anime4K、CuNNy、ArtCNN、k7_modernAnime 超分滤镜；支持自定义手柄映射，以及移动端触控手势与自定义屏幕按键。
 
 <p>
@@ -178,6 +179,7 @@ Hitode 以 [GNU 通用公共许可证第 3 版或任何更新版本](COPYING)发
 
 第三方部分保留各自的许可证：
 
+- [LunaHook32.dll](docs/building.md#text-reader-dll) 是 LunaHook 的 Hitode 适配版。LunaHook 来自 HIllya51 与贡献者开发的 [LunaTranslator](https://github.com/HIllya51/LunaTranslator)，遵循 [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE)。包含此模块的构建在 `share/hitode/licenses/LunaHook/` 中保留了原始许可证和署名。
 - `crates/adv-cpu-core/softfloat`：Berkeley SoftFloat 3e，BSD-3-Clause。
 - `vendor/cpal`（Apache-2.0）、`vendor/naga`（Apache-2.0 OR MIT）和 `vendor/symphonia-codec-adpcm`（MPL-2.0）：打过补丁的上游代码。
 - `vendor/libtheora`：Xiph libtheora 1.2.0 解码部分，BSD-3-Clause，有本地修改，见其 `NOTICE`。

@@ -1553,6 +1553,7 @@ fn store_inbox_heads(
             existing.platform = doc.platform.clone();
             existing.seq = existing.seq.max(doc.seq);
             existing.updated_at = existing.updated_at.max(doc.updated_at);
+            existing.subtitles.merge_push(doc);
             for (wk, sets) in &doc.works {
                 existing.works.insert(wk.clone(), sets.clone());
             }
@@ -1665,6 +1666,10 @@ impl LocalInboxTransport {
 }
 
 impl SyncTransport for LocalInboxTransport {
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         INBOX_TRANSPORT
     }
@@ -1944,6 +1949,10 @@ impl LanPeerTransport {
 }
 
 impl SyncTransport for LanPeerTransport {
+    fn protected(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
@@ -4505,6 +4514,7 @@ fn collect_into_inbox(
         works: BTreeMap::new(),
         ..doc.clone()
     });
+    inbox.subtitles = doc.subtitles;
     inbox.works.insert(work_key.to_owned(), sets.clone());
     store_inbox_heads(data_dir, peer, &inbox, false).map(|_| ())
 }
@@ -4592,6 +4602,7 @@ fn sync_game_over_lan_with_app(
     let data_dir = roots.data_dir;
     let cfg = load_lan_config(data_dir)?;
     let mut final_report = GameSyncReport {
+        subtitles: Vec::new(),
         game_id: game.id.clone(),
         work_key: None,
         outcomes: Vec::new(),
@@ -5905,7 +5916,8 @@ mod tests {
                 play_seconds: 0,
                 favorite: false,
                 nsfw: false,
-                vndb: Some(crate::vndb::Novel {
+                vndb: Some(crate::metadata::Work {
+                    vndb_id: None,
                     id: vndb_id.into(),
                     title: "Test Game".into(),
                     alttitle: None,
@@ -6634,6 +6646,7 @@ mod tests {
         assert!(list_pending_lan(&dev.data_dir).is_empty());
     }
 
+    // spec: HOST-SAVE-8
     #[test]
     fn lan_inbox_uses_unified_monotonic_seq_and_merges_incremental_pushes() {
         let dev = TestPeerEnv::new("lan_inbox_seq_merge", "Receiver", "v17");
@@ -6660,8 +6673,15 @@ mod tests {
             passive_doc.seq
         );
 
+        let subtitles = |key: &str| {
+            serde_json::from_value(serde_json::json!({
+                "games": { (key): { "code": "", "sources": ["dialogue"], "clean": [], "vocabulary": {} } },
+                "global": {}
+            })).unwrap()
+        };
         // 2. Full snapshot populates work A & work B at seq = 2.
         let mut full_doc = DeviceHeadsDoc {
+            subtitles: subtitles("vndb:v2"),
             version: SYNC_SCHEMA_VERSION,
             device_id: peer_id.into(),
             device_name: "Sender".into(),
@@ -6684,6 +6704,7 @@ mod tests {
 
         // 3. Incremental push updates ONLY work A at seq = 3 -> work B MUST survive!
         let mut inc_doc = DeviceHeadsDoc {
+            subtitles: subtitles("vndb:v1"),
             version: SYNC_SCHEMA_VERSION,
             device_id: peer_id.into(),
             device_name: "Sender".into(),
@@ -6701,6 +6722,10 @@ mod tests {
 
         let loaded = load_inbox_heads(&dev.data_dir, peer_id).unwrap();
         assert_eq!(loaded.seq, 3);
+        let shared = serde_json::to_value(&loaded.subtitles).unwrap();
+        for key in ["vndb:v1", "vndb:v2"] {
+            assert_eq!(shared["games"][key]["sources"][0], "dialogue");
+        }
         assert_eq!(loaded.works["vndb:v1"]["default"].head_rev, "rev_a2");
         assert_eq!(loaded.works["vndb:v2"]["default"].head_rev, "rev_b1");
 

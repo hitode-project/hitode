@@ -1,8 +1,12 @@
-import { call } from "./bridge";
+import { writable } from "svelte/store";
+import { call, commandQueue } from "./bridge";
+import { globalTables, saveGlobal, syncTables } from "./glossary";
 import { fontFileList, type FontFile } from "./font-setup";
 import { prefs, savePrefs, type FastForward, type Filter } from "./prefs.svelte";
 import { resolveSystem } from "./advanced";
 import type { GuestSystem, Tuning } from "./report";
+import type { Vocabulary } from "./translation";
+import type { Cleanup, SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -88,6 +92,9 @@ export interface GameSetup {
   fontFiles: FontFile[];
   /** The player's own font replacements, by requested family. */
   fontMap?: Record<string, string>;
+  /** Player-authored mappings for each translation language. */
+  vocabulary?: Record<string, Vocabulary>;
+  subtitles?: SubtitleOptions;
   /** Per-game remembered audio level (0–100) and mute state. */
   volume?: number;
   muted?: boolean;
@@ -127,7 +134,10 @@ function savedSetups(): [string, GameSetup][] {
   }
   catch { return []; }
 }
-const setups = new Map<string, GameSetup>(savedSetups());
+let setups = new Map<string, GameSetup>(savedSetups());
+window.addEventListener("storage", event => {
+  if (event.key === SETUP_KEY) setups = new Map(savedSetups());
+});
 
 /** The game's run setup; `codepage` is its current code page, taken as native on first load. */
 export function loadGameSetup(gameId: string, codepage: number): GameSetup {
@@ -138,8 +148,78 @@ export function loadGameSetup(gameId: string, codepage: number): GameSetup {
 }
 
 export function saveGameSetup(gameId: string, setup: GameSetup): void {
-  setups.set(gameId, structuredClone(setup));
-  localStorage.setItem(SETUP_KEY, JSON.stringify(Object.fromEntries(setups)));
+  const value = structuredClone(setup);
+  const saved = Object.fromEntries(setups);
+  saved[gameId] = value;
+  localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
+  const previous = setups.get(gameId);
+  setups.set(gameId, value);
+  if (previous?.subtitles?.sync || value.subtitles?.sync) {
+    const before = sharedSettings(previous);
+    const after = sharedSettings(value);
+    if (JSON.stringify(before) !== JSON.stringify(after)) publishSubtitles();
+  }
+}
+
+export interface SharedSubtitles {
+  code: string;
+  sources: string[];
+  clean: Cleanup[];
+  vocabulary: Record<string, Vocabulary>;
+  global: Record<string, Vocabulary>;
+}
+
+function sharedSettings(setup?: GameSetup) {
+  if (!setup?.subtitles?.sync) return null;
+  const { code = "", sources = [], clean = [] } = setup.subtitles;
+  return { code, sources, clean, vocabulary: setup.vocabulary ?? {} };
+}
+
+// Keep the native mirror current for LAN peers and after-exit cloud pushes.
+const enqueue = commandQueue();
+export const subtitleSyncFailed = writable(false);
+let publishing = Promise.resolve();
+
+export function publishSubtitles() {
+  const games = Object.fromEntries([...setups].filter(([, game]) => game.subtitles?.sync)
+    .map(([id, game]) => [id, sharedSettings(game)]));
+  const settings = { games, global: Object.keys(games).length ? globalTables() : {} };
+  publishing = enqueue(() => call("set_subtitle_sync", { settings }, null))
+    .then(() => subtitleSyncFailed.set(false), () => subtitleSyncFailed.set(true));
+}
+
+export function prepareSubtitleSync() {
+  return publishing;
+}
+
+export function mergeSubtitleSync(gameId: string, incoming?: SharedSubtitles[]) {
+  const saved = setups.get(gameId);
+  if (!incoming?.length || !saved?.subtitles?.sync) return;
+  const setup = structuredClone(saved);
+  const options = setup.subtitles!;
+  const global = globalTables();
+  let globalChanged = false;
+  for (const other of incoming) {
+    // Preserve local choices. A different manual hook cannot share source hints.
+    if (options.code === undefined && !options.sources?.length && other.code) options.code = other.code;
+    if ((options.code ?? "") === other.code && !options.sources && other.sources.length) options.sources = other.sources;
+    if (!options.clean && other.clean.length) options.clean = other.clean;
+    for (const [id, table] of Object.entries(other.vocabulary)) {
+      const local = setup.vocabulary && Object.hasOwn(setup.vocabulary, id) ? setup.vocabulary[id] : undefined;
+      setup.vocabulary = { ...setup.vocabulary, [id]: local ? syncTables(local, table) : table };
+    }
+    for (const [key, table] of Object.entries(other.global)) {
+      if (!key.startsWith("lang:")) continue;
+      const local = global[key];
+      const value = local ? syncTables(local, table) : table;
+      if (value === local) continue;
+      global[key] = value;
+      saveGlobal(key.slice(5), value);
+      globalChanged = true;
+    }
+  }
+  if (JSON.stringify(sharedSettings(saved)) !== JSON.stringify(sharedSettings(setup))) saveGameSetup(gameId, setup);
+  else if (globalChanged) publishSubtitles();
 }
 
 // Font families each game's last run asked for that nothing installed

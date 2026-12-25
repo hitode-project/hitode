@@ -24,6 +24,11 @@ import type { Game } from "./types";
 // State shared by the desktop and phone settings screens.
 
 export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
+  // Consent to send titles is specific to one service.
+  if (key === "metadataSource" && value !== prefs.metadataSource) {
+    prefs.fetchVndb = false;
+    prefs.vndbAsked = false;
+  }
   prefs[key] = value;
   // Changing the switch answers the first-lookup question too.
   if (key === "fetchVndb") prefs.vndbAsked = true;

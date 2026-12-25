@@ -3,6 +3,12 @@
  * use the stroke width given by <Icon>; entries starting with "fill:" are filled.
  */
 export const icons = {
+  translate: '<path d="M1.5 3h8M5.5 1.5V3m2.5 0c-.8 4-3.2 6.6-6.4 8M3.5 5.5c.5 1.5 1.8 3 3.5 4M8 14l3-8 3.3 8M9 11.5h4.2"/>',
+  captions: '<rect x="1.5" y="3" width="13" height="10" rx="2"/><path d="M4 7h2m2 0h4m-8 3h4m2 0h2"/>',
+  lock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0v2m-3 3v1"/>',
+  unlock: '<rect x="3" y="7" width="10" height="7" rx="1.6"/><path d="M5 7V5a3 3 0 1 1 6 0M8 10v1"/>',
+  refresh: '<path d="M13.5 6a5.7 5.7 0 1 0 0 4M13.5 2.5V6H10"/>',
+  resize: '<path d="M3 13 13 3M9 13l4-4"/>',
   camera: '<path d="M2 5.2h2.7l1.2-1.7h4.2l1.2 1.7H14v7.3H2z"/><circle cx="8" cy="8.8" r="2.3"/>',
   image: '<rect x="2" y="2.8" width="12" height="10.4" rx="1.6"/><circle cx="5.6" cy="6.2" r="1.1"/><path d="M2.6 11.4l3.3-3.2 2.4 2.3 1.7-1.7 3.4 3"/>',
   radial: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="1.6"/><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14"/>',
@@ -28,6 +34,7 @@ export const icons = {
   pause: 'fill:<rect x="4" y="3" width="2.6" height="10" rx=".8"/><rect x="9.4" y="3" width="2.6" height="10" rx=".8"/>',
   more: 'fill:<circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/>',
   unlink: '<path d="M6.5 9.5l-2 2a2.1 2.1 0 0 1-3-3l2-2M9.5 6.5l2-2a2.1 2.1 0 0 1 3 3l-2 2M2.5 2.5l11 11"/>',
+  copy: '<rect x="5.5" y="5.5" width="8" height="9" rx="1.5"/><path d="M3.5 10.5H3a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1V3"/>',
   eye: '<path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>',
   "eye-off": '<path d="M6.3 3.7A6.8 6.8 0 0 1 8 3.5c4.1 0 6.5 4.5 6.5 4.5a11 11 0 0 1-1.8 2.3M4.2 4.9A11.3 11.3 0 0 0 1.5 8s2.4 4.5 6.5 4.5a6.6 6.6 0 0 0 3.1-.8M6.6 6.6a2 2 0 0 0 2.8 2.8M2 2l12 12"/>',
   file: '<path d="M4 1.8h5L12.5 5.3v8.4a.8.8 0 0 1-.8.8H4.3a.8.8 0 0 1-.8-.8V2.6a.8.8 0 0 1 .5-.8z"/><path d="M9 1.8v3.5h3.5"/>',

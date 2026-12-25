@@ -7,6 +7,7 @@ import {
   dpadVkMap,
   itemCenter,
   KEY_CATALOG,
+  SUBTITLE_BINDINGS,
   defaultPenShortcuts,
   defaultRadialSlots,
   normalizeStoredKeyLayouts,
@@ -179,6 +180,17 @@ test("Pencil shortcuts default to a right click and the radial, and keep an empt
   const radial = { binding: { kind: "sys", sys: "radial", label: "快捷轮盘" }, latch: false };
   assert.deepEqual(normalizeStoredKeyLayouts({ pen: { tap: radial } }).pen.tap, radial);
   assert.equal(normalizeStoredKeyLayouts({ radial: [radial] }).radial[0], null);
+});
+
+// spec: HOST-OVL-11
+test("subtitle shortcuts round-trip through the quick wheel and on-screen keys", () => {
+  const radial = SUBTITLE_BINDINGS.map(binding => ({ binding, latch: true }));
+  const items = SUBTITLE_BINDINGS.map((binding, i) => ({
+    id: String(i), type: "key", rx: 0.5, ry: 0.5, scale: 1, latch: false, binding,
+  }));
+  const stored = normalizeStoredKeyLayouts({ radial, profiles: [{ id: "p", name: "P", items }] });
+  assert.deepEqual(stored.profiles.find(p => p.id === "p")?.items.map(item => item.type === "key" && item.binding), SUBTITLE_BINDINGS);
+  assert.deepEqual(stored.radial.slice(0, radial.length), SUBTITLE_BINDINGS.map(binding => ({ binding, latch: false })));
 });
 
 test("the radial and pen shortcuts can take a screenshot, on-screen keys cannot", () => {

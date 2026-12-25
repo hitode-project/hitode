@@ -247,7 +247,7 @@ fn state(home: &Home, copy: &str, game: &str) -> Reply<State> {
 }
 
 fn save_state(home: &Home, copy: &str, game: &str, state: &State) -> Reply<()> {
-    crate::sync_cloud::write_private_json(&state_path(home, copy, game), state).map_err(text)
+    crate::credentials::write_private_json(&state_path(home, copy, game), state).map_err(text)
 }
 
 /// One game's folder on the server, whose folders are listed once each.

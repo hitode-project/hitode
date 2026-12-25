@@ -37,8 +37,9 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 - Text encoding is detected per game (Japanese / Simplified Chinese), with Traditional Chinese (Big5) selectable. Supports bundled video playback, registry import, and disc images (up to four mounted ISO, UDF, BIN/CUE, CCD, MDS/MDF or NRG images, with disc install and in-game swapping).
 
 **Player**
-- Library with folder scanning, disc installation, [VNDB](https://vndb.org/) metadata and covers, and play statistics.
+- Library with folder scanning, disc installation, metadata and covers from [VNDB](https://vndb.org/), [NextMoe](https://developer.nextmoe.dev/docs) or [Bangumi](https://bgm.tv/), and play statistics.
 - Automatic save and registry tracking, multiple save sets and backups, and end-to-end encrypted sync over LAN or cloud (S3 / WebDAV).
+- Live subtitles read dialogue from the running game with adapted LunaHook engine readers, H-Codes or GDI text. Optional translation uses your own OpenAI, Gemini, Claude or compatible service, with glossaries and character names per game.
 - Built-in GPU upscaling filters (Anime4K, CuNNy, ArtCNN, k7_modernAnime), gamepad mapping, and mobile touch gestures with custom on-screen keys.
 
 <p>
@@ -178,6 +179,7 @@ Hitode is released under the [GNU General Public License, version 3 or any later
 
 Third-party parts keep their own licenses:
 
+- [LunaHook32.dll](docs/building.md#text-reader-dll) is Hitode's adaptation of LunaHook from [LunaTranslator](https://github.com/HIllya51/LunaTranslator) by HIllya51 and contributors under [GPLv3](https://github.com/HIllya51/LunaTranslator/blob/1cafa7beee2548a8ad82ff26151bab092378fc88/LICENSE). Builds with the reader include its license and attribution under `share/hitode/licenses/LunaHook/`.
 - `crates/adv-cpu-core/softfloat`: Berkeley SoftFloat 3e, BSD-3-Clause.
 - `vendor/cpal` (Apache-2.0), `vendor/naga` (Apache-2.0 OR MIT) and `vendor/symphonia-codec-adpcm` (MPL-2.0): patched upstream code.
 - `vendor/libtheora`: the decoder of Xiph libtheora 1.2.0, BSD-3-Clause, with local changes; see its `NOTICE`.

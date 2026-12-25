@@ -26,7 +26,7 @@ use std::rc::Rc;
 
 /// Spans one hit may hold.
 pub const SPANS: usize = 2;
-/// Bytes one span may hold.
+/// Inline storage per span. Only explicitly bounded string reads can spill.
 pub const SPAN_BYTES: usize = 256;
 
 /// When a probe reads guest state.
@@ -34,6 +34,11 @@ pub const SPAN_BYTES: usize = 256;
 pub enum Timing {
     /// Before the instruction runs.
     Inputs,
+    /// Inputs at a function entry, including an intact host redirect.
+    Entry,
+    /// Give the execution owner a guest callback boundary before the
+    /// instruction. Its input hit still publishes only at commit.
+    Callback,
     /// After it commits.
     Outputs,
 }
@@ -42,20 +47,46 @@ pub enum Timing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Length {
     Bytes(u16),
+    /// Two little-endian DWORDs at the address and address + displacement.
+    /// Only the two words are read, packed in that order.
+    WordPair {
+        displacement: u32,
+    },
     /// A register's value times `unit` bytes, such as a character count.
     Register {
         reg: Reg,
         unit: u8,
     },
+    /// Signed element count at ESP + displacement. A count of -1
+    /// requests a terminated string. The limit is in bytes.
+    Counted {
+        displacement: u32,
+        unit: u8,
+        limit: u16,
+    },
     /// Up to and excluding the first zero unit of `unit` bytes.
     Terminated {
         unit: u8,
+        limit: u16,
     },
+}
+
+impl Length {
+    /// A zero-terminated read bounded by the inline storage.
+    pub fn terminated(unit: u8) -> Self {
+        Self::Terminated {
+            unit,
+            limit: SPAN_BYTES as u16,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Span {
     pub address: Address,
+    /// Follow up to two guest pointers, adding each displacement after
+    /// reading the pointer. All reads use the same snapshot as the span.
+    pub follow: [Option<u32>; 2],
     /// The span reads at the instruction's memory operand, resolved before
     /// the instruction runs whatever the probe's timing. Installing decodes
     /// `address` from the instruction.
@@ -69,6 +100,8 @@ pub enum Begin {
     /// Before the instruction runs, to read its inputs or resolve its
     /// memory operand.
     Before,
+    /// Return to the execution owner before reading inputs.
+    Owner,
     /// At its commit, together with the end.
     AtCommit,
 }
@@ -88,7 +121,9 @@ impl Probe {
     /// Where an engine that sees the instruction commit begins attempts.
     pub fn begin(&self) -> Begin {
         let operand = self.spans.iter().flatten().any(|span| span.operand);
-        if self.timing == Timing::Inputs || operand {
+        if matches!(self.timing, Timing::Callback | Timing::Entry) {
+            Begin::Owner
+        } else if self.timing == Timing::Inputs || operand {
             Begin::Before
         } else {
             Begin::AtCommit
@@ -104,8 +139,7 @@ pub enum End {
     Complete,
     /// It stops before the terminator its recipe looks for.
     Terminated,
-    /// The recipe asked for more than [`SPAN_BYTES`], or no terminator came
-    /// within them.
+    /// The requested length exceeded the bound, or no terminator fit.
     Truncated,
     /// The next byte is not readable guest memory.
     Unreadable,
@@ -129,6 +163,7 @@ pub struct Hit {
     pub regs: [u32; 8],
     pub spans: [Option<Captured>; SPANS],
     bytes: [[u8; SPAN_BYTES]; SPANS],
+    spill: [Option<Vec<u8>>; SPANS],
 }
 
 impl Hit {
@@ -139,13 +174,14 @@ impl Hit {
             regs: [0; 8],
             spans: [None; SPANS],
             bytes: [[0; SPAN_BYTES]; SPANS],
+            spill: Default::default(),
         }
     }
 
     /// The bytes of captured span `span`.
     pub fn bytes(&self, span: usize) -> &[u8] {
         let len = self.spans[span].map_or(0, |captured| usize::from(captured.len));
-        &self.bytes[span][..len]
+        &self.spill[span].as_deref().unwrap_or(&self.bytes[span])[..len]
     }
 
     /// Read `probe`'s registers and spans from `state`, its memory operand
@@ -165,7 +201,14 @@ impl Hit {
                     Some(address) if span.operand => address,
                     _ => span.address.resolve_regs(&state.regs, state.fs_base),
                 };
-                let captured = read(span, address, state, memory, &mut self.bytes[index]);
+                let captured = read(
+                    span,
+                    address,
+                    state,
+                    memory,
+                    &mut self.bytes[index],
+                    &mut self.spill[index],
+                );
                 counts.bytes += u64::from(captured.len);
                 match captured.end {
                     End::Truncated => counts.truncated += 1,
@@ -178,41 +221,120 @@ impl Hit {
     }
 }
 
+fn unready(stop: crate::memory::Unready) -> End {
+    match stop {
+        crate::memory::Unready::Unreadable => End::Unreadable,
+        crate::memory::Unready::NotRead => End::NotReady,
+    }
+}
+
 fn read(
     span: Span,
-    address: u32,
+    mut address: u32,
     state: &CpuState,
     memory: &Memory,
     out: &mut [u8; SPAN_BYTES],
+    spill: &mut Option<Vec<u8>>,
 ) -> Captured {
+    for displacement in span.follow.into_iter().flatten() {
+        let mut word = [0; 4];
+        if let (_, Some(stop)) = memory.peek(address, &mut word) {
+            return Captured {
+                address,
+                len: 0,
+                end: unready(stop),
+            };
+        }
+        address = u32::from_le_bytes(word).wrapping_add(displacement);
+    }
     let (want, unit) = match span.length {
+        Length::WordPair { displacement } => {
+            for (offset, at) in [(0, address), (4, address.wrapping_add(displacement))] {
+                if let (copied, Some(stop)) = memory.peek(at, &mut out[offset..offset + 4]) {
+                    return Captured {
+                        address,
+                        len: (offset + copied) as u16,
+                        end: unready(stop),
+                    };
+                }
+            }
+            return Captured {
+                address,
+                len: 8,
+                end: End::Complete,
+            };
+        }
         Length::Bytes(len) => (usize::from(len), 0),
         Length::Register { reg, unit } => {
             let len = u64::from(reg.read(&state.regs)) * u64::from(unit);
             (usize::try_from(len).unwrap_or(usize::MAX), 0)
         }
-        Length::Terminated { unit } => (usize::MAX, usize::from(unit.max(1))),
-    };
-    let (len, stop) = memory.peek(address, &mut out[..want.min(SPAN_BYTES)]);
-    let mut end = match stop {
-        Some(crate::memory::Unready::Unreadable) => End::Unreadable,
-        Some(crate::memory::Unready::NotRead) => End::NotReady,
-        None if want > SPAN_BYTES => End::Truncated,
-        None => End::Complete,
-    };
-    let mut len = len;
-    if unit != 0 {
-        let whole = len - len % unit;
-        if let Some(at) = out[..whole]
-            .chunks_exact(unit)
-            .position(|chunk| chunk.iter().all(|&byte| byte == 0))
-        {
-            len = at * unit;
-            end = End::Terminated;
-        } else {
-            len = whole;
+        Length::Counted {
+            displacement,
+            unit,
+            limit,
+        } => {
+            let mut word = [0; 4];
+            if let (_, Some(stop)) =
+                memory.peek(state.regs[4].wrapping_add(displacement), &mut word)
+            {
+                return Captured {
+                    address,
+                    len: 0,
+                    end: unready(stop),
+                };
+            }
+            let count = i32::from_le_bytes(word);
+            if count == -1 {
+                (usize::from(limit), usize::from(unit))
+            } else {
+                let bytes = (count.max(0) as usize).saturating_mul(usize::from(unit));
+                (bytes.min(usize::from(limit)), 0)
+            }
         }
-    }
+        Length::Terminated { unit, limit } => (usize::from(limit), usize::from(unit)),
+    };
+    let mut len = 0;
+    let end = loop {
+        let Some(at) = address.checked_add(len as u32) else {
+            break End::Unreadable;
+        };
+        let chunk = (want - len).min(SPAN_BYTES);
+        let dst = if len == 0 {
+            &mut out[..chunk]
+        } else {
+            let bytes = spill.get_or_insert_with(|| out.to_vec());
+            bytes.resize(len + chunk, 0);
+            &mut bytes[len..]
+        };
+        let (copied, stop) = memory.peek(at, dst);
+        if unit != 0
+            && let Some(i) = dst[..copied]
+                .chunks_exact(unit)
+                .position(|word| word.iter().all(|byte| *byte == 0))
+        {
+            len += i * unit;
+            break End::Terminated;
+        }
+        len += if unit == 0 {
+            copied
+        } else {
+            copied - copied % unit
+        };
+        if let Some(stop) = stop {
+            break unready(stop);
+        }
+        if unit == 0 && (len == want || !matches!(span.length, Length::Counted { .. })) {
+            break if len == want {
+                End::Complete
+            } else {
+                End::Truncated
+            };
+        }
+        if len + unit > want {
+            break End::Truncated;
+        }
+    };
     Captured {
         address,
         len: len as u16,
@@ -221,9 +343,9 @@ fn read(
 }
 
 /// What the execution owner reports to its sink.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub enum Report<'a> {
-    Hit(&'a Hit),
+    Hit(&'a Hit, Option<Vec<u8>>),
     /// The probe's bytes are no longer at its address; it records nothing
     /// more until it is installed again.
     Stale(u32),
@@ -231,6 +353,11 @@ pub enum Report<'a> {
 
 /// What takes a run's reports.
 pub trait Publish {
+    /// Transfer a returned reader result to this attempt, even if it faults.
+    fn take_payload(&self, _thread: u32, _id: u32) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Take one report from guest thread `thread`; false when it could not
     /// keep it.
     fn publish(&self, thread: u32, report: Report<'_>) -> bool;
@@ -285,6 +412,7 @@ pub struct Pending {
     /// Where the memory operand was before the instruction ran.
     operand: Option<u32>,
     hit: Hit,
+    payload: Option<Vec<u8>>,
 }
 
 /// How an attempt at a probed instruction ended.
@@ -368,9 +496,12 @@ fn refusal(probe: &mut Probe) -> Option<String> {
     }
     probe.spans.iter().flatten().find_map(|span| {
         let unit = match span.length {
+            Length::WordPair { .. } => 1,
             Length::Bytes(len) if usize::from(len) <= SPAN_BYTES => 1,
             Length::Bytes(len) => return Some(format!("a span asks for {len} bytes")),
-            Length::Register { unit, .. } | Length::Terminated { unit } => unit,
+            Length::Register { unit, .. }
+            | Length::Terminated { unit, .. }
+            | Length::Counted { unit, .. } => unit,
         };
         (!matches!(unit, 1 | 2 | 4)).then(|| format!("a span uses {unit}-byte units"))
     })
@@ -463,7 +594,11 @@ impl Probes {
         let operand = probe.spans.iter().flatten().find(|span| span.operand);
         let operand = operand.map(|span| span.address.resolve_regs(&state.regs, state.fs_base));
         let mut hit = Hit::new(probe);
-        if probe.timing == Timing::Inputs {
+        let payload = sink.and_then(|s| s.to.take_payload(s.thread, probe.id));
+        if payload.is_some() {
+            // A callback can change its own recipe before returning here.
+            hit.regs = state.regs;
+        } else if probe.timing != Timing::Outputs {
             hit.capture(probe, operand, state, memory, &mut self.counts);
         }
         self.current = Some(Pending {
@@ -471,6 +606,7 @@ impl Probes {
             generation: self.generation,
             operand,
             hit,
+            payload,
         });
         true
     }
@@ -499,7 +635,8 @@ impl Probes {
                         .hit
                         .capture(probe, operand, state, memory, &mut self.counts);
                 }
-                if sink.is_some_and(|sink| sink.publish(Report::Hit(&pending.hit))) {
+                if sink.is_some_and(|sink| sink.publish(Report::Hit(&pending.hit, pending.payload)))
+                {
                     self.counts.published += 1;
                 } else {
                     self.counts.lost += 1;
@@ -531,7 +668,7 @@ impl Probes {
     }
 }
 
-fn instruction_len(bytes: &[u8], pc: u32) -> Option<usize> {
+pub fn instruction_len(bytes: &[u8], pc: u32) -> Option<usize> {
     use iced_x86::{Decoder, DecoderOptions};
     let instruction = Decoder::with_ip(32, bytes, u64::from(pc), DecoderOptions::NONE).decode();
     (!instruction.is_invalid()).then(|| instruction.len())

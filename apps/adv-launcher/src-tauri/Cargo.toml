@@ -73,6 +73,10 @@ jni = "0.21.1"
 libc = "0.2"
 ndk-sys = "0.6"
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+core-foundation = "0.10"
+security-framework-sys = "2.17"
+
 [target.'cfg(target_os = "ios")'.dependencies]
 # Video needs the static iOS FFmpeg from `tools/macos/build.py --ios`; build.rs
 # bundles it into the staticlib that Xcode links.
@@ -83,7 +87,7 @@ objc2 = "0.6.4"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSDictionary", "NSNotification", "NSOperation", "NSString", "NSTimer", "block2"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes"] }
-objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "UIApplication", "UIFeedbackGenerator", "UIResponder", "UISelectionFeedbackGenerator", "UIView", "objc2-core-foundation"] }
+objc2-ui-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "UIAction", "UIApplication", "UIImage", "UIMenu", "UIMenuBuilder", "UIMenuElement", "UIMenuSystem", "UIFeedbackGenerator", "UIResponder", "UISelectionFeedbackGenerator", "UIView", "objc2-core-foundation"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 adv-shell = { path = "../../../crates/adv-shell", features = ["media"] }

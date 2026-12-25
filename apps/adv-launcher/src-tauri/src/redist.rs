@@ -72,7 +72,7 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
         .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
         .redirect(policy);
     #[cfg(target_os = "android")]
-    let builder = builder.tls_certs_only(crate::vndb::system_certificates()?);
+    let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
     builder.build().map_err(|e| e.to_string())
 }
 

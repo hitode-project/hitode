@@ -1,4 +1,9 @@
-//! VNDB Kana lookup keeps downloaded metadata separate from the library display title.
+//! Normalize catalog records at association time. The library keeps its
+//! original wire field so existing games, records and covers stay readable.
+mod bangumi;
+mod nextmoe;
+mod vndb;
+
 use crate::library::{Library, LibraryGame, present_game};
 use base64::Engine;
 use reqwest::blocking::Client;
@@ -11,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::Manager;
+use vndb::identifier;
 
 mod medium;
 
@@ -90,7 +96,7 @@ impl Image {
     ) -> Result<T, String> {
         let mut attempt = |source: &str, tier| {
             let url = reqwest::Url::parse(source).map_err(|e| e.to_string())?;
-            if url.scheme() != "https" || url.host_str() != Some("t.vndb.org") {
+            if url.scheme() != "https" || !cover_host(url.host_str()) {
                 return Err("Unexpected VNDB image host".into());
             }
             fetch(url, tier)
@@ -107,8 +113,10 @@ impl Image {
 }
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize)]
-pub struct Novel {
+pub struct Work {
     pub id: String,
+    #[serde(rename = "vndbId", default, skip_serializing_if = "Option::is_none")]
+    pub vndb_id: Option<String>,
     pub title: String,
     pub alttitle: Option<String>,
     pub aliases: Vec<String>,
@@ -119,61 +127,163 @@ pub struct Novel {
     #[serde(default)]
     pub cover: Option<String>,
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 pub struct Results {
-    pub results: Vec<Novel>,
+    pub results: Vec<Work>,
     pub more: bool,
 }
 
-fn identifier(value: &str) -> Result<Option<String>, String> {
-    let value = value.trim();
-    let valid = |s: &str| {
-        s.strip_prefix('v').is_some_and(|n| {
-            !n.is_empty() && !n.starts_with('0') && n.bytes().all(|b| b.is_ascii_digit())
-        })
-    };
-    if valid(value) {
-        return Ok(Some(value.into()));
-    }
-    if value.contains("://") || value.starts_with("vndb.org/") || value.starts_with("www.vndb.org/")
-    {
-        let input = if value.contains("://") {
-            value.to_owned()
-        } else {
-            format!("https://{value}")
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    Vndb,
+    NextMoe,
+    Bangumi,
+}
+
+#[derive(Serialize)]
+pub struct Character {
+    original: String,
+    translated: String,
+    gender: Option<&'static str>,
+}
+
+/// The names a catalog supplied, and how many characters it failed to return.
+#[derive(Serialize)]
+pub struct Roster {
+    names: Vec<Character>,
+    missed: usize,
+}
+
+impl Character {
+    fn pair(original: &str, translated: &str, gender: Option<&str>) -> Option<Self> {
+        // A catalog value can only contribute a single editable name pair.
+        let name = |s: &str| {
+            s.chars().count() <= 100 && !s.contains(['=', '＝']) && !s.chars().any(char::is_control)
         };
-        let url = reqwest::Url::parse(&input).map_err(|_| "Invalid VNDB link")?;
-        let id = url.path().trim_matches('/');
-        if matches!(url.scheme(), "https" | "http")
-            && matches!(url.host_str(), Some("vndb.org" | "www.vndb.org"))
-            && valid(id)
-        {
-            return Ok(Some(id.into()));
-        }
-        return Err("Use a VNDB visual novel link such as https://vndb.org/v17".into());
+        (name(original) && name(translated)).then(|| Self {
+            original: original.to_owned(),
+            translated: translated.to_owned(),
+            gender: match gender {
+                Some("male" | "m" | "男") => Some("m"),
+                Some("female" | "f" | "女") => Some("f"),
+                _ => None,
+            },
+        })
     }
-    Ok(None)
+}
+
+fn decimal(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn work_id(id: &str) -> Result<(Source, &str), String> {
+    match id.split_once(':') {
+        Some(("nextmoe", n)) if decimal(n) => Ok((Source::NextMoe, n)),
+        Some(("bangumi", n)) if decimal(n) => Ok((Source::Bangumi, n)),
+        None if vndb::valid_id(id) => Ok((Source::Vndb, id)),
+        _ => Err("Invalid work identifier".into()),
+    }
+}
+
+// Only saves and their sync identify works, and Windows builds have neither.
+#[cfg(any(not(windows), test))]
+impl Work {
+    pub fn identity(&self) -> &str {
+        self.vndb_id
+            .as_deref()
+            .filter(|s| vndb::valid_id(s))
+            .unwrap_or(&self.id)
+    }
+
+    pub fn vndb_key(&self) -> Option<String> {
+        let id = self.identity();
+        vndb::valid_id(id).then(|| format!("vndb:{id}"))
+    }
+}
+
+impl Results {
+    fn single(work: Work) -> Self {
+        Self {
+            results: vec![work],
+            more: false,
+        }
+    }
+}
+
+fn cover_host(host: Option<&str>) -> bool {
+    matches!(
+        host,
+        Some("t.vndb.org" | "lain.bgm.tv" | "image.kungal.iloveren.link")
+    )
+}
+
+fn cover(url: &str, adult: bool) -> Option<Image> {
+    let url = reqwest::Url::parse(url).ok()?;
+    (url.scheme() == "https" && cover_host(url.host_str())).then(|| Image {
+        url: None,
+        thumbnail: url.to_string(),
+        sexual: if adult { 1.0 } else { 0.0 },
+    })
+}
+
+fn string(v: &serde_json::Value) -> Option<&str> {
+    v.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn request<T: serde::de::DeserializeOwned>(
+    builder: reqwest::blocking::RequestBuilder,
+    source: &str,
+) -> Result<T, String> {
+    find(builder, source)?.ok_or_else(|| format!("{source} has no such record"))
+}
+
+/// Like `request`, with `None` for a record the source doesn't have or show.
+fn find<T: serde::de::DeserializeOwned>(
+    builder: reqwest::blocking::RequestBuilder,
+    source: &str,
+) -> Result<Option<T>, String> {
+    let unavailable = |e: String| format!("{source} unavailable: {e}");
+    let response = builder
+        .send()
+        .map_err(|e| format!("{source} unreachable: {}", e.without_url()))?;
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if response.status().as_u16() == 429 {
+        return Err(format!("{source} rate limit reached. Try again later."));
+    }
+    let response = response
+        .error_for_status()
+        .map_err(|e| unavailable(e.without_url().to_string()))?;
+    let mut bytes = Vec::new();
+    response
+        .take(4 * 1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{source} unreachable: {e}"))?;
+    if bytes.len() > 4 * 1024 * 1024 {
+        return Err(unavailable("the response is too large".into()));
+    }
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| unavailable(e.to_string()))
 }
 // The blocking client owns the connection pool and Android certificate
 // store. Only initialization is serialized. No lock is held for a request.
-fn vndb_client() -> Result<Client, String> {
+pub(crate) fn client() -> Result<Client, String> {
     static SHARED: Mutex<Option<Client>> = Mutex::new(None);
     let mut shared = SHARED.lock().unwrap();
     if let Some(client) = shared.as_ref() {
         return Ok(client.clone());
     }
-    let client = build_client(Some(Duration::from_secs(5)))?;
+    let client = build_client()?;
     *shared = Some(client.clone());
     Ok(client)
 }
 
-pub(crate) fn client() -> Result<Client, String> {
-    build_client(None)
-}
-
-fn build_client(connect_timeout: Option<Duration>) -> Result<Client, String> {
+fn build_client() -> Result<Client, String> {
     let builder = Client::builder()
-        .connect_timeout(connect_timeout)
+        .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(25))
         .user_agent(concat!("Hitode/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none());
@@ -215,10 +325,15 @@ pub(crate) fn system_certificates() -> Result<Vec<reqwest::Certificate>, String>
     }
     Err("No system certificates are available".into())
 }
-fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results, String> {
+fn lookup(source: Source, query: &str, page: u32, purpose: Lookup) -> Result<Results, String> {
     let query = query.trim();
     if query.is_empty() || query.chars().count() > 200 || page == 0 {
-        return Err("Enter a name, VNDB ID or visual novel link (up to 200 characters)".into());
+        return Err("Enter a title or work identifier (up to 200 characters)".into());
+    }
+    match source {
+        Source::NextMoe => return nextmoe::lookup(query, page),
+        Source::Bangumi => return bangumi::lookup(query, page),
+        Source::Vndb => {}
     }
     let id = identifier(query)?;
     let body = json!({"filters": if let Some(id) = &id { json!(["id", "=", id]) } else { json!(["search", "=", query]) },
@@ -237,30 +352,18 @@ fn kana<T: serde::de::DeserializeOwned>(
         }
         *next = Some(Instant::now() + Duration::from_millis(1600));
     }
-    let response = vndb_client()?
-        .post(format!("https://api.vndb.org/kana/{endpoint}"))
-        .timeout(Duration::from_secs(12))
-        .json(body)
-        .send()
-        .map_err(|e| e.to_string())?;
-    if response.status().as_u16() == 429 {
-        return Err("VNDB rate limit reached. Try again later.".into());
-    }
-    let response = response.error_for_status().map_err(|e| e.to_string())?;
-    let mut bytes = Vec::new();
-    response
-        .take(4 * 1024 * 1024 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
-    if bytes.len() > 4 * 1024 * 1024 {
-        return Err("VNDB response is too large".into());
-    }
-    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    request(
+        client()?
+            .post(format!("https://api.vndb.org/kana/{endpoint}"))
+            .timeout(Duration::from_secs(12))
+            .json(body),
+        "VNDB",
+    )
 }
 // Acquire the library only after network I/O, then keep it locked until the
 // new file has a reference so that concurrent storage cleanup cannot prune it.
 fn cache_cover<T>(
-    novel: &mut Novel,
+    novel: &mut Work,
     data_dir: &Path,
     quality: CoverQuality,
     lock: impl Fn() -> T,
@@ -268,7 +371,7 @@ fn cache_cover<T>(
     let Some(image) = &novel.image else {
         return Ok(lock());
     };
-    let client = vndb_client()?;
+    let client = client()?;
     let (guard, name) = image.cache(quality, |url, tier| {
         let (mime, bytes) = download_cover(&client, url, tier)?;
         let guard = lock();
@@ -278,6 +381,10 @@ fn cache_cover<T>(
     })?;
     novel.cover = Some(name);
     Ok(guard)
+}
+
+fn download_failed(error: impl std::fmt::Display) -> String {
+    format!("Cover download failed: {error}")
 }
 
 fn download_cover(
@@ -290,7 +397,7 @@ fn download_cover(
         .timeout(tier.timeout())
         .send()
         .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?;
+        .map_err(download_failed)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(format!(
             "Unexpected VNDB cover status: {}",
@@ -336,12 +443,12 @@ fn cover_body(
         .by_ref()
         .take(16384)
         .read_to_end(&mut bytes)
-        .map_err(|e| e.to_string())?;
+        .map_err(download_failed)?;
     let size = imagesize::blob_size(&bytes).ok();
     if let Some(size) = size {
         tier.check_dimensions(size)?;
     }
-    reader.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    reader.read_to_end(&mut bytes).map_err(download_failed)?;
     crate::covers::validate(mime, &bytes)?;
     if bytes.len() > limit {
         return Err("VNDB cover is too large".into());
@@ -458,7 +565,8 @@ fn source(
     thumbnail: &str,
     quality: CoverQuality,
 ) -> Result<String, String> {
-    if identifier(vn)?.as_deref() != Some(vn) {
+    let (catalog, key) = work_id(vn)?;
+    if release.is_some() && !matches!(catalog, Source::Vndb) {
         return Err("Select a VNDB entry".into());
     }
     let image = if let Some(id) = release {
@@ -468,15 +576,15 @@ fn source(
             .find(|c| c.release == id && c.image.thumbnail == thumbnail)
             .map(|c| c.image)
     } else {
-        lookup(vn, 1, quality.lookup())?
+        lookup(catalog, key, 1, quality.lookup())?
             .results
             .into_iter()
-            .next()
+            .find(|work| work.id == vn)
             .and_then(|vn| vn.image)
             .filter(|image| image.thumbnail == thumbnail)
     }
     .ok_or("Cover changed. Reload the selection.")?;
-    let client = vndb_client()?;
+    let client = client()?;
     let (mime, bytes) = image.cache(quality, |url, tier| download_cover(&client, url, tier))?;
     Ok(format!(
         "data:{mime};base64,{}",
@@ -591,16 +699,14 @@ pub async fn vndb_refresh_cover(
     replace: bool,
     quality: Option<CoverQuality>,
 ) -> Result<LibraryGame, String> {
-    if identifier(&vn)?.as_deref() != Some(&vn) {
-        return Err("Select a VNDB entry".into());
-    }
     cover_job(quality, move |quality| {
         let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        let mut novel = lookup(&vn, 1, quality.lookup())?
+        let (source, key) = work_id(&vn)?;
+        let mut novel = lookup(source, key, 1, quality.lookup())?
             .results
             .into_iter()
-            .next()
-            .ok_or("VNDB entry not found")?;
+            .find(|work| work.id == vn)
+            .ok_or("Work not found")?;
         let state = app.state::<Mutex<Library>>();
         let mut library = cache_cover(&mut novel, &dir, quality, || state.lock().unwrap())?;
         library
@@ -612,8 +718,8 @@ pub async fn vndb_refresh_cover(
 }
 
 #[tauri::command]
-pub async fn vndb_search(query: String, page: u32) -> Result<Results, String> {
-    tauri::async_runtime::spawn_blocking(move || lookup(&query, page, Lookup::Preview))
+pub async fn metadata_search(source: Source, query: String, page: u32) -> Result<Results, String> {
+    tauri::async_runtime::spawn_blocking(move || lookup(source, &query, page, Lookup::Preview))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -624,10 +730,10 @@ pub struct CustomCover {
 }
 
 #[tauri::command]
-pub async fn vndb_apply(
+pub async fn metadata_apply(
     app: tauri::AppHandle,
     id: String,
-    vn: String,
+    work: String,
     title: String,
     custom: Option<CustomCover>,
     use_default: bool,
@@ -637,16 +743,14 @@ pub async fn vndb_apply(
     if title.is_empty() {
         return Err("Display name cannot be empty".into());
     }
-    if identifier(&vn)?.is_none() {
-        return Err("Select a VNDB entry".into());
-    }
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     cover_job(quality, move |quality| {
-        let mut novel = lookup(&vn, 1, quality.lookup())?
+        let (source, key) = work_id(&work)?;
+        let mut novel = lookup(source, key, 1, quality.lookup())?
             .results
             .into_iter()
-            .next()
-            .ok_or("VNDB entry not found")?;
+            .find(|record| record.id == work)
+            .ok_or("Work not found")?;
         let state = app.state::<Mutex<Library>>();
         if let Some(custom) = custom {
             let (mime, bytes) = decode_cover(&custom.data)?;
@@ -681,7 +785,24 @@ pub async fn vndb_apply(
     .await
 }
 #[tauri::command]
-pub fn vndb_unlink(
+pub async fn metadata_characters(source: Source, work: String) -> Result<Roster, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (linked, key) = work_id(&work)?;
+        let names = match (source, linked) {
+            (Source::Bangumi, Source::Bangumi) => return bangumi::characters(key),
+            (Source::Vndb, Source::Vndb) => vndb::characters(key),
+            (Source::NextMoe, Source::NextMoe) => nextmoe::characters(key),
+            (Source::NextMoe, Source::Vndb) => nextmoe::characters_by_vndb(key),
+            _ => Err("Incompatible catalog identifier".into()),
+        }?;
+        Ok(Roster { names, missed: 0 })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn metadata_unlink(
     state: tauri::State<'_, Mutex<Library>>,
     id: String,
 ) -> Result<LibraryGame, String> {
@@ -879,7 +1000,7 @@ mod tests {
     #[ignore = "requests public VNDB metadata and a cover"]
     fn public_api_metadata_and_cover_round_trip() {
         let dir = std::env::temp_dir().join(format!("adv-vndb-cover-{}", std::process::id()));
-        let mut results = lookup("https://vndb.org/v17", 1, Lookup::Link).unwrap();
+        let mut results = lookup(Source::Vndb, "https://vndb.org/v17", 1, Lookup::Link).unwrap();
         assert!(!results.more);
         let novel = &mut results.results[0];
         assert_eq!(novel.id, "v17");
@@ -887,7 +1008,7 @@ mod tests {
         let name = novel.cover.as_ref().unwrap();
         assert!(crate::covers::valid_name(name));
         assert!(crate::covers::directory(&dir).join(name).is_file());
-        let by_name = lookup(&novel.title, 1, Lookup::Preview).unwrap();
+        let by_name = lookup(Source::Vndb, &novel.title, 1, Lookup::Preview).unwrap();
         assert!(by_name.results.iter().any(|vn| vn.id == "v17"));
         let _ = std::fs::remove_dir_all(dir);
     }

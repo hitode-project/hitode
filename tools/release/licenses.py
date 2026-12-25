@@ -74,6 +74,11 @@ sources.append({'name': 'openal-soft', 'versionInfo': '1.19.1', 'license': 'LGPL
                 'configuration': 'tools/wine/build-openal.sh',
                 'note': 'i386 openal32.dll and soft_oal.dll embedded in the Wine userland'})
 
+dist = Path(os.environ.get('ADV_WINE_DIST', WINE_SOURCE.parent / 'wine11-sse-strip'))
+reader = out / 'LunaHook'
+shutil.copytree(dist / 'share/hitode/licenses/LunaHook', reader)
+sources.append(json.loads((reader / 'NOTICE.json').read_text(encoding='utf-8')))
+
 seen = set()
 missing = []
 for target in ['aarch64-apple-darwin', 'aarch64-linux-android', 'aarch64-apple-ios']:
@@ -131,6 +136,9 @@ for name in ['svelte', '@tauri-apps/api']:
     '(FreeType License, see freetype/) for font rendering.\n'
     'The Wine userland also bundles OpenAL Soft 1.19.1 (LGPL-2.0-or-later, see openal-soft/),\n'
     'built as recorded in tools/wine/build-openal.sh.\n'
+    'LunaHook32.dll adapts LunaHook from LunaTranslator (GPLv3). See LunaHook/ for the\n'
+    'license, attribution, pinned upstream source URL, adapter sources and build script.\n'
+    'Build instructions are in docs/building.md in the Hitode source.\n'
     'The Android app also contains AndroidX and Kotlin standard libraries (Apache-2.0),\n'
     'fetched by Gradle as recorded in the source tree.\n')
 print(len(seen), 'crates; declared-only:', missing)

@@ -20,6 +20,7 @@
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import UpdateSettings from "../components/UpdateSettings.svelte";
+  import { metadataSources, sourceInfo } from "../lib/metadata.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
@@ -32,6 +33,8 @@
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
   const touch = $derived(phone || device.touch);
+  const catalog = $derived(sourceInfo(prefs.metadataSource));
+  const autoSearch = $derived(t("导入时自动搜索 {0}", catalog.label));
 </script>
 
 {#snippet playback()}
@@ -42,6 +45,9 @@
     {/if}
     <GamepadSettingRow />
     <RadialSettingRow />
+    <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
+      {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+    </button>
     {#if device.gameView || preview}
       <div class="row">
         <span class="t">{t("缩放")}</span>
@@ -110,13 +116,18 @@
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
-        {t("封面刮削")}<span class="style-name">VNDB</span><Icon name="chevron-right" />
+        {t("封面刮削")}<span class="style-name">{catalog.label}</span><Icon name="chevron-right" />
       </button>
-      <div class="row">
-        <span class="t">{t("导入时自动搜索 VNDB")}</span>
-        <SettingsSwitch {touch} label={t("导入时自动搜索 VNDB")} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
+      <div class="row catalog">
+        <span class="t">{t("资料来源")}</span>
+        <SettingsSeg label={t("资料来源")} variant={phone ? "phone" : "page"} value={prefs.metadataSource}
+          options={metadataSources} onpick={(v) => set("metadataSource", v)} />
       </div>
-      <p class="credit">{t("资料来源：VNDB；封面版权属于原权利人。")}</p>
+      <div class="row">
+        <span class="t">{autoSearch}</span>
+        <SettingsSwitch {touch} label={autoSearch} checked={prefs.fetchVndb} onchange={(v) => set("fetchVndb", v)} />
+      </div>
+      <p class="credit">{t("自动搜索仅向 {0} 发送游戏名。封面版权属于原权利人。", catalog.host)}</p>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
@@ -272,6 +283,9 @@
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }
   :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
+  .row.catalog { flex-wrap: wrap; gap: 8px; padding: 8px 0; box-sizing: border-box; }
+  .catalog .t { flex-basis: auto; }
+  .credit { margin: 6px 0 4px; font-size: 11px; line-height: 1.5; color: var(--fg3); }
   .row.open {
     border-bottom-color: transparent;
   }
@@ -352,10 +366,4 @@
     color: var(--fg3);
   }
 
-  .credit {
-    margin: 6px 0 4px;
-    font-size: 11px;
-    line-height: 1.5;
-    color: var(--fg3);
-  }
 </style>

@@ -30,7 +30,7 @@ pub struct LibraryGame {
     pub id: String,
     pub title: String,
     #[serde(default)]
-    pub vndb: Option<crate::vndb::Novel>,
+    pub vndb: Option<crate::metadata::Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
     pub folder: PathBuf,
@@ -86,7 +86,7 @@ pub struct PlayRecord {
     pub id: String,
     pub title: String,
     #[serde(default)]
-    pub vndb: Option<crate::vndb::Novel>,
+    pub vndb: Option<crate::metadata::Work>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_cover: Option<String>,
     pub exe: String,
@@ -150,7 +150,7 @@ pub(crate) fn present_record(mut record: PlayRecord) -> PlayRecord {
     record
 }
 
-fn normalize_vndb_cover(vndb: &mut Option<crate::vndb::Novel>) {
+fn normalize_vndb_cover(vndb: &mut Option<crate::metadata::Work>) {
     if let Some(vndb) = vndb
         && let Some(cover) = &mut vndb.cover
     {
@@ -167,7 +167,7 @@ fn normalize_game(game: &mut LibraryGame) {
         .filter(|name| crate::covers::valid_name(name));
 }
 
-fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::vndb::Novel>) -> bool {
+fn migrate_vndb_cover(dir: &Path, vndb: &mut Option<crate::metadata::Work>) -> bool {
     let Some(vndb) = vndb else {
         return false;
     };
@@ -426,7 +426,7 @@ impl Library {
     pub(crate) fn set_metadata(
         &mut self,
         id: &str,
-        novel: Option<crate::vndb::Novel>,
+        novel: Option<crate::metadata::Work>,
         title: Option<String>,
     ) -> io::Result<LibraryGame> {
         self.update_artwork(id, novel, title, None)
@@ -445,7 +445,7 @@ impl Library {
     pub(crate) fn refresh_cover(
         &mut self,
         id: &str,
-        novel: crate::vndb::Novel,
+        novel: crate::metadata::Work,
         replace: bool,
     ) -> io::Result<LibraryGame> {
         let game = &self.games[self.game(id)?];
@@ -466,7 +466,7 @@ impl Library {
     pub(crate) fn update_artwork(
         &mut self,
         id: &str,
-        mut novel: Option<crate::vndb::Novel>,
+        mut novel: Option<crate::metadata::Work>,
         title: Option<String>,
         custom: Option<(Option<String>, bool)>,
     ) -> io::Result<LibraryGame> {
@@ -1336,7 +1336,7 @@ mod tests {
         let file = crate::covers::store(&app, "custom", "image/png", b"custom").unwrap();
         lib.set_custom_cover(&game.id, Some(file.clone()), false)
             .unwrap();
-        let mut vn = crate::vndb::Novel {
+        let mut vn = crate::metadata::Work {
             id: "v17".into(),
             title: "Database".into(),
             cover: Some(crate::covers::store(&app, "v17", "image/png", b"default").unwrap()),
@@ -1368,10 +1368,10 @@ mod tests {
     fn metadata_round_trip_preserves_display_names_and_game_state() {
         let (dir, mut lib) = fixture("vndb");
         let game = lib.add(&dir, "game.exe", 932, "My title").unwrap();
-        let vn = crate::vndb::Novel {
+        let vn = crate::metadata::Work {
             id: "v17".into(),
             title: "Database title".into(),
-            image: Some(crate::vndb::Image {
+            image: Some(crate::metadata::Image {
                 sexual: 2.0,
                 ..Default::default()
             }),
@@ -1874,7 +1874,7 @@ mod tests {
 
         // Played game with VNDB cover archives into records on removal.
         let game = lib.add(&folder_a, "game.exe", 932, "Star Island").unwrap();
-        let vn = crate::vndb::Novel {
+        let vn = crate::metadata::Work {
             id: "v42".into(),
             title: "Star Island Original".into(),
             alttitle: Some("スターアイランド".into()),

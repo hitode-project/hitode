@@ -33,7 +33,7 @@ impl Publish for Log {
     fn publish(&self, thread: u32, report: Report<'_>) -> bool {
         assert_eq!(thread, 7);
         self.0.borrow_mut().push(match report {
-            Report::Hit(hit) => Event::Hit(Box::new(hit.clone())),
+            Report::Hit(hit, _) => Event::Hit(Box::new(hit.clone())),
             Report::Stale(id) => Event::Stale(id),
         });
         true
@@ -85,6 +85,7 @@ fn at(base: Option<Reg>, displacement: u32, length: Length) -> Option<Span> {
             word: false,
             fs: false,
         },
+        follow: [None; 2],
         operand: false,
         length,
     })
@@ -117,7 +118,7 @@ fn probed_instructions_record_each_commit_in_order_with_host_calls() {
     code.extend([0x8b, 0x06, 0xcd, 0x2e, 0x41, 0x4b, 0x75, 0xf8]);
     let end = CODE + code.len() as u32;
     let mut cpu = executor(&code);
-    let terminated = Length::Terminated { unit: 1 };
+    let terminated = Length::terminated(1);
     assert_eq!(
         cpu.set_probes(vec![
             probe(
@@ -287,7 +288,7 @@ fn translated_code_records_each_commit_without_the_interpreter() {
     ]);
     let end = CODE + code.len() as u32;
     let mut cpu = translating(&code);
-    let terminated = Length::Terminated { unit: 1 };
+    let terminated = Length::terminated(1);
     let probes = vec![
         probe(
             1,
@@ -461,7 +462,7 @@ struct Raise(Log, Arc<AtomicU32>, u32);
 #[cfg(native)]
 impl Publish for Raise {
     fn publish(&self, thread: u32, report: Report<'_>) -> bool {
-        if matches!(report, Report::Hit(hit) if hit.probe == self.2) {
+        if matches!(report, Report::Hit(hit, _) if hit.probe == self.2) {
             self.1.fetch_or(adv_sync::pending::WORK, Ordering::Release);
         }
         self.0.publish(thread, report)
