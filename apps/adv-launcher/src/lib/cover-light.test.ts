@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { coverBox, idealImmersiveRatio, immersiveArtUrl, shelfHeight } from "./cover-light.ts";
+import { coverBox, idealImmersiveRatio, immersiveArtUrl, isCompactLandscape, shelfHeight } from "./cover-light.ts";
 
 const screens = [
   [1920, 1080], [3440, 1440], [5120, 1440], // monitors and televisions
   [1470, 923], [1728, 1084], // MacBooks
-  [1180, 820], [1366, 1024], [1133, 744], // iPads
+  [1024, 768], [1180, 820], [1366, 1024], [1133, 744], // iPads
   [1280, 800], [1200, 800], [960, 600], [860, 560], // Android tablets, small windows
 ] as const;
 const ratios = [.5, 5 / 7, 1, 1.2, 1.34, 1.42, 1.78, 2.4];
@@ -13,15 +13,26 @@ const ratios = [.5, 5 / 7, 1, 1.2, 1.34, 1.42, 1.78, 2.4];
 test("a cover keeps its shape, and leaves room for the words and the row", () => {
   for (const [w, h] of screens) for (const ratio of ratios) {
     const box = coverBox(w, h, ratio), at = `${w}x${h} ${ratio}`;
+    const tablet = isCompactLandscape(w, h);
     const boxRatio = box.width / box.height;
     if (box.melts) {
-      assert.ok(boxRatio <= ratio + 1e-6 && ratio / boxRatio <= 1.38 + 1e-6, at);
+      assert.ok(boxRatio <= ratio + 1e-6 && ratio / boxRatio <= (tablet ? 1.58 : 1.38) + 1e-6, at);
     } else {
       assert.ok(Math.abs(boxRatio - ratio) < 1e-6, at);
     }
-    assert.ok(box.x >= w * .31 - 1e-6 && box.x + box.width <= w + 1e-6 && box.words >= Math.min(399, w * .31), at);
+    const minX = w * (tablet ? .25 : .31);
+    const minWords = tablet ? Math.min(336, w * .31) : Math.min(399, w * .31);
+    assert.ok(box.x >= minX - 1e-6 && box.x + box.width <= w + 1e-6 && box.words >= minWords - 1e-6, at);
     assert.ok(box.y >= 0 && box.y + box.height <= h - shelfHeight(w, h) * .85 + 1e-6, at);
     assert.equal(box.melts, ratio > 1.2);
+  }
+});
+
+test("16:9 banners reach the cover strip on 4:3 landscape tablets without hanging mid-air", () => {
+  for (const [w, h] of [[1024, 768], [1180, 820], [1366, 1024]] as const) {
+    const shelf = shelfHeight(w, h);
+    const box = coverBox(w, h, 16 / 9);
+    assert.ok(box.height >= h - shelf - 1e-6, `${w}x${h} -> height ${box.height} vs floor ${h - shelf}`);
   }
 });
 
@@ -47,9 +58,9 @@ test("a small picture is not blown up", () => {
 });
 
 test("recommended Immersive ratio matches the stage without runtime crop", () => {
-  for (const [w, h] of [[1920, 1080], [2560, 1440], [1440, 900], [1512, 982], [3440, 1440], [820, 1180]] as const) {
+  for (const [w, h] of [[1920, 1080], [2560, 1440], [1440, 900], [1512, 982], [1024, 768], [1366, 1024], [3440, 1440], [820, 1180]] as const) {
     const ratio = idealImmersiveRatio(w, h);
-    assert.ok(ratio >= 1.25 && ratio <= 2, `${w}x${h} -> ${ratio}`);
+    assert.ok(ratio >= 1.12 && ratio <= 2, `${w}x${h} -> ${ratio}`);
     const box = coverBox(w, h, ratio);
     assert.ok(Math.abs(box.width / box.height - ratio) < 0.03, `${w}x${h} -> ${ratio} vs ${box.width / box.height}`);
   }

@@ -49,6 +49,10 @@ export function shelfHeight(width: number, height: number): number {
 /** A tall screen, as a tablet held upright: there the words go below the cover. */
 export const isUpright = (width: number, height: number) => height >= width * 1.2;
 
+/** A 4:3 to 7:5 landscape tablet (such as iPad 1024x768, 1180x820, 1366x1024). */
+export const isCompactLandscape = (width: number, height: number) =>
+  !isUpright(width, height) && height > 0 && width < height * 1.48;
+
 /** Room the words need: beside the cover, and below it on an upright screen. */
 const WORDS_WIDTH = 400, WORDS_HEIGHT = 400;
 
@@ -65,10 +69,14 @@ export function idealImmersiveRatio(width: number, height: number): number {
     const room = Math.max(240, Math.min(h * .56, h - shelf - WORDS_HEIGHT));
     return Math.round(Math.min(2, Math.max(1.25, w / room)) * 100) / 100;
   }
+  const tablet = isCompactLandscape(w, h);
   const floor = h - shelf;
   const hMax = shelf ? floor + shelf * .15 : h;
-  const artW = Math.min(w * (shelf ? .69 : .64), (w - WORDS_WIDTH) / .94);
-  return Math.round(Math.min(2, Math.max(1.25, artW / hMax)) * 100) / 100;
+  const wordsMin = tablet ? Math.min(WORDS_WIDTH, Math.max(336, w * .34)) : WORDS_WIDTH;
+  const span = tablet ? .72 : shelf ? .69 : .64;
+  const overlap = tablet ? .87 : shelf ? .94 : 1;
+  const artW = Math.min(w * span, (w - wordsMin) / overlap);
+  return Math.round(Math.min(2, Math.max(1.12, artW / hMax)) * 100) / 100;
 }
 
 /**
@@ -91,18 +99,40 @@ export function coverBox(width: number, height: number, ratio: number, natural =
     const w = Math.min(natural * (melts ? 2 : 1.5), melts ? width : width * .62, room * ratio);
     return { x: melts ? width - w : (width - w) / 2, y: top, width: w, height: w / ratio, melts, words: width };
   }
+  const tablet = isCompactLandscape(width, height);
   if (melts) {
     const hMax = shelf ? floor + shelf * .15 : height;
+    const wordsMin = tablet ? Math.min(WORDS_WIDTH, Math.max(336, width * .34)) : WORDS_WIDTH;
+    const span = tablet ? .72 : shelf ? .69 : .64;
+    const overlap = tablet ? .87 : shelf ? .94 : 1;
+    const maxCrop = tablet ? 1.58 : 1.38;
     const w = Math.min(
       natural * 2.5,
-      width * (shelf ? .69 : .64),
-      (width - WORDS_WIDTH) / .94,
+      width * span,
+      (width - wordsMin) / overlap,
       hMax * ratio,
     );
-    const h = Math.min(hMax, (w / ratio) * 1.38);
+    const h = Math.min(hMax, (w / ratio) * maxCrop);
     // Wide art fills the right side down to the strip and melts softly at its left
     // and bottom edges; words stay cleanly on the left without art intruding.
-    return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * (shelf ? .94 : 1) };
+    return { x: width - w, y: 0, width: w, height: h, melts, words: width - w * overlap };
+  }
+  if (tablet) {
+    const side = Math.max(28, width * .046);
+    const topPad = Math.max(66, height * .094);
+    const bottomPad = shelf ? Math.max(18, height * .026) : topPad;
+    const wordsMin = Math.min(WORDS_WIDTH, Math.max(340, width * .36));
+    const room = Math.max(120, floor - topPad - bottomPad);
+    const w = Math.min(
+      natural * 1.5,
+      width * .42,
+      width - side - wordsMin - 44,
+      room * ratio,
+    );
+    const h = w / ratio;
+    const x = width - side - w;
+    const y = topPad + (room - h) / 2;
+    return { x, y, width: w, height: h, melts, words: x };
   }
   const side = Math.max(margin, width * .075);
   const w = Math.min(

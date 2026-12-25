@@ -17,6 +17,7 @@
     coverBox,
     IMMERSIVE_STAGE_MEDIA,
     immersiveArtUrl,
+    isCompactLandscape,
     isUpright,
     paintLight,
     shelfHeight,
@@ -329,7 +330,7 @@
 </script>
 
 <svelte:window onkeydown={key} />
-<div class="immersed" class:dark class:large={large.current} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:deep={background !== "solid" && !!scheme?.deep} class:reading={reading === game.id}
+<div class="immersed" class:dark class:large={large.current} class:tablet={large.current && isCompactLandscape(width, height)} class:melts={large.current && box.melts} class:shelved class:upright={large.current && isUpright(width, height)} class:deep={background !== "solid" && !!scheme?.deep} class:reading={reading === game.id}
   bind:clientWidth={width} bind:clientHeight={height}
   style:--from={large.current ? box.words + "px" : undefined}
   style:--arrows={large.current ? arrowRoom + "px" : undefined}
@@ -885,6 +886,21 @@
   .shelved.melts .art :global(.cv.hero) {
     mask-image: linear-gradient(to right, transparent 0.5%, #0004 4.5%, #000b 9%, #000 13.5%), linear-gradient(#000 89%, transparent 99.5%);
   }
+  .tablet.shelved.melts .art :global(.cv.hero) {
+    mask-image: linear-gradient(to right, transparent 1%, #0001 8%, #0006 15%, #000c 21%, #000 27%), linear-gradient(#000 89%, transparent 99.5%);
+  }
+  /* Center copy against the framed portrait card on 4:3 tablets so the upper-left does not sit empty. */
+  .tablet:not(.melts) .stage {
+    align-items: center;
+    padding-top: calc(var(--safe-top) + clamp(64px, 9.4vh, 92px));
+    padding-bottom: clamp(18px, 2.6vh, 28px);
+  }
+  .tablet .copy {
+    width: calc(var(--from) - max(var(--safe-left), var(--edge)) - clamp(14px, 2vw, 28px));
+  }
+  .tablet.melts .stage {
+    padding-bottom: clamp(20px, 3.6vh, 38px);
+  }
   /* As wide as the screen, it only goes over into the words below. */
   .upright.melts .art :global(.cv.hero) {
     mask-image: linear-gradient(#000 80%, transparent 99.5%);
@@ -1006,6 +1022,21 @@
     }
     .large .copy :global(.immersive > .saves span) {
       display: none;
+    }
+  }
+  @container (max-width: 380px) {
+    .large .copy :global(.game-actions.immersive) {
+      gap: 7px;
+    }
+    .large .copy :global(.immersive > button) {
+      width: clamp(40px, 5.6vh, 46px);
+      height: clamp(40px, 5.6vh, 46px);
+    }
+    .large .copy :global(.immersive > .primary) {
+      height: clamp(46px, 6.4vh, 54px);
+      padding: 0 18px;
+      margin-right: 2px;
+      font-size: 15px;
     }
   }
   @media (max-height: 610px), (max-width: 740px) {
