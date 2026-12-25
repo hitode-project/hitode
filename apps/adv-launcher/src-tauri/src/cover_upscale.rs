@@ -8,8 +8,10 @@
 use crate::covers;
 use crate::game_storage::Activity;
 use adv_display::plan::Upscaler;
+use adv_display::stages::fdat::{self, FdatModelSpec, FdatUpscaler};
 use adv_display::stages::upscale::StillUpscaler;
 use adv_gpu::queue::DeviceOptions;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor};
@@ -18,6 +20,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, State};
+
+pub(crate) const MODELS_DIR: &str = "models";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CoverEngine {
+    Display(Upscaler),
+    Fdat(FdatModelSpec),
+}
 
 /// Resolution thresholds below which automatic cover upscaling runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,14 +69,102 @@ pub(crate) fn needs_upscale(width: u32, height: u32, threshold: Threshold) -> bo
     }
 }
 
-fn parse_filter(name: &str) -> Result<(&'static str, Upscaler), String> {
+fn parse_filter(name: &str) -> Result<(&'static str, CoverEngine), String> {
     match name {
-        "anime4k" => Ok(("anime4k", Upscaler::Anime4k)),
-        "cunny" => Ok(("cunny", Upscaler::Cunny)),
-        "artcnn" => Ok(("artcnn", Upscaler::Artcnn)),
-        "k7" => Ok(("k7", Upscaler::K7)),
+        "anime4k" => Ok(("anime4k", CoverEngine::Display(Upscaler::Anime4k))),
+        "cunny" => Ok(("cunny", CoverEngine::Display(Upscaler::Cunny))),
+        "artcnn" => Ok(("artcnn", CoverEngine::Display(Upscaler::Artcnn))),
+        "k7" => Ok(("k7", CoverEngine::Display(Upscaler::K7))),
+        "fdat-denoise" => Ok((
+            "fdat-denoise",
+            CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DENOISE),
+        )),
+        "fdat-detail" => Ok((
+            "fdat-detail",
+            CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DETAIL),
+        )),
         _ => Err(format!("unknown cover upscaling filter: {name}")),
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn verify_fdat_bytes(bytes: &[u8], spec: FdatModelSpec) -> bool {
+    bytes.len() as u64 == spec.uncompressed_bytes && sha256_hex(bytes) == spec.sha256
+}
+
+fn ensure_fdat_model(app_data_dir: &Path, spec: FdatModelSpec) -> Result<Vec<u8>, String> {
+    let dir = app_data_dir.join(MODELS_DIR);
+    let target = dir.join(spec.filename);
+    if let Ok(existing) = fs::read(&target)
+        && verify_fdat_bytes(&existing, spec)
+    {
+        return Ok(existing);
+    }
+
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("hitode-launcher")
+        .build()
+        .map_err(|e| format!("failed to build model download client: {e}"))?;
+    let range = format!("bytes={}-{}", spec.deflate_start, spec.deflate_end);
+    let resp = client
+        .get(spec.zip_url)
+        .header(reqwest::header::RANGE, range)
+        .send()
+        .map_err(|e| format!("failed to download cover upscaling model: {e}"))?;
+    let status = resp.status();
+    if status != reqwest::StatusCode::PARTIAL_CONTENT && status != reqwest::StatusCode::OK {
+        return Err(format!(
+            "cover upscaling model download failed with HTTP {}",
+            status.as_u16()
+        ));
+    }
+    let body = resp
+        .bytes()
+        .map_err(|e| format!("failed to read model download body: {e}"))?;
+    let expected_comp = (spec.deflate_end - spec.deflate_start + 1) as usize;
+    let compressed = if status == reqwest::StatusCode::PARTIAL_CONTENT {
+        if body.len() != expected_comp {
+            return Err("downloaded model range size mismatch".into());
+        }
+        &body[..]
+    } else {
+        let start = spec.deflate_start as usize;
+        let end = spec.deflate_end as usize + 1;
+        body.get(start..end)
+            .ok_or("downloaded model archive shorter than expected")?
+    };
+    let raw = miniz_oxide::inflate::decompress_to_vec(compressed)
+        .map_err(|e| format!("failed to decompress cover upscaling model: {e:?}"))?;
+    if !verify_fdat_bytes(&raw, spec) {
+        return Err("cover upscaling model checksum verification failed".into());
+    }
+
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(target_os = "ios")]
+    crate::game_storage::exclude_from_backup(&dir);
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        spec.filename,
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let write = fs::write(&tmp, &raw).and_then(|()| fs::rename(&tmp, &target));
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write.map_err(|e| format!("failed to cache cover upscaling model: {e}"))?;
+    Ok(raw)
 }
 
 fn white(value: u8, alpha: u8) -> u8 {
@@ -249,10 +347,11 @@ fn cached_url(app_data_dir: &Path, original_name: &str, filter: &str) -> Option<
 
 fn process_one(
     upscaler: &mut Option<StillUpscaler>,
+    fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
     app_data_dir: &Path,
     original_name: &str,
-    filter_name: &str,
-    filter: Upscaler,
+    filter_name: &'static str,
+    engine: CoverEngine,
     threshold: Threshold,
 ) -> Result<Option<String>, String> {
     let Some(cache_name) = covers::upscaled_cache_name(original_name) else {
@@ -274,17 +373,39 @@ fn process_one(
         return Ok(Some(url));
     }
     let (w, h, rgb) = decode_rgb8(mime, &bytes, threshold)?;
-    if upscaler.is_none() {
-        *upscaler = Some(
-            StillUpscaler::open(&DeviceOptions::default())
-                .map_err(|e| format!("failed to open GPU for cover upscaling: {e}"))?,
-        );
-    }
-    let scaled = match upscaler.as_mut().unwrap().upscale_rgb8(filter, w, h, &rgb) {
-        Ok(pixels) => pixels,
-        Err(error) => {
-            *upscaler = None;
-            return Err(format!("cover upscaling failed: {error}"));
+    let scaled = match engine {
+        CoverEngine::Display(filter) => {
+            if upscaler.is_none() {
+                *upscaler = Some(
+                    StillUpscaler::open(&DeviceOptions::default())
+                        .map_err(|e| format!("failed to open GPU for cover upscaling: {e}"))?,
+                );
+            }
+            match upscaler.as_mut().unwrap().upscale_rgb8(filter, w, h, &rgb) {
+                Ok(pixels) => pixels,
+                Err(error) => {
+                    *upscaler = None;
+                    return Err(format!("cover upscaling failed: {error}"));
+                }
+            }
+        }
+        CoverEngine::Fdat(spec) => {
+            let needs_init = fdat_runner
+                .as_ref()
+                .is_none_or(|(loaded, _)| *loaded != filter_name);
+            if needs_init {
+                *fdat_runner = None;
+                let model_bytes = ensure_fdat_model(app_data_dir, spec)?;
+                let runner = FdatUpscaler::from_safetensors(&model_bytes)?;
+                *fdat_runner = Some((filter_name, runner));
+            }
+            match fdat_runner.as_mut().unwrap().1.upscale_rgb8(&rgb, w, h) {
+                Ok(pixels) => pixels,
+                Err(error) => {
+                    *fdat_runner = None;
+                    return Err(format!("FDAT cover upscaling failed: {error}"));
+                }
+            }
         }
     };
     let encoded = encode_jpeg(w * 2, h * 2, &scaled)?;
@@ -297,7 +418,7 @@ type Reply = Result<Option<String>, String>;
 
 struct Waiters {
     app_data_dir: PathBuf,
-    filter: Upscaler,
+    engine: CoverEngine,
     threshold: Threshold,
     activity: Activity,
     senders: Vec<mpsc::Sender<Reply>>,
@@ -333,7 +454,7 @@ impl Worker {
         app_data_dir: PathBuf,
         original_name: String,
         filter_name: &'static str,
-        filter: Upscaler,
+        engine: CoverEngine,
         threshold: Threshold,
         activity: Activity,
     ) -> mpsc::Receiver<Reply> {
@@ -362,7 +483,7 @@ impl Worker {
             key,
             Waiters {
                 app_data_dir,
-                filter,
+                engine,
                 threshold,
                 activity,
                 senders: vec![tx],
@@ -382,6 +503,7 @@ impl Worker {
 
     fn run(&'static self) {
         let mut upscaler: Option<StillUpscaler> = None;
+        let mut fdat_runner: Option<(&'static str, FdatUpscaler)> = None;
         loop {
             let next = {
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -401,22 +523,24 @@ impl Worker {
                 (
                     key,
                     entry.app_data_dir.clone(),
-                    entry.filter,
+                    entry.engine,
                     entry.threshold,
                     entry.activity.clone(),
                 )
             };
-            let (key, app_data_dir, filter, threshold, activity) = next;
+            let (key, app_data_dir, engine, threshold, activity) = next;
             let reply = if activity.is_busy() {
                 upscaler = None;
+                fdat_runner = None;
                 Ok(None)
             } else {
                 process_one(
                     &mut upscaler,
+                    &mut fdat_runner,
                     &app_data_dir,
                     &key.0,
                     key.1,
-                    filter,
+                    engine,
                     threshold,
                 )
             };
@@ -562,12 +686,14 @@ mod tests {
             })
             .unwrap(),
         );
+        let mut fdat_runner = None;
         let url = process_one(
             &mut upscaler,
+            &mut fdat_runner,
             &dir,
             &name,
             "anime4k",
-            Upscaler::Anime4k,
+            CoverEngine::Display(Upscaler::Anime4k),
             Threshold::P1080,
         )
         .unwrap()
@@ -587,10 +713,11 @@ mod tests {
         let mut none = None;
         let cached = process_one(
             &mut none,
+            &mut fdat_runner,
             &dir,
             &name,
             "anime4k",
-            Upscaler::Anime4k,
+            CoverEngine::Display(Upscaler::Anime4k),
             Threshold::P1080,
         )
         .unwrap();
@@ -602,5 +729,27 @@ mod tests {
         assert!(covers::read_for_protocol(&dir, req_path).is_none());
 
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn parses_fdat_cover_filters() {
+        assert_eq!(
+            parse_filter("fdat-denoise").unwrap(),
+            (
+                "fdat-denoise",
+                CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DENOISE)
+            )
+        );
+        assert_eq!(
+            parse_filter("fdat-detail").unwrap(),
+            (
+                "fdat-detail",
+                CoverEngine::Fdat(fdat::ILLUSTRATION_JANAI_V3_DETAIL)
+            )
+        );
+        assert!(!verify_fdat_bytes(
+            b"bad",
+            fdat::ILLUSTRATION_JANAI_V3_DENOISE
+        ));
     }
 }

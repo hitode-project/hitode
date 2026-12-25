@@ -149,27 +149,51 @@
   const batchSize = $derived(prefs.coverQuality === "low" ? 12 : 18);
   let shownCount = $state(untrack(() => (prefs.coverQuality === "low" ? 12 : 18)));
   const visibleChoices = $derived.by(() => {
-    switch (tab) {
-      case "wide":
-        return choices.filter(
-          (c) =>
-            (c.kind === "current" && slot === "immersive") ||
-            c.kind === "banner" ||
-            c.kind === "cg" ||
-            c.kind === "screenshot" ||
-            c.kind === "local" ||
-            (c.dims ? c.dims[0] / c.dims[1] > 1.2 : false),
-        );
-      case "cover":
-        return choices.filter(
-          (c) =>
-            c.kind === "current" || c.kind === "main" || c.kind === "pkgfront" || c.kind === "dig" || c.kind === "local",
-        );
-      case "shots":
-        return choices.filter((c) => c.kind === "screenshot");
-      default:
-        return choices;
-    }
+    const filtered = (() => {
+      switch (tab) {
+        case "wide":
+          return choices.filter(
+            (c) =>
+              (c.kind === "current" && slot === "immersive") ||
+              c.kind === "banner" ||
+              c.kind === "cg" ||
+              c.kind === "screenshot" ||
+              c.kind === "local" ||
+              (c.dims ? c.dims[0] / c.dims[1] > 1.2 : false),
+          );
+        case "cover":
+          return choices.filter(
+            (c) =>
+              c.kind === "current" || c.kind === "main" || c.kind === "pkgfront" || c.kind === "dig" || c.kind === "local",
+          );
+        case "shots":
+          return choices.filter((c) => c.kind === "screenshot");
+        default:
+          return choices;
+      }
+    })();
+    const order = sourceOrder(prefs.sourceOrder);
+    const rankSource = (c: Choice) => {
+      if (c.kind === "current") return -3;
+      if (c.kind === "local") return -2;
+      if (c.kind === "screenshot") return -1;
+      const src: Source = c.work?.source ?? "vndb";
+      const idx = order.indexOf(src);
+      return idx < 0 ? 9 : idx;
+    };
+    const pixels = (c: Choice) => (c.dims && c.dims[0] > 0 && c.dims[1] > 0 ? c.dims[0] * c.dims[1] : 0);
+    return [...filtered].sort((a, b) => {
+      const aPin = a.kind === "current" ? 0 : a.kind === "local" ? 1 : 2;
+      const bPin = b.kind === "current" ? 0 : b.kind === "local" ? 1 : 2;
+      if (aPin !== bPin) return aPin - bPin;
+      const aMask = prefs.blurAdult && a.image.sexual >= 1 ? 1 : 0;
+      const bMask = prefs.blurAdult && b.image.sexual >= 1 ? 1 : 0;
+      if (aMask !== bMask) return aMask - bMask;
+      const pa = pixels(a);
+      const pb = pixels(b);
+      if (pa !== pb) return pb - pa;
+      return rankSource(a) - rankSource(b);
+    });
   });
   const pagedChoices = $derived(visibleChoices.slice(0, shownCount));
   const hasMoreLocal = $derived(shownCount < visibleChoices.length);

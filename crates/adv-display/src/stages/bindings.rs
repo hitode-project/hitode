@@ -171,3 +171,17 @@ pub const DAMAGE: [Binding; 5] = [
         stages: Stages::COMPUTE,
     },
 ];
+
+/// Offline tiled FDAT (`IllustrationJaNai V3`) cover super-resolution compute passes.
+pub const FDAT: [Binding; 6] = [
+    Binding {
+        slot: 0,
+        kind: BindingKind::UniformBuffer,
+        stages: Stages::COMPUTE,
+    },
+    storage(0, false),
+    storage(1, false),
+    storage(2, false),
+    storage(3, false),
+    storage(4, true),
+];

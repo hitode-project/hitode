@@ -153,6 +153,7 @@
     <UpscalingSelect
       value={prefs.coverFilter}
       inherit={prefs.filter}
+      coverModels
       onpick={(value) => setPref("coverFilter", value)}
     />
   </div>

@@ -20,6 +20,7 @@ fn main() {
     let common = read("upscale_common");
     for (name, wgsl, bindings) in [
         ("damage", read("damage"), bindings::DAMAGE.to_vec()),
+        ("fdat", read("fdat"), bindings::FDAT.to_vec()),
         (
             "upscale_delta",
             common.clone() + &read("upscale_delta"),

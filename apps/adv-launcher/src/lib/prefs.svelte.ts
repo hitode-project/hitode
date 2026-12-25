@@ -11,6 +11,7 @@ export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
+export type CoverFilter = Filter | "fdat-denoise" | "fdat-detail";
 export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
 /** Whether the fast-forward key works while held or toggles. */
 export type FastForward = "hold" | "toggle";
@@ -48,7 +49,7 @@ export interface Prefs {
   /** Whether the user has answered the guide about all sources. */
   sourcesAsked: boolean;
   coverQuality: "high" | "medium" | "low";
-  coverFilter: Filter | "inherit";
+  coverFilter: CoverFilter | "inherit";
   coverUpscaleThreshold: CoverThreshold;
   /** Whether the user has chosen automatic or manual VNDB lookup. */
   vndbAsked: boolean;
@@ -142,7 +143,7 @@ function load(): Prefs {
       delete saved.showCardTitles;
       const values = { ...defaults, ...saved };
       if (!["high", "medium", "low"].includes(values.coverQuality)) values.coverQuality = defaults.coverQuality;
-      if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7"].includes(values.coverFilter)) {
+      if (!["inherit", "off", "anime4k", "cunny", "artcnn", "k7", "fdat-denoise", "fdat-detail"].includes(values.coverFilter)) {
         values.coverFilter = defaults.coverFilter;
       }
       if (!["720p", "1080p", "1440p", "all"].includes(values.coverUpscaleThreshold)) {

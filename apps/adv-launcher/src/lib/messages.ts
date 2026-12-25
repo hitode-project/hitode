@@ -616,6 +616,14 @@ export const messages: Record<string, [string, string]> = {
   "拖动边角缩放，拖动框内移动": ["Drag edges or corners to resize, drag inside to move", "角をドラッグして拡大縮小、枠内で移動"],
   "封面质量": ["Cover quality", "カバー画質"],
   "封面超分辨率": ["Cover upscaling", "カバー超解像"],
+  "IllustrationJaNai V3（去噪 · 14 MB）": [
+    "IllustrationJaNai V3 (Denoise · 14 MB)",
+    "IllustrationJaNai V3（ノイズ除去 · 14 MB）",
+  ],
+  "IllustrationJaNai V3（细节 · 14 MB）": [
+    "IllustrationJaNai V3 (Detail · 14 MB)",
+    "IllustrationJaNai V3（ディテール · 14 MB）",
+  ],
   "自动超分阈值": ["Auto upscale threshold", "自動超解像のしきい値"],
   "超分": ["Upscale", "超解像"],
   "不超分": ["Original", "しない"],

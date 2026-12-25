@@ -1,8 +1,8 @@
-import type { Filter } from "./prefs.svelte";
+import type { CoverFilter, Filter } from "./prefs.svelte";
 
 export type CoverUpscaleMode = "auto" | "on" | "off";
 export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
-export type ActiveFilter = Exclude<Filter, "off">;
+export type ActiveFilter = Exclude<CoverFilter, "off">;
 
 /** Fallback filter when a user manually forces upscaling on a cover while all filters are off. */
 export const MANUAL_FALLBACK_FILTER: ActiveFilter = "cunny";
@@ -11,13 +11,13 @@ const MIN_EDGE = 16;
 const MAX_INPUT_EDGE = 2560;
 const LOCAL_PREFIXES = ["cover://localhost/", "http://cover.localhost/", "https://cover.localhost/"];
 
-export function effectiveCoverFilter(coverFilter: Filter | "inherit", globalFilter: Filter): Filter {
+export function effectiveCoverFilter(coverFilter: CoverFilter | "inherit", globalFilter: Filter): CoverFilter {
   return coverFilter === "inherit" ? globalFilter : coverFilter;
 }
 
 export function resolveCoverUpscale(
   mode: CoverUpscaleMode,
-  coverFilter: Filter | "inherit",
+  coverFilter: CoverFilter | "inherit",
   globalFilter: Filter,
   threshold: CoverThreshold,
 ): { filter: ActiveFilter; threshold: CoverThreshold } | null {

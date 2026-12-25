@@ -14,7 +14,14 @@ use std::{
 
 pub(crate) const DIR: &str = "covers";
 pub(crate) const UPSCALED_DIR: &str = "upscaled";
-pub(crate) const UPSCALED_FILTERS: &[&str] = &["anime4k", "cunny", "artcnn", "k7"];
+pub(crate) const UPSCALED_FILTERS: &[&str] = &[
+    "anime4k",
+    "cunny",
+    "artcnn",
+    "k7",
+    "fdat-denoise",
+    "fdat-detail",
+];
 pub(crate) const MAX_COVER_BYTES: usize = 2 * 1024 * 1024;
 const PREFIXES: &[&str] = &[
     "cover://localhost/",
