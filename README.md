@@ -39,6 +39,7 @@ How many steps does it take to put an elephant in a fridge? Open the door, put i
 **Player**
 - Library with folder scanning, disc installation, metadata and covers from [VNDB](https://vndb.org/), [NextMoe](https://developer.nextmoe.dev/docs) or [Bangumi](https://bgm.tv/), and play statistics.
 - Automatic save and registry tracking, multiple save sets and backups, and end-to-end encrypted sync over LAN or cloud (S3 / WebDAV).
+- Live subtitles read dialogue from the running game with adapted LunaHook engine readers, H-Codes or GDI text. Optional translation uses your own OpenAI, Gemini, Claude or compatible service, with glossaries and character names per game.
 - Built-in GPU upscaling filters (Anime4K, CuNNy, ArtCNN, k7_modernAnime), gamepad mapping, and mobile touch gestures with custom on-screen keys.
 
 <p>
