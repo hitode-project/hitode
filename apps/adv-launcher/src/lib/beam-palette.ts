@@ -30,8 +30,8 @@ function coverTones(pixels: Uint8ClampedArray): Tone[] {
     const chroma = Math.hypot(x, y);
     if (chroma < .03) continue;
     const hue = (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
-    // Hair and skin fill much of most covers and say little about them. The scene behind them reaches the edges.
-    const skin = hue > 20 && hue < 85 && chroma < .11 ? .25 : redHair(l, chroma, hue, .25);
+    // Hair and skin fill much of most covers and say little about them. Sunlit gold (>70deg) and scenes reach the edges.
+    const skin = hue > 20 && hue < 74 && chroma < (hue > 64 ? .085 : .11) ? .25 : redHair(l, chroma, hue, .25);
     const edge = Math.max(Math.abs(i % side + .5 - side / 2), Math.abs(Math.floor(i / side) + .5 - side / 2)) / (side / 2);
     const weight = Math.min(chroma, .2) * skin * (.7 + .6 * edge);
     points.push({ l, x, y, hue, down: (Math.floor(i / side) + .5) / side, weight });

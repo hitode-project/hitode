@@ -73,8 +73,8 @@ export interface CoverColors {
 }
 
 const PARTS = 8;
-/** Skin and hair are on every cover and say nothing about this one. */
-const skin = ({ h, c }: Shade) => h > 25 && h < 85 && c < .12;
+/** Skin and hair are on every cover and say nothing about this one; sunlit gold above ~70deg is kept. */
+const skin = ({ h, c }: Shade) => h > 25 && h < 74 && c < (h > 64 ? .085 : .115);
 /** Brown hair with a touch of red is as dull as skin, only its hue is that of pink. It is dark, blossoms are light. */
 export const redHair = (l: number, chroma: number, hue: number, least: number) =>
   hue > 335 || hue <= 25 ? mix(least, 1, Math.max(clamp((chroma - .06) / .04), clamp((l - .6) / .12))) : 1;
@@ -189,7 +189,7 @@ export function coverScheme(colors: CoverColors, night: boolean): Scheme {
     .sort((a, b) => b.share - a.share)[0];
   const shade = (tone: Shade): Shade =>
     // A gray cover goes by how light it is.
-    gray ? { h: colors.hue, l: night ? (colors.dark ? .31 : .44) : clamp(mix(.7, colors.rim * .5 + .38, .4), .66, .84), c: 0 }
+    gray ? { h: colors.hue, l: night ? (colors.dark ? .28 : .34) : clamp(mix(.7, colors.rim * .5 + .38, .4), .66, .84), c: 0 }
       // With no other color it is black and gold: the page is near black, and only the button is gold.
       : night && golden(tone) ? { h: 70, l: .255, c: .022 }
         : cleanShade(tone, night);
