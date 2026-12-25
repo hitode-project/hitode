@@ -386,7 +386,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-UPDATE-1 Update check
 
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB pages, Bangumi subjects, NextMoe works on kungal.com and hitode-project pages.
+**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB pages, Bangumi subjects, NextMoe works on kungal.com, and hitode-project repository, author, and community pages.
 **Applies to**: Launcher
 **Verification**: Test
 

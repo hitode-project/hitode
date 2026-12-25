@@ -101,14 +101,21 @@
   const first: Choice[] = [];
   const startCurrent = currentChoice(untrack(() => slot));
   if (startCurrent) first.push(startCurrent);
-  if (initial && initial.choice.kind !== "main") first.push(initial.choice);
+  const initialIsCustomMain =
+    !!initial && (initial.choice.kind !== "main" || !!initial.choice.work || initial.box.w < 1 || initial.box.h < 1);
+  if (initial && initialIsCustomMain) first.push(initial.choice);
   const initialOrder = untrack(() => sourceOrder(prefs.sourceOrder));
   const linkedCovers = untrack(() => (game ? workCovers(game) : []));
   for (const src of initialOrder) {
     if (src === "vndb") {
-      if (vn?.image) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+      if (vn?.image) {
+        const dup = first.some((c) => c.kind === "main" && !c.work && c.image.thumbnail === vn.image!.thumbnail);
+        if (!dup) first.push({ kind: "main", title: t("默认封面"), image: vn.image });
+      }
     } else {
-      first.push(...linkedCovers.filter((c) => c.work?.source === src));
+      for (const item of linkedCovers.filter((c) => c.work?.source === src)) {
+        if (!first.some((c) => c.image.thumbnail === item.image.thumbnail)) first.push(item);
+      }
     }
   }
   let choices = $state.raw<Choice[]>(first);
@@ -254,7 +261,18 @@
     const updated = currentChoice(next);
     const rest = choices.filter((c) => c.kind !== "current");
     choices = updated ? [updated, ...rest] : rest;
-    if (wasCurrent && updated) pick(updated);
+    if (wasCurrent) {
+      if (updated) pick(updated);
+      else if (choices[0]) pick(choices[0]);
+      else {
+        ++previewSerial;
+        choice = undefined;
+        stageSrc = "";
+        ready = false;
+        reveal = false;
+        error = "";
+      }
+    }
   }
   function dismiss() {
     if (!saving) onclose();
@@ -299,7 +317,7 @@
       );
     }
     const nextmoe = game?.works?.find((w) => w.source === "nextmoe");
-    if (nextmoe || vn) {
+    if (nextmoe || (vn && prefs.fetchNextmoe)) {
       tasks.push(
         workArtworks("nextmoe", nextmoe?.id, vn?.id)
           .then((items) => {
@@ -309,7 +327,7 @@
       );
     }
     const bangumi = game?.works?.find((w) => w.source === "bangumi");
-    if (bangumi) {
+    if (bangumi && (prefs.fetchBangumi || !!game?.works?.length)) {
       tasks.push(
         workArtworks("bangumi", bangumi.id)
           .then((items) => {
@@ -359,11 +377,6 @@
               return !vn || !vndbPreferred;
             }),
           );
-        } else if (src === "vndb") {
-          // If NextMoe outranks VNDB and already supplied mirrored VNDB CGs, skip duplicates.
-          const nmHasVndbCgs =
-            !vndbPreferred && (bySource.nextmoe ?? []).some((i) => i.kind === "cg" && i.origin?.toLowerCase() === "vndb");
-          if (!nmHasVndbCgs) ordered.push(...items);
         } else {
           ordered.push(...items);
         }
@@ -457,7 +470,9 @@
           selected = { ...item, image: { ...item.image, thumbnail: src }, original: src };
         }
         onpick(
-          item.kind === "main" && box.w === 1 && box.h === 1 ? null : { choice: selected, box, ratio, mode, zoom },
+          !item.work && item.kind === "main" && box.w === 1 && box.h === 1
+            ? null
+            : { choice: selected, box, ratio, mode, zoom },
         );
       }
       onclose();
@@ -605,6 +620,7 @@
                       const wasReady = ready;
                       source = choice?.dims && choice.dims[1] > 0 ? choice.dims[0] / choice.dims[1] : natural;
                       ready = true;
+                      error = "";
                       if (!wasReady && mode !== -1) free = clamp(source, 0.3, 3);
                     }}
                     onerror={() => {

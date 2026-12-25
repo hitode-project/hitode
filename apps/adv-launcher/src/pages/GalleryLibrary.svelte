@@ -193,7 +193,14 @@ import { library, type LibraryView } from "../lib/library.svelte";
   });
   const takeFocus = (node: HTMLElement) => node.focus({ preventScroll: true });
   function keys(e: KeyboardEvent) {
-    if (e.defaultPrevented || e.isComposing || manage || sorting || document.querySelector(".add-game .options"))
+    if (
+      e.defaultPrevented ||
+      e.isComposing ||
+      manage ||
+      modalGame ||
+      sorting ||
+      document.querySelector(".add-game .options, dialog[open], [role=dialog], .intro-source-menu")
+    )
       return;
     if (e.key === "Escape" && canClose) {
       e.preventDefault();

@@ -57,12 +57,13 @@ test("a small picture is not blown up", () => {
   assert.equal(coverBox(1920, 1080, 1.5).y, 0);
 });
 
-test("recommended Immersive ratio matches the stage without runtime crop", () => {
-  for (const [w, h] of [[1920, 1080], [2560, 1440], [1440, 900], [1512, 982], [1024, 768], [1366, 1024], [3440, 1440], [820, 1180]] as const) {
+test("recommended Immersive ratio always melts into the hero stage with minimal crop", () => {
+  for (const [w, h] of [[1920, 1080], [2560, 1440], [1440, 900], [1512, 982], [1024, 768], [1366, 1024], [3440, 1440], [820, 1180], [768, 1024]] as const) {
     const ratio = idealImmersiveRatio(w, h);
-    assert.ok(ratio >= 1.12 && ratio <= 2, `${w}x${h} -> ${ratio}`);
+    assert.ok(ratio > 1.2 && ratio <= 2, `${w}x${h} -> ${ratio}`);
     const box = coverBox(w, h, ratio);
-    assert.ok(Math.abs(box.width / box.height - ratio) < 0.03, `${w}x${h} -> ${ratio} vs ${box.width / box.height}`);
+    assert.equal(box.melts, true, `${w}x${h} -> melts`);
+    assert.ok(Math.abs(box.width / box.height - ratio) < (isCompactLandscape(w, h) ? 0.1 : 0.03), `${w}x${h} -> ${ratio} vs ${box.width / box.height}`);
   }
 });
 

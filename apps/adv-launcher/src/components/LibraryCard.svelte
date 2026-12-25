@@ -19,7 +19,8 @@
   }
 
   let { game, size, blocked, selected = false, phone = false, lazy = false, windowed = false, ...events }: Props = $props();
-  const wide = $derived(game.coverUrl && size.wide.has(game.coverUrl));
+  const artUrl = $derived(game.coverUrl ?? game.immersiveUrl);
+  const wide = $derived(artUrl && size.wide.has(artUrl));
   const dimmed = $derived(prefs.dimOfflineCards && (!!game.offline || blocked));
   const status = $derived(game.offline === "disk" ? t("未连接") : blocked ? t("无权限") : t("找不到"));
 </script>
@@ -220,7 +221,9 @@
   }
   .phone .badge, .phone .veil { font-size: 10px; padding: 2px 6px; }
   @media (prefers-reduced-motion: reduce) {
-    .card, :global([data-layout="floating"]) .card :global(.cv),
+    .card,
+    :global([data-layout="floating"]) .card :global(.cv),
+    :global([data-layout="floating"]) :global(.grid:not(.arranging)) .card.on :global(.cv),
     .names, .badge, .veil { transition: none; }
   }
 </style>

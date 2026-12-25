@@ -124,12 +124,15 @@
     font-weight: 500;
     cursor: pointer;
   }
-  .act:hover:not(:disabled) {
+  .act:not(.primary-act):hover:not(:disabled) {
     background: var(--sel);
   }
   .act.primary-act {
     background: var(--accent-fill);
     color: var(--on-accent);
+  }
+  .act.primary-act:hover:not(:disabled) {
+    filter: brightness(1.06);
   }
   .act:focus-visible {
     outline: 2px solid var(--accent);

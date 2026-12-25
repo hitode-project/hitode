@@ -647,6 +647,12 @@ impl Library {
             game.nsfw |= work
                 .image
                 .iter()
+                .chain(
+                    work.banner
+                        .is_some()
+                        .then_some(work.banner_image.as_ref())
+                        .flatten(),
+                )
                 .chain(novel.iter().filter_map(|novel| novel.image.as_ref()))
                 .any(|image| image.sexual >= 1.0);
             if novel.is_some() || !same {
@@ -686,9 +692,14 @@ impl Library {
                 game.vndb = Some(novel);
             }
             for work in found {
-                // Only an entry whose picture was fetched is shown as the cover.
-                game.nsfw |= work.cover.is_some()
-                    && work.image.as_ref().is_some_and(|image| image.sexual >= 1.0);
+                // Only an entry whose picture was fetched is shown as the cover or banner.
+                game.nsfw |= (work.cover.is_some()
+                    && work.image.as_ref().is_some_and(|image| image.sexual >= 1.0))
+                    || (work.banner.is_some()
+                        && work
+                            .banner_image
+                            .as_ref()
+                            .is_some_and(|image| image.sexual >= 1.0));
                 merge(&mut game.works, work);
             }
         })

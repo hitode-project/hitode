@@ -292,7 +292,7 @@
 
   function scrollCardIntoView(id: string) {
     const el = size.grid?.querySelector<HTMLElement>(`.card[data-id="${CSS.escape(id)}"]`);
-    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    el?.scrollIntoView({ block: "nearest", behavior: reduced.current ? "instant" : "smooth" });
     el?.focus({ preventScroll: true });
   }
 

@@ -88,13 +88,13 @@ export function expectedCoverNaturalWidth(
     prefs.coverUpscaleThreshold,
   );
   if (!plan || !needsCoverUpscale(naturalWidth, naturalHeight, plan.threshold)) return naturalWidth;
-  const cacheKey = `${plan.filter}:${coverUrl}`;
+  const cacheKey = `${plan.filter}:${plan.threshold}:${coverUrl}`;
   if (failed.has(cacheKey)) return naturalWidth;
   return naturalWidth * 2;
 }
 
 /**
- * The URL to display for a large cover: returns the cached 2x upscaled URL when
+ * The URL to display for a large cover: returns the cached upscaled URL when
  * active policy and dimensions qualify, otherwise the original `coverUrl`.
  */
 export function resolvedCoverUrl(gameId: string, coverUrl: string | undefined): string | undefined {
@@ -108,7 +108,7 @@ export function resolvedCoverUrl(gameId: string, coverUrl: string | undefined): 
   if (!plan) return coverUrl;
   const dims = naturalDims.get(coverUrl);
   if (dims && !needsCoverUpscale(dims[0], dims[1], plan.threshold)) return coverUrl;
-  return resolved.get(`${plan.filter}:${coverUrl}`) ?? coverUrl;
+  return resolved.get(`${plan.filter}:${plan.threshold}:${coverUrl}`) ?? coverUrl;
 }
 
 function preload(url: string): Promise<boolean> {
@@ -140,7 +140,7 @@ export function requestCoverUpscale(
     prefs.coverUpscaleThreshold,
   );
   if (!plan || !needsCoverUpscale(naturalWidth, naturalHeight, plan.threshold)) return;
-  const cacheKey = `${plan.filter}:${coverUrl}`;
+  const cacheKey = `${plan.filter}:${plan.threshold}:${coverUrl}`;
   if (resolved.has(cacheKey) || inFlight.has(cacheKey)) return;
   inFlight.add(cacheKey);
   void invoke<string | null>("cover_upscale", {

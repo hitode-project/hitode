@@ -3,6 +3,7 @@
   import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import { introKey, pickIntro, SOURCES, type Intro } from "../lib/metadata";
+  import { nav } from "../lib/nav.svelte";
   import { motionMs } from "../lib/reduced-motion";
   import Icon from "./Icon.svelte";
   import Portal from "./Portal.svelte";
@@ -48,21 +49,24 @@
   let flipUp = $state(false);
   let menuPos = $state({ left: 0, top: 0, bottom: 0 });
   let sourceWrap = $state<HTMLElement>();
+  let triggerBtn = $state<HTMLButtonElement>();
   let menuEl = $state<HTMLElement>();
   let text = $state<HTMLElement>();
+  let width = $state(0);
   let height = $state(0);
   let more = $state(false);
   let top = $state(0);
   /** How much text is still below. The fade at the edge is as deep, at most. */
-  const rest = $derived(height > 0 && text ? Math.max(0, text.scrollHeight - text.clientHeight - top) : 0);
+  const rest = $derived(width >= 0 && height > 0 && text ? Math.max(0, text.scrollHeight - text.clientHeight - top) : 0);
 
   $effect(() => {
     const _key = activeKey;
     const _text = intro.text;
+    const _width = width;
     const _height = height;
     const _compact = compact;
     const isOpen = open;
-    void [_key, _text, _height, _compact];
+    void [_key, _text, _width, _height, _compact];
     void tick().then(() => {
       if (!text) return;
       if (!isOpen) more = text.clientHeight > 0 && text.scrollHeight > text.clientHeight + 2;
@@ -74,19 +78,56 @@
     const rect = sourceWrap.getBoundingClientRect();
     const pad = 10;
     const menuW = menuEl?.offsetWidth || 168;
+    const menuH = menuEl?.offsetHeight || 196;
     const left = Math.max(pad, Math.min(Math.round(rect.left), window.innerWidth - menuW - pad));
-    flipUp = window.innerHeight - rect.bottom < 196 && rect.top > 180;
+    flipUp = window.innerHeight - rect.bottom < menuH + 12 && rect.top > window.innerHeight - rect.bottom;
     menuPos = {
       left,
-      top: Math.round(rect.bottom + 6),
-      bottom: Math.round(window.innerHeight - rect.top + 6),
+      top: Math.max(pad, Math.round(rect.bottom + 6)),
+      bottom: Math.max(pad, Math.round(window.innerHeight - rect.top + 6)),
     };
   }
 
-  function toggleMenu() {
-    if (!menuOpen) placeMenu();
-    menuOpen = !menuOpen;
+  function closeMenu(restoreFocus = false) {
+    if (!menuOpen) return;
+    menuOpen = false;
+    if (restoreFocus) {
+      void tick().then(() => triggerBtn?.focus({ preventScroll: true }));
+    }
   }
+
+  function toggleMenu() {
+    if (menuOpen) {
+      closeMenu(true);
+      return;
+    }
+    placeMenu();
+    menuOpen = true;
+    void tick().then(() => {
+      placeMenu();
+      const target =
+        menuEl?.querySelector<HTMLElement>('[role="menuitemradio"][aria-checked="true"]') ??
+        menuEl?.querySelector<HTMLElement>('[role="menuitemradio"], [role="menuitem"]');
+      target?.focus({ preventScroll: true });
+    });
+  }
+
+  $effect(() => {
+    if (!menuOpen) return;
+    const onAncestorScroll = (e: Event) => {
+      if (e.target instanceof Node && menuEl?.contains(e.target)) return;
+      closeMenu(false);
+    };
+    window.addEventListener("scroll", onAncestorScroll, true);
+    const offBack = nav.onBack(() => {
+      closeMenu(true);
+      return true;
+    }, () => menuEl ?? null);
+    return () => {
+      window.removeEventListener("scroll", onAncestorScroll, true);
+      offBack();
+    };
+  });
 
   $effect(() => {
     if (!menuOpen || !menuEl) return;
@@ -95,7 +136,7 @@
 
   function choose(item: Intro) {
     const key = introKey(item);
-    menuOpen = false;
+    closeMenu(true);
     if (key === activeKey) return;
     top = 0;
     text?.scrollTo({ top: 0 });
@@ -105,14 +146,38 @@
   function windowPointerDown(e: PointerEvent) {
     if (!menuOpen) return;
     if (e.target instanceof Node && (sourceWrap?.contains(e.target) || menuEl?.contains(e.target))) return;
-    menuOpen = false;
+    closeMenu(false);
   }
 
   function windowKeyDown(e: KeyboardEvent) {
-    if (!menuOpen || e.key !== "Escape") return;
-    e.preventDefault();
-    e.stopPropagation();
-    menuOpen = false;
+    if (!menuOpen) return;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+      return;
+    }
+    if (e.key === "Tab") {
+      e.preventDefault();
+      closeMenu(true);
+      return;
+    }
+    const items = Array.from(menuEl?.querySelectorAll<HTMLElement>('[role="menuitemradio"], [role="menuitem"]') ?? []);
+    if (!items.length) return;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp" || e.key === "Home" || e.key === "End") {
+      e.preventDefault();
+      e.stopPropagation();
+      const idx = items.indexOf(document.activeElement as HTMLElement);
+      let next = 0;
+      if (e.key === "Home") next = 0;
+      else if (e.key === "End") next = items.length - 1;
+      else if (idx < 0) next = e.key === "ArrowUp" ? items.length - 1 : 0;
+      else next = (idx + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length;
+      items[next]?.focus({ preventScroll: true });
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   }
 </script>
 
@@ -123,25 +188,31 @@
 />
 
 <div class="intro" class:open class:compact>
+  <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
   <p
     style:--rest="{rest}px"
     lang={intro.lang}
+    tabindex={open ? 0 : undefined}
+    role={open ? "region" : undefined}
+    aria-label={open ? t("简介来自 {0}", SOURCES[intro.source].name) : undefined}
     bind:this={text}
+    bind:clientWidth={width}
     bind:clientHeight={height}
     onscroll={() => {
       top = text?.scrollTop ?? 0;
-      if (menuOpen) menuOpen = false;
+      if (menuOpen) closeMenu(false);
     }}
   >{intro.text}</p>
   <div class="foot">
     {#if more || open}
-      <button class="unfold" data-unfold aria-expanded={open} onclick={() => { open = !open; menuOpen = false; if (!open) text?.scrollTo({ top: 0 }); ontoggle?.(open); }}>
+      <button class="unfold" data-unfold aria-expanded={open} onclick={() => { open = !open; closeMenu(false); if (!open) text?.scrollTo({ top: 0 }); ontoggle?.(open); }}>
         {open ? t("收起") : t("展开全文")}<Icon name="chevron-down" size={12} stroke={1.8} />
       </button>
     {/if}
     {#if intros.length > 1}
       <div class="source-wrap" bind:this={sourceWrap}>
         <button
+          bind:this={triggerBtn}
           type="button"
           class="source-pick"
           class:active={menuOpen}
@@ -189,7 +260,7 @@
               href={intro.url}
               target="_blank"
               rel="noreferrer"
-              onclick={() => (menuOpen = false)}
+              onclick={() => closeMenu(false)}
             >
               <span>{t("简介来自 {0}", SOURCES[intro.source].name)}</span>
               <span aria-hidden="true">↗</span>
@@ -310,6 +381,9 @@
     position: fixed;
     z-index: var(--z-popover, 60);
     min-width: 156px;
+    max-height: min(280px, calc(100dvh - 24px));
+    overflow-y: auto;
+    overscroll-behavior: contain;
     padding: var(--menu-padding, 6px);
     border-radius: min(16px, var(--menu-radius, 14px));
     background: var(--menu-bg, var(--pop));

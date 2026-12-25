@@ -90,7 +90,7 @@ export function enrichAllowed(id: string): void {
 export async function fillFromNextmoe(): Promise<number> {
   if (inTauri) {
     const changed = await call<LibraryGame[]>("metadata_fill", { quality: prefs.coverQuality }, []);
-    for (const entry of changed) library.put(entry);
+    if (changed.length) await library.refresh();
     return changed.length;
   }
   const games = library.games.filter(lacksNextmoe);
@@ -99,7 +99,12 @@ export async function fillFromNextmoe(): Promise<number> {
 }
 
 export function lacksNextmoe(game: Game): boolean {
-  return !!game.vndb && !game.works?.some((work) => work.source === "nextmoe" && !!(work.banner || work.bannerImage));
+  return (
+    !!game.vndb &&
+    !game.works?.some(
+      (work) => work.source === "nextmoe" && !!(work.banner || work.banner_image || work.bannerImage),
+    )
+  );
 }
 
 /** Removes one source, or the whole link. */

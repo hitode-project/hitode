@@ -62,13 +62,18 @@ const WORDS_WIDTH = 400, WORDS_HEIGHT = 400;
  * zero cropping and zero intrusion into the left copy column.
  */
 export function idealImmersiveRatio(width: number, height: number): number {
-  const w = Math.max(width || 1920, 860);
-  const h = Math.max(height || 1080, 560);
-  const shelf = shelfHeight(w, h);
-  if (isUpright(w, h)) {
+  const rawW = width || 1920;
+  const rawH = height || 1080;
+  if (isUpright(rawW, rawH)) {
+    const w = Math.max(rawW, 621);
+    const h = Math.max(rawH, 960);
+    const shelf = shelfHeight(w, h);
     const room = Math.max(240, Math.min(h * .56, h - shelf - WORDS_HEIGHT));
     return Math.round(Math.min(2, Math.max(1.25, w / room)) * 100) / 100;
   }
+  const w = Math.max(rawW, 860);
+  const h = Math.max(rawH, 560);
+  const shelf = shelfHeight(w, h);
   const tablet = isCompactLandscape(w, h);
   const floor = h - shelf;
   const hMax = shelf ? floor + shelf * .15 : h;
@@ -76,7 +81,7 @@ export function idealImmersiveRatio(width: number, height: number): number {
   const span = tablet ? .72 : shelf ? .69 : .64;
   const overlap = tablet ? .87 : shelf ? .94 : 1;
   const artW = Math.min(w * span, (w - wordsMin) / overlap);
-  return Math.round(Math.min(2, Math.max(1.12, artW / hMax)) * 100) / 100;
+  return Math.round(Math.min(2, Math.max(1.22, artW / hMax)) * 100) / 100;
 }
 
 /**

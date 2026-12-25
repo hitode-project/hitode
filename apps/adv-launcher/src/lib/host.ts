@@ -21,7 +21,9 @@ export interface Work {
   developers: { name: string }[];
   intros: { lang: string; text: string; machine?: boolean }[];
   image: { thumbnail: string; sexual: number } | null; cover?: string | null;
-  bannerImage?: { thumbnail: string; sexual: number } | null; banner?: string | null;
+  banner_image?: { thumbnail: string; sexual: number } | null;
+  bannerImage?: { thumbnail: string; sexual: number } | null;
+  banner?: string | null;
   /** Entries this source names for the same work elsewhere. */
   vndb?: string; bangumi?: string; steam?: string;
 }

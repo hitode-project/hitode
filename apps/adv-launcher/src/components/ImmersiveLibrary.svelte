@@ -197,6 +197,10 @@
   const shelfSpan = $derived(shelfWidth + arrowRoom);
   /** The game whose whole introduction is open. */
   let reading = $state("");
+  $effect(() => {
+    void game.id;
+    reading = "";
+  });
   const light = $derived<Light | null>(
     // Under Sunbeams, the slanted light guides a card on its own; only wide art melts into its own rays.
     // Under Glow and Type, the card's own soft ambient light guides it into the ground.
@@ -245,6 +249,7 @@
   $effect(() => {
     if (paused) return;
     return spatialNav.onTab((delta) => {
+      if (document.querySelector(".intro-source-menu")) return false;
       step(delta);
       return true;
     });
@@ -252,9 +257,12 @@
   let placed = false;
   $effect(() => {
     const id = game.id;
+    const currentIdx = index;
+    const currentShelfW = shelfWidth;
+    void [currentIdx, currentShelfW];
     void tick().then(() => {
       if (!strip || game.id !== id) return;
-      const tile = strip.children[index] as HTMLElement | undefined;
+      const tile = strip.children[currentIdx] as HTMLElement | undefined;
       if (tile)
         strip.scrollTo({
           left: tile.offsetLeft - (strip.clientWidth - tile.offsetWidth) / 2,
@@ -270,9 +278,16 @@
       event.altKey ||
       event.metaKey ||
       event.ctrlKey ||
-      document.querySelector(".add-game .options, [role=dialog]")
+      document.querySelector(".add-game .options, [role=dialog], .intro-source-menu")
     )
       return;
+    if (
+      (event.key === "ArrowDown" || event.key === "ArrowUp") &&
+      document.activeElement instanceof HTMLElement &&
+      document.activeElement.matches(".intro.open p")
+    ) {
+      return;
+    }
     if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       step(event.key === "ArrowLeft" ? -1 : 1);
       event.preventDefault();
@@ -298,7 +313,9 @@
   function swipe(node: HTMLElement) {
     let origin: { id: number; x: number; y: number } | undefined;
     const down = (e: PointerEvent) => {
-      if (e.isPrimary && !e.button) origin = { id: e.pointerId, x: e.clientX, y: e.clientY };
+      if (!e.isPrimary || e.button) return;
+      if (e.target instanceof Element && e.target.closest(".intro.open p, button, a, input, [role=menu]")) return;
+      origin = { id: e.pointerId, x: e.clientX, y: e.clientY };
     };
     const cancel = (e: PointerEvent) => {
       if (origin && e.pointerId === origin.id) origin = undefined;
@@ -982,9 +999,9 @@
     background: none;
     mask-image: linear-gradient(to right, transparent, #000 calc(var(--edge) * .8), #000 calc(100% - 56px), transparent);
   }
-  /* By day the ground of a dark cover ends nearly black, under the arrows too. */
-  .deep.large .prev,
-  .deep.large .next {
+  /* By day the ground of a dark cover ends nearly black beside the strip, under the arrows too. */
+  .deep.large:not(.upright) .prev,
+  .deep.large:not(.upright) .next {
     background: #fff3;
     color: white;
   }

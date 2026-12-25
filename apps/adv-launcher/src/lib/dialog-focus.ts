@@ -6,9 +6,15 @@ const openers = new WeakMap<Element, HTMLElement[]>();
 let left: EventTarget | null = null;
 if (typeof document !== "undefined") document.addEventListener("focusout", (event) => (left = event.target), true);
 
+function visible(el: HTMLElement): boolean {
+  if (typeof el.checkVisibility === "function") {
+    return el.checkVisibility({ visibilityProperty: true });
+  }
+  return el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+}
+
 function reachable(el: HTMLElement): boolean {
-  return el.isConnected && !el.closest("[inert]") && !el.matches(":disabled") &&
-    el.checkVisibility({ visibilityProperty: true });
+  return el.isConnected && !el.closest("[inert]") && !el.matches(":disabled") && visible(el);
 }
 
 function tabStops(node: HTMLElement): HTMLElement[] {

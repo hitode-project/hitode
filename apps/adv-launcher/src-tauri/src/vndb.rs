@@ -126,7 +126,12 @@ impl Image {
         {
             return Ok(name);
         }
-        attempt(&self.thumbnail, CoverQuality::Low)
+        let thumb_tier = if self.url.is_none() {
+            quality
+        } else {
+            CoverQuality::Low
+        };
+        attempt(&self.thumbnail, thumb_tier)
     }
 }
 
@@ -692,6 +697,7 @@ pub async fn cover_current(
     app: tauri::AppHandle,
     id: String,
     slot: Option<String>,
+    url: Option<String>,
 ) -> Result<String, String> {
     let immersive = slot.as_deref() == Some("immersive");
     tauri::async_runtime::spawn_blocking(move || {
@@ -699,20 +705,36 @@ pub async fn cover_current(
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = &library.games[library.game(&id).map_err(|e| e.to_string())?];
-        let name = if immersive {
+        let requested = url
+            .as_deref()
+            .map(crate::covers::normalize_stored)
+            .filter(|candidate| {
+                game.custom_cover.as_deref() == Some(candidate.as_str())
+                    || game.immersive_cover.as_deref() == Some(candidate.as_str())
+                    || game.vndb.as_ref().and_then(|vn| vn.cover.as_deref())
+                        == Some(candidate.as_str())
+                    || game.works.iter().any(|work| {
+                        work.cover.as_deref() == Some(candidate.as_str())
+                            || work.banner.as_deref() == Some(candidate.as_str())
+                    })
+            });
+        let name = if let Some(exact) = requested.as_deref() {
+            exact
+        } else if immersive {
             game.immersive_cover
-                .as_ref()
-                .or_else(|| game.works.iter().find_map(|work| work.banner.as_ref()))
-                .or(game.custom_cover.as_ref())
-                .or_else(|| game.vndb.as_ref()?.cover.as_ref())
-                .or_else(|| game.works.iter().find_map(|work| work.cover.as_ref()))
+                .as_deref()
+                .or_else(|| game.works.iter().find_map(|work| work.banner.as_deref()))
+                .or(game.custom_cover.as_deref())
+                .or_else(|| game.vndb.as_ref()?.cover.as_deref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_deref()))
+                .ok_or("Missing cover")?
         } else {
             game.custom_cover
-                .as_ref()
-                .or_else(|| game.vndb.as_ref()?.cover.as_ref())
-                .or_else(|| game.works.iter().find_map(|work| work.cover.as_ref()))
-        }
-        .ok_or("Missing cover")?;
+                .as_deref()
+                .or_else(|| game.vndb.as_ref()?.cover.as_deref())
+                .or_else(|| game.works.iter().find_map(|work| work.cover.as_deref()))
+                .ok_or("Missing cover")?
+        };
         let (mime, bytes) = crate::covers::read_for_protocol(&dir, name).ok_or("Missing cover")?;
         drop(library);
         Ok(format!(

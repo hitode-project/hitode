@@ -213,7 +213,7 @@
   const captions = $derived(!compactLayout && prefs.cardText !== "hidden");
   const shapes = $derived(items.map((g) => stickerTraits(g.id)));
   const tiles = $derived(items.map((g, i) => ({
-    id: g.id, traits: shapes[i]!, ratio: ratios.get(g.coverUrl ?? "") ?? 5 / 7,
+    id: g.id, traits: shapes[i]!, ratio: ratios.get(g.coverUrl ?? g.immersiveUrl ?? "") ?? 5 / 7,
   })));
   const layout = $derived(
     stickers(
@@ -254,7 +254,7 @@
     }
     pendingRatios.clear();
     if (ratios.size > items.length + 32) {
-      const live = new Set(items.map((g) => g.coverUrl).filter((u): u is string => !!u));
+      const live = new Set(items.map((g) => g.coverUrl ?? g.immersiveUrl).filter((u): u is string => !!u));
       for (const url of ratios.keys()) {
         if (!live.has(url)) ratios.delete(url);
       }
@@ -777,7 +777,7 @@
             <span class="mount"
               ><span class="paper">
                 <Cover {game} measure={ratio} lazy={i >= 24} windowed />
-                {#if !game.coverUrl}<span class="fallback">{game.title}</span>{/if}
+                {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
                 {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
@@ -812,7 +812,7 @@
 <div class="player-host" inert={paused || !selected || parked}>
   {#if selected && !parked}
     {@const game = selected}
-    {@const ratio = ratios.get(game.coverUrl ?? "") ?? 5 / 7}
+    {@const ratio = ratios.get(game.coverUrl ?? game.immersiveUrl ?? "") ?? 5 / 7}
     <div
       class="player"
       class:tidy

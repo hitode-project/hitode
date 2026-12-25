@@ -59,42 +59,28 @@
     { icon: "discussions", label: "反馈与讨论", detail: "Issues & Discussions", url: `${REPO_URL}/issues` },
   ];
 
-  const creditGroups: readonly { label: string; items: readonly [string, string][] }[] = [
+  const creditGroups: readonly { label: string; items: readonly string[] }[] = [
     {
       label: "运行核心",
-      items: [
-        ["Wine", "https://www.winehq.org/"],
-        ["FreeType", "https://freetype.org/"],
-        ["iced-x86", "https://github.com/icedland/iced"],
-        ["Berkeley SoftFloat", "http://www.jhauser.us/arithmetic/SoftFloat.html"],
-      ],
+      items: ["Wine", "FreeType", "iced-x86", "Berkeley SoftFloat"],
     },
     {
       label: "音画与超分",
       items: [
-        ["FFmpeg", "https://ffmpeg.org/"],
-        ["libtheora", "https://www.theora.org/"],
-        ["OpenAL Soft", "https://openal-soft.org/"],
-        ["OxiSynth", "https://github.com/PolyMeilex/OxiSynth"],
-        ["Magpie", "https://github.com/Blinue/Magpie"],
-        ["Anime4K", "https://github.com/bloc97/Anime4K"],
-        ["CuNNy", "https://github.com/funnyplanter/CuNNy"],
-        ["ArtCNN", "https://github.com/Artoriuz/ArtCNN"],
-        ["IllustrationJaNai", "https://github.com/the-database/mpv-upscale-2x_animejanai"],
+        "FFmpeg",
+        "libtheora",
+        "OpenAL Soft",
+        "OxiSynth",
+        "Magpie",
+        "Anime4K",
+        "CuNNy",
+        "ArtCNN",
+        "IllustrationJaNai",
       ],
     },
     {
       label: "平台与资料",
-      items: [
-        ["StikDebug", "https://github.com/StikDebug/StikDebug"],
-        ["idevice", "https://github.com/jkcoxson/idevice"],
-        ["Moonlight", "https://moonlight-stream.org/"],
-        ["Tauri", "https://tauri.app/"],
-        ["Svelte", "https://svelte.dev/"],
-        ["VNDB", "https://vndb.org/"],
-        ["NextMoe", "https://www.kungal.com/"],
-        ["Bangumi", "https://bgm.tv/"],
-      ],
+      items: ["StikDebug", "idevice", "Moonlight", "Tauri", "Svelte", "VNDB", "NextMoe", "Bangumi"],
     },
   ];
 
@@ -253,8 +239,8 @@
           <span class="group-name">{t(group.label)}</span>
           <div class="credit-clip">
             <p class="credit-list">
-              {#each group.items as [name, url] (name)}
-                <span class="credit-item"><a href={url} target="_blank" rel="noreferrer">{name}</a></span>
+              {#each group.items as name (name)}
+                <span class="credit-item"><span class="credit-name">{name}</span></span>
               {/each}
             </p>
           </div>
@@ -578,14 +564,8 @@
     color: var(--fg3);
     opacity: 0.55;
   }
-  .credit-list a {
+  .credit-name {
     color: var(--fg2);
-    text-decoration: none;
-  }
-  .credit-list a:hover {
-    color: var(--accent);
-    text-decoration: underline;
-    text-underline-offset: 3px;
   }
 
   .license-bar {

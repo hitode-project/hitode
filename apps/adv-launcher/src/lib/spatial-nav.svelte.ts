@@ -190,7 +190,7 @@ function findScrollContainer(layer: HTMLElement): HTMLElement | null {
     }
   };
   check(layer);
-  for (const el of layer.querySelectorAll<HTMLElement>(".scroll, main, .middle, .items, .grid, .detail-body, .list")) {
+  for (const el of layer.querySelectorAll<HTMLElement>(".scroll, main, .middle, .items, .grid, .detail-body, .list, .intro.open p")) {
     check(el);
   }
   return best;

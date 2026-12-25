@@ -59,6 +59,7 @@
   import {
     coverUpscaleMode,
     knownCoverDimensions,
+    rememberCoverDimensions,
     requestCoverUpscale,
     resolvedCoverUrl,
   } from "../lib/cover-upscale.svelte";
@@ -189,33 +190,37 @@
   });
 </script>
 
-{#snippet photo(rawUrl: string, srcUrl: string)}
+{#snippet photo(owner: { id: string; rawUrl: string; srcUrl: string })}
   <img
     {@attach develop}
-    loading={lazy ? "lazy" : "eager"} decoding="async" src={srcUrl} alt="" draggable="false"
+    loading={lazy ? "lazy" : "eager"} decoding="async" src={owner.srcUrl} alt="" draggable="false"
     onload={(event) => {
       const img = event.currentTarget;
-      if (!(img instanceof HTMLImageElement) || !img.naturalHeight || rawUrl !== baseUrl) return;
-      if (upscale && !hidden && srcUrl === rawUrl) {
-        requestCoverUpscale(game.id, rawUrl, img.naturalWidth, img.naturalHeight);
+      if (!(img instanceof HTMLImageElement) || !img.naturalHeight) return;
+      if (owner.id !== game.id || owner.rawUrl !== baseUrl) return;
+      if (owner.srcUrl === owner.rawUrl) {
+        rememberCoverDimensions(owner.rawUrl, img.naturalWidth, img.naturalHeight);
+        if (upscale && !hidden) {
+          requestCoverUpscale(owner.id, owner.rawUrl, img.naturalWidth, img.naturalHeight);
+        }
       }
       const aspect = img.naturalWidth / img.naturalHeight;
-      if (measure || hero) aspects.set(game, { url: rawUrl, ratio: aspect });
+      if (measure || hero) aspects.set(game, { url: owner.rawUrl, ratio: aspect });
       if (ontint || onart) {
-        loaded = { url: rawUrl, ratio: aspect, image: img };
+        loaded = { url: owner.rawUrl, ratio: aspect, image: img };
       } else if (hero || measure) {
-        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url: rawUrl, image: img };
-        loaded = { url: rawUrl, ratio: aspect };
+        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url: owner.rawUrl, image: img };
+        loaded = { url: owner.rawUrl, ratio: aspect };
       }
-      measure?.(rawUrl, aspect);
+      measure?.(owner.rawUrl, aspect);
     }}
     onerror={(event) => {
       if (event.currentTarget instanceof HTMLImageElement) event.currentTarget.hidden = true;
-      if (rawUrl !== baseUrl) return;
+      if (owner.id !== game.id || owner.rawUrl !== baseUrl) return;
       if (blend || onart) loaded = undefined;
       pendingHueImage = undefined;
       onart?.(undefined);
-      measure?.(rawUrl, 0);
+      measure?.(owner.rawUrl, 0);
     }}
   />
 {/snippet}
@@ -240,17 +245,21 @@
     {#if baseUrl && inWindow}
       {@const url = baseUrl}
       {@const shownUrl = displayUrl ?? url}
+      {@const ownerId = game.id}
       {#if blend && !hidden}
         <!-- A new key even on A → B → A: resuming an outgoing image would
              skip its load event and leave B's dimensions on A. -->
-        {@const frame = { url }}
+        {@const frame = { id: ownerId, rawUrl: url, srcUrl: shownUrl }}
         {#key frame}
           <div class="frame" out:fade={{ duration: 210 }}>
-            {@render photo(frame.url, shownUrl)}
+            {@render photo(frame)}
           </div>
         {/key}
       {:else}
-        {#key url}{@render photo(url, shownUrl)}{/key}
+        {#key `${ownerId}|${url}`}
+          {@const snap = { id: ownerId, rawUrl: url, srcUrl: shownUrl }}
+          {@render photo(snap)}
+        {/key}
       {/if}
     {/if}
   </div>

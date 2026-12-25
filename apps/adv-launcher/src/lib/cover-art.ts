@@ -5,7 +5,7 @@ import type { LibraryGame, Novel, Work } from "./host";
 import { library } from "./library.svelte";
 import { previewNovels } from "./fake-import";
 import { t } from "./i18n.svelte";
-import { OTHER_SOURCES, SOURCES, sourceOrder, workFacts } from "./metadata";
+import { automaticSources, SOURCES, sourceOrder, workFacts } from "./metadata";
 import { coverQuery, cropBox, type Crop } from "./cover-crop";
 
 export type CoverSlot = "cover" | "immersive";
@@ -79,13 +79,15 @@ export function workCovers(game: Pick<Game, "works">): Choice[] {
   const order = sourceOrder(prefs.sourceOrder, "");
   return [...(game.works ?? [])]
     .sort((a, b) => order.indexOf(a.source) - order.indexOf(b.source))
-    .flatMap(({ source, id, image, bannerImage }) => {
+    .flatMap((w) => {
+      const { source, id, image } = w;
+      const bannerImg = w.banner_image ?? w.bannerImage;
       const list: Choice[] = [];
-      if (bannerImage) {
+      if (bannerImg) {
         list.push({
           kind: "banner",
           title: `${SOURCES[source].name} Banner`,
-          image: bannerImage,
+          image: bannerImg,
           work: { source, id },
         });
       }
@@ -196,7 +198,9 @@ export async function versions(vn: Novel, page: number): Promise<Choices> {
 async function source(game: Pick<Game, "id" | "vndb">, choice: Choice, slot: CoverSlot = "cover") {
   if (choice.original) return choice.original;
   if (!inTauri) return choice.kind === "main" && !choice.work ? game.vndb?.cover || choice.image.thumbnail : choice.image.thumbnail;
-  if (choice.kind === "current") return call("cover_current", { id: game.id, slot }, "");
+  if (choice.kind === "current") {
+    return call("cover_current", { id: game.id, slot, url: choice.image.thumbnail }, "");
+  }
   if (choice.kind === "screenshot" && choice.localShot) {
     return readGameScreenshot(game.id, choice.localShot);
   }
@@ -338,8 +342,7 @@ export async function refreshCover(game: Game, replace: boolean) {
     );
     if (!entry) throw Error(t("保存失败"));
     library.put(entry);
-    const order = sourceOrder(prefs.sourceOrder);
-    const extras = [...OTHER_SOURCES].sort((a, b) => order.indexOf(a) - order.indexOf(b));
+    const extras = automaticSources(prefs);
     for (const source of extras) {
       const enriched = await call<LibraryGame | null>(
         "metadata_enrich",

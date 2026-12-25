@@ -43,6 +43,9 @@ export function placeholderCover(id: string): string {
 /** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
   const facts = workFacts(g, prefs.sourceOrder);
+  const bannerNsfw = (g.works ?? []).some(
+    (w) => !!w.banner && ((w.banner_image ?? w.bannerImage)?.sexual ?? 0) >= 1,
+  );
   return {
     id: g.id,
     title: g.title,
@@ -61,7 +64,7 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
     lastPlayed: g.lastPlayed,
     playMinutes: Math.round(g.playSeconds / 60),
     favorite: g.favorite,
-    nsfw: g.nsfw,
+    nsfw: g.nsfw || bannerNsfw,
     offline: g.offline,
     daily: days(g.daily),
     history: g.daily,

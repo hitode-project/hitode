@@ -433,7 +433,7 @@ fn cached_url(
     if (size.width as u32) < min_width || (size.height as u32) < min_height {
         return None;
     }
-    covers::upscaled_url_for(filter, &cache_name)
+    covers::upscaled_url_for(filter, &cache_name).map(|url| format!("{url}?w={}", size.width))
 }
 
 fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold, allow_4x: bool) -> u32 {
@@ -590,7 +590,8 @@ fn process_one(
     };
     let encoded = encode_jpeg(w * out_scale, h * out_scale, &scaled)?;
     store_upscaled(app_data_dir, filter_name, &cache_name, &encoded).map_err(|e| e.to_string())?;
-    Ok(covers::upscaled_url_for(filter_name, &cache_name))
+    Ok(covers::upscaled_url_for(filter_name, &cache_name)
+        .map(|url| format!("{url}?w={}", w * out_scale)))
 }
 
 type Key = (String, &'static str);
@@ -897,7 +898,13 @@ mod tests {
         .expect("low-res cover should produce upscaled url");
         assert!(url.contains("/upscaled/anime4k/"));
 
-        let req_path = url.split("localhost").nth(1).unwrap();
+        let req_path = url
+            .split("localhost")
+            .nth(1)
+            .unwrap()
+            .split('?')
+            .next()
+            .unwrap();
         let (mime, bytes) = covers::read_for_protocol(&dir, req_path).unwrap();
         assert_eq!(mime, "image/jpeg");
         let out_size = imagesize::blob_size(&bytes).unwrap();

@@ -11,11 +11,12 @@ export async function readPalette(image: HTMLImageElement, id: string, current: 
   // Custom-protocol covers display normally but may taint the canvas. Read a
   // copy through the native API instead, and keep it under the cover's URL.
   const copy = new Image();
+  const key = image.currentSrc || image.src;
   try {
-    copy.src = await call<string>("cover_current", { id }, "");
+    copy.src = await call<string>("cover_current", { id, url: key || null }, "");
     if (!current()) return;
     await copy.decode();
-    return current() ? imagePalette(copy, image.currentSrc || image.src) : undefined;
+    return current() ? imagePalette(copy, key) : undefined;
   } catch {
     // Missing or unreadable art uses the theme fallback.
     return undefined;
