@@ -1390,7 +1390,7 @@ impl Presenter for Headless {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::super::{AlphaMode, DepthFormat};
     use super::*;
     use adv_gpu::encode::{Load, Store};
@@ -1443,7 +1443,13 @@ mod tests {
     }
 
     fn open() -> Option<(Device, Queue)> {
+        open_with_granularity(None)
+    }
+    fn open_with_granularity(
+        render_area_granularity: Option<(u32, u32)>,
+    ) -> Option<(Device, Queue)> {
         match Device::open(&adv_gpu::queue::DeviceOptions {
+            render_area_granularity,
             software: !cfg!(any(target_vendor = "apple", target_os = "android")),
             validation: !cfg!(target_os = "android"),
             label: "owner test",
@@ -1533,6 +1539,19 @@ mod tests {
     struct RecordingPresenter {
         display: Arc<Display>,
         notify: Option<mpsc::Sender<u64>>,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    pub(in crate::gpu::native) fn swap_gpu() -> Option<super::super::Gpu> {
+        let (device, queue) = open_with_granularity(Some((32, 32)))?;
+        let display = Arc::new(Display::default());
+        display
+            .presentable
+            .store(cfg!(target_os = "android"), Ordering::Release);
+        let presenter = RecordingPresenter {
+            display,
+            notify: None,
+        };
+        Some(super::super::Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap())
     }
     impl Presenter for RecordingPresenter {
         fn presentable(&self, _: u32, _: u32) -> bool {
@@ -2051,6 +2070,58 @@ struct Color {rgba:vec4<f32>}
         let last = h.frame_image(3);
         assert_ne!(last.id(), private.id());
         assert_eq!(h.read(&fixed(last)), expected);
+    }
+
+    // spec: GFX-REC-5
+    #[test]
+    fn swap_repair_preserves_split_bands_and_their_neighbours() {
+        let Some((device, queue)) = open_with_granularity(Some((32, 32))) else {
+            return;
+        };
+        let mut h = Harness::new(device, queue);
+        h.display
+            .presentable
+            .store(cfg!(target_os = "android"), Ordering::Release);
+        let image = swap(320, 180);
+        h.producer.push(color(&image));
+        h.producer
+            .push(clear(rect(0, 0, 320, 180), [1., 0., 0., 1.]));
+        h.producer.push(present(&image, whole(&image), 1));
+        let bands = [
+            rect(0, 0, 320, 40),
+            rect(56, 40, 80, 8),
+            rect(0, 128, 320, 8),
+            rect(240, 136, 48, 8),
+        ];
+        for &band in &bands {
+            h.producer.push(clear(band, [0., 1., 0., 1.]));
+        }
+        h.producer.push(present(&image, damage(&image, &bands), 2));
+        h.drain();
+        let first = h.frame_image(0).id();
+        drop(h.display.frames.lock().unwrap().pop_front());
+        // Reuse frame one's buffer without repainting either band.
+        let patch = rect(8, 80, 8, 8);
+        h.producer.push(clear(patch, [0., 0., 1., 1.]));
+        h.producer
+            .push(present(&image, damage(&image, &[patch]), 3));
+        h.drain();
+        let current = h.frame_image(1);
+        assert_eq!(current.id(), first);
+        let bytes = h.read(&fixed(current));
+        assert_eq!(bytes.len(), 320 * 180 * 4);
+        for (i, &pixel) in bytes.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i as u32 % 320, i as u32 / 320);
+            let inside = |r: &Rect| (r.x..r.x + r.w).contains(&x) && (r.y..r.y + r.h).contains(&y);
+            let expected = if inside(&patch) {
+                [255, 0, 0, 255]
+            } else if bands.iter().any(inside) {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            assert_eq!(pixel, expected, "pixel {x},{y}");
+        }
     }
 
     // spec: GFX-REC-5

@@ -50,6 +50,8 @@ API 30+ grants direct access through `MANAGE_EXTERNAL_STORAGE`. API 29 uses lega
 
 SurfaceControl MUST retain its own window reference. Window replacement and loss MUST poke the owner without waiting for a guest frame. Replacement MUST rebuild only the compositor, retaining detached leases and display pools while presentation is suspended. Rebuilding MUST reattach the same images without encoding, and the owner MUST run at `PRIORITY_DISPLAY` without core affinity.
 
+Direct swap damage on Mali MUST cover whole tiles in buffer coordinates, clipped to the buffer edges before any display transform. Other SurfaceControl layers keep the planner's coverage. A damage extent that differs from the buffer requires a whole-buffer hint.
+
 If an RGB buffer allocation or import reports unavailability or memory exhaustion
 with Qualcomm UBWC enabled, the pool tries the same size once without UBWC.
 

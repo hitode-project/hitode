@@ -7,6 +7,30 @@ use adv_device::gpu::{
     test_support::{self, Frame},
 };
 
+// spec: GFX-REC-5, GFX-SWAP-1
+#[test]
+fn translated_parts_keep_offsets_at_clipped_tile_and_image_edges() {
+    let rect = |x, y, w, h| Rect { x, y, w, h };
+    let mut damage = Region::empty((133, 77));
+    damage.add(rect(24, 8, 16, 1).into());
+    damage.add(rect(128, 74, 1, 1).into());
+    let logical = damage.clone();
+    let source = rect(41, 31, 116, 68);
+    let destination = rect(13, 7, 116, 68);
+    let mut scratch = Vec::new();
+    let parts = translated_parts(&damage, (32, 32), source, destination, &mut scratch);
+    assert!(parts.eq([
+        (rect(41, 31, 51, 25), rect(13, 7, 51, 25)),
+        (rect(156, 88, 1, 11), rect(128, 64, 1, 11)),
+    ]));
+    assert_eq!(damage, logical);
+    let native = translated_parts(&damage, (1, 1), source, destination, &mut scratch);
+    assert!(native.eq([
+        (rect(52, 32, 16, 8), rect(24, 8, 16, 8)),
+        (rect(156, 96, 1, 3), rect(128, 72, 1, 3)),
+    ]));
+}
+
 fn env(machine: &mut Machine<JitCpu>) -> Env<'_> {
     Env {
         context: machine.sys.current,

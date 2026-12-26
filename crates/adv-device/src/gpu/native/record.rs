@@ -2782,6 +2782,36 @@ impl Gpu {
         destination: &Image,
         region: Rect,
     ) -> Result<(), Error> {
+        // A guest destination or execution clip can cut a swap tile. A point
+        // draw lets the render pass preserve the rest of the tile without
+        // reading outside the source rectangle.
+        if let Storage::Swap(swap) = &destination.storage
+            && self.device.caps().swap_copy_granularity != (1, 1)
+        {
+            let granularity = self.device.caps().swap_copy_granularity;
+            let area = self.clip.map_or(region, |clip| region.clipped(clip)).into();
+            if adv_gpu::region::align_rect(area, granularity, swap.size) != area
+                && match &source.storage {
+                    Storage::Swap(_) => true,
+                    Storage::Fixed { image, .. } => image
+                        .desc()
+                        .usage
+                        .contains(adv_gpu::resource::Usage::SAMPLED),
+                }
+            {
+                // A same-format copy transfers the stored alpha bits even
+                // when ordinary sampling would force opaque alpha.
+                let mut raw = source.clone();
+                raw.alpha = gpu::AlphaMode::Stored;
+                return self.enqueue_blit(
+                    &raw,
+                    BlitMapping::between(rectangle, region),
+                    destination,
+                    region,
+                    Filter::Nearest,
+                );
+            }
+        }
         self.check()?;
         self.execution.worker.admit_cmd(0, self.wake.get())?;
         self.execution.worker.push(
@@ -3451,6 +3481,132 @@ mod tests {
             read(&mut gpu, &target.image),
             [0, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255]
         );
+    }
+
+    // spec: GFX-REC-5, GFX-SWAP-1
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn clipped_swap_copy_preserves_border_mapping_and_stored_alpha() {
+        let Some(mut gpu) = super::super::owner::tests::swap_gpu() else {
+            return;
+        };
+        let src = gpu.presentation_target(80, 48, false).unwrap();
+        let dst = gpu.presentation_target(72, 48, false).unwrap();
+        gpu.clear(&src, Some([1., 0., 0., 0.25]), None).unwrap();
+        gpu.set_clip(Some(Rect {
+            x: 32,
+            y: 0,
+            w: 48,
+            h: 48,
+        }));
+        gpu.clear(&src, Some([0., 1., 0., 0.5]), None).unwrap();
+        gpu.set_clip(None);
+        let pixels = read(&mut gpu, &src.image);
+        let src = src.with_alpha_mode(gpu::AlphaMode::Opaque);
+        gpu.clear(&dst, Some([0., 0., 1., 1.]), None).unwrap();
+        let mut expected = read(&mut gpu, &dst.image);
+        let draws = gpu.draw_count();
+        let from = Rect {
+            x: 8,
+            y: 0,
+            w: 64,
+            h: 32,
+        };
+        gpu.set_clip(Some(Rect {
+            x: 13,
+            y: 7,
+            w: 30,
+            h: 22,
+        }));
+        gpu.copy(&src.image, from, &dst.image, 0, 0).unwrap();
+        gpu.set_clip(None);
+        assert_eq!(gpu.draw_count(), draws + 1);
+        for y in 7..29 {
+            let start = (y * 80 + 21) * 4;
+            let dest = (y * 72 + 13) * 4;
+            expected[dest..dest + 120].copy_from_slice(&pixels[start..start + 120]);
+        }
+        let actual = read(&mut gpu, &dst.image);
+        assert_eq!(actual.len(), expected.len());
+        for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                &expected[i * 4..][..4],
+                "pixel {},{}",
+                i % 72,
+                i / 72
+            );
+        }
+        gpu.copy(&src.image, from, &dst.image, 0, 0).unwrap();
+        assert_eq!(gpu.draw_count(), draws + 1, "aligned copy stays native");
+    }
+
+    // spec: GFX-REC-5, GFX-SWAP-1
+    #[test]
+    #[cfg(not(target_vendor = "apple"))]
+    fn partial_swap_uploads_survive_rotation_without_extra_draws() {
+        let Some(mut gpu) = super::super::owner::tests::swap_gpu() else {
+            return;
+        };
+        let target = gpu.presentation_target(97, 111, false).unwrap();
+        let image = &target.image;
+        gpu.clear(&target, Some([1., 0., 0., 1.]), None).unwrap();
+        let mut expected = read(&mut gpu, image);
+        gpu.present(
+            image,
+            Region::whole((97, 111)),
+            1,
+            Arc::from([]),
+            Arc::from([]),
+        )
+        .unwrap();
+        let draws = gpu.draw_count();
+        let mut damage = Region::empty((97, 111));
+        for (y, color) in [(40, [3, 71, 109, 137]), (103, [201, 13, 83, 99])] {
+            let r = Rect {
+                x: 13,
+                y,
+                w: 69,
+                h: 8,
+            };
+            let row = color.repeat(69);
+            if y == 40 {
+                let mut padded = row.clone();
+                padded.resize(288, 0);
+                gpu.upload_arc(image, r, 288, Arc::new(padded.repeat(8)))
+                    .unwrap();
+            } else {
+                let staged = gpu
+                    .stage(276, 8, |write| {
+                        for j in 0..8 {
+                            write(j, &row);
+                        }
+                        Ok::<(), ()>(())
+                    })
+                    .unwrap()
+                    .unwrap();
+                gpu.upload_staged(image, r, &staged).unwrap();
+            }
+            damage.add(r.into());
+            for j in y..y + 8 {
+                let start = (j as usize * 97 + 13) * 4;
+                expected[start..start + row.len()].copy_from_slice(&row);
+            }
+        }
+        assert_eq!(gpu.draw_count(), draws);
+        gpu.present(image, damage, 2, Arc::from([]), Arc::from([]))
+            .unwrap();
+        let actual = read(&mut gpu, image);
+        assert_eq!(actual.len(), expected.len());
+        for (i, pixel) in actual.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                pixel,
+                &expected[i * 4..][..4],
+                "pixel {},{}",
+                i % 97,
+                i / 97
+            );
+        }
     }
 
     // Authored padded 2x2 texture with exact nearest pixels.

@@ -174,9 +174,9 @@ fn partial_execution_scissors_align_to_render_area_granularity() {
     };
     let lower = Rect {
         x: 0,
-        y: 495,
+        y: 505,
         w: 800,
-        h: 105,
+        h: 95,
     };
     let target = crate::record::ResourceKey((1, 0), 0, 0);
     let slot = 42u128;
@@ -217,6 +217,9 @@ fn partial_execution_scissors_align_to_render_area_granularity() {
             analysis.record(&draw, [10 + frame, 0], &contents, &[], None, false);
             analysis.plan(false, slot, granularity, &contents);
             if frame == 1 {
+                let mut changed = Region::empty((full.w, full.h));
+                changed.add(lower.into());
+                assert_eq!(analysis.changed[&slot], changed);
                 let clips = analysis
                     .effective_clip(0)
                     .expect("frame 1 should execute partially")
@@ -233,13 +236,22 @@ fn partial_execution_scissors_align_to_render_area_granularity() {
         plan_lower((1, 1)),
         vec![Rect {
             x: 0,
-            y: 488,
+            y: 504,
             w: 800,
-            h: 112,
+            h: 96,
         }]
     );
     assert_eq!(
         plan_lower((16, 16)),
+        vec![Rect {
+            x: 0,
+            y: 496,
+            w: 800,
+            h: 104,
+        }]
+    );
+    assert_eq!(
+        plan_lower((32, 32)),
         vec![Rect {
             x: 0,
             y: 480,

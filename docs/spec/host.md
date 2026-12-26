@@ -148,6 +148,8 @@ Optimized kernels MUST retain the selected model, weights and arithmetic precisi
 **Rule**: Compositor capabilities MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling MUST preserve sharp-bilinear sampling over the compositor's black base.
 **Verification**: Test
 
+Output rectangles MUST stay disjoint and aligned to the output tile grid when coarsened to the rectangle limit. The outermost tiles stop at the image edges.
+
 The executor MUST use one render pass per target, including every composed video draw. Its recorder MUST hold pass counts and supported GPU timestamps.
 
 ### HOST-VIEW-10 Damage-limited upscaling

@@ -142,6 +142,7 @@ pub(super) fn query(raw: &ProtocolObject<dyn MTLDevice>) -> Caps {
         features,
         ieee_f32: true,
         modern: Modern::empty(),
+        swap_copy_granularity: (1, 1),
         limits: Limits {
             max_image_2d: if raw.supportsFamily(MTLGPUFamily::Apple10) {
                 32768

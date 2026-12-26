@@ -602,12 +602,13 @@ fn tiles(
     reach: u32,
     size: (u32, u32),
 ) -> Tiles {
-    let target = swapped(output, rotation);
-    // Dilated tiles overlap; the region keeps their union exact.
-    let mut cover = Region::empty(target);
-    for r in damage.rects() {
-        let r = Rect::from(r);
-        cover.add({
+    let mut mapped;
+    let cover = if canvas == output && rotation == Rotation::None && reach == 0 {
+        damage
+    } else {
+        mapped = Region::empty(swapped(output, rotation));
+        damage.for_each_rect(|r| {
+            let r = Rect::from(r);
             let x = r.x.saturating_sub(reach);
             let y = r.y.saturating_sub(reach);
             let r = Rect {
@@ -616,17 +617,14 @@ fn tiles(
                 w: end_x(r).saturating_add(reach).min(canvas.0) - x,
                 h: end_y(r).saturating_add(reach).min(canvas.1) - y,
             };
-            let r = rotate(map(r, canvas, output), output, rotation);
-            adv_gpu::region::align_rect(r.into(), size, target)
+            mapped.add(rotate(map(r, canvas, output), output, rotation).into());
         });
-    }
+        &mapped
+    };
     const MAX_TILES: usize = 64;
-    let mut parts = Vec::new();
-    cover.parts_into(MAX_TILES, &mut parts);
-    Tiles {
-        size,
-        rects: parts.into_iter().map(Into::into).collect(),
-    }
+    let mut rects = Vec::new();
+    cover.aligned_parts_into_as(MAX_TILES, size, &mut rects);
+    Tiles { size, rects }
 }
 /// Window layers: each at one integer scale near the host's, the largest
 /// the view holds, so its pixels stay whole and crisp; its center over the
