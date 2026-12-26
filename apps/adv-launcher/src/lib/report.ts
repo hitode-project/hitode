@@ -296,6 +296,16 @@ export function gameCrashed({ run, failure }: { run?: ReportRun | null; failure?
   return run.crash === "winedbg" || (run.crash === "main" && !run.failed_is_child);
 }
 
+/** Only the player can say whether a slow or static game actually froze. */
+export function manualSituation(
+  { run, timeline, failure, hang }: Pick<ReportInput, "run" | "timeline" | "failure" | "hang">,
+  running: boolean,
+): Situation {
+  if (running || run?.stop === "live_snapshot" || run?.stop === "user_force_close" || run?.stop === "user_close") return "other";
+  if (failure) return timeline?.frames ? "crash" : "no_start";
+  return timeline?.frames || hang ? "other" : "no_start";
+}
+
 export function situationOutcome(situation: Situation): Outcome {
   if (situation === "ok") return "ok";
   return ["no_start", "freeze", "crash"].includes(situation) ? "failed" : "issues";

@@ -7,12 +7,12 @@ import { reportedSystem } from "./advanced";
 import { prefs } from "./prefs.svelte";
 import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
-import { forceCloseSymptom, type LaunchProblem } from "./launch-problem";
+import type { LaunchProblem } from "./launch-problem";
 import type { CrashEntry } from "./failures.svelte";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
 import { vndbId, workKey } from "./metadata";
-import { buildReport, crashDraft, issueDraft, NEW_ISSUE, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
+import { buildReport, crashDraft, issueDraft, manualSituation, NEW_ISSUE, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
 import type { Game } from "./types";
 
 // The report form shared by the desktop and phone report screens: what the
@@ -104,8 +104,8 @@ export async function loadReportContext(
   mode: "live" | "failed" | "last" = "last",
 ): Promise<ReportContext> {
   if (mode === "live") {
-    const live = await liveReportSummary().catch(() => null);
-    if (live) summary = live;
+    // A missing live snapshot says nothing about the previous session.
+    summary = await liveReportSummary().catch(() => null);
   }
   const played = playback(game.id);
   const recorded = summary?.settings;
@@ -341,8 +341,8 @@ export class ReportForm extends ReportDelivery {
     }
     $effect(() => {
       const g = game();
-      const s = summary();
       const running = isRunning();
+      const s = running ? null : summary();
       this.context = null;
       this.loadError = "";
       if (!g) return;
@@ -352,10 +352,7 @@ export class ReportForm extends ReportDelivery {
           if (live) {
             this.context = ctx;
             this.edition = ctx.title?.edition ?? "";
-            const frames = ctx.timeline?.frames ?? 0;
-            if (ctx.run?.stop === "user_force_close") this.situation = forceCloseSymptom(ctx.hang);
-            else if (ctx.failure) this.situation = frames === 0 ? "no_start" : "crash";
-            else if (ctx.hang?.exec_thread_responsive === false) this.situation = "freeze";
+            this.situation = manualSituation(ctx, running);
           }
         },
         (error: unknown) => {

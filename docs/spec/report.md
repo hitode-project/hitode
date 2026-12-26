@@ -91,6 +91,8 @@ Performance data may also include long-frame counts (`>= 50 ms`, `>= 250 ms`), C
 **Rule**: Reports MAY include bounded path-free `hang` and `diagnostics` blocks without message bodies or guest text. Reports opened during play MUST capture a live snapshot from the running session. If the execution thread misses its timeout, the snapshot MUST record `exec_thread_responsive: false`.
 **Verification**: Test
 
+A missed 1.2-second snapshot deadline is diagnostic evidence only. A disconnected reply channel leaves responsiveness unknown. An unavailable live snapshot MUST NOT fall back to evidence from an earlier run.
+
 The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, terminal failures, force-closes and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
 
 ### REPORT-SITE-1 Crash sites
@@ -135,7 +137,7 @@ For `stutter` the player may select all six performance details together. The la
 
 The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
-The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Zero-frame exits, nonzero status codes, runtime failures and host errors can open drafts without qualifying for the archive. A force close suggests a freeze only when the execution thread is explicitly reported as unresponsive. The snapshot itself and the time since the last frame cannot establish a freeze. Static scenes can wait indefinitely for input. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
+The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Zero-frame exits, nonzero status codes, runtime failures and host errors can open drafts without qualifying for the archive. Only the player selects a freeze. A force close, a static scene or a snapshot timeout alone MUST NOT prompt for feedback or select a freeze. Static scenes can wait indefinitely for input. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
 
 Rejected launches use current settings without borrowing another run or its draft notes. Local error messages and repair details stay outside the report. If the executable cannot be identified, the form keeps its repair actions and offers a blank public issue template.
 

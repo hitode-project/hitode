@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { gameCrashed, buildReport, crashDraft, crashReceipt, emailDraft, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import { gameCrashed, manualSituation, buildReport, crashDraft, crashReceipt, emailDraft, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -178,4 +178,17 @@ test("archive only guest crashes, including before the first frame", () => {
   assert.equal(gameCrashed({ run: exit, failure }, false), false);
   assert.equal(gameCrashed({ run: exit, failure: { ...failure, kind: "missing_dll" } }, false), false);
   assert.equal(gameCrashed({ run: null, failure: null }, false), false);
+});
+
+// spec: REPORT-DIAG-1, REPORT-ISSUE-1
+test("only an explicit player choice reports a freeze, even after a missed snapshot deadline", () => {
+  const hang = { exec_thread_responsive: false };
+  const run = { jit: true, stop: "live_snapshot" as const, processes: 1 };
+  const live = { run, timeline: null, failure: null, hang };
+  assert.equal(manualSituation(live, true), "other");
+  assert.equal(manualSituation({ ...live, run: null, hang: null }, true), "other");
+  assert.equal(manualSituation({ ...live, run: { ...run, stop: "user_force_close" } }, false), "other");
+  const report = buildReport(base, { ...input, ...live, situation: "freeze" });
+  assert.deepEqual(report.issues, ["freeze"]);
+  assert.deepEqual(report.hang, hang);
 });

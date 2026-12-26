@@ -822,7 +822,6 @@ export const messages: Record<string, [string, string]> = {
   "作品与版本": ["Title and edition", "作品とバージョン"],
   "补丁名称和版本": ["Patch and version", "パッチ名とバージョン"],
   "如「某组汉化 v1.2」": ["e.g. Fan patch v1.2", "例 翻訳版 v1.2"],
-  "游戏可能已停止响应": ["The game may have stopped responding", "ゲームが応答しなくなった可能性があります"],
   "游戏意外退出（代码 {0}）": ["The game exited unexpectedly (code {0})", "ゲームが予期せず終了しました（コード {0}）"],
   "游戏意外停止了": ["Game stopped unexpectedly", "ゲームが予期せず終了しました"],
   "游戏未能启动": ["Game could not start", "ゲームを起動できませんでした"],

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GameFinished, RunSummary } from "./host";
-import { exitProblem, exitStatus, forceCloseSymptom, startProblem } from "./launch-problem.ts";
+import { exitProblem, exitStatus, startProblem } from "./launch-problem.ts";
 
 const run = { jit: true, processes: 1, stop: "guest_exit" as const };
 const timeline = { frames: 120, last_frame: 9900, end: 10000 };
@@ -28,7 +28,6 @@ test("normal exits, explicit stops and cancelled launches do not solicit feedbac
 test("static dialogue, menus and a slow first frame never imply a freeze on force close", () => {
   const closed = { ...run, stop: "user_force_close" as const };
   for (const hang of [undefined, null, { exec_thread_responsive: true }]) {
-    assert.equal(forceCloseSymptom(hang), "other");
     for (const end of [5000, 60000, 3600000]) {
       for (const frames of [{ frames: 0 }, { frames: 1 }, { frames: 120, last_frame: 0 }]) {
         const event = exit({ run: closed, timeline: { ...frames, end }, hang });
@@ -39,13 +38,15 @@ test("static dialogue, menus and a slow first frame never imply a freeze on forc
   }
 });
 
-// spec: REPORT-SAVE-4
-test("explicit execution-thread unresponsiveness can suggest a freeze without archiving", () => {
+// spec: REPORT-SAVE-4, REPORT-DIAG-1
+test("a snapshot timeout alone never solicits feedback or masks a real failure", () => {
   const hang = { exec_thread_responsive: false };
-  const closed = { ...run, stop: "user_force_close" as const };
-  assert.equal(forceCloseSymptom(hang), "freeze");
-  assert.deepEqual(exitProblem(exit({ run: closed, hang }), true), { situation: "freeze", archive: false });
-  assert.equal(exitProblem(exit({ run: { ...run, stop: "user_close" }, hang }), true), null);
+  for (const stop of ["user_force_close", "user_close", "live_snapshot", "guest_exit"] as const) {
+    assert.equal(exitProblem(exit({ run: { ...run, stop }, hang }), false), null);
+  }
+  assert.equal(exitProblem(exit({ run: { ...run, stop: "user_force_close" }, hang }, 1), true), null);
+  assert.deepEqual(exitProblem(exit({ hang, failure }), false), { situation: "crash", archive: false });
+  assert.deepEqual(exitProblem(exit({ hang, failure, run: { ...run, crash: "main" } }), false), { situation: "crash", archive: true });
 });
 
 // spec: REPORT-SAVE-4, REPORT-FAIL-3

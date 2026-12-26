@@ -271,7 +271,6 @@ export const runs = new Runs();
 
 /** Localized details stay in the launcher, separate from the structured report. */
 function exitReason(event: GameFinished, situation: LaunchProblem["situation"]): string {
-  if (situation === "freeze") return t("游戏可能已停止响应");
   const { failure } = event.summary;
   if (failure?.code === "0xc0000005") return t("内存访问异常（0xc0000005）");
   if ("error" in event && event.error) return launchError(event.error);
