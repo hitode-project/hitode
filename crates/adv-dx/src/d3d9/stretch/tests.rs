@@ -962,9 +962,10 @@ fn autogen_render_target_refreshes_hidden_mips_before_sampling() {
         right: 2,
         bottom: 4,
     });
+    // An even channel value keeps the linear midpoint exact on every backend.
     f.okay(
         "IDirect3DDevice9::ColorFill",
-        &[d, surface, left, 0xffffffff],
+        &[d, surface, left, 0xff808080],
     );
     f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, f.back]);
     f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
@@ -984,8 +985,8 @@ fn autogen_render_target_refreshes_hidden_mips_before_sampling() {
         let back = f.image(f.back);
         f.pixels(&back)[..3].to_vec()
     };
-    assert_eq!(sample(&mut f), [128; 3]);
-    assert_eq!(f.pixels(&mip), [128, 128, 128, 255]);
+    assert_eq!(sample(&mut f), [64; 3]);
+    assert_eq!(f.pixels(&mip), [64, 64, 64, 255]);
     f.okay("IDirect3DTexture9::SetAutoGenFilterType", &[texture, 1]);
     assert_eq!(sample(&mut f), [0; 3]);
     let src = f.render_target(4, 4, 21);
