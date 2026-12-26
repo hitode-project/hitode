@@ -118,22 +118,24 @@ fn weight_block(i: u32, stride: u32) -> mat4x4<f32> {
                        load_weights(i + stride * 2u), load_weights(i + stride * 3u));
 }
 
-// Accumulate a four-pixel by four-channel tile in registers. The same
-// weight vectors serve all four pixels without a shared-memory barrier.
-fn accumulate4(idx: vec4<u32>, offset: u32, prev: mat4x4<f32>) -> mat4x4<f32> {
-    let base = idx * p.in_ch;
-    var a = prev[0];
-    var b = prev[1];
-    var c = prev[2];
-    var d = prev[3];
+// Reuse the same four weight vectors across adjacent pixels.
+fn mul_rows(acc: mat4x4<f32>, src: vec4<u32>, weights: mat4x4<f32>) -> mat4x4<f32> {
+    return mat4x4<f32>(mul4(acc[0], src.x, weights), mul4(acc[1], src.y, weights),
+                       mul4(acc[2], src.z, weights), mul4(acc[3], src.w, weights));
+}
+
+// Ordinary and transposed convolutions both skip taps outside the image.
+fn spatial_tap(prev: mat4x4<f32>, x: vec4<u32>, y: vec4<u32>, w: u32, h: u32,
+               tap: u32, col: u32) -> mat4x4<f32> {
+    let valid = select(vec4<bool>(false), x < vec4<u32>(w), y < vec4<u32>(h));
+    let base = select(vec4<u32>(0u), y * w + x, valid) * p.in_ch;
+    let offset = p.w_off + tap * p.in_ch * p.out_ch + col;
+    var next = prev;
     for (var k = 0u; k < p.in_ch; k += 4u) {
-        let weights = weight_block(offset + k * p.out_ch, p.out_ch);
-        a = mul4(a, base.x + k, weights);
-        b = mul4(b, base.y + k, weights);
-        c = mul4(c, base.z + k, weights);
-        d = mul4(d, base.w + k, weights);
+        next = mul_rows(next, base + k, weight_block(offset + k * p.out_ch, p.out_ch));
     }
-    return mat4x4<f32>(a,b,c,d);
+    return mat4x4<f32>(select(prev[0], next[0], valid.x), select(prev[1], next[1], valid.y),
+                       select(prev[2], next[2], valid.z), select(prev[3], next[3], valid.w));
 }
 
 fn store4(row: u32, col: u32, block: mat4x4<f32>) {
@@ -146,12 +148,23 @@ fn store4(row: u32, col: u32, block: mat4x4<f32>) {
 
 @compute @workgroup_size(8, 8, 1)
 fn linear_1x1(@builtin(global_invocation_id) id: vec3<u32>) {
-    let row = id.y * 4u;
+    let row = id.y * 8u;
     let col = id.x * 4u;
     let count = p.w * p.h;
     if row >= count || col >= p.out_ch { return; }
-    let idx = min(row + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(count - 1u));
-    store4(row, col, accumulate4(idx, p.w_off + col, mat4x4<f32>()));
+    let idx = row + vec4<u32>(0u, 1u, 2u, 3u);
+    let last = vec4<u32>(count - 1u);
+    let lo = min(idx, last) * p.in_ch;
+    let hi = min(idx + 4u, last) * p.in_ch;
+    var a = mat4x4<f32>();
+    var b = mat4x4<f32>();
+    for (var k = 0u; k < p.in_ch; k += 4u) {
+        let weights = weight_block(p.w_off + col + k * p.out_ch, p.out_ch);
+        a = mul_rows(a, lo + k, weights);
+        b = mul_rows(b, hi + k, weights);
+    }
+    store4(row, col, a);
+    if row + 4u < count { store4(row + 4u, col, b); }
 }
 
 fn accumulate_tap(pixel: u32, tap: u32, col: u32, prev: vec4<f32>) -> vec4<f32> {
@@ -191,14 +204,7 @@ fn conv2d_3x3(@builtin(global_invocation_id) id: vec3<u32>) {
             let iy = y4 + ky - 1u;
             for (var kx = 0u; kx < 3u; kx++) {
                 let ix = x4 + kx - 1u;
-                let valid = select(vec4<bool>(false), ix < vec4<u32>(p.w), iy < vec4<u32>(p.h));
-                let idx = select(vec4<u32>(0u), iy * p.w + ix, valid);
-                let offset = p.w_off + (ky * 3u + kx) * p.in_ch * p.out_ch + col;
-                let next = accumulate4(idx, offset, acc4);
-                acc4[0] = select(acc4[0], next[0], valid.x);
-                acc4[1] = select(acc4[1], next[1], valid.y);
-                acc4[2] = select(acc4[2], next[2], valid.z);
-                acc4[3] = select(acc4[3], next[3], valid.w);
+                acc4 = spatial_tap(acc4, ix, iy, p.w, p.h, ky * 3u + kx, col);
             }
         }
         store4(first, col, acc4);
@@ -500,25 +506,40 @@ fn channel_softmax(
 }
 
 // FastChannelAttention pass 4: apply attn [num_heads, hd, hd] to V in QKV.
-// Ten lanes per head, three output channels per lane.
-@compute @workgroup_size(10, 8, 1)
+// Ten lanes per head, three output channels and four pixels per lane.
+fn write3(i: u32, value: vec3<f32>) {
+    out_buf[i] = value.x;
+    out_buf[i + 1u] = value.y;
+    out_buf[i + 2u] = value.z;
+}
+
+@compute @workgroup_size(10, 6, 1)
 fn channel_apply(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.y >= p.w * p.h { return; }
+    let row = id.y * 4u;
+    let count = p.w * p.h;
+    if row >= count { return; }
     let hd = p.p0;
     let dim = p.in_ch;
     let oc = id.x * 3u;
-    let v_base = id.y * dim * 3u + dim * 2u + (oc / hd) * hd;
-    let a_base = oc * hd;
-    var acc = vec3<f32>(0.0);
+    let idx = min(row + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(count - 1u));
+    let v_base = idx * (dim * 3u) + dim * 2u + (oc / hd) * hd;
+    var x = vec3<f32>(0.0);
+    var y = vec3<f32>(0.0);
+    var z = vec3<f32>(0.0);
+    var w = vec3<f32>(0.0);
     for (var k = 0u; k < hd; k++) {
-        let a = a_base + k;
-        let v = vec3<f32>(s0[v_base + k]);
-        acc = fma(vec3<f32>(s1[a], s1[a + hd], s1[a + 2u * hd]), v, acc);
+        let a = oc * hd + k;
+        let coeff = vec3<f32>(s1[a], s1[a + hd], s1[a + 2u * hd]);
+        x = fma(coeff, vec3<f32>(s0[v_base.x + k]), x);
+        y = fma(coeff, vec3<f32>(s0[v_base.y + k]), y);
+        z = fma(coeff, vec3<f32>(s0[v_base.z + k]), z);
+        w = fma(coeff, vec3<f32>(s0[v_base.w + k]), w);
     }
-    let base = id.y * dim + oc;
-    out_buf[base] = acc.x;
-    out_buf[base + 1u] = acc.y;
-    out_buf[base + 2u] = acc.z;
+    let base = row * dim + oc;
+    write3(base, x);
+    if row + 1u < count { write3(base + dim, y); }
+    if row + 2u < count { write3(base + dim * 2u, z); }
+    if row + 3u < count { write3(base + dim * 3u, w); }
 }
 
 // SimplifiedAIM (spatial block) pass 1: global average pool over spatial dims.
@@ -613,6 +634,26 @@ fn conv_transpose2d_4x4_s2(@builtin(global_invocation_id) id: vec3<u32>) {
     if row >= iw * ih || col >= p.out_ch { return; }
     let py = id.z / 2u;
     let px = id.z % 2u;
+    if p.out_ch == 120u {
+        let first = row * 4u;
+        if first >= iw * ih { return; }
+        let pix = first + vec4<u32>(0u, 1u, 2u, 3u);
+        let x4 = pix % vec4<u32>(iw);
+        let y4 = pix / vec4<u32>(iw);
+        var acc4 = mat4x4<f32>();
+        for (var dy = 0u; dy < 2u; dy++) {
+            for (var dx = 0u; dx < 2u; dx++) {
+                let tap = (1u - py + dy * 2u) * 4u + (1u - px + dx * 2u);
+                acc4 = spatial_tap(acc4, x4 + px - dx, y4 + py - dy, iw, ih, tap, col);
+            }
+        }
+        let dst = (y4 * 2u + py) * p.w + x4 * 2u + px;
+        store_dense(dst.x, col, acc4[0]);
+        if first + 1u < iw * ih { store_dense(dst.y, col, acc4[1]); }
+        if first + 2u < iw * ih { store_dense(dst.z, col, acc4[2]); }
+        if first + 3u < iw * ih { store_dense(dst.w, col, acc4[3]); }
+        return;
+    }
     let y = row / iw;
     let x = row % iw;
     let oy = y * 2u + py;

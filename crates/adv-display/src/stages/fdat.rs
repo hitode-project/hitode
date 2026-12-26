@@ -1736,15 +1736,16 @@ impl FdatUpscaler {
             },
         }
 
-        // An 8x8 FP32 workgroup covers 32x32 (pixels x channels) in
-        // hidden layers. Input and upsampling layers use one pixel per lane.
+        // FP32 workgroups cover 32 output channels. An 8x8 group processes
+        // eight pixels per lane for linear projections and four for spatial
+        // convolutions. The input layers use one pixel per lane.
         let tile_n = if mat { 128 } else { 32 };
-        let tile_m = if mat { 64 } else { 32 };
+        let tile_m = 64;
         let conv_grid = |out_ch: u32| -> (u32, u32, u32) {
             if mat {
                 (lw.div_ceil(8), lh.div_ceil(8), 1)
             } else {
-                (out_ch.div_ceil(tile_n), l_pixels.div_ceil(tile_m), 1)
+                (out_ch.div_ceil(tile_n), l_pixels.div_ceil(32), 1)
             }
         };
 
@@ -1981,7 +1982,11 @@ impl FdatUpscaler {
                             } else {
                                 NUM_HEADS
                             },
-                            gy: if mat { NUM_HEADS } else { l_pixels.div_ceil(8) },
+                            gy: if mat {
+                                NUM_HEADS
+                            } else {
+                                l_pixels.div_ceil(24)
+                            },
                             gz: 1,
                         });
                     }
@@ -2354,7 +2359,7 @@ impl FdatUpscaler {
             gy: if mat {
                 lh.div_ceil(8)
             } else {
-                l_pixels.div_ceil(8)
+                l_pixels.div_ceil(32)
             },
             gz: 4,
         });
