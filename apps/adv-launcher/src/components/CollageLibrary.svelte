@@ -1068,6 +1068,7 @@
   .badge {
     top: auto;
     bottom: 8px;
+    padding-inline: 5px;
     border-radius: 12px;
     background: #192134df;
     font-size: 11px;

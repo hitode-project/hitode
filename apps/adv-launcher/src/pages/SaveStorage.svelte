@@ -357,6 +357,7 @@
   }
   .tx-acts {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
   }
@@ -416,14 +417,19 @@
     flex: 1;
     cursor: pointer;
   }
+  .orphan-sec .row { flex-wrap: wrap; }
   .orphan-lead {
     display: flex;
     align-items: center;
     gap: 12px;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 12em;
+    overflow-wrap: anywhere;
   }
   .row-acts {
+    margin-left: auto;
+    flex-wrap: wrap;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 4px;

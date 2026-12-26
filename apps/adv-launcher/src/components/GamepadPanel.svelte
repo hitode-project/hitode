@@ -709,9 +709,7 @@
   }
   .dev-title {
     font-weight: 500;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .profile-actions,
   .profile-select-wrap {
@@ -883,6 +881,7 @@
     box-sizing: border-box;
     width: 100%;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
@@ -910,12 +909,11 @@
   .btn-name {
     font-size: 13px;
     color: var(--fg);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .map-right {
     display: flex;
+    margin-left: auto;
     align-items: center;
     gap: 6px;
     flex: none;

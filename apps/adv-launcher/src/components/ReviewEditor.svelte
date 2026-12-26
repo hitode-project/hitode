@@ -58,7 +58,9 @@
 
 <style>
   fieldset { display: grid; gap: var(--form-gap); min-width: 0; border: 0; padding: 0; margin: 0; }
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--form-gap); }
+  /* Size each pair by its longest option, including choices that are not selected yet. */
+  .grid { display: flex; flex-wrap: wrap; gap: var(--form-gap); }
+  .grid label { flex: 1 1 auto; max-width: 100%; }
   label { display: grid; gap: var(--label-gap); min-width: 0; }
   select, textarea, input { min-width: 0; width: 100%; min-height: var(--control-height); box-sizing: border-box; font-size: var(--input-size); padding: var(--control-padding); border-radius: var(--radius-control); border: 1px solid var(--line); background: var(--control-fill); }
   input, select { padding-block: var(--label-gap); }

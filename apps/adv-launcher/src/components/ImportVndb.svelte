@@ -179,6 +179,16 @@
   .linkf.phone input {
     font-size: 14px;
   }
+  @media (max-width: 319px) {
+    .linkf.phone {
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      gap: 0;
+      height: auto;
+      padding-block: var(--label-gap);
+    }
+    .linkf.phone input { flex-basis: 100%; min-height: var(--control-height); }
+  }
   .linkf input::placeholder {
     color: var(--fg3);
   }

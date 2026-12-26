@@ -44,8 +44,8 @@
     flex: 0 1 auto;
     min-width: 156px;
     max-width: 100%;
-    height: 32px;
-    padding: 0 10px 0 12px;
+    min-height: 32px;
+    padding: var(--label-gap) 10px var(--label-gap) 12px;
     box-sizing: border-box;
     display: inline-flex;
     align-items: center;
@@ -63,7 +63,7 @@
     border-radius: 99px;
     min-width: 0;
     padding-inline: 14px;
-    height: 36px;
+    min-height: 36px;
   }
   .selw:hover {
     background: var(--sel);
@@ -74,9 +74,7 @@
   }
   .sel-label {
     min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .selw :global(svg) {
     flex: 0 0 auto;
@@ -92,7 +90,7 @@
     cursor: pointer;
   }
   :global(:root[data-device="phone"]) .selw {
-    height: 36px;
+    min-height: 36px;
     font-size: 14px;
   }
 </style>

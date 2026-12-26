@@ -242,6 +242,14 @@
   .tabs :global(button) { flex: 1; padding-inline: var(--nav-inset); }
   .danger { color: var(--danger); }
   button:disabled, fieldset:disabled { color: var(--fg3); cursor: default; }
+  fieldset > .primary {
+    display: block;
+    height: auto;
+    min-height: max(38px, var(--control-height));
+    padding-block: var(--label-gap);
+    text-align: center;
+    text-wrap: balance;
+  }
   .actions button { flex: 1 0 auto; }
   .actions .secondary { font-size: var(--text-body); padding-inline: var(--form-gap); }
 </style>

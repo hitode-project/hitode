@@ -341,6 +341,7 @@
   h2 { margin: 0 0 12px; font-size: 17px; }
   .summary {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
@@ -413,7 +414,7 @@
   .check.checked { background: var(--accent-fill); border-color: var(--accent-fill); }
   .check.danger { background: var(--danger); border-color: var(--danger); }
   :global(:root[data-theme="dark"]) .check.danger { color: var(--bg); }
-  .info { flex: 1; min-width: 0; display: grid; gap: 4px; }
+  .info { overflow-wrap: anywhere; flex: 1; min-width: 0; display: grid; gap: 4px; }
   .head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 14px; }
   .head strong { font-weight: 500; }
   .desc { color: var(--fg3); font-size: 12px; line-height: 1.45; }

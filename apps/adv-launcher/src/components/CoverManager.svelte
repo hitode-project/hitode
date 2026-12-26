@@ -288,6 +288,9 @@
   }
   .quality > div {
     display: flex;
+    flex-wrap: wrap;
+    box-sizing: border-box;
+    max-width: 100%;
     padding: 3px;
     border-radius: 22px;
     background: var(--field);
@@ -347,7 +350,7 @@
     font-size: 13px;
   }
   .fill { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; }
-  .fill .quiet { margin-left: -12px; }
+  .fill .quiet { margin-left: -12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .fill small { margin: 0; }
   .filters label {
     gap: 6px;
@@ -439,6 +442,10 @@
     white-space: normal;
     overflow-wrap: anywhere;
     color: var(--danger);
+  }
+  @container (max-width:240px) {
+    .item { flex-wrap: wrap; justify-content: flex-end; }
+    .edit { flex-basis: 100%; }
   }
   @container (max-width:420px) {
     .bar {

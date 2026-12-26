@@ -82,7 +82,7 @@
                 </span>
               </label>
               <div class="sub">
-                <span style="flex: 1; min-width: 0; display: flex">
+                <span class="program">
                   {#if locked}
                     <span class="mono ell" style="color: var(--fg2)">{g.exe}</span>
                   {:else}
@@ -277,11 +277,16 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
+  .program { display: flex; min-width: 0; flex: 1 1 auto; }
   .sub {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding-left: 34px;
+  }
+  @media (max-width: 360px) {
+    .sub { padding-left: 0; }
   }
   .ell {
     white-space: nowrap;

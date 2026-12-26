@@ -42,7 +42,7 @@
 
 {#snippet head(key: OverrideKey, label: string, lang?: string)}
   <span class="t">
-    <i class="dot" aria-hidden="true"></i><span {lang} style="white-space: nowrap">{label}</span>{#if form.overridden(key)}<span class="sr">{t("（已单独设置）")}</span>{/if}
+    <i class="dot" aria-hidden="true"></i><span {lang}>{label}</span>{#if form.overridden(key)}<span class="sr">{t("（已单独设置）")}</span>{/if}
   </span>
   <button class="quiet rst" aria-label={t("{0} 恢复为全局设置", label)} onclick={() => form.reset(key)}>{t("恢复")}</button>
 {/snippet}
@@ -336,7 +336,6 @@
   }
   :global([data-panels="cards"]) main { gap: 18px; }
   :global([data-panels="cards"]) .game { font-size: 18px; font-weight: 600; color: var(--fg); gap: 18px; }
-  :global([data-panels="cards"]) .row { flex-wrap: wrap; padding-block: 4px; }
   .ellipsis {
     min-width: 0;
     white-space: nowrap;
@@ -357,12 +356,16 @@
   }
   .row {
     display: flex;
+    box-sizing: border-box;
+    flex-wrap: wrap;
+    padding-block: calc(var(--inline-gap) / 2);
     align-items: center;
     gap: 10px;
     min-height: 56px;
     border-bottom: 1px solid var(--line);
     font-size: 15px;
   }
+  .row > .quiet:last-child:not(:first-child) { margin-left: auto; }
   .row.sm {
     min-height: 52px;
   }
@@ -370,6 +373,7 @@
     position: relative;
     flex: 1 1 auto;
     min-width: 0;
+    overflow-wrap: anywhere;
   }
   .dot {
     position: absolute;
@@ -386,12 +390,12 @@
     opacity: 1;
   }
   .row:not(.ov) .rst {
-    visibility: hidden;
+    display: none;
   }
   .val {
     font-size: 14px;
     color: var(--fg3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .enc {
     font-family: var(--font-mono);
@@ -488,9 +492,7 @@
     font-size: 19px;
     line-height: 1.5;
     color: var(--fg);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
   .pv.sm-on .pvl {
     -webkit-font-smoothing: antialiased;

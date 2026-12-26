@@ -32,15 +32,13 @@
 
 <style>
   /* controls.css draws the card styles. */
-  :global([data-panels="cards"]) .seg {
-    max-width: 100%;
-    box-sizing: border-box;
-    flex-wrap: wrap;
-  }
   :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
     --seg-on: var(--seg-thumb);
     isolation: isolate;
+    max-width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
     flex: 0 0 auto;
     display: inline-flex;
     padding: 2px;

@@ -54,6 +54,7 @@
 
   let query = $state("");
   let searchInput = $state<HTMLInputElement | null>(null);
+  let searchWidth = $state(0);
   /** The "更多操作" menu or a dialog it opens. */
   let popup = $state<"none" | "menu" | "vndb" | "cover" | "rename">("none");
   let moreButton = $state<HTMLButtonElement | null>(null);
@@ -398,7 +399,8 @@
         <label class="field search">
           <Icon name="search" size={15} stroke={1.5} />
           <span class="sr">{t("搜索")}</span>
-          <input bind:this={searchInput} type="search" placeholder={t("搜索标题或品牌")} bind:value={query} />
+          <input bind:this={searchInput} type="search" bind:clientWidth={searchWidth}
+            placeholder={t(searchWidth < 132 ? "搜索" : "搜索标题或品牌")} bind:value={query} />
           {#if query}
             <button type="button" class="clear-search" aria-label={t("清除")} onclick={() => { query = ""; searchInput?.focus(); }}>
               <Icon name="close" size={13} stroke={1.7} />

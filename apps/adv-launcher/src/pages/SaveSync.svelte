@@ -898,7 +898,7 @@
           {/if}
         </div>
       {/if}
-      <div class="row">
+      <div class="row cloud-service">
         {#if liveCloudView?.enabled && liveCloudView.lastSyncedAt}
           <span class="t two">
             <span>{t("云端服务")}</span>
@@ -1378,6 +1378,8 @@
     font-size: 14px;
     color: var(--fg);
   }
+  .cloud-service { flex-wrap: wrap; }
+  .cloud-service .t { flex-basis: auto; overflow-wrap: anywhere; }
   .t.two {
     display: flex;
     flex-direction: column;

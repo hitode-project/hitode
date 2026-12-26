@@ -83,7 +83,7 @@
         />
       </div>
     {/if}
-    <div class="row">
+    <div class="row upscaling">
       <span class="t">{t("超分辨率")}</span>
       <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
     </div>
@@ -274,6 +274,13 @@
     flex-wrap: wrap;
   }
   :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
+  :global([data-device="phone"]) .row.upscaling {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    row-gap: var(--label-gap);
+    padding-block: var(--label-gap);
+    box-sizing: border-box;
+  }
   :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }
