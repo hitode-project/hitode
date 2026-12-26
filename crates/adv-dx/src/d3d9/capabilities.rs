@@ -230,7 +230,7 @@ fn check_type(
     }
 }
 /// D3DOK_NOAUTOGEN: creation succeeds, but the texture gets no sublevels.
-const NO_AUTOGEN: u32 = 0x0876_086f;
+pub(super) const NO_AUTOGEN: u32 = 0x0876_086f;
 #[win32(d3d9,name="IDirect3D9::CheckDeviceFormat",level=implement)]
 fn check_format(
     env: &mut Env<'_>,
@@ -245,8 +245,6 @@ fn check_format(
     if !factory(env, this.addr(), adapter) || kind != 1 || check == 0 {
         return INVALID;
     }
-    // Color surface/texture: sampled, dynamic or manual render-target mips.
-    // Autogen render targets, sRGB, cubes and volumes remain unadvertised.
     // QUERY_FILTER asks for filtering beyond point sampling, which every
     // sampled 2D format here has. QUERY_POSTPIXELSHADER_BLENDING asks whether
     // post-pixel-shader blending works on render-target color formats.
@@ -266,22 +264,25 @@ fn check_format(
         && matches!(check, 21 | 22)
         && env.ext.get::<State>().shader_caps.sm3;
     let target = supports(env, check, format::Usage::RenderTarget);
+    let texture = env
+        .ext
+        .get::<State>()
+        .gpu
+        .as_ref()
+        .and_then(|gpu| format::texture_storage(gpu, check, usage));
     let supported = vertex_texture_query
         || match (resource, usage) {
             (1, 0) => supports(env, check, format::Usage::Plain),
             (1 | 3, 2) => !filter && depth::format(check).is_some(),
-            (3, 0 | 0x200 | 0x400 | 0x600) => supports(env, check, format::Usage::Sampled),
-            (1 | 3, 1) => target,
+            (3, 0 | 1 | 0x200 | 0x400 | 0x401 | 0x600) => texture.is_some(),
+            (1, 1) => target,
             _ => false,
         };
     let supported = supported
         && (!filter || resource == 3 && !vertex_texture_query)
-        && (!post_ps_blend || target && matches!(usage, 0 | 1));
+        && (!post_ps_blend || target && matches!(usage & !resources::AUTOGEN, 0 | 1));
     if available(env) && format == 22 && supported {
-        let generates = env.ext.get::<State>().gpu.as_ref().is_some_and(|gpu| {
-            format::storage(gpu, check, format::Usage::Sampled).is_some_and(|s| s.generates_mips())
-        });
-        if usage & resources::AUTOGEN != 0 && !generates {
+        if usage & resources::AUTOGEN != 0 && !texture.is_some_and(|s| s.generates_mips()) {
             NO_AUTOGEN
         } else {
             0
@@ -669,6 +670,8 @@ mod tests {
             (0x200, 3, 23),
             (0x200, 3, 22),
             (0x400, 3, 21),
+            (0x401, 3, 21),
+            (0xa0401, 3, 22),
             (0x600, 3, 22),
             (0x400, 3, super::super::format::DXT5),
             (0, 1, 21),
@@ -704,7 +707,6 @@ mod tests {
             (1, 3, 26),
             (1, 1, 26),
             (2, 1, 70),
-            (0x401, 3, 21),
             (0x400, 1, 21),
             (0, 4, 21),
             (0, 5, 21),

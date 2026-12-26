@@ -199,6 +199,7 @@ pub(super) fn forget(env: &mut Env<'_>, owner: Id, id: Option<Id>, pointer: u32)
         let f = &mut d.frame;
         let allocation = id.map(Id::key);
         if let Some(allocation) = allocation {
+            d.stale_mips.remove(&allocation);
             f.core.forget(allocation);
             if f.readback_history.iter().any(|(k, _)| k.0 == allocation)
                 || f.first_readback.is_some_and(|(k, _)| k.0 == allocation)
@@ -643,6 +644,18 @@ fn append(
             trace::command(index, p, reused, contents)
         }
     });
+    // The recorder resolves surface aliases, both color slots and cached draws
+    // to the same texture key. Generating a sublevel never dirties its parent.
+    if !d.stale_mips.is_empty() {
+        for &(crate::record::ResourceKey(allocation, level, aspect), _) in writes {
+            if level == 0
+                && aspect == 0
+                && let Some(stale) = d.stale_mips.get_mut(&allocation)
+            {
+                *stale = true;
+            }
+        }
+    }
     let admitted = f.core.admit(record::Op {
         payload: Recorded {
             operation,

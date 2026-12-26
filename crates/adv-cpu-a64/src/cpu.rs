@@ -845,6 +845,9 @@ impl Engine for Cpu {
 
     /// Diagnostics can compile in place and count exact Tier 0 retirement.
     fn configure(&mut self, options: &EngineOptions) -> Result<(), String> {
+        if !options.tiered_compilation {
+            self.inner.use_tier1_only();
+        }
         if !options.async_compilation {
             self.set_async_compilation(false);
         }

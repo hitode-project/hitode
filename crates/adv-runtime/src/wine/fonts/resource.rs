@@ -201,28 +201,26 @@ fn nt_path(env: &Env<'_>, path: &str) -> String {
     if path.starts_with(r"\??\") {
         return path.to_owned();
     }
-    if path.as_bytes().get(1) == Some(&b':') {
-        return format!(r"\??\{path}");
-    }
-    let peb = env.cpu.read_u32(env.ctx().teb + 0x30).unwrap();
-    let params = env
-        .cpu
-        .read_u32(peb + adv_machine::layout::peb::PROCESS_PARAMETERS)
-        .unwrap();
-    let directory = env.cpu.read_u32(params + 0x28).unwrap();
-    let len = env.cpu.read_u16(params + 0x24).unwrap();
-    let bytes = placement::read(env, directory, u32::from(len), false).unwrap();
-    let directory = String::from_utf16_lossy(&placement::units(bytes));
-    format!(
-        r"\??\{}{path}",
-        directory.trim_end_matches('\\').to_owned() + r"\"
-    )
-}
-pub(super) fn key(env: &Env<'_>, path: &str) -> String {
-    nt_path(env, path).to_lowercase()
+    let cwd = if matches!(path.as_bytes(), [_, b':', b'\\' | b'/', ..]) {
+        String::new()
+    } else {
+        let peb = env.cpu.read_u32(env.ctx().teb + 0x30).unwrap();
+        let params = env
+            .cpu
+            .read_u32(peb + adv_machine::layout::peb::PROCESS_PARAMETERS)
+            .unwrap();
+        let directory = env.cpu.read_u32(params + 0x28).unwrap();
+        let len = env.cpu.read_u16(params + 0x24).unwrap();
+        let bytes = placement::read(env, directory, u32::from(len), false).unwrap();
+        String::from_utf16_lossy(&placement::units(bytes))
+    };
+    let path = adv_os::Vfs::normalize_from(&cwd, path);
+    format!(r"\??\{path}")
 }
 pub(super) fn read(env: &mut Env<'_>, path: &str) -> Option<Vec<u8>> {
-    let path = nt_path(env, path);
+    read_nt(env, &nt_path(env, path))
+}
+fn read_nt(env: &mut Env<'_>, path: &str) -> Option<Vec<u8>> {
     let handle =
         adv_nt::file::open_path(env, path.encode_utf16().collect(), 0x80000000, 7, 0).ok()?;
     let result = (|| {
@@ -237,9 +235,10 @@ pub(super) fn add(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
     if !valid_flags(env, flags) || path.is_empty() {
         return 0;
     }
-    let key = (key(env, path), flags);
+    let path = nt_path(env, path);
+    let key = (path.to_lowercase(), flags);
     if flags & FR_PRIVATE == 0 {
-        return add_public(env, path, key);
+        return add_public(env, &path, key);
     }
     let fonts = env.ext.get_mut::<Fonts>();
     if let Some(reference) = fonts.resources.get_mut(&key) {
@@ -249,7 +248,7 @@ pub(super) fn add(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
         reference.count = count;
         return reference.faces as i32;
     }
-    let Some(bytes) = read(env, path) else {
+    let Some(bytes) = read_nt(env, &path) else {
         return 0;
     };
     let fonts = env.ext.get_mut::<Fonts>();
@@ -279,7 +278,7 @@ fn add_public(env: &mut Env<'_>, path: &str, key: (String, u32)) -> i32 {
         entry.count = count;
         return entry.faces as i32;
     }
-    let Some(bytes) = read(env, path) else {
+    let Some(bytes) = read_nt(env, path) else {
         return 0;
     };
     register_public(env.ext.get_mut::<Fonts>(), key, Arc::new(bytes))
@@ -341,7 +340,7 @@ pub(super) fn remove(env: &mut Env<'_>, path: &str, flags: u32) -> i32 {
     if !valid_flags(env, flags) {
         return 0;
     }
-    let key = (key(env, path), flags);
+    let key = (nt_path(env, path).to_lowercase(), flags);
     if flags & FR_PRIVATE == 0 {
         return remove_public(env, key);
     }

@@ -143,34 +143,34 @@ pub(super) fn flush_bound(
     device_ptr: u32,
     then: impl FnOnce(&mut Env<'_>) -> Outcome + 'static,
 ) -> Outcome {
-    if env
-        .ext
-        .try_get::<PendingDirty>()
-        .is_none_or(|p| p.0.is_empty())
-    {
-        return then(env);
-    }
     let Some((owner, d)) = device_with_id(env, device_ptr) else {
         return then(env);
     };
-    if !has_pending(env, owner) {
+    let uploads = has_pending(env, owner);
+    if !uploads && d.stale_mips.is_empty() {
         return then(env);
     }
     let mut to_flush = Vec::new();
     // Draw preparation owns shader validation and reports its failure.
-    if let Ok(mask) = programmable::sample_mask(env, &d.hot.borrow()) {
-        for (_, tex_id) in d.hot.borrow().sampled_textures(mask) {
-            if !to_flush.contains(&tex_id)
-                && matches!(
-                    com(env).get_identity(&env.sys.objects, tex_id),
-                    Some(Payload::Resource(r))
-                        if !resources::locked(env, r) && needs_flush(env, tex_id, r)
-                )
+    let hot = d.hot.borrow();
+    if let Ok(mask) = programmable::sample_mask(env, &hot) {
+        for (slot, id) in hot.sampled_textures(mask) {
+            let generate = d.stale_mips.get(&id.key()) == Some(&true)
+                && hot
+                    .fixed
+                    .program_sampler(slot)
+                    .is_ok_and(|s| s.mip.is_some());
+            if (uploads || generate)
+                && !to_flush.contains(&id)
+                && let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id)
+                && !resources::locked(env, r)
+                && (generate || needs_flush(env, id, r))
             {
-                to_flush.push(tex_id);
+                to_flush.push(id);
             }
         }
     }
+    drop(hot);
     flush_list(env, to_flush, then)
 }
 
@@ -216,7 +216,12 @@ fn flush_list(
     let Some(id) = ids.pop() else {
         return then(env);
     };
-    let outcome = next(env, id);
+    let outcome = match com(env).get_identity(&env.sys.objects, id) {
+        Some(Payload::Resource(r)) if !needs_flush(env, id, r) => {
+            resources::level_zero_written(env, id)
+        }
+        _ => next(env, id),
+    };
     recording::follow(env, outcome, move |env| flush_list(env, ids, then))
 }
 

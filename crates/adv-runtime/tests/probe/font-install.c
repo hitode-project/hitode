@@ -228,19 +228,25 @@ int main(int argc, char **argv)
         int game = realizes(dc, L"ADV Japanese CFF Fixture", L"font\\cff.otf", 0);
         int imported = realizes(dc, L"ADV Japanese Fixture", L"setup\\japanese.ttf", 0);
         int chosen = realizes(dc, L"ADV Host Choice", L"setup\\japanese.ttf", 0);
-        int shared, own, removed;
+        int shared, own, removed, room;
+        WCHAR collection[MAX_PATH * 2];
         /* The session still reports what a process that exited lacked. */
         int absent = child("absent") == 1;
         printf("installed=%d user=%d game=%d imported=%d\n", installed, per_user, game, imported);
         printf("chosen=%d\n", chosen);
         directwrite();
-        shared = AddFontResourceW(L"data\\public.ttf") == 1;
-        own = AddFontResourceExW(L"data\\collection.ttc", FR_PRIVATE, NULL) == 2
+        shared = AddFontResourceA("./data//public.ttf") == 1;
+        GetCurrentDirectoryW(MAX_PATH, collection);
+        lstrcatW(collection, L"\\\\data\\collection.ttc");
+        own = AddFontResourceExW(collection, FR_PRIVATE, NULL) == 2
               && realizes(dc, L"ADV Collection One", L"data\\collection.ttc", 0x66637474);
         shared &= child("shared") == 1;
         removed = RemoveFontResourceW(L"data\\public.ttf") == 1 && child("removed") == 1;
+        room = waits_for_room(dc);
+        own &= RemoveFontResourceExA("setup/../data/collection.ttc", FR_PRIVATE, NULL) == 1
+            && !RemoveFontResourceExW(collection, FR_PRIVATE, NULL);
         printf("shared=%d private=%d removed=%d\n", shared, own, removed);
-        printf("absent=%d room=%d\n", absent, waits_for_room(dc));
+        printf("absent=%d room=%d\n", absent, room);
     }
     return 0;
 }

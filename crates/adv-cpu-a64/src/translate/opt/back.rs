@@ -3384,13 +3384,23 @@ impl<'a> Emitter<'a> {
                             lsr_imm(X, d, T, 56),
                         ]);
                         if full {
+                            // A spilled result shares T with the upper lane's scratch.
+                            if d == T {
+                                self.asm.emit(fmov_to_v(W, B, d));
+                            }
                             self.asm.emit_all(&[
                                 vumov(3, T, a, 1),
                                 and_imm(X, T, T, 0x8080_8080_8080_8080),
                                 mul(X, T, T, U),
                                 lsr_imm(X, T, T, 56),
-                                orr(W, d, d, T, Lsl, 8),
                             ]);
+                            let low = if d == T {
+                                self.asm.emit(fmov_from_v(W, U, B));
+                                U
+                            } else {
+                                d
+                            };
+                            self.asm.emit(orr(W, d, low, T, Lsl, 8));
                         }
                     }
                     VecToInt::SignMask(double) => {
