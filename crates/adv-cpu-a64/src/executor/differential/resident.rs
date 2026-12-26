@@ -77,6 +77,46 @@ fn initial(count: u32) -> CpuState {
     }
 }
 
+// spec: A64-OPT-9, A64-OPT-13
+#[test]
+fn resident_word_comparison_keeps_both_halves_of_a_spilled_byte_mask() {
+    let image = Image::loop_body(|a, head, _| {
+        a.movdqu(xmm0, xmmword_ptr(esi)).unwrap();
+        a.pcmpeqw(xmm0, xmm1).unwrap();
+        a.pmovmskb(eax, xmm0).unwrap();
+        a.mov(dword_ptr(edi), eax).unwrap();
+        // Keep more frequently used words live than the resident GP registers.
+        for i in 0..18 {
+            let word = dword_ptr(esp + i * 4);
+            a.xor(edx, word).unwrap();
+            a.add(ebx, word).unwrap();
+            a.sub(ebp, word).unwrap();
+        }
+        a.add(esi, 16).unwrap();
+        a.add(edi, 4).unwrap();
+        latch(a, head);
+    });
+    let mut trial = Trial::new(&image, &initial(8), "UTF-16 mismatches", &[], |m| {
+        for lane in 0..8 {
+            m.write(DATA + 16 * lane + 2 * lane, &1u16.to_le_bytes())
+                .unwrap();
+        }
+    });
+    trial.live.native.as_mut().unwrap().count_resident_entries = true;
+    trial.install();
+    assert_eq!(trial.compare(1024).0, RunOutcome::ReachedStop);
+    assert!(
+        trial
+            .live
+            .native
+            .as_ref()
+            .unwrap()
+            .diagnostics
+            .resident_entries
+            > 0
+    );
+}
+
 // spec: A64-OPT-2, A64-OPT-9
 #[test]
 fn resident_reads_esp_after_a_push_with_a_known_stack_pointer() {

@@ -1296,6 +1296,10 @@ impl Native {
         self.plans.baseline_only = true;
     }
 
+    pub(crate) fn tier1_only(&self) -> bool {
+        self.plans.baseline_only
+    }
+
     pub(crate) fn set_spin_yield(&mut self, enabled: bool) {
         self.runtime.spin_yield = u32::from(enabled);
     }

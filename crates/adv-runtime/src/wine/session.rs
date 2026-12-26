@@ -1518,6 +1518,9 @@ impl Session {
             self.fonts.configure(&mut machine)?;
             adv_drv::codec::install(&mut machine.ext, adv_drv::codec::mode(&self.machine.ext));
             machine.inherit_policy(&self.machine);
+            if self.machine.cpu.executor().tier1_only() {
+                machine.cpu.executor_mut().use_tier1_only();
+            }
             if let Some(vsync) = self
                 .machine
                 .ext

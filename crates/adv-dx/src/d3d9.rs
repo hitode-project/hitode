@@ -175,6 +175,8 @@ struct Device {
     render_target: Option<Id>,
     /// Slot 1 retains its controlling resource just like slot 0.
     secondary_render_target: Option<Id>,
+    /// Whether a texture's generated sublevels lag behind its base image or filter.
+    stale_mips: rustc_hash::FxHashMap<(u64, u64), bool>,
     /// Declarations GetVertexDeclaration made for FVFs, internally retained.
     implicit_declarations: BTreeMap<u32, Id>,
     hot: Rc<RefCell<HotDevice>>,
@@ -1375,6 +1377,7 @@ fn create_device_from(
         depth_stencil: None,
         render_target: None,
         secondary_render_target: None,
+        stale_mips: Default::default(),
         implicit_declarations: BTreeMap::new(),
         hot: Rc::clone(&hot),
         recording: None,

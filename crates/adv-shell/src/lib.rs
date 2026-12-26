@@ -601,7 +601,7 @@ const HELP: &str = "adv-run <EXE> [options]\n\
   --no-row-batching       disable proven row batches for comparison\n\
   --no-time-skip           disable startup clock-poll and Ctrl time skipping\n\
   --compile fast|speed    automatic JIT region policy (default: fast)\n\
-  --no-tiering            keep automatic regions at the selected compile strategy\n\
+  --no-tiering            keep the AArch64 JIT at Tier 1 without optimized loops or worker jobs\n\
   --no-region-linking     return to the dispatcher between native regions\n\
   --sync-compilation      compile automatic regions on the execution thread\n\
   --codepage auto|932|936|950\n\

@@ -886,7 +886,16 @@ fn each_color_format_probe_matches_default_pool_creation() {
     for format in [
         21, 22, 23, 26, 28, L8, DXT1, DXT2, DXT3, DXT4, DXT5, 75, 113,
     ] {
-        for (kind, usage) in [(1, 0), (1, 1), (3, 0), (3, 1), (3, 0x200)] {
+        for (kind, usage) in [
+            (1, 0),
+            (1, 1),
+            (3, 0),
+            (3, 1),
+            (3, 0x200),
+            (3, 0x400),
+            (3, 0x401),
+            (3, 0x600),
+        ] {
             let query = f.call(
                 "IDirect3D9::CheckDeviceFormat",
                 &[f.factory, 0, 1, 22, usage, kind, format],
@@ -907,17 +916,82 @@ fn each_color_format_probe_matches_default_pool_creation() {
                 ),
             };
             let created = f.finish(create);
+            let single = advertised == capabilities::NO_AUTOGEN;
             assert_eq!(
-                created, advertised,
+                created,
+                if single { 0 } else { advertised },
                 "format={format} kind={kind} usage={usage}"
             );
             let resource = f.m.cpu.read_u32(out).unwrap();
             assert_eq!(resource != 0, created == 0);
             if created == 0 {
+                if usage & resources::AUTOGEN != 0 {
+                    assert_eq!(f.image(resource).mip_levels(), if single { 1 } else { 3 });
+                }
                 assert_eq!(release(&mut env(&mut f.m), resource), 0);
             }
         }
     }
+}
+
+// spec: GFX-RES-1, GFX-COPY-1
+#[test]
+fn autogen_render_target_refreshes_hidden_mips_before_sampling() {
+    let mut f = Fixture::new();
+    f.m.ext
+        .get_mut::<State>()
+        .tables
+        .insert("IDirect3DTexture9", 0);
+    let d = f.device;
+    let out = f.packet(0u32);
+    f.okay(
+        "IDirect3DDevice9::CreateTexture",
+        &[d, 4, 4, 0, 0x401, 21, 0, out, 0],
+    );
+    let texture = f.m.cpu.read_u32(out).unwrap();
+    let mip = f.image(texture).mip_level(2).unwrap();
+    let invalid = f.call("IDirect3DTexture9::GetSurfaceLevel", &[texture, 1, out]);
+    assert_eq!(f.finish(invalid), INVALID);
+    f.okay("IDirect3DTexture9::GetSurfaceLevel", &[texture, 0, out]);
+    let surface = f.m.cpu.read_u32(out).unwrap();
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, surface]);
+    f.okay("IDirect3DDevice9::Clear", &[d, 0, 0, 1, 0xff000000, 0, 0]);
+    let left = f.packet(RECT {
+        left: 0,
+        top: 0,
+        right: 2,
+        bottom: 4,
+    });
+    f.okay(
+        "IDirect3DDevice9::ColorFill",
+        &[d, surface, left, 0xffffffff],
+    );
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, f.back]);
+    f.okay("IDirect3DDevice9::SetTexture", &[d, 0, texture]);
+    f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 7, 1]);
+    f.okay("IDirect3DDevice9::SetSamplerState", &[d, 0, 9, 2]);
+    f.okay("IDirect3DDevice9::SetFVF", &[d, 0x104]);
+    let quad = f.packet([
+        [-0.5f32, -0.5, 0., 1., 0., 0.],
+        [3.5, -0.5, 0., 1., 1., 0.],
+        [-0.5, 3.5, 0., 1., 0., 1.],
+        [3.5, 3.5, 0., 1., 1., 1.],
+    ]);
+    let sample = |f: &mut Fixture| {
+        f.okay("IDirect3DDevice9::BeginScene", &[d]);
+        f.okay("IDirect3DDevice9::DrawPrimitiveUP", &[d, 5, 2, quad, 24]);
+        f.okay("IDirect3DDevice9::EndScene", &[d]);
+        let back = f.image(f.back);
+        f.pixels(&back)[..3].to_vec()
+    };
+    assert_eq!(sample(&mut f), [128; 3]);
+    assert_eq!(f.pixels(&mip), [128, 128, 128, 255]);
+    f.okay("IDirect3DTexture9::SetAutoGenFilterType", &[texture, 1]);
+    assert_eq!(sample(&mut f), [0; 3]);
+    let src = f.render_target(4, 4, 21);
+    f.okay("IDirect3DDevice9::ColorFill", &[d, src, 0, 0xff123456]);
+    f.okay("IDirect3DDevice9::StretchRect", &[d, src, 0, surface, 0, 1]);
+    assert_eq!(sample(&mut f), [0x56, 0x34, 0x12]);
 }
 
 // spec: GFX-CAP-1

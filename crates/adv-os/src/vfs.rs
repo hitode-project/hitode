@@ -196,45 +196,49 @@ impl Vfs {
     /// Expand against the process current directory without removing components.
     /// GetFullPathNameW uses this length for its native short-buffer preflight.
     pub fn expand(&self, path: &str) -> String {
+        Self::expand_from(&self.cwd, path)
+    }
+
+    fn expand_from(cwd: &str, path: &str) -> String {
         let p = path.replace('/', "\\");
         let bytes = p.as_bytes();
         if p.starts_with("\\\\") || bytes.get(1) == Some(&b':') && bytes.get(2) == Some(&b'\\') {
             p
         } else if bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':')
         {
-            let directory = if self
-                .cwd
+            let directory = if cwd
                 .get(..2)
                 .is_some_and(|d| d.eq_ignore_ascii_case(&p[..2]))
             {
-                self.cwd.trim_end_matches('\\').to_owned()
+                cwd.trim_end_matches('\\').to_owned()
             } else {
                 p[..2].to_owned()
             };
             format!("{directory}\\{}", &p[2..])
         } else if p.starts_with('\\') {
-            let root = if self.cwd.starts_with("\\\\") {
+            let root = if let Some(unc) = cwd.strip_prefix("\\\\") {
                 format!(
                     "\\\\{}",
-                    self.cwd[2..]
-                        .split('\\')
-                        .take(2)
-                        .collect::<Vec<_>>()
-                        .join("\\")
+                    unc.split('\\').take(2).collect::<Vec<_>>().join("\\")
                 )
             } else {
-                self.cwd[..2].to_owned()
+                cwd[..2].to_owned()
             };
             format!("{root}{p}")
         } else {
-            format!("{}\\{p}", self.cwd.trim_end_matches('\\'))
+            format!("{}\\{p}", cwd.trim_end_matches('\\'))
         }
     }
 
     /// Absolute, normalized drive or UNC path. UNC I/O is confined to a configured
     /// virtual game root; it never contacts a host network share.
     pub fn normalize(&self, path: &str) -> String {
-        let p = self.expand(path);
+        Self::normalize_from(&self.cwd, path)
+    }
+
+    /// Resolve a Win32 path against the calling process's current directory.
+    pub fn normalize_from(cwd: &str, path: &str) -> String {
+        let p = Self::expand_from(cwd, path);
         if let Some(inner) = p.strip_prefix("\\\\?\\") {
             if inner.as_bytes().get(1) == Some(&b':') {
                 format!("\\\\?\\{}", normalize_abs(inner))

@@ -675,19 +675,14 @@ pub(super) fn create_texture(
         return Outcome::Return(INVALID);
     }
     let gpu = env.ext.get::<State>().gpu.as_ref();
-    let role = if usage & 1 != 0 {
-        format::Usage::RenderTarget
-    } else {
-        format::Usage::Sampled
-    };
     let backing = gpu
         .filter(|_| pool < 2)
-        .and_then(|g| format::storage(g, format, role).map(|s| (g, s)));
+        .and_then(|g| format::texture_storage(g, format, usage).map(|s| (g, s)));
     if !shared.is_null()
         || !format::is_supported_texture(format)
         || !(0..=3).contains(&pool)
         || usage & !(1 | 0x200 | AUTOGEN) != 0
-        || (autogen && (pool == 3 || usage & 1 != 0))
+        || (autogen && pool == 3)
         || (pool != 0 && usage & 1 != 0)
         || (pool == 1 && usage & 0x200 != 0)
         || (usage & 1 != 0 && usage & 0x200 != 0)
@@ -785,7 +780,8 @@ pub(super) fn create_texture(
     let device = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
-    let Some((pointer, _)) = make(
+    let generated = autogen && levels.len() > 1;
+    let Some((pointer, id)) = make(
         env,
         Resource {
             pointer: 0,
@@ -812,6 +808,11 @@ pub(super) fn create_texture(
     if output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
         return Outcome::Return(INVALID);
+    }
+    if generated
+        && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
+    {
+        d.stale_mips.insert(id.key(), false);
     }
     targets::clear_initial(env, device, initial_targets)
 }
@@ -1645,7 +1646,16 @@ fn set_auto_filter(env: &mut Env<'_>, this: GuestPtr<()>, filter: i32) -> u32 {
     else {
         return INVALID;
     };
-    r.auto_filter = filter;
+    if r.auto_filter != filter {
+        r.auto_filter = filter;
+        let device = r.device;
+        if r.desc.Usage & AUTOGEN != 0 && r.levels.len() > 1 {
+            let id = com(env)
+                .identity::<Payload>(&env.sys.objects, this.addr())
+                .unwrap();
+            mark_mips(env, device, id, true);
+        }
+    }
     0
 }
 #[win32(d3d9, name = "IDirect3DBaseTexture9::GetAutoGenFilterType", level = implement)]
@@ -1675,17 +1685,28 @@ fn generate_mips(env: &mut Env<'_>, this: GuestPtr<()>) -> Outcome {
 /// received new contents. Other resources have nothing to derive.
 pub(super) fn level_zero_written(env: &mut Env<'_>, id: Id) -> Outcome {
     match com(env).get_identity(&env.sys.objects, id) {
-        Some(Payload::Resource(r)) if r.desc.Usage & AUTOGEN != 0 => {
+        Some(Payload::Resource(r)) if r.desc.Usage & AUTOGEN != 0 && r.levels.len() > 1 => {
+            mark_mips(env, r.device, id, false);
             let outcome = generate_next(env, id, 1);
             derived(env, id, outcome)
         }
         _ => Outcome::Return(0),
     }
 }
+fn mark_mips(env: &mut Env<'_>, device: Id, id: Id, stale: bool) {
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
+        && let Some(flag) = d.stale_mips.get_mut(&id.key())
+    {
+        *flag = stale;
+    }
+}
 /// After a failure the sublevels are stale, so level zero uploads again.
 fn derived(env: &mut Env<'_>, id: Id, outcome: Outcome) -> Outcome {
     match outcome {
         Outcome::Return(error) if error != 0 => {
+            if let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) {
+                mark_mips(env, r.device, id, true);
+            }
             dirty::retry_level_zero(env, id);
             Outcome::Return(error)
         }

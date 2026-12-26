@@ -86,6 +86,7 @@ with a nonempty buffer fails without writing metrics or payload.
 ### WIN32-GDI-19 Session font resources
 
 **Rule**: A font file added without `FR_PRIVATE` MUST be visible to every process of the session. It MUST stay visible until its last removal from any process or the session ends. A file added with `FR_PRIVATE` MUST remain private to its process and MUST take priority over a session file of the same family.
+Adding and removing font files MUST resolve equivalent Win32 paths to the same registration, including repeated separators and relative components.
 A process whose own resources are full when a session file is added MUST see it once it frees one.
 **Verification**: Test
 

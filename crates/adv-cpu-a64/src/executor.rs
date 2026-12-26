@@ -357,12 +357,20 @@ impl Executor {
         let _ = enabled;
     }
 
-    /// Use ordinary translation for a short-lived machine. Set before execution.
+    /// Keep ordinary translation without optimized forms. Set before execution.
     pub fn use_tier1_only(&mut self) {
         #[cfg(native)]
         if let Some(native) = &mut self.native {
             native.use_tier1_only();
         }
+    }
+
+    pub fn tier1_only(&self) -> bool {
+        #[cfg(native)]
+        if let Some(native) = &self.native {
+            return native.tier1_only();
+        }
+        false
     }
 
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
@@ -1184,6 +1192,38 @@ mod probe_tests;
 #[cfg(all(test, native))]
 mod speed_tests {
     use super::*;
+
+    // spec: A64-OPT-13
+    #[test]
+    fn disabling_tiering_keeps_native_units_but_prevents_loop_promotion() {
+        use adv_cpu_core::engine::{Engine, EngineOptions};
+        use adv_cpu_core::memory::{EXEC, READ, WRITE};
+
+        let mut cpu = crate::Cpu::new(0x12000, true).unwrap();
+        cpu.configure(&EngineOptions {
+            tiered_compilation: false,
+            ..EngineOptions::default()
+        })
+        .unwrap();
+        let executor = cpu.executor_mut();
+        assert!(executor.tier1_only());
+        let head = 0x10000;
+        executor.map(head, 4096, READ | WRITE).unwrap();
+        executor.write(head, &[0x40, 0x49, 0x75, 0xfc]).unwrap(); // inc eax; dec ecx; jnz head
+        executor.memory.protect(head, 4096, READ | EXEC).unwrap();
+        executor.state.eip = head;
+        executor.state.regs[1] = 4096;
+        assert_eq!(
+            executor.run(head + 4, 20000).unwrap(),
+            RunOutcome::ReachedStop
+        );
+        assert_eq!(executor.state.regs[0], 4096);
+        assert!(executor.stats.native_entries > 0);
+        assert_eq!(
+            executor.native.as_ref().unwrap().resident_arrivals(head),
+            None
+        );
+    }
 
     // spec: A64-CTL-4 A64-CTL-5
     #[test]

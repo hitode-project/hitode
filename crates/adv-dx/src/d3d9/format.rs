@@ -114,6 +114,15 @@ pub(super) struct Storage {
     usage: Usage,
 }
 
+pub(super) fn texture_storage(gpu: &Gpu, format: u32, usage: u32) -> Option<Storage> {
+    let role = if usage & 1 != 0 {
+        Usage::RenderTarget
+    } else {
+        Usage::Sampled
+    };
+    storage(gpu, format, role)
+}
+
 pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
     use TexelFormat::*;
     let texel = match usage {
@@ -141,7 +150,7 @@ pub(super) fn storage(gpu: &Gpu, format: u32, usage: Usage) -> Option<Storage> {
 impl Storage {
     /// Each generated mip is a color attachment sampled by the next level.
     pub(super) fn generates_mips(&self) -> bool {
-        matches!(self.usage, Usage::Sampled)
+        matches!(self.usage, Usage::Sampled | Usage::RenderTarget)
             && matches!(self.texel, TexelFormat::Bgra8 | TexelFormat::Bgrx8)
     }
     pub(super) fn allocate_texture(

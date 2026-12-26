@@ -181,6 +181,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             depth_stencil: None,
             render_target: None,
             secondary_render_target: None,
+            stale_mips: Default::default(),
             implicit_declarations: BTreeMap::new(),
             hot: Rc::clone(&hot),
             recording: None,
