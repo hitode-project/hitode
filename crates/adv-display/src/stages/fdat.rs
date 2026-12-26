@@ -115,36 +115,67 @@ fn matrix_shader_desc() -> ShaderDesc<'static> {
     }
 }
 
-/// Whether `caps` meets the desktop FP16 cooperative-matrix requirements for
-/// running native 4× `FDAT_M` cover upscaling without bogging down the device.
-///
-/// Mobile platforms (`ios`, `android`) and GPUs without hardware 8×8 FP16
-/// cooperative matrices stay on 2× `FDAT_M` so low-end or thermally limited
-/// devices remain responsive.
-pub fn caps_support_fast_4x(caps: &adv_gpu::Caps) -> bool {
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return false;
-    }
-    let req = Features::MATRIX_F16_8X8 | Features::SHADER_F16 | Features::SUBGROUP;
-    caps.features.contains(req)
-        && caps.limits.max_workgroup_storage >= MIN_MATRIX_WORKGROUP_STORAGE
-        && caps.limits.max_buffer_size >= DESKTOP_UP0_BUFFER_BYTES
+/// Hardware eligibility before the launcher's per-cover resource checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fdat4x {
+    Disabled,
+    Measure2x,
+    Ready,
 }
 
-/// Probe the active GPU once to decide whether native 4× `FDAT_M` is fast and
-/// safe to use, verifying both device capabilities and compilation of the
-/// hardware cooperative-matrix shader before downloading a 4× checkpoint.
-pub fn supports_fast_4x() -> bool {
-    if cfg!(any(target_os = "ios", target_os = "android")) {
-        return false;
+// Apple GPU families overlap between iPhone and iPad. Only enable the
+// iPad path for an identifiable M-series Metal device, not an A-series peer.
+fn ipad_4x(adapter: &str) -> Fdat4x {
+    let Some(model) = adapter.strip_prefix("Apple M") else {
+        return Fdat4x::Disabled;
+    };
+    match model
+        .split_whitespace()
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+    {
+        Some(1 | 2) => Fdat4x::Measure2x,
+        Some(3..) => Fdat4x::Ready,
+        _ => Fdat4x::Disabled,
+    }
+}
+
+fn platform_4x(adapter: &str) -> Fdat4x {
+    if cfg!(target_os = "android") {
+        Fdat4x::Disabled
+    } else if cfg!(target_os = "ios") {
+        ipad_4x(adapter)
+    } else {
+        Fdat4x::Ready
+    }
+}
+
+/// Validate the same FP16 operations and largest scratch buffer used at runtime.
+pub fn caps_support_fast_4x(caps: &adv_gpu::Caps) -> bool {
+    let req = Features::MATRIX_F16_8X8 | Features::SHADER_F16 | Features::SUBGROUP;
+    platform_4x(&caps.adapter) != Fdat4x::Disabled
+        && caps.features.contains(req)
+        && caps.limits.max_workgroup_storage >= MIN_MATRIX_WORKGROUP_STORAGE
+        && caps.limits.max_buffer_size
+            >= if cfg!(target_os = "ios") {
+                u64::from(MAX_LATENT_PX_MAT_COMPACT) * 4 * u64::from(DIM / 2) * 4
+            } else {
+                DESKTOP_UP0_BUFFER_BYTES
+            }
+}
+
+/// Check hardware support and shader compilation before downloading a 4× model.
+pub fn probe_4x() -> Fdat4x {
+    if cfg!(target_os = "android") {
+        return Fdat4x::Disabled;
     }
     let Ok((device, _queue)) = Device::open(&DeviceOptions::default()) else {
-        return false;
+        return Fdat4x::Disabled;
     };
-    if !caps_support_fast_4x(device.caps()) {
-        return false;
+    if !caps_support_fast_4x(device.caps()) || device.create_shader(matrix_shader_desc()).is_err() {
+        return Fdat4x::Disabled;
     }
-    device.create_shader(matrix_shader_desc()).is_ok()
+    platform_4x(&device.caps().adapter)
 }
 
 const PARAM_STRIDE: u64 = 256;
@@ -3035,6 +3066,26 @@ mod tests {
         // 801x560 2x fits in a single tile on desktop.
         let (xs, ys) = compute_adaptive_tiles(801, 560, 2, 16, 8, MAX_LATENT_PX_MAT_DESKTOP);
         assert_eq!((xs.len(), ys.len()), (1, 1));
+    }
+
+    #[test]
+    fn ipad_4x_requires_an_m_series_gpu() {
+        for name in [
+            "",
+            "Apple GPU",
+            "Apple A17 Pro GPU",
+            "Apple Metal",
+            "Apple M0",
+            "Apple M3x",
+        ] {
+            assert_eq!(ipad_4x(name), Fdat4x::Disabled);
+        }
+        for name in ["Apple M1", "Apple M2 GPU"] {
+            assert_eq!(ipad_4x(name), Fdat4x::Measure2x);
+        }
+        for name in ["Apple M3", "Apple M4 GPU", "Apple M10"] {
+            assert_eq!(ipad_4x(name), Fdat4x::Ready);
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! On-demand 2x super-resolution for low-resolution library covers.
+//! On-demand super-resolution for low-resolution library covers.
 //!
 //! Original covers in `<app_data_dir>/covers/` stay untouched; upscaled copies
 //! are cached under `<app_data_dir>/covers/upscaled/<filter>/` and served via
@@ -8,7 +8,7 @@
 use crate::covers;
 use crate::game_storage::Activity;
 use adv_display::plan::Upscaler;
-use adv_display::stages::fdat::{self, FdatModelSpec, FdatUpscaler};
+use adv_display::stages::fdat::{self, Fdat4x, FdatModelSpec, FdatUpscaler};
 use adv_display::stages::upscale::StillUpscaler;
 use adv_gpu::queue::DeviceOptions;
 use sha2::{Digest, Sha256};
@@ -60,53 +60,70 @@ const FDAT_4X_MAX_DURATION: Duration = Duration::from_secs(10);
 const FDAT_MAX_MICROS_PER_LATENT_PX: u128 = 20;
 const FDAT_MIN_LATENT_PX_FOR_RATE_CHECK: u64 = 25_000;
 
-static FDAT_4X_STATE: AtomicU8 =
-    AtomicU8::new(if cfg!(any(target_os = "ios", target_os = "android")) {
-        FDAT_4X_CAPPED_2X
-    } else {
-        FDAT_4X_UNKNOWN
-    });
+// Cache hardware and throughput separately. Low power, thermal pressure and
+// memory headroom are transient and must never disable a later eligible job.
+static FDAT_4X_HARDWARE: OnceLock<Fdat4x> = OnceLock::new();
+static FDAT_4X_STATE: AtomicU8 = AtomicU8::new(FDAT_4X_UNKNOWN);
 
-fn fdat_4x_cached_state() -> Option<bool> {
-    match FDAT_4X_STATE.load(Ordering::Relaxed) {
-        FDAT_4X_ALLOWED => Some(true),
-        FDAT_4X_CAPPED_2X => Some(false),
-        _ => None,
+fn eligible_4x(hardware: Fdat4x, rate: u8) -> bool {
+    match hardware {
+        Fdat4x::Disabled => false,
+        Fdat4x::Measure2x => rate == FDAT_4X_ALLOWED,
+        Fdat4x::Ready => rate != FDAT_4X_CAPPED_2X,
     }
 }
 
-fn fdat_4x_allowed() -> bool {
-    if let Some(known) = fdat_4x_cached_state() {
-        return known;
+fn fdat_4x_cached_state() -> Option<bool> {
+    let rate = FDAT_4X_STATE.load(Ordering::Relaxed);
+    if cfg!(target_os = "android") || rate == FDAT_4X_CAPPED_2X {
+        return Some(false);
     }
-    let ok = fdat::supports_fast_4x();
-    let target = if ok {
-        FDAT_4X_ALLOWED
-    } else {
-        FDAT_4X_CAPPED_2X
-    };
-    let _ = FDAT_4X_STATE.compare_exchange(
-        FDAT_4X_UNKNOWN,
-        target,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    );
-    FDAT_4X_STATE.load(Ordering::Relaxed) == FDAT_4X_ALLOWED
+    FDAT_4X_HARDWARE.get().map(|&hw| eligible_4x(hw, rate))
+}
+
+#[cfg(target_os = "ios")]
+fn ipad_has_headroom() -> bool {
+    use objc2_foundation::{NSProcessInfo, NSProcessInfoThermalState};
+    unsafe extern "C" {
+        fn os_proc_available_memory() -> usize;
+    }
+    let info = NSProcessInfo::processInfo();
+    // Leave room for the compact Metal buffers, decoded pixels, JPEG output
+    // and the webview. Check the app's current allowance, not installed RAM.
+    !info.isLowPowerModeEnabled()
+        && matches!(info.thermalState(), NSProcessInfoThermalState::Nominal | NSProcessInfoThermalState::Fair)
+        // SAFETY: this system query takes no arguments and is available since iOS 13.
+        && unsafe { os_proc_available_memory() } >= 512 * 1024 * 1024
+}
+
+fn fdat_4x_allowed() -> bool {
+    #[cfg(target_os = "ios")]
+    if !ipad_has_headroom() {
+        return false;
+    }
+    fdat_4x_cached_state().unwrap_or_else(|| {
+        let hw = *FDAT_4X_HARDWARE.get_or_init(fdat::probe_4x);
+        eligible_4x(hw, FDAT_4X_STATE.load(Ordering::Relaxed))
+    })
 }
 
 fn demote_fdat_to_2x() {
     FDAT_4X_STATE.store(FDAT_4X_CAPPED_2X, Ordering::Relaxed);
 }
 
+fn latent_pixels(w: u32, h: u32, scale: u32) -> u64 {
+    if scale == 2 {
+        u64::from(w).div_ceil(2) * u64::from(h).div_ceil(2)
+    } else {
+        u64::from(w) * u64::from(h)
+    }
+}
+
 pub(crate) fn fdat_run_too_slow_for_4x(w: u32, h: u32, scale: u32, elapsed: Duration) -> bool {
     if scale >= 4 && elapsed >= FDAT_4X_MAX_DURATION {
         return true;
     }
-    let latent_px = if scale == 2 {
-        u64::from(w).div_ceil(2) * u64::from(h).div_ceil(2)
-    } else {
-        u64::from(w) * u64::from(h)
-    };
+    let latent_px = latent_pixels(w, h, scale);
     if latent_px < FDAT_MIN_LATENT_PX_FOR_RATE_CHECK {
         return false;
     }
@@ -499,6 +516,15 @@ fn run_fdat_scale(
                 if runner_scale >= 4 {
                     *fdat_runner = None;
                 }
+            } else if runner_scale == 2
+                && latent_pixels(w, h, runner_scale) >= FDAT_MIN_LATENT_PX_FOR_RATE_CHECK
+            {
+                let _ = FDAT_4X_STATE.compare_exchange(
+                    FDAT_4X_UNKNOWN,
+                    FDAT_4X_ALLOWED,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
             }
             Ok((runner_scale, pixels))
         }
@@ -971,6 +997,17 @@ mod tests {
             b"bad",
             fdat::ILLUSTRATION_JANAI_V3_DENOISE_4X
         ));
+    }
+
+    #[test]
+    fn four_x_policy_requires_a_fast_sample_on_early_ipads() {
+        assert!(!eligible_4x(Fdat4x::Disabled, FDAT_4X_ALLOWED));
+        assert!(!eligible_4x(Fdat4x::Measure2x, FDAT_4X_UNKNOWN));
+        assert!(eligible_4x(Fdat4x::Measure2x, FDAT_4X_ALLOWED));
+        assert!(eligible_4x(Fdat4x::Ready, FDAT_4X_UNKNOWN));
+        for hw in [Fdat4x::Ready, Fdat4x::Measure2x] {
+            assert!(!eligible_4x(hw, FDAT_4X_CAPPED_2X));
+        }
     }
 
     #[test]
