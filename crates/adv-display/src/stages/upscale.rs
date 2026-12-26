@@ -1344,42 +1344,52 @@ impl StillUpscaler {
         })
     }
 
-    fn precision(&mut self, choice: Upscaler) -> adv_gpu::Result<bool> {
-        if !self.device.caps().features.contains(Features::SHADER_F16) {
-            return Ok(false);
+    fn compile_model(&mut self, choice: Upscaler) -> adv_gpu::Result<CompiledModel> {
+        let mut half = self.device.caps().features.contains(Features::SHADER_F16);
+        let mut selected = model(&self.device, choice, half);
+        if half && let Some(check) = Check::new(&self.device, selected)? {
+            let mut ring = self.device.ring(1 << 18)?;
+            let mut encoder = self.queue.encoder("still upscale check");
+            check.encode(&mut encoder, &mut ring)?;
+            let token = self.queue.submit(encoder)?;
+            if !self.queue.wait(token, Duration::from_secs(60))? {
+                return Err(adv_gpu::Error::DeviceLost(
+                    "still upscale precision check timed out".into(),
+                ));
+            }
+            // SAFETY: the queue wait completed both probe runs and the readback.
+            half = unsafe { check.agrees() };
+            selected = model(&self.device, choice, half);
+            // Image dimensions are uniforms. Keep the chosen pipelines from
+            // the probe, dropping both 16x16 canvases and all temporal state.
+            // A rejected matrix variant can switch to a different fused table.
+            let [fast, reference] = check.runs;
+            let run = if half { fast } else { reference };
+            if std::ptr::eq(run.model.passes, selected.passes)
+                && run.model.tensors == selected.tensors
+            {
+                return Ok(CompiledModel {
+                    model: selected,
+                    pipelines: run.pipelines,
+                });
+            }
         }
-        let Some(check) = Check::new(&self.device, model(&self.device, choice, true))? else {
-            return Ok(true);
-        };
-        let mut ring = self.device.ring(1 << 18)?;
-        let mut encoder = self.queue.encoder("still upscale check");
-        check.encode(&mut encoder, &mut ring)?;
-        let token = self.queue.submit(encoder)?;
-        if !self.queue.wait(token, Duration::from_secs(60))? {
-            return Err(adv_gpu::Error::DeviceLost(
-                "still upscale precision check timed out".into(),
-            ));
-        }
-        // SAFETY: `queue.wait` returned true, so the readback has completed.
-        Ok(unsafe { check.agrees() })
-    }
-
-    fn ensure_model(&mut self, choice: Upscaler) -> adv_gpu::Result<()> {
-        let slot = index(choice);
-        if self.compiled[slot].is_some() {
-            return Ok(());
-        }
-        let half = self.precision(choice)?;
-        let selected = model(&self.device, choice, half);
         let pipelines = selected
             .passes
             .iter()
             .map(|pass| pipeline(&self.device, &selected, pass, half, None))
             .collect::<adv_gpu::Result<Vec<_>>>()?;
-        self.compiled[slot] = Some(CompiledModel {
+        Ok(CompiledModel {
             model: selected,
             pipelines,
-        });
+        })
+    }
+
+    fn ensure_model(&mut self, choice: Upscaler) -> adv_gpu::Result<()> {
+        let slot = index(choice);
+        if self.compiled[slot].is_none() {
+            self.compiled[slot] = Some(self.compile_model(choice)?);
+        }
         Ok(())
     }
 
