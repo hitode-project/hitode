@@ -669,6 +669,7 @@ impl Sys {
         let thread_handle = self.objects.insert(Object::Thread { ctx: id });
         self.contexts.push(Context {
             audio_call_us: None,
+            audio_service_us: None,
             audio_guest,
             suspend_count: 0,
             completion: std::sync::Arc::new(process::Completion::default()),
@@ -954,8 +955,22 @@ impl Sys {
             .collect()
     }
 
-    /// Audio after a timestamp, or a guest reference marker protecting the
-    /// context conservatively for its lifetime.
+    /// Guest reference bodies can mark a context without entering the host.
+    /// Charge a pending mark at observation time on the execution owner so
+    /// the shared word can report the next reference, even in the same run.
+    pub fn observe_audio_service(&mut self, id: CtxId) -> Option<u64> {
+        let c = self.contexts.get_mut(id as usize)?;
+        if let Some(word) = &c.audio_guest
+            && word.load() != 0
+        {
+            word.store(0);
+            c.audio_call_us = Some(self.clock.now_us());
+            c.audio_service_us = c.audio_call_us;
+        }
+        c.audio_service_us
+    }
+
+    /// Audio after a timestamp, including an unsampled guest reference.
     pub fn audio_called_after(&self, id: CtxId, since_us: u64) -> bool {
         self.contexts.get(id as usize).is_some_and(|c| {
             c.audio_call_us.is_some_and(|at| at > since_us)
@@ -2148,8 +2163,11 @@ impl Dispatch<'_> {
         let binding = self.sys.thunks.get(index);
         let (audio, f) = (binding.audio, binding.f);
         if audio {
-            self.sys.contexts[self.sys.current as usize].audio_call_us =
-                Some(self.sys.clock.now_us());
+            let context = &mut self.sys.contexts[self.sys.current as usize];
+            context.audio_call_us = Some(self.sys.clock.now_us());
+            if !binding.audio_status {
+                context.audio_service_us = context.audio_call_us;
+            }
         }
         let esp = cpu.reg(Reg::Esp);
         self.unwind_escaped(cpu, |frame| esp >= frame.stack, "callback")?;

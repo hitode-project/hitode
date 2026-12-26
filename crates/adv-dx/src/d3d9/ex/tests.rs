@@ -248,7 +248,7 @@ fn nonblocking_presents_share_the_frame_budget_and_count_only_successes() {
     let (owner, device) = device_with_id(&e, d).unwrap();
     let surface = device.surface;
     let result = recording::try_present(&mut e, owner, |env| {
-        recording::present_operation(env, owner, 0x7788, surface, None, None)
+        recording::present_operation(env, owner, 0x7788, surface, None, None, None)
     });
     assert!(matches!(result, Outcome::Return(STILL_DRAWING)));
     assert_eq!(f.m.ext.get::<State>().frames.submissions, before);

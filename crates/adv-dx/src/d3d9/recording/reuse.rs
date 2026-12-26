@@ -36,10 +36,12 @@ struct Signature {
 }
 pub(super) struct Entry {
     signature: Arc<Signature>,
+    /// The backoff bucket is a projection of the matched draw state.
+    bucket: Option<u128>,
     index_key: u128,
     content_key: u64,
     indices: Option<adv_device::gpu::IndexBytes>,
-    prepared: Arc<key::Prepared>,
+    pub(super) prepared: Arc<key::Prepared>,
     spans: Arc<fixed::CapturedSpans>,
     pub saved: std::sync::OnceLock<Saved>,
     /// The preparation of an earlier occurrence with other destination versions.
@@ -51,19 +53,12 @@ impl Entry {
         matches!(&self.prepared.operation, Operation::Draw(d) if d.target.image.shares_storage(image))
     }
 }
-fn signature(
-    env: &mut Env<'_>,
+fn signature<'a>(
+    env: &'a Env<'_>,
     pointer: u32,
     owner: Id,
     request: (i32, u32, Mode),
-) -> Result<(Signature, Target), u32> {
-    let needs_bind = match com(env).get_identity(&env.sys.objects, owner) {
-        Some(Payload::Device(d)) => !key::binding_matches(d),
-        _ => return Err(INVALID),
-    };
-    if needs_bind {
-        key::bind(env, owner)?;
-    }
+) -> Result<(&'a Device, Signature, Target), u32> {
     let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
         return Err(INVALID);
     };
@@ -160,7 +155,7 @@ fn signature(
         reads,
         independent,
     };
-    Ok((signature, target))
+    Ok((d, signature, target))
 }
 fn combine_span_keys(keys: impl Iterator<Item = u64>) -> u64 {
     let mut iter = keys;
@@ -344,7 +339,7 @@ fn draw(
     build: impl FnOnce(&mut Env<'_>) -> Result<fixed::Draw, u32>,
 ) -> Outcome {
     let clear_indexed = request.2.indexed_up();
-    let (owner, rests, can_reuse, try_fast) = match device_with_id(env, pointer) {
+    let (owner, rests, can_reuse, needs_bind, try_fast) = match device_with_id(env, pointer) {
         Some((owner, d)) => {
             let rests = d.render_target.or(d.back_buffer).is_some_and(|target| {
                 d.frame.reuse.rests(target)
@@ -359,9 +354,10 @@ fn draw(
                 && d.frame.active.is_none();
             let try_fast =
                 !clear_indexed && (rests || d.frame.reuse.disabled || d.frame.core.partial);
-            (Some(owner), rests, can_reuse, try_fast)
+            let needs_bind = can_reuse && !key::binding_matches(d);
+            (Some(owner), rests, can_reuse, needs_bind, try_fast)
         }
-        None => (None, false, false, false),
+        None => (None, false, false, false, false),
     };
     if rests {
         env.ext.get_mut::<State>().frames.rested_draws += 1;
@@ -378,10 +374,12 @@ fn draw(
         return append_owned(env, owner, prepared, Some(vertices));
     }
     let signed = match owner {
-        Some(owner) if can_reuse => signature(env, pointer, owner, request),
+        Some(owner) if can_reuse && (!needs_bind || key::bind(env, owner).is_ok()) => {
+            signature(env, pointer, owner, request)
+        }
         _ => Err(INVALID),
     };
-    let (signature, target) = match signed {
+    let (d, signature, target) = match signed {
         Ok(signed) => signed,
         Err(_) => {
             return match build(env) {
@@ -412,11 +410,7 @@ fn draw(
         }
     };
     let owner = owner.unwrap();
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        return Outcome::Return(INVALID);
-    };
     let target_id = d.render_target.or(d.back_buffer).unwrap();
-    let bucket = draw_bucket(d, request);
     let (index_key, expected, cached) = d.frame.reuse.lookup(
         target_id,
         |e| *e.signature == signature && e.indices.as_ref() == indices,
@@ -425,7 +419,8 @@ fn draw(
         |e| probe_content_key(env, &e.spans, up),
         |e| unchanged(env, &e.spans, up),
     );
-    let origin = cached.clone();
+    let reused = cached.is_some();
+    let mut replaced = None;
     let entry = if let Some(entry) = cached {
         let same_destination = entry.saved.get().is_none_or(|saved| {
             entry
@@ -437,13 +432,13 @@ fn draw(
         });
         // Keep an occurrence's output versions alongside the shared geometry.
         // The same command can occur twice with different destination inputs.
-        let mut prepared = entry.prepared.clone();
-        let rebase = matches!(&prepared.operation, Operation::Draw(draw)
+        let rebase = matches!(&entry.prepared.operation, Operation::Draw(draw)
             if !draw.target.image.shares_storage(&target.image));
-        if rebase && let Operation::Draw(draw) = &mut Arc::make_mut(&mut prepared).operation {
-            draw.target = target.clone();
-        }
         if rebase || !same_destination {
+            let mut prepared = entry.prepared.clone();
+            if rebase && let Operation::Draw(draw) = &mut Arc::make_mut(&mut prepared).operation {
+                draw.target = target.clone();
+            }
             let saved = std::sync::OnceLock::new();
             if same_destination && let Some(old) = entry.saved.get() {
                 let _ = saved.set(old.clone());
@@ -453,8 +448,9 @@ fn draw(
                 .get()
                 .map(|old| old.core.clone())
                 .or_else(|| entry.core.clone());
-            Arc::new(Entry {
+            let updated = Arc::new(Entry {
                 signature: entry.signature.clone(),
+                bucket: entry.bucket,
                 index_key: entry.index_key,
                 content_key: entry.content_key,
                 indices: entry.indices.clone(),
@@ -462,11 +458,14 @@ fn draw(
                 spans: entry.spans.clone(),
                 saved,
                 core,
-            })
+            });
+            replaced = Some(entry);
+            updated
         } else {
             entry
         }
     } else {
+        let bucket = draw_bucket(d, request);
         *d.hot.borrow().fixed.captures.borrow_mut() = Some(Vec::new());
         let draw = build(env);
         let spans = match com(env).get_identity(&env.sys.objects, owner) {
@@ -484,6 +483,7 @@ fn draw(
         let content_key = spans_content_key(&spans);
         Arc::new(Entry {
             signature: Arc::new(signature),
+            bucket,
             index_key,
             content_key,
             indices: indices.cloned(),
@@ -495,7 +495,7 @@ fn draw(
     };
     let counts = &mut env.ext.get_mut::<State>().frames;
     counts.draw_key_hashes += u64::from(!expected);
-    counts.reused_draws += u64::from(origin.is_some());
+    counts.reused_draws += u64::from(reused);
     let (released_up, is_busy) = {
         let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
         else {
@@ -512,9 +512,9 @@ fn draw(
                 target_id,
                 index_key,
                 entry.content_key,
-                bucket,
+                entry.bucket,
                 expected,
-                origin.as_ref(),
+                replaced.as_ref().or(reused.then_some(&entry)),
                 entry.clone(),
             );
         }

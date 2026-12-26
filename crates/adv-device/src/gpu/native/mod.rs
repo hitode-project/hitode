@@ -148,6 +148,7 @@ impl Gpu {
                 }
                 return Ok(execution);
             }
+            let shared_output = presenter.is_some();
             let (device, queue, presenter) = if let Some((device, queue, presenter)) = presenter {
                 (device, queue, presenter)
             } else {
@@ -184,6 +185,7 @@ impl Gpu {
                 worker_shared,
                 owner.wake.clone(),
             )?;
+            worker.publication.set(shared_output.then_some(0));
             let execution = std::rc::Rc::new(Execution {
                 device,
                 stream: stream::ExecutionStream(std::rc::Rc::new(std::cell::RefCell::new(gate))),
@@ -321,6 +323,11 @@ impl Gpu {
                 serial,
             });
         Ok(copied)
+    }
+    /// All facades on the execution thread publish to one presenter. Guest
+    /// presentation serials alone can coincide across processes.
+    pub(crate) fn publication(&self) -> Option<u64> {
+        self.execution.worker.publication.get()
     }
     pub fn set_clip(&mut self, clip: Option<Rect>) {
         self.clip = clip;

@@ -134,6 +134,12 @@ fn d3d9_reuse_sequence_matches_uncached_commands_keys_and_pixels() {
                 .clone(),
         );
         assert_eq!(frame(&mut env(&mut f), owner).core.commands.len(), 4);
+        assert!(
+            frame(&mut env(&mut f), owner).core.commands[1..]
+                .iter()
+                .flatten()
+                .all(|cmd| matches!(cmd.operation, PayloadOp::Shared(_)))
+        );
         f.okay("IDirect3DDevice9::EndScene", &[f.device]);
         present(&mut f);
         f.okay("IDirect3DDevice9::BeginScene", &[f.device]);

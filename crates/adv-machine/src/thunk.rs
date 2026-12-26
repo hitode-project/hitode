@@ -121,6 +121,8 @@ pub fn is_audio_binding(module: &str, name: &str) -> bool {
 
 pub struct Thunk {
     pub audio: bool,
+    /// This status poll reports playback without supplying data or consuming space.
+    pub(crate) audio_status: bool,
     pub module: String,
     pub name: String,
     pub f: HostFn,
@@ -215,6 +217,7 @@ impl ThunkTable {
     pub fn new(resolver: Box<dyn Resolver>) -> Self {
         let pad = Thunk {
             audio: false,
+            audio_status: false,
             module: String::new(),
             name: "<return pad>".into(),
             f: HostFn {
@@ -245,6 +248,7 @@ impl ThunkTable {
                 pad,
                 Thunk {
                     audio: false,
+                    audio_status: false,
                     module: String::new(),
                     name: "<exception dispatch>".into(),
                     f: HostFn {
@@ -598,6 +602,8 @@ impl ThunkTable {
         cpu.write(thunk_addr(index), &pristine)?;
         self.thunks.push(Thunk {
             audio,
+            audio_status: key.0.eq_ignore_ascii_case("dsound.dll")
+                && name == "IDirectSoundBuffer8::GetStatus",
             module: key.0.clone(),
             name: name.to_owned(),
             f,

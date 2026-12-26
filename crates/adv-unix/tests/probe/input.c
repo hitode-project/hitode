@@ -91,6 +91,7 @@ static int present(HWND window)
 #ifdef INPUT_D3D9
 static IDirect3DDevice9 *device;
 static BOOL windowed = TRUE;
+static BOOL small;
 static RECT windowed_client;
 static POINT windowed_origin;
 static const RECT fullscreen_client = {0, 0, 800, 600};
@@ -112,7 +113,8 @@ static D3DPRESENT_PARAMETERS parameters(HWND window, BOOL windowed)
 
 static int present_d3d9_frame(void)
 {
-    DWORD color = windowed ? 0xffff0000 : 0xff00ff00;
+    /* The host waits for a distinct frame after each mode or size change. */
+    DWORD color = windowed ? 0xffff0000 : (small ? 0xff0000ff : 0xff00ff00);
     return SUCCEEDED(IDirect3DDevice9_Clear(device, 0, NULL, D3DCLEAR_TARGET, color, 1.0f, 0))
         && SUCCEEDED(IDirect3DDevice9_Present(device, NULL, NULL, NULL, NULL));
 }
@@ -181,7 +183,6 @@ static int toggle_mode(HWND window)
 static int toggle_size(HWND window)
 {
     static RECT full;
-    static BOOL small;
     int width = 400, height = 300;
     RECT rect;
     GetWindowRect(window, &rect);

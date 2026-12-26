@@ -2,6 +2,8 @@
 //! input reaches. Each guest thread reads its own windows through user32
 //! when it next looks at its queue, and the host's answers go back to that
 //! thread as the controls' own messages, so Wine's controls keep their state.
+//! Resolve each module and export once per batch, before entering guest
+//! code. Later batches consult the loader again, even in the same snapshot.
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{
@@ -140,6 +142,11 @@ struct Info {
 }
 
 impl Info {
+    /// A hidden root still contributes its identity to InputView and can
+    /// own a detached menu. It has no dialog layout or controls to project.
+    fn hidden_root(&self) -> bool {
+        self.top_level() && !self.visible()
+    }
     fn visible(&self) -> bool {
         self.style & WS_VISIBLE != 0
     }
@@ -206,6 +213,33 @@ struct Part {
 }
 
 impl Part {
+    /// Keep top-level windows even when hidden: they can own detached menus.
+    /// Only skip descendants of a known hidden root on this thread. A show
+    /// reads the tree again before its first flush, including newly moved controls.
+    fn skip_hidden_trees(&mut self) {
+        let mut pending: Vec<_> = self
+            .windows
+            .iter()
+            .filter(|w| w.hidden_root())
+            .map(|w| w.hwnd)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for window in self.windows.iter().filter(|w| !w.top_level()) {
+            children.entry(window.parent).or_default().push(window.hwnd);
+        }
+        let mut hidden = BTreeSet::new();
+        while let Some(parent) = pending.pop() {
+            if let Some(branch) = children.remove(&parent) {
+                pending.extend(&branch);
+                hidden.extend(branch);
+            }
+        }
+        self.windows.retain(|w| !hidden.contains(&w.hwnd));
+    }
+
     /// Hidden lists and multiline edits can hold application data. Skip queries
     /// when this snapshot shows the control or an ancestor is hidden.
     fn shown(&self, mut index: usize) -> bool {
@@ -1112,12 +1146,16 @@ pub fn restore(ext: &mut Ext) -> bool {
         })
 }
 
-fn user32(env: &Env<'_>, name: &str) -> Result<u32, String> {
-    let dll = if matches!(name, "GetObjectW" | "GetDIBits") {
+fn library(name: &str) -> &'static str {
+    if matches!(name, "GetObjectW" | "GetDIBits") {
         "gdi32.dll"
     } else {
         "user32.dll"
-    };
+    }
+}
+
+fn user32(env: &Env<'_>, name: &str) -> Result<u32, String> {
+    let dll = library(name);
     module_base(env.cpu, env.sys.peb, dll)
         .and_then(|base| module_export(env.cpu, base, name))
         .ok_or_else(|| format!("{MODULE}: {dll} exports no {name}"))
@@ -1129,14 +1167,36 @@ fn calls(
     list: Vec<(&'static str, Vec<u32>)>,
     then: impl FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome + 'static,
 ) -> Outcome {
+    let resolved = match resolve_calls(
+        list,
+        |dll| module_base(env.cpu, env.sys.peb, dll),
+        |base, name| module_export(env.cpu, base, name),
+    ) {
+        Ok(resolved) => resolved,
+        Err(error) => return Outcome::Fail(error),
+    };
+    step(env, resolved, Vec::new(), Box::new(then))
+}
+
+fn resolve_calls(
+    list: Vec<(&'static str, Vec<u32>)>,
+    mut base: impl FnMut(&str) -> Option<u32>,
+    mut export: impl FnMut(u32, &str) -> Option<u32>,
+) -> Result<VecDeque<(u32, Vec<u32>)>, String> {
+    let mut modules = HashMap::new();
+    let mut targets = HashMap::new();
     let mut resolved = VecDeque::with_capacity(list.len());
     for (name, args) in list {
-        match user32(env, name) {
-            Ok(target) => resolved.push_back((target, args)),
-            Err(error) => return Outcome::Fail(error),
-        }
+        let target = targets.entry(name).or_insert_with(|| {
+            let dll = library(name);
+            let address = modules.entry(dll).or_insert_with(|| base(dll));
+            address.and_then(|image| export(image, name))
+        });
+        let target =
+            target.ok_or_else(|| format!("{MODULE}: {} exports no {name}", library(name)))?;
+        resolved.push_back((target, args));
     }
-    step(env, resolved, Vec::new(), Box::new(then))
+    Ok(resolved)
 }
 
 type Then = Box<dyn FnOnce(&mut Env<'_>, Vec<u32>) -> Outcome>;
@@ -1183,84 +1243,109 @@ fn read(env: &mut Env<'_>, context: CtxId, done: Done) -> Outcome {
         .filter(|&(hwnd, owner)| owner == context && !is_desktop(env, hwnd))
         .map(|(hwnd, _)| hwnd)
         .collect();
-    let buffer = match env
-        .sys
-        .vm
-        .alloc(env.cpu, STRIDE * hwnds.len().max(1) as u32, Prot::RW)
-    {
-        Ok(buffer) => buffer,
-        Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
-    };
-    // Reused pages keep an earlier snapshot's strings, and a query that
-    // fails writes nothing: start every slot empty.
-    if let Err(error) = env.cpu.write(
-        buffer,
-        &vec![0; (STRIDE * hwnds.len().max(1) as u32) as usize],
-    ) {
-        return Outcome::Fail(format!("{MODULE}: {error}"));
-    }
     let mut list = vec![
         ("GetFocus", vec![]),
         ("GetActiveWindow", vec![]),
         ("GetCapture", vec![]),
         ("GetForegroundWindow", vec![]),
     ];
-    for (index, &hwnd) in hwnds.iter().enumerate() {
-        let at = buffer + STRIDE * index as u32;
+    for &hwnd in &hwnds {
         list.extend([
             ("GetAncestor", vec![hwnd, GA_PARENT]),
-            ("GetWindow", vec![hwnd, GW_OWNER]),
             ("GetWindowLongW", vec![hwnd, -16i32 as u32]),
-            ("GetWindowLongW", vec![hwnd, -20i32 as u32]),
-            ("GetWindowLongW", vec![hwnd, -12i32 as u32]),
-            ("GetClassNameW", vec![hwnd, at + CLASS_AT, 64]),
-            ("InternalGetWindowText", vec![hwnd, at + TEXT_AT, TEXT]),
-            ("GetWindowRect", vec![hwnd, at + RECT_AT]),
-            ("GetClientRect", vec![hwnd, at + CLIENT_AT]),
-            ("ClientToScreen", vec![hwnd, at + ORIGIN_AT]),
-            ("SendMessageW", vec![hwnd, WM_GETFONT, 0, 0]),
         ]);
     }
     calls(env, list, move |env, results| {
         let (thread, results) = results.split_at(4);
         projection(env.ext).foreground = thread[3];
         let mut part = Part {
-            windows: Vec::with_capacity(hwnds.len()),
+            windows: hwnds
+                .into_iter()
+                .zip(results.as_chunks::<2>().0)
+                .map(|(hwnd, &[parent, style])| Info {
+                    hwnd,
+                    parent: if is_desktop(env, parent) { 0 } else { parent },
+                    style,
+                    ..Info::default()
+                })
+                .collect(),
             focus: thread[0],
             active: thread[1],
             capture: thread[2],
         };
-        for (index, (&hwnd, result)) in hwnds.iter().zip(results.as_chunks::<11>().0).enumerate() {
+        part.skip_hidden_trees();
+        properties(env, context, part, done)
+    })
+}
+
+fn properties(env: &mut Env<'_>, context: CtxId, mut part: Part, done: Done) -> Outcome {
+    let buffer =
+        match env
+            .sys
+            .vm
+            .alloc(env.cpu, STRIDE * part.windows.len().max(1) as u32, Prot::RW)
+        {
+            Ok(buffer) => buffer,
+            Err(error) => return Outcome::Fail(format!("{MODULE}: {error}")),
+        };
+    // Reused pages keep an earlier snapshot's strings, and a query that
+    // fails writes nothing: start every slot empty.
+    if let Err(error) = env.cpu.write(
+        buffer,
+        &vec![0; (STRIDE * part.windows.len().max(1) as u32) as usize],
+    ) {
+        return Outcome::Fail(format!("{MODULE}: {error}"));
+    }
+    let mut list = Vec::with_capacity(part.windows.len() * 9);
+    for (index, info) in part.windows.iter().enumerate() {
+        let hwnd = info.hwnd;
+        let at = buffer + STRIDE * index as u32;
+        list.extend([
+            ("GetWindowLongW", vec![hwnd, -12i32 as u32]),
+            ("GetClassNameW", vec![hwnd, at + CLASS_AT, 64]),
+            ("InternalGetWindowText", vec![hwnd, at + TEXT_AT, TEXT]),
+            ("GetClientRect", vec![hwnd, at + CLIENT_AT]),
+        ]);
+        if info.hidden_root() {
+            continue;
+        }
+        list.extend([
+            ("GetWindow", vec![hwnd, GW_OWNER]),
+            ("GetWindowLongW", vec![hwnd, -20i32 as u32]),
+            ("GetWindowRect", vec![hwnd, at + RECT_AT]),
+            ("ClientToScreen", vec![hwnd, at + ORIGIN_AT]),
+            ("SendMessageW", vec![hwnd, WM_GETFONT, 0, 0]),
+        ]);
+    }
+    calls(env, list, move |env, results| {
+        let mut results = results.as_slice();
+        for (index, info) in part.windows.iter_mut().enumerate() {
             let at = buffer + STRIDE * index as u32;
-            let [left, top, right, bottom] = words::<4>(env, at + RECT_AT);
+            let (base, rest) = results.split_at(4);
+            results = rest;
             let [_, _, width, height] = words::<4>(env, at + CLIENT_AT);
+            info.id = base[0];
+            info.class = wide(env, at + CLASS_AT, 64);
+            info.text = wide(env, at + TEXT_AT, TEXT);
+            info.client = (width, height);
+            info.selection = -1;
+            if info.hidden_root() {
+                continue;
+            }
+            let (layout, rest) = results.split_at(5);
+            results = rest;
+            let [left, top, right, bottom] = words::<4>(env, at + RECT_AT);
             let [x, y] = words::<2>(env, at + ORIGIN_AT);
-            let parent = if is_desktop(env, result[0]) {
-                0
-            } else {
-                result[0]
+            info.owner = layout[0];
+            info.ex_style = layout[1];
+            info.rect = Rect {
+                left,
+                top,
+                right,
+                bottom,
             };
-            part.windows.push(Info {
-                hwnd,
-                parent,
-                owner: result[1],
-                style: result[2],
-                ex_style: result[3],
-                id: result[4],
-                class: wide(env, at + CLASS_AT, 64),
-                text: wide(env, at + TEXT_AT, TEXT),
-                rect: Rect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-                client: (width, height),
-                origin: (x, y),
-                font: result[10],
-                selection: -1,
-                ..Info::default()
-            });
+            info.origin = (x, y);
+            info.font = layout[4];
         }
         let popups: Vec<usize> = part
             .windows
@@ -1306,6 +1391,17 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
     let mut list = Vec::new();
     for (index, info) in part.windows.iter().enumerate() {
         let hwnd = info.hwnd;
+        if info.top_level()
+            && info.style & WS_CHILD == 0
+            && info.id != 0
+            && (info.visible() || !info.is("#32768"))
+        {
+            asks.push((index, Ask::Menu));
+            list.push(("GetMenuItemCount", vec![info.id]));
+        }
+        if info.hidden_root() {
+            continue;
+        }
         if info.is("Button") {
             asks.push((index, Ask::Check));
             list.push(("SendMessageW", vec![hwnd, BM_GETCHECK, 0, 0]));
@@ -1354,14 +1450,6 @@ fn state(env: &mut Env<'_>, context: CtxId, part: Part, buffer: u32, done: Done)
             let at = buffer + STRIDE * index as u32 + FONT_AT;
             asks.push((index, Ask::Font));
             list.push(("GetObjectW", vec![info.font, LOGFONT, at]));
-        }
-        if info.top_level()
-            && info.style & WS_CHILD == 0
-            && info.id != 0
-            && (info.visible() || !info.is("#32768"))
-        {
-            asks.push((index, Ask::Menu));
-            list.push(("GetMenuItemCount", vec![info.id]));
         }
     }
     calls(env, list, move |env, results| {
@@ -1941,6 +2029,75 @@ fn click_next(env: &mut Env<'_>, menu: u32, done: Done) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: WINE-UI-7 WINE-UI-9 WINE-UI-10
+    #[test]
+    fn only_children_of_known_hidden_roots_skip_properties() {
+        let window = |hwnd, parent, style| Info {
+            hwnd,
+            parent,
+            style,
+            ..Info::default()
+        };
+        let mut part = Part {
+            windows: vec![
+                window(1, 2, WS_VISIBLE),
+                window(2, 3, WS_VISIBLE),
+                window(3, 0, 0),
+                window(4, 0, WS_VISIBLE),
+                window(5, 4, 0),
+                window(6, 99, WS_VISIBLE),
+                window(7, 8, 0),
+                window(8, 7, WS_VISIBLE),
+            ],
+            ..Part::default()
+        };
+        let mut hidden = part.clone();
+        hidden.skip_hidden_trees();
+        assert_eq!(
+            hidden.windows.iter().map(|w| w.hwnd).collect::<Vec<_>>(),
+            [3, 4, 5, 6, 7, 8]
+        );
+        part.windows[2].style = WS_VISIBLE;
+        part.skip_hidden_trees();
+        assert_eq!(part.windows.len(), 8);
+    }
+
+    // spec: WINE-UI-7 WINE-UI-10
+    #[test]
+    fn projection_resolves_each_export_once_per_batch() {
+        let mut images = 0;
+        let mut exports = 0;
+        for generation in [100, 200] {
+            let calls = resolve_calls(
+                vec![
+                    ("GetWindow", vec![1]),
+                    ("GetObjectW", vec![2]),
+                    ("GetWindow", vec![3]),
+                    ("GetFocus", vec![]),
+                ],
+                |dll| {
+                    images += 1;
+                    Some(generation + u32::from(dll == "gdi32.dll"))
+                },
+                |image, name| {
+                    exports += 1;
+                    Some(image + 2 * u32::from(name == "GetFocus"))
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                calls,
+                [
+                    (generation, vec![1]),
+                    (generation + 1, vec![2]),
+                    (generation, vec![3]),
+                    (generation + 2, vec![]),
+                ]
+            );
+        }
+        assert_eq!((images, exports), (4, 6));
+    }
 
     // spec: WINE-UI-10
     #[test]

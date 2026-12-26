@@ -258,7 +258,7 @@ Withdrawn: none
 | Storage | Shared words MUST survive guest unmapping. |
 | Admission | Enrollment MUST require one public reference and the default reference limit. Allocation failure MUST preserve ordinary handlers. |
 | Internal owners | A zero-public-reference object MUST retain internal bindings until their final release. |
-| Audio | Guest audio references MUST mark the context through the private TEB extension at 0xffc, conservatively protecting it from cadence stretching for its lifetime. |
+| Audio | Guest audio references MUST mark the calling context through the private TEB extension at 0xffc. Only the execution owner MAY consume the mark. It MUST record the observation on the guest wait clock and allow later references to set the mark again (EXEC-CORE-4, GFX-PACE-1). |
 | Unsupported backends | Backends without shared-word support MUST retain ordinary handlers. |
 
 ### PROC-MACH-9 Host boundary accounting

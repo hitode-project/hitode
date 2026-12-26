@@ -101,8 +101,8 @@ pub struct SurfaceProvider {
     pub front_image: fn(&mut Ext, u32) -> Result<adv_device::gpu::Image, String>,
     /// Complete a guest Present without publishing or executing a GPU command.
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
-    /// Shared serial includes other devices, GDI, DirectDraw and video fronts.
-    pub presentation_serial: fn(&Ext) -> Option<u64>,
+    /// The shared serial if this window and front still own the output.
+    pub presentation_serial: fn(&Ext, u32, u32) -> Option<u64>,
     /// Client size, or the size restored by a windowed reset of the named device.
     pub window: WindowSizeQuery,
     /// A supplied surface counts as visible for pacing when it feeds the compositor.
@@ -370,6 +370,7 @@ enum Operation {
         token: u64,
         surface: u32,
         deadline: Option<u64>,
+        repeat_slot: Option<pacing::Slot>,
         copy: Option<(Id, presentation::Copy)>,
     },
     Upload {
@@ -411,7 +412,14 @@ struct Pending {
 enum Completion {
     Command,
     Presented(u64, Option<u64>),
+    Repeated {
+        serial: u64,
+        deadline: Option<u64>,
+        extension: pacing::Extension,
+    },
 }
+
+pub use pacing::interrupt_repeat;
 
 pub fn register(registry: &mut Registry) {
     // Wine 11 dlls/d3d9/d3d9.spec: stdcall DebugSetMute(). The retail runtime
@@ -1902,16 +1910,28 @@ fn execute_draw_clips(
     result.map(|()| Completion::Command)
 }
 fn completed(env: &mut Env<'_>, result: Completion) -> Outcome {
-    if let Completion::Presented(serial, deadline) = result {
-        env.ext.get_mut::<State>().raster_poll.reset();
-        let provider = env.ext.get::<State>().provider;
-        if let Some(outcome) = (provider.completed)(env, serial) {
-            return outcome;
-        }
-        let fast_forward = (provider.fast_forward)(env.ext);
-        return pacing::finish(env, deadline, 0, fast_forward);
+    let (serial, deadline, repeat) = match result {
+        Completion::Command => return Outcome::Return(0),
+        Completion::Presented(serial, deadline) => (serial, deadline, None),
+        Completion::Repeated {
+            serial,
+            deadline,
+            extension,
+        } => (serial, deadline, Some(extension)),
+    };
+    env.ext.get_mut::<State>().raster_poll.reset();
+    let provider = env.ext.get::<State>().provider;
+    if let Some(outcome) = (provider.completed)(env, serial) {
+        return outcome;
     }
-    Outcome::Return(0)
+    let fast_forward = (provider.fast_forward)(env.ext);
+    if let Some(extension) = repeat
+        && !fast_forward
+        && let Some(wait) = pacing::repeat(env, extension)
+    {
+        return wait;
+    }
+    pacing::finish(env, deadline, 0, fast_forward)
 }
 fn gpu_error(error: Error) -> Outcome {
     match error {
@@ -2301,6 +2321,7 @@ fn present_with_flags(
             };
         }
     }
+    let mut repeat_slot = None;
     let (deadline, next_boundary) = if (provider.guest_frame_wait)(env) {
         (None, None)
     } else {
@@ -2322,7 +2343,17 @@ fn present_with_flags(
                 (provider.vsync)(env.ext),
                 previous,
             ) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    if !no_wait
+                        && !occluded
+                        && env.sys.has_frame_pacer()
+                        && !env.sys.frame_pacer_input_held()
+                        && !(provider.fast_forward)(env.ext)
+                    {
+                        repeat_slot = pair.1.map(|end| pacing::Slot { end, hz: refresh });
+                    }
+                    pair
+                }
                 Err(()) => return Outcome::Return(UNAVAILABLE),
             }
         } else {
@@ -2350,6 +2381,7 @@ fn present_with_flags(
             target_hwnd,
             surface,
             deadline,
+            repeat_slot,
             copy.map(|copy| (id, copy)),
         )
     };

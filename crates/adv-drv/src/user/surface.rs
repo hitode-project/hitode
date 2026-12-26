@@ -504,19 +504,25 @@ fn choose_base(ext: &Ext, include: Option<u32>) -> Option<u32> {
             (surface.drawn && window(ext, surface.hwnd)?.surface == address).then_some(surface.hwnd)
         })
     });
-    let fronts = super::input::front_hwnds(ext).into_iter().filter(|&hwnd| {
-        super::input::front_for(ext, hwnd)
-            .is_some_and(|front| store.is_none_or(|s| s.contains(front.source)))
-    });
-    gdi.chain(fronts)
-        .chain(current)
-        .chain(include)
-        .filter(|&hwnd| shows(ext, hwnd))
-        .max_by_key(|&hwnd| {
+    let mut best = None;
+    let mut consider = |hwnd| {
+        if shows(ext, hwnd) {
             let window = window(ext, hwnd).unwrap();
             let disabled = window.style & WS_DISABLED != 0;
-            (disabled, area(window.front_rect()), Some(hwnd) == current)
-        })
+            let key = (disabled, area(window.front_rect()), Some(hwnd) == current);
+            if best.is_none_or(|(old, _)| key >= old) {
+                best = Some((key, hwnd));
+            }
+        }
+    };
+    gdi.for_each(&mut consider);
+    super::input::for_each_front(ext, |hwnd, front| {
+        if store.is_none_or(|s| s.contains(front.source)) {
+            consider(hwnd);
+        }
+    });
+    current.into_iter().chain(include).for_each(consider);
+    best.map(|(_, hwnd)| hwnd)
 }
 
 /// Whether a graphics front presenting `source` for `hwnd` owns the base frame

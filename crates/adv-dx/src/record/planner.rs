@@ -223,6 +223,8 @@ impl<P> Recording<P> {
     }
 
     pub fn admit(&mut self, op: Op<'_, P>) -> Admitted {
+        // A nonblocking Present can be retried after additional draws.
+        self.verdict = None;
         let p = &op.effects;
         let retained = op.reuse.and_then(|r| r.saved.get());
         let shared = retained.filter(|saved| {
@@ -562,14 +564,20 @@ impl<P> Recording<P> {
         self.cursor = Cursor::default();
     }
 
+    pub fn same_output(&self, identity: u128, serial: Option<u64>) -> bool {
+        !self.partial
+            && self.last == Some(identity)
+            && self.last_serial.is_some()
+            && self.last_serial == serial
+    }
+
     pub fn repeated(&mut self, identity: u128, serial: Option<u64>) -> bool {
-        *self.verdict.get_or_insert_with(|| {
-            !self.partial
-                && self.last == Some(identity)
-                && self.last_serial.is_some()
-                && self.last_serial == serial
-                && self.contents.unchanged()
-        })
+        // A retry can follow another publisher even if the recorded writes
+        // did not change. Recheck ownership on every attempt.
+        self.same_output(identity, serial)
+            && *self
+                .verdict
+                .get_or_insert_with(|| self.contents.unchanged())
     }
 
     pub fn force_present(&self) -> bool {

@@ -1408,6 +1408,9 @@ pub struct Surfaces<P: Presenter> {
     /// The native surface last presented, when it is the current base.
     #[cfg(feature = "gpu")]
     native_source: Option<u32>,
+    /// Execution-wide submission that last published this store's native base.
+    #[cfg(feature = "gpu")]
+    native_publication: Option<u64>,
     #[cfg(feature = "gpu")]
     video_base: Option<crate::gpu::Target>,
     #[cfg(feature = "gpu")]
@@ -1495,6 +1498,8 @@ impl<P: Presenter> Surfaces<P> {
             native_video: (Arc::from([]), (0, 0), Arc::from([])),
             #[cfg(feature = "gpu")]
             native_source: None,
+            #[cfg(feature = "gpu")]
+            native_publication: None,
             #[cfg(feature = "gpu")]
             video_base: None,
             #[cfg(feature = "gpu")]
@@ -2081,6 +2086,11 @@ impl<P: Presenter> Surfaces<P> {
         self.software_source = None;
         destination.captured_serial = serial;
         destination.frame_mailbox = endpoint;
+        #[cfg(feature = "gpu")]
+        {
+            self.native_publication = None;
+            destination.native_publication = None;
+        }
         destination.deferred_presentation = self.deferred_presentation;
         // The former foreground can keep producing its local pending frame.
         self.deferred_presentation = true;
@@ -2736,7 +2746,9 @@ impl<P: Presenter> Surfaces<P> {
             .checked_add(1)
             .ok_or("presentation serial exhausted")?;
         let damage = damage
-            .filter(|_| self.native_source == Some(id))
+            .filter(|_| {
+                self.native_source == Some(id) && self.native_publication == self.gpu.publication()
+            })
             .unwrap_or_else(|| Region::whole(extent));
         let video = self.native_video(extent);
         let windows = self.window_layers(extent);
@@ -2747,6 +2759,7 @@ impl<P: Presenter> Surfaces<P> {
         self.take_software_frame();
         self.software_source = None;
         self.native_source = Some(id);
+        self.native_publication = self.gpu.publication();
         self.video_base = None;
         self.stats.presentations = serial;
         Ok(())
@@ -2846,6 +2859,8 @@ impl<P: Presenter> Surfaces<P> {
         let Some(extent) = self.base_extent() else {
             return Ok(false);
         };
+        let whole = whole
+            || (self.native_source.is_some() && self.native_publication != self.gpu.publication());
         let damage = if whole {
             Region::whole(extent)
         } else {
@@ -2858,6 +2873,7 @@ impl<P: Presenter> Surfaces<P> {
             self.gpu
                 .present(&front, damage, serial, video, windows)
                 .map_err(|error| error.to_string())?;
+            self.native_publication = self.gpu.publication();
         } else if let Some(id) = self.software_source {
             let s = &self.surfaces[&id];
             self.stats.copied_bytes += self.gpu.publish_software(
@@ -2891,8 +2907,13 @@ impl<P: Presenter> Surfaces<P> {
     /// and after it has carried the latest window layers.
     #[cfg(feature = "gpu")]
     pub fn output_serial(&self) -> Option<u64> {
-        (!self.windows.unshown && (!self.deferred_presentation || self.frame_mailbox.is_some()))
-            .then_some(self.stats.presentations)
+        let shared = match self.gpu.publication() {
+            Some(current) => {
+                self.native_source.is_some() && self.native_publication == Some(current)
+            }
+            None => !self.deferred_presentation || self.frame_mailbox.is_some(),
+        };
+        (!self.windows.unshown && shared).then_some(self.stats.presentations)
     }
 
     /// Advance guest presentation accounting while retaining the visible frame.
