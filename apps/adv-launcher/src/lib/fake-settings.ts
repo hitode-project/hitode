@@ -10,7 +10,7 @@ import type { Cleanup, SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
-export const APP_VERSION = "0.3.5";
+export const APP_VERSION = "0.3.6";
 export const DATA_DIR = "~/Library/Application Support/org.hitode.launcher";
 
 export interface LibraryRoot {
