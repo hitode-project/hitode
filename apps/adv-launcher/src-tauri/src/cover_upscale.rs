@@ -479,6 +479,18 @@ impl FdatRunError {
     }
 }
 
+// Large Android Vulkan tiles need about 353 MiB of scratch alone. Read
+// current system headroom; missing counters keep the compact default.
+#[cfg(any(target_os = "android", test))]
+fn has_large_tile_budget(meminfo: &str) -> bool {
+    let available_kib = meminfo.lines().find_map(|line| {
+        let mut cols = line.strip_prefix("MemAvailable:")?.split_whitespace();
+        let n = cols.next()?.parse::<u64>().ok()?;
+        (cols.next() == Some("kB")).then_some(n)
+    });
+    available_kib.is_some_and(|kib| kib >= 2 * 1024 * 1024)
+}
+
 fn run_fdat_scale(
     fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
     app_data_dir: &Path,
@@ -507,6 +519,10 @@ fn run_fdat_scale(
         *fdat_runner = Some((spec.filename, runner));
     }
     let runner = &mut fdat_runner.as_mut().unwrap().1;
+    #[cfg(target_os = "android")]
+    runner.set_large_tiles(
+        std::fs::read_to_string("/proc/meminfo").is_ok_and(|s| has_large_tile_budget(&s)),
+    );
     let runner_scale = runner.scale();
     let started = Instant::now();
     match runner.upscale_rgb8(rgb, w, h) {
@@ -1008,6 +1024,15 @@ mod tests {
         for hw in [Fdat4x::Ready, Fdat4x::Measure2x] {
             assert!(!eligible_4x(hw, FDAT_4X_CAPPED_2X));
         }
+    }
+
+    #[test]
+    fn large_tiles_require_current_available_memory() {
+        assert!(has_large_tile_budget("MemAvailable: 2097152 kB"));
+        assert!(!has_large_tile_budget("MemAvailable: 2097151 kB"));
+        assert!(!has_large_tile_budget("MemTotal: 8388608 kB"));
+        assert!(!has_large_tile_budget("MemAvailable: 8388608 B"));
+        assert!(!has_large_tile_budget("MemAvailable: n/a"));
     }
 
     #[test]

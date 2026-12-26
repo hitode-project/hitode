@@ -107,9 +107,17 @@ fn store_dense(row: u32, col: u32, value: vec4<f32>) {
     if p.out_ch != 3u { out_buf[dst + 3u] = v.w; }
 }
 
+// Channel attention reduces each Q and K channel across pixels. Write
+// those planes directly in the projection pass. Eight-pixel alignment
+// permits complete vector stores at the tail. V stays pixel-major.
+fn channel_stride() -> u32 {
+    return (p.w * p.h + 7u) & ~7u;
+}
+
 fn store_linear(row: u32, col: u32, value: vec4<f32>) {
     var v = postprocess(col, value);
-    let dst = (row * p.out_ch + col) / 4u;
+    let dst = select((row * p.out_ch + col) / 4u,
+                     (channel_stride() * 240u + row * 120u + col) / 4u, p.p0 != 0u);
     if (p.flags & FLAG_RESIDUAL) != 0u { v += residual4[dst]; }
     output4[dst] = v;
 }
@@ -180,6 +188,22 @@ fn linear_1x1(@builtin(global_invocation_id) id: vec3<u32>) {
         a = mul_rows(a, lo + k, weights);
         b = mul_rows(b, hi + k, weights);
     }
+    if p.p0 != 0u {
+        if col < 240u {
+            let stride = channel_stride() / 4u;
+            let dst = col * stride + row / 4u;
+            let lo_t = transpose(a);
+            let hi_t = transpose(b);
+            for (var c = 0u; c < 4u; c++) {
+                output4[dst + c * stride] = lo_t[c];
+                if row + 4u < count { output4[dst + c * stride + 1u] = hi_t[c]; }
+            }
+        } else {
+            store_linear4(row, col - 240u, a);
+            if row + 4u < count { store_linear4(row + 4u, col - 240u, b); }
+        }
+        return;
+    }
     store_linear4(row, col, a);
     if row + 4u < count { store_linear4(row + 4u, col, b); }
 }
@@ -246,7 +270,7 @@ fn conv2d_3x3(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // Depthwise weights are tap-major, just like the feature vectors.
-@compute @workgroup_size(8, 8, 1)
+@compute @workgroup_size(30, 2, 1)
 fn dwconv_3x3(@builtin(global_invocation_id) id: vec3<u32>) {
     let ch = p.in_ch / 4u;
     if id.y >= p.w * p.h || id.x >= ch { return; }
@@ -303,6 +327,10 @@ fn layer_norm(@builtin(global_invocation_id) id: vec3<u32>) {
 // s0 = QKV [h, w, 3 * dim], s3[w_off..] = bias [num_heads, 64, 64], out_buf = [h, w, dim].
 var<workgroup> sh_kv: array<f32, 1920>; // 64 * 30 = 7680 bytes
 
+fn read_keys(i: u32) -> vec4<f32> {
+    return vec4<f32>(sh_kv[i], sh_kv[i + 1u], sh_kv[i + 2u], sh_kv[i + 3u]);
+}
+
 fn read_value(i: u32) -> vec3<f32> {
     return vec3<f32>(sh_kv[i], sh_kv[i + 1u], sh_kv[i + 2u]);
 }
@@ -325,31 +353,43 @@ fn spatial_window_attn(
     let pix_base = (y * p.w + x) * qkv_stride;
     let h_off = head * hd;
 
-    var q_loc: array<f32, 30>;
-    for (var d = 0u; d < 30u; d = d + 1u) {
-        if in_bounds {
-            q_loc[d] = s0[pix_base + h_off + d];
-            sh_kv[t * 30u + d] = s0[pix_base + dim + h_off + d];
-        } else {
-            q_loc[d] = 0.0;
-            sh_kv[t * 30u + d] = 0.0;
-        }
+    // Broadcast a query component across all 64 contiguous keys. Index
+    // score registers statically inside the reduction to avoid local spills.
+    for (var d = 0u; d < 30u; d++) {
+        var k = 0.0;
+        if in_bounds { k = s0[pix_base + dim + h_off + d]; }
+        sh_kv[d * 64u + t] = k;
     }
     workgroupBarrier();
 
     let scale = inverseSqrt(f32(hd));
     let bias_base = p.w_off + (head * 64u + t) * 64u;
-    // Compute four key scores together, preserving the scalar softmax sum.
     var scores: array<vec4<f32>, 16>;
+    for (var d = 0u; d < 30u; d++) {
+        var q = 0.0;
+        if in_bounds { q = s0[pix_base + h_off + d]; }
+        let i = d * 64u;
+        let query = vec4<f32>(q);
+        scores[0] = fma(query, read_keys(i + 0u), scores[0]);
+        scores[1] = fma(query, read_keys(i + 4u), scores[1]);
+        scores[2] = fma(query, read_keys(i + 8u), scores[2]);
+        scores[3] = fma(query, read_keys(i + 12u), scores[3]);
+        scores[4] = fma(query, read_keys(i + 16u), scores[4]);
+        scores[5] = fma(query, read_keys(i + 20u), scores[5]);
+        scores[6] = fma(query, read_keys(i + 24u), scores[6]);
+        scores[7] = fma(query, read_keys(i + 28u), scores[7]);
+        scores[8] = fma(query, read_keys(i + 32u), scores[8]);
+        scores[9] = fma(query, read_keys(i + 36u), scores[9]);
+        scores[10] = fma(query, read_keys(i + 40u), scores[10]);
+        scores[11] = fma(query, read_keys(i + 44u), scores[11]);
+        scores[12] = fma(query, read_keys(i + 48u), scores[12]);
+        scores[13] = fma(query, read_keys(i + 52u), scores[13]);
+        scores[14] = fma(query, read_keys(i + 56u), scores[14]);
+        scores[15] = fma(query, read_keys(i + 60u), scores[15]);
+    }
     var max_s = -1e30;
     for (var j = 0u; j < 16u; j++) {
-        var dots = vec4<f32>(0.0);
-        for (var d = 0u; d < 30u; d++) {
-            let i = j * 120u + d;
-            let keys = vec4<f32>(sh_kv[i], sh_kv[i + 30u], sh_kv[i + 60u], sh_kv[i + 90u]);
-            dots = fma(vec4<f32>(q_loc[d]), keys, dots);
-        }
-        let v = fma(dots, vec4<f32>(scale), load_weights(bias_base + j * 4u));
+        let v = fma(scores[j], vec4<f32>(scale), load_weights(bias_base + j * 4u));
         scores[j] = v;
         max_s = max(max_s, max(max(v.x, v.y), max(v.z, v.w)));
     }
@@ -415,12 +455,12 @@ fn channel_l2_norm(
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
     let idx = wid.x;
-    let dim = p.in_ch;
     let total = p.w * p.h;
-    let stride = dim * 3u / 4u;
+    let stride = channel_stride();
     var acc = vec4<f32>(0.0);
     for (var n = lid.x; n < total; n = n + 64u) {
-        let v = input4[n * stride + idx];
+        let i = idx * 4u * stride + n;
+        let v = vec4<f32>(s0[i], s0[i + stride], s0[i + 2u * stride], s0[i + 3u * stride]);
         acc = fma(v, v, acc);
     }
     reduce4(lid.x, acc);
@@ -430,7 +470,7 @@ fn channel_l2_norm(
 }
 
 // FastChannelAttention pass 2: normalized Q @ K^T * temp -> [num_heads, hd, hd].
-// Tiled 5x6 in (d1, d2) so each pixel reads 5 contiguous Q and 6 contiguous K values.
+// Each lane reads one pixel from five Q and six K planes.
 // Dispatch: (6, 5, num_heads) where d1_base = wid.x * 5, d2_base = wid.y * 6 (hd = 30).
 @compute @workgroup_size(64, 1, 1)
 fn channel_qk_dot(
@@ -443,7 +483,7 @@ fn channel_qk_dot(
     let dim = p.in_ch;
     let hd = p.p0;
     let total = p.w * p.h;
-    let stride = dim * 3u;
+    let stride = channel_stride();
     let q_off = head * hd + d1_base;
     let k_off = dim + head * hd + d2_base;
 
@@ -453,18 +493,17 @@ fn channel_qk_dot(
     }
 
     for (var n = lid.x; n < total; n = n + 64u) {
-        let base = n * stride;
-        let q0 = s0[base + q_off + 0u];
-        let q1 = s0[base + q_off + 1u];
-        let q2 = s0[base + q_off + 2u];
-        let q3 = s0[base + q_off + 3u];
-        let q4 = s0[base + q_off + 4u];
-        let k0 = s0[base + k_off + 0u];
-        let k1 = s0[base + k_off + 1u];
-        let k2 = s0[base + k_off + 2u];
-        let k3 = s0[base + k_off + 3u];
-        let k4 = s0[base + k_off + 4u];
-        let k5 = s0[base + k_off + 5u];
+        let q0 = s0[(q_off + 0u) * stride + n];
+        let q1 = s0[(q_off + 1u) * stride + n];
+        let q2 = s0[(q_off + 2u) * stride + n];
+        let q3 = s0[(q_off + 3u) * stride + n];
+        let q4 = s0[(q_off + 4u) * stride + n];
+        let k0 = s0[(k_off + 0u) * stride + n];
+        let k1 = s0[(k_off + 1u) * stride + n];
+        let k2 = s0[(k_off + 2u) * stride + n];
+        let k3 = s0[(k_off + 3u) * stride + n];
+        let k4 = s0[(k_off + 4u) * stride + n];
+        let k5 = s0[(k_off + 5u) * stride + n];
 
         acc[0] = fma(q0, k0, acc[0]); acc[1] = fma(q0, k1, acc[1]); acc[2] = fma(q0, k2, acc[2]);
         acc[3] = fma(q0, k3, acc[3]); acc[4] = fma(q0, k4, acc[4]); acc[5] = fma(q0, k5, acc[5]);
@@ -544,7 +583,7 @@ fn channel_apply(@builtin(global_invocation_id) id: vec3<u32>) {
     let dim = p.in_ch;
     let oc = id.x * 3u;
     let idx = min(row + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(count - 1u));
-    let v_base = idx * (dim * 3u) + dim * 2u + (oc / hd) * hd;
+    let v_base = channel_stride() * 240u + idx * dim + (oc / hd) * hd;
     var x = vec3<f32>(0.0);
     var y = vec3<f32>(0.0);
     var z = vec3<f32>(0.0);

@@ -88,6 +88,10 @@ const WINDOW_SIZE: u32 = 8;
 
 const BLEND_IN_F32: u32 = 8;
 const PAD_IN_F32: u32 = 16;
+// A 720p input fits in four reflected tiles with an eight-pixel blend.
+// 248² × 4 × 120 FP32 values keeps the largest allocation under 128 MiB.
+const LARGE_FP32_PIXELS: u32 = 248 * 248;
+const LARGE_FP32_PAD: u32 = 4;
 
 // FP32 fallback scratch budget, measured in latent pixels, not input pixels.
 const MAX_LATENT_F32: u32 = 152;
@@ -943,6 +947,85 @@ fn pack_f16_pair(a: f32, b: f32) -> u32 {
     u32::from(f32_to_f16(a)) | (u32::from(f32_to_f16(b)) << 16)
 }
 
+struct FdatScratch {
+    capacity: u32,
+    buf_in: Buffer,
+    buf_shallow: Buffer,
+    buf_group_a: Buffer,
+    buf_group_b: Buffer,
+    buf_x: Buffer,
+    buf_norm: Buffer,
+    buf_attn: Buffer,
+    buf_ffn: Buffer, // aliases Conv, Ffn, Up2 (disjoint lifetimes)
+    buf_small_a: Buffer,
+    buf_small_b: Buffer,
+    buf_up0: Buffer, // aliases Unshuffled, Qkv, Up0 (disjoint lifetimes)
+    buf_out: Buffer,
+}
+
+fn storage_buffer(
+    device: &Device,
+    label: &'static str,
+    words: usize,
+    memory: Memory,
+) -> Result<Buffer, String> {
+    device
+        .create_buffer(&BufferDesc {
+            label,
+            size: (words * 4).max(256) as u64,
+            usage: BufferUsage::STORAGE,
+            memory,
+        })
+        .map_err(|e| format!("failed to allocate FDAT buffer {label}: {e}"))
+}
+
+impl FdatScratch {
+    fn new(device: &Device, matrix: bool, max_latent_px: u32) -> Result<Self, String> {
+        let storage_buf = |name, words, memory| storage_buffer(device, name, words, memory);
+        let latent_px = max_latent_px as usize;
+        let up0_px = latent_px * 4;
+        let out_px = latent_px * 16;
+        let dim = DIM as usize;
+
+        // Element counts in u32 words (FP16 matrix uses 16-byte vec4<u32> alignment;
+        // attn pads 4 heads x 30 -> 4 x 32 = 128 channels = 64 words/px).
+        let (in_w, dim_w, attn_w, ffn_w, out_w) = if matrix {
+            (4usize, dim / 2, 64usize, FFN_MID as usize / 2, 4usize)
+        } else {
+            (3usize, dim, dim, FFN_MID as usize, 3usize)
+        };
+
+        let buf_in = storage_buf("fdat_in", up0_px * in_w, Memory::Upload)?;
+        let buf_shallow = storage_buf("fdat_shallow", latent_px * dim_w, Memory::Device)?;
+        let buf_group_a = storage_buf("fdat_group_a", latent_px * dim_w, Memory::Device)?;
+        let buf_group_b = storage_buf("fdat_group_b", latent_px * dim_w, Memory::Device)?;
+        let buf_x = storage_buf("fdat_x", latent_px * dim_w, Memory::Device)?;
+        let buf_norm = storage_buf("fdat_norm", latent_px * dim_w, Memory::Device)?;
+        let buf_attn = storage_buf("fdat_attn", latent_px * attn_w, Memory::Device)?;
+        let buf_ffn = storage_buf("fdat_ffn", latent_px * ffn_w, Memory::Device)?;
+        let buf_small_a = storage_buf("fdat_small_a", 16_384, Memory::Device)?;
+        let buf_small_b = storage_buf("fdat_small_b", 147_456, Memory::Device)?;
+        let buf_up0 = storage_buf("fdat_up0", up0_px * dim_w, Memory::Device)?;
+        let buf_out = storage_buf("fdat_out", out_px * out_w, Memory::Readback)?;
+
+        Ok(Self {
+            capacity: max_latent_px,
+            buf_in,
+            buf_shallow,
+            buf_group_a,
+            buf_group_b,
+            buf_x,
+            buf_norm,
+            buf_attn,
+            buf_ffn,
+            buf_small_a,
+            buf_small_b,
+            buf_up0,
+            buf_out,
+        })
+    }
+}
+
 /// Reusable `adv-gpu` tiled `FDAT_M` (`IllustrationJaNai V3`, 2× or 4×) cover upscaler.
 pub struct FdatUpscaler {
     queue: Queue,
@@ -973,19 +1056,10 @@ pub struct FdatUpscaler {
 
     weights: Buffer,
     params: Buffer,
-    buf_in: Buffer,
-    buf_shallow: Buffer,
-    buf_group_a: Buffer,
-    buf_group_b: Buffer,
-    buf_x: Buffer,
-    buf_norm: Buffer,
-    buf_attn: Buffer,
-    buf_ffn: Buffer, // aliases Conv, Ffn, Up2 (disjoint lifetimes)
-    buf_small_a: Buffer,
-    buf_small_b: Buffer,
-    buf_up0: Buffer, // aliases Unshuffled, Qkv, Up0 (disjoint lifetimes)
-    buf_out: Buffer,
-
+    device: Device,
+    scratch: Option<FdatScratch>,
+    large_tiles: bool,
+    large_allocation_failed: bool,
     off: ModelOff,
 }
 
@@ -1155,19 +1229,7 @@ impl FdatUpscaler {
         let p_lin_fc2 = matrix_pipe("linear_fc2_smix")?;
         let p_deconv_up2 = matrix_pipe("deconv_up2_4x4")?;
 
-        let storage_buf =
-            |label: &'static str, words: usize, memory: Memory| -> Result<Buffer, String> {
-                device
-                    .create_buffer(&BufferDesc {
-                        label,
-                        size: (words * 4).max(256) as u64,
-                        usage: BufferUsage::STORAGE,
-                        memory,
-                    })
-                    .map_err(|e| format!("failed to allocate FDAT buffer {label}: {e}"))
-            };
-
-        let weights = storage_buf("fdat_weights", packed.words.len(), Memory::Upload)?;
+        let weights = storage_buffer(&device, "fdat_weights", packed.words.len(), Memory::Upload)?;
         {
             let mut ptr = weights.mapped().ok_or("fdat weights buffer not mappable")?;
             let slice = unsafe { ptr.as_mut() };
@@ -1198,32 +1260,6 @@ impl FdatUpscaler {
             MAX_LATENT_PX_F32
         };
 
-        let latent_px = max_latent_px as usize;
-        let up0_px = latent_px * 4;
-        let out_px = latent_px * 16;
-        let dim = DIM as usize;
-
-        // Element counts in u32 words (FP16 matrix uses 16-byte vec4<u32> alignment;
-        // attn pads 4 heads x 30 -> 4 x 32 = 128 channels = 64 words/px).
-        let (in_w, dim_w, attn_w, ffn_w, out_w) = if matrix {
-            (4usize, dim / 2, 64usize, FFN_MID as usize / 2, 4usize)
-        } else {
-            (3usize, dim, dim, FFN_MID as usize, 3usize)
-        };
-
-        let buf_in = storage_buf("fdat_in", up0_px * in_w, Memory::Upload)?;
-        let buf_shallow = storage_buf("fdat_shallow", latent_px * dim_w, Memory::Device)?;
-        let buf_group_a = storage_buf("fdat_group_a", latent_px * dim_w, Memory::Device)?;
-        let buf_group_b = storage_buf("fdat_group_b", latent_px * dim_w, Memory::Device)?;
-        let buf_x = storage_buf("fdat_x", latent_px * dim_w, Memory::Device)?;
-        let buf_norm = storage_buf("fdat_norm", latent_px * dim_w, Memory::Device)?;
-        let buf_attn = storage_buf("fdat_attn", latent_px * attn_w, Memory::Device)?;
-        let buf_ffn = storage_buf("fdat_ffn", latent_px * ffn_w, Memory::Device)?;
-        let buf_small_a = storage_buf("fdat_small_a", 16_384, Memory::Device)?;
-        let buf_small_b = storage_buf("fdat_small_b", 147_456, Memory::Device)?;
-        let buf_up0 = storage_buf("fdat_up0", up0_px * dim_w, Memory::Device)?;
-        let buf_out = storage_buf("fdat_out", out_px * out_w, Memory::Readback)?;
-
         Ok(Self {
             queue,
             matrix,
@@ -1252,18 +1288,10 @@ impl FdatUpscaler {
             p_deconv_up2,
             weights,
             params,
-            buf_in,
-            buf_shallow,
-            buf_group_a,
-            buf_group_b,
-            buf_x,
-            buf_norm,
-            buf_attn,
-            buf_ffn,
-            buf_small_a,
-            buf_small_b,
-            buf_up0,
-            buf_out,
+            device,
+            scratch: None,
+            large_tiles: false,
+            large_allocation_failed: false,
             off: packed.off,
         })
     }
@@ -1279,6 +1307,49 @@ impl FdatUpscaler {
         self.matrix
     }
 
+    /// Permit a larger working set when the host has checked current
+    /// memory headroom. Small covers and matrix devices stay on their
+    /// regular allocation. A failed upgrade falls back for this runner.
+    pub fn set_large_tiles(&mut self, allowed: bool) {
+        self.large_tiles = allowed;
+    }
+
+    fn prepare_scratch(&mut self, w: u32, h: u32) -> Result<u32, String> {
+        let large = self.large_tiles
+            && !self.matrix
+            && self.scale() == 2
+            && !self.large_allocation_failed
+            && u64::from(w) * u64::from(h) >= 720 * 720
+            && self.device.caps().limits.max_buffer_size
+                >= u64::from(LARGE_FP32_PIXELS) * 4 * u64::from(DIM) * 4;
+        let capacity = if large {
+            LARGE_FP32_PIXELS
+        } else {
+            self.max_latent_px
+        };
+        if self
+            .scratch
+            .as_ref()
+            .is_some_and(|s| s.capacity == capacity)
+        {
+            return Ok(capacity);
+        }
+        // Each completed tile has been waited on. Drop the old buffers
+        // before allocating the other size to bound peak device memory.
+        self.scratch = None;
+        let scratch = match FdatScratch::new(&self.device, self.matrix, capacity) {
+            Ok(buffers) => buffers,
+            Err(_) if large => {
+                self.large_allocation_failed = true;
+                FdatScratch::new(&self.device, false, self.max_latent_px)?
+            }
+            Err(e) => return Err(e),
+        };
+        let actual = scratch.capacity;
+        self.scratch = Some(scratch);
+        Ok(actual)
+    }
+
     /// Upscale an RGB8 image (`w * h * 3` bytes) by `self.scale()` (`2×` or `4×`).
     pub fn upscale_rgb8(&mut self, rgb: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
         if w == 0 || h == 0 {
@@ -1292,6 +1363,7 @@ impl FdatUpscaler {
         let out_h = h * scale;
         let out_pixels = (out_w as usize) * (out_h as usize);
 
+        let capacity = self.prepare_scratch(w, h)?;
         let (x_tiles, y_tiles, blend_in) = if self.matrix {
             let pad_in = if scale == 2 { 16 } else { 8 };
             let blend_in = if scale == 2 { 8 } else { 4 };
@@ -1299,7 +1371,7 @@ impl FdatUpscaler {
                 compute_adaptive_tiles(w, h, scale, pad_in, blend_in, self.max_latent_px);
             (xs, ys, blend_in)
         } else {
-            let (xs, ys) = reflected_tiles(w, h, scale);
+            let (xs, ys) = reflected_tiles(w, h, scale, capacity);
             (xs, ys, BLEND_IN_F32)
         };
 
@@ -1365,6 +1437,9 @@ impl FdatUpscaler {
                 // Fill input tile with reflect padding at borders.
                 {
                     let mut ptr = self
+                        .scratch
+                        .as_ref()
+                        .expect("prepared scratch")
                         .buf_in
                         .mapped()
                         .ok_or("fdat input buffer not mappable")?;
@@ -1417,6 +1492,9 @@ impl FdatUpscaler {
                 self.run_tile(in_w, in_h)?;
 
                 let out_ptr = self
+                    .scratch
+                    .as_ref()
+                    .expect("prepared scratch")
                     .buf_out
                     .mapped()
                     .ok_or("fdat output buffer not mappable")?;
@@ -1865,7 +1943,7 @@ impl FdatUpscaler {
                         h: lh,
                         in_ch: DIM,
                         out_ch: DIM * 3,
-                        p0: 0,
+                        p0: u32::from(!mat && matches!(blk.attn, AttnKind::Channel { .. })),
                         p1: 0,
                         w_off: blk.qkv,
                         b_off: 0,
@@ -2041,12 +2119,12 @@ impl FdatUpscaler {
                         gx: if mat {
                             lw.div_ceil(8)
                         } else {
-                            DIM.div_ceil(32)
+                            DIM.div_ceil(120)
                         },
                         gy: if mat {
                             lh.div_ceil(4)
                         } else {
-                            l_pixels.div_ceil(8)
+                            l_pixels.div_ceil(2)
                         },
                         gz: 1,
                     });
@@ -2208,8 +2286,8 @@ impl FdatUpscaler {
                         }),
                         s0: BufId::Ffn,
                         out: BufId::Qkv,
-                        gx: FFN_MID.div_ceil(32),
-                        gy: l_pixels.div_ceil(8),
+                        gx: FFN_MID.div_ceil(120),
+                        gy: l_pixels.div_ceil(2),
                         gz: 1,
                     });
                 }
@@ -2471,18 +2549,19 @@ impl FdatUpscaler {
             }
         }
 
+        let scratch = self.scratch.as_ref().expect("prepared scratch");
         let buf = |id: BufId| -> &Buffer {
             match id {
-                BufId::In => &self.buf_in,
-                BufId::Unshuffled | BufId::Qkv | BufId::Up0 => &self.buf_up0,
-                BufId::Shallow => &self.buf_shallow,
-                BufId::GroupA => &self.buf_group_a,
-                BufId::GroupB => &self.buf_group_b,
-                BufId::X => &self.buf_x,
-                BufId::Norm => &self.buf_norm,
-                BufId::Attn => &self.buf_attn,
-                BufId::Conv | BufId::Ffn | BufId::Up2 => &self.buf_ffn,
-                BufId::Out => &self.buf_out,
+                BufId::In => &scratch.buf_in,
+                BufId::Unshuffled | BufId::Qkv | BufId::Up0 => &scratch.buf_up0,
+                BufId::Shallow => &scratch.buf_shallow,
+                BufId::GroupA => &scratch.buf_group_a,
+                BufId::GroupB => &scratch.buf_group_b,
+                BufId::X => &scratch.buf_x,
+                BufId::Norm => &scratch.buf_norm,
+                BufId::Attn => &scratch.buf_attn,
+                BufId::Conv | BufId::Ffn | BufId::Up2 => &scratch.buf_ffn,
+                BufId::Out => &scratch.buf_out,
             }
         };
 
@@ -2503,14 +2582,14 @@ impl FdatUpscaler {
 
         let resolve_op = |op: &Op| -> Dispatch<'_> {
             let w = &self.weights;
-            let n = &self.buf_norm;
+            let n = &scratch.buf_norm;
             match *op {
                 Op::Unshuffle(uoff, gx, gy) => Dispatch {
                     pipe: &self.p_unshuffle,
                     uoff,
-                    s0: &self.buf_in,
-                    s1: &self.buf_in,
-                    s2: &self.buf_in,
+                    s0: &scratch.buf_in,
+                    s1: &scratch.buf_in,
+                    s2: &scratch.buf_in,
                     s3: w,
                     out: buf(BufId::Unshuffled),
                     s4: w,
@@ -2656,7 +2735,7 @@ impl FdatUpscaler {
                     s1: buf(BufId::Qkv),
                     s2: buf(BufId::Qkv),
                     s3: w,
-                    out: &self.buf_attn,
+                    out: &scratch.buf_attn,
                     s4: w,
                     out2: n,
                     gx,
@@ -2670,7 +2749,7 @@ impl FdatUpscaler {
                     s1: buf(BufId::Qkv),
                     s2: buf(BufId::Qkv),
                     s3: w,
-                    out: &self.buf_small_a,
+                    out: &scratch.buf_small_a,
                     s4: w,
                     out2: n,
                     gx,
@@ -2686,10 +2765,10 @@ impl FdatUpscaler {
                     pipe: &self.p_ch_qk,
                     uoff,
                     s0: buf(BufId::Qkv),
-                    s1: &self.buf_small_a,
+                    s1: &scratch.buf_small_a,
                     s2: buf(BufId::Qkv),
                     s3: w,
-                    out: &self.buf_small_b,
+                    out: &scratch.buf_small_b,
                     s4: w,
                     out2: n,
                     gx,
@@ -2699,11 +2778,11 @@ impl FdatUpscaler {
                 Op::ChSoftmax { off: uoff, gx } => Dispatch {
                     pipe: &self.p_ch_softmax,
                     uoff,
-                    s0: &self.buf_small_b,
-                    s1: &self.buf_small_b,
-                    s2: &self.buf_small_b,
+                    s0: &scratch.buf_small_b,
+                    s1: &scratch.buf_small_b,
+                    s2: &scratch.buf_small_b,
                     s3: w,
-                    out: &self.buf_small_a,
+                    out: &scratch.buf_small_a,
                     s4: w,
                     out2: n,
                     gx,
@@ -2719,10 +2798,10 @@ impl FdatUpscaler {
                     pipe: &self.p_ch_apply,
                     uoff,
                     s0: buf(BufId::Qkv),
-                    s1: &self.buf_small_a,
+                    s1: &scratch.buf_small_a,
                     s2: buf(BufId::Qkv),
                     s3: w,
-                    out: &self.buf_attn,
+                    out: &scratch.buf_attn,
                     s4: w,
                     out2: n,
                     gx,
@@ -2736,7 +2815,7 @@ impl FdatUpscaler {
                     s1: buf(BufId::Conv),
                     s2: buf(BufId::Conv),
                     s3: w,
-                    out: &self.buf_small_a,
+                    out: &scratch.buf_small_a,
                     s4: w,
                     out2: n,
                     gx,
@@ -2746,11 +2825,11 @@ impl FdatUpscaler {
                 Op::AimCgMlp { off: uoff } => Dispatch {
                     pipe: &self.p_aim_cg_mlp,
                     uoff,
-                    s0: &self.buf_small_a,
-                    s1: &self.buf_small_a,
-                    s2: &self.buf_small_a,
+                    s0: &scratch.buf_small_a,
+                    s1: &scratch.buf_small_a,
+                    s2: &scratch.buf_small_a,
                     s3: w,
-                    out: &self.buf_small_b,
+                    out: &scratch.buf_small_b,
                     s4: w,
                     out2: n,
                     gx: 1,
@@ -2770,9 +2849,9 @@ impl FdatUpscaler {
                     s0: buf(BufId::Qkv),
                     s1: buf(BufId::Conv),
                     s2: buf(x_in),
-                    s3: if mat { w } else { &self.buf_small_b },
+                    s3: if mat { w } else { &scratch.buf_small_b },
                     out: buf(out),
-                    s4: &self.buf_small_b,
+                    s4: &scratch.buf_small_b,
                     out2: n,
                     gx,
                     gy,
@@ -2848,7 +2927,11 @@ impl FdatUpscaler {
         // Long FP32 command buffers can time out on mobile Vulkan drivers.
         // Bound individual submissions without changing the attention windows.
         let batch = if cfg!(target_os = "android") && !mat {
-            32
+            if scratch.capacity == LARGE_FP32_PIXELS {
+                64
+            } else {
+                32
+            }
         } else {
             ops.len()
         };
@@ -2988,18 +3071,23 @@ fn f16_bits_to_u8(bits: u16) -> u8 {
 // Account for the reflected border even on the outside of the image. A
 // square tile forced the final row/column back over already computed pixels.
 // Choose the least total work that fits the same scratch buffers instead.
-fn reflected_tiles(w: u32, h: u32, scale: u32) -> (Vec<TileSpan>, Vec<TileSpan>) {
+fn reflected_tiles(w: u32, h: u32, scale: u32, capacity: u32) -> (Vec<TileSpan>, Vec<TileSpan>) {
+    let pad = if capacity == LARGE_FP32_PIXELS {
+        LARGE_FP32_PAD
+    } else {
+        PAD_IN_F32
+    };
     let unit = if scale == 2 { 2 } else { 1 };
     let blend = BLEND_IN_F32 / unit;
-    let border = 2 * PAD_IN_F32 / unit;
+    let border = 2 * pad / unit;
     let extra = border + blend;
     let width = w.div_ceil(unit);
     let height = h.div_ceil(unit);
     let count = |n: u32, capacity: u32| n.saturating_sub(blend).div_ceil(capacity - extra).max(1);
     let cost =
         |n: u32, tiles: u32| u64::from(n) + u64::from(tiles) * u64::from(extra) - u64::from(blend);
-    let (nx, ny) = (extra + 1..=MAX_LATENT_PX_F32 / (extra + 1))
-        .map(|x| (count(width, x), count(height, MAX_LATENT_PX_F32 / x)))
+    let (nx, ny) = (extra + 1..=capacity / (extra + 1))
+        .map(|x| (count(width, x), count(height, capacity / x)))
         .min_by_key(|&(nx, ny)| {
             (
                 cost(width, nx) * cost(height, ny),
@@ -3023,8 +3111,8 @@ fn reflected_tiles(w: u32, h: u32, scale: u32) -> (Vec<TileSpan>, Vec<TileSpan>)
                 TileSpan {
                     start: start(i),
                     len: end - start(i),
-                    pad_lo: PAD_IN_F32,
-                    pad_hi: PAD_IN_F32,
+                    pad_lo: pad,
+                    pad_hi: pad,
                 }
             })
             .collect()
@@ -3085,7 +3173,11 @@ mod tests {
 
     #[test]
     fn reflected_tiles_preserve_edges_grid_and_budget() {
-        for scale in [2, 4] {
+        for (scale, capacity, pad) in [
+            (2, MAX_LATENT_PX_F32, PAD_IN_F32),
+            (4, MAX_LATENT_PX_F32, PAD_IN_F32),
+            (2, LARGE_FP32_PIXELS, LARGE_FP32_PAD),
+        ] {
             let unit = if scale == 2 { 2 } else { 1 };
             for (w, h) in [
                 (1, 1),
@@ -3098,7 +3190,7 @@ mod tests {
                 (4096, 17),
                 (2160, 3840),
             ] {
-                let (xs, ys) = reflected_tiles(w, h, scale);
+                let (xs, ys) = reflected_tiles(w, h, scale, capacity);
                 let verify = |spans: &[TileSpan], total: u32| {
                     assert_eq!(spans[0].start, 0);
                     let last = spans.last().unwrap();
@@ -3111,13 +3203,20 @@ mod tests {
                         .map(|s| {
                             assert!(s.len > 0);
                             assert_eq!(s.start % unit, 0);
-                            assert_eq!((s.pad_lo, s.pad_hi), (PAD_IN_F32, PAD_IN_F32));
+                            assert_eq!((s.pad_lo, s.pad_hi), (pad, pad));
                             (s.len + s.pad_lo + s.pad_hi).div_ceil(unit)
                         })
                         .max()
                         .unwrap()
                 };
-                assert!(verify(&xs, w) * verify(&ys, h) <= MAX_LATENT_PX_F32);
+                let area = verify(&xs, w) * verify(&ys, h);
+                assert!(area <= capacity);
+                // Q and K planes align to eight pixels, V follows unpadded.
+                assert!(area.next_multiple_of(8) * 2 + area <= 4 * capacity);
+                if w == 1280 && capacity == LARGE_FP32_PIXELS {
+                    assert_eq!((xs.len(), ys.len()), (2, 2));
+                    assert_eq!(area, 326 * 186);
+                }
                 if scale == 2 && w == 1280 {
                     let sum = |spans: &[TileSpan]| {
                         spans

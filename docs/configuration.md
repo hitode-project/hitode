@@ -174,6 +174,10 @@ Settings → Cover lookup also offers Cover upscaling (`coverFilter` in `adv-lau
 
 JaNai defaults to 2× on Android and A-series iPads and iPhones. On a desktop GPU or M-series iPad with FP16 matrix support, it can use native 4× when the input long edge is at most 1024 px and doubling would still fall short of the selected resolution. M1 and M2 iPads first need a sufficiently fast 2× run on a cover with at least 25,000 latent pixels. M3 and later can start at 4×. iPad uses compact tiles and defers new 4× work in Low Power Mode, under serious or critical thermal pressure, or with less than 512 MiB of app memory available. A failed GPU run at 4× retries at 2×. A 4× run taking at least 10 seconds, or an eligible sample exceeding 20 µs per latent pixel, limits subsequent work to 2× for this session.
 
+The cover threshold is disabled when effective cover upscaling is off. The launcher keeps the selection for the next time upscaling is enabled.
+
+On Android, the FP32 JaNai path can use larger tiles for inputs of at least 518,400 pixels when the GPU supports the buffer size and at least 2 GiB of system memory is available. A 1280×720 input then uses four tiles, with reflected edges and an eight-pixel overlap for blending. Large tiles require about 353 MiB of GPU scratch space. The worker drops the previous buffers before switching sizes and falls back to compact tiles if allocation fails. Different tile boundaries can cause minor pixel differences because the model uses attention within each tile.
+
 Settings → Storage → Manage covers opens the same list. Cover files count separately from data and runtime files. Cleanup removes only unreferenced images and temporary files. Custom covers are stored separately from the metadata link, survive unlinking and stay with archived play records. Reset cover restores the cached default or retrieves it from the linked catalog when needed. Browser preview changes last for the session.
 
 ### Play accounts, records and reviews
