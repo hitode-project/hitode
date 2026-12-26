@@ -742,12 +742,20 @@ MCI waveaudio MUST report the position its wave output has played, and a stopped
 
 ### WINE-AUD-11 Remaining Wine exports
 
-**Rule**: The WinMM images MUST retain Wine 11's export names and ordinals.
-The multimedia timer API set MUST resolve to the system timer provider even when an application-local WinMM imports it.
-The WinMM stack MUST expose `winmmbase.dll!OpenDriver` and delegate it to the original Wine module.
-Other unimplemented exports MUST call the original Wine module under a second name.
-Wine MCI wave playback MUST reach native wave output.
-`timeGetTime` MUST use the machine clock and its shared clock-poll admission. After a successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST still open and close each driver instance and stream. This intentionally extends Windows 11's ADPCM stream residency to direct `OpenDriver` calls, where Windows can unload the driver on `CloseDriver`.
+**Rule**: The WinMM images MUST retain Wine 11 export names and ordinals. The time, mme and misc API-set contracts MUST resolve to `winmmbase.dll` for application-local WinMM imports.
+Native forwarding MUST bind imports through the entering image, and callbacks MUST retain that image across guest-thread dispatch. `winmmbase.dll!OpenDriver` MUST delegate to the original Wine module.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/winmm/winmm.spec`.
+
+### WINE-AUD-14 WinMM fallback and clock
+
+**Rule**: Other unimplemented exports MUST call the original Wine module under a second name. Wine MCI wave playback MUST reach native wave output. `timeGetTime` MUST use the machine clock and shared clock-poll admission.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/winmm/winmm.spec`.
+
+### WINE-AUD-15 WinMM driver residency
+
+**Rule**: After successful `OpenDriver`, WinMM MUST pin each verified distribution `.acm` module for the process lifetime. Wine MUST open and close each driver instance and stream.
 **Verification**: Test
 **Basis**: Wine 11 `dlls/winmm/winmm.spec`.
 

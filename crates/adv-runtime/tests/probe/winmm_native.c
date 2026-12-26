@@ -365,7 +365,7 @@ static void mp3_streams(void)
     }
 }
 
-/* spec: WINE-AUD-11 */
+/* spec: WINE-AUD-11, WINE-AUD-15 */
 static void adpcm_streams(void)
 {
     /* Mono 256-byte blocks at 8 kHz. Microsoft ADPCM includes the seven

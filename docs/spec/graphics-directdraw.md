@@ -8,20 +8,14 @@ This spec covers the DirectDraw API front end and the Direct3D 7 interfaces behi
 
 ## DirectDraw
 
-### GFX-DDRAW-19 DirectDraw driver selection
+### GFX-DDRAW-19 DirectDraw creation parameters
 
-**Rule**: The single virtual adapter MUST accept any driver selector value for
-`DirectDrawCreate` and `DirectDrawCreateEx`, including null,
-`DDCREATE_HARDWAREONLY` and `DDCREATE_EMULATIONONLY`, without dereferencing it.
-Both entry points MUST reject a null output pointer with `E_INVALIDARG` and
-clear a non-null output pointer before validating the remaining parameters.
-`DirectDrawCreateEx` MUST continue to require `IID_IDirectDraw7`, and
-`DirectDrawCreate` MUST retain its legacy interface.
+**Rule**: `DirectDrawCreate` and `DirectDrawCreateEx` MUST accept selector values 0, 1 and 2 without dereferencing them. A null selector and an all-zero GUID MUST select the virtual adapter.
+An unknown nonzero GUID MUST return `DDERR_INVALIDDIRECTDRAWGUID` and clear a non-null output pointer. A null output pointer MUST return `E_INVALIDARG`, and a non-null outer MUST return `CLASS_E_NOAGGREGATION` without changing the output pointer.
+`DirectDrawCreateEx` MUST return `E_INVALIDARG` for an IID other than `IID_IDirectDraw7`, without changing the output pointer.
 
 **Verification**: Test
-**Basis**: The runtime exposes one virtual adapter. The first parameter also
-accepts the documented `DDCREATE_HARDWAREONLY` and `DDCREATE_EMULATIONONLY`
-selector values, which are not pointers to GUID data.
+**Basis**: Measured DirectDraw creation behavior on Windows 11.
 
 ### GFX-BLT-1 Measured DirectDraw Blt rules
 

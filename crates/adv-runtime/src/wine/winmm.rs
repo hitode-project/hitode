@@ -40,6 +40,7 @@ pub struct Stats {
 
 #[derive(Clone, Copy)]
 struct Callback {
+    image: &'static str,
     target: u32,
     instance: u32,
     flags: u32,
@@ -93,6 +94,12 @@ pub(super) fn register(registry: &mut Registry) {
         );
     }
     registry.add(MODULE, "callback_worker", Conv::Stdcall { argc: 1 }, worker);
+    registry.add(
+        BASE_MODULE,
+        "callback_worker",
+        Conv::Stdcall { argc: 1 },
+        worker,
+    );
     for (name, ordinal) in [("ordinal3", 3), ("ordinal4", 4)] {
         registry.add_with_data(
             MODULE,
@@ -124,10 +131,11 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
     }
     // An application-local winmm can itself import the timer contract.
     // Resolving it back to winmm would make its forwarding exports recurse.
-    machine.ext.insert(adv_nt::process::ApiSetHost(
-        "api-ms-win-mm-time-l1-1-0",
-        BASE_MODULE,
-    ));
+    machine.ext.insert(adv_nt::process::ApiSetHost(&[
+        ("api-ms-win-mm-time-l1-1-0", BASE_MODULE),
+        ("api-ms-win-mm-mme-l1-1-0", BASE_MODULE),
+        ("api-ms-win-mm-misc-l1-1-0", BASE_MODULE),
+    ]));
     machine.ext.insert(Stats::default());
     machine.ext.insert(wave::Waves::default());
     machine.ext.insert(stream::Streams::default());
@@ -312,11 +320,27 @@ fn pe_import(name: &str) -> adv_pe::Import {
         iat_rva: 0,
     }
 }
+fn image(env: &Env<'_>) -> &'static str {
+    if env
+        .sys
+        .thunks
+        .get(env.thunk)
+        .module
+        .eq_ignore_ascii_case(BASE_MODULE)
+    {
+        BASE_MODULE
+    } else {
+        MODULE
+    }
+}
 fn imported(env: &Env<'_>, dll: &str, name: &str) -> Result<Import, String> {
-    let base = adv_nt::process::module_base(env.cpu, env.sys.peb, MODULE)
-        .ok_or("WinMM image is not loaded")?;
-    Import::bind_in(env, MODULE, base, dll, name)
-        .ok_or_else(|| format!("WinMM import missing: {dll}!{name}"))
+    imported_in(env, image(env), dll, name)
+}
+fn imported_in(env: &Env<'_>, image: &str, dll: &str, name: &str) -> Result<Import, String> {
+    let base = adv_nt::process::module_base(env.cpu, env.sys.peb, image)
+        .ok_or_else(|| format!("{image} image is not loaded"))?;
+    Import::bind_in(env, image, base, dll, name)
+        .ok_or_else(|| format!("{image} import missing: {dll}!{name}"))
 }
 fn forward(env: &mut Env<'_>, name: &str, args: Vec<u32>) -> Outcome {
     let import = Import::bind(env, ORIGINAL, name)
@@ -433,7 +457,7 @@ fn deliver(env: &mut Env<'_>, notice: Notice, result: u32) -> Outcome {
             move |env, _| deliver(env, notice, result),
         );
     }
-    match imported(env, ORIGINAL, "DriverCallback") {
+    match imported_in(env, c.image, ORIGINAL, "DriverCallback") {
         Ok(import) => import.call(
             env,
             [
@@ -511,7 +535,7 @@ fn start_worker(env: &mut Env<'_>, notice: Notice) -> Outcome {
     let prepared = env
         .sys
         .thunks
-        .publish(env.cpu, MODULE, "callback_worker")
+        .publish(env.cpu, notice.callback.image, "callback_worker")
         .map_err(|e| e.to_string())
         .and_then(|entry| Ok((entry, imported(env, "kernel32.dll", "CreateThread")?)));
     match prepared {

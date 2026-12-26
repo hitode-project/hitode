@@ -150,6 +150,7 @@ pub(super) fn call(env: &mut Env<'_>, name: &str, a: Vec<u32>) -> Outcome {
                         Err(e) => return Outcome::Fail(e),
                     };
                     let callback = Callback {
+                        image: image(env),
                         target: a[3],
                         instance: a[4],
                         flags: a[5] & 0x70000,

@@ -1440,30 +1440,26 @@ impl DirectDraw {
             if a[1] == 0 {
                 return Ok(INVALID);
             }
-            m.arg_put_u32(a[1], 0)?;
-            // This runtime exposes one adapter. Windows also uses the first
-            // argument for DDCREATE_HARDWAREONLY and DDCREATE_EMULATIONONLY,
-            // so never interpret it as memory or inspect GUID contents.
-            if a[0] != 0 {
-                log::debug!(
-                    "DirectDrawCreate ignores driver selector 0x{:08x} (one virtual adapter)",
-                    a[0]
-                );
-            }
-            let version = if id == api::DD_CREATE_OLD {
-                if a[2] != 0 {
-                    return Ok(INVALID);
-                }
-                1
+            let (outer, version) = if id == api::DD_CREATE_OLD {
+                (a[2], 1)
             } else {
-                if a[3] != 0 {
-                    return Ok(INVALID);
-                }
-                if m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7 {
-                    return Ok(INVALID);
-                }
-                7
+                (a[3], 7)
             };
+            if outer != 0 {
+                return Ok(0x8004_0110); // CLASS_E_NOAGGREGATION
+            }
+            if id == api::DD_CREATE && (a[2] == 0 || m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7) {
+                return Ok(INVALID);
+            }
+            m.arg_put_u32(a[1], 0)?;
+            // Windows treats 1 and 2 as DDCREATE selector flags. Other values
+            // are GUID pointers, and the all-zero GUID selects the default.
+            if !matches!(a[0], 0..=2) {
+                let selector = m.arg_read(a[0], 16)?;
+                if selector.as_ref() != [0; 16] {
+                    return Ok(0x8876_0231); // DDERR_INVALIDDIRECTDRAWGUID
+                }
+            }
             let Some(p) = self.com_version(objects, surfaces, Kind::Device, version, m)? else {
                 return Ok(0x8007000e);
             };
