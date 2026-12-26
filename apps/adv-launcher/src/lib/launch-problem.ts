@@ -29,6 +29,12 @@ export function exitStatus(event: GameFinished): string | null {
   return "exitCode" in event && event.exitCode !== 0 ? String(event.exitCode) : null;
 }
 
+/** Waiting for input can leave a responsive game on the same frame indefinitely.
+ * A force close always collects a snapshot, even when nothing was wrong. */
+export function forceCloseSymptom(hang: RunSummary["hang"]): "freeze" | "other" {
+  return hang?.exec_thread_responsive === false ? "freeze" : "other";
+}
+
 /** An abnormal exit can open the form without being a confirmed crash. */
 export function exitProblem(
   event: GameFinished,
@@ -39,10 +45,8 @@ export function exitProblem(
   if (stop === "user_close" || stop === "live_snapshot") return null;
   if ("error" in event && event.error === "cancelled") return null;
   if (stop === "user_force_close") {
-    // The shell also collects a snapshot on an ordinary force close.
-    const lastFrame = timeline?.frames === 0 ? 0 : timeline?.last_frame;
-    const stalled = timeline && lastFrame !== undefined && timeline.end - lastFrame >= 5000;
-    return hang && (!hang.exec_thread_responsive || stalled) ? { situation: "freeze", archive: false } : null;
+    const situation = forceCloseSymptom(hang);
+    return situation === "freeze" ? { situation, archive: false } : null;
   }
   if (stopped) return null;
   const situation = timeline?.frames ? "crash" : "no_start";

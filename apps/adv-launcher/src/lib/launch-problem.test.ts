@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { GameFinished, RunSummary } from "./host";
-import { exitProblem, exitStatus, startProblem } from "./launch-problem.ts";
+import { exitProblem, exitStatus, forceCloseSymptom, startProblem } from "./launch-problem.ts";
 
 const run = { jit: true, processes: 1, stop: "guest_exit" as const };
 const timeline = { frames: 120, last_frame: 9900, end: 10000 };
@@ -25,16 +25,27 @@ test("normal exits, explicit stops and cancelled launches do not solicit feedbac
 });
 
 // spec: REPORT-SAVE-4, REPORT-TIME-1
-test("force close needs evidence of a stall and never archives a crash", () => {
+test("static dialogue, menus and a slow first frame never imply a freeze on force close", () => {
   const closed = { ...run, stop: "user_force_close" as const };
-  const summary = { run: closed, hang: { exec_thread_responsive: true } };
-  const freeze = { situation: "freeze", archive: false };
-  assert.equal(exitProblem(exit(summary), true), null);
-  assert.equal(exitProblem(exit({ ...summary, timeline: { frames: 1, end: 9000 } }), true), null);
-  assert.equal(exitProblem(exit({ ...summary, timeline: { ...timeline, last_frame: 5001 } }), true), null);
-  assert.deepEqual(exitProblem(exit({ ...summary, timeline: { ...timeline, last_frame: 5000 } }), true), freeze);
-  assert.deepEqual(exitProblem(exit({ ...summary, timeline: { frames: 0, end: 5000 } }), true), freeze);
-  assert.deepEqual(exitProblem(exit({ run: closed, hang: { exec_thread_responsive: false } }), true), freeze);
+  for (const hang of [undefined, null, { exec_thread_responsive: true }]) {
+    assert.equal(forceCloseSymptom(hang), "other");
+    for (const end of [5000, 60000, 3600000]) {
+      for (const frames of [{ frames: 0 }, { frames: 1 }, { frames: 120, last_frame: 0 }]) {
+        const event = exit({ run: closed, timeline: { ...frames, end }, hang });
+        assert.equal(exitProblem(event, true), null);
+        assert.equal(exitProblem(event, false), null);
+      }
+    }
+  }
+});
+
+// spec: REPORT-SAVE-4
+test("explicit execution-thread unresponsiveness can suggest a freeze without archiving", () => {
+  const hang = { exec_thread_responsive: false };
+  const closed = { ...run, stop: "user_force_close" as const };
+  assert.equal(forceCloseSymptom(hang), "freeze");
+  assert.deepEqual(exitProblem(exit({ run: closed, hang }), true), { situation: "freeze", archive: false });
+  assert.equal(exitProblem(exit({ run: { ...run, stop: "user_close" }, hang }), true), null);
 });
 
 // spec: REPORT-SAVE-4, REPORT-FAIL-3

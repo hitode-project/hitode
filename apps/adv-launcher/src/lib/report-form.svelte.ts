@@ -7,7 +7,7 @@ import { reportedSystem } from "./advanced";
 import { prefs } from "./prefs.svelte";
 import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
-import type { LaunchProblem } from "./launch-problem";
+import { forceCloseSymptom, type LaunchProblem } from "./launch-problem";
 import type { CrashEntry } from "./failures.svelte";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
@@ -353,9 +353,9 @@ export class ReportForm extends ReportDelivery {
             this.context = ctx;
             this.edition = ctx.title?.edition ?? "";
             const frames = ctx.timeline?.frames ?? 0;
-            if (ctx.failure) this.situation = frames === 0 ? "no_start" : "crash";
-            else if (ctx.run?.stop === "user_force_close" || ctx.hang?.exec_thread_responsive === false)
-              this.situation = "freeze";
+            if (ctx.run?.stop === "user_force_close") this.situation = forceCloseSymptom(ctx.hang);
+            else if (ctx.failure) this.situation = frames === 0 ? "no_start" : "crash";
+            else if (ctx.hang?.exec_thread_responsive === false) this.situation = "freeze";
           }
         },
         (error: unknown) => {
