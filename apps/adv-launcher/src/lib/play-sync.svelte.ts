@@ -119,3 +119,38 @@ export async function uploadMinutes(game: Game, retry = false): Promise<void> {
     uploading.delete(game.id);
   }
 }
+
+// Save sync is independent of third-party review uploads.
+// Only read combined counters once the host has applied the tracking change.
+export const playtimeTracking = $state<{
+  applied: boolean | undefined;
+  failedTarget: boolean | undefined;
+  retry: number;
+}>({ applied: undefined, failedTarget: undefined, retry: 0 });
+
+export interface PlaytimePreference {
+  global: boolean;
+  enabled: boolean;
+  linked: boolean;
+  minutes: number;
+  total: number;
+}
+
+let previewGlobal = true;
+const previewExcluded = new Set<string>();
+export async function playtimePreference(game?: Game, enabled?: boolean): Promise<PlaytimePreference> {
+  if (!preview) return invokeHost("play_history", { gameId: game?.id ?? null, enabled: enabled ?? null });
+  if (enabled !== undefined) {
+    if (!game) previewGlobal = enabled;
+    else if (enabled) previewExcluded.delete(game.id);
+    else previewExcluded.add(game.id);
+  }
+  const minutes = game?.playMinutes ?? 0;
+  return {
+    global: previewGlobal,
+    enabled: !game || !previewExcluded.has(game.id),
+    linked: !!game,
+    minutes,
+    total: minutes,
+  };
+}

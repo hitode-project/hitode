@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
   import { onMount, tick } from "svelte";
@@ -629,6 +630,8 @@
           <button class="quiet" disabled={busy} onclick={startRename}>{t("改名")}</button>
         {/if}
       </div>
+      <PlaytimeSync />
+      <p class="meta">{t("仅通过已配对的局域网设备或端到端加密的云存档同步。不会自动上传到 NextMoe。")}</p>
     </section>
 
     <section class="sec" aria-labelledby="sync-lan">

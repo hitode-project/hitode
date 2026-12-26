@@ -1,5 +1,6 @@
 <script lang="ts">
   interface Props {
+    id?: string;
     label: string;
     checked: boolean;
     onchange: (checked: boolean) => void;
@@ -7,10 +8,10 @@
     touch?: boolean;
   }
 
-  let { label, checked, onchange, touch = false }: Props = $props();
+  let { id, label, checked, onchange, touch = false }: Props = $props();
 </script>
 
-<button type="button" class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
+<button {id} type="button" class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
 
 <style>
   .sw {

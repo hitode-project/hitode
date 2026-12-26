@@ -43,7 +43,7 @@
         ? `${game.title}，${t("找不到文件夹")}`
         : game.title}
 >
-  <Cover {game} {lazy} {windowed} measure={size.measureCover}>
+  <Cover {game} {lazy} {windowed} scroller={size.scroller} measure={size.measureCover}>
     {#snippet children({ hidden })}
       {#if hidden}<span class="veil">{t("已遮挡")}</span>{/if}
       {#if dimmed}

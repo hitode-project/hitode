@@ -22,7 +22,8 @@
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
-  import { appearance, prefs } from "./lib/prefs.svelte";
+  import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
+  import { playtimeTracking } from "./lib/play-sync.svelte";
   import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
   import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
@@ -140,8 +141,29 @@
   $effect(() => {
     if (device.platform === "android") void androidStorage.refresh();
   });
+  let trackingQueue = Promise.resolve();
   $effect(() => {
-    void call("set_tracking", { enabled: prefs.trackPlayTime }, null).catch(console.error);
+    const enabled = prefs.trackPlayTime;
+    void playtimeTracking.retry;
+    trackingQueue = trackingQueue.then(async () => {
+      if (prefs.trackPlayTime !== enabled || playtimeTracking.applied === enabled) return;
+      const previous = playtimeTracking.applied;
+      playtimeTracking.failedTarget = undefined;
+      try {
+        playtimeTracking.applied = await call("set_tracking", { enabled }, enabled);
+      } catch (error) {
+        console.error(error);
+        const actual = await call<boolean>("set_tracking", { enabled: null }, enabled).catch(() => previous);
+        playtimeTracking.applied = actual;
+        if (prefs.trackPlayTime !== enabled || actual === enabled) return;
+        playtimeTracking.failedTarget = enabled;
+        if (actual !== undefined) {
+          prefs.trackPlayTime = actual;
+          savePrefs();
+        }
+      }
+      if (previous !== playtimeTracking.applied) await library.refresh();
+    });
   });
   $effect(() =>
     startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch"),

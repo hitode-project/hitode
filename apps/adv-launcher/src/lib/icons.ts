@@ -14,6 +14,7 @@ export const icons = {
   radial: '<circle cx="8" cy="8" r="6"/><circle cx="8" cy="8" r="1.6"/><path d="M8 2v2.6M8 11.4V14M2 8h2.6M11.4 8H14"/>',
   grid: '<rect x="2" y="2" width="5" height="5" rx="1"/><rect x="9" y="2" width="5" height="5" rx="1"/><rect x="2" y="9" width="5" height="5" rx="1"/><rect x="9" y="9" width="5" height="5" rx="1"/>',
   clock: '<circle cx="8" cy="8" r="6"/><path d="M8 4.8V8l2.2 1.4"/>',
+  review: '<path d="M8 2H3.5A1.5 1.5 0 0 0 2 3.5v9A1.5 1.5 0 0 0 3.5 14h9a1.5 1.5 0 0 0 1.5-1.5V8M6 10l.6-2.6 5.2-5.2a1.45 1.45 0 0 1 2 2l-5.2 5.2L6 10Z"/>',
   star: '<path d="M8 2.2l1.7 3.6 3.9.5-2.9 2.7.7 3.9L8 11l-3.4 1.9.7-3.9L2.4 6.3l3.9-.5z"/>',
   unstarted: '<circle cx="8" cy="8" r="6" stroke-dasharray="2.2 2.2"/>',
   chart: '<path d="M3 13.5V9M6.5 13.5V4M10 13.5V7M13.5 13.5V2.5"/>',

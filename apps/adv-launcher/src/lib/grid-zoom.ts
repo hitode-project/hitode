@@ -2,6 +2,24 @@ import type { Action } from "svelte/action";
 
 type Point = { x: number; y: number };
 
+// An outgoing row can be back under the fingers on the very next frame.
+// Keep its bitmap until the final layout, then ask the observer again.
+const held = new WeakMap<HTMLElement, Set<() => void>>();
+
+export function holdCovers(scroller: HTMLElement) {
+  const pending = new Set<() => void>();
+  held.set(scroller, pending);
+  return () => {
+    held.delete(scroller);
+    for (const check of pending) check();
+    pending.clear();
+  };
+}
+
+export function deferCoverExit(scroller: HTMLElement, check: () => void) {
+  return held.get(scroller)?.add(check);
+}
+
 export interface Pinch {
   /** Off: pinches pass through untouched. */
   enabled: boolean;

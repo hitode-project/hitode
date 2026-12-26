@@ -40,14 +40,17 @@ export class CardSize {
       this.#flushWide();
       return;
     }
-    if (!this.#wideFrame) {
+    if (!this.#pinch && !this.#wideFrame) {
       this.#wideFrame = requestAnimationFrame(() => this.#flushWide());
     }
   };
 
   #flushWide(): void {
+    if (this.#wideFrame) cancelAnimationFrame(this.#wideFrame);
     this.#wideFrame = 0;
-    if (!this.#pendingWide.size) return;
+    // The spring interpolates a snapshot of the row packing. A newly
+    // decoded landscape cover must not move those rows mid-gesture.
+    if (this.#pinch || !this.#pendingWide.size) return;
     for (const [url, isWide] of this.#pendingWide) {
       if (isWide) {
         if (!this.wide.has(url)) this.wide.add(url);
@@ -109,6 +112,7 @@ export class CardSize {
       const anchor = grid.children[anchorIndex] as HTMLElement | undefined;
       const topBefore = anchor?.getBoundingClientRect().top ?? 0;
       clear();
+      this.#flushWide();
       this.#apply(columns);
       flushSync();
       if (anchor) {
@@ -126,6 +130,7 @@ export class CardSize {
     if (!this.#pinch) return;
     this.#pinch.cancel();
     this.#pinch = null;
+    this.#flushWide();
   }
 
   #apply(columns: number) {

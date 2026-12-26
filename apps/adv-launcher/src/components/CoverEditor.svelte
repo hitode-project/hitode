@@ -17,8 +17,11 @@
   import { cropBox, clamp, resizeCrop, type Crop } from "../lib/cover-crop";
   import { idealImmersiveRatio } from "../lib/cover-light";
   import { thumbHashDataUrl } from "../lib/thumbhash";
-  import { coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
-  import type { CoverUpscaleMode } from "../lib/cover-upscale-policy";
+  import { coverPlan, coverUpscaleMode, setCoverUpscaleMode } from "../lib/cover-upscale.svelte";
+  import { isLocalCoverUrl, type CoverUpscaleMode } from "../lib/cover-upscale-policy";
+  import { readCovers, redoUpscale, upscaleBytes } from "../lib/cover-storage";
+  import { preview } from "../lib/bridge";
+  import { storageSize } from "../lib/storage";
   import { sourceOrder, workKey, type Source } from "../lib/metadata";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { returnFocus } from "../lib/dialog-focus";
@@ -71,6 +74,7 @@
     draft = null,
     initialSlot,
     onpick,
+    oncachechange,
     onclose,
   }: {
     game?: Game;
@@ -78,6 +82,7 @@
     draft?: CoverDraft | null;
     initialSlot?: CoverSlot;
     onpick?: (draft: CoverDraft | null) => void;
+    oncachechange?: () => void;
     onclose: () => void;
   } = $props();
   let dialog: HTMLDialogElement;
@@ -250,9 +255,38 @@
     choices = [...choices, ...fresh];
     if (!choice && choices[0]) pick(choices[0]);
   }
+  let cacheBusy = $state(false);
+  let cacheBytes = $state<number>();
+  let cacheReadFailed = $state(false);
+  let cacheNotice = $state("");
+  const savedCover = $derived(slot === "immersive" ? (immersiveUrl ?? coverUrl) : coverUrl);
+  const canRebuild = $derived(!!savedCover && (preview || isLocalCoverUrl(savedCover)));
+  async function cacheAction(action: "measure" | "clear" | "rebuild") {
+    if (!game || cacheBusy || saving || (action === "rebuild" && !canRebuild)) return;
+    cacheBusy = true;
+    cacheReadFailed = false;
+    cacheNotice = "";
+    try {
+      if (action === "rebuild") {
+        const ok = await redoUpscale(game.id, savedCover ?? "").catch(() => false);
+        cacheNotice = ok ? t("已重新超分") : t("未能重新超分，请检查图片尺寸和超分设置。");
+      }
+      const result = await readCovers({ game: { id: game.id, remove: action === "clear" } });
+      cacheBytes = upscaleBytes(result);
+      if (action === "clear") cacheNotice = t("已完成清理，释放 {0}。", storageSize(result.freed));
+    } catch {
+      cacheBytes = undefined;
+      cacheReadFailed = true;
+    } finally {
+      cacheBusy = false;
+      if (!alive && action !== "measure") oncachechange?.();
+    }
+  }
+
   function switchSlot(next: CoverSlot) {
-    if (slot === next || saving) return;
+    if (slot === next || saving || cacheBusy) return;
     const wasCurrent = choice?.kind === "current";
+    cacheNotice = "";
     slot = next;
     tab = next === "immersive" ? "wide" : "all";
     shownCount = batchSize;
@@ -279,6 +313,7 @@
     if (!saving) onclose();
   }
   onMount(() => {
+    void cacheAction("measure");
     const syncViewport = () => {
       const prev = recommendedRatio;
       viewportW = window.innerWidth || window.screen.width || 1920;
@@ -444,7 +479,7 @@
     pick(item);
   }
   async function save(item: Choice | null) {
-    if (saving) return;
+    if (saving || cacheBusy) return;
     if (
       game &&
       item?.kind === "current" &&
@@ -576,7 +611,7 @@
           <button
             type="button"
             aria-pressed={slot === value}
-            disabled={saving}
+            disabled={saving || cacheBusy}
             onclick={() => switchSlot(value)}>{t(label)}</button
           >
         {/each}
@@ -711,13 +746,26 @@
             {#each upscaleModes as [value, label]}
               <button
                 type="button"
-                disabled={saving}
+                disabled={saving || cacheBusy}
                 aria-pressed={upscaleMode === value}
-                onclick={() => setCoverUpscaleMode(game.id, value)}>{t(label)}</button
+                onclick={() => { cacheNotice = ""; setCoverUpscaleMode(game.id, value); }}>{t(label)}</button
               >
             {/each}
           </div>
         </div>
+        <div class="cache-tools">
+          {#if cacheReadFailed}
+            <button class="quiet" disabled={saving || cacheBusy} onclick={() => cacheAction("measure")}>{t("重新计算大小")}</button>
+          {:else}
+            <button class="quiet" disabled={saving || cacheBusy || !cacheBytes}
+              onclick={() => cacheAction("clear")}>{t("清理超分缓存")} · {cacheBytes === undefined ? "…" : storageSize(cacheBytes)}</button>
+          {/if}
+          <button class="quiet" disabled={saving || cacheBusy || !coverPlan(upscaleMode) || !canRebuild}
+            onclick={() => cacheAction("rebuild")}>{t("重新超分")}</button>
+        </div>
+        <div class="cache-info" role="status">{cacheBusy ? t("处理中…") : cacheReadFailed ? t("无法管理封面缓存，请重试。") : cacheNotice ||
+          (!canRebuild ? t("请先保存图片，再重新超分。") : !coverPlan(upscaleMode) ? t("选择“超分”可重新处理已保存的图片。") :
+          (slot === "immersive" ? t("重新处理已保存的沉浸主图，清理时保留共享缓存。") : t("重新处理已保存的封面，清理时保留共享缓存。")))}</div>
       {/if}
     </section>
     <section class="options">
@@ -793,15 +841,15 @@
   </div>
   {#if error}<div class="error" role="alert">{error}</div>{/if}
   <footer>
-    {#if slot === "cover" && game?.customCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
+      {#if slot === "cover" && game?.customCover}<button class="quiet" disabled={saving || cacheBusy} onclick={() => save(null)}
         >{t("恢复默认封面")}</button
-      >{:else if slot === "immersive" && game?.immersiveCover}<button class="quiet" disabled={saving} onclick={() => save(null)}
+      >{:else if slot === "immersive" && game?.immersiveCover}<button class="quiet" disabled={saving || cacheBusy} onclick={() => save(null)}
         >{t("恢复默认沉浸主图")}</button
       >{/if}
     <button
       class="primary"
       onclick={() => choice && save(choice)}
-      disabled={!ready || saving || hidden || !choice}
+      disabled={!ready || saving || cacheBusy || hidden || !choice}
       >{saving ? t("保存中…") : game ? (slot === "immersive" ? t("保存沉浸主图") : t("保存封面")) : t("使用此封面")}</button
     >
   </footer>
@@ -1062,7 +1110,34 @@
     background: var(--accent-fill);
     color: var(--on-accent);
   }
+  .cache-tools {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .cache-tools .quiet {
+    color: var(--accent);
+    font-size: 13px;
+    min-height: 38px;
+    padding: 4px;
+    white-space: normal;
+  }
+  .cache-tools .quiet:disabled { color: var(--fg3); cursor: default; background: none; }
+  .hint .quiet { flex: none; white-space: nowrap; }
+  @media (max-width: 680px) {
+    .cache-tools .quiet { min-height: 44px; }
+    .cache-tools { margin-block: -4px; }
+  }
+  .cache-info {
+    font-size: 12px;
+    line-height: 1.5;
+    color: var(--fg2);
+    margin-top: -6px;
+  }
   .upscale-row {
+    flex-wrap: wrap;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1088,6 +1163,7 @@
   }
   .filter-tabs {
     flex: none;
+    overflow-x: auto;
   }
   .filter-tabs button {
     padding: 6px 4px;
@@ -1191,10 +1267,10 @@
       height: 58px;
     }
     .stage {
-      height: clamp(154px, 27dvh, 250px);
+      height: clamp(154px, 24dvh, 250px);
     }
     .picture {
-      width: min(100%, calc((clamp(154px, 27dvh, 250px) - 20px) * var(--aspect)));
+      width: min(100%, calc((clamp(154px, 24dvh, 250px) - 20px) * var(--aspect)));
     }
     header,
     footer {
@@ -1203,5 +1279,12 @@
     .ratios button {
       font-size: 12px;
     }
+  }
+  @media (max-width: 400px) {
+    header { flex-wrap: wrap; gap: 6px; }
+    header > div:first-child { flex: 1; }
+    .slot-switch { order: 1; flex-basis: 100%; box-sizing: border-box; }
+    .filter-tabs { display: grid; grid-template-columns: 1fr 1fr; }
+    .filter-tabs button { white-space: normal; overflow-wrap: anywhere; }
   }
 </style>

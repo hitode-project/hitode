@@ -16,6 +16,7 @@ import { call, inTauri, libraryOnly } from "./bridge";
 import { missingFonts, type FontFile, type FontSlot, type MissingFont } from "./font-setup";
 import { libraryInspect, type Codepage, type ExeCandidate } from "./host";
 import { library } from "./library.svelte";
+import { playtimeTracking } from "./play-sync.svelte";
 import { prefs, savePrefs, type Accent, type Filter, type Prefs } from "./prefs.svelte";
 import { filterOverride, gameFilter, setGameFilter } from "./upscaling.svelte";
 import type { Game } from "./types";
@@ -29,6 +30,13 @@ export function setPref<K extends keyof Prefs>(key: K, value: Prefs[K]): void {
   if (key === "fetchVndb" || key === "fetchNextmoe" || key === "fetchBangumi") prefs.sourcesAsked = true;
   if (key === "sourceOrder") library.applySourceOrder();
   savePrefs();
+}
+
+export function retryTracking() {
+  const target = playtimeTracking.failedTarget;
+  if (target === undefined) return;
+  setPref("trackPlayTime", target);
+  playtimeTracking.retry++;
 }
 
 export const ACCENTS: { value: Accent; label: string }[] = [

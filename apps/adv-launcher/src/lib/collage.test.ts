@@ -14,7 +14,7 @@ import {
   stickerTraits,
 } from "./collage.ts";
 import { captureCurtain, CollagePinch, waveEase, waveMaxRadius } from "./collage-motion.ts";
-import { gridZoom } from "./grid-zoom.ts";
+import { deferCoverExit, gridZoom, holdCovers } from "./grid-zoom.ts";
 
 const items = Array.from({ length: 80 }, (_, index) => ({
   id: String(index),
@@ -336,6 +336,23 @@ test("captureCurtain reverses layer draw order under destination-over on interru
   ]);
 });
 
+test("pinch keeps decoded covers through reversals and rechecks only outstanding exits on release", () => {
+  const shelf = {} as HTMLElement;
+  const other = {} as HTMLElement;
+  const finish = holdCovers(shelf);
+  let checks = 0;
+  const recheck = () => checks++;
+  const returned = () => assert.fail("a visible cover needs no recheck");
+  assert.equal(deferCoverExit(other, recheck), undefined);
+  deferCoverExit(shelf, recheck);
+  deferCoverExit(shelf, recheck);
+  deferCoverExit(shelf, returned)?.delete(returned);
+  assert.equal(checks, 0);
+  finish();
+  assert.equal(checks, 1);
+  assert.equal(deferCoverExit(shelf, recheck), undefined);
+});
+
 test("CollagePinch steps through discrete gears, culls off-screen cards, and reverses immediately at limits", () => {
   const frames: FrameRequestCallback[] = [];
   const prevRaf = globalThis.requestAnimationFrame;
@@ -351,15 +368,15 @@ test("CollagePinch steps through discrete gears, culls off-screen cards, and rev
     const build = (gear: number) => stickers(items, width, true, false, true, false, COLLAGE_GEARS[gear]);
     const initial = build(2);
     const cards = items.map(() => {
-      const vars = new Map<string, string>();
+      const cover = { style: { scale: "", borderRadius: "" } };
+      const paper = { firstElementChild: cover, style: { borderRadius: "" } };
       return {
-        vars,
+        cover, paper,
+        firstElementChild: { firstElementChild: paper },
         style: {
           transform: "",
           transformOrigin: "",
           willChange: "",
-          setProperty: (k: string, v: string) => vars.set(k, v),
-          removeProperty: (k: string) => vars.delete(k),
         },
       };
     });
@@ -420,8 +437,13 @@ test("CollagePinch steps through discrete gears, culls off-screen cards, and rev
     const scaleMatch = /scale\(([^,]+),\s*([^)]+)\)/.exec(activeCard.style.transform);
     assert.ok(scaleMatch);
     const meanScale = (Number(scaleMatch[1]) + Number(scaleMatch[2])) * 0.5;
-    assert.ok(Math.abs(parseFloat(activeCard.vars.get("--bd")!) * meanScale - initial.border) < 0.01);
-    assert.ok(Math.abs(parseFloat(activeCard.vars.get("--corner")!) * meanScale - 14) < 0.01);
+    const p = initial.positions[cards.indexOf(activeCard)]!;
+    const [x, y] = activeCard.cover.style.scale.split(" ").map(Number);
+    const borderX = initial.border + p.w * (1 - (x || 1)) / 2;
+    const borderY = initial.border + p.h * (1 - (y || 1)) / 2;
+    assert.ok(Math.abs(borderX * meanScale - initial.border) < 0.08);
+    assert.ok(Math.abs(borderY * meanScale - initial.border) < 0.08);
+    assert.ok(Math.abs((parseFloat(activeCard.paper.style.borderRadius) || 14) * meanScale - 14) <= 0.25);
 
     // Long wheel burst far past max gear (gear 4 = 1.55x), then immediate reversal by one notch.
     pinch.pull(10, { x: 180, y: 220 });
@@ -434,7 +456,7 @@ test("CollagePinch steps through discrete gears, culls off-screen cards, and rev
     assert.equal(restedGear, 3);
     assert.ok(restedScroll >= 0);
     assert.equal(classes.has("zoomable"), false);
-    assert.ok(cards.every((c) => c.style.transform === "" && c.vars.size === 0));
+    assert.ok(cards.every((c) => !c.style.transform && !c.cover.style.scale && !c.paper.style.borderRadius && !c.cover.style.borderRadius));
   } finally {
     globalThis.requestAnimationFrame = prevRaf;
     globalThis.cancelAnimationFrame = prevCaf;

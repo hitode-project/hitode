@@ -184,7 +184,7 @@
             <span>{t("更换封面")}</span>
           </button>
           <button class="si" role="menuitem" onclick={() => go({ name: "game-review", gameId: game.id })}>
-            <span class="ic"><Icon name="star" size={20} /></span>
+            <span class="ic"><Icon name="review" size={20} /></span>
             <span>{t("游玩记录与评价")}</span>
           </button>
           <button class="si" role="menuitem" onclick={() => metadata = true}>

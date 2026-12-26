@@ -139,7 +139,7 @@ fn a_device_that_rests_for_a_long_time_is_behind_and_not_in_conflict() {
         }
     }
     let known = |device: &TestDevice| {
-        let state = load_sync_state(&device.data_dir);
+        let state = load_sync_state(&device.data_dir).unwrap();
         state.set_ancestors.values().map(Vec::len).max().unwrap()
     };
     assert!(known(&mac) > MAX_RECENT_ANCESTORS);

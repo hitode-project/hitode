@@ -84,7 +84,7 @@ function sharedCover(from: Route, to: Route): string | null {
 }
 
 /** View state belongs to one visit, never to a URL or a future visit. */
-type Visit = { libraryQuery?: string; reviewSource?: Source };
+type Visit = { libraryQuery?: string; reviewSource?: Source; focusSync?: boolean };
 
 type HistoryEntry = {
   route: Route;
@@ -145,7 +145,7 @@ class Navigator {
     if (typeof window !== "undefined") window.addEventListener("popstate", () => this.#popped());
   }
 
-  go(route: Route): void {
+  go(route: Route, visit: Visit = {}): void {
     this.#history.push({
       route: this.#target,
       visit: this.#visit,
@@ -153,7 +153,7 @@ class Navigator {
       focusKey: this.#focusHooks?.capture() ?? null,
     });
     if (this.#history.length > 50) this.#history.shift();
-    this.#visit = {};
+    this.#visit = visit;
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }

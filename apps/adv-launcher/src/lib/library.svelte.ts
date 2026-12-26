@@ -1,4 +1,5 @@
 import { inTauri, onHostEvent } from "./bridge";
+import { forgetReplacedCover } from "./cover-upscale.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
@@ -297,7 +298,17 @@ class Library {
     const game = toGame(entry, this.now);
     const index = this.games.findIndex((g) => g.id === entry.id);
     if (index < 0) this.games = [...this.games, game];
-    else this.games[index] = game;
+    else {
+      const old = this.games[index]!;
+      this.games[index] = game;
+      for (const url of new Set([old.coverUrl, old.immersiveUrl])) {
+        if (url && url !== game.coverUrl && url !== game.immersiveUrl &&
+            !this.games.some((g) => g.coverUrl === url || g.immersiveUrl === url) &&
+            !this.records.some((r) => r.coverUrl === url || r.immersiveUrl === url)) {
+          forgetReplacedCover(url);
+        }
+      }
+    }
     if (this.records.some((r) => r.id === entry.id)) {
       this.records = this.records.filter((r) => r.id !== entry.id);
     }

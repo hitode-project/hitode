@@ -1,9 +1,10 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { prefs } from "../lib/prefs.svelte";
   import { setPref } from "../lib/settings-form.svelte";
   import { library } from "../lib/library.svelte";
-  import { gameStorage } from "../lib/game-storage.svelte";
+  import { readCovers, upscaleBytes, type CoverAction, type CoverStorage } from "../lib/cover-storage";
+  import type { ActiveFilter } from "../lib/cover-upscale-policy";
   import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
@@ -33,7 +34,16 @@
     linkingId = $state<string | null>(null);
   const editing = $derived(editingId ? library.get(editingId) : undefined);
   const linking = $derived(linkingId ? library.get(linkingId) : undefined);
-  const unused = $derived(gameStorage.orphanCoverBytes);
+  let usage = $state<CoverStorage>();
+  let expanded = $state(false);
+  let notice = $state("");
+  let readFailed = $state(false);
+  const filterLabels = $derived<Record<ActiveFilter, string>>({
+    anime4k: "Anime4K", cunny: "CuNNy", artcnn: "ArtCNN", k7: "k7_modernAnime",
+    "fdat-denoise": t("JaNai V3 去噪"), "fdat-detail": t("JaNai V3 细节"),
+  });
+  const filters = $derived(Object.keys(filterLabels) as ActiveFilter[]);
+  const cached = $derived(usage ? upscaleBytes(usage) : 0);
   let error = $state(""),
     current = $state(""),
     total = $state(0);
@@ -58,30 +68,44 @@
   const states = $derived(Object.values(outcomes));
   const done = $derived(states.filter((o) => o.state === "done").length);
   const failed = $derived(states.filter((o) => o.state === "failed").length);
-  const bytes = $derived(gameStorage.summary?.coverBytes ?? 0);
+  const bytes = $derived(usage ? usage.originalBytes + usage.unusedBytes + cached : 0);
   let disposed = false;
   let fillController: AbortController | null = null;
   function stop() {
     stopping = true;
     fillController?.abort();
   }
+  $effect(() => {
+    void [prefs.coverFilter, prefs.filter, prefs.coverUpscaleThreshold];
+    untrack(() => void storage());
+  });
   onMount(() => {
-    void storage();
     return () => {
       disposed = true;
       fillController?.abort();
     };
   });
-  async function storage(remove = false) {
+  let measurement = 0;
+  let clearing = $state(false);
+  async function storage(action: CoverAction = "measure") {
+    const serial = ++measurement;
     cleaning = true;
-    error = "";
+    if (action !== "measure") clearing = true;
+    notice = "";
+    readFailed = false;
     try {
-      if (remove) await gameStorage.cleanUnusedCovers();
-      else await Promise.all([gameStorage.measureUnusedCovers(), gameStorage.refreshSummary()]);
-    } catch (e) {
-      error = explainMetadata(e);
+      const result = await readCovers(action);
+      if (serial !== measurement) return;
+      usage = result;
+      if (action !== "measure") notice = t("已完成清理，释放 {0}。", storageSize(result.freed));
+    } catch {
+      if (serial === measurement) {
+        usage = undefined;
+        readFailed = true;
+      }
     } finally {
-      cleaning = false;
+      if (action !== "measure") clearing = false;
+      if (serial === measurement) cleaning = false;
     }
   }
   const unfilled = $derived(library.games.filter(lacksNextmoe).length);
@@ -101,6 +125,7 @@
     } finally {
       fillController = null;
       running = false;
+      if (!disposed) await storage();
     }
   }
   async function batch() {
@@ -134,7 +159,7 @@
     }
     current = "";
     running = false;
-    if (!disposed && !error) await storage();
+    if (!disposed) await storage();
   }
   function finish(game: Game) {
     if (outcomes[game.id]) outcomes[game.id] = { state: "done" };
@@ -143,15 +168,54 @@
 </script>
 
 <div class="manager">
-  <div class="summary">
-    <div>
-      <strong>{t("封面")} · {storageSize(bytes)}</strong>
-      <small>{t("仅清理未被游戏或归档引用的图片")}</small>
-    </div>
-    <button class="quiet" disabled={running || cleaning || !unused} onclick={() => storage(true)}
-      >{t("清理")} {storageSize(unused)}</button
-    >
-  </div>
+  <section class="storage" aria-label={t("封面存储")}>
+    {#if !usage}
+      <strong>{t("封面存储")}</strong>
+      {#if readFailed}
+        <div role="alert">
+          <small>{t("无法管理封面缓存，请重试。")}</small>
+          <button class="quiet" onclick={() => storage()}>{t("重试")}</button>
+        </div>
+      {:else}
+        <small role="status">{t("正在计算大小…")}</small>
+      {/if}
+    {:else}
+      <div class="summary totals">
+        <strong>{t("封面存储")} · {storageSize(bytes)}</strong>
+        <small>{t("原图 {0} · 超分缓存 {1} · 未关联文件 {2}", storageSize(usage.originalBytes), storageSize(cached), storageSize(usage.unusedBytes))}</small>
+        <button class="quiet" disabled={running || cleaning || !usage.reclaimable} onclick={() => storage("smart")}>
+          {t("智能清理")} {storageSize(usage.reclaimable)}
+        </button>
+      </div>
+      <small>{t("智能清理会移除未关联文件和多余的超分图，保留游戏和归档的原图。")}</small>
+      <button class="disclosure" aria-expanded={expanded} onclick={() => (expanded = !expanded)}>
+        {t("管理超分缓存")}<Icon name={expanded ? "chevron-up" : "chevron-down"} size={14} />
+      </button>
+      {#if expanded}
+        <div class="models">
+          {#each filters as filter}
+            {@const size = usage?.filters[filter] ?? 0}
+            {#if size > 0}
+              <div class="model">
+                <span>{filterLabels[filter]}{#if effectiveCoverFilter(prefs.coverFilter, prefs.filter) === filter}
+                  <small>{t("当前模型")}</small>{/if}</span>
+                <span class="size">{storageSize(size)}</span>
+                <button class="quiet" disabled={running || cleaning} aria-label={t("清理 {0} 缓存", filterLabels[filter])}
+                  onclick={() => storage({ filter })}>{t("清理")}</button>
+              </div>
+            {/if}
+          {/each}
+          <div class="summary">
+            <small>{cached ? t("清理后，查看大图时会按需重新生成。") : t("无缓存")}</small>
+            <button class="quiet" disabled={running || cleaning || !cached}
+              onclick={() => storage("all")}>{t("清空超分缓存")} {storageSize(cached)}</button>
+          </div>
+          {#if usage?.modelBytes}<small>{t("模型文件另占 {0}，可在存储中清除。", storageSize(usage.modelBytes))}</small>{/if}
+        </div>
+      {/if}
+      {#if clearing || notice}<small role="status">{clearing ? t("正在清除…") : notice}</small>{/if}
+    {/if}
+  </section>
   <div class="quality">
     <strong>{t("封面质量")}</strong>
     <div class="seg" role="group" aria-label={t("封面质量")} {@attach segGlide}>
@@ -167,15 +231,16 @@
       value={prefs.coverFilter}
       inherit={prefs.filter}
       coverModels
+      disabled={clearing}
       onpick={(value) => setPref("coverFilter", value)}
     />
   </div>
-  <div class="quality" class:disabled={thresholdDisabled}>
+  <div class="quality" class:disabled={thresholdDisabled || clearing}>
     <strong>{t("自动超分阈值")}</strong>
     <div class="seg" role="group" aria-label={t("自动超分阈值")} {@attach segGlide}>
       {#each thresholds as [value, label]}
         <button class:on={prefs.coverUpscaleThreshold === value} aria-pressed={prefs.coverUpscaleThreshold === value}
-          disabled={thresholdDisabled} onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
+          disabled={thresholdDisabled || clearing} onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
       {/each}
     </div>
   </div>
@@ -225,7 +290,7 @@
       <div class="item">
         <button
           class="edit"
-          disabled={running}
+          disabled={running || cleaning}
           onclick={() => (editingId = game.id)}
           aria-label={t("更换封面") + " · " + game.title}
         >
@@ -243,16 +308,17 @@
             {:else if result?.state === "done"}<small class="ok">{t("已更新")}</small>{/if}
           </span></button
         >
-        {#if !workKey(game)}<button class="quiet" disabled={running} onclick={() => (linkingId = game.id)}
+        {#if !workKey(game)}<button class="quiet" disabled={running || cleaning} onclick={() => (linkingId = game.id)}
             >{result?.candidates ? t("确认作品") : t("关联")}</button
           >{/if}
-        <button class="quiet" disabled={running} onclick={() => (editingId = game.id)}>{t("选图")}</button>
+        <button class="quiet" disabled={running || cleaning} onclick={() => (editingId = game.id)}>{t("选图")}</button>
       </div>
     {:else}<p>{t("没有找到作品")}</p>{/each}
   </div>
 </div>
 {#if editing}<CoverEditor
     game={editing}
+    oncachechange={() => { if (!disposed) void storage(); }}
     onclose={() => {
       editingId = null;
       void storage();
@@ -285,9 +351,59 @@
     align-items: center;
     gap: 10px;
   }
-  .summary {
-    padding-bottom: 16px;
+  .storage {
+    padding-bottom: 8px;
     border-bottom: 1px solid var(--line);
+    font-variant-numeric: tabular-nums;
+  }
+  .disclosure {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    background: none;
+    border: none;
+    color: var(--accent);
+    font: inherit;
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .summary.totals {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    align-items: center;
+    column-gap: 10px;
+  }
+  .totals button { grid-area: 1 / 2 / 3; }
+  .totals small { grid-column: 1; }
+  .storage button { min-height: 40px; }
+  .storage button:disabled { color: var(--fg3); }
+  .storage small { overflow-wrap: anywhere; }
+  .summary small { flex: 1 1 120px; margin: 0; }
+  @container (max-width: 520px) {
+    .totals button { grid-row: 1; }
+    .totals small { grid-column: 1 / -1; margin-top: 6px; }
+    .storage button { min-height: 44px; }
+    .models .summary { padding-top: 6px; border-top: 1px solid var(--line); }
+  }
+  @container (max-width: 270px) {
+    .summary.totals { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
+    .totals small { flex: none; margin: 0; }
+  }
+  .models { padding: 0 0 8px; }
+  .model {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 12px;
+    border-top: 1px solid var(--line);
+    font-size: 13px;
+    overflow-wrap: anywhere;
+  }
+  .model small { display: inline-block; margin-inline-start: 6px; color: var(--accent); white-space: nowrap; }
+  .size { color: var(--fg2); }
+  .summary {
+    row-gap: 0;
     justify-content: space-between;
     flex-wrap: wrap;
   }
