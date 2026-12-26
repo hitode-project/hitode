@@ -21,7 +21,7 @@ use crate::server;
 use crate::status::{self, Error};
 
 const CURRENT_PROCESS: u32 = 0xffff_ffff;
-const CURRENT_THREAD: u32 = 0xffff_fffe;
+pub const CURRENT_THREAD: u32 = 0xffff_fffe;
 const THREAD_ALL_ACCESS: u32 = 0x1f_ffff;
 const THREAD_CREATE_FLAGS_CREATE_SUSPENDED: u32 = 1;
 pub const THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH: u32 = 2;

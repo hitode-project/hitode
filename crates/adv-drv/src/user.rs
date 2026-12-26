@@ -13,7 +13,7 @@ use adv_abi::{Conv, Env, Outcome, Registry};
 use adv_cpu::backend::{Backend, GuestExt, Prot};
 use adv_machine::Machine;
 use adv_machine::layout::PAGE;
-use adv_nt::process::{Started, module_base, module_export};
+use adv_nt::process::{DesktopThread, Started, module_base, module_export};
 use adv_unix::loader::Libraries;
 
 mod display;
@@ -497,9 +497,6 @@ fn is_desktop(env: &Env<'_>, hwnd: u32) -> bool {
         .is_some_and(|desktop| desktop.0 == hwnd)
 }
 
-/// The guest entry of [`desktop_thread`].
-struct DesktopThread(u32);
-
 /// `PEB.LoaderLock` (i386) and `RTL_CRITICAL_SECTION.OwningThread`.
 const PEB_LOADER_LOCK: u32 = 0xa0;
 const CRITICAL_SECTION_OWNER: u32 = 0xc;
@@ -508,11 +505,13 @@ const CRITICAL_SECTION_OWNER: u32 = 0xc;
 /// thread, as the thread's parameter: the event the desktop thread sets once
 /// the desktop is shown, the desktop thread's handle, then the loader lock the
 /// asker lends it and the asker's id, both zero when it holds none. The
-/// event and thread handles are the wait's handle array.
+/// event and thread handles are the wait's handle array. The caller's TEB
+/// supplies the TLS vector capacity under the loader lock.
 const START_EVENT: u32 = 0;
 const START_THREAD: u32 = 4;
 const START_LOCK: u32 = 8;
 const START_OWNER: u32 = 12;
+const START_CALLER_TEB: u32 = 16;
 
 /// The loader lock's address when the calling thread holds it, with its id.
 fn held_loader_lock(env: &mut Env<'_>) -> Option<(u32, u32)> {
@@ -547,7 +546,8 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
         Err(error) => return Outcome::Fail(error),
     };
     let (lock, owner) = loan.unwrap_or((0, 0));
-    if let Err(error) = crate::write_words(env, start, &[0, 0, lock, owner]) {
+    let caller_teb = env.sys.contexts[env.context as usize].teb;
+    if let Err(error) = crate::write_words(env, start, &[0, 0, lock, owner, caller_teb]) {
         return Outcome::Fail(error);
     }
     // A notification event, created unsignaled, that the desktop thread sets.
@@ -610,8 +610,9 @@ pub(super) fn start_desktop(env: &mut Env<'_>, then: Started) -> Outcome {
 /// explorer's thread.
 fn desktop_thread(env: &mut Env<'_>) -> Outcome {
     let start = env.arg(0);
-    let words = [START_EVENT, START_LOCK, START_OWNER].map(|at| env.cpu.read_u32(start + at));
-    let [Ok(event), Ok(lock), Ok(owner)] = words else {
+    let words = [START_EVENT, START_LOCK, START_OWNER, START_CALLER_TEB]
+        .map(|at| env.cpu.read_u32(start + at));
+    let [Ok(event), Ok(lock), Ok(owner), Ok(caller_teb)] = words else {
         return Outcome::Fail(format!("{MODULE}: unreadable desktop start block"));
     };
     let loan = (lock != 0).then_some((lock, owner));
@@ -624,7 +625,11 @@ fn desktop_thread(env: &mut Env<'_>) -> Outcome {
             return Outcome::Fail(format!("{MODULE}: {error}"));
         }
     }
-    adv_nt::process::init_desktop_tls(env, Box::new(move |env| create_desktop(env, event, loan)))
+    adv_nt::process::init_desktop_tls(
+        env,
+        caller_teb,
+        Box::new(move |env| create_desktop(env, event, loan)),
+    )
 }
 
 fn create_desktop(env: &mut Env<'_>, event: u32, loan: Option<(u32, u32)>) -> Outcome {
@@ -712,7 +717,7 @@ fn dispatch_messages(msg: u32, get: u32, dispatch: u32) -> Outcome {
     Outcome::call(get, [msg, 0, 0, 0], move |env, got| {
         if got.value() as i32 <= 0 {
             crate::free_slot(env, msg);
-            return Outcome::Return(0);
+            return adv_nt::thread::terminate(env, &[adv_nt::thread::CURRENT_THREAD, 0]);
         }
         Outcome::call(dispatch, [msg], move |_, _| {
             dispatch_messages(msg, get, dispatch)

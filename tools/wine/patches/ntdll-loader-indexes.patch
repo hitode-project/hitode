@@ -1,0 +1,208 @@
+ntdll: keep the i386 loader indexes and TLS vector header in their Windows layout
+
+A localization DLL uses the module base address tree and the inverted
+function table when loading its dependencies. Windows keeps the tree in
+.data and maintains the exception directory of each image in .mrdata.
+Keep both indexes in sync on load, failed import resolution and unload.
+
+The same DLL copies the current thread's static TLS slots when starting
+a thread. Store the vector capacity two words before the first slot so
+the copy uses the slot count instead of the heap block header.
+
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -180,7 +180,11 @@
+     { &ldr.InInitializationOrderModuleList, &ldr.InInitializationOrderModuleList }
+ };
+ 
++#ifdef __i386__
++static RTL_RB_TREE base_address_index_tree __attribute__((section(".data")));
++#else
+ static RTL_RB_TREE base_address_index_tree;
++#endif
+ 
+ static RTL_BITMAP tls_bitmap;
+ static RTL_BITMAP tls_expansion_bitmap;
+@@ -1328,6 +1332,29 @@
+     return TRUE;
+ }
+ 
++/* ThreadLocalStoragePointer points past the x86 vector header. */
++struct tls_vector
++{
++#ifdef __i386__
++    ULONG count;
++    void *reserved;
++#endif
++    void *slots[1];
++};
++
++static void **alloc_tls_vector(void)
++{
++    SIZE_T size = offsetof( struct tls_vector, slots ) + tls_module_count * sizeof(void *);
++    struct tls_vector *vector = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, size );
++
++    if (!vector) return NULL;
++#ifdef __i386__
++    vector->count = tls_module_count;
++#endif
++    return vector->slots;
++}
++
++
+ /*************************************************************************
+  *		alloc_tls_slot
+  *
+@@ -1394,7 +1421,7 @@
+         if (old_module_count < tls_module_count)
+         {
+             void **old = teb->ThreadLocalStoragePointer;
+-            void **new = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, tls_module_count * sizeof(*new));
++            void **new = alloc_tls_vector();
+ 
+             if (!new) return FALSE;
+             if (old) memcpy( new, old, old_module_count * sizeof(*new) );
+@@ -1529,6 +1556,90 @@
+ }
+ 
+ 
++#ifdef __i386__
++/* Windows keeps the x86 inverted function table in its own read-only section.
++ * The loader lock serializes updates. The epoch is odd during a change. */
++struct seh_entry
++{
++    void *handlers;
++    void *base;
++    ULONG size;
++    ULONG count;
++};
++
++static struct
++{
++    ULONG count, capacity;
++    volatile ULONG epoch;
++    ULONG overflow;
++    struct seh_entry entries[512];
++} seh_table __attribute__((section(".mrdata"))) = { 0, 512 };
++
++static struct seh_entry get_seh_entry( void *base, const IMAGE_NT_HEADERS *nt )
++{
++    struct seh_entry entry = { NULL, base, nt->OptionalHeader.SizeOfImage, 0 };
++    const IMAGE_LOAD_CONFIG_DIRECTORY *cfg;
++    const IMAGE_COR20_HEADER *clr;
++    ULONG size;
++
++    if (!(nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NO_SEH))
++    {
++        cfg = RtlImageDirectoryEntryToData( base, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size );
++        if (cfg && size && cfg->Size >= FIELD_OFFSET( IMAGE_LOAD_CONFIG_DIRECTORY, SEHandlerCount ) + sizeof(ULONG)
++            && cfg->SEHandlerTable && cfg->SEHandlerCount)
++        {
++            entry.handlers = (void *)cfg->SEHandlerTable;
++            entry.count = cfg->SEHandlerCount;
++            return entry;
++        }
++        clr = RtlImageDirectoryEntryToData( base, TRUE, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR, &size );
++        if (!clr || size < sizeof(*clr) || !(clr->Flags & COMIMAGE_FLAGS_ILONLY)) return entry;
++    }
++    entry.handlers = (void *)~0u;
++    entry.count = ~0u;
++    return entry;
++}
++
++static void update_seh_table( void *base, const IMAGE_NT_HEADERS *nt )
++{
++    extern IMAGE_DOS_HEADER __ImageBase;
++    struct seh_entry *entries = seh_table.entries;
++    void *addr = &seh_table;
++    SIZE_T len = sizeof(seh_table);
++    ULONG i = 0, old;
++
++    /* ntdll has the first entry and the only unencoded handler pointer. */
++    if (base != &__ImageBase)
++    {
++        if (seh_table.count && entries[0].base == &__ImageBase) i++;
++        while (i < seh_table.count && entries[i].base < base) i++;
++    }
++    if (!nt && (i == seh_table.count || entries[i].base != base)) return;
++    if (NtProtectVirtualMemory( NtCurrentProcess(), &addr, &len, PAGE_READWRITE, &old )) return;
++    seh_table.epoch++;
++    if (!nt)
++    {
++        seh_table.count--;
++        memmove( entries + i, entries + i + 1, (seh_table.count - i) * sizeof(*entries) );
++    }
++    else if (seh_table.count == seh_table.capacity) seh_table.overflow = TRUE;
++    else
++    {
++        struct seh_entry entry = get_seh_entry( base, nt );
++
++        /* Wine implements RtlEncodeSystemPointer with RtlEncodePointer. */
++        if (base != &__ImageBase) entry.handlers = RtlEncodePointer( entry.handlers );
++        memmove( entries + i + 1, entries + i, (seh_table.count - i) * sizeof(*entries) );
++        entries[i] = entry;
++        seh_table.count++;
++    }
++    seh_table.epoch++;
++    NtProtectVirtualMemory( NtCurrentProcess(), &addr, &len, PAGE_READONLY, &old );
++}
++#else
++#define update_seh_table(base, nt) ((void)0)
++#endif
++
+ /*************************************************************************
+  *		alloc_module
+  *
+@@ -1598,6 +1709,7 @@
+     InsertTailList(&hash_table[hash_basename( &wm->ldr.BaseDllName )], &wm->ldr.HashLinks);
+     if (rtl_rb_tree_put( &base_address_index_tree, wm->ldr.DllBase, &wm->ldr.BaseAddressIndexNode, base_address_compare ))
+         ERR( "rtl_rb_tree_put failed.\n" );
++    update_seh_table( hModule, nt );
+     /* wait until init is called for inserting into InInitializationOrderModuleList */
+ 
+     if (!(nt->OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_NX_COMPAT))
+@@ -1620,9 +1732,7 @@
+     void **pointers;
+     UINT i, size;
+ 
+-    if (!(pointers = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY,
+-                                      tls_module_count * sizeof(*pointers) )))
+-        return STATUS_NO_MEMORY;
++    if (!(pointers = alloc_tls_vector())) return STATUS_NO_MEMORY;
+ 
+     for (i = 0; i < tls_module_count; i++)
+     {
+@@ -1635,7 +1745,7 @@
+         if (!(pointers[i] = RtlAllocateHeap( GetProcessHeap(), 0, size + dir->SizeOfZeroFill )))
+         {
+             while (i) RtlFreeHeap( GetProcessHeap(), 0, pointers[--i] );
+-            RtlFreeHeap( GetProcessHeap(), 0, pointers );
++            RtlFreeHeap( GetProcessHeap(), 0, CONTAINING_RECORD( pointers, struct tls_vector, slots ) );
+             return STATUS_NO_MEMORY;
+         }
+         memcpy( pointers[i], (void *)dir->StartAddressOfRawData, size );
+@@ -2318,6 +2428,7 @@
+             RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
+             RemoveEntryList(&wm->ldr.HashLinks);
+             RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
++            update_seh_table( wm->ldr.DllBase, NULL );
+ 
+             /* FIXME: there are several more dangling references
+              * left. Including dlls loaded by this dll before the
+@@ -3987,7 +4098,7 @@
+     {
+         NtCurrentTeb()->ThreadLocalStoragePointer = NULL;
+         for (i = 0; i < tls_module_count; i++) RtlFreeHeap( GetProcessHeap(), 0, pointers[i] );
+-        RtlFreeHeap( GetProcessHeap(), 0, pointers );
++        RtlFreeHeap( GetProcessHeap(), 0, CONTAINING_RECORD( pointers, struct tls_vector, slots ) );
+     }
+     RtlProcessFlsData( NtCurrentTeb()->FlsSlots, 2 );
+     NtCurrentTeb()->FlsSlots = NULL;
+@@ -4017,6 +4128,7 @@
+     RemoveEntryList(&wm->ldr.InMemoryOrderLinks);
+     RemoveEntryList(&wm->ldr.HashLinks);
+     RtlRbRemoveNode( &base_address_index_tree, &wm->ldr.BaseAddressIndexNode );
++    update_seh_table( wm->ldr.DllBase, NULL );
+     if (wm->ldr.InInitializationOrderLinks.Flink)
+         RemoveEntryList(&wm->ldr.InInitializationOrderLinks);
+ 

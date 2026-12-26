@@ -244,6 +244,16 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 **Rule**: Host sample allocators MUST report the configured capacity for supported requests. Externally configured pools MUST allocate buffers on demand and reuse returned samples.
 **Verification**: Test
 
+### MEDIA-STREAM-11 Audio decoder drain
+
+**Rule**: After audio decoder drain, DirectShow MUST hand the mixer one end marker after the last accepted PCM block, independently of video completion. A seek MUST reset this state.
+**Verification**: Test
+
+### MEDIA-STREAM-12 ASF audio timing
+
+**Rule**: Decoded ASF WMA audio, including WMA Pro, MUST follow sample counts across missing timestamps and packet jitter within 100 ms. Larger discontinuities MUST establish a new anchor.
+**Verification**: Test
+
 ## Windows Media decoder wrappers
 
 ### MEDIA-DMO-1 Decoder admission

@@ -135,6 +135,7 @@ first write. Expanded indirect draws read arguments at an ordered boundary when 
 or both dimensions lack a resource bound and report the readback in diagnostic
 builds.
 
+Direct3D 11 maps MUST return a 16-byte aligned data pointer at feature level 10_0 or higher.
 Direct3D 11 dynamic maps preserve untouched bytes in a fixed guest shadow.
 A GPU write makes that shadow stale, and the next map refreshes it at an
 ordered, counted readback. Maps with a current shadow take constant time.

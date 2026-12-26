@@ -1126,7 +1126,7 @@ impl Table {
                 mapping: Some(mapping),
                 ..
             } => {
-                result.allocations.push(mapping.pointer());
+                result.allocations.push(mapping.allocation());
             }
             Kind::Device(owner) => {
                 if owner.thread_lock != 0 {

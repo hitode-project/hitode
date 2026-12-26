@@ -502,6 +502,7 @@ pub fn start_connected<B: Backend>(
 
     // ntdll.dll keeps each thread's debug buffers after its TEB.
     machine.sys.teb_pages = TEB_PAGES;
+    machine.sys.loader_manages_tls = true;
     let ldr_initialize_thunk = ntdll.export("LdrInitializeThunk")?;
     let main = new_context(
         &mut machine.cpu,
@@ -677,6 +678,7 @@ pub fn start_connected<B: Backend>(
         initial,
         ldr_initialize_thunk,
         rtl_user_thread_start: ntdll.export("RtlUserThreadStart")?,
+        desktop_entry: machine.ext.try_get::<DesktopThread>().map(|entry| entry.0),
         syscall,
     };
     // The main thread's argument is the PEB.
@@ -724,6 +726,7 @@ pub struct ThreadStart {
     initial: ArchitecturalState,
     ldr_initialize_thunk: u32,
     rtl_user_thread_start: u32,
+    desktop_entry: Option<u32>,
     /// The system call entry, which each TEB holds.
     syscall: u32,
 }
@@ -782,11 +785,11 @@ fn initialize_context(
     Ok(())
 }
 
-/// Forgets the stack `new_context` recorded for `context`, which has ended:
-/// the machine reclaims it, and its range may then be allocated again.
+/// Drop per-thread records before the machine reuses the TEB and stack.
 pub(crate) fn forget_stack(env: &mut Env<'_>, context: CtxId) {
     let thread = &env.sys.contexts[context as usize];
     let (stack, end) = (thread.stack_lo - PAGE, thread.stack_hi);
+    crate::information::forget_tls(env.ext, thread.teb);
     if let Some(memory) = env.ext.try_get_mut::<Memory>() {
         memory.forget(stack, end);
     }
@@ -796,8 +799,10 @@ fn start_context(stack_base: u32) -> u32 {
     ((stack_base - STACK_TOP_RESERVE) & !3) - context::SIZE as u32
 }
 
-/// Writes the start CONTEXT of `context`, which resumes at
-/// RtlUserThreadStart(entry in EAX, argument in EBX).
+/// The user driver's entry for explorer's desktop thread.
+pub struct DesktopThread(pub u32);
+
+/// Writes the CONTEXT that LdrInitializeThunk resumes with NtContinue.
 fn write_start_context(
     cpu: &mut dyn Guest,
     sys: &Sys,
@@ -813,6 +818,13 @@ fn write_start_context(
     state.regs[0] = entry;
     state.regs[3] = argument;
     state.regs[4] = stack_base - STACK_TOP_RESERVE;
+    // Explorer keeps the regular loader frame for suspension but enters
+    // the driver directly. Application RtlUserThreadStart hooks may need
+    // the caller's loader lock. Pass the argument in the reserved stack area.
+    if start.desktop_entry == Some(entry) {
+        state.eip = entry;
+        cpu.write_u32(state.regs[4] + 4, argument)?;
+    }
     state.eflags = EFLAGS;
     state.x87.control = FPU_CONTROL;
     state.mxcsr = MXCSR;

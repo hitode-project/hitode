@@ -40,7 +40,9 @@ static BOOL desktop_tls(DWORD tid)
     /* i386 TEB.ThreadLocalStoragePointer */
     ours = *(BYTE ***)(current[1] + 0x2c);
     theirs = *(BYTE ***)(basic[1] + 0x2c);
-    return attached != tid && ours && theirs && theirs[index] && theirs[index] != ours[index]
+    return attached != tid && ours && theirs && (DWORD)ours[-2] > index && ours[-2] == theirs[-2]
+        && HeapSize(GetProcessHeap(), 0, theirs - 2) == 8 + 4 * (DWORD)theirs[-2]
+        && theirs[index] && theirs[index] != ours[index]
         && *(DWORD *)(theirs[index] + offset) == 1234;
 }
 

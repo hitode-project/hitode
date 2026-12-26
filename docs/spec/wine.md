@@ -24,7 +24,7 @@ This spec covers the Wine userland stack. `adv-wineserver` runs Wine's server in
 ### WINE-SRC-4 Userland patches
 
 **Rule**: The Wine distribution MUST build from the pinned release source with only `tools/wine/patches` applied. kernel32's `VirtualProtect`, `VirtualQuery`, `FlushInstructionCache` and exception-filter thunks MUST NOT share a page with its other import thunks.
-At i386 startup, static TLS slot zero MUST hold the main image's template if it declares one. Otherwise it holds kernelbase's CRT template with its initial epoch set to `INT32_MIN`.
+At i386 startup, TLS slot zero MUST hold the main image's static template if present, otherwise kernelbase's CRT template with initial epoch `INT32_MIN`.
 **Verification**: Test
 
 ### WINE-SRC-5 Hot-patch prologue
@@ -38,6 +38,18 @@ At i386 startup, static TLS slot zero MUST hold the main image's template if it 
 **Verification**: Test
 
 Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windows filled it with `0x90`. Some old hooks accept nothing else: they read the slack, refuse it, and the game crashes later. A hook that accepts `0xcc` patches the slack it reads, so a crash after it starts no copy. Nor does a crash that read no slack. The first data read of a page holding untouched slack notes what it reads. A crash is an unhandled exception, or a process ending itself with an error status, and the session continues with the copy. The prefix's `.hitode-hotpatch` keeps the choice ([`hotpatch`](../../crates/adv-nt/src/hotpatch.rs)).
+
+### WINE-SRC-7 Static TLS vectors
+
+**Rule**: The i386 TLS vector MUST report its slot capacity two words before slot zero. A thread skipping loader initialization MUST start with a null TLS pointer. The desktop MUST allocate a private vector on the process heap with the caller's capacity before calling user32.
+**Verification**: Test
+
+### WINE-SRC-8 Module indexes
+
+**Rule**: The i386 module base address tree MUST reside in ntdll's `.data` section. The inverted function table in `.mrdata` MUST stay read-only between updates and list ntdll first, then other images by base address. The loader MUST register each image's exception metadata on load and remove it on unload or failed import resolution.
+**Verification**: Test
+
+For a nonempty load configuration directory, the structure's own size determines whether it contains the SafeSEH fields. The directory size can be 64 bytes.
 
 ## Server
 
@@ -336,7 +348,7 @@ Other windows follow WINE-GFX-10.
 **Rule**: When win32u starts explorer for its desktop, the process MUST NOT start. A new thread that skips the loader MUST instead create the desktop and message windows as explorer's desktop thread does, then dispatch their messages. The caller MUST return once the desktop is shown over the virtual screen, and showing it MUST NOT activate it.
 **Verification**: Test
 
-Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
+Explorer's desktop thread enters the driver directly, outside the game's `RtlUserThreadStart` hooks. Before calling user32, the desktop thread MUST receive private static TLS blocks with template data and zero fill. DLLs receive no thread attach callbacks. The desktop answers sent messages whatever the process's own threads do. A caller often asks from a DllMain, holding the loader lock; it lends the lock to the thread until the desktop is shown, so the thread's DLL loads do not wait for it. If the thread ends first, the caller takes the lock back. The first window the process activates receives `WM_ACTIVATEAPP`.
 
 ### WINE-GFX-6 Direct3D 9 on Wine
 

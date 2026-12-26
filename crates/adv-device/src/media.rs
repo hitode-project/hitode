@@ -263,6 +263,8 @@ pub struct Update {
     /// Only present when a new frame becomes due.
     pub video: Option<VideoFrame>,
     pub audio: Vec<AudioFrame>,
+    /// All PCM through the decoder's drain has been returned, even if playback continues.
+    pub audio_eof: bool,
     pub ended: bool,
     /// Next known video frame presentation timestamp in media microseconds.
     pub next_video_us: Option<u64>,

@@ -265,14 +265,7 @@ impl Decoder {
             CodecFormat::Audio { .. } => Kind::Audio {
                 decoder: decoder.audio()?,
                 converter: None,
-                clock: matches!(
-                    id,
-                    codec::Id::WMAV1
-                        | codec::Id::WMAV2
-                        | codec::Id::WMAPRO
-                        | codec::Id::WMALOSSLESS
-                )
-                .then(super::audio_clock::AudioClock::default),
+                clock: super::audio_clock::AudioClock::of(id),
                 delay: super::audio_clock::PacketDelay::of(id),
             },
         };
