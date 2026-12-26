@@ -39,7 +39,7 @@
   }
 
   /** Asks one source; `at` names it, so a click decides who hears the name. */
-  async function search(next = false, at: Source = next ? lookup.source : "vndb"): Promise<void> {
+  async function search(next = false, at: Source = lookup.source): Promise<void> {
     if (inTauri && !next && !query.trim()) return;
     collapsed = false;
     if (!next) expanded = false;
@@ -49,7 +49,7 @@
   /** Sources the player allowed step in when VNDB lists nothing. */
   async function searchAutomatically(): Promise<void> {
     const name = query;
-    await search();
+    await search(false, "vndb");
     for (const other of automaticSources(prefs)) {
       if (!lookup.searched || lookup.error || lookup.results.length || query !== name) return;
       await search(false, other);

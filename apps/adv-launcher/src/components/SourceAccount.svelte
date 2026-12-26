@@ -12,7 +12,6 @@
   let panel = $state<"connect" | "disconnect" | null>(null);
   let token = $state("");
   let field = $state<HTMLInputElement>();
-  let waitingForBrowser = $state(false);
 
   onMount(() => { void binding(source, "account"); });
 
@@ -32,11 +31,9 @@
   }
 
   async function connect() {
-    waitingForBrowser = !config.tokenUrl;
     const pending = binding(source, "connect", config.tokenUrl ? token : undefined);
     token = "";
     await pending;
-    waitingForBrowser = false;
     if (slot.account || slot.locked) close();
   }
 
@@ -59,7 +56,7 @@
   {/if}
   {#if slot.busy}
     <span role="status">{t("处理中…")}</span>
-    {#if waitingForBrowser}
+    {#if slot.busy === "connect" && !config.tokenUrl}
       <button class="action" onclick={cancelLogin}>{t("取消")}</button>
     {/if}
   {:else if panel === "disconnect"}

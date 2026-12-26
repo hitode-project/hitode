@@ -27,6 +27,12 @@ test("a remote import keeps other services' fields and never manufactures sessio
   assert.deepEqual(imported(draft, { ...empty, score: 91, minutes: 300, notes: "list only" }),
     { ...draft, score: 9.1, notes: "list only", started: "2026-01-05" });
   assert.equal(draft.score, undefined);
+  const local = { ...draft, spoiler: "serious" as const, notes: "private notes" };
+  for (const text of ["", "  ", "\n\t"]) {
+    assert.deepEqual(imported(local, { ...empty, notes: text, comment: text, spoiler: "none" }), local);
+  }
+  assert.deepEqual(imported(local, { ...empty, comment: "new review", spoiler: "portion" }),
+    { ...local, comment: "new review", spoiler: "portion" });
 });
 
 // spec: HOST-VNDB-7

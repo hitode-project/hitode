@@ -240,8 +240,10 @@ export abstract class ReportDelivery {
   }
 
   async openIssue(): Promise<void> {
-    const { report, message } = this;
-    if (!report || this.sending) return;
+    if (!this.report || this.sending) return;
+    // The editable form can change while the host validates the attachment.
+    const report = $state.snapshot(this.report);
+    const message = $state.snapshot(this.message);
     this.deliveryError = "";
     this.attachReport = false;
     this.copied = false;
@@ -249,7 +251,7 @@ export abstract class ReportDelivery {
       const json = await call<string>("report_json", { report }, JSON.stringify(report, null, 2));
       const { url, attachReport } = issueDraft(report, json, message);
       if (attachReport) {
-        if (!(await this.save(json))) return;
+        if (!(await this.save({ report, json }))) return;
         this.attachReport = true;
         await this.copy();
       }
@@ -260,11 +262,11 @@ export abstract class ReportDelivery {
     }
   }
 
-  async save(validatedJson?: string): Promise<boolean> {
-    const report = this.report;
+  async save(validated?: { report: Report; json: string }): Promise<boolean> {
+    const report = validated?.report ?? $state.snapshot(this.report);
     if (!report || this.sending) return false;
     try {
-      const json = validatedJson ?? (await call<string>("report_json", { report }, JSON.stringify(report, null, 2)));
+      const json = validated?.json ?? (await call<string>("report_json", { report }, JSON.stringify(report, null, 2)));
       this.savedPath = await call<string>("save_report", { report }, fakeSavedPath());
       this.savedJson = json;
       this.copied = false;
@@ -300,7 +302,7 @@ export abstract class ReportDelivery {
 }
 
 /** What was written about a game and not sent yet, kept until the launcher closes. */
-const drafts = new Map<string, string>();
+const drafts = new Map<string, { note: string; off: Record<Optional, boolean> }>();
 
 export class ReportForm extends ReportDelivery {
   crashEnded = $state<number>();
@@ -343,10 +345,16 @@ export class ReportForm extends ReportDelivery {
     }
     const id = untrack(game)?.id;
     if (id) {
-      this.note = drafts.get(id) ?? "";
+      const draft = drafts.get(id);
+      if (draft) {
+        this.note = draft.note;
+        this.off = { ...draft.off };
+      }
       $effect(() => {
-        if (this.trimmed && this.view !== "sent" && this.view !== "saved") drafts.set(id, this.note);
-        else drafts.delete(id);
+        const off = { ...this.off };
+        if ((this.trimmed || Object.values(off).some(Boolean)) && this.view !== "sent" && this.view !== "saved") {
+          drafts.set(id, { note: this.note, off });
+        } else drafts.delete(id);
       });
     }
     $effect(() => {

@@ -5,16 +5,17 @@ import { blankDraft, errorText, matchesTarget, workId, type Account, type Draft,
 
 // Preview accounts and their lists never touch the network or use real tokens.
 const samples = new Map<string, Remote>();
-export const bindings = $state<Record<Source, { account: Account | null; busy: boolean; locked: boolean; error: string }>>({
-  nextmoe: { account: null, busy: false, locked: false, error: "" },
-  bangumi: { account: null, busy: false, locked: false, error: "" },
-  vndb: { account: null, busy: false, locked: false, error: "" },
+type BindingAction = "account" | "connect" | "disconnect";
+export const bindings = $state<Record<Source, { account: Account | null; busy: BindingAction | null; locked: boolean; error: string }>>({
+  nextmoe: { account: null, busy: null, locked: false, error: "" },
+  bangumi: { account: null, busy: null, locked: false, error: "" },
+  vndb: { account: null, busy: null, locked: false, error: "" },
 });
 
-export async function binding(source: Source, action: "account" | "connect" | "disconnect", token?: string) {
+export async function binding(source: Source, action: BindingAction, token?: string) {
   const slot = bindings[source];
   if (slot.busy) return;
-  slot.busy = true;
+  slot.busy = action;
   slot.error = "";
   try {
     if (!preview) {
@@ -29,7 +30,7 @@ export async function binding(source: Source, action: "account" | "connect" | "d
     slot.locked = error === "storage";
     slot.error = errorText(error);
   } finally {
-    slot.busy = false;
+    slot.busy = null;
   }
 }
 

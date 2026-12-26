@@ -23,7 +23,8 @@
   const services = $derived(sourceOrder(prefs.sourceOrder));
   const game = $derived(library.get(gameId));
   let draft = $state<Draft>();
-  let source = $state<Source>("nextmoe");
+  const visit = nav.visit;
+  let source = $state<Source>(visit.reviewSource ?? "nextmoe");
   let linking = $state(false);
   let includeText = $state(false);
   let hidden = $state(true);
@@ -67,7 +68,7 @@
   $effect(() => {
     if (game && !draft) {
       draft = getDraft(game);
-      source = services.find((s) => workId(game!, s)) ?? "nextmoe";
+      source = visit.reviewSource ?? services.find((s) => workId(game!, s)) ?? "nextmoe";
     }
   });
   $effect(() => { if (draft) saved = saveDraft(gameId, draft); });
@@ -84,7 +85,7 @@
   }
 
   function reset(s: Source) {
-    source = s;
+    source = visit.reviewSource = s;
     pending = null;
     loaded = null;
     includeText = false;
@@ -223,7 +224,7 @@
         </div>
       {/if}
     </section>
-    {#if linking}<Vndb {game} onclose={() => { linking = false; reset(source); }} />{/if}
+    {#if linking}<Vndb {game} initialSource={source} onclose={() => { linking = false; reset(source); }} />{/if}
   {:else}
     <p>{t("找不到游戏")}</p>
   {/if}

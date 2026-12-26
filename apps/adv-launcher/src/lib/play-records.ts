@@ -56,10 +56,10 @@ export function imported(draft: Draft, remote: Remote): Draft {
   return {
     status: remote.status ?? draft.status,
     score: remote.score === null ? draft.score : remote.score / 10,
-    comment: remote.comment ?? draft.comment,
+    comment: remote.comment?.trim() ? remote.comment : draft.comment,
     recommend: remote.recommend ?? draft.recommend,
-    spoiler: remote.spoiler ?? draft.spoiler,
-    notes: remote.notes ?? draft.notes,
+    spoiler: remote.comment?.trim() ? remote.spoiler ?? "none" : draft.spoiler,
+    notes: remote.notes?.trim() ? remote.notes : draft.notes,
     started: remote.started ?? draft.started,
     finished: remote.finished ?? draft.finished,
   };
