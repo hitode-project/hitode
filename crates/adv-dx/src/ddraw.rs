@@ -1437,22 +1437,30 @@ impl DirectDraw {
             return Ok(0);
         }
         if id == api::DD_CREATE || id == api::DD_CREATE_OLD {
-            m.arg_put_u32(a[1], 0)?;
-            if a[0] != 0
-                || (id == api::DD_CREATE
-                    && (a[3] != 0 || m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7))
-                || (id == api::DD_CREATE_OLD && a[2] != 0)
-            {
+            if a[1] == 0 {
                 return Ok(INVALID);
             }
-            let Some(p) = self.com_version(
-                objects,
-                surfaces,
-                Kind::Device,
-                if id == api::DD_CREATE_OLD { 1 } else { 7 },
-                m,
-            )?
-            else {
+            let (outer, version) = if id == api::DD_CREATE_OLD {
+                (a[2], 1)
+            } else {
+                (a[3], 7)
+            };
+            if outer != 0 {
+                return Ok(0x8004_0110); // CLASS_E_NOAGGREGATION
+            }
+            if id == api::DD_CREATE && (a[2] == 0 || m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7) {
+                return Ok(INVALID);
+            }
+            m.arg_put_u32(a[1], 0)?;
+            // Windows treats 1 and 2 as DDCREATE selector flags. Other values
+            // are GUID pointers, and the all-zero GUID selects the default.
+            if !matches!(a[0], 0..=2) {
+                let selector = m.arg_read(a[0], 16)?;
+                if selector.as_ref() != [0; 16] {
+                    return Ok(0x8876_0231); // DDERR_INVALIDDIRECTDRAWGUID
+                }
+            }
+            let Some(p) = self.com_version(objects, surfaces, Kind::Device, version, m)? else {
                 return Ok(0x8007000e);
             };
             m.arg_put_u32(a[1], p)?;

@@ -474,6 +474,7 @@ pub(super) fn play_sound(env: &mut Env<'_>, format: Format, bytes: &[u8], loopin
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
     let callback = Callback {
+        image: image(env),
         handle,
         target: 0,
         instance: 0,
@@ -556,6 +557,7 @@ fn open(env: &mut Env<'_>, args: Vec<u32>) -> Outcome {
     waves.next += 1;
     let handle = 0x6000_0000 | waves.next;
     let callback = Callback {
+        image: image(env),
         handle,
         target: args[3],
         instance: args[4],

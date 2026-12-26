@@ -279,6 +279,51 @@ pub struct Process {
     pub thread: FirstThread,
 }
 
+/// Contract supplied by a device front in place of Wine's default host.
+pub struct ApiSetHost(pub &'static [(&'static str, &'static str)]);
+
+impl ApiSetHost {
+    fn apply(&self, map: &mut Vec<u8>) {
+        for &(contract, host) in self.0 {
+            let _ = Self::apply_one(map, contract, host);
+        }
+    }
+
+    fn apply_one(map: &mut Vec<u8>, contract: &str, host: &str) -> Option<()> {
+        let field =
+            |at: usize| Some(u32::from_le_bytes(map.get(at..at + 4)?.try_into().ok()?) as usize);
+        let wide = |name: &str| {
+            name.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let contract = wide(contract);
+        let entries = field(16)?;
+        for i in 0..field(12)? {
+            let entry = entries + 24 * i;
+            let start = field(entry + 4)?;
+            if map.get(start..start + field(entry + 8)?)? != contract {
+                continue;
+            }
+            let value = field(entry + 16)?;
+            // Preserve importer-specific overrides and shared string storage.
+            if field(entry + 20)? != 1 || field(value + 8)? != 0 {
+                return None;
+            }
+            let host = wide(host);
+            let offset = map.len() as u32;
+            let slot = map.get_mut(value + 12..value + 20)?;
+            slot[..4].copy_from_slice(&offset.to_le_bytes());
+            slot[4..].copy_from_slice(&(host.len() as u32).to_le_bytes());
+            map.extend(host);
+            let size = map.len() as u32;
+            map[4..8].copy_from_slice(&size.to_le_bytes());
+            return Some(());
+        }
+        None
+    }
+}
+
 /// Connects to the server at `socket`, maps ntdll.dll and prepares the main
 /// thread, which runs once the machine does. `machine` must use
 /// [`dispatch::Platform`]; `apisets` is Wine's apisetschema.dll; `prefix` is the Wine prefix whose drives the
@@ -489,7 +534,10 @@ pub fn start_connected<B: Backend>(
     }
     // As Wine's `load_apiset_dll`: the map that resolves `api-ms-win-*`
     // names, which holds offsets from its own start.
-    let map = api_set_map(apisets)?;
+    let mut map = api_set_map(apisets)?.to_vec();
+    if let Some(hosts) = machine.ext.try_get::<ApiSetHost>() {
+        hosts.apply(&mut map);
+    }
     let at = memory::allocate_committed(
         &mut machine.cpu,
         &mut machine.sys.vm,
@@ -497,7 +545,7 @@ pub fn start_connected<B: Backend>(
         map.len() as u32,
     )
     .ok_or(Error::AddressSpace)?;
-    machine.cpu.write(at, map)?;
+    machine.cpu.write(at, &map)?;
     machine.cpu.write_u32(peb + peb::API_SET_MAP, at)?;
 
     // ntdll.dll keeps each thread's debug buffers after its TEB.
@@ -1030,6 +1078,77 @@ mod tests {
     use adv_cpu::Cpu;
     use adv_cpu::backend::Prot;
     use adv_machine::{Clock, Outcome, layout::PARK_ADDR};
+
+    // spec: WINE-AUD-11
+    #[test]
+    fn multimedia_api_sets_map_to_winmmbase_and_preserve_shared_strings() {
+        let wide = |s: &str| {
+            s.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let contracts = [
+            "api-ms-win-mm-time-l1-1-0",
+            "api-ms-win-mm-mme-l1-1-0",
+            "api-ms-win-mm-misc-l1-1-0",
+        ];
+        let mut map = vec![0u8; 28 + contracts.len() * 24 + contracts.len() * 20];
+        let mut names = Vec::new();
+        for contract in contracts {
+            let offset = map.len() as u32;
+            let value = wide(contract);
+            map.extend(&value);
+            names.push((offset, value.len() as u32));
+        }
+        let original = map.len() as u32;
+        let old_host = wide("winmm.dll");
+        map.extend(&old_host);
+        for (index, &(name_offset, name_length)) in names.iter().enumerate() {
+            let entry = 28 + index * 24;
+            let value = 28 + contracts.len() * 24 + index * 20;
+            for (at, n) in [
+                (entry + 4, name_offset),
+                (entry + 8, name_length),
+                (entry + 12, name_length),
+                (entry + 16, value as u32),
+                (entry + 20, 1),
+                (value + 12, original),
+                (value + 16, old_host.len() as u32),
+            ] {
+                map[at..at + 4].copy_from_slice(&n.to_le_bytes());
+            }
+        }
+        for (at, n) in [
+            (0, 6),
+            (4, map.len() as u32),
+            (12, contracts.len() as u32),
+            (16, 28),
+        ] {
+            map[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+
+        let host = ApiSetHost(&[
+            ("api-ms-win-mm-time-l1-1-0", "winmmbase.dll"),
+            ("api-ms-win-mm-mme-l1-1-0", "winmmbase.dll"),
+            ("api-ms-win-mm-misc-l1-1-0", "winmmbase.dll"),
+        ]);
+        let original_end = map.len();
+        host.apply(&mut map);
+
+        assert_eq!(&map[original as usize..original_end], old_host);
+        for index in 0..contracts.len() {
+            let value = 28 + contracts.len() * 24 + index * 20;
+            let offset =
+                u32::from_le_bytes(map[value + 12..value + 16].try_into().unwrap()) as usize;
+            let length =
+                u32::from_le_bytes(map[value + 16..value + 20].try_into().unwrap()) as usize;
+            assert_eq!(&map[offset..offset + length], wide("winmmbase.dll"));
+        }
+        assert_eq!(
+            u32::from_le_bytes(map[4..8].try_into().unwrap()) as usize,
+            map.len()
+        );
+    }
 
     // spec: NT-PROC-2, NT-PROC-4
     #[test]

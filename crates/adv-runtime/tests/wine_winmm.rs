@@ -23,7 +23,7 @@ mod wine {
     ));
 }
 
-// spec: WINE-AUD-8, WINE-AUD-9, WINE-AUD-10, WINE-AUD-11
+// spec: WINE-AUD-8, WINE-AUD-9, WINE-AUD-10, WINE-AUD-11, WINE-AUD-14, WINE-AUD-15
 #[test]
 fn native_winmm_callbacks_sounds_and_forwarding() {
     let Some(wine::Wine { dist, probes }) = wine::wine() else {

@@ -104,7 +104,8 @@ pub fn is_audio_binding(module: &str, name: &str) -> bool {
     ["dsound.dll", "quartz.dll", "wmvcore.dll"]
         .iter()
         .any(|m| module.eq_ignore_ascii_case(m))
-        || (module.eq_ignore_ascii_case("winmm.dll")
+        || ((module.eq_ignore_ascii_case("winmm.dll")
+            || module.eq_ignore_ascii_case("winmmbase.dll"))
             && [
                 "waveOut",
                 "waveIn",
@@ -658,4 +659,17 @@ fn probe(counter: u32, target: u32) -> Vec<u8> {
     // The probe's address follows its counter; callers relocate this jump.
     code.extend(target.to_le_bytes());
     code
+}
+
+#[cfg(test)]
+mod audio_binding_tests {
+    use super::is_audio_binding;
+
+    #[test]
+    fn recognizes_audio_exports_from_winmmbase() {
+        assert!(is_audio_binding("winmmbase.dll", "waveOutOpen"));
+        assert!(is_audio_binding("winmmbase.dll", "midiOutOpen"));
+        assert!(!is_audio_binding("winmmbase.dll", "timeGetTime"));
+        assert!(!is_audio_binding("kernel32.dll", "waveOutOpen"));
+    }
 }
