@@ -8,7 +8,7 @@
 
 use super::bindings;
 use adv_gpu::encode::{Bind, ComputePassDesc};
-use adv_gpu::pipeline::ComputePipelineDesc;
+use adv_gpu::pipeline::{ComputePipelineDesc, PipelineCache};
 use adv_gpu::queue::DeviceOptions;
 use adv_gpu::resource::{BufferDesc, BufferUsage, Memory};
 use adv_gpu::shader::{ShaderDesc, Source, Stage};
@@ -1065,8 +1065,17 @@ pub struct FdatUpscaler {
 
 impl FdatUpscaler {
     /// Load `IllustrationJaNai V3` `2x` or `4x` `FDAT_M` `.safetensors` bytes and
-    /// allocate tiled GPU scratch buffers on `adv-gpu`.
+    /// prepare compute pipelines. Scratch is allocated on the first run.
     pub fn from_safetensors(bytes: &[u8]) -> Result<Self, String> {
+        Self::from_safetensors_with_cache(bytes, None)
+    }
+
+    /// Build the same model with an optional driver pipeline cache. Each
+    /// instance opens its own GPU device, so supply a freshly loaded cache.
+    pub fn from_safetensors_with_cache(
+        bytes: &[u8],
+        cache: Option<&PipelineCache>,
+    ) -> Result<Self, String> {
         let reader = SafetensorsReader::parse(bytes)?;
         let (device, queue) = Device::open(&DeviceOptions::default())
             .map_err(|e| format!("failed to open adv-gpu device for FDAT: {e}"))?;
@@ -1132,14 +1141,14 @@ impl FdatUpscaler {
                         entry: ep,
                         bindings: pipe_bindings.to_vec(),
                     },
-                    None,
+                    cache,
                 )
                 .map_err(|e| format!("failed to create FDAT pipeline {entry}: {e}"))
         };
 
         // Android's Vulkan driver compiles each entry separately. Run at most
         // two helpers alongside the worker, only during FP32 initialization.
-        // The groups share immutable shader metadata, not a pipeline cache.
+        // PipelineCache handles synchronization and driver compatibility.
         let conv = || -> Result<_, String> {
             let p_unshuffle = make_pipe("pixel_unshuffle_2x")?;
             let p_conv3x3 = make_pipe("conv2d_3x3")?;

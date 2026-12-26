@@ -254,18 +254,8 @@ fn ensure_fdat_model(app_data_dir: &Path, spec: FdatModelSpec) -> Result<Vec<u8>
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     #[cfg(target_os = "ios")]
     crate::game_storage::exclude_from_backup(&dir);
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        ".{}.{}.{}.tmp",
-        spec.filename,
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write = fs::write(&tmp, &raw).and_then(|()| fs::rename(&tmp, &target));
-    if write.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write.map_err(|e| format!("failed to cache cover upscaling model: {e}"))?;
+    write_cache_file(&target, &raw)
+        .map_err(|e| format!("failed to cache cover upscaling model: {e}"))?;
     Ok(raw)
 }
 
@@ -420,13 +410,17 @@ fn store_upscaled(
     if let Some(root) = dir.parent() {
         crate::game_storage::exclude_from_backup(root);
     }
+    write_cache_file(&target, bytes)
+}
+
+fn write_cache_file(target: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let tmp = dir.join(format!(
-        ".{cache_name}.{}.{}.tmp",
+    let tmp = target.with_extension(format!(
+        "{}.{}.tmp",
         std::process::id(),
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
-    let write = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, &target));
+    let write = fs::write(&tmp, bytes).and_then(|()| fs::rename(&tmp, target));
     if write.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -479,6 +473,55 @@ impl FdatRunError {
     }
 }
 
+// This cache contains driver binaries only. Both JaNai families use the
+// same kernels. The GPU backend checks the device and driver identifiers.
+#[cfg(any(target_os = "android", test))]
+const MAX_PIPELINE_BYTES: usize = 16 * 1024 * 1024;
+
+#[cfg(any(target_os = "android", test))]
+fn read_pipeline_data(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((MAX_PIPELINE_BYTES + 33) as u64)
+        .read_to_end(&mut data)
+        .ok()?;
+    let n = data.len().checked_sub(32)?;
+    if !(1..=MAX_PIPELINE_BYTES).contains(&n) || Sha256::digest(&data[..n])[..] != data[n..] {
+        return None;
+    }
+    data.truncate(n);
+    Some(data)
+}
+
+#[cfg(any(target_os = "android", test))]
+fn save_pipeline_data(path: &Path, mut data: Vec<u8>, previous: &[u8]) {
+    if data.is_empty() || data.len() > MAX_PIPELINE_BYTES || data == previous {
+        return;
+    }
+    let digest = Sha256::digest(&data);
+    data.extend_from_slice(&digest);
+    // An unwritable or concurrently cleared cache must not fail the image.
+    let _ = write_cache_file(path, &data);
+}
+
+fn open_fdat(_dir: &Path, bytes: &[u8]) -> Result<FdatUpscaler, String> {
+    #[cfg(target_os = "android")]
+    {
+        let path = _dir.join(MODELS_DIR).join("fdat-pipelines.bin");
+        let previous = read_pipeline_data(&path).unwrap_or_default();
+        let cache = adv_gpu::pipeline::PipelineCache::load(&previous);
+        let runner = FdatUpscaler::from_safetensors_with_cache(bytes, Some(&cache))?;
+        if let Ok(data) = cache.serialize() {
+            save_pipeline_data(&path, data, &previous);
+        }
+        Ok(runner)
+    }
+    #[cfg(not(target_os = "android"))]
+    FdatUpscaler::from_safetensors(bytes)
+}
+
 // Large Android Vulkan tiles need about 353 MiB of scratch alone. Read
 // current system headroom; missing counters keep the compact default.
 #[cfg(any(target_os = "android", test))]
@@ -507,7 +550,7 @@ fn run_fdat_scale(
     if needs_init {
         *fdat_runner = None;
         let model_bytes = ensure_fdat_model(app_data_dir, spec).map_err(FdatRunError::Model)?;
-        let runner = FdatUpscaler::from_safetensors(&model_bytes).map_err(FdatRunError::Gpu)?;
+        let runner = open_fdat(app_data_dir, &model_bytes).map_err(FdatRunError::Gpu)?;
         if !runner.is_accelerated() {
             demote_fdat_to_2x();
             if use_4x {
@@ -1024,6 +1067,23 @@ mod tests {
         for hw in [Fdat4x::Ready, Fdat4x::Measure2x] {
             assert!(!eligible_4x(hw, FDAT_4X_CAPPED_2X));
         }
+    }
+
+    #[test]
+    fn pipeline_data_rejects_corruption_and_truncation() {
+        let dir = temp_dir("pipelines");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.bin");
+        assert_eq!(read_pipeline_data(&path), None);
+        save_pipeline_data(&path, vec![1, 2, 3], &[]);
+        assert_eq!(read_pipeline_data(&path), Some(vec![1, 2, 3]));
+        let mut stored = fs::read(&path).unwrap();
+        stored[0] ^= 1;
+        fs::write(&path, &stored).unwrap();
+        assert_eq!(read_pipeline_data(&path), None);
+        fs::write(&path, &stored[..3]).unwrap();
+        assert_eq!(read_pipeline_data(&path), None);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
