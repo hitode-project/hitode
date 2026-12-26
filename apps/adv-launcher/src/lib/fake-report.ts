@@ -1,9 +1,8 @@
-import type { Report, ReportBase, ReportSettings } from "./report";
+import { crashReceipt, type Report, type ReportBase, type ReportReceipt, type ReportSettings } from "./report.ts";
 import type { Game } from "./types";
 
 // Stand-ins used only in a plain browser (`pnpm dev`), where there is no
-// host: the report fields the host would identify, a submission (there is no
-// report service yet) and revealing a saved file.
+// host. The browser preview never posts simulated reports to the service.
 
 /** Deterministic 32-bit hash so every fake game gets stable fingerprints. */
 function hash(text: string, seed: number): number {
@@ -18,7 +17,7 @@ export function fakeReportBase(game: Game, phone: boolean): ReportBase {
   const graphics = { api: "vulkan" as const, name: "Example GPU", vendor: "0x1234", device: "0x5678", driver: "1", tier: "bindless" };
   const settings: ReportSettings = { upscaler: "off", scaling: "fit", fast_forward: "hold", touch_mode: "direct", font_files: 0, font_overrides: 0, font_smoothing: null, discs: 0 };
   return {
-    dedupe_key: "q3V9sJk2" + hash(game.id, 7).toString(36).padStart(7, "0"),
+    dedupe_key: [8, 9].map((seed) => hash(game.id, seed).toString(16).padStart(8, "0")).join(""),
     app: { version: "0.4.2", build: "a1b2c3d", channel: "preview" },
     platform: phone
       ? { os: "android", os_major: "15", model: "Example1,1", graphics, settings }
@@ -27,14 +26,14 @@ export function fakeReportBase(game: Game, phone: boolean): ReportBase {
   };
 }
 
-let attempts = 0;
+export const previewReceipts: ReportReceipt[] = [];
 
-/** Pretends to submit; the first attempt of the session fails so the retry flow is reachable. */
-export function fakeSubmit(report: Report): Promise<"sent" | "error"> {
-  void report;
-  attempts += 1;
-  const ok = attempts > 1;
-  return new Promise((resolve) => setTimeout(() => resolve(ok ? "sent" : "error"), 1400));
+export function fakeSubmit(gameId: string, report: Report, crashEnded?: number): void {
+  if (crashEnded !== undefined && crashReceipt(previewReceipts, gameId, crashEnded)) return;
+  previewReceipts.unshift({
+    ...(crashEnded !== undefined ? { crashEnded } : {}),
+    id: crypto.randomUUID(), gameId, created: Date.now(), issue: report.issues[0] ?? null, pending: false,
+  });
 }
 
 /** The path save_report would answer with. */

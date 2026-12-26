@@ -54,6 +54,7 @@
   import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
+  import Reports from "./pages/Reports.svelte";
   import Settings from "./pages/Settings.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
@@ -278,6 +279,8 @@
         {#key route.gameId}<Advanced gameId={route.gameId} />{/key}
       {:else if route.name === "diagnostics"}
         <Diagnostics />
+      {:else if route.name === "reports"}
+        <Reports />
       {:else if route.name === "covers"}
         <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
       {:else if route.name === "appearance"}
@@ -309,7 +312,11 @@
       {:else if route.name === "failure"}
         <Failure gameId={route.gameId} />
       {:else if route.name === "report"}
-        {#if phonePage}<PhoneReport gameId={route.gameId} />{:else}<Report gameId={route.gameId} />{/if}
+        {#if phonePage}
+          <PhoneReport gameId={route.gameId} crash={route.crash} />
+        {:else}
+          <Report gameId={route.gameId} crash={route.crash} />
+        {/if}
       {/if}
     </div>
   </div>

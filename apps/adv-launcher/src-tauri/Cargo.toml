@@ -27,7 +27,7 @@ adv-display = { path = "../../../crates/adv-display" }
 adv-gpu = { path = "../../../crates/adv-gpu" }
 adv-report = { path = "../../../crates/adv-report" }
 getrandom = "0.3"
-reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "json", "rustls", "socks"] }
 base64 = "0.23"
 image-webp = "0.2.5"
 jpeg-decoder = { version = "0.3.2", default-features = false }

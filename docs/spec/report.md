@@ -2,7 +2,7 @@
 
 ID prefix: REPORT
 
-This spec covers the compatibility report, schema `hitode.report/3`, that the launcher saves or opens in an issue. `adv-report` defines the format, and the launcher assembles it in `apps/adv-launcher/src/lib/report.ts` and `src-tauri/src/report.rs`. Diagnostic detail stays in the local `--report` output, which this spec does not cover.
+This spec covers the compatibility report, schema `hitode.report/3`, that the launcher saves, sends anonymously or opens in an issue. `adv-report` defines the format, and the launcher assembles it in `apps/adv-launcher/src/lib/report.ts` and `src-tauri/src/report.rs`. Diagnostic detail stays in the local `--report` output, which this spec does not cover.
 
 > Warning: a report leaves the user's machine. Every rule here keeps private data out of it.
 
@@ -30,7 +30,7 @@ This spec covers the compatibility report, schema `hitode.report/3`, that the la
 **Rule**: Game identity MUST include executable SHA-256, file size, code page, PE timestamp, image size, and present static PE traits. The title block MUST appear only when the player keeps its row. Game filenames and all paths MUST NOT appear.
 **Verification**: Test
 
-Static PE traits hold file version, architecture, subsystem, section count, overlay size, and allowlisted standard system DLL imports. The title block holds the library match’s VNDB ID and name, plus the player’s edition. VNDB IDs match `v` followed by digits; names contain 1–160 characters without control characters. Only edition is editable in that row.
+Static PE traits hold file version, architecture, subsystem, section count, overlay size, and allowlisted standard system DLL imports. The title block holds the library match’s VNDB ID and name, plus the player’s edition. VNDB IDs match `v` followed by digits; names contain 1–160 characters without control characters. Only the edition is editable in the title block.
 
 ### REPORT-ID-2 Deduplication key
 
@@ -124,6 +124,7 @@ Choices are `off|anime4k|cunny|artcnn|k7` for upscaling, `fit|integer|stretch|cu
 **Verification**: Test
 
 Symptoms are `no_start`, `freeze`, `crash`, `stutter`, `graphics`, `sound_video`, `input`, `save`, `heat`, and `other`.
+For `stutter` the player may select all six performance details together. The launcher preview and the Worker accept the same selection.
 
 ## Saving
 
@@ -133,6 +134,10 @@ Symptoms are `no_start`, `freeze`, `crash`, `stutter`, `graphics`, `sound_video`
 **Verification**: Test
 
 The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
+
+The failure screen and report history can both open the saved crash in the anonymous report form. The draft uses the captured executable identity, platform, settings and run evidence even if the game is offline or removed. Players can include a linked title, edit patch information and add a note without changing the archive. The local game ID and time of the crash stay on the device.
+
+Deleting a single local crash report takes effect immediately. Clearing the entire archive requires confirmation. Deleting one entry leaves other crashes, anonymous submissions and withdrawal credentials intact.
 
 ### REPORT-SAVE-1 Saved file
 
@@ -147,12 +152,48 @@ The launcher offers an editable issue draft and keeps the latest validated, titl
 
 The launcher opens an editable issue draft through GitHub's `title` and `body` URL parameters. Short drafts include pretty JSON in the body, and larger reports fall back to single-line minified JSON to stay within 8000 encoded characters. When even minified JSON exceeds the limit, the draft embeds a triage summary while the launcher saves the file and copies the JSON block. The manual issue form is `game-issue.yml`.
 
+Linked games get a short hint. With a verified VNDB ID, the form shows the edition field above the optional note while the player keeps the title row. Without a verified VNDB ID, the form suggests including the game title and patch details in the note. Unlinked games also show examples. Archived crash reports omit the title, so their quick actions suggest adding these details on the issue page.
+
+The GitHub issue action below the note explains that submitted issues are public. It suggests attaching a saved report or a redacted log for detailed feedback.
+
 On Android and iOS, the launcher MUST open the issue URL in a browser rather than handing it to the GitHub app.
+
+### REPORT-SAVE-5 Private email
+
+**Rule**: The launcher MUST offer an editable email draft from the report form and from each saved crash, including crashes already submitted anonymously. The draft MUST use only included fields. Opening a draft or exporting an attachment MUST leave anonymous submissions and withdrawal credentials untouched.
+**Verification**: Test
+
+The user can copy the recipient, subject and body separately. The body includes selected performance details even when the player sends no attachment. The launcher opens a mail app only for the project mailbox and encodes subject and body separately. Long drafts remain available for manual copying. Attaching a report uses REPORT-SAVE-1 and optionally REPORT-SAVE-3. Email reveals the sender address to the maintainer and cannot be withdrawn from report history.
 
 ### REPORT-SAVE-3 Mobile sharing
 
 **Rule**: The launcher MUST let the user open the system share sheet for a saved report. Only a validated report file in the directory specified by REPORT-SAVE-1 MUST be passed to the sheet.
 **Applies to**: Android, iOS
 **Verification**: Review — the platform share sheet requires the mobile app.
+
+## Anonymous delivery
+
+### REPORT-SEND-1 Explicit submission
+
+**Rule**: Uploading the selected report MUST require an explicit player request. The service MUST accept only validated reports up to 256 KiB. Retrying identical content with the same credential MUST create at most one private object.
+**Verification**: Test
+
+The launcher validates the report and checks the service schema with a credential-free HEAD request before sending it to `https://reports.hitode.moe/v1/reports`. Crash capture, saving, sharing and issue drafts never trigger upload. The browser preview simulates delivery locally. The Worker validates with the same Rust report types compiled to WebAssembly. There is no public read or listing endpoint.
+
+The local game ID and crash time identify one archived crash across edits. A confirmed receipt marks that crash as sent and blocks another upload until withdrawal succeeds. An unconfirmed receipt allows an identical retry. A later crash of the same game can be submitted independently, even if the report bytes match.
+
+### REPORT-SEND-2 Withdrawal
+
+**Rule**: The launcher MUST persist a per-report withdrawal credential before upload and retain it on uncertain delivery. The service MUST require that credential to withdraw the matching report. The launcher MUST remove the receipt only after confirmed withdrawal or definitive rejection of the first upload.
+**Verification**: Test
+
+The receipt holds a local game identifier, timestamp, symptom, content digest, status and random credential. Only the native launcher reads the credential. The Worker derives the object identifier from the bearer credential, independently of the installation secret and deduplication key. Withdrawal replaces the report and its metadata with an empty marker to reject late retries. The bucket lifecycle expires both after 90 days. Report history groups anonymous submissions, including unconfirmed requests, separately from local crash reports. Clearing local crash reports MUST NOT remove withdrawal credentials. Clearing app data loses the ability to withdraw. Withdrawal does not affect files or public issues shared separately.
+
+### REPORT-SEND-3 Daily digest
+
+**Rule**: The scheduled Worker MUST summarize the preceding UTC+8 calendar day and skip empty days. It MUST exclude withdrawn reports and player text. Concurrent triggers MUST share one delivery claim per day.
+**Verification**: Test
+
+The daily summary contains counts by platform and symptom. Each upload includes these fixed categories as private object metadata. Withdrawal clears the metadata. The digest uses a conditional write to reserve the date and releases that reservation on delivery failure.
 
 Withdrawn: none

@@ -4,6 +4,7 @@ import { coverInFlight, findCover, landLater, markCover, pressThrough, resumeFli
 import { claimMotion, device } from "./device.svelte";
 import { reducedMotion } from "./reflow";
 import type { LibraryFilter } from "./types";
+import type { CrashEntry } from "./failures.svelte";
 
 /** Which screen edge triggered a mobile swipe-back gesture, when known. */
 export type BackEdge = "left" | "right";
@@ -20,6 +21,7 @@ export type Route =
   | { name: "about" }
   | { name: "advanced" }
   | { name: "diagnostics" }
+  | { name: "reports" }
   | { name: "appearance" }
   | { name: "covers" }
   | { name: "gamepad" }
@@ -36,13 +38,13 @@ export type Route =
   | { name: "game-settings"; gameId: string }
   | { name: "game-advanced"; gameId: string }
   | { name: "failure"; gameId: string }
-  | { name: "report"; gameId: string }
+  | { name: "report"; gameId: string; crash?: CrashEntry }
   | { name: "launch"; gameId: string }
   | { name: "game"; gameId: string };
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "network", "settings", "about", "advanced", "diagnostics", "appearance", "covers", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PLAIN = ["stats", "import", "scan", "network", "settings", "about", "advanced", "diagnostics", "reports", "appearance", "covers", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
 const PER_GAME = ["game-settings", "game-advanced", "game-saves", "game-run", "game-files", "failure", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
@@ -55,6 +57,8 @@ export function parseHash(hash: string): Route {
 }
 
 export function routeHash(route: Route): string {
+  // A snapshot stays in memory. Reloading must not silently switch to a live report.
+  if (route.name === "report" && route.crash) return "#/reports";
   if (route.name === "library") return route.filter === "all" ? "" : `#/library/${route.filter}`;
   return "gameId" in route ? `#/${route.name}/${encodeURIComponent(route.gameId)}` : `#/${route.name}`;
 }

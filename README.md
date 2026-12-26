@@ -69,6 +69,12 @@ Not supported: 64-bit programs; programs that use Direct3D 12, Vulkan or OpenGL;
 
 To find out whether your game runs, import it and try. If it will not start, freezes, crashes, stutters or drains the battery, [tell us](https://github.com/hitode-project/hitode/issues/new?template=game-issue.yml) which game and what happened, ideally with the anonymous report the launcher creates. Issues with the same cause are grouped together, and the fix goes into the shared behavior, so one fix helps every similar game. Known problems are in the [issue list](https://github.com/hitode-project/hitode/issues?q=label%3Acompatibility); share the games that play well in [Discussions](https://github.com/hitode-project/hitode/discussions).
 
+You can also review the raw data in **Report a problem** and choose **Send anonymously**. Reports go to private storage at `reports.hitode.moe` and expire after 90 days. Leave personal information out of the notes.
+
+For a private reply, choose **Email feedback** in the report form or a saved crash. Review the draft and attach the exported report in your mail app. The maintainer sees your sender address. Withdrawing an anonymous submission does not recall a separate email.
+
+Open **Settings → Feedback and privacy → Report history** on the same device to withdraw a submission or review a local crash before sending it. Clearing local crash reports leaves submissions intact. Clearing app data removes the withdrawal credentials. Withdrawal leaves any GitHub issues you posted separately intact.
+
 ## Platforms
 
 | Platform | Status | Notes |

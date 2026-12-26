@@ -7,9 +7,11 @@
   import { runs } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { ReceiptHistory } from "../lib/receipts.svelte";
   import { failureLabel } from "../lib/report-form.svelte";
 
   let { gameId }: { gameId: string } = $props();
+  const history = new ReceiptHistory();
   const game = $derived(library.get(gameId));
   const entry = $derived(failures.entries.find((item) => item.id === gameId));
   const summary = $derived(runs.summaryOf(gameId) ?? entry?.report);
@@ -33,7 +35,7 @@
         <button class="quiet" onclick={() => nav.go({ name: "report", gameId })}>{t("报告问题…")}</button>
       {:else}
         <p>{t(failures.stored ? "诊断报告已保存在本机" : "报告仅在本次打开期间可用，请立即导出")}</p>
-        <FailureReport report={entry.report} />
+        <FailureReport {entry} {game} {history} />
       {/if}
     </section>
   </main>

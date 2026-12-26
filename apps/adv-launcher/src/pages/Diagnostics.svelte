@@ -1,17 +1,14 @@
 <script lang="ts">
-  import FailureReport from "../components/FailureReport.svelte";
+  import Icon from "../components/Icon.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import Subpage from "../components/Subpage.svelte";
   import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
-  import { clearFailures, failures } from "../lib/failures.svelte";
   import { t } from "../lib/i18n.svelte";
-  import { library } from "../lib/library.svelte";
+  import { nav } from "../lib/nav.svelte";
   import { debugging } from "../lib/prefs.svelte";
-  import { failureLabel } from "../lib/report-form.svelte";
 
   const touch = $derived(device.phone || device.touch);
-  let confirming = $state(false);
 </script>
 
 <Subpage title={t("调试与诊断")} grouped>
@@ -32,39 +29,18 @@
     <p class="scope">{t("调试选项从下次启动游戏生效，退出启动器后自动关闭。")}</p>
   </section>
   <section class="sec">
-    <div class="row">
-      <h2>{t("最近的崩溃报告")}</h2>
-      {#if failures.entries.length}
-        {#if confirming}
-          <button class="quiet" onclick={() => confirming = false}>{t("取消")}</button>
-          <button class="quiet" onclick={() => { clearFailures(); confirming = false; }}>{t("确认清空")}</button>
-        {:else}
-          <button class="quiet" onclick={() => confirming = true}>{t("清空记录")}</button>
-        {/if}
-      {/if}
-    </div>
-    {#each failures.entries as entry, i (entry)}
-      <details open={i === 0}>
-        <summary>
-          {library.get(entry.id)?.title ?? t("找不到这个游戏")}
-          <p>{new Date(entry.ended).toLocaleString()}</p>
-          <p>{failureLabel(entry.report)}</p>
-        </summary>
-        <FailureReport report={entry.report} />
-      </details>
-    {:else}
-      <p>{t("暂无崩溃报告")}</p>
-    {/each}
+    <h2>{t("报告记录")}</h2>
+    <button class="row reports" onclick={() => nav.go({ name: "reports" })}>
+      {t("查看崩溃报告与匿名报告")} <Icon name="chevron-right" />
+    </button>
   </section>
 </Subpage>
 
 <style>
   h2 { margin: 0; font-size: 16px; }
   .row { display: flex; align-items: center; justify-content: space-between; min-height: 46px; gap: 6px; flex-wrap: wrap; font-size: 15px; }
-  .row h2 { margin-right: auto; }
+  .reports { width: 100%; background: none; color: var(--fg); padding: 0; border: none; cursor: pointer; }
+  .reports:hover { color: var(--accent); }
   p { margin: 4px 0 0; color: var(--fg2); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }
   .scope { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; }
-  details { padding-bottom: 12px; }
-  summary { cursor: pointer; padding: 12px 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 500; }
-  summary p { font-weight: 400; }
 </style>
