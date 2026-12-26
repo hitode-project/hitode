@@ -41,6 +41,7 @@
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
   import Network from "./pages/Network.svelte";
+  import Recovery from "./pages/Recovery.svelte";
   import Report from "./pages/Report.svelte";
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
@@ -82,12 +83,12 @@
 
   const route = $derived(nav.route);
   /** Screens drawn without the library sidebar. */
-  const fullscreen = $derived(route.name === "launch" || route.name === "report");
+  const fullscreen = $derived(route.name === "launch" || route.name === "recovery" || route.name === "report");
   /**
    * Flows that keep the phone screens on touch at any width, so resizing the
    * window mid-flow restyles them instead of starting them over.
    */
-  const flow = $derived(route.name === "launch" || route.name === "report" || route.name === "scan" || route.name === "import");
+  const flow = $derived(fullscreen || route.name === "scan" || route.name === "import");
   const phonePage = $derived(device.phone || (device.touch && flow));
   const gallery = $derived(route.name === "library" && appearance.gallery);
   const sidebar = $derived(!device.phone && !fullscreen && !gallery);
@@ -314,6 +315,8 @@
         {#if phonePage}<PhoneGameSettings gameId={route.gameId} />{:else}<GameSettings gameId={route.gameId} />{/if}
       {:else if route.name === "launch"}
         {#if phonePage}<PhoneLaunch gameId={route.gameId} skipSync={route.skipSync ?? false} />{:else}<Launch gameId={route.gameId} skipSync={route.skipSync ?? false} />{/if}
+      {:else if route.name === "recovery"}
+        <Recovery gameId={route.gameId} problem={route.problem} />
       {:else if route.name === "report"}
         {#if phonePage}
           <PhoneReport gameId={route.gameId} crash={route.crash} problem={route.problem} />

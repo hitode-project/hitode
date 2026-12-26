@@ -40,6 +40,7 @@ export type Route =
   | { name: "game-run"; gameId: string }
   | { name: "game-settings"; gameId: string }
   | { name: "game-advanced"; gameId: string }
+  | { name: "recovery"; gameId: string; problem: LaunchProblem }
   | { name: "report"; gameId: string; crash?: CrashEntry; problem?: LaunchProblem }
   | { name: "launch"; gameId: string; skipSync?: boolean }
   | { name: "game"; gameId: string };
@@ -61,7 +62,7 @@ export function parseHash(hash: string): Route {
 export function routeHash(route: Route): string {
   // A snapshot stays in memory. Reloading must not silently switch to a live report.
   if (route.name === "report" && (route.crash || route.problem?.archive)) return "#/reports";
-  if (route.name === "report" && route.problem) return "";
+  if (route.name === "recovery" || (route.name === "report" && route.problem)) return "";
   if (route.name === "library") return route.filter === "all" ? "" : `#/library/${route.filter}`;
   return "gameId" in route ? `#/${route.name}/${encodeURIComponent(route.gameId)}` : `#/${route.name}`;
 }

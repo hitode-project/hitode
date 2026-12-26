@@ -132,12 +132,12 @@ For `stutter` the player may select all six performance details together. The la
 
 ### REPORT-SAVE-4 Game failures
 
-**Rule**: Failed starts and abnormal game exits MUST open the editable report form while the player is on the launch or game screen. Normal exits, cancellation and ordinary user stops MUST NOT prompt for feedback. Only main executable crashes and automatic Wine debugger requests qualify for a local crash archive, including before the first frame.
+**Rule**: Only a confirmed game crash may automatically open the report form while the player is on the launch or game screen. Normal exits, cancellation and ordinary user stops MUST NOT prompt for feedback. Only main executable crashes and automatic Wine debugger requests qualify for a local crash archive, including before the first frame.
 **Verification**: Test
 
 The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
-The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Zero-frame exits, nonzero status codes, runtime failures and host errors can open drafts without qualifying for the archive. Only the player selects a freeze. A force close, a static scene or a snapshot timeout alone MUST NOT prompt for feedback or select a freeze. Static scenes can wait indefinitely for input. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
+The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Without a confirmed crash, failed starts and abnormal exits MUST show recovery actions first. This includes zero-frame exits, nonzero status codes, missing components, and blocking file or save errors. The launcher prepares a draft only when the player chooses to report the problem. Only the player selects a freeze. A force close, a static scene or a snapshot timeout alone MUST NOT prompt for feedback or select a freeze. Static scenes can wait indefinitely for input. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
 
 Rejected launches use current settings without borrowing another run or its draft notes. Local error messages and repair details stay outside the report. If the executable cannot be identified, the form keeps its repair actions and offers a blank public issue template.
 

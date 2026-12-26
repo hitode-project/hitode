@@ -97,7 +97,7 @@
         </header>
 
         <div class="body scroll" class:busy={sending}>
-          {#if problem}<ReportRecovery {gameId} {problem} {form} />{/if}
+          {#if problem}<ReportRecovery {gameId} {problem} {form} bind:recovering={form.recovering} />{/if}
           {#if ctx}
             <ReportSymptoms {form} detected={!!problem || !!crash} />
             <ReportDetails {form} />

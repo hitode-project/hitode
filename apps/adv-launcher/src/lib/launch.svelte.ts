@@ -3,7 +3,7 @@ import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
-import { exitProblem, exitStatus, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
+import { exitProblem, exitStatus, problemRoute, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
 import { failureLabel } from "./report-form.svelte";
 import { device } from "./device.svelte";
 import { playback } from "./playback";
@@ -251,7 +251,7 @@ class Runs {
         const component = "error" in event ? missingRuntimeComponent(event.error) : null;
         if (component) problem.recovery = component;
         else if (!archive && issue.situation === "no_start") problem.recovery = "registry";
-        nav.replace({ name: "report", gameId: id, problem });
+        nav.replace(problemRoute(id, problem));
         return;
       }
     }
@@ -369,12 +369,12 @@ export class LaunchFlow {
     const discs = loadGameSetup(id, game?.codepage ?? 932).discs;
     const discBlocked = discs.some((disc) => androidStorage.blocked(disc, null));
     if ((game && androidStorage.blocked(game.path, game.offline)) || discBlocked) {
-      this.#report(t("需要文件访问权限"), "permission");
+      this.#blocked(t("需要文件访问权限"), "permission");
       return;
     }
     if (game?.offline) {
-      if (game.offline === "disk") this.#report(t("所在磁盘未连接"), "access");
-      else this.#report(t("找不到文件夹"), "missing");
+      if (game.offline === "disk") this.#blocked(t("所在磁盘未连接"), "access");
+      else this.#blocked(t("找不到文件夹"), "missing");
       return;
     }
     if (libraryOnly) {
@@ -396,7 +396,7 @@ export class LaunchFlow {
       const check = await checkLaunchSaves(id);
       if (!this.#alive || this.view !== "prepare") return;
       if (check.kind === "pendingTxBlocked") {
-        this.#report(t("上次存档切换未完成"), "save-tx");
+        this.#blocked(t("上次存档切换未完成"), "save-tx");
         return;
       }
     } catch {
@@ -460,7 +460,7 @@ export class LaunchFlow {
           const msg = String(err);
           cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
-            this.#report(t("云端存档同步失败"), "sync-error");
+            this.#blocked(t("云端存档同步失败"), "sync-error");
             return;
           }
           // Transient offline/timeout cloud error degrades cleanly to local launch.
@@ -485,17 +485,17 @@ export class LaunchFlow {
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#unsupported();
         else if (message === "save_tx_pending") {
-          this.#report(t("上次存档切换未完成"), "save-tx");
+          this.#blocked(t("上次存档切换未完成"), "save-tx");
         } else if (message === SAVES_CONFLICT) {
           void this.#chooseSaves(id);
         } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
-            this.#report(t("需要文件访问权限"), "permission");
+            this.#blocked(t("需要文件访问权限"), "permission");
           } else {
             const missing = message === "launch_missing_file";
-            this.#report(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
+            this.#blocked(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
           }
-        } else this.#report(launchError(message), missingRuntimeComponent(message) ?? "registry");
+        } else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
       },
     );
   }
@@ -505,7 +505,7 @@ export class LaunchFlow {
     const sides = await network.saveSides(id).catch(() => null);
     if (!this.#alive || this.view !== "prepare") return;
     if (!sides) {
-      this.#report(networkError(SAVES_CONFLICT), "save-conflict");
+      this.#blocked(networkError(SAVES_CONFLICT), "save-conflict");
       return;
     }
     this.#syncSource = "network";
@@ -525,8 +525,8 @@ export class LaunchFlow {
     };
   }
 
-  #report(reason: string, recovery: LaunchRecovery): void {
-    nav.replace({ name: "report", gameId: this.#gameId(), problem: startProblem(reason, recovery) });
+  #blocked(reason: string, recovery: LaunchRecovery): void {
+    nav.replace(problemRoute(this.#gameId(), startProblem(reason, recovery)));
   }
 
   #unsupported(): void {
@@ -575,7 +575,7 @@ export class LaunchFlow {
 
   async #choiceFailed(error: string): Promise<void> {
     if (error === "save_tx_pending") {
-      this.#report(t("上次存档切换未完成"), "save-tx");
+      this.#blocked(t("上次存档切换未完成"), "save-tx");
     } else if (error === SAVES_CONFLICT) {
       // Either side has saved again since it was shown.
       const sides = await network.saveSides(this.#gameId()).catch(() => null);

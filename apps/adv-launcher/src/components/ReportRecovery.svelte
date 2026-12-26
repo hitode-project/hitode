@@ -12,9 +12,14 @@
   import { recoverPendingTransaction } from "../lib/saves.svelte";
   import Icon from "./Icon.svelte";
 
-  let { gameId, problem, form }: { gameId: string; problem: LaunchProblem; form: ReportForm } = $props();
+  let { gameId, problem, form, recovering = $bindable(false) }: {
+    gameId: string;
+    problem: LaunchProblem;
+    form?: ReportForm;
+    recovering?: boolean;
+  } = $props();
   const recovery = $derived(problem.recovery);
-  const busy = $derived(form.sending || form.recovering);
+  const busy = $derived(form?.sending || recovering);
   let registryFile = $state("");
   let error = $state("");
   let active = true;
@@ -38,14 +43,14 @@
   async function repair(action: () => Promise<unknown>) {
     if (busy) return;
     error = "";
-    form.recovering = true;
+    recovering = true;
     try {
       const result = await action();
       if (active && result !== false) retry();
     } catch (e) {
       error = String(e);
     } finally {
-      form.recovering = false;
+      recovering = false;
     }
   }
 
@@ -63,10 +68,10 @@
   }
 </script>
 
-<section class="recovery" aria-label={t("报告问题")}>
+<div class="recovery" class:embedded={!!form}>
   <div class="reason"><Icon name="warning" size={17} /><strong>{problem.reason}</strong></div>
   {#if typeof recovery === "object"}
-    <small>{t(form.recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
+    <small>{t(recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
   {:else if recovery === "sync-error"}
     <small>{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</small>
   {:else if recovery === "save-tx"}
@@ -74,11 +79,11 @@
   {:else if registryFile}
     <small>{t("目录中发现 {0}，首次运行前可能需要先执行。", registryFile)}</small>
   {/if}
-  {#if form.loadError}
+  {#if form?.loadError}
     <small role="alert">{t("读不到游戏程序，暂时无法生成报告。")}</small>
-  {:else if !form.context}
+  {:else if form && !form.context}
     <small role="status">{t("正在整理诊断信息…")}</small>
-  {:else if form.crashEnded}
+  {:else if form?.crashEnded}
     <small>{t(failures.stored ? "诊断报告已保存在本机" : "报告仅在本次打开期间可用，请立即导出")}</small>
   {/if}
   {#if error}<small role="alert">{error}</small>{/if}
@@ -107,23 +112,26 @@
     {#if problem.situation === "no_start"}
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "game-settings", gameId })}>{t("此游戏的设置…")}</button>
     {/if}
-    {#if form.loadError}
+    {#if form?.loadError}
       <button class="quiet" disabled={busy} onclick={() => openIssueTemplate().catch(() => { error = t("没能打开问题页，请再试一次"); })}>
         GitHub Issue · {t("公开")}
       </button>
     {/if}
-    <button class="quiet" disabled={form.sending} onclick={() => nav.home()}>{t("返回游戏库")}</button>
+    <button class="quiet" disabled={form?.sending} onclick={() => nav.home()}>{t("返回游戏库")}</button>
+    {#if !form}
+      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "report", gameId, problem })}>{t("报告问题…")}</button>
+    {/if}
   </div>
-</section>
+</div>
 
 <style>
   .recovery {
     display: grid;
     gap: var(--label-gap);
-    padding-bottom: var(--form-gap);
-    border-bottom: 1px solid var(--line);
     overflow-wrap: anywhere;
   }
+  .embedded { padding-bottom: var(--form-gap); border-bottom: 1px solid var(--line); }
+  .recovery:not(.embedded) { gap: var(--form-gap); }
   .reason { display: flex; align-items: flex-start; gap: var(--label-gap); color: var(--fg); font-size: var(--text-lead); }
   .reason :global(svg) { flex: none; color: var(--accent); }
   small { font-size: var(--text-caption); color: var(--fg2); line-height: 1.5; }

@@ -16,6 +16,14 @@ export interface LaunchProblem {
   archive?: Promise<CrashEntry | undefined>;
 }
 
+/** Only a confirmed runtime crash starts an archive capture. A symptom such
+ * as "crash" can also describe an ambiguous exit and cannot open the form. */
+export function problemRoute(gameId: string, problem: LaunchProblem) {
+  return problem.archive
+    ? { name: "report", gameId, problem } as const
+    : { name: "recovery", gameId, problem } as const;
+}
+
 /** Preflight failures have no run. Never take evidence from the last session. */
 export function startProblem(reason: string, recovery: LaunchRecovery): LaunchProblem {
   const save = recovery === "save-tx" || recovery === "sync-error" || recovery === "save-conflict";
