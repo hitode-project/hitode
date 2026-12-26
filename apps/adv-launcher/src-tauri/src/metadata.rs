@@ -1503,6 +1503,7 @@ pub async fn metadata_apply(
             None => None,
         };
         let state = app.state::<Mutex<Library>>();
+        let _artwork = crate::covers::PENDING_ARTWORK.read().unwrap();
         // The link is worth keeping when only its picture cannot be fetched.
         let guard = if let Some(novel) = &mut novel {
             vndb::cache_cover(novel, &dir, quality, || state.lock().unwrap()).ok()
@@ -1560,6 +1561,7 @@ pub async fn metadata_enrich(
         } else {
             None
         };
+        let _artwork = crate::covers::PENDING_ARTWORK.read().unwrap();
         // A cover the game already shows stays.
         let guard = if game.has_cover() {
             None
@@ -1663,6 +1665,7 @@ pub async fn metadata_fill(
                 let Some(work) = found.get_mut(vn) else {
                     continue;
                 };
+                let _artwork = crate::covers::PENDING_ARTWORK.read().unwrap();
                 if *needs_banner {
                     store_banner(work, &dir, quality);
                 }

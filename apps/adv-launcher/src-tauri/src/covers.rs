@@ -3,15 +3,19 @@
 //! Covers are stored as raw binary image files under `<app_data_dir>/covers/`
 //! and served to the webview through the custom `cover` URI scheme, avoiding
 //! Base64 inflation and repeated full-image rewrites in `library.json`.
+use crate::cover_upscale::{Threshold, needs_upscale};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 
+// Some metadata jobs release the library lock between saving an image and
+// linking it. Orphan cleanup must not run in that interval.
+pub(crate) static PENDING_ARTWORK: std::sync::RwLock<()> = std::sync::RwLock::new(());
 pub(crate) const DIR: &str = "covers";
 pub(crate) const UPSCALED_DIR: &str = "upscaled";
 pub(crate) const UPSCALED_FILTERS: &[&str] = &[
@@ -309,71 +313,251 @@ pub(crate) fn remove_if_unused(app_data_dir: &Path, value: &str, referenced: &Ha
     }
 }
 
-/// Removes unreferenced cover files and leftover temp files without following symlinks.
-pub(crate) fn prune_orphans(app_data_dir: &Path, referenced: &HashSet<String>) -> io::Result<()> {
-    orphan_bytes(app_data_dir, referenced, true).map(|_| ())
+#[derive(serde::Deserialize)]
+struct Plan {
+    filter: String,
+    threshold: Threshold,
+}
+
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct Policy {
+    default: Option<Plan>,
+    overrides: HashMap<String, Option<Plan>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Action {
+    Measure,
+    Smart,
+    All,
+    Filter(String),
+    Game { id: String, remove: bool },
+}
+
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Storage {
+    original_bytes: u64,
+    unused_bytes: u64,
+    pub(crate) model_bytes: u64,
+    filters: std::collections::BTreeMap<&'static str, u64>,
+    reclaimable: u64,
+    freed: u64,
+    removed: Vec<String>,
+}
+
+fn visit_files(
+    dir: &Path,
+    mut visit: impl FnMut(&str, fs::DirEntry) -> io::Result<()>,
+) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file()
+            && let Some(name) = entry.file_name().to_str()
+        {
+            visit(name, entry)?;
+        }
+    }
+    Ok(())
+}
+
+/// Check every owner of a shared image, including archived play records.
+/// A missing or unreadable header cannot prove that a cached image is redundant.
+fn needed(dir: &Path, owners: &[(&str, &str)], filter: &str, policy: &Policy) -> bool {
+    owners.iter().any(|(id, name)| {
+        let plan = policy.overrides.get(*id).unwrap_or(&policy.default);
+        let Some(plan) = plan else { return false };
+        if plan.filter != filter {
+            return false;
+        }
+        let path = directory(dir).join(name);
+        !fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+            || dimensions(dir, name).is_none_or(|[w, h]| needs_upscale(w, h, plan.threshold))
+    })
+}
+
+pub(crate) fn storage<'a>(
+    dir: &Path,
+    references: impl Iterator<Item = (&'a str, String)>,
+    policy: &Policy,
+    action: Action,
+) -> io::Result<Storage> {
+    if let Action::Filter(filter) = &action
+        && !is_upscale_filter(filter)
+    {
+        return Err(io::Error::other("Unknown cover filter"));
+    }
+    let refs: Vec<_> = references.collect();
+    let names: HashSet<_> = refs.iter().map(|(_, name)| name.as_str()).collect();
+    let mut owners: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+    for (id, name) in &refs {
+        if let Some(stem) = stem_of(name) {
+            owners.entry(stem).or_default().push((id, name));
+        }
+    }
+    if let Action::Game { id, remove } = &action {
+        // The editor only needs a handful of paths, even in a large library.
+        let stems = owners
+            .into_iter()
+            .filter_map(|(stem, refs)| refs.iter().all(|(owner, _)| *owner == id).then_some(stem));
+        return game_storage(dir, stems, *remove);
+    }
+    scan(dir, &names, &owners, Some(policy), action)
+}
+
+fn game_storage<'a>(
+    dir: &Path,
+    stems: impl Iterator<Item = &'a str>,
+    remove: bool,
+) -> io::Result<Storage> {
+    let mut summary = Storage::default();
+    let root = directory(dir);
+    let upscaled = root.join(UPSCALED_DIR);
+    if !fs::symlink_metadata(root).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(&upscaled).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(summary);
+    }
+    for stem in stems {
+        for &filter in UPSCALED_FILTERS {
+            let folder = upscaled.join(filter);
+            if !fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()) {
+                continue;
+            }
+            let path = folder.join(format!("{stem}.jpg"));
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => meta,
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            summary.cache(&path, filter, stem, meta.len(), remove, false)?;
+        }
+    }
+    Ok(summary)
+}
+
+impl Storage {
+    fn cache(
+        &mut self,
+        path: &Path,
+        filter: &'static str,
+        stem: &str,
+        bytes: u64,
+        remove: bool,
+        unused: bool,
+    ) -> io::Result<()> {
+        if remove {
+            fs::remove_file(path)?;
+            self.freed += bytes;
+            if !stem.is_empty() {
+                self.removed.push(format!("{filter}/{stem}"));
+            }
+        } else {
+            *self.filters.entry(filter).or_default() += bytes;
+            if unused {
+                self.reclaimable += bytes;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn scan(
+    dir: &Path,
+    names: &HashSet<&str>,
+    owners: &HashMap<&str, Vec<(&str, &str)>>,
+    policy: Option<&Policy>,
+    action: Action,
+) -> io::Result<Storage> {
+    let root = directory(dir);
+    let mut summary = Storage::default();
+    visit_files(&root, |name, entry| {
+        if names.contains(name) {
+            summary.original_bytes += entry.metadata()?.len();
+        } else if valid_name(name) || name.ends_with(".tmp") {
+            let bytes = entry.metadata()?.len();
+            if matches!(action, Action::Smart) {
+                fs::remove_file(entry.path())?;
+                summary.freed += bytes;
+            } else {
+                summary.unused_bytes += bytes;
+                summary.reclaimable += bytes;
+            }
+        }
+        Ok(())
+    })?;
+    let upscaled = root.join(UPSCALED_DIR);
+    if !fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir())
+        || !fs::symlink_metadata(&upscaled).is_ok_and(|m| m.is_dir())
+    {
+        return Ok(summary);
+    }
+    for &filter in UPSCALED_FILTERS {
+        let folder = upscaled.join(filter);
+        visit_files(&folder, |name, entry| {
+            let temp = name.ends_with(".tmp");
+            let stem = match stem_of(name) {
+                Some(stem) => stem,
+                None if temp => "",
+                None => return Ok(()),
+            };
+            let refs = owners.get(stem);
+            let unused =
+                refs.is_none_or(|refs| policy.is_some_and(|p| !needed(dir, refs, filter, p)));
+            let remove = match &action {
+                Action::Measure => false,
+                Action::Smart => unused,
+                Action::All => true,
+                Action::Filter(selected) => filter == selected,
+                Action::Game { .. } => unreachable!(),
+            };
+            summary.cache(
+                &entry.path(),
+                filter,
+                stem,
+                entry.metadata()?.len(),
+                remove,
+                unused,
+            )
+        })?;
+    }
+    Ok(summary)
+}
+
+/// Startup has no webview policy. Keep all variants of referenced originals.
+pub(crate) fn prune_orphans(dir: &Path, referenced: &HashSet<String>) -> io::Result<()> {
+    orphan_bytes(dir, referenced, true).map(|_| ())
 }
 
 pub(crate) fn orphan_bytes(
-    app_data_dir: &Path,
+    dir: &Path,
     referenced: &HashSet<String>,
     remove: bool,
 ) -> io::Result<u64> {
-    let mut total = 0u64;
-    let dir = directory(app_data_dir);
-    match fs::symlink_metadata(&dir) {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(0),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(0),
-        Err(error) => return Err(error),
-    }
-    for entry in fs::read_dir(&dir)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        if kind.is_symlink() || !kind.is_file() {
-            continue;
-        }
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue;
-        };
-        if !referenced.contains(name) && (valid_name(name) || name.ends_with(".tmp")) {
-            total = total.saturating_add(entry.metadata()?.len());
-            if remove {
-                fs::remove_file(entry.path())?;
-            }
-        }
-    }
-    let referenced_stems: HashSet<&str> = referenced.iter().filter_map(|r| stem_of(r)).collect();
-    let upscaled_root = dir.join(UPSCALED_DIR);
-    if fs::symlink_metadata(&upscaled_root).is_ok_and(|meta| meta.is_dir()) {
-        for &filter in UPSCALED_FILTERS {
-            let filter_dir = upscaled_root.join(filter);
-            if !fs::symlink_metadata(&filter_dir).is_ok_and(|meta| meta.is_dir()) {
-                continue;
-            }
-            for entry in fs::read_dir(&filter_dir)? {
-                let entry = entry?;
-                let kind = entry.file_type()?;
-                if kind.is_symlink() || !kind.is_file() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                let orphaned = name.ends_with(".tmp")
-                    || stem_of(name).is_some_and(|stem| !referenced_stems.contains(stem));
-                if orphaned {
-                    total = total.saturating_add(entry.metadata()?.len());
-                    if remove {
-                        fs::remove_file(entry.path())?;
-                    }
-                }
-            }
-        }
-    }
-    Ok(total)
+    let names = referenced.iter().map(String::as_str).collect();
+    let owners = referenced
+        .iter()
+        .filter_map(|r| Some((stem_of(r)?, Vec::new())))
+        .collect();
+    let action = if remove {
+        Action::Smart
+    } else {
+        Action::Measure
+    };
+    let summary = scan(dir, &names, &owners, None, action)?;
+    Ok(if remove {
+        summary.freed
+    } else {
+        summary.reclaimable
+    })
 }
 
 #[cfg(test)]
@@ -435,6 +619,106 @@ mod tests {
             assert!(read_for_protocol(&dir, "v99-0000000000000000.png").is_none());
         }
 
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-13
+    #[test]
+    fn smart_cover_cleanup_accounts_for_shared_overrides_thresholds_and_orphans() {
+        let dir = temp_dir("smart");
+        let root = directory(&dir);
+        let mut bytes = Vec::new();
+        jpeg_encoder::Encoder::new(&mut bytes, 85)
+            .encode(&vec![0; 720 * 720], 720, 720, jpeg_encoder::ColorType::Luma)
+            .unwrap();
+        let shared = store(&dir, "shared", "image/jpeg", &bytes).unwrap();
+        let large = store(&dir, "large", "image/jpeg", &bytes).unwrap();
+        let off = store(&dir, "off", "image/jpeg", &bytes).unwrap();
+        let owners = [
+            ("a", shared.clone()),
+            ("archived", shared.clone()),
+            ("b", large.clone()),
+            ("c", off.clone()),
+        ];
+        let policy: Policy = serde_json::from_value(serde_json::json!({
+            "default": {"filter":"cunny","threshold":"720p"},
+            "overrides": {"archived":{"filter":"cunny","threshold":"all"},"c": null}
+        }))
+        .unwrap();
+        let run = |action| storage(&dir, owners.iter().cloned(), &policy, action).unwrap();
+        for filter in ["anime4k", "cunny"] {
+            fs::create_dir_all(root.join(UPSCALED_DIR).join(filter)).unwrap();
+            for name in [&shared, &large, &off] {
+                fs::write(upscaled_path(&dir, filter, name).unwrap(), b"cache").unwrap();
+            }
+        }
+        fs::write(root.join("orphan.jpg"), b"old").unwrap();
+        fs::write(root.join("interrupted.tmp"), b"t").unwrap();
+        fs::write(root.join("upscaled/cunny/orphan.jpg"), b"cache").unwrap();
+        let before = run(Action::Measure);
+        assert_eq!(before.original_bytes, 3 * bytes.len() as u64);
+        assert_eq!(before.unused_bytes, 4);
+        assert_eq!(before.filters["cunny"], 20);
+        assert_eq!(before.reclaimable, 34);
+        let after = run(Action::Smart);
+        assert_eq!(after.freed, before.reclaimable);
+        assert_eq!(after.filters["cunny"], 5);
+        assert_eq!(after.removed.len(), 6);
+        assert!(upscaled_path(&dir, "cunny", &shared).unwrap().exists());
+        assert_eq!(run(Action::Smart).freed, 0);
+        assert_eq!(run(Action::Measure).original_bytes, before.original_bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-13
+    #[test]
+    fn cover_cleanup_scopes_only_remove_selected_derivatives() {
+        let dir = temp_dir("scopes");
+        let root = directory(&dir);
+        let owners = [
+            ("a", "shared.png"),
+            ("b", "shared.png"),
+            ("a", "banner.png"),
+            ("b", "other.png"),
+        ];
+        let policy = Policy::default();
+        let run = |action| {
+            storage(
+                &dir,
+                owners.iter().map(|&(id, name)| (id, name.to_owned())),
+                &policy,
+                action,
+            )
+            .unwrap()
+        };
+        fs::create_dir_all(&root).unwrap();
+        for (_, name) in owners {
+            fs::write(root.join(name), b"original").unwrap();
+            for filter in ["anime4k", "artcnn"] {
+                let path =
+                    upscaled_path(&dir, filter, &upscaled_cache_name(name).unwrap()).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"abc").unwrap();
+            }
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, root.join("upscaled/k7")).unwrap();
+        let game = |remove| Action::Game {
+            id: "a".into(),
+            remove,
+        };
+        assert_eq!(run(game(false)).filters.values().sum::<u64>(), 6);
+        let single = run(game(true));
+        assert_eq!(single.freed, 6);
+        assert!(single.removed.contains(&"artcnn/banner".to_owned()));
+        assert_eq!(run(game(true)).freed, 0);
+        let filter = run(Action::Filter("artcnn".into()));
+        assert_eq!(filter.freed, 6);
+        assert_eq!(filter.filters["anime4k"], 6);
+        assert!(root.join("upscaled/anime4k/shared.jpg").is_file());
+        assert_eq!(run(Action::All).freed, 6);
+        assert_eq!(run(Action::All).freed, 0);
+        assert_eq!(run(Action::Measure).original_bytes, 24);
         fs::remove_dir_all(dir).unwrap();
     }
 

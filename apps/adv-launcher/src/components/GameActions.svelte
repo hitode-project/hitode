@@ -16,6 +16,11 @@
   const blocked = $derived(permissionBlocked(game));
   const iconSize = $derived(phone ? 18 : 16);
   const pendingCloud = $derived(cloudSync.pendingFor(game.id));
+
+  function openReview() {
+    library.focus = game.id;
+    nav.go({ name: "game-review", gameId: game.id });
+  }
 </script>
 
 {#if variant !== "collage" && (game.offline || blocked)}
@@ -66,6 +71,12 @@
       {/if}
     </button>
   {/if}
+  {#if variant === "immersive"}
+    <button class="ghost review" aria-label={t("游玩记录与评价")} title={t("游玩记录与评价")}
+      onclick={openReview}>
+      <Icon name="review" size={17} /><span>{t("记录与评价")}</span>
+    </button>
+  {/if}
   <button
     class="ghost fav"
     class:on={game.favorite}
@@ -91,8 +102,38 @@
   </button>
   {@render children()}
 </div>
+{#if variant === "row"}
+  <button class="review-link" class:phone onclick={openReview}>
+    <Icon name="review" size={17} />
+    <span>{t("游玩记录与评价")}</span>
+    <Icon name="chevron-right" size={15} />
+  </button>
+{/if}
 
 <style>
+  .review-link {
+    all: unset;
+    box-sizing: border-box;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-height: 42px;
+    margin-top: 10px;
+    padding: 8px 15px;
+    border-radius: var(--radius-control);
+    color: var(--accent);
+    background: var(--field);
+    font-size: 14px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .review-link span { flex: 1; overflow-wrap: anywhere; }
+  .review-link.phone { min-height: 46px; font-size: 15px; }
+  :global([data-panels="cards"]) .review-link { border-radius: 24px; }
+  :global(.inspector-body) .review-link { margin-top: 0; }
+  .review-link:hover { background: color-mix(in srgb, var(--accent) 15%, transparent); }
+  .review-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .notice.phone { border-radius: 14px; font-size: 14px; line-height: 20px; }
   .game-actions { margin-top: 22px; }
   .game-actions.phone { margin-top: 26px; }
@@ -115,7 +156,7 @@
   .fav svg { overflow: visible; transition: fill-opacity var(--motion-fast) ease; }
   .phone .primary { height: 48px; border-radius: 24px; font-size: 15px; }
   .phone :global(.ghost) { flex: none; width: 46px; height: 48px; border-radius: 24px; }
-  :global([data-layout="floating"]) .phone { margin-top: 18px; }
+  :global([data-layout="floating"]) .game-actions.phone { margin-top: 18px; }
   @media (max-height: 540px) and (min-width: 540px) {
     .game-actions.phone { margin-top: 0; }
     .phone .primary { height: 42px; border-radius: 21px; font-size: 14px; }

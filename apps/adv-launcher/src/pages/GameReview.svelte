@@ -1,4 +1,5 @@
 <script lang="ts">
+  import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import { onMount } from "svelte";
   import ReviewEditor from "../components/ReviewEditor.svelte";
   import OnlineRecord from "../components/OnlineRecord.svelte";
@@ -13,7 +14,7 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { prefs } from "../lib/prefs.svelte";
-  import { invokeHost, libraryOnly, preview } from "../lib/bridge";
+  import { libraryOnly, preview } from "../lib/bridge";
   import { SOURCES, sourceOrder, type Source } from "../lib/metadata";
   import { errorText, imported, matchesTarget, rating, workId,
     type Change, type Draft, type Remote, type Target } from "../lib/play-records";
@@ -26,6 +27,7 @@
   const visit = nav.visit;
   let source = $state<Source>(visit.reviewSource ?? "nextmoe");
   let linking = $state(false);
+  let linkRevision = $state(0);
   let includeText = $state(false);
   let hidden = $state(true);
   let loaded = $state<{target: Target; row: Remote} | null>(null);
@@ -34,27 +36,9 @@
   let message = $state("");
   let failure = $state("");
   let saved = $state(true);
-  let sharing = $state(false);
-  let historyBusy = $state(false);
-  let historyError = $state("");
   let ownMinutes = $state<number>();
   const minutes = $derived(ownMinutes ?? game?.playMinutes ?? 0);
 
-  async function history(enabled?: boolean) {
-    if (libraryOnly || preview) return;
-    historyBusy = true;
-    historyError = "";
-    try {
-      const result = await invokeHost<{ enabled: boolean; minutes: number }>("play_history", { gameId, enabled });
-      sharing = result.enabled;
-      ownMinutes = result.minutes;
-      if (enabled !== undefined) await library.refresh();
-    } catch (e) {
-      historyError = e === "unlinked" ? "请先关联作品或配置存档同步标识。" : e === "tracking" ? errorText(e) : "无法更新时长同步设置。";
-    } finally {
-      historyBusy = false;
-    }
-  }
   let auto = $state(false);
   let retry = $state(false);
   const work = $derived(game && workId(game, source));
@@ -64,7 +48,7 @@
   const vote = $derived(draft && remote && rating(source, draft, includeText, remote));
   const label = $derived(SOURCES[source].name);
 
-  onMount(() => { void history(); for (const s of services) void binding(s, "account"); });
+  onMount(() => { for (const s of services) void binding(s, "account"); });
   $effect(() => {
     if (game && !draft) {
       draft = getDraft(game);
@@ -143,16 +127,15 @@
   {#if game && draft}
     <section class="sec" aria-labelledby="review-work">
       <div class="row">
-        <h2 id="review-work">{game.title}</h2><span class="badge">{t("本机 {0} 分钟", minutes)}</span>
+        <h2 id="review-work">{game.title}</h2>{#if libraryOnly}<span class="badge">{t("本机 {0} 分钟", minutes)}</span>{/if}
       </div>
+      {#if !libraryOnly}
+        {#key linkRevision}
+          <PlaytimeSync {game} onminutes={(value) => (ownMinutes = value)} />
+        {/key}
+      {/if}
       <ReviewEditor bind:draft {source} {remote} disabled={busy || !!pending} />
       <p class:danger={!saved}>{t(saved ? "草稿已保存在本机" : "无法保存到本机。")}</p>
-      {#if !libraryOnly && !preview}
-        {@render toggle(t("随存档同步游玩时长"), sharing, history, historyBusy || (!sharing && !prefs.trackPlayTime))}
-        <p>{t("在各台设备上为本游戏开启后，累计时长和每日统计会随存档同步。仅支持已配对的局域网设备和端到端加密的云存档。")}</p>
-        {#if sharing}<p>{t("所有设备共 {0} 分钟", game.playMinutes)}</p>{/if}
-        {#if historyError}<p class="danger" role="alert">{t(historyError)}</p>{/if}
-      {/if}
     </section>
     <section class="sec" aria-labelledby="review-sync">
       <div class="row">
@@ -224,7 +207,7 @@
         </div>
       {/if}
     </section>
-    {#if linking}<Vndb {game} initialSource={source} onclose={() => { linking = false; reset(source); }} />{/if}
+    {#if linking}<Vndb {game} initialSource={source} onapplied={() => linkRevision++} onclose={() => { linking = false; reset(source); }} />{/if}
   {:else}
     <p>{t("找不到游戏")}</p>
   {/if}

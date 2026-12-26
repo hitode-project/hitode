@@ -1622,7 +1622,9 @@ pub fn has_pending_inbox_for_work(data_dir: &Path, game_id: &str, work_key: Opti
             }
         }
     }
-    let sync_state = save_sync::load_sync_state(data_dir);
+    let Ok(sync_state) = save_sync::load_sync_state(data_dir) else {
+        return false;
+    };
     let wk_prefix = format!("{wk}::");
     for (key, list) in &sync_state.set_ancestors {
         if key.starts_with(&wk_prefix) {
@@ -5465,7 +5467,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
 
     if !is_running() && !to_reconcile.is_empty() {
         let drive_c = crate::save_sets::drive_c_for(app);
-        let sync_state = save_sync::load_sync_state(&data_dir);
+        let sync_state = save_sync::load_sync_state(&data_dir)?;
         let own_device = save_sync::load_or_create_device_identity(&data_dir)
             .map(|d| d.device_id)
             .unwrap_or_default();
@@ -5726,7 +5728,7 @@ pub async fn save_sync_game_info(
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let state = save_sync::load_sync_state(&data_dir);
+        let state = save_sync::load_sync_state(&data_dir)?;
         let device = save_sync::load_or_create_device_identity(&data_dir)
             .map_err(|e| e.to_string())?
             .device_id;
@@ -5762,7 +5764,7 @@ pub async fn save_sync_set_work_key(
     let game = crate::save_sets::lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
         save_sync::set_work_key_override(&data_dir, &game.id, work_key.as_deref())?;
-        let state = save_sync::load_sync_state(&data_dir);
+        let state = save_sync::load_sync_state(&data_dir)?;
         let device = save_sync::load_or_create_device_identity(&data_dir)
             .map_err(|e| e.to_string())?
             .device_id;

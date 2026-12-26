@@ -287,7 +287,9 @@ pub(crate) fn startup_maintenance(app: &AppHandle) {
         let known_games = {
             let state = app.state::<Mutex<Library>>();
             let library = state.lock().unwrap();
-            let _ = crate::covers::prune_orphans(&data_dir, &library.referenced_covers());
+            if let Ok(_guard) = crate::covers::PENDING_ARTWORK.try_write() {
+                let _ = crate::covers::prune_orphans(&data_dir, &library.referenced_covers());
+            }
             library.game_ids()
         };
         run_startup_maintenance(&data_dir, &cache_dir, &known_games, current_runtime_id);
@@ -658,12 +660,33 @@ fn delete_file(root: &Path, id: &str) -> io::Result<()> {
 }
 
 #[tauri::command]
-pub(crate) async fn cover_orphans(app: AppHandle, remove: bool) -> Reply<u64> {
+pub(crate) async fn cover_storage(
+    app: AppHandle,
+    action: crate::covers::Action,
+    policy: crate::covers::Policy,
+) -> Reply<crate::covers::Storage> {
     let dir = app.path().app_data_dir().map_err(error)?;
     worker(move || {
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
-        crate::covers::orphan_bytes(&dir, &library.referenced_covers(), remove)
+        let _guard = if matches!(action, crate::covers::Action::Smart) {
+            Some(
+                crate::covers::PENDING_ARTWORK
+                    .try_write()
+                    .map_err(|_| io::Error::other("Cover lookup in progress"))?,
+            )
+        } else {
+            None
+        };
+        let mut storage =
+            crate::covers::storage(&dir, library.cover_references(), &policy, action)?;
+        drop(library);
+        drop(_guard);
+        let models = dir.join(crate::cover_upscale::MODELS_DIR);
+        if real_directory(&models).unwrap_or(false) {
+            storage.model_bytes = folder_bytes(&models).unwrap_or_default();
+        }
+        Ok(storage)
     })
     .await
 }

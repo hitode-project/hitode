@@ -354,6 +354,12 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-LIB-13 Cover storage
+
+**Rule**: Cover cleanup MUST preserve originals referenced by games or archived records and MUST NOT follow symbolic links. Smart cleanup MUST retain upscales needed by any owner under its effective filter and resolution threshold. Single-game cleanup MUST keep shared upscales.
+**Applies to**: Launcher
+**Verification**: Test
+
 ### HOST-LIB-12 Wine environment maintenance
 
 **Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
@@ -427,12 +433,14 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-VNDB-8 Cross-device playtime
 
-**Rule**: Sharing cumulative and daily playtime MUST require per-game consent and the corresponding save work key. Only paired LAN and end-to-end encrypted cloud transports MAY carry this data. Each device MUST publish only its own counters.
+**Rule**: Save sync MUST include cumulative and daily playtime by default for matching work keys. Disabling tracking or playtime sync on the device or excluding a game MUST suspend sharing for affected games. Each device MUST publish only its own counters over paired LAN or end-to-end encrypted cloud storage.
 **Applies to**: Launcher
 **Verification**: Test
 
 - Statistics MUST count each device once across transports and ignore older totals and invalid counters.
 - Imported counters MUST leave local sessions and third-party uploads unchanged.
+- A failed tracking change MUST leave the last saved setting in effect. Unreadable or unsupported sync state MUST prevent publication and MUST NOT be overwritten with defaults.
+- A game without a work key MAY store a sharing preference. It MUST wait for a work key before sharing.
 
 ### HOST-UPDATE-1 Update check
 

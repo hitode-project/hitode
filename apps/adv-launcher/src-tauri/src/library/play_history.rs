@@ -1,7 +1,21 @@
 //! Portable counters for one work. Only a device's own counters travel over
 //! the wire. The view adds the latest known snapshot from each other device.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Local sharing preferences. The master switch leaves game exceptions intact.
+#[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Preferences {
+    pub disabled: bool,
+    pub excluded: BTreeSet<String>,
+}
+
+impl Preferences {
+    pub(crate) fn shares(&self, id: &str, tracking: bool) -> bool {
+        tracking && !self.disabled && !self.excluded.contains(id)
+    }
+}
 
 #[derive(Default, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Counters {
@@ -65,6 +79,21 @@ impl Sharing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-VNDB-8
+    #[test]
+    fn playtime_defaults_on_and_remembers_exclusions_across_pauses() {
+        let mut prefs: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(prefs.shares("a", true) && prefs.shares("b", true));
+        prefs.excluded.insert("a".into());
+        prefs.disabled = true;
+        assert!(!prefs.shares("b", true));
+        let mut prefs: Preferences =
+            serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+        prefs.disabled = false;
+        assert!(!prefs.shares("b", false));
+        assert!(!prefs.shares("a", true) && prefs.shares("b", true));
+    }
 
     // spec: HOST-VNDB-8
     #[test]

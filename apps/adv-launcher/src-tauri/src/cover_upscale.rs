@@ -36,11 +36,15 @@ enum CoverEngine {
 }
 
 /// Resolution thresholds below which automatic cover upscaling runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
 pub(crate) enum Threshold {
+    #[serde(rename = "720p")]
     P720,
+    #[serde(rename = "1080p")]
     P1080,
+    #[serde(rename = "1440p")]
     P1440,
+    #[serde(rename = "all")]
     All,
 }
 
@@ -444,7 +448,17 @@ fn cached_url(
     if (size.width as u32) < min_width || (size.height as u32) < min_height {
         return None;
     }
-    covers::upscaled_url_for(filter, &cache_name).map(|url| format!("{url}?w={}", size.width))
+    versioned_url(filter, &cache_name, size.width, &meta)
+}
+
+// The webview caches cover URLs as immutable. A same-size rebuild needs a new URL.
+fn versioned_url(filter: &str, name: &str, width: usize, meta: &fs::Metadata) -> Option<String> {
+    let version = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |age| age.as_nanos());
+    covers::upscaled_url_for(filter, name).map(|url| format!("{url}?w={width}&v={version}"))
 }
 
 fn desired_scale(engine: CoverEngine, w: u32, h: u32, threshold: Threshold, allow_4x: bool) -> u32 {
@@ -596,6 +610,12 @@ fn run_fdat_scale(
     }
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    threshold: Threshold,
+    refresh: bool,
+}
+
 fn process_one(
     upscaler: &mut Option<StillUpscaler>,
     fdat_runner: &mut Option<(&'static str, FdatUpscaler)>,
@@ -603,8 +623,9 @@ fn process_one(
     original_name: &str,
     filter_name: &'static str,
     engine: CoverEngine,
-    threshold: Threshold,
+    request: Request,
 ) -> Result<Option<String>, String> {
+    let threshold = request.threshold;
     let Some(cache_name) = covers::upscaled_cache_name(original_name) else {
         return Ok(None);
     };
@@ -626,13 +647,15 @@ fn process_one(
         false
     };
     let scale = desired_scale(engine, w, h, threshold, allow_4x);
-    if let Some(url) = cached_url(
-        app_data_dir,
-        original_name,
-        filter_name,
-        w * scale,
-        h * scale,
-    ) {
+    if !request.refresh
+        && let Some(url) = cached_url(
+            app_data_dir,
+            original_name,
+            filter_name,
+            w * scale,
+            h * scale,
+        )
+    {
         return Ok(Some(url));
     }
     let (w, h, rgb) = decode_rgb8(mime, &bytes, threshold)?;
@@ -674,18 +697,28 @@ fn process_one(
         }
     };
     let encoded = encode_jpeg(w * out_scale, h * out_scale, &scaled)?;
+    if !fs::symlink_metadata(covers::directory(app_data_dir).join(original_name))
+        .is_ok_and(|meta| meta.is_file())
+    {
+        return Ok(None);
+    }
     store_upscaled(app_data_dir, filter_name, &cache_name, &encoded).map_err(|e| e.to_string())?;
-    Ok(covers::upscaled_url_for(filter_name, &cache_name)
-        .map(|url| format!("{url}?w={}", w * out_scale)))
+    Ok(cached_url(
+        app_data_dir,
+        original_name,
+        filter_name,
+        w * out_scale,
+        h * out_scale,
+    ))
 }
 
-type Key = (String, &'static str);
+type Key = (String, &'static str, bool);
 type Reply = Result<Option<String>, String>;
 
 struct Waiters {
     app_data_dir: PathBuf,
     engine: CoverEngine,
-    threshold: Threshold,
+    request: Request,
     activity: Activity,
     senders: Vec<mpsc::Sender<Reply>>,
 }
@@ -721,14 +754,14 @@ impl Worker {
         original_name: String,
         filter_name: &'static str,
         engine: CoverEngine,
-        threshold: Threshold,
+        request: Request,
         activity: Activity,
     ) -> mpsc::Receiver<Reply> {
         let (tx, rx) = mpsc::channel();
-        let key = (original_name, filter_name);
+        let key = (original_name, filter_name, request.refresh);
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = state.waiters.get_mut(&key) {
-            entry.threshold = widen(entry.threshold, threshold);
+            entry.request.threshold = widen(entry.request.threshold, request.threshold);
             entry.senders.push(tx);
             if let Some(pos) = state.pending.iter().position(|k| k == &key) {
                 let item = state.pending.remove(pos);
@@ -750,7 +783,7 @@ impl Worker {
             Waiters {
                 app_data_dir,
                 engine,
-                threshold,
+                request,
                 activity,
                 senders: vec![tx],
             },
@@ -790,11 +823,11 @@ impl Worker {
                     key,
                     entry.app_data_dir.clone(),
                     entry.engine,
-                    entry.threshold,
+                    entry.request,
                     entry.activity.clone(),
                 )
             };
-            let (key, app_data_dir, engine, threshold, activity) = next;
+            let (key, app_data_dir, engine, request, activity) = next;
             let reply = if activity.is_busy() {
                 upscaler = None;
                 fdat_runner = None;
@@ -807,7 +840,7 @@ impl Worker {
                     &key.0,
                     key.1,
                     engine,
-                    threshold,
+                    request,
                 )
             };
             let senders = {
@@ -842,7 +875,9 @@ pub(crate) async fn cover_upscale(
     cover: String,
     filter: String,
     threshold: Option<String>,
+    refresh: Option<bool>,
 ) -> Result<Option<String>, String> {
+    let refresh = refresh.unwrap_or(false);
     let (filter_name, parsed_filter) = parse_filter(&filter)?;
     let parsed_threshold = parse_threshold(threshold.as_deref())?;
     let original_name = covers::normalize_stored(&cover);
@@ -872,18 +907,21 @@ pub(crate) async fn cover_upscale(
         // the highest scale eligible on this device, serve it directly.
         let fast_allow_4x = fdat_4x_cached_state() != Some(false);
         let scale = desired_scale(parsed_filter, w, h, parsed_threshold, fast_allow_4x);
-        if let Some(url) = cached_url(
-            &app_data_dir,
-            &original_name,
-            filter_name,
-            w * scale,
-            h * scale,
-        ) {
+        if !refresh
+            && let Some(url) = cached_url(
+                &app_data_dir,
+                &original_name,
+                filter_name,
+                w * scale,
+                h * scale,
+            )
+        {
             return Ok(Some(url));
         }
         if activity.is_busy() {
             // While a game runs, prefer an existing 2x cache hit over doing nothing.
-            if scale > 2
+            if !refresh
+                && scale > 2
                 && let Some(url) =
                     cached_url(&app_data_dir, &original_name, filter_name, w * 2, h * 2)
             {
@@ -896,7 +934,10 @@ pub(crate) async fn cover_upscale(
             original_name,
             filter_name,
             parsed_filter,
-            parsed_threshold,
+            Request {
+                threshold: parsed_threshold,
+                refresh,
+            },
             activity,
         );
         rx.recv().unwrap_or(Ok(None))
@@ -978,7 +1019,10 @@ mod tests {
             &name,
             "anime4k",
             CoverEngine::Display(Upscaler::Anime4k),
-            Threshold::P1080,
+            Request {
+                threshold: Threshold::P1080,
+                refresh: false,
+            },
         )
         .unwrap()
         .expect("low-res cover should produce upscaled url");
@@ -999,7 +1043,29 @@ mod tests {
             (w as usize * 2, h as usize * 2)
         );
 
-        assert_eq!(cached_url(&dir, &name, "anime4k", w * 2, h * 2), Some(url));
+        assert_eq!(
+            cached_url(&dir, &name, "anime4k", w * 2, h * 2),
+            Some(url.clone())
+        );
+        let rebuilt = process_one(
+            &mut upscaler,
+            &mut fdat_runner,
+            &dir,
+            &name,
+            "anime4k",
+            CoverEngine::Display(Upscaler::Anime4k),
+            Request {
+                threshold: Threshold::P1080,
+                refresh: true,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert_ne!(url, rebuilt);
+        assert_eq!(
+            cached_url(&dir, &name, "anime4k", w * 2, h * 2),
+            Some(rebuilt)
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1019,13 +1085,16 @@ mod tests {
             &name,
             "anime4k",
             CoverEngine::Display(Upscaler::Anime4k),
-            Threshold::P1080,
+            Request {
+                threshold: Threshold::P1080,
+                refresh: false,
+            },
         )
         .unwrap()
         .unwrap();
         assert!(upscaler.is_none());
         let req_path = format!("/upscaled/anime4k/{cache_name}");
-        assert!(cached.ends_with(&format!("{req_path}?w=64")));
+        assert!(cached.contains(&format!("{req_path}?w=64&v=")));
         let (mime, bytes) = covers::read_for_protocol(&dir, &req_path).unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(bytes, jpeg);

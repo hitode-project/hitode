@@ -36,6 +36,13 @@
 
   let moved = $state("");
 
+  $effect(() => {
+    const owner = size;
+    const grid = owner.grid;
+    const count = items.length;
+    if (grid && count) return () => owner.cancelPinch();
+  });
+
   // While the user types in the search field, the cards that stay glide to
   // their new places and those that come back fade in.
   let searched = untrack(() => query);

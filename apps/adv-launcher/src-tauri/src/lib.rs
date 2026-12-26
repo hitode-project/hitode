@@ -188,7 +188,10 @@ pub fn run() {
         gamepad::init(app.handle().clone(), &data_dir);
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(translation::Translations::new(&data_dir));
-        app.manage(std::sync::Mutex::new(library::Library::load(data_dir)?));
+        let library = library::Library::load(data_dir.clone())?;
+        #[cfg(not(windows))]
+        save_sync::history::set_tracking(library.track_play_time);
+        app.manage(std::sync::Mutex::new(library));
         #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
@@ -322,7 +325,7 @@ pub fn run() {
                 network::saves::network_resolve_saves,
                 game_storage::list_game_copies,
                 game_storage::storage_summary,
-                game_storage::cover_orphans,
+                game_storage::cover_storage,
                 game_storage::clear_game_cache,
                 game_storage::clear_single_game_cache,
                 game_storage::list_imported_files,
@@ -476,7 +479,7 @@ pub fn run() {
         library::library_reorder,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -565,7 +568,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -763,7 +766,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,
@@ -974,7 +977,7 @@ pub fn run() {
         network::saves::network_resolve_saves,
         game_storage::list_game_copies,
         game_storage::storage_summary,
-        game_storage::cover_orphans,
+        game_storage::cover_storage,
         game_storage::clear_game_cache,
         game_storage::clear_single_game_cache,
         game_storage::list_imported_files,

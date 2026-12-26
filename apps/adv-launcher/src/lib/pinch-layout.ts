@@ -1,4 +1,5 @@
 import { coverSlots, type CoverSlot } from "./arrange";
+import { holdCovers } from "./grid-zoom";
 import { hapticTick } from "./host";
 import { REFLOW, reducedMotion } from "./reflow";
 
@@ -14,7 +15,7 @@ const REACH = 0.35;
 /** How far past halfway the fingers go before the next count takes over. */
 const HYSTERESIS = 0.08;
 /** Cards this far off screen still move, so none pops in at an edge. */
-const MARGIN = 120;
+const MARGIN = 360;
 
 /**
  * A pinch over the library grid played with transforms alone. The column
@@ -75,7 +76,8 @@ export class PinchLayout {
   #anchor = { index: 0, along: 0 };
   #frame = 0;
   #then = 0;
-  #touched = new Set<HTMLElement>();
+  #touched = new Map<HTMLElement, { sx: number; sy: number }>();
+  #releaseCovers: () => void;
 
   constructor(
     grid: HTMLElement, scroller: HTMLElement, columns: number, choices: number[],
@@ -83,6 +85,7 @@ export class PinchLayout {
   ) {
     this.#grid = grid;
     this.#scroller = scroller;
+    this.#releaseCovers = holdCovers(scroller);
     this.#cards = [...grid.children] as HTMLElement[];
     this.#lo = choices[0] ?? columns;
     this.#hi = choices.at(-1) ?? columns;
@@ -92,7 +95,8 @@ export class PinchLayout {
     const first = this.#cards[0]!;
     const firstCover = first.firstElementChild as HTMLElement;
     const card = first.getBoundingClientRect();
-    const cover = firstCover.getBoundingClientRect();
+    // A selected floating cover is lifted and scaled independently.
+    const coverHeight = firstCover.offsetHeight;
     this.#n0 = columns;
     this.#wide = this.#cards.map((el, i) => {
       const wide = el.hasAttribute("data-wide");
@@ -102,8 +106,8 @@ export class PinchLayout {
     this.#gap = parseFloat(style.columnGap) || 0;
     this.#rowGap = parseFloat(style.rowGap) || 0;
     this.#width = grid.getBoundingClientRect().width;
-    this.#ratio = cover.height / this.#column(columns);
-    this.#caption = card.height - cover.height;
+    this.#ratio = coverHeight / this.#column(columns);
+    this.#caption = card.height - coverHeight;
     this.#radius = parseFloat(getComputedStyle(firstCover).borderTopLeftRadius) || 0;
     this.#reduced = reducedMotion();
     this.#left = card.left;
@@ -170,7 +174,7 @@ export class PinchLayout {
 
   #tick = (now: number) => {
     this.#frame = 0;
-    const dt = Math.min((now - this.#then) / 1000, 1 / 30);
+    const dt = Math.max(0, Math.min((now - this.#then) / 1000, 1 / 30));
     this.#then = now;
     if (this.#reduced) {
       [this.#c, this.#v] = [this.#target, 0];
@@ -187,7 +191,7 @@ export class PinchLayout {
     if (converged) {
       if (!this.#held) this.#onrest(this.#gear, this.#anchor.index, () => this.#clear());
     } else {
-      this.#run();
+      this.#frame = requestAnimationFrame(this.#tick);
     }
   };
 
@@ -212,15 +216,21 @@ export class PinchLayout {
         const card = this.#cards[i]!;
         const from = this.#slot(i, this.#n0);
         const to = this.#place(i, c);
-        if (!this.#touched.has(card)) {
-          this.#touched.add(card);
+        let painted = this.#touched.get(card);
+        if (!painted) {
+          painted = { sx: 1, sy: 1 };
+          this.#touched.set(card, painted);
           card.style.transformOrigin = "0 0";
           card.style.willChange = "transform";
         }
         const sx = to.width / from.width;
         const sy = to.w / from.w;
         card.style.transform = `translate3d(${to.x - from.x}px, ${to.y - from.y + this.#shift}px, 0) scale(${sx}, ${sy})`;
-        if (this.#radius > 0) {
+        // Repainting a clipped cover and its shadow for a subpixel change
+        // defeats layer reuse. Bound the on-screen error to a quarter pixel.
+        if (this.#radius * Math.max(Math.abs(sx / painted.sx - 1), Math.abs(sy / painted.sy - 1)) > 0.25) {
+          painted.sx = sx;
+          painted.sy = sy;
           const cover = card.firstElementChild as HTMLElement | null;
           if (cover) cover.style.borderRadius = `${this.#radius / sx}px / ${this.#radius / sy}px`;
         }
@@ -229,7 +239,7 @@ export class PinchLayout {
   }
 
   #clear() {
-    for (const card of this.#touched) {
+    for (const card of this.#touched.keys()) {
       card.style.transform = "";
       card.style.transformOrigin = "";
       card.style.willChange = "";
@@ -237,6 +247,7 @@ export class PinchLayout {
       if (cover) cover.style.borderRadius = "";
     }
     this.#touched.clear();
+    this.#releaseCovers();
     this.#grid.classList.remove("pinching");
   }
 

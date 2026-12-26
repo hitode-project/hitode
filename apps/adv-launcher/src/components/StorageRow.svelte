@@ -15,7 +15,7 @@
   <span class="t">
     <span>{label}</span>
     {#if unused > 0}
-      <span class="badge">{t("可清理 {0} 未关联项", storageSize(unused))}</span>
+      <span class="badge">{page === "covers" ? t("可清理 {0}", storageSize(unused)) : t("可清理 {0} 未关联项", storageSize(unused))}</span>
     {/if}
   </span>
   {#if bytes !== undefined}<span class="size">{storageSize(bytes)}</span>{/if}

@@ -7,6 +7,7 @@ import {
   type stickers,
 } from "./collage.ts";
 import { EASE } from "./motion.ts";
+import { holdCovers } from "./grid-zoom.ts";
 
 export type Point = { x: number; y: number };
 
@@ -128,7 +129,9 @@ const REACH = 0.36;
 /** How far past halfway the fingers go before the next gear takes over. */
 const HYSTERESIS = 0.08;
 /** Stickers this far off screen still move, so none pops in at an edge. */
-const MARGIN = 140;
+const MARGIN = 360;
+
+type PinchRest = (gear: number, scrollTop: number, clear: () => void, anchor: { index: number; along: number; y: number }) => void;
 
 /**
  * Stepped pinch over the collage board played with compositor transforms alone.
@@ -142,7 +145,8 @@ export class CollagePinch {
   #cards: HTMLElement[];
   #width: number;
   #build: (gear: number) => Layout;
-  #onrest: (gear: number, scrollTop: number, clear: () => void) => void;
+  #onrest: PinchRest;
+  #releaseCovers: () => void;
   #ontick: (() => void) | undefined;
   #layouts = new Map<number, Layout>();
 
@@ -168,7 +172,7 @@ export class CollagePinch {
   #anchor = { index: 0, along: 0 };
   #frame = 0;
   #then = 0;
-  #touched = new Map<HTMLElement, number>();
+  #touched = new Map<HTMLElement, { paper: HTMLElement; cover: HTMLElement; scale: number; visible: boolean }>();
 
   constructor(
     grid: HTMLElement,
@@ -178,11 +182,12 @@ export class CollagePinch {
     width: number,
     reduced: boolean,
     build: (gear: number) => Layout,
-    onrest: (gear: number, scrollTop: number, clear: () => void) => void,
+    onrest: PinchRest,
     ontick?: () => void,
   ) {
     this.#grid = grid;
     this.#scroller = scroller;
+    this.#releaseCovers = holdCovers(scroller);
     this.#cards = [...grid.children] as HTMLElement[];
     this.#width = width;
     this.#reduced = reduced;
@@ -273,7 +278,7 @@ export class CollagePinch {
 
   #tick = (now: number): void => {
     this.#frame = 0;
-    const dt = Math.min((now - this.#then) / 1000, 1 / 30);
+    const dt = Math.max(0, Math.min((now - this.#then) / 1000, 1 / 30));
     this.#then = now;
     if (this.#reduced) {
       this.#g = this.#target;
@@ -291,10 +296,13 @@ export class CollagePinch {
     if (converged) {
       if (!this.#held) {
         const finalScroll = Math.max(0, this.#scroller.scrollTop - this.#shift);
-        this.#onrest(this.#gear, finalScroll, () => this.#clear());
+        const box = this.#place(this.#anchor.index, this.#gear);
+        this.#onrest(this.#gear, finalScroll, () => this.#clear(), {
+          ...this.#anchor, y: box.y + this.#anchor.along * box.h,
+        });
       }
     } else {
-      this.#run();
+      this.#frame = requestAnimationFrame(this.#tick);
     }
   };
 
@@ -399,17 +407,6 @@ export class CollagePinch {
     const start = Math.min(r0.start, rk0.start, rk1.start);
     const end = Math.min(this.#cards.length, Math.max(r0.end, rk0.end, rk1.end));
 
-    for (const [card, idx] of this.#touched) {
-      if (idx < start || idx >= end) {
-        card.style.transform = "";
-        card.style.transformOrigin = "";
-        card.style.willChange = "";
-        card.style.removeProperty?.("--bd");
-        card.style.removeProperty?.("--corner");
-        this.#touched.delete(card);
-      }
-    }
-
     const bd = base.border;
     const corner = bd === 4 ? 14 : 19;
     const e0 = 2 * bd;
@@ -417,29 +414,57 @@ export class CollagePinch {
       const card = this.#cards[i]!;
       const from = base.positions[i]!;
       const to = this.#place(i, g);
-      if (!this.#touched.has(card)) {
-        this.#touched.set(card, i);
+      // The two bounding rows may be hundreds of stickers apart deep in
+      // the shelf. Only the original and interpolated window need layers.
+      const top = this.#top + to.y + this.#shift;
+      if ((i < r0.start || i >= r0.end) && (top + to.h < vTop || top > vBottom)) continue;
+      let tile = this.#touched.get(card);
+      if (!tile) {
+        const paper = card.firstElementChild!.firstElementChild as HTMLElement;
+        const cover = paper.firstElementChild as HTMLElement;
+        tile = { paper, cover, scale: 1, visible: true };
+        this.#touched.set(card, tile);
         card.style.transformOrigin = "0 0";
         card.style.willChange = "transform";
       }
+      tile.visible = true;
       const sx = to.w / (from.w + e0);
       const sy = to.h / (from.h + e0);
       const s = (sx + sy) * 0.5;
       card.style.transform = `translate3d(${to.x - from.x}px, ${to.y - from.y + this.#shift}px, 0) scale(${sx}, ${sy})`;
-      card.style.setProperty?.("--bd", `${bd / s}px`);
-      card.style.setProperty?.("--corner", `${corner / s}px`);
+      // Keep the paper's padding fixed. Scale the image about its centre
+      // to compensate the border without relaying out or resizing the bitmap.
+      if (corner * Math.abs(s / tile.scale - 1) > 0.25) {
+        tile.scale = s;
+        const inset = e0 * (1 - 1 / s);
+        const x = 1 + inset / from.w, y = 1 + inset / from.h;
+        tile.cover.style.scale = `${x} ${y}`;
+        tile.paper.style.borderRadius = `${corner / s}px`;
+        tile.cover.style.borderRadius = `${(corner - bd) / (s * x)}px / ${(corner - bd) / (s * y)}px`;
+      }
+    }
+    this.#prune();
+  }
+
+  #prune(all = false): void {
+    for (const [card, tile] of this.#touched) {
+      if (tile.visible && !all) {
+        tile.visible = false;
+        continue;
+      }
+      card.style.transform = "";
+      card.style.transformOrigin = "";
+      card.style.willChange = "";
+      tile.paper.style.borderRadius = "";
+      tile.cover.style.borderRadius = "";
+      tile.cover.style.scale = "";
+      this.#touched.delete(card);
     }
   }
 
   #clear(): void {
-    for (const card of this.#touched.keys()) {
-      card.style.transform = "";
-      card.style.transformOrigin = "";
-      card.style.willChange = "";
-      card.style.removeProperty?.("--bd");
-      card.style.removeProperty?.("--corner");
-    }
-    this.#touched.clear();
+    this.#prune(true);
+    this.#releaseCovers();
     this.#grid.classList.remove("zoomable");
   }
 }

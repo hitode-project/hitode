@@ -110,6 +110,7 @@
       activePinch?.cancel();
       activePinch = null;
       pinching = false;
+      flushRatios();
       void arrange(() => {
         scale = nextScale;
         tidy = nextTidy;
@@ -207,6 +208,7 @@
         activePinch.cancel();
         activePinch = null;
         pinching = false;
+        flushRatios();
       }
     }
   });
@@ -248,8 +250,9 @@
     ["near", compactLayout ? 4 : 6, 3.6, compactLayout ? 4.6 : 6, 1, 13, 6],
   ] as const);
   function flushRatios() {
+    if (ratioFrame) cancelAnimationFrame(ratioFrame);
     ratioFrame = 0;
-    if (!pendingRatios.size) return;
+    if (activePinch || !pendingRatios.size) return;
     for (const [url, value] of pendingRatios) {
       if (ratios.get(url) !== value) ratios.set(url, value);
     }
@@ -264,7 +267,7 @@
   function ratio(url: string, value: number) {
     if (!(value > 0) || ratios.get(url) === value) return;
     pendingRatios.set(url, value);
-    if (!ratioFrame) ratioFrame = requestAnimationFrame(flushRatios);
+    if (!activePinch && !ratioFrame) ratioFrame = requestAnimationFrame(flushRatios);
   }
   // Scrolling only parks the player. A cleared selection must never be
   // reconstructed by a delayed scroll event.
@@ -417,19 +420,22 @@
         Math.max(width, 220),
         reduced.current,
         buildGearLayout,
-        (gear, finalScroll, clearTransforms) => {
+        (gear, finalScroll, clearTransforms, anchor) => {
           activePinch = null;
           pinching = false;
           const next = COLLAGE_GEARS[gear]!;
           const beforeScroll = scroller?.scrollTop ?? 0;
           clearTransforms();
+          flushRatios();
           if (scale !== next) {
             scale = prefs.stickerScale = next;
             savePrefs();
           }
           flushSync();
           if (scroller) {
-            scroller.scrollTop = finalScroll;
+            // Rows may have repacked when buffered covers finished decoding.
+            const p = layout.positions[anchor.index]!;
+            scroller.scrollTop = finalScroll + p.y + anchor.along * (p.h + 2 * layout.border) - anchor.y;
             holdPaper(scroller.scrollTop - beforeScroll);
             flushSync();
           }
@@ -777,7 +783,7 @@
             <!-- Keep the layout animation independent of the paper's rotation. -->
             <span class="mount"
               ><span class="paper">
-                <Cover {game} measure={ratio} lazy={i >= 24} windowed />
+                <Cover {game} measure={ratio} lazy={i >= 24} windowed {scroller} />
                 {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
                 {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span

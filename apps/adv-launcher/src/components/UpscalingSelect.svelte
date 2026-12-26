@@ -2,10 +2,11 @@
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
   import type { CoverFilter, Filter } from "../lib/prefs.svelte";
-  let { value, inherit, coverModels = false, onpick }: {
+  let { value, inherit, coverModels = false, disabled = false, onpick }: {
     value: T | "inherit";
     inherit?: Filter;
     coverModels?: boolean;
+    disabled?: boolean;
     onpick: (value: T | "inherit") => void;
   } = $props();
   const baseOptions: { value: Filter; label: string }[] = [
@@ -32,7 +33,7 @@
 <label class="selw">
   <span class="sel-label">{label}</span>
   <Icon name="chevron-down" size={12} stroke={1.6} />
-  <select aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as T | "inherit")}>
+  <select {disabled} aria-label={t("超分辨率")} {value} onchange={(event) => onpick(event.currentTarget.value as T | "inherit")}>
     {#if inherit !== undefined}<option value="inherit">{t("跟随全局（{0}）", baseOptions.find((o) => o.value === inherit)?.label)}</option>{/if}
     {#each options as option (option.value)}<option value={option.value}>{option.label}</option>{/each}
   </select>

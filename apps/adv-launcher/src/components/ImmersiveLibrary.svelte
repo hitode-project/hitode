@@ -789,7 +789,7 @@
     font-weight: 700;
     font-size: 18px;
   }
-  .copy :global(.saves) {
+  .copy :global(.saves), .copy :global(.review) {
     order: 1;
   }
   .copy :global(.settings) {
@@ -976,19 +976,31 @@
     flex: none;
     width: auto;
     height: clamp(52px, 7.4vh, 68px);
-    padding: 0 clamp(26px, 2.6vw, 40px);
+    padding: 0 22px;
     margin-right: 6px;
     gap: 11px;
     background: var(--accent-fill);
     color: var(--on-accent);
   }
-  .large .copy :global(.immersive > .saves) {
+  .large .copy :global(.immersive > :is(.saves, .review)) {
     width: auto;
-    padding: 0 20px;
-    gap: 9px;
+    padding: 0 14px;
+    gap: 7px;
   }
-  .large .copy :global(.immersive > .ghost:not(.saves) span) {
+  .large .copy :global(.immersive > .ghost:not(.saves, .review) span) {
     display: none;
+  }
+  .large .copy :global(.immersive:not(:lang(zh)) > .primary) {
+    font-size: 16px;
+    padding: 0 18px;
+    gap: 8px;
+  }
+  @container (max-width: 650px) {
+    .large .copy :global(.immersive > .review) {
+      width: clamp(46px, 6.4vh, 58px);
+      padding: 0;
+    }
+    .large .copy :global(.immersive > .review span) { display: none; }
   }
   .large .strip {
     box-sizing: border-box;
@@ -1028,9 +1040,9 @@
   .melts .copy :global(.immersive > .saves span) {
     display: none;
   }
-  @container (max-width: 540px) {
+  @container (max-width: 630px) {
     .large .copy :global(.immersive > .primary) {
-      padding: 0 22px;
+      padding: 0 18px;
       font-size: 16px;
       gap: 8px;
     }
@@ -1042,9 +1054,16 @@
       display: none;
     }
   }
-  @container (max-width: 380px) {
+  @container (max-width: 730px) {
+    .large .copy :global(.immersive:not(:lang(zh)) > .saves) {
+      width: clamp(46px, 6.4vh, 58px);
+      padding: 0;
+    }
+    .large .copy :global(.immersive:not(:lang(zh)) > .saves span) { display: none; }
+  }
+  @container (max-width: 530px) {
     .large .copy :global(.game-actions.immersive) {
-      gap: 7px;
+      gap: 6px;
     }
     .large .copy :global(.immersive > button) {
       width: clamp(40px, 5.6vh, 46px);
@@ -1055,9 +1074,18 @@
       padding: 0 18px;
       margin-right: 2px;
       font-size: 15px;
+      flex-shrink: 1;
     }
+    .large .copy :global(.immersive > .primary span) { white-space: normal; text-wrap: balance; }
   }
-  @media (max-height: 610px), (max-width: 740px) {
+  @container (max-width: 440px) {
+    .large .copy :global(.immersive > .primary svg) { display: none; }
+    .large .copy :global(.immersive > .primary:not(:lang(zh))) { padding: 0 8px; }
+  }
+  @container (max-width: 375px) {
+    .large .copy :global(.immersive > .settings) { display: none; }
+  }
+  @media (max-height: 610px), (max-width: 740px), (max-width: 859px) and (max-height: 959px) {
     .stage {
       padding: calc(var(--safe-top) + 58px) 3% 6px;
       grid-template-columns: 51% 49%;
@@ -1080,14 +1108,24 @@
       height: 48px;
       width: auto;
       flex: 1;
+      padding-inline: 8px;
       font-size: 15px;
       background: var(--accent-fill);
       color: var(--on-accent);
       gap: 6px;
     }
-    .copy :global(.ghost span),
-    .copy :global(.immersive > .settings) {
-      display: none;
+    .copy :global(.immersive .primary span) { white-space: normal; text-wrap: balance; }
+    @container (max-width: 290px) {
+      .copy :global(.immersive .primary svg) { display: none; }
+      .copy :global(.immersive > button:not(.primary)) { width: 38px; height: 38px; }
+    }
+    .copy :global(.ghost span) { display: none; }
+    @container (max-width: 350px) {
+      .copy :global(.immersive > .settings) { display: none; }
+    }
+    @container (max-width: 385px) {
+      .copy :global(.immersive .primary:not(:lang(zh)) svg) { display: none; }
+      .copy :global(.immersive .primary:lang(ja) span) { font-size: 14px; }
     }
     .title {
       font-size: 12px;
@@ -1108,6 +1146,26 @@
       height: clamp(68px, 19vh, 126px);
     }
   }
+  /* Keep the actions above the cover strip even on short landscape phones. */
+  @media (orientation: landscape) and (max-height: 479px) {
+    .copy { padding-block: 4px; }
+    .title { margin-bottom: 8px; }
+    .words { gap: 1px; }
+    .words > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    strong {
+      font-size: clamp(18px, 5.6vh, 24px);
+      margin-bottom: 2px;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+    }
+    .copy :global(.game-actions.immersive) { margin-top: 0; }
+    .strip { height: clamp(56px, 17vh, 78px); }
+  }
+  @media (orientation: landscape) and (max-height: 365px) {
+    .title { line-height: 1.2; }
+    strong { -webkit-line-clamp: 1; line-clamp: 1; }
+    .copy :global(.immersive .primary) { height: 44px; }
+  }
   @media (max-width: 620px) and (orientation: portrait) {
     .stage {
       grid-template-columns: 100%;
@@ -1119,7 +1177,7 @@
       order: 0;
     }
     .copy {
-      max-height: 32vh;
+      max-height: max(32vh, 192px);
     }
     .title {
       text-align: center;

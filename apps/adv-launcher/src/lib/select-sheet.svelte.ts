@@ -21,14 +21,26 @@ export interface OpenSelect {
   keyboard: boolean;
 }
 
+// A wrapping label includes every option in its textContent. Read just
+// the caption, including text nested in spans, without cloning the menu.
+function caption(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return node.textContent ?? "";
+  if (!(node instanceof Element) || node.matches("select, option, input, textarea, button, svg, [hidden], [aria-hidden=true]")) return "";
+  return Array.from(node.childNodes, caption).join("");
+}
+
+function labelText(label: Element | null): string {
+  return label ? caption(label).replace(/\s+/g, " ").trim() : "";
+}
+
 function titleOf(select: HTMLSelectElement): string {
   const labelled = select.getAttribute("aria-labelledby");
   const byId = labelled
     ?.split(/\s+/)
-    .map((id) => document.getElementById(id)?.textContent?.trim() ?? "")
+    .map((id) => labelText(select.ownerDocument.getElementById(id)))
     .filter(Boolean)
     .join(" ");
-  return byId || select.getAttribute("aria-label") || select.labels?.[0]?.textContent?.trim() || "";
+  return byId || select.getAttribute("aria-label")?.trim() || Array.from(select.labels ?? [], labelText).filter(Boolean).join(" ");
 }
 
 function targetSelect(event: Event): HTMLSelectElement | null {

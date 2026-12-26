@@ -184,21 +184,21 @@
   }
   .name {
     flex: 0 0 auto;
-    height: 34px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0 14px;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    text-align: center;
+    line-height: 18px;
+    margin: 8px 14px;
     font-size: 13px;
     color: var(--fg3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
     overflow: hidden;
-    text-overflow: ellipsis;
   }
   .popover .name {
-    height: 28px;
-    justify-content: flex-start;
-    padding: 0 10px;
+    margin: 5px 10px;
+    text-align: start;
     font-size: 12px;
   }
   .items {

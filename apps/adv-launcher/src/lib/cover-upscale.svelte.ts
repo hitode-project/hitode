@@ -31,7 +31,70 @@ const overrides = $state<Record<string, "on" | "off">>(loadModes());
 const resolved = new SvelteMap<string, string>();
 const naturalDims = new SvelteMap<string, readonly [number, number]>();
 const failed = new SvelteSet<string>();
-const inFlight = new Set<string>();
+const inFlight = new Map<string, Promise<void>>();
+let maintaining = false;
+
+export function coverPlan(mode: CoverUpscaleMode) {
+  return resolveCoverUpscale(mode, prefs.coverFilter, prefs.filter, prefs.coverUpscaleThreshold);
+}
+
+export function storagePolicy() {
+  return {
+    default: coverPlan("auto"),
+    overrides: Object.fromEntries(Object.entries(overrides).map(([id, mode]) => [id, coverPlan(mode)])),
+  };
+}
+
+// Finish pending writes and preloads before changing disk and webview caches together.
+export async function maintainCovers<T>(work: () => Promise<T>): Promise<T> {
+  if (maintaining) throw Error("Cover maintenance in progress");
+  maintaining = true;
+  try {
+    await Promise.all(inFlight.values());
+    return await work();
+  } finally {
+    maintaining = false;
+  }
+}
+
+function variant(key: string) {
+  const filter = key.slice(0, key.indexOf(":"));
+  return filter + "/" + key.slice(key.lastIndexOf("/") + 1, key.lastIndexOf("."));
+}
+
+// Saving a different cover can prune the old file and all of its variants.
+// Re-selecting that image later must consult the host again.
+export function forgetReplacedCover(url: string) {
+  const suffix = ":" + url;
+  for (const key of resolved.keys()) if (key.endsWith(suffix)) resolved.delete(key);
+  for (const key of failed) if (key.endsWith(suffix)) failed.delete(key);
+  for (const key of inFlight.keys()) if (key.endsWith(suffix)) inFlight.delete(key);
+}
+
+export function forgetUpscales(removed?: string[]) {
+  if (!removed) {
+    // A failed directory walk may have removed part of the requested set.
+    resolved.clear();
+    failed.clear();
+    return;
+  }
+  const keys = new Set(removed);
+  for (const key of resolved.keys()) if (keys.has(variant(key))) resolved.delete(key);
+  for (const key of failed) if (keys.has(variant(key))) failed.delete(key);
+}
+
+export async function rebuildCover(gameId: string, cover: string): Promise<boolean> {
+  const plan = coverPlan(coverUpscaleMode(gameId));
+  if (!plan || !isLocalCoverUrl(cover)) return false;
+  return maintainCovers(async () => {
+    const url = await invoke<string | null>("cover_upscale", { cover, ...plan, refresh: true });
+    if (!url || !(await preload(url))) return false;
+    const key = `${plan.filter}:${plan.threshold}:${cover}`;
+    forgetUpscales([variant(key)]);
+    resolved.set(key, url);
+    return true;
+  });
+}
 
 function persist(): void {
   try {
@@ -81,12 +144,7 @@ export function expectedCoverNaturalWidth(
   if (!inTauri || !isLocalCoverUrl(coverUrl) || !(naturalWidth > 0) || !(naturalHeight > 0)) {
     return naturalWidth;
   }
-  const plan = resolveCoverUpscale(
-    coverUpscaleMode(gameId),
-    prefs.coverFilter,
-    prefs.filter,
-    prefs.coverUpscaleThreshold,
-  );
+  const plan = coverPlan(coverUpscaleMode(gameId));
   if (!plan || !needsCoverUpscale(naturalWidth, naturalHeight, plan.threshold)) return naturalWidth;
   const cacheKey = `${plan.filter}:${plan.threshold}:${coverUrl}`;
   if (failed.has(cacheKey)) return naturalWidth;
@@ -99,12 +157,7 @@ export function expectedCoverNaturalWidth(
  */
 export function resolvedCoverUrl(gameId: string, coverUrl: string | undefined): string | undefined {
   if (!isLocalCoverUrl(coverUrl)) return coverUrl;
-  const plan = resolveCoverUpscale(
-    coverUpscaleMode(gameId),
-    prefs.coverFilter,
-    prefs.filter,
-    prefs.coverUpscaleThreshold,
-  );
+  const plan = coverPlan(coverUpscaleMode(gameId));
   if (!plan) return coverUrl;
   const dims = naturalDims.get(coverUrl);
   if (dims && !needsCoverUpscale(dims[0], dims[1], plan.threshold)) return coverUrl;
@@ -133,23 +186,19 @@ export function requestCoverUpscale(
   if (!isLocalCoverUrl(coverUrl)) return;
   rememberCoverDimensions(coverUrl, naturalWidth, naturalHeight);
   if (!inTauri) return;
-  const plan = resolveCoverUpscale(
-    coverUpscaleMode(gameId),
-    prefs.coverFilter,
-    prefs.filter,
-    prefs.coverUpscaleThreshold,
-  );
+  const plan = coverPlan(coverUpscaleMode(gameId));
   if (!plan || !needsCoverUpscale(naturalWidth, naturalHeight, plan.threshold)) return;
   const cacheKey = `${plan.filter}:${plan.threshold}:${coverUrl}`;
-  if (resolved.has(cacheKey) || inFlight.has(cacheKey)) return;
-  inFlight.add(cacheKey);
-  void invoke<string | null>("cover_upscale", {
+  if (maintaining || resolved.has(cacheKey) || inFlight.has(cacheKey)) return;
+  const pending = invoke<string | null>("cover_upscale", {
     cover: coverUrl,
     filter: plan.filter,
     threshold: plan.threshold,
   })
     .then(async (upscaledUrl) => {
-      if (!upscaledUrl || !(await preload(upscaledUrl))) {
+      const ready = upscaledUrl && (await preload(upscaledUrl));
+      if (inFlight.get(cacheKey) !== pending) return;
+      if (!ready || !upscaledUrl) {
         failed.add(cacheKey);
         return;
       }
@@ -158,9 +207,10 @@ export function requestCoverUpscale(
     })
     .catch(() => {
       // Keep showing the original cover when GPU upscaling is unavailable.
-      failed.add(cacheKey);
+      if (inFlight.get(cacheKey) === pending) failed.add(cacheKey);
     })
     .finally(() => {
-      inFlight.delete(cacheKey);
+      if (inFlight.get(cacheKey) === pending) inFlight.delete(cacheKey);
     });
+  inFlight.set(cacheKey, pending);
 }

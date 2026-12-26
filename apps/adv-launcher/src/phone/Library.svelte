@@ -112,18 +112,21 @@
     view.clearSelection();
   }
 
-  /**
-   * One transition both ways, so a page closed while it opens turns around
-   * where it is. The floating page moves only its content, by `--away`.
-   */
-  function detailPage(_node: Element) {
+  // Fade the stationary glass and slide only the content. Animating an
+  // inherited custom property invalidates every descendant on each frame.
+  function detailPage(node: Element, part: "page" | "body") {
+    const body = part === "body";
     return ((options?: { direction: "in" | "out" }) => {
+      if (body && !floating) return { duration: 0 };
+      if (!body) node.setAttribute("data-moving", "");
       const leaving = options?.direction === "out";
       const entrance = animateDetail ? motionMs(floating ? "slow" : "medium") : 0;
       return {
         duration: leaving ? motionMs("base") : entrance,
         easing: cubicOut,
-        css: (t: number, u: number) => `opacity: ${t};` + (floating ? `--away: ${u}` : `transform: translateX(${u * 24}px)`),
+        css: (t: number, u: number) => body
+          ? `transform: translate3d(0, ${u * 36}px, 0)`
+          : `opacity: ${t};` + (floating ? "" : `transform: translateX(${u * 24}px)`),
       };
     }) as () => TransitionConfig;
   }
@@ -318,9 +321,10 @@
     style:--cover-hue={tint}
     role="dialog"
     aria-label={t("游戏详情")}
-    transition:detailPage
+    transition:detailPage={"page"}
+    onintroend={(event) => event.currentTarget.removeAttribute("data-moving")}
   >
-    <div class="page-body">
+    <div class="page-body" transition:detailPage={"body"}>
       <div class="back">
         <button class="icon-btn" onclick={closeDetail} aria-label={t("返回游戏库")}>
           <Icon name="chevron-left" size={22} stroke={1.6} />
@@ -614,6 +618,7 @@
     inset: 0;
     z-index: 5;
     overflow: hidden;
+    overflow: clip;
   }
   .page.floating {
     background-color: var(--bg);
@@ -621,9 +626,14 @@
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
   }
-  /* Keep the full-screen blur stationary. Only composite the detail content
-     during entry, without sampling a different slice of the grid every frame. */
-  .page.floating .page-body { translate: 0 calc(var(--away, 0) * 36px); }
+  /* Chromium repeats layout for native selects on each ancestor transform.
+     The metadata labels paint their own value and arrow. Keep the transparent
+     hit targets in place and skip only their interiors during motion. */
+  :global(:root:is([data-platform="android"], [data-simulated])) .page:global([data-moving]) :global(.meta select) {
+    content-visibility: hidden;
+    width: 100%;
+    height: 100%;
+  }
   .floating .detail-grid { padding: 20px; box-sizing: border-box; }
   .page-body, .grid-wrap.floating { scrollbar-width: none; }
   .page-body::-webkit-scrollbar, .grid-wrap.floating::-webkit-scrollbar { display: none; }

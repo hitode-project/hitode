@@ -478,16 +478,37 @@ impl Library {
     pub(crate) fn game_ids(&self) -> HashSet<String> {
         self.games.iter().map(|g| g.id.clone()).collect()
     }
-    pub(crate) fn referenced_covers(&self) -> HashSet<String> {
+    pub(crate) fn cover_references(&self) -> impl Iterator<Item = (&str, String)> {
         self.games
             .iter()
-            .flat_map(|g| stored_covers(&g.vndb, &g.works, &g.custom_cover, &g.immersive_cover))
-            .chain(self.records.iter().flat_map(|r| {
-                stored_covers(&r.vndb, &r.works, &r.custom_cover, &r.immersive_cover)
+            .map(|g| {
+                (
+                    &g.id,
+                    &g.vndb,
+                    &g.works,
+                    &g.custom_cover,
+                    &g.immersive_cover,
+                )
+            })
+            .chain(self.records.iter().map(|r| {
+                (
+                    &r.id,
+                    &r.vndb,
+                    &r.works,
+                    &r.custom_cover,
+                    &r.immersive_cover,
+                )
             }))
-            .map(crate::covers::normalize_stored)
-            .filter(|name| crate::covers::valid_name(name))
-            .collect()
+            .flat_map(|(id, vn, works, custom, immersive)| {
+                stored_covers(vn, works, custom, immersive)
+                    .map(crate::covers::normalize_stored)
+                    .filter(|name| crate::covers::valid_name(name))
+                    .map(move |name| (id.as_str(), name))
+            })
+    }
+
+    pub(crate) fn referenced_covers(&self) -> HashSet<String> {
+        self.cover_references().map(|(_, name)| name).collect()
     }
     pub(crate) fn save(&self) -> io::Result<()> {
         fs::create_dir_all(self.data_dir())?;
@@ -1630,6 +1651,53 @@ mod tests {
         let lib = Library::load(dir.join("app")).unwrap();
         (dir, lib)
     }
+    // spec: HOST-LIB-13
+    #[test]
+    fn replacing_custom_covers_reclaims_previous_images_and_all_upscales() {
+        use crate::covers;
+        let (dir, mut lib) = fixture("replace-covers");
+        let app = dir.join("app");
+        let root = covers::directory(&app);
+        let game = lib.add(&dir, "game.exe", 932, "Display").unwrap();
+        let default = covers::store(&app, "v17", "image/png", b"default").unwrap();
+        lib.set_metadata(
+            &game.id,
+            Some(crate::metadata::Novel {
+                id: "v17".into(),
+                title: "Title".into(),
+                cover: Some(default.clone()),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap();
+        let mut previous = Vec::new();
+        for image in [b"A", b"B", b"C"] {
+            let current = covers::store(&app, "custom", "image/png", image).unwrap();
+            lib.set_custom_cover(&game.id, Some(current.clone()), false)
+                .unwrap();
+            for path in previous.drain(..) {
+                assert!(!Path::new(&path).exists());
+            }
+            assert!(root.join(&default).is_file());
+            previous.push(root.join(&current));
+            let name = covers::upscaled_cache_name(&current).unwrap();
+            for filter in covers::UPSCALED_FILTERS {
+                let path = covers::upscaled_path(&app, filter, &name).unwrap();
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(&path, b"upscaled").unwrap();
+                previous.push(path);
+            }
+            lib = Library::load(app.clone()).unwrap();
+            assert_eq!(
+                lib.referenced_covers(),
+                HashSet::from([default.clone(), current])
+            );
+            assert!(previous.iter().all(|path| path.is_file()));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // spec: HOST-VNDB-1
     #[test]
     fn custom_cover_survives_linking_archival_and_protected_refresh() {
@@ -1901,6 +1969,23 @@ mod tests {
         assert_eq!(loaded.games[0].title, "Custom name");
         assert_eq!(loaded.games[0].folder, game.folder);
         assert_eq!(loaded.games[0].exe, game.exe);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-VNDB-8, HOST-LIB-6
+    #[test]
+    fn failed_tracking_change_keeps_the_committed_setting_and_can_retry() {
+        let (dir, mut lib) = fixture("tracking-write");
+        lib.track_play_time = false;
+        lib.save().unwrap();
+        let tmp = lib.path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(lib.change_tracking(true).is_err());
+        assert!(!lib.track_play_time);
+        assert!(!Library::load(dir.join("app")).unwrap().track_play_time);
+        fs::remove_dir(tmp).unwrap();
+        lib.change_tracking(true).unwrap();
+        assert!(Library::load(dir.join("app")).unwrap().track_play_time);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2429,9 +2514,31 @@ fn tracking_default() -> bool {
     true
 }
 
+impl Library {
+    fn change_tracking(&mut self, enabled: bool) -> io::Result<()> {
+        let previous = self.track_play_time;
+        if previous == enabled {
+            return Ok(());
+        }
+        self.track_play_time = enabled;
+        if let Err(error) = self.save() {
+            self.track_play_time = previous;
+            return Err(error);
+        }
+        #[cfg(not(windows))]
+        {
+            crate::save_sync::history::set_tracking(enabled);
+            crate::save_sync::bump_local_head_seq(self.data_dir());
+        }
+        Ok(())
+    }
+}
+
 #[tauri::command]
-pub fn set_tracking(state: Store<'_>, enabled: bool) -> Reply<()> {
+pub fn set_tracking(state: Store<'_>, enabled: Option<bool>) -> Reply<bool> {
     let mut library = state.lock().unwrap();
-    library.track_play_time = enabled;
-    reply(library.save())
+    if let Some(enabled) = enabled {
+        reply(library.change_tracking(enabled))?;
+    }
+    Ok(library.track_play_time)
 }
