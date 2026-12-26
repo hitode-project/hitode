@@ -282,9 +282,11 @@ pub(crate) enum State {
 }
 
 pub struct Context {
-    /// Last audio trap, measured by the same guest clock as wait deadlines.
+    /// Last audio trap or observed reference on the guest wait clock.
     pub audio_call_us: Option<u64>,
-    /// Guest audio reference calls conservatively protect this thread for its lifetime.
+    /// Most recent audio activity other than a passive playback status poll.
+    pub audio_service_us: Option<u64>,
+    /// Audio references since the execution owner last sampled this context.
     pub audio_guest: Option<crate::GuestWord>,
     pub suspend_count: u32,
     pub completion: std::sync::Arc<crate::process::Completion>,
@@ -721,6 +723,7 @@ mod active_tests {
         let thread_handle = sys.objects.insert(Object::Thread { ctx: id });
         sys.contexts.push(super::Context {
             audio_call_us: None,
+            audio_service_us: None,
             audio_guest: None,
             suspend_count: 0,
             completion: std::sync::Arc::new(crate::process::Completion::default()),

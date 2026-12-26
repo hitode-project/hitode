@@ -226,6 +226,173 @@ pub(super) fn raster_status(
     })
 }
 
+/// One ordinary queue slot plus the maximum extra wait allowed by GFX-PACE-1.
+const MAX_EXTRA: u32 = 7;
+const WINDOW: u32 = MAX_EXTRA + 1;
+
+#[derive(Clone, Copy)]
+pub(super) struct Slot {
+    pub end: u64,
+    pub hz: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Extension {
+    pub slot: Slot,
+    pub extra: u32,
+}
+
+impl Extension {
+    fn deadline(
+        self,
+        now: u64,
+        vsync: Option<(std::time::Duration, std::time::Duration)>,
+    ) -> Option<u64> {
+        let mut at = self.slot.end;
+        for _ in 1..self.extra {
+            at = take_slot(now, self.slot.hz, vsync, Some(at)).ok()?.1?;
+        }
+        Some(at)
+    }
+}
+
+/// Count completed Presents, independently of snapped vsync timestamps.
+/// A run starts with a new image and ends at the next change.
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    repeats: u32,
+    extra: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Cadence {
+    current: Run,
+    previous: Run,
+    period: Option<u32>,
+    check_earlier: bool,
+}
+
+impl Cadence {
+    pub(super) fn publish(&mut self, paced: bool) {
+        if !paced || self.current.repeats == 0 {
+            *self = Self::default();
+            return;
+        }
+        let run = std::mem::take(&mut self.current);
+        let last = std::mem::replace(&mut self.previous, run);
+        let count = run.repeats.saturating_add(1);
+        // Only two ordinary runs with different counts can establish a
+        // prediction. A wait never increases it, even if it took many vsyncs.
+        self.check_earlier = run.extra != 0 && run == last;
+        self.period = if run.extra != 0 {
+            // A useful wait must save Presents. For two identical shortened
+            // runs, wake one slot earlier next time. If the count stays the
+            // same across different waits, treat it as Present-driven.
+            self.period.filter(|&period| {
+                count < period && (run.repeats != last.repeats || self.check_earlier)
+            })
+        } else if last.extra == 0 && last.repeats != 0 && last.repeats != run.repeats {
+            Some(count.min(last.repeats.saturating_add(1)))
+        } else {
+            None
+        };
+    }
+
+    pub(super) fn extra(&mut self) -> u32 {
+        let run = &mut self.current;
+        run.repeats = run.repeats.saturating_add(1);
+        // Always preserve a single repeat, even across a cadence change.
+        if run.repeats == 1 {
+            return 0;
+        }
+        let extra = if run.repeats >= WINDOW && run.repeats > self.previous.repeats {
+            // No change by the end of a full observation window or by
+            // the previous run length. Bound each further wait separately.
+            MAX_EXTRA
+        } else if run.extra == 0
+            && let Some(period) = self.period
+        {
+            let remaining = period.saturating_sub(run.repeats);
+            if remaining <= 1 {
+                return 0;
+            }
+            remaining.min(MAX_EXTRA) - u32::from(self.check_earlier)
+        } else {
+            return 0;
+        };
+        run.extra = run.extra.saturating_add(extra);
+        extra
+    }
+}
+
+struct RepeatWait {
+    event: adv_machine::Handle,
+    input: bool,
+}
+
+/// Wake presenters immediately on host input, including a tap released
+/// before the guest can drain its event queue.
+pub fn interrupt_repeat(sys: &mut adv_machine::Sys, ext: &mut Ext) {
+    if let Some(wait) = ext.try_get_mut::<RepeatWait>() {
+        wait.input = true;
+        sys.set_event(wait.event);
+    }
+}
+
+pub(super) fn take_input(ext: &mut Ext) -> bool {
+    ext.try_get_mut::<RepeatWait>()
+        .is_some_and(|wait| std::mem::take(&mut wait.input))
+}
+
+/// Only the presenting context waits. The ordinary slot stays unchanged
+/// so input never owes missed slots.
+pub(super) fn repeat(env: &mut Env<'_>, extension: Extension) -> Option<Outcome> {
+    if !env.sys.has_frame_pacer() || env.sys.frame_pacer_input_held() || take_input(env.ext) {
+        return None;
+    }
+    let now = env.sys.clock.now_us();
+    // PROC-MACH-8: charge guest references on the same clock as audio traps.
+    let horizon = (u64::from(WINDOW) * 1_000_000).div_ceil(u64::from(extension.slot.hz));
+    if extension.slot.end <= now
+        || env
+            .sys
+            .observe_audio_service(env.context)
+            .is_some_and(|at| now.saturating_sub(at) <= horizon)
+        || env
+            .ext
+            .try_get::<crate::dsound::Sound>()
+            .is_some_and(|s| s.feeds_playback(&env.sys.objects, env.context, now))
+    {
+        return None;
+    }
+    let at = extension.deadline(now, (env.ext.get::<State>().provider.vsync)(env.ext))?;
+    let handle = if let Some(wait) = env.ext.try_get_mut::<RepeatWait>() {
+        env.sys.reset_event(wait.event);
+        wait.event
+    } else {
+        let event = env.sys.objects.insert(adv_machine::Object::Event {
+            manual_reset: true,
+            signaled: false,
+        });
+        if event == 0 {
+            return None;
+        }
+        env.ext.insert(RepeatWait {
+            event,
+            input: false,
+        });
+        event
+    };
+    env.sys.keep_exact_deadline();
+    Some(Outcome::block_then_return(
+        Wait::Object {
+            handle,
+            deadline: Some(at),
+        },
+        0,
+    ))
+}
+
 pub(super) fn finish(
     env: &mut Env<'_>,
     deadline: Option<u64>,
@@ -267,6 +434,125 @@ mod tests {
         occluded: bool,
         held: Arc<AtomicBool>,
     }
+
+    // spec: GFX-PACE-1, GFX-REC-2
+    #[test]
+    fn counted_animation_keeps_ordinary_slots_even_after_a_static_image() {
+        for display in [60u64, 72, 90, 120, 144] {
+            for hold in 1..=8 {
+                for still in [0, 10] {
+                    let mut cadence = Cadence::default();
+                    let mut now = 0;
+                    let mut previous = None;
+                    let period = 1_000_000_000u64.div_ceil(display);
+                    for i in 0..240 {
+                        now += 3000;
+                        let grid = Some((
+                            std::time::Duration::from_nanos(now * 1000 % period),
+                            std::time::Duration::from_nanos(period),
+                        ));
+                        let (wake, end) = take_slot(now, 60, grid, previous).unwrap();
+                        let end = end.unwrap();
+                        previous = Some(end);
+                        let changed = i == 0 || (i >= still && (i - still) % hold == 0);
+                        let extra = if changed {
+                            cadence.publish(true);
+                            0
+                        } else {
+                            cadence.extra()
+                        };
+                        if i >= still {
+                            assert_eq!(
+                                extra, 0,
+                                "{display} Hz, hold {hold}, lead {still}, frame {i}"
+                            );
+                        }
+                        if extra == 0 {
+                            now = wake.unwrap_or(now);
+                        } else {
+                            now = Extension {
+                                slot: Slot { end, hz: 60 },
+                                extra,
+                            }
+                            .deadline(now, grid)
+                            .unwrap();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // spec: GFX-PACE-1
+    #[test]
+    fn repeated_redraws_recover_after_an_unpaced_present() {
+        let mut c = Cadence::default();
+        c.publish(true);
+        c.publish(false);
+        assert_eq!(c.extra(), 0);
+        assert!((4..60).any(|_| c.extra() != 0));
+    }
+
+    // spec: GFX-PACE-1, GFX-REC-2
+    #[test]
+    fn only_unextended_runs_can_change_the_observed_period() {
+        let mut c = Cadence::default();
+        for count in [7, 8] {
+            c.publish(true);
+            for _ in 1..count {
+                assert_eq!(c.extra(), 0);
+            }
+        }
+        for count in [3, 4, 3, 4] {
+            c.publish(true);
+            assert_eq!(c.extra(), 0);
+            assert_eq!(c.extra(), 5);
+            for _ in 3..count {
+                assert_eq!(c.extra(), 0);
+            }
+        }
+        c.publish(true);
+        c.publish(true);
+        for _ in 1..WINDOW {
+            assert_eq!(c.extra(), 0);
+        }
+        assert_eq!(c.extra(), MAX_EXTRA);
+    }
+    // spec: GFX-PACE-1
+    #[test]
+    fn a_new_counted_animation_replaces_a_slow_cadence() {
+        for hold in 2..=16 {
+            let mut c = Cadence::default();
+            for count in [7, 8, hold, hold, hold] {
+                c.publish(true);
+                for _ in 1..count {
+                    c.extra();
+                }
+            }
+            for _ in 0..50 {
+                c.publish(true);
+                for _ in 1..hold {
+                    assert_eq!(c.extra(), 0, "hold {hold}");
+                }
+            }
+        }
+    }
+    // spec: GFX-PACE-1
+    #[test]
+    fn equal_counts_across_different_waits_discard_the_prediction() {
+        let mut c = Cadence::default();
+        let mut draw = |count| {
+            c.publish(true);
+            (1..count).map(|_| c.extra()).sum::<u32>()
+        };
+        assert_eq!(draw(7), 0);
+        assert_eq!(draw(8), 0);
+        assert_eq!(draw(3), 5);
+        assert_eq!(draw(3), 5);
+        assert_eq!(draw(3), 4);
+        assert_eq!(draw(3), 0);
+    }
+
     fn fixture(
         jit: bool,
         interval: u32,

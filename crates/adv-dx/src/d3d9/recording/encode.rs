@@ -10,7 +10,7 @@ fn draw_at(
     n: usize,
 ) -> Option<(&fixed::Draw, Option<smallvec::SmallVec<[Rect; 8]>>)> {
     let entry = f.plan.as_ref().unwrap().at(&f.core, n)?;
-    match &entry.payload.operation {
+    match &*entry.payload.operation {
         Operation::Draw(draw) => Some((draw, entry.effective_scissors)),
         _ => None,
     }
@@ -214,7 +214,7 @@ pub(super) fn run(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
         first,
         (start..end).map(|n| {
             let command = f.core.commands[n].as_ref().unwrap();
-            let Operation::Draw(draw) = &command.operation else {
+            let Operation::Draw(draw) = &*command.operation else {
                 unreachable!()
             };
             (

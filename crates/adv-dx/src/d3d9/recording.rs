@@ -108,8 +108,27 @@ impl crate::record::Front for Payload {
     }
 }
 
+/// Keep the immutable preparation alive until retirement. Most of these
+/// commands can be dropped by the damage plan without copying a draw.
+#[allow(clippy::large_enum_variant)] // Direct captures must stay allocation-free.
+enum PayloadOp {
+    Owned(Operation),
+    Shared(Arc<key::Prepared>),
+}
+
+impl std::ops::Deref for PayloadOp {
+    type Target = Operation;
+
+    fn deref(&self) -> &Operation {
+        match self {
+            Self::Owned(operation) => operation,
+            Self::Shared(p) => &p.operation,
+        }
+    }
+}
+
 struct Recorded {
-    operation: Operation,
+    operation: PayloadOp,
     vertices: Option<std::ops::Range<usize>>,
     prior_queries: u64,
 }
@@ -169,6 +188,7 @@ pub(super) struct Recording {
     next: u64,
     /// Borrowed surface id of the last successful submission, before FLIP rotation.
     pub(super) submitted: Option<u32>,
+    cadence: pacing::Cadence,
     pub(super) last_copy: Option<(u32, presentation::Copy)>,
     presented: Option<(Completion, Option<u64>)>,
     readback: Option<adv_device::gpu::Readback>,
@@ -323,7 +343,7 @@ fn token(env: &mut Env<'_>, owner: Id) -> u64 {
 }
 pub(super) fn query_pixels(f: &Recording, queries: &mut queries::DeviceState) -> u64 {
     for command in f.core.commands[queries.scanned..].iter().flatten() {
-        if let Operation::Draw(draw) = &command.operation {
+        if let Operation::Draw(draw) = &*command.operation {
             let area = u64::from(draw.target.image.width()) * u64::from(draw.target.image.height());
             queries.pixels = queries.pixels.wrapping_add(area);
         }
@@ -570,31 +590,41 @@ fn append(
         writes: &[],
         ..effects
     };
-    let (mut operation, reads, samples, writes, traced) = match p {
+    let (operation, reads, samples, writes, traced) = match p {
         Cow::Owned(key::Prepared {
             operation,
             ref reads,
             ref samples,
             ref writes,
             ..
-        }) => (operation, reads, samples, writes, None),
-        Cow::Borrowed(p) => (
-            p.operation.clone(),
-            &p.reads,
-            &p.samples,
-            &p.writes,
-            Some(p),
-        ),
+        }) => (PayloadOp::Owned(operation), reads, samples, writes, None),
+        Cow::Borrowed(p) => {
+            let operation = match (entry, target, &p.operation) {
+                (Some(entry), Some(target), Operation::Draw(draw))
+                    if draw.target.image.id() == target.image.id()
+                        && target.depth().is_none()
+                        && draw.target.depth().is_none()
+                        && target.extra_colors().is_empty()
+                        && draw.target.extra_colors().is_empty() =>
+                {
+                    PayloadOp::Shared(entry.prepared.clone())
+                }
+                (_, Some(target), Operation::Draw(draw)) => {
+                    let mut draw = draw.clone();
+                    draw.target = target;
+                    PayloadOp::Owned(Operation::Draw(draw))
+                }
+                _ => PayloadOp::Owned(p.operation.clone()),
+            };
+            (operation, &p.reads, &p.samples, &p.writes, Some(p))
+        }
     };
-    if let (Some(target), Operation::Draw(draw)) = (target, &mut operation) {
-        draw.target = target;
-    }
-    let is_draw = matches!(&operation, Operation::Draw(_));
-    let fixed = matches!(&operation, Operation::Draw(d) if d.fixed_vertex.is_some() || d.programmable.is_none());
+    let is_draw = matches!(&*operation, Operation::Draw(_));
+    let fixed = matches!(&*operation, Operation::Draw(d) if d.fixed_vertex.is_some() || d.programmable.is_none());
     let captured = vertices.is_some();
-    let fresh = matches!(&operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_)));
+    let fresh = matches!(&*operation, Operation::Upload { pixels, .. } if matches!(pixels.key(), UploadKey::Admission(_)));
     #[cfg(feature = "d3d9-counters")]
-    let op_bytes = match &operation {
+    let op_bytes = match &*operation {
         Operation::Draw(d) => d.programmable.as_ref().map_or(bytes, |draw| {
             bytes - draw.streams.iter().map(|s| s.bytes.len()).sum::<usize>()
                 + std::mem::size_of_val(draw.as_ref())
@@ -682,7 +712,7 @@ fn append(
             if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
                 && d.queries.scanned > len
             {
-                if let Operation::Draw(draw) = recorded.operation {
+                if let Operation::Draw(draw) = &*recorded.operation {
                     let area = u64::from(draw.target.image.width())
                         * u64::from(draw.target.image.height());
                     d.queries.pixels = d.queries.pixels.wrapping_sub(area);
@@ -921,14 +951,14 @@ pub(super) fn flush(
             planned.retains_aspects,
         );
         let mut command = f.core.commands[head].take().unwrap();
-        let original = if let Operation::Clear {
+        let original = if let PayloadOp::Owned(Operation::Clear {
             target,
             outputs,
             rectangle,
             color,
             depth,
             stencil,
-        } = &mut command.operation
+        }) = &mut command.operation
         {
             let rest = (
                 color.filter(|_| mask & 1 == 0),
@@ -947,14 +977,14 @@ pub(super) fn flush(
             if original.is_some() {
                 f.core.commands[head] = Some(Recorded {
                     prior_queries: command.prior_queries,
-                    operation: Operation::Clear {
+                    operation: PayloadOp::Owned(Operation::Clear {
                         target: target.clone(),
                         outputs: *outputs,
                         rectangle: *rectangle,
                         color: rest.0,
                         depth: rest.1,
                         stencil: rest.2,
-                    },
+                    }),
                     vertices: None,
                 });
             }
@@ -967,14 +997,15 @@ pub(super) fn flush(
         };
         // The retained template survives a busy draw. Only the encoder
         // materializes the captured vertices.
-        let captured =
-            if let (Some(range), Operation::Draw(draw)) = (&command.vertices, &command.operation) {
-                let mut draw = draw.clone();
-                fast::materialize(&mut draw, &f.vertices[range.clone()]);
-                Some(Operation::Draw(draw))
-            } else {
-                None
-            };
+        let captured = if let (Some(range), Operation::Draw(draw)) =
+            (&command.vertices, &*command.operation)
+        {
+            let mut draw = draw.clone();
+            fast::materialize(&mut draw, &f.vertices[range.clone()]);
+            Some(Operation::Draw(draw))
+        } else {
+            None
+        };
         let operation = captured.as_ref().unwrap_or(&command.operation);
         let mut cursor = f.core.cursor;
         let result = if let Some(scissors) = &scissors {
@@ -1026,7 +1057,7 @@ pub(super) fn flush(
             Err(Error::Busy) => {
                 let f = frame(env, owner);
                 if let Some(original) = original {
-                    command.operation = original;
+                    command.operation = PayloadOp::Owned(original);
                 }
                 f.core.commands[head] = Some(command);
                 f.core.retire(f.plan.as_ref().unwrap(), cursor);
@@ -1036,7 +1067,7 @@ pub(super) fn flush(
             result => {
                 if let Operation::Upload {
                     resource, level, ..
-                } = &command.operation
+                } = &*command.operation
                 {
                     release_upload(env, owner, *resource, *level, false);
                 }
@@ -1334,6 +1365,7 @@ pub(super) fn present_operation(
     hwnd: u32,
     surface: u32,
     deadline: Option<u64>,
+    repeat_slot: Option<pacing::Slot>,
     copy: Option<(Id, presentation::Copy)>,
 ) -> Outcome {
     dirty::flush_all(env, owner, move |env| {
@@ -1350,6 +1382,7 @@ pub(super) fn present_operation(
                 token,
                 surface,
                 deadline,
+                repeat_slot,
                 copy,
             },
         )
@@ -1395,10 +1428,11 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
 pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, Error> {
     let Operation::Present {
         owner,
-        hwnd: _,
+        hwnd,
         token,
         surface,
         deadline,
+        repeat_slot,
         copy,
     } = operation
     else {
@@ -1412,13 +1446,34 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         .check()?;
     enter(env, *owner, *token, Reason::Present)?;
     let flip = presentation::prepare_flip(env, *owner)?;
-    let presentation = hash((surface, copy.map(|(_, c)| c.key())));
+    let presentation = hash((hwnd, surface, copy.map(|(_, c)| c.key())));
     let copy_baseline = copy.map(|(_, copy)| (*surface, copy));
     let verify = env.ext.get::<State>().verify_frames;
-    let serial = (env.ext.get::<State>().provider.presentation_serial)(env.ext);
+    let output = env.ext.get::<State>().provider.presentation_serial;
+    let serial = frame(env, *owner)
+        .submitted
+        .and_then(|front| output(env.ext, *hwnd, front));
+    // A tap can end between Presents. Discard the run it interrupted,
+    // including a long static image, before observing the new one.
+    let interrupted = pacing::take_input(env.ext);
     let f = frame(env, *owner);
+    if interrupted || flip || verify || !f.core.same_output(presentation, serial) {
+        f.cadence = pacing::Cadence::default();
+    }
     let repeat = !flip && f.core.repeated(presentation, serial);
     if repeat && !verify {
+        // A Present with no backbuffer work can itself be a guest clock.
+        let repeat_slot = repeat_slot.filter(|_| {
+            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner) else {
+                return false;
+            };
+            d.back_buffer.is_some_and(|id| {
+                d.frame
+                    .core
+                    .contents
+                    .had_base(&key::content(env, id, None, 0))
+            })
+        });
         let provider = env.ext.get::<State>().provider;
         // COPY presents the preserved destination, even on an elided frame.
         let front = frame(env, *owner).submitted.unwrap();
@@ -1432,6 +1487,19 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
             copy_baseline,
             Some(serial),
         );
+        let cadence = &mut frame(env, *owner).cadence;
+        if let Some(slot) = repeat_slot {
+            let extra = cadence.extra();
+            if extra != 0 {
+                return Ok(Completion::Repeated {
+                    serial,
+                    deadline: *deadline,
+                    extension: pacing::Extension { slot, extra },
+                });
+            }
+        } else {
+            cadence.publish(false);
+        }
         return Ok(Completion::Presented(serial, *deadline));
     }
     if frame(env, *owner).plan.is_none() {
@@ -1504,23 +1572,26 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
-        let visible =
-            (env.ext.get::<State>().provider.presentation_serial)(env.ext).map(|_| serial);
         let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, *owner)
         else {
             unreachable!()
         };
-        d.frame.submitted = Some(if copy.is_some() {
+        let front = if copy.is_some() {
             d.front.unwrap()
         } else {
             *surface
-        });
+        };
+        d.frame.submitted = Some(front);
+        let visible = output(env.ext, *hwnd, front).map(|_| serial);
         d.frame.presented = Some((completion, visible));
     }
     if verify {
         verify_pixels(env, *owner, *surface, copy.is_some(), repeat)?;
     }
     let (completion, serial) = frame(env, *owner).presented.take().unwrap();
+    frame(env, *owner)
+        .cadence
+        .publish(serial.is_some() && repeat_slot.is_some());
     finish(env, *owner, *token, presentation, copy_baseline, serial);
     if flip {
         frame(env, *owner).baseline = None;
@@ -1629,7 +1700,7 @@ impl Recording {
             .commands
             .iter()
             .flatten()
-            .map(|command| &command.operation)
+            .map(|command| &*command.operation)
     }
 
     pub(super) fn force_limit(&mut self) {
@@ -1645,9 +1716,11 @@ pub(super) fn command_keys(env: &mut Env<'_>, pointer: u32) -> Vec<u128> {
     let commands = std::mem::take(&mut frame(env, owner).core.commands);
     let mut keys = Vec::new();
     for mut command in commands.into_iter().flatten() {
-        let prepared = key::prepare(env, owner, command.operation).ok().unwrap();
+        let prepared = key::prepare(env, owner, (*command.operation).clone())
+            .ok()
+            .unwrap();
         keys.push(prepared.key);
-        command.operation = prepared.operation;
+        command.operation = PayloadOp::Owned(prepared.operation);
         frame(env, owner).core.commands.push(Some(command));
     }
     keys

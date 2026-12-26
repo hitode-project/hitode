@@ -65,7 +65,7 @@ fn fixture_with_limits(limits: adv_machine::ObjectLimits) -> Fixture {
         p.serial += 1;
         Ok(p.serial)
     };
-    state.provider.presentation_serial = |ext| {
+    state.provider.presentation_serial = |ext, _, _| {
         let p = ext.get::<Presents>();
         (!p.detached).then_some(p.serial)
     };

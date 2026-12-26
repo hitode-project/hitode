@@ -648,7 +648,7 @@ fn install_surfaces(env: &mut Env<'_>) {
         let copy = env.ext.get::<State>().provider.present_copy;
         copy(env, hwnd, surface, None, gpu)
     };
-    state.provider.presentation_serial = |ext| Some(ext.get::<Surfaces>().serial);
+    state.provider.presentation_serial = |ext, _, _| Some(ext.get::<Surfaces>().serial);
     state.provider.repeat = |ext, _| {
         let s = ext.get_mut::<Surfaces>();
         s.serial += 1;

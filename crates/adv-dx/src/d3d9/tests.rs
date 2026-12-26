@@ -37,7 +37,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         present_copy: |_, _, _, _, _| unreachable!(),
         front_image: |_, _| unreachable!(),
         repeat: |_, _| unreachable!(),
-        presentation_serial: |_| Some(0),
+        presentation_serial: |_, _, _| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
         window: |_, _, _, _| Some((16, 12)),
@@ -422,6 +422,99 @@ fn parent_reference_limit_refuses_resource_resurrection_without_mutating_counts(
     assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
     assert!(add_ref(&mut env, resource).is_none());
     assert_eq!(com(&env).references(&env.sys.objects, id), Some(0));
+}
+
+// spec: GFX-PACE-1, GFX-REC-2, PROC-MACH-8
+#[test]
+fn repeated_present_waits_only_with_a_display_and_yields_to_input() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Display(AtomicBool);
+    impl adv_machine::frame_spin::FramePacer for Display {
+        fn until_vsync(&self) -> Option<std::time::Duration> {
+            None
+        }
+        fn input_held(&self) -> bool {
+            self.0.load(Ordering::Relaxed)
+        }
+    }
+    let mut m = machine();
+    m.spawn("present", adv_machine::layout::PARK_ADDR, &[], 0x10000)
+        .unwrap();
+    let mut env = Env {
+        context: m.sys.current,
+        cpu: &mut m.cpu,
+        sys: &mut m.sys,
+        ext: &mut m.ext,
+        thunk: 0,
+    };
+    let now = env.sys.clock.now_us();
+    let end = pacing::deadline(now, 1, 60, false, None, None)
+        .unwrap()
+        .unwrap();
+    let repeated = |end| Completion::Repeated {
+        serial: 1,
+        deadline: None,
+        extension: pacing::Extension {
+            slot: pacing::Slot { end, hz: 60 },
+            extra: 4,
+        },
+    };
+    assert!(matches!(
+        completed(&mut env, repeated(end)),
+        Outcome::Return(0)
+    ));
+    let display = Arc::new(Display(AtomicBool::new(false)));
+    env.sys.set_frame_pacer(Some(display.clone()), None);
+    env.sys
+        .context(env.context)
+        .audio_guest
+        .as_ref()
+        .unwrap()
+        .store(1);
+    assert!(matches!(
+        completed(&mut env, repeated(end)),
+        Outcome::Return(0)
+    ));
+    assert_eq!(env.sys.observe_audio_service(env.context), Some(now));
+    env.sys.clock.advance_to(now + 50_000);
+    assert!(matches!(
+        completed(&mut env, repeated(end + 50_000)),
+        Outcome::Return(0)
+    ));
+    env.sys.clock.advance_to(now + 200_000);
+    let end = end + 200_000;
+    let Outcome::Block {
+        wait: Wait::Object {
+            handle,
+            deadline: Some(at),
+        },
+        ..
+    } = completed(&mut env, repeated(end))
+    else {
+        panic!("repeat did not park")
+    };
+    assert_eq!(at, end + 50_000);
+    assert!(!env.sys.try_acquire(handle));
+    interrupt_repeat(env.sys, env.ext);
+    assert!(env.sys.try_acquire(handle));
+    assert!(matches!(
+        completed(&mut env, repeated(end)),
+        Outcome::Return(0)
+    ));
+    assert!(
+        matches!(completed(&mut env, Completion::Presented(2, Some(end))),
+        Outcome::Block { wait: Wait::Until(at), .. } if at == end)
+    );
+    display.0.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        completed(&mut env, repeated(end)),
+        Outcome::Return(0)
+    ));
+    display.0.store(false, Ordering::Relaxed);
+    assert!(matches!(completed(&mut env, repeated(end)),
+        Outcome::Block { wait: Wait::Object { handle: h, .. }, .. } if h == handle));
+    assert!(!env.sys.try_acquire(handle));
 }
 
 // spec: GFX-PACE-1

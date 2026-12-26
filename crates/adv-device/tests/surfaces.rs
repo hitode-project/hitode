@@ -62,6 +62,61 @@ fn store() -> Store {
     Store::new(5, 4, 16, 65520, Snapshot::default()).unwrap()
 }
 
+// spec: DEV-FRAME-1, GFX-REC-2
+#[cfg(feature = "gpu")]
+#[test]
+fn deferred_native_repeat_requires_the_latest_shared_publication() {
+    use adv_device::{
+        frame::test_support::CapturePresenter,
+        gpu::Gpu,
+        surface::{Region, SurfaceStore},
+    };
+    let (device, queue) = adv_gpu::Device::open(&adv_gpu::queue::DeviceOptions {
+        software: !cfg!(any(target_vendor = "apple", target_os = "android")),
+        ..Default::default()
+    })
+    .unwrap();
+    let (presenter, frames) = CapturePresenter::new();
+    let mut gpu = Gpu::request_with_presenter(device, queue, Box::new(presenter)).unwrap();
+    let mut make = |color| {
+        let mut store = SurfaceStore::new(5, 4, 16, 65520, Default::default()).unwrap();
+        store.set_deferred_presentation(true).unwrap();
+        let target = gpu.target(5, 4, false).unwrap();
+        gpu.clear(&target, Some(color), None).unwrap();
+        let id = store.insert_native(target).unwrap();
+        (store, id)
+    };
+    let (mut a, first) = make([1., 0., 0., 1.]);
+    let (mut b, second) = make([0., 1., 0., 1.]);
+    let next = || {
+        frames
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+    };
+    assert_eq!(a.output_serial(), None);
+    a.present_native(first, None, &mut gpu).unwrap();
+    let original = next();
+    assert_eq!(a.output_serial(), Some(1));
+    // A different store can publish with exactly the same guest serial.
+    b.present_native(second, None, &mut gpu).unwrap();
+    assert_eq!(a.output_serial(), None);
+    assert_eq!(b.output_serial(), Some(1));
+    assert!(next().pixels.bgra != original.pixels.bgra);
+    assert_eq!(b.repeat_native_frame(second).unwrap(), 2);
+    assert_eq!(b.output_serial(), Some(2));
+    a.present_native(first, Some(Region::empty((5, 4))), &mut gpu)
+        .unwrap();
+    let restored = next();
+    assert!(restored.damage.is_whole());
+    assert_eq!(restored.pixels.bgra, original.pixels.bgra);
+    assert_eq!(b.output_serial(), None);
+    assert_eq!(a.output_serial(), Some(2));
+    a.transfer_frame_mailbox_to(&mut b, &Memory::new(false))
+        .unwrap();
+    assert_eq!(a.output_serial(), None);
+    assert_eq!(b.output_serial(), None);
+}
+
 // spec: HOST-VIEW-10, WINE-GFX-10, DEV-FRAME-11
 #[cfg(feature = "gpu")]
 #[test]

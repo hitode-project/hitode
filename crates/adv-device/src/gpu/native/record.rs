@@ -531,6 +531,7 @@ impl WorkerShared {
 
 pub(super) struct WorkerHandle {
     shared: Arc<WorkerShared>,
+    pub(super) publication: std::cell::Cell<Option<u64>>,
     batch: RefCell<Vec<WorkerItemEntry>>,
     next_facade: AtomicU64,
     join: Option<std::thread::JoinHandle<()>>,
@@ -552,6 +553,7 @@ impl WorkerHandle {
             .map_err(|error| Error::Unavailable(error.to_string()))?;
         Ok(Self {
             shared,
+            publication: std::cell::Cell::new(None),
             batch: RefCell::new(Vec::with_capacity(WORKER_BATCH)),
             next_facade: AtomicU64::new(1),
             join: Some(join),
@@ -706,6 +708,8 @@ impl WorkerHandle {
     }
 
     pub(super) fn push_present(&self, item: WorkerItem) {
+        self.publication
+            .set(self.publication.get().and_then(|n| n.checked_add(1)));
         self.shared.in_flight_frames.fetch_add(1, Ordering::AcqRel);
         self.push_boundary(item, 0);
     }

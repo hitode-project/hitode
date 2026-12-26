@@ -1,5 +1,7 @@
 //! Ordered preparation reuse and backoff for unused target histories and
 //! high-churn draw buckets on mixed targets.
+//! Keep the position indexes across frame swaps. Matching runs only
+//! replace their entries; the first changed key rebuilds the suffix.
 use super::{Arc, HashMap, damage, passes};
 use smallvec::SmallVec;
 
@@ -31,16 +33,56 @@ const BUCKET_REST_MIN_DRAWS: u32 = 8;
 struct Sequence<E> {
     previous: Vec<Arc<E>>,
     next: Vec<Arc<E>>,
-    exemplar: HashMap<u128, usize>,
-    next_exemplar: HashMap<u128, usize>,
-    content_index: HashMap<(u128, u64), SmallVec<[usize; 2]>>,
-    next_content_index: HashMap<(u128, u64), SmallVec<[usize; 2]>>,
+    index: Index,
+    next_index: Index,
     bucket_previous: HashMap<u128, u32>,
     bucket_next: HashMap<u128, u32>,
     bucket_hits: HashMap<u128, u32>,
     cursor: usize,
     hits: u32,
 }
+
+#[derive(Default)]
+struct Index {
+    keys: Vec<(u128, u64)>,
+    exemplar: HashMap<u128, usize>,
+    positions: HashMap<(u128, u64), SmallVec<[usize; 2]>>,
+}
+
+impl Index {
+    fn truncate(&mut self, len: usize) {
+        if len == 0 {
+            self.keys.clear();
+            self.exemplar.clear();
+            self.positions.clear();
+            return;
+        }
+        while self.keys.len() > len {
+            let key = self.keys.pop().unwrap();
+            if self.exemplar[&key.0] == self.keys.len() {
+                self.exemplar.remove(&key.0);
+            }
+            let positions = self.positions.get_mut(&key).unwrap();
+            positions.pop();
+            if positions.is_empty() {
+                self.positions.remove(&key);
+            }
+        }
+    }
+
+    fn record(&mut self, pos: usize, key: (u128, u64)) {
+        if self.keys.get(pos) == Some(&key) {
+            return;
+        }
+        if pos < self.keys.len() {
+            self.truncate(pos);
+        }
+        self.exemplar.entry(key.0).or_insert(pos);
+        self.positions.entry(key).or_default().push(pos);
+        self.keys.push(key);
+    }
+}
+
 /// The preparation of a command that holds for any destination versions.
 /// Occurrences meeting other destination versions share it.
 pub(crate) struct Core {
@@ -153,10 +195,8 @@ impl<K: Copy + Eq + std::hash::Hash, E> Cache<K, E> {
         self.targets.retain(|target, s| {
             std::mem::swap(&mut s.previous, &mut s.next);
             s.next.clear();
-            std::mem::swap(&mut s.exemplar, &mut s.next_exemplar);
-            s.next_exemplar.clear();
-            std::mem::swap(&mut s.content_index, &mut s.next_content_index);
-            s.next_content_index.clear();
+            std::mem::swap(&mut s.index, &mut s.next_index);
+            s.index.truncate(s.previous.len());
             std::mem::swap(&mut s.bucket_previous, &mut s.bucket_next);
             s.bucket_next.clear();
             if let Some(buckets) = resting_buckets.get(target) {
@@ -212,16 +252,20 @@ impl<K: Copy + Eq + std::hash::Hash, E> Cache<K, E> {
         let Some(sequence) = sequence else {
             return (index_key, false, None);
         };
+        // The next index may still have a suffix from its last use.
+        // Only positions backed by this frame's next entries are visible.
         let exemplar = expected
             .or_else(|| {
                 sequence
+                    .index
                     .exemplar
                     .get(&index_key)
                     .and_then(|&n| sequence.previous.get(n))
             })
             .or_else(|| {
                 sequence
-                    .next_exemplar
+                    .next_index
+                    .exemplar
                     .get(&index_key)
                     .and_then(|&n| sequence.next.get(n))
             });
@@ -232,14 +276,16 @@ impl<K: Copy + Eq + std::hash::Hash, E> Cache<K, E> {
             return (index_key, expected.is_some(), None);
         };
         let found = sequence
-            .content_index
+            .index
+            .positions
             .get(&(index_key, content))
             .into_iter()
             .flatten()
             .filter_map(|&n| sequence.previous.get(n))
             .chain(
                 sequence
-                    .next_content_index
+                    .next_index
+                    .positions
                     .get(&(index_key, content))
                     .into_iter()
                     .flatten()
@@ -271,7 +317,14 @@ impl<K: Copy + Eq + std::hash::Hash, E> Cache<K, E> {
             }
         }
         if let Some(o) = origin
-            && let Some(positions) = sequence.content_index.get(&(index_key, content_key))
+            && sequence
+                .previous
+                .get(sequence.cursor)
+                .is_some_and(|e| Arc::ptr_eq(e, o))
+        {
+            sequence.cursor += 1;
+        } else if let Some(o) = origin
+            && let Some(positions) = sequence.index.positions.get(&(index_key, content_key))
             && let Some(&n) = positions
                 .iter()
                 .find(|&&n| n >= sequence.cursor && Arc::ptr_eq(&sequence.previous[n], o))
@@ -281,12 +334,7 @@ impl<K: Copy + Eq + std::hash::Hash, E> Cache<K, E> {
             sequence.cursor += 1;
         }
         let pos = sequence.next.len();
-        sequence.next_exemplar.entry(index_key).or_insert(pos);
-        sequence
-            .next_content_index
-            .entry((index_key, content_key))
-            .or_default()
-            .push(pos);
+        sequence.next_index.record(pos, (index_key, content_key));
         sequence.next.push(entry);
     }
 }
@@ -306,10 +354,8 @@ impl<E> Default for Sequence<E> {
         Self {
             previous: Vec::new(),
             next: Vec::new(),
-            exemplar: HashMap::default(),
-            next_exemplar: HashMap::default(),
-            content_index: HashMap::default(),
-            next_content_index: HashMap::default(),
+            index: Index::default(),
+            next_index: Index::default(),
             bucket_previous: HashMap::default(),
             bucket_next: HashMap::default(),
             bucket_hits: HashMap::default(),
@@ -327,6 +373,66 @@ mod tests {
     struct Dummy {
         state: u128,
         content: u64,
+    }
+
+    // spec: GFX-REC-11
+    #[test]
+    fn ordered_runs_keep_their_index_and_realign_after_edits() {
+        let mut cache: Cache<u32, Dummy> = Cache::default();
+        let repeated = [(1, 7), (1, 8), (1, 7), (2, 2), (3, 4)];
+        for keys in [
+            &repeated[..],
+            &repeated,
+            &repeated,
+            &[(1, 7), (1, 8), (2, 2), (1, 7)],
+            &[(1, 7), (1, 8)],
+            &[(1, 7), (1, 8), (3, 4), (1, 7)],
+            &[(3, 4), (1, 7)],
+        ] {
+            for (pos, &(state, content)) in keys.iter().enumerate() {
+                let (_, expected, origin) = cache.lookup(
+                    1,
+                    |e| e.state == state,
+                    || state,
+                    |e| e.state,
+                    |_| Some(content),
+                    |e| e.content == content,
+                );
+                let previous = cache.targets.get(&1).is_some_and(|s| {
+                    s.previous
+                        .iter()
+                        .any(|e| (e.state, e.content) == (state, content))
+                });
+                assert_eq!(
+                    origin.is_some(),
+                    previous || keys[..pos].contains(&(state, content))
+                );
+                // The destination can change without changing the search key.
+                cache.remember(
+                    1,
+                    state,
+                    content,
+                    None,
+                    expected,
+                    origin.as_ref(),
+                    Arc::new(Dummy { state, content }),
+                );
+            }
+            cache.finish();
+            let index = &cache.targets[&1].index;
+            assert_eq!(index.keys, keys);
+            assert_eq!(
+                index.positions.values().map(|v| v.len()).sum::<usize>(),
+                keys.len()
+            );
+            for (pos, key) in keys.iter().enumerate() {
+                assert!(index.positions[key].contains(&pos));
+                assert_eq!(
+                    index.exemplar[&key.0],
+                    keys.iter().position(|k| k.0 == key.0).unwrap()
+                );
+            }
+        }
     }
 
     #[test]

@@ -102,6 +102,8 @@ fn gcd(mut a: u32, mut b: u32) -> u32 {
 
 pub(crate) struct Converter {
     inner: Option<SincFixedOut<f32>>,
+    /// All input since construction or reset, including the filter history, is zero.
+    zero_history: bool,
     input: Vec<Vec<f32>>,
     output: Vec<Vec<f32>>,
     at: usize,
@@ -143,6 +145,7 @@ impl Converter {
             .map_or_else(Vec::new, |inner| inner.output_buffer_allocate(true));
         Ok(Self {
             inner,
+            zero_history: true,
             input,
             output,
             at: 128,
@@ -161,6 +164,7 @@ impl Converter {
         if let Some(inner) = self.inner.as_mut() {
             inner.reset();
         }
+        self.zero_history = true;
         self.at = 128;
     }
     /// Causal sinc history plus a prepared output block. Zero-rate identity
@@ -181,12 +185,22 @@ impl Converter {
                 self.input[0][i] = sample[0];
                 self.input[1][i] = sample[1];
             }
+            // A running silent buffer still consumes input and advances the
+            // fractional phase. Masking both channels leaves zero history intact.
+            // After any signal, keep filtering even zeros to preserve the tail.
+            if self.zero_history {
+                self.zero_history = self
+                    .input
+                    .iter()
+                    .all(|ch| ch[..frames].iter().all(|x| x.to_bits() == 0));
+            }
+            let mask: Option<&[bool]> = self.zero_history.then_some(&[false, false]);
             if inner
-                .process_into_buffer(&self.input, &mut self.output, None)
+                .process_into_buffer(&self.input, &mut self.output, mask)
                 .is_err()
+                || self.zero_history
             {
-                // Validated buffers and immutable rates make this unreachable;
-                // retain bounded silence if a resampler ever rejects a block.
+                // Masked channels leave old output untouched, including on reset.
                 self.output[0].fill(0.0);
                 self.output[1].fill(0.0);
             }
@@ -315,6 +329,39 @@ mod tests {
                     rubato(frequency, rate, table, 4096, <f64 as From<f32>>::from),
                     "{frequency} -> {rate}"
                 );
+            }
+        }
+    }
+
+    // spec: DEV-AUDIO-1, DEV-AUDIO-2
+    #[test]
+    fn silent_prefix_keeps_input_phase_and_filter_tail_across_reset() {
+        for frequency in [44_100, 44_101, 96_000] {
+            let mut actual = Converter::new(frequency, 48_000).unwrap();
+            let mut full = Converter::new(frequency, 48_000).unwrap();
+            for signal in [0, 1367, 4097] {
+                actual.reset();
+                full.reset();
+                full.zero_history = false;
+                let (mut a, mut b) = (0, 0);
+                let sample = |at: &mut usize| {
+                    let i = *at;
+                    *at += 1;
+                    if i == signal {
+                        [0.0, 1.0e-12]
+                    } else {
+                        [0.0; 2]
+                    }
+                };
+                let mut heard = false;
+                for _ in 0..6144 {
+                    let got = actual.next(|| sample(&mut a));
+                    assert_eq!(got, full.next(|| sample(&mut b)));
+                    assert_eq!(a, b);
+                    assert_eq!(actual.zero_history, a <= signal);
+                    heard |= got[1] != 0.0;
+                }
+                assert!(heard);
             }
         }
     }

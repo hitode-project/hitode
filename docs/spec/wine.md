@@ -451,6 +451,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: A top-level dialog MUST show natively only while every shown control in it has a native kind from the list below. Otherwise the whole dialog MUST stay its own painting as a plane (WINE-GFX-10). A control MUST show only while its parents show.
 **Verification**: Test
 
+The host reads parents and styles first. It skips layout, font and control queries under a hidden top-level window identified in the same thread's snapshot. It still reads the window's identity, title, drawing area size and detached menu (WINE-UI-9). It reads the controls again when the window shows (WINE-UI-7).
+
 - Buttons, labels, frames, edits, combo boxes, list boxes, trackbars, status bars and progress bars.
 - Read-only text of many lines, read whole up to 65536 UTF-16 units.
 - List views that keep their strings. For list boxes, combo boxes and list views, the host skips item queries if the control or an ancestor is hidden in the snapshot. It reads current items on the first visible snapshot.

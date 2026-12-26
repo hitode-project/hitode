@@ -59,7 +59,7 @@ fn fixture(traced: bool) -> Fixture {
         let copy = env.ext.get::<State>().provider.present_copy;
         copy(env, hwnd, surface, None, gpu)
     };
-    state.provider.presentation_serial = |_| None;
+    state.provider.presentation_serial = |_, _, _| None;
     let registry = f.m.sys.thunks.resolver_mut::<Registry>().unwrap();
     super::register(registry);
     registry.add("fixture.dll", "capture", Conv::Stdcall { argc: 0 }, capture);
@@ -1139,7 +1139,7 @@ fn d3d9_direct_body_loop_keeps_host_calls_flat_on_real_vtable() {
         present: |_, _, _, _, _| Ok(0),
         present_copy: |_, _, _, _, _| Ok(0),
         repeat: |_, _| Ok(0),
-        presentation_serial: |_| Some(0),
+        presentation_serial: |_, _, _| Some(0),
         vsync: |_| None,
         guest_frame_wait: |_| false,
         window: |_, _, _, _| Some((16, 12)),

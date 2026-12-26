@@ -411,6 +411,18 @@ impl Source {
             return ([0.0; 2], true);
         }
         let at = position as usize * align as usize;
+        // A stereo PCM16 frame occupies a single aligned shared word. Read
+        // both samples together instead of fetching that word for each byte.
+        if bits == 16 && channels == 2 {
+            let mut pair = [0; 4];
+            view.copy_into(at, &mut pair);
+            let [a, b, c, d] = pair;
+            return (
+                [i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]
+                    .map(|s| f32::from(s) / 32768.0),
+                false,
+            );
+        }
         let bytes_per_sample = usize::from(bits) / 8;
         let sample = |channel: usize| {
             let at = at + channel.min(usize::from(channels) - 1) * bytes_per_sample;
@@ -446,7 +458,9 @@ impl Source {
                 }
             }
         };
-        let stereo = if channels <= 2 {
+        let stereo = if channels == 1 {
+            [sample(0); 2]
+        } else if channels == 2 {
             [sample(0), sample(1)]
         } else {
             let center = if channels >= 3 {
@@ -1706,6 +1720,36 @@ mod tests {
         fn load_u8(&self, offset: usize) -> u8 {
             self.0[offset]
         }
+    }
+
+    // spec: DEV-AUDIO-1
+    #[test]
+    fn stereo_pcm16_reads_one_frame_at_its_byte_offset() {
+        struct Pairs;
+        impl SharedReadView for Pairs {
+            fn len(&self) -> usize {
+                8
+            }
+            fn load_u8(&self, _: usize) -> u8 {
+                panic!("expected a frame copy")
+            }
+            fn copy_into(&self, at: usize, out: &mut [u8]) {
+                assert_eq!(at, 4);
+                out.copy_from_slice(&[0, 0x80, 0, 0x40]);
+            }
+        }
+        let voice = RingVoice::new(RingConfig {
+            view: Arc::new(Pairs),
+            bytes: 8,
+            channels: 2,
+            bits: 16,
+            float: false,
+            frequency: 44100,
+            output_rate: 48000,
+            notifications: vec![],
+        })
+        .unwrap();
+        assert_eq!(voice.source.read_checked(1), ([-1.0, 0.5], false));
     }
 
     #[test]

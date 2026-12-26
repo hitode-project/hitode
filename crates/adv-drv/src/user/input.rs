@@ -220,11 +220,13 @@ pub(super) fn front_for(ext: &Ext, top: u32) -> Option<FrontSurface> {
         .copied()
 }
 
-/// Every top-level window with a recorded graphics front.
-pub(super) fn front_hwnds(ext: &Ext) -> Vec<u32> {
-    ext.try_get::<Presentation>()
-        .map(|p| p.fronts.borrow().keys().copied().collect())
-        .unwrap_or_default()
+/// Visit recorded fronts in place while selecting the compositor base.
+pub(super) fn for_each_front(ext: &Ext, mut visit: impl FnMut(u32, FrontSurface)) {
+    if let Some(presentation) = ext.try_get::<Presentation>() {
+        for (&hwnd, &front) in presentation.fronts.borrow().iter() {
+            visit(hwnd, front);
+        }
+    }
 }
 
 /// The top-level window whose front supplies `source`, if any.

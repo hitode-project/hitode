@@ -1,5 +1,18 @@
 use super::*;
 
+// spec: GFX-REC-2
+#[test]
+fn present_retry_rechecks_shared_output_even_with_cached_contents() {
+    let mut recording = Recording::<u128>::default();
+    recording.finish(12, Some(5));
+    assert!(recording.repeated(12, Some(5)));
+    assert!(!recording.repeated(12, Some(6)));
+    assert!(!recording.repeated(12, None));
+    assert!(!recording.repeated(13, Some(5)));
+    recording.admit(draw(20, 1, VIEW, &[], &[(key(1), true)]));
+    assert!(!recording.repeated(12, Some(5)));
+}
+
 const VIEW: Rect = Rect {
     x: 0,
     y: 0,

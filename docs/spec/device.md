@@ -134,11 +134,17 @@ Started sources and the device position MUST hold while a real output has no run
 A device stream opening MUST wait for the execution thread to release the mixer, without giving up. A running stream whose callbacks stop for 500 ms MUST close as failed, returning the mixer to the execution thread.
 With a real output, creating a buffer, voice or stream, or opening an output, MUST open the device ahead of playback. A source waiting for a device MUST request it at once, and without audio calls the device MUST stay closed.
 A device block MUST visit only the sources it renders or still owes a pass, so stopped buffers cost the callback nothing.
+For an all-zero stream since converter initialization or reset, the resampler MAY omit filter products. It MUST consume the same input and advance the same fractional phase. Silence after a signal MUST preserve the filter tail.
 **Verification**: Test
 
 A process's first CoreAudio query takes 100 to 200 ms. On macOS, mounting a real output makes that query on a short-lived thread, keeping it out of the first device open.
 
 DirectSound cursors, natural ends and notifications come from the mixer in every timeline, with or without a device. Until the mixer mixes a new generation, its play cursor holds at the generation's start.
+For GFX-PACE-1, DirectSound MUST track contexts supplying partial preloads or
+writing during playback, including through another buffer sharing the storage.
+A full preload while stopped MUST NOT identify a refill writer.
+Protection MUST last while any buffer the context feeds is playing and end
+on stop, natural end or release of the last such buffer.
 
 The device worker publishes the output latency beyond the callback buffer on each open and check, never from the callback. On macOS it sums the device latency, safety offset and output stream latency. iOS reads the audio session's output latency. Android takes the frames AAudio read less its presented timestamp carried forward to now, and 0 until the stream has one; each callback adds the frames AAudio holds beyond its own buffer.
 

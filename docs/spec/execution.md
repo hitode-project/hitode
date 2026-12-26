@@ -33,6 +33,12 @@ This spec covers the contract that Tier 0 and the AArch64 translator share. The 
 | Other bindings | Not audio; winmm timer functions are excluded |
 | Never called audio / unknown thread | No timestamp; query returns false |
 
+For GFX-PACE-1, the machine MUST also track audio service time per context.
+DirectSound buffer `GetStatus` MUST update the call timestamp without renewing
+service time. Other audio traps and observed guest audio references MUST update
+both timestamps. An unsampled reference MUST count as audio activity until
+the execution owner observes it under PROC-MACH-8.
+
 ### EXEC-CORE-5 Tier 0 baseline accounting
 
 **Rule**: Diagnostic reports MUST count completed Tier 0 instructions separately from instruction/REP-element work units. Throughput MUST divide retired instructions by elapsed host wall seconds, including waits. Disabled counting MUST report null, without adding default hot-path timing.

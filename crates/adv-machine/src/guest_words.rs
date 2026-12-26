@@ -113,6 +113,19 @@ mod tests {
         m.cpu.write_u32(address, 1).unwrap();
         assert!(m.sys.audio_called_after(a, u64::MAX));
         assert!(!m.sys.audio_called_after(b, 0));
+        let first = m.sys.clock.now_us() + 10_000;
+        let second = first + 10_000;
+        m.sys.clock.advance_to(first);
+        assert_eq!(m.sys.observe_audio_service(b), None);
+        assert!(m.sys.audio_called_after(a, u64::MAX));
+        assert_eq!(m.sys.observe_audio_service(a), Some(first));
+        assert!(m.sys.audio_called_after(a, first - 1));
+        assert!(!m.sys.audio_called_after(a, first));
+        m.sys.clock.advance_to(second);
+        assert_eq!(m.sys.observe_audio_service(a), Some(first));
+        m.cpu.write_u32(address, 1).unwrap();
+        assert_eq!(m.sys.observe_audio_service(a), Some(second));
+        assert_eq!(m.sys.observe_audio_service(b), None);
         let word = m
             .sys
             .guest_words

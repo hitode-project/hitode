@@ -439,11 +439,28 @@ struct Buffer {
     /// Locked pieces as (offset, length, original Lock range). A buffer holds any
     /// number of disjoint locks, each unlocked by its start.
     locks: Vec<(u32, u32, (u32, u32))>,
+    /// Contexts that supplied a partial preload or wrote during playback.
+    writers: smallvec::SmallVec<[adv_machine::CtxId; 1]>,
     trace_pcm: Option<Vec<u8>>,
     trace_generation: u64,
     trace_chunks: Option<ChunkDump>,
 }
 impl Buffer {
+    /// Protect an active writer from Lock onward. A stopped buffer only
+    /// learns about preloads at Unlock, when the committed size is known.
+    fn note_writer(&mut self, context: adv_machine::CtxId, committed: Option<u32>) {
+        if !self.playing {
+            let Some(bytes) = committed else { return };
+            if bytes == self.len {
+                self.writers.clear();
+                return;
+            }
+        }
+        if !self.writers.contains(&context) {
+            self.writers.push(context);
+        }
+    }
+
     fn storage_addr(&self) -> u32 {
         self.storage.as_ref().map_or(0, |s| s.addr)
     }
@@ -540,6 +557,7 @@ impl Buffer {
             .cursor(now, device_connected)
             .min(self.len.saturating_sub(self.format.align()));
         self.playing = false;
+        self.writers.clear();
         self.last_play_us
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
@@ -670,6 +688,22 @@ impl Sound {
         self.buffer_ids
             .values()
             .filter_map(|&id| self.com.get_identity(objects, id)?.buffer.as_ref())
+    }
+
+    /// A writer may have a refill interval longer than the presentation wait.
+    /// Keep its protection until the last buffer it supplies stops or ends.
+    #[cfg(any(feature = "gpu", test))]
+    pub(crate) fn feeds_playback(
+        &self,
+        objects: &Objects,
+        context: adv_machine::CtxId,
+        guest_now: u64,
+    ) -> bool {
+        self.buffers(objects).any(|buf| {
+            buf.playing
+                && buf.writers.contains(&context)
+                && !buf.finished(self.playback_clock.now_us(guest_now))
+        })
     }
 
     pub fn source_status(&self, objects: &Objects, guest_now: u64) -> AudioSourceStatus {
@@ -1707,6 +1741,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     notifications: Vec::new(),
                     acquired: false,
                     locks: Vec::new(),
+                    writers: Default::default(),
                     trace_pcm: None,
                     trace_generation: 0,
                     trace_chunks: None,
@@ -1812,6 +1847,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     notifications: Vec::new(),
                     acquired: false,
                     locks: Vec::new(),
+                    writers: Default::default(),
                     trace_pcm: None,
                     trace_generation: 0,
                     trace_chunks: None,
@@ -2184,6 +2220,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
         "Play" => {
             buf.acquired |= buf.flags & LOC_DEFER != 0;
             let ended = buf.finished(now);
+            if ended {
+                buf.writers.clear();
+            }
             let starting = !buf.playing || ended;
             let generation = if starting {
                 buf.generation.wrapping_add(1)
@@ -2362,15 +2401,17 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 .get(&storage_id)
                 .is_some_and(|record| record.live_buffers <= 1)
             {
+                buf.note_writer(e.context, None);
                 s.audio.written(buf_audio_id, offset, len);
             } else {
                 for &ident in s.buffer_ids.values() {
                     if let Some(other) = s
                         .com
-                        .get_identity(&e.sys.objects, ident)
-                        .and_then(|obj| obj.buffer.as_ref())
+                        .get_identity_mut(&mut e.sys.objects, ident)
+                        .and_then(|obj| obj.buffer.as_mut())
                         && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
                     {
+                        other.note_writer(e.context, None);
                         s.audio.written(other.audio_id, offset, len);
                     }
                 }
@@ -2400,6 +2441,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 ended_len += 1;
             }
             let ended = &ended[..ended_len];
+            // A whole-buffer Lock can commit only a prefix. Conversely, both
+            // pieces of a wrapping Unlock can supply a single full preload.
+            let supplied = ended.iter().map(|&(_, len, _)| len).sum::<u32>();
             if let Some(dump) = buf.trace_chunks.as_mut() {
                 let file_offset = dump.bytes;
                 for &(start, len, _) in ended {
@@ -2418,17 +2462,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     let _ = writeln!(
                         trace,
                         "dma-write us={now} id={a:08x} generation={} byte_offset={start} count={} file_offset={file_offset} path={:?}",
-                        buf.trace_generation,
-                        ended.iter().map(|&(_, len, _)| len).sum::<u32>(),
-                        dump.path
+                        buf.trace_generation, supplied, dump.path
                     );
                 }
             }
-            if let Some(storage_id) = storage_id {
+            if let Some(storage_id) = storage_id
+                && supplied != 0
+            {
                 if s.storage_records
                     .get(&storage_id)
                     .is_some_and(|record| record.live_buffers <= 1)
                 {
+                    buf.note_writer(e.context, Some(supplied));
                     for &(start, len, lock) in ended {
                         if len != 0 {
                             s.audio.commit_piece(buf_audio_id, start, len, lock);
@@ -2438,10 +2483,11 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     for &ident in s.buffer_ids.values() {
                         if let Some(other) = s
                             .com
-                            .get_identity(&e.sys.objects, ident)
-                            .and_then(|obj| obj.buffer.as_ref())
+                            .get_identity_mut(&mut e.sys.objects, ident)
+                            .and_then(|obj| obj.buffer.as_mut())
                             && other.storage.as_ref().is_some_and(|st| st.id == storage_id)
                         {
+                            other.note_writer(e.context, Some(supplied));
                             for &(start, len, lock) in ended {
                                 if len != 0 {
                                     s.audio.commit_piece(other.audio_id, start, len, lock);
@@ -2846,6 +2892,7 @@ pub fn pump<B: Backend>(m: &mut Machine<B>) -> Result<Option<u64>, String> {
             .unwrap();
         if buffer.playing && buffer.finished(now) {
             buffer.playing = false;
+            buffer.writers.clear();
             buffer.base = 0;
         }
     }
@@ -2986,7 +3033,7 @@ mod tests {
         pump(&mut child).unwrap();
         assert!(child.ext.get::<Sound>().audio.active());
     }
-    // spec: EXEC-CORE-4
+    // spec: EXEC-CORE-4, GFX-PACE-1
     #[test]
     fn directsound_binding_marks_dispatch() {
         use adv_cpu::backend::asm::Asm;
@@ -3015,6 +3062,7 @@ mod tests {
             adv_machine::RunResult::Exited(_)
         ));
         assert!(m.sys.audio_called_after(thread, 0));
+        assert_eq!(m.sys.observe_audio_service(thread), None);
     }
 
     fn invoke(m: &mut Machine<JitCpu>, name: &str, args: &[u32]) -> u32 {
@@ -3714,6 +3762,61 @@ mod tests {
     }
     fn advance(m: &mut Machine<JitCpu>, us: u64) {
         m.sys.clock.advance_to(m.sys.clock.now_us() + us);
+    }
+
+    // spec: DEV-AUDIO-1, GFX-PACE-1
+    #[test]
+    fn playback_protects_refill_writers_only_while_their_buffers_play() {
+        let mut m = machine();
+        let a = buffer(&mut m, Format::default(), 4000);
+        let b = buffer(&mut m, Format::default(), 4000);
+        let feeds = |m: &Machine<JitCpu>, ctx| {
+            m.ext
+                .get::<Sound>()
+                .feeds_playback(&m.sys.objects, ctx, m.sys.clock.now_us())
+        };
+        let write = |m: &mut Machine<JitCpu>, id, locked, bytes| {
+            assert_eq!(
+                invoke(
+                    m,
+                    "IDirectSoundBuffer8::Lock",
+                    &[id, 0, locked, DATA + 132, DATA + 136, 0, 0, 0]
+                ),
+                0
+            );
+            let ptr = m.cpu.read_u32(DATA + 132).unwrap();
+            assert_eq!(
+                invoke(m, "IDirectSoundBuffer8::Unlock", &[id, ptr, bytes, 0, 0]),
+                0
+            );
+        };
+        let ctx = m.sys.current;
+        write(&mut m, a, 4000, 4000);
+        write(&mut m, a, 400, 0);
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Play", &[a, 0, 0, 1]),
+            0
+        );
+        assert!(!feeds(&m, ctx));
+        write(&mut m, a, 400, 400);
+        advance(&mut m, 200_000);
+        assert!(feeds(&m, ctx));
+        assert!(!feeds(&m, ctx.wrapping_add(1)));
+        write(&mut m, b, 4000, 400);
+        write(&mut m, b, 4000, 0);
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Play", &[b, 0, 0, 1]),
+            0
+        );
+        assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Stop", &[a]), 0);
+        assert!(feeds(&m, ctx));
+        assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Release", &[b]), 0);
+        assert!(!feeds(&m, ctx));
+        assert_eq!(
+            invoke(&mut m, "IDirectSoundBuffer8::Play", &[a, 0, 0, 1]),
+            0
+        );
+        assert!(!feeds(&m, ctx));
     }
 
     #[test]
@@ -4884,6 +4987,12 @@ mod tests {
         );
         let p1 = m.cpu.read_u32(DATA + 132).unwrap();
         assert_eq!(p1, orig_storage);
+        // The writer locked the stopped original while its duplicate was playing.
+        assert!(m.ext.get::<Sound>().feeds_playback(
+            &m.sys.objects,
+            m.sys.current,
+            m.sys.clock.now_us()
+        ));
         // Lock on dup while orig is locked must be independent (orig is locked, dup is not)
         assert!(
             !m.ext
