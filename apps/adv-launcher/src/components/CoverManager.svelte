@@ -7,6 +7,7 @@
   import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
+  import { effectiveCoverFilter } from "../lib/cover-upscale-policy";
   import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
   import { workKey } from "../lib/metadata";
   import { fillFromNextmoe, explainMetadata, lacksNextmoe } from "../lib/metadata-link.svelte";
@@ -20,6 +21,7 @@
 
   const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
   const thresholds = [["720p", "720p"], ["1080p", "1080p"], ["1440p", "1440p"], ["all", "全部"]] as const;
+  const thresholdDisabled = $derived(effectiveCoverFilter(prefs.coverFilter, prefs.filter) === "off");
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -168,12 +170,12 @@
       onpick={(value) => setPref("coverFilter", value)}
     />
   </div>
-  <div class="quality">
+  <div class="quality" class:disabled={thresholdDisabled}>
     <strong>{t("自动超分阈值")}</strong>
     <div class="seg" role="group" aria-label={t("自动超分阈值")} {@attach segGlide}>
       {#each thresholds as [value, label]}
         <button class:on={prefs.coverUpscaleThreshold === value} aria-pressed={prefs.coverUpscaleThreshold === value}
-          onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
+          disabled={thresholdDisabled} onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
       {/each}
     </div>
   </div>
@@ -296,6 +298,13 @@
     gap: 10px;
     flex-wrap: wrap;
     margin-top: 16px;
+  }
+  .quality.disabled {
+    color: var(--fg3);
+    --accent: var(--fg2);
+    --accent-fill: var(--fg3);
+    --seg-track: var(--line);
+    --seg-thumb: var(--panel);
   }
   .quality > div {
     display: flex;
