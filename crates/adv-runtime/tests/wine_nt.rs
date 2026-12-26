@@ -587,7 +587,65 @@ fn children() {
     );
 }
 
-// spec: WINE-GFX-5
+// spec: WINE-SRC-7, WINE-SRC-8, NT-PROC-5
+#[test]
+fn loader_indexes_and_tls() {
+    use adv_pe::{Import, ImportModule, ImportName, dir, scn, write::DllWriter};
+
+    let Some((stop, text)) = probe("loader_indexes_and_tls", "loader_indexes.exe", |_, game| {
+        // MSVC records 64 in the PE directory even when the x86 load config
+        // extends through SEHandlerTable and SEHandlerCount.
+        let base = 0x2000_0000;
+        let mut dll = DllWriter::new("handlers.dll", base);
+        let rva = dll.next_rva();
+        let mut config = vec![0; 76];
+        config[..4].copy_from_slice(&72u32.to_le_bytes());
+        config[64..68].copy_from_slice(&(base + rva + 72).to_le_bytes());
+        config[68..72].copy_from_slice(&1u32.to_le_bytes());
+        config[72..].copy_from_slice(&rva.to_le_bytes());
+        dll.section(".rdata", config, 76, scn::MEM_READ).unwrap();
+        dll.relocations(&[rva + 64]).unwrap();
+        let mut image = dll.finish().unwrap();
+        let nt = u32::from_le_bytes(image[0x3c..0x40].try_into().unwrap()) as usize;
+        let directory = nt + 24 + 96 + dir::LOAD_CONFIG * 8;
+        image[directory..directory + 4].copy_from_slice(&rva.to_le_bytes());
+        image[directory + 4..directory + 8].copy_from_slice(&64u32.to_le_bytes());
+        std::fs::write(game.join("handlers.dll"), image).unwrap();
+
+        let mut broken = DllWriter::new("broken.dll", base);
+        broken
+            .imports(&[ImportModule {
+                dll: "absent-dependency.dll".into(),
+                imports: vec![Import {
+                    name: ImportName::Ordinal(1),
+                    iat_rva: 0,
+                }],
+            }])
+            .unwrap();
+        std::fs::write(game.join("broken.dll"), broken.finish().unwrap()).unwrap();
+    }) else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_checks(
+        &text,
+        "=ok",
+        &[
+            "tls_vector",
+            "module_tree",
+            "inverted_table",
+            "safe_seh",
+            "unload",
+            "failed_import",
+            "replace_vector",
+            "replace_slot",
+            "restore_vector",
+            "skip_loader",
+        ],
+    );
+}
+
+// spec: WINE-GFX-5, WINE-SRC-7
 #[test]
 fn the_desktop_answers_while_the_process_waits() {
     let Some((stop, text)) = probe(

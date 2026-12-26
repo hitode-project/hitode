@@ -532,12 +532,11 @@ fn open_audio(stream: &format::stream::Stream<'_>, asf: bool) -> Result<Audio, E
         layout,
         decoder.rate(),
     )?;
-    let sample_clock = (asf
-        && matches!(
-            decoder.id(),
-            codec::Id::WMAV1 | codec::Id::WMAV2 | codec::Id::WMALOSSLESS
-        ))
-    .then(super::audio_clock::AudioClock::default);
+    let sample_clock = if asf {
+        super::audio_clock::AudioClock::of(decoder.id())
+    } else {
+        None
+    };
     let packet_delay = super::audio_clock::PacketDelay::of(decoder.id());
     Ok(Audio {
         decoder,
@@ -1021,6 +1020,7 @@ impl Native {
             return Ok(Update {
                 video: None,
                 audio: std::mem::take(&mut self.audio_out),
+                audio_eof: self.audio_eof_sent,
                 ended: self.input_eof && self.audio_eof_sent && media_us >= audio_end,
                 next_video_us: None,
             });
@@ -1116,6 +1116,7 @@ impl Native {
         Ok(Update {
             video,
             audio: std::mem::take(&mut self.audio_out),
+            audio_eof: self.audio_eof_sent,
             ended: self.eof && self.audio_packets.is_empty() && media_us >= end,
             next_video_us,
         })

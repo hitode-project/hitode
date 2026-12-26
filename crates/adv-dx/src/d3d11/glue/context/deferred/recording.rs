@@ -329,7 +329,7 @@ impl Recording {
     pub(in crate::d3d11) fn release_mappings(&mut self) -> impl Iterator<Item = u32> + use<> {
         std::mem::take(&mut self.mappings)
             .into_values()
-            .map(|mapping| mapping.storage.pointer())
+            .map(|mapping| mapping.storage.allocation())
     }
 }
 

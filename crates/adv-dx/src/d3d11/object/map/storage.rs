@@ -102,7 +102,8 @@ impl Layouts {
         Some(Self {
             resource,
             layouts: layouts.into_boxed_slice(),
-            size: offset,
+            // The guest heap aligns to 8 bytes, but Map requires 16.
+            size: offset.checked_add(8)?,
         })
     }
 
@@ -110,7 +111,7 @@ impl Layouts {
         self.size
     }
 
-    pub fn attach(self, pointer: u32) -> Storage {
+    pub fn attach(self, allocation: u32) -> Storage {
         let subresources = self
             .layouts
             .into_iter()
@@ -130,7 +131,7 @@ impl Layouts {
             .collect();
         Storage {
             resource: self.resource,
-            pointer,
+            allocation,
             subresources,
             #[cfg(feature = "gpu")]
             texture_upload: None,
@@ -157,7 +158,7 @@ enum DynamicResidency {
 
 pub struct Storage {
     resource: Resource,
-    pointer: u32,
+    allocation: u32,
     subresources: Box<[Subresource]>,
     /// Dynamic textures have a single subresource. Only a full capture
     /// establishes the identity of the image at the end of the command stream.
@@ -255,8 +256,12 @@ impl TextureUpload {
 }
 
 impl Storage {
+    pub(in crate::d3d11) fn allocation(&self) -> u32 {
+        self.allocation
+    }
+
     pub fn pointer(&self) -> u32 {
-        self.pointer
+        self.allocation.next_multiple_of(16)
     }
 
     pub(in crate::d3d11) fn initialize<E>(
@@ -270,7 +275,7 @@ impl Storage {
         for (i, row) in bytes.chunks_exact(row_bytes).enumerate() {
             let y = i as u32 % layout.rows();
             let z = i as u32 / layout.rows();
-            write(layout.slice(self.pointer, z) + y * layout.row_pitch, row)?;
+            write(layout.slice(self.pointer(), z) + y * layout.row_pitch, row)?;
         }
         Ok(())
     }
@@ -387,7 +392,7 @@ impl Storage {
     fn mapped(&self, subresource: u32) -> D3D11_MAPPED_SUBRESOURCE {
         let layout = self.layout(subresource);
         D3D11_MAPPED_SUBRESOURCE {
-            pData: layout.slice(self.pointer, 0),
+            pData: layout.slice(self.pointer(), 0),
             RowPitch: layout.row_pitch,
             DepthPitch: layout.depth_pitch,
         }

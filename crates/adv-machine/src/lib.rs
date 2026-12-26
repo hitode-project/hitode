@@ -164,6 +164,8 @@ pub struct Sys {
     next_tid: u32,
     /// Mapped guest images, for backtraces and profiles; the OS layer's loader fills it.
     pub images: Images,
+    /// A guest loader that owns static TLS expects a null vector until thread attach.
+    pub loader_manages_tls: bool,
     /// Static TLS templates, by TLS index.
     pub tls_images: Vec<TlsImage>,
     /// Initializers run once on the main context before its requested execution starts.
@@ -724,6 +726,9 @@ impl Sys {
         cpu: &mut dyn Guest,
         teb: u32,
     ) -> Result<(u32, Vec<(u32, u32)>), MemFault> {
+        if self.loader_manages_tls {
+            return Ok((0, Vec::new()));
+        }
         // The directory stays fixed across later image loads; individual blocks
         // likewise keep their addresses while other modules arrive or retire.
         let directory = self.vm.alloc(cpu, PAGE, Prot::RW)?;
@@ -2663,6 +2668,7 @@ impl<B: Backend> Machine<B> {
             process_identity: process::ProcessIdentity::new(0x1000),
             next_tid: 0x1004,
             images: Images::default(),
+            loader_manages_tls: false,
             tls_images: Vec::new(),
             process_init: VecDeque::new(),
             process_ready: Vec::new(),

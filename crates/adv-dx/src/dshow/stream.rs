@@ -53,6 +53,13 @@ const FREE_END_STEP_US: u64 = 500_000;
 const EC_ERRORABORT: u32 = 3;
 const E_FAIL: u32 = 0x8000_4005;
 
+#[derive(PartialEq)]
+enum AudioState {
+    Decoding,
+    Draining,
+    Ended,
+}
+
 pub(crate) struct Session {
     pub graph: u32,
     pub(super) splitter: u32,
@@ -77,6 +84,7 @@ pub(crate) struct Session {
     segment: i64,
     /// PCM for the host mixer stream.
     pending_audio: VecDeque<AudioFrame>,
+    audio_state: AudioState,
     /// The mixer stream was told the graph paused; queued PCM must not play on.
     audio_paused: bool,
     host: bool,
@@ -94,6 +102,15 @@ pub(crate) struct Session {
     /// A guest renderer may submit the base image itself inside Receive.
     receiving: Option<adv_machine::CtxId>,
     video_device: Option<(u64, u64)>,
+}
+
+impl Session {
+    fn queue_audio(&mut self, frames: Vec<AudioFrame>, eof: bool) {
+        self.pending_audio.extend(frames);
+        if eof && self.audio_state == AudioState::Decoding {
+            self.audio_state = AudioState::Draining;
+        }
+    }
 }
 
 /// The delivery thread of one guest audio input.
@@ -229,6 +246,7 @@ pub(crate) fn start(env: &mut Env<'_>, graph: u32, filter: u32) -> u32 {
             discontinuity: true,
             segment: 0,
             pending_audio: VecDeque::new(),
+            audio_state: AudioState::Decoding,
             audio_paused: false,
             host: false,
             deadline: Some(0),
@@ -651,7 +669,7 @@ fn process_update(
     stats.audio_frames += update.audio.len() as u64;
     let s = session(env, id);
     if s.audio.is_some() {
-        s.pending_audio.extend(update.audio);
+        s.queue_audio(update.audio, update.audio_eof);
     } else {
         feed_update(env, id, |feed| feed.queue.extend(update.audio));
     }
@@ -859,6 +877,7 @@ fn begin_segment(env: &mut Env<'_>, id: u32) -> Outcome {
     s.video_device = None;
     s.discontinuity = true;
     s.pending_audio.clear();
+    s.audio_state = AudioState::Decoding;
     s.updates.clear();
     s.decoded_end = false;
     s.waiting_worker = false;
@@ -928,9 +947,6 @@ fn end_of_stream(env: &mut Env<'_>, id: u32) -> Outcome {
     if !session(env, id).pending_audio.is_empty() {
         let deadline = env.sys.clock.now_us() + POLL_US;
         return wait(env, id, Some(deadline));
-    }
-    if let (Some(stream), Some(sound)) = (audio, env.ext.try_get_mut::<Sound>()) {
-        sound.audio.end_pcm(stream);
     }
     if session(env, id).host
         && audio.is_some()
@@ -1031,6 +1047,16 @@ fn push_audio(env: &mut Env<'_>, id: u32) {
             return;
         }
         session(env, id).audio_end = session(env, id).audio_end.max(end);
+    }
+    // Decoding can finish well before the last picture. End the mixer stream
+    // behind its last block, even if it took several passes to accept it.
+    let s = session(env, id);
+    if s.audio_state != AudioState::Ended
+        && (s.audio_state == AudioState::Draining || s.ending)
+        && let Some(sound) = env.ext.try_get_mut::<Sound>()
+    {
+        sound.audio.end_pcm(stream);
+        session(env, id).audio_state = AudioState::Ended;
     }
 }
 
@@ -1552,7 +1578,7 @@ fn produce(env: &mut Env<'_>, id: u32) -> bool {
                     }
                     if s.audio.is_some() {
                         host_audio = update.audio.len() as u64;
-                        s.pending_audio.extend(std::mem::take(&mut update.audio));
+                        s.queue_audio(std::mem::take(&mut update.audio), update.audio_eof);
                     } else if s.audio_feed.is_some() && !update.audio.is_empty() {
                         // Feed the guest audio thread directly so a video
                         // Receive cannot starve a guest audio renderer.
@@ -1753,6 +1779,7 @@ mod tests {
                 discontinuity: true,
                 segment: 0,
                 pending_audio: VecDeque::new(),
+                audio_state: AudioState::Decoding,
                 audio_paused: false,
                 host: false,
                 deadline: Some(0),
@@ -1919,7 +1946,7 @@ mod tests {
         assert!(m.ext.get::<State>().audio_feeds.is_empty());
     }
 
-    // spec: MEDIA-STREAM-1, DEV-AUDIO-5
+    // spec: MEDIA-STREAM-1, DEV-AUDIO-5, MEDIA-STREAM-11
     #[test]
     fn decoded_audio_keeps_its_timeline_after_producer_work() {
         let (mut m, graph, _, _) = failure_session();
@@ -1945,17 +1972,21 @@ mod tests {
                     channels: 1,
                     samples: vec![value; 24],
                 }],
+                audio_eof: pts == 24_000,
                 ended: false,
                 next_video_us: None,
             };
             let _ = process_update(&mut env(&mut m), 1, Some(Ok(update)), position, false);
         }
-        audio.end_pcm(1);
-        let mut out = [0.0; 48];
+        // Read past the audio tail while the graph is still running.
+        let mut out = [0.0; 64];
         reader.read(&mut out, 0);
         assert_eq!(&out[..24], &[0.25; 24]);
-        assert_eq!(&out[24..], &[0.5; 24]);
+        assert_eq!(&out[24..48], &[0.5; 24]);
+        assert_eq!(&out[48..], &[0.0; 16]);
         assert_eq!(audio.stream().metrics().missing_output_frames, 0);
+        assert!(!m.ext.get::<State>().sessions[&1].ended);
+        assert_eq!(audio.stream().metrics().ends, 1);
     }
 
     fn assert_error_only(m: &mut Machine<JitCpu>, events: u32, wake: Handle, hresult: u32) {
@@ -2148,10 +2179,14 @@ mod tests {
         assert_eq!(audio.stream().metrics().flushes, 1);
     }
 
-    // spec: MEDIA-FAIL-3
+    // spec: MEDIA-FAIL-3, MEDIA-STREAM-11
     #[test]
     fn end_past_a_full_command_queue_is_handed_at_once() {
         let (mut m, graph, audio, mut reader) = audio_session();
+        let s = m.ext.get_mut::<State>().sessions.get_mut(&1).unwrap();
+        s.queue_audio(Vec::new(), true);
+        push_audio(&mut env(&mut m), 1);
+        assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 0);
         let _ = end_of_stream(&mut env(&mut m), 1);
         assert!(m.ext.get::<State>().sessions[&1].ended);
         assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 1);
@@ -2366,6 +2401,7 @@ mod tests {
             sess.updates.push_back(Ok(adv_device::media::Update {
                 video: None,
                 audio: Vec::new(),
+                audio_eof: false,
                 ended: false,
                 next_video_us: None,
             }));

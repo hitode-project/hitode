@@ -213,6 +213,7 @@ fn asf_rewind_restarts_at_the_first_packet() {
     assert!(pass(&mut decoder) == first);
 }
 
+// spec: MEDIA-STREAM-11
 #[test]
 fn movie_audio_decodes_half_second_ahead() {
     // 1 s ASF movie with 22050 Hz mono audio: a single request at t=0 must
@@ -220,6 +221,7 @@ fn movie_audio_decodes_half_second_ahead() {
     let movie = include_bytes!("fixtures/asf_movie.wmv").to_vec();
     let mut decoder = Decoder::open_memory(movie).unwrap();
     let first = decoder.frame_at(0).unwrap();
+    assert!(!first.audio_eof);
     let samples: usize = first.audio.iter().map(|frame| frame.samples.len()).sum();
     let last = first.audio.last().expect("expected decoded movie audio");
     let end_us = last.pts_us
@@ -229,6 +231,11 @@ fn movie_audio_decodes_half_second_ahead() {
         end_us >= 500_000 && samples >= 8_000,
         "expected >= 500 ms audio frontier, got end_us={end_us} ({samples} samples)"
     );
+    let tail = decoder.frame_at(800_000).unwrap();
+    assert!(tail.audio_eof && !tail.ended && !tail.audio.is_empty());
+    assert!(decoder.frame_at(900_000).unwrap().audio.is_empty());
+    decoder.seek(0).unwrap();
+    assert!(!decoder.frame_at(0).unwrap().audio_eof);
 }
 
 /// Two seconds of 44.1 kHz stereo at 16 bits, encoded losslessly by Windows'

@@ -651,6 +651,7 @@ mod active_tests {
             process_identity: process::ProcessIdentity::new(0x1000),
             next_tid: 0x1004,
             images: Images::default(),
+            loader_manages_tls: false,
             tls_images: Vec::new(),
             process_init: VecDeque::new(),
             process_ready: Vec::new(),

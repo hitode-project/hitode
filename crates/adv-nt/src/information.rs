@@ -5,7 +5,7 @@ use adv_cpu::PROCESSOR_MASK;
 use adv_machine::{Env, Outcome};
 
 use crate::memory::CURRENT_PROCESS;
-use crate::object::{write_bytes, write_u32};
+use crate::object::{read_u32, write_bytes, write_u32};
 use crate::protocol::{GetNextThreadRequest, GetProcessInfoRequest, GetThreadInfoRequest};
 use crate::section::{IMAGE_INFORMATION_SIZE, PE_IMAGE_INFO_SIZE, image_information};
 use crate::server;
@@ -16,9 +16,10 @@ const PROCESS_ACCESS_TOKEN: u32 = 9;
 const PROCESS_DEFAULT_HARD_ERROR_MODE: u32 = 12;
 const PROCESS_SESSION_INFORMATION: u32 = 24;
 const PROCESS_WOW64_INFORMATION: u32 = 26;
-const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
+const PROCESS_TLS_INFORMATION: u32 = 35;
 const PROCESS_IMAGE_INFORMATION: u32 = 37;
 const PROCESS_THREAD_STACK_ALLOCATION: u32 = 41;
+const THREAD_WINE_NATIVE_THREAD_NAME: u32 = 1000;
 
 /// NtQueryInformationProcess(process, class, *info, size, *result_size)
 pub fn query_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
@@ -385,6 +386,7 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             env.ext.insert(ErrorMode(mode));
             Ok(())
         }
+        PROCESS_TLS_INFORMATION => set_process_tls(env, process, info, size),
         PROCESS_THREAD_STACK_ALLOCATION => {
             let stack = match size {
                 12 => info,
@@ -423,6 +425,92 @@ pub fn set_process(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             "setting process information class {class}"
         ))),
     })())
+}
+
+/// A caller-supplied TLS vector can omit the loader's capacity header.
+/// PreviousCount still tells us how many slots were copied into it.
+#[derive(Default)]
+struct ReplacedTls(std::collections::HashMap<u32, (u32, u32)>);
+
+pub(crate) fn forget_tls(ext: &mut adv_machine::Ext, teb: u32) {
+    if let Some(vectors) = ext.try_get_mut::<ReplacedTls>() {
+        vectors.0.remove(&teb);
+    }
+}
+
+pub(crate) fn tls_capacity(env: &Env<'_>, teb: u32, vector: u32) -> Option<u32> {
+    if let Some(capacity) = vector.checked_sub(8).and_then(|at| read_u32(env, at).ok())
+        && capacity != 0
+    {
+        return Some(capacity);
+    }
+    let &(address, copied) = env.ext.try_get::<ReplacedTls>()?.0.get(&teb)?;
+    (address == vector).then_some(copied)
+}
+
+/// ProcessTlsInformation replaces one static TLS slot (0) or the vector
+/// itself (1). Each initialized thread consumes one THREAD_TLS_INFORMATION.
+fn set_process_tls(env: &mut Env<'_>, process: u32, info: u32, size: u32) -> Result<(), Error> {
+    use adv_machine::layout::teb;
+    current_process(env, process)?;
+    if size < 16 || info.checked_add(size).is_none() {
+        return Err(status::INFO_LENGTH_MISMATCH.into());
+    }
+    let operation = read_u32(env, info + 4)?;
+    let count = read_u32(env, info + 8)?;
+    let index = read_u32(env, info + 12)?;
+    if count == 0 || count > (size - 16) / 12 {
+        return Err(status::INFO_LENGTH_MISMATCH.into());
+    }
+    if operation > 1 {
+        return Err(status::INVALID_PARAMETER.into());
+    }
+    let bytes = index.checked_mul(4).ok_or(status::INVALID_PARAMETER)?;
+    let tebs: Vec<_> = env.sys.active_contexts().map(|thread| thread.teb).collect();
+    let mut record = info + 16;
+    for teb in tebs {
+        let vector = read_u32(env, teb + teb::TLS_POINTER)?;
+        if vector == 0 {
+            continue;
+        }
+        if read_u32(env, record)? != 0 {
+            return Err(status::INVALID_PARAMETER.into());
+        }
+        let replacement = read_u32(env, record + 4)?;
+        let capacity = tls_capacity(env, teb, vector).ok_or(status::ACCESS_VIOLATION)?;
+        let old = if operation == 0 {
+            if index >= capacity {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let slot = vector.checked_add(bytes).ok_or(status::ACCESS_VIOLATION)?;
+            let old = read_u32(env, slot)?;
+            write_u32(env, slot, replacement)?;
+            old
+        } else {
+            // For a vector replacement the index field is PreviousCount.
+            if index > capacity {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let tid = read_u32(env, teb + teb::THREAD_ID)?;
+            env.cpu
+                .copy_memory(vector, replacement, bytes as usize)
+                .map_err(|_| status::ACCESS_VIOLATION)?;
+            write_u32(env, teb + teb::TLS_POINTER, replacement)?;
+            env.ext
+                .get_or_default::<ReplacedTls>()
+                .0
+                .insert(teb, (replacement, index));
+            write_u32(env, record + 8, tid)?;
+            vector
+        };
+        write_u32(env, record + 4, old)?;
+        write_u32(env, record, 2)?;
+        record += 12;
+        if record == info + 16 + count * 12 {
+            break;
+        }
+    }
+    Ok(())
 }
 
 const THREAD_BASIC_INFORMATION: u32 = 0;
@@ -818,7 +906,7 @@ pub fn set_thread(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 return Ok(());
             }
             THREAD_ZERO_TLS_CELL => {
-                if thread != u32::MAX - 1 {
+                if thread != crate::thread::CURRENT_THREAD {
                     return Err(status::NOT_IMPLEMENTED.into());
                 }
                 if size != 4 {

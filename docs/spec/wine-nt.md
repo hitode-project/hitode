@@ -88,6 +88,13 @@ The token integrity query returns Wine's fixed high mandatory label.
 `ThreadZeroTlsCell` (class 10) on the current thread clears the selected TLS slot in every live thread of the process.
 When importing extended x86 context registers, reserved x87 control-word bits are ignored. The supported fields restore without changing the current reserved bits.
 
+### NT-PROC-5 Static TLS replacement
+
+**Rule**: `ProcessTlsInformation` MUST replace a slot or vector for each initialized thread of the current process with a supplied record. Completed records MUST return flag 2 and the old pointer. Vector replacement MUST copy the requested number of existing slots and return the thread ID.
+**Verification**: Test
+
+A caller-supplied vector can have a zero capacity field. The copied slots remain valid and the caller retains its header.
+
 ### NT-PROC-4 Thread creation at capacity
 
 **Rule**: Live thread slots MUST fit inside the concurrent context limit, using the reserved TEB area first and guest arena blocks beyond it. Exhausting the limit MUST return `STATUS_NO_MEMORY` without creating a server thread. Failed thread creation MUST release any thread resources it acquired.
