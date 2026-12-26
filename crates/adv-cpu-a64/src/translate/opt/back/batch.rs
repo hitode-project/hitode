@@ -587,7 +587,9 @@ impl Emitter<'_> {
                 );
             }
             self.imm(T, charge);
-            self.asm.emit(mul(X, X5, X3, T));
+            // Refund only unfinished strips. Completed paths may have
+            // adjusted their individual charges in X5.
+            self.asm.emit(crate::encode::msub(X, X5, X4, T, X5));
             if bounded {
                 self.advance_head_exit(lanes);
             }

@@ -334,7 +334,11 @@ fn lower_form(
     domain: Option<(&Domain, bool)>,
 ) -> Lowered {
     assert_eq!(super::verify::verify(func), Ok(()));
-    let mut batches = loops::plan(func, &[&loops::vector::Vector]);
+    let mut batches = loops::plan(
+        func,
+        &[&loops::vector::Vector],
+        resident && domain.is_none(),
+    );
     let selected = select::select(func, &batches);
     debug_assert_eq!(super::verify::verify(&selected), Ok(()));
     let func = &selected;

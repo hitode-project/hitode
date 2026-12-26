@@ -2485,6 +2485,125 @@ fn vector_region_hoists_guards_over_plain_pages() {
     );
 }
 
+fn blend_image(indexed: bool) -> Image {
+    Image::loop_body(|a, head, _| {
+        let mut skip = a.create_label();
+        a.movzx(ebp, byte_ptr(esi)).unwrap();
+        let mut advance = a.create_label();
+        if indexed {
+            a.mov(ebp, dword_ptr(ebp * 4 + RESULTS)).unwrap();
+            a.cmp(ebp, 255).unwrap();
+            a.je(skip).unwrap();
+        } else {
+            let mut interpolate = a.create_label();
+            a.test(ebp, ebp).unwrap();
+            a.jz(skip).unwrap();
+            a.cmp(ebp, 255).unwrap();
+            a.jne(interpolate).unwrap();
+            for (i, reg) in [bl, bh, al].into_iter().enumerate() {
+                a.mov(reg, byte_ptr(esi + i as i32 + 1)).unwrap();
+            }
+            for (i, reg) in [bl, bh, al].into_iter().enumerate() {
+                a.mov(byte_ptr(edi + i as i32), reg).unwrap();
+            }
+            a.lea(esi, dword_ptr(esi + 4)).unwrap();
+            a.jmp(advance).unwrap();
+            a.set_label(&mut interpolate).unwrap();
+        }
+        for i in 0..3 {
+            a.movzx(ebx, byte_ptr(esi + i + 1)).unwrap();
+            a.movzx(eax, byte_ptr(edi + i)).unwrap();
+            a.sub(ebx, eax).unwrap();
+            a.imul_2(ebx, ebp).unwrap();
+            a.sar(ebx, 8).unwrap();
+            a.add(ebx, eax).unwrap();
+            a.mov(byte_ptr(edi + i), bl).unwrap();
+        }
+        a.set_label(&mut skip).unwrap();
+        a.add(esi, 4).unwrap();
+        a.set_label(&mut advance).unwrap();
+        a.add(edi, 3).unwrap();
+        latch(a, head);
+    })
+}
+
+// spec: A64-OPT-6, A64-OPT-10
+#[test]
+fn rgb_blend_charges_each_path_and_keeps_partial_registers() {
+    let image = blend_image(false);
+    for count in [129, 257, 513] {
+        let mut state = initial(count);
+        state.regs[0] = 0xabcd_1234;
+        state.regs[3] = 0x9876_5432;
+        let mut pixels = vector_data(31);
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel[0] = match i {
+                0..=95 | 320..=479 => 255,
+                96..=128 | 200 | 238..=256 | 480.. => 0,
+                _ => pixel[0].clamp(1, 254),
+            };
+        }
+        let mut trial = Trial::new(
+            &image,
+            &state,
+            format!("direct blend {count}"),
+            &[],
+            |mem| {
+                mem.write(DATA, &pixels).unwrap();
+                mem.write(OUTPUT, &vector_data(57)).unwrap();
+            },
+        );
+        vector_install(&mut trial, state, 8);
+        assert_eq!(trial.compare(24_000).0, RunOutcome::ReachedStop);
+        assert!((1..12).contains(&trial.live.native.as_ref().unwrap().vector_regions()));
+    }
+}
+
+// spec: A64-OPT-6, A64-OPT-10
+#[test]
+fn indexed_rgb_blend_checks_weights_and_overlapping_streams() {
+    let image = blend_image(true);
+    for dst in [OUTPUT, DATA + 16, RESULTS + 60] {
+        let mut state = initial(257);
+        state.regs[7] = dst;
+        let mut pixels = vector_data(17);
+        for (index, pixel) in pixels
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(257)
+            .enumerate()
+        {
+            pixel[0] = index as u8;
+        }
+        let mut trial = Trial::new(
+            &image,
+            &state,
+            format!("indexed blend {dst:#x}"),
+            &[],
+            |mem| {
+                mem.write(DATA, &pixels).unwrap();
+                mem.write(OUTPUT, &vector_data(18)).unwrap();
+                for i in 0..256u32 {
+                    let weight = match i {
+                        60 => 0x10001,
+                        127 => 0,
+                        0 | 209 => 255,
+                        _ => i / 2 + 1,
+                    };
+                    mem.write(RESULTS + i * 4, &u32::to_le_bytes(weight))
+                        .unwrap();
+                }
+            },
+        );
+        vector_install(&mut trial, state, 8);
+        assert_eq!(trial.compare(16_000).0, RunOutcome::ReachedStop);
+        if dst == OUTPUT {
+            assert!((1..20).contains(&trial.live.native.as_ref().unwrap().vector_regions()));
+        }
+    }
+}
+
 fn interleave_image(channels: usize, unpack: bool) -> Image {
     Image::loop_body(|a, head, _| interleave_body(a, head, channels, unpack))
 }

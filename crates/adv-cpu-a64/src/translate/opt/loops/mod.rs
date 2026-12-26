@@ -8,6 +8,7 @@ use super::back::BatchEmitter;
 use super::ir::*;
 use super::verify::{dominates, dominators};
 
+mod blend;
 pub(super) mod vector;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -377,9 +378,8 @@ pub(super) fn through(func: &Func, block: Block) -> Option<&Target> {
 
 /// Examine the natural loops formed by charged edges, following checkpoint
 /// splits to their actual SSA header.
-pub(super) fn discover(func: &Func) -> Vec<(u32, Result<Loop, Reject>)> {
+fn discover(func: &Func, defs: &Defs) -> Vec<(u32, Result<Loop, Reject>)> {
     let dom = dominators(func);
-    let defs = Defs::new(func);
     let mut incoming = vec![Vec::new(); func.blocks.len()];
     let mut back = vec![Vec::new(); func.blocks.len()];
     for (i, block) in func.blocks.iter().enumerate() {
@@ -403,7 +403,7 @@ pub(super) fn discover(func: &Func) -> Vec<(u32, Result<Loop, Reject>)> {
             let record = func.blocks[edge.block.0 as usize].head.unwrap().record;
             let pc = func.records[record.0 as usize].eip;
             let shape = if edges.len() == 1 {
-                classify(func, &defs, &incoming, head, latch, edge, target)
+                classify(func, defs, &incoming, head, latch, edge, target)
             } else {
                 Err(Reject::Control)
             };
@@ -557,8 +557,24 @@ fn classify(
         sign,
     };
 
+    Ok(Loop {
+        head: Block(head as u32),
+        eip: func.records[func.blocks[edge.block.0 as usize].head.unwrap().record.0 as usize].eip,
+        latch: Block(latch as u32),
+        latch_taken,
+        blocks,
+        carried,
+        flag_carried,
+        ivs,
+        trip,
+        streams: Vec::new(),
+        charge: edge.charge as u32,
+    })
+}
+
+fn streams(func: &Func, defs: &Defs, lp: &Loop) -> Result<Vec<Stream>, Reject> {
     let mut streams = Vec::new();
-    for &b in &blocks {
+    for &b in &lp.blocks {
         for &(result, op) in &func.blocks[b.0 as usize].insts {
             let (addr, width, access) = match op {
                 Op::Load { clock: true, .. }
@@ -579,9 +595,9 @@ fn classify(
                 } => (addr, width, Access::Store(value)),
                 _ => continue,
             };
-            let addr = defs.address(&blocks, addr);
-            let stride = addr
-                .stride(|v| advance(defs, &blocks, &ivs, &carried, v))
+            let addr = defs.address(&lp.blocks, addr);
+            let stride = lp
+                .stride(defs, addr)
                 .filter(|&n| n != 0 || func.resident && matches!(access, Access::Load(_)))
                 .ok_or(Reject::Address)?;
             streams.push(Stream {
@@ -592,19 +608,7 @@ fn classify(
             });
         }
     }
-    Ok(Loop {
-        head: Block(head as u32),
-        eip: func.records[func.blocks[edge.block.0 as usize].head.unwrap().record.0 as usize].eip,
-        latch: Block(latch as u32),
-        latch_taken,
-        blocks,
-        carried,
-        flag_carried,
-        ivs,
-        trip,
-        streams,
-        charge: edge.charge as u32,
-    })
+    Ok(streams)
 }
 
 pub(super) fn invert(cc: Cc) -> Option<Cc> {
@@ -879,10 +883,19 @@ impl Batch {
     }
 }
 
-pub(super) fn plan(func: &Func, kernels: &[&dyn LoopKernel]) -> Vec<Batch> {
+pub(super) fn plan(func: &Func, kernels: &[&dyn LoopKernel], window_checks: bool) -> Vec<Batch> {
+    let defs = Defs::new(func);
     let mut batches = Vec::new();
-    for (head, result) in discover(func) {
-        let batch = result.and_then(|loop_| {
+    for (head, result) in discover(func, &defs) {
+        let batch = result.and_then(|mut loop_| {
+            loop_.streams = match streams(func, &defs, &loop_) {
+                // A byte-indexed load needs a check of its whole table.
+                // Worker and row domains only cover affine streams.
+                Err(Reject::Address) if window_checks => {
+                    return blend::batch(func, &defs, loop_).ok_or(Reject::Address);
+                }
+                other => other?,
+            };
             let plan = kernels
                 .iter()
                 .find_map(|kernel| kernel.recognize(func, &loop_));

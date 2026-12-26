@@ -103,11 +103,14 @@ fn fixture(cc: Cc) -> Fixture {
 }
 
 fn candidate(func: &Func) -> Result<Loop, Reject> {
-    let mut loops = discover(func);
+    let defs = Defs::new(func);
+    let mut loops = discover(func, &defs);
     assert_eq!(loops.len(), 1);
     let (pc, result) = loops.pop().unwrap();
     assert_eq!(pc, 42);
-    result
+    let mut lp = result?;
+    lp.streams = streams(func, &defs, &lp)?;
+    Ok(lp)
 }
 
 struct TestKernel;
@@ -171,14 +174,14 @@ fn charged_latch_and_frame_bound() {
 #[test]
 fn same_iteration_alias_requires_the_load_before_the_store() {
     let mut fixture = fixture(Cc::ne);
-    let batch = plan(&fixture.func, &[&TestKernel]).pop().unwrap();
+    let batch = plan(&fixture.func, &[&TestKernel], false).pop().unwrap();
     assert_eq!(batch.spans.len(), 2);
     assert!(batch.spans.iter().all(|s| s.width == 1 && s.step == 16));
     assert!(batch.alias.is_empty());
     fixture.func.blocks[fixture.body.0 as usize]
         .insts
         .swap(0, 1);
-    let batch = plan(&fixture.func, &[&TestKernel]).pop().unwrap();
+    let batch = plan(&fixture.func, &[&TestKernel], false).pop().unwrap();
     assert_eq!(batch.alias, [(0, 1, false)]);
 }
 
@@ -247,7 +250,7 @@ fn checked_load_rejects_access() {
 
 #[test]
 fn unavailable_kernel_declines() {
-    assert!(plan(&fixture(Cc::ne).func, &[]).is_empty());
+    assert!(plan(&fixture(Cc::ne).func, &[], false).is_empty());
 }
 
 // spec: A64-OPT-4, A64-OPT-5, A64-OPT-6
