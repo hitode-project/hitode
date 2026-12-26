@@ -5,17 +5,28 @@
 
   // Spread grid-tile hue sampling across frames so an initial burst of cover
   // loads never blocks painting with dozens of synchronous canvas readbacks.
-  const hueQueue: (() => void)[] = [];
+  const hueQueue = new Set<() => void>();
   let hueFrame = 0;
+
+  function drainHues() {
+    const deadline = performance.now() + 4;
+    for (const task of hueQueue) {
+      if (performance.now() >= deadline) break;
+      hueQueue.delete(task);
+      task();
+    }
+    hueFrame = hueQueue.size ? requestAnimationFrame(drainHues) : 0;
+  }
+
   function scheduleHue(task: () => void) {
-    hueQueue.push(task);
-    if (hueFrame) return;
-    hueFrame = requestAnimationFrame(function drain() {
-      hueFrame = 0;
-      const deadline = performance.now() + 4;
-      while (hueQueue.length && performance.now() < deadline) hueQueue.shift()!();
-      if (hueQueue.length) hueFrame = requestAnimationFrame(drain);
-    });
+    hueQueue.add(task);
+    if (!hueFrame) hueFrame = requestAnimationFrame(drainHues);
+    return () => {
+      if (hueQueue.delete(task) && !hueQueue.size) {
+        cancelAnimationFrame(hueFrame);
+        hueFrame = 0;
+      }
+    };
   }
 
   // Share one observer across windowed covers so far-offscreen tiles release
@@ -167,13 +178,11 @@
     if (deferredHue && deferredHue.url === url) return;
     const img = pendingHueImage?.url === url ? pendingHueImage.image : ready.image;
     if (!img) return;
-    let canceled = false;
-    scheduleHue(() => {
-      if (canceled || ready.url !== baseUrl) return;
+    return scheduleHue(() => {
+      if (ready.url !== baseUrl) return;
       deferredHue = { url: ready.url, value: coverHue(img, game) };
       if (pendingHueImage?.image === img) pendingHueImage = undefined;
     });
-    return () => { canceled = true; };
   });
   const hue = $derived(
     ontint
@@ -209,7 +218,11 @@
       if (ontint || onart) {
         loaded = { url: owner.rawUrl, ratio: aspect, image: img };
       } else if (hero || measure) {
-        if (measure && appearance.floatingLibrary && !hidden) pendingHueImage = { url: owner.rawUrl, image: img };
+        // A remounted tile already has its hue. No queued task will clear
+        // a second reference to the bitmap when it leaves the window again.
+        pendingHueImage = measure && appearance.floatingLibrary && !hidden && deferredHue?.url !== owner.rawUrl
+          ? { url: owner.rawUrl, image: img }
+          : undefined;
         loaded = { url: owner.rawUrl, ratio: aspect };
       }
       measure?.(owner.rawUrl, aspect);

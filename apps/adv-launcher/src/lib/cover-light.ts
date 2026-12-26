@@ -208,11 +208,11 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, rays, calm, 
   // Close by, the light has the color of the nearest part. Further out the parts run into each other.
   const pad = box.melts ? 8 : 3;
   const picture = out.ctx.createImageData(COLUMNS, rows);
-  picture.data.set(rayPixels(rays, {
+  rayPixels(rays, {
     width: COLUMNS, height: rows, x: x - pad, y: y - pad, w: w + 2 * pad, h: h + 2 * pad,
     falloff: box.melts ? MELT_RAYS : CARD_RAYS,
     gain: box.melts ? 2.6 : calm ? .48 : .76,
-  }));
+  }, picture.data);
   out.ctx.putImageData(picture, 0, 0);
   if (!box.melts || !image?.naturalWidth) return;
 
@@ -239,10 +239,10 @@ export function paintLight(canvas: HTMLCanvasElement, { stage, box, rays, calm, 
   spill.ctx.resetTransform();
   blur(spill, [.6, 1.2, 1.8, 2.4]);
   const fade = mask.ctx.createImageData(COLUMNS, rows);
-  fade.data.set(rayPixels([{ color: [0, 0, 0], strength: 1 }], {
+  rayPixels([{ color: [0, 0, 0], strength: 1 }], {
     width: COLUMNS, height: rows, x: x + 1, y: -60, w: w + 80, h: y + h + 60 + rows * reach,
     falloff: [{ sigma: 9, share: 1 }],
-  }));
+  }, fade.data);
   mask.ctx.putImageData(fade, 0, 0);
   spill.ctx.globalCompositeOperation = "destination-in";
   spill.ctx.drawImage(mask.canvas, 0, 0);
