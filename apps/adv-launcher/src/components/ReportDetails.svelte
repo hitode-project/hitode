@@ -14,16 +14,17 @@
 <div class="details">
   <div class="edition">
     <div class="heading">
-      <label for="report-edition">{t("游戏版本与补丁")} <small>{t("匿名提交必填")}</small></label>
+      <label for="report-edition">{t("游戏版本与补丁")} <span class="required" aria-hidden="true">*</span></label>
       <label class="unknown">
         <input type="checkbox" bind:checked={form.editionUnknown} disabled={form.sending} />
         {t("不清楚")}
       </label>
     </div>
+    <span id="edition-required" hidden>{t("匿名提交必填")}</span>
     <input
       id="report-edition"
       type="text"
-      aria-describedby="edition-hint"
+      aria-describedby="edition-required edition-hint"
       required={!form.editionUnknown}
       placeholder={t("如 Steam 版 v1.2 + 汉化补丁 v2.0")}
       maxlength={EDITION_LIMIT}
@@ -79,6 +80,7 @@
     gap: var(--label-gap);
   }
   .heading { justify-content: space-between; color: var(--fg); }
+  .required { color: var(--danger); font-weight: 600; }
   .unknown { cursor: pointer; flex: none; min-height: var(--control-height); }
   .unknown input { margin: 0; accent-color: var(--accent-fill); }
   input[type="text"], textarea {
