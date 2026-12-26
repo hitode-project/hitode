@@ -17,6 +17,54 @@ const CODE: u32 = 0x400000;
 const DATA: u32 = 0x410000;
 
 #[test]
+// spec: GFX-DDRAW-19
+fn directdraw_create_ignores_driver_selector_values_without_dereferencing_them() {
+    let (mut m, _) = setup(false, false, Registry::default());
+    m.cpu.write(DATA + 128, &IID_DDRAW7).unwrap();
+    m.cpu.write(DATA + 256, &[0xa5; 16]).unwrap();
+
+    for legacy in [true, false] {
+        for (index, selector) in [0, 1, 2, DATA + 256].into_iter().enumerate() {
+            let output = DATA + 512 + (legacy as u32) * 64 + index as u32 * 4;
+            let (id, args) = if legacy {
+                (api::DD_CREATE_OLD, vec![selector, output, 0])
+            } else {
+                (api::DD_CREATE, vec![selector, output, DATA + 128, 0])
+            };
+            assert!(
+                matches!(front::call(&mut env(&mut m), id, &args), Outcome::Return(0)),
+                "legacy={legacy}, selector=0x{selector:08x}"
+            );
+            assert_ne!(m.cpu.read_u32(output).unwrap(), 0);
+        }
+    }
+
+    for (id, args) in [
+        (api::DD_CREATE_OLD, vec![0, 0, 0]),
+        (api::DD_CREATE, vec![0, 0, DATA + 128, 0]),
+    ] {
+        assert!(matches!(
+            front::call(&mut env(&mut m), id, &args),
+            Outcome::Return(INVALID)
+        ));
+    }
+
+    m.cpu.write(DATA + 144, &[0; 16]).unwrap();
+    for (id, args) in [
+        (api::DD_CREATE_OLD, vec![0, DATA + 600, 1]),
+        (api::DD_CREATE, vec![0, DATA + 600, DATA + 144, 0]),
+        (api::DD_CREATE, vec![0, DATA + 600, DATA + 128, 1]),
+    ] {
+        m.cpu.write_u32(DATA + 600, 0xdead_beef).unwrap();
+        assert!(matches!(
+            front::call(&mut env(&mut m), id, &args),
+            Outcome::Return(INVALID)
+        ));
+        assert_eq!(m.cpu.read_u32(DATA + 600).unwrap(), 0);
+    }
+}
+
+#[test]
 // spec: GFX-DDRAW-1 GFX-DDRAW-11
 fn primary_blits_refresh_window_clipper_geometry_after_moves_without_reattachment() {
     #[derive(Clone, Copy)]

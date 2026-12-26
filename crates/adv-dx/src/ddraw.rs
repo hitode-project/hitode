@@ -1437,22 +1437,34 @@ impl DirectDraw {
             return Ok(0);
         }
         if id == api::DD_CREATE || id == api::DD_CREATE_OLD {
-            m.arg_put_u32(a[1], 0)?;
-            if a[0] != 0
-                || (id == api::DD_CREATE
-                    && (a[3] != 0 || m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7))
-                || (id == api::DD_CREATE_OLD && a[2] != 0)
-            {
+            if a[1] == 0 {
                 return Ok(INVALID);
             }
-            let Some(p) = self.com_version(
-                objects,
-                surfaces,
-                Kind::Device,
-                if id == api::DD_CREATE_OLD { 1 } else { 7 },
-                m,
-            )?
-            else {
+            m.arg_put_u32(a[1], 0)?;
+            // This runtime exposes one adapter. Windows also uses the first
+            // argument for DDCREATE_HARDWAREONLY and DDCREATE_EMULATIONONLY,
+            // so never interpret it as memory or inspect GUID contents.
+            if a[0] != 0 {
+                log::debug!(
+                    "DirectDrawCreate ignores driver selector 0x{:08x} (one virtual adapter)",
+                    a[0]
+                );
+            }
+            let version = if id == api::DD_CREATE_OLD {
+                if a[2] != 0 {
+                    return Ok(INVALID);
+                }
+                1
+            } else {
+                if a[3] != 0 {
+                    return Ok(INVALID);
+                }
+                if m.arg_read(a[2], 16)?.as_ref() != IID_DDRAW7 {
+                    return Ok(INVALID);
+                }
+                7
+            };
+            let Some(p) = self.com_version(objects, surfaces, Kind::Device, version, m)? else {
                 return Ok(0x8007000e);
             };
             m.arg_put_u32(a[1], p)?;

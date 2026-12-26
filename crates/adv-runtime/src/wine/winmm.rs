@@ -23,6 +23,7 @@ mod stream;
 mod wave;
 
 const MODULE: &str = "winmm.dll";
+const BASE_MODULE: &str = "winmmbase.dll";
 const ORIGINAL: &str = "winewinmm.dll";
 
 /// Native work completed by this front, available to the session's tests.
@@ -78,59 +79,16 @@ pub(super) fn register(registry: &mut Registry) {
             MODULE,
             name,
             Conv::Stdcall { argc },
-            |env| {
-                let index = env.sys.thunks.get(env.thunk).f.data;
-                let (name, _, argc) = exports::EXPORTS[index as usize];
-                let mut args: Vec<_> = (0..u32::from(argc)).map(|i| env.arg(i)).collect();
-                if name.starts_with("waveOut") && !name.contains("ErrorText") {
-                    return wave::call(env, name, args);
-                }
-                if name.starts_with("midiStream") {
-                    return stream::call(env, name, args);
-                }
-                if matches!(
-                    name,
-                    "PlaySound" | "PlaySoundA" | "PlaySoundW" | "sndPlaySoundA" | "sndPlaySoundW"
-                ) {
-                    return sound::call(env, name, args);
-                }
-                if name.starts_with("mixer") && !args.is_empty() && wave::is_native(env, args[0]) {
-                    if name.contains("DevCaps") {
-                        args[0] = 0;
-                    } else if matches!(
-                        name,
-                        "mixerGetID"
-                            | "mixerGetLineInfoA"
-                            | "mixerGetLineInfoW"
-                            | "mixerGetLineControlsA"
-                            | "mixerGetLineControlsW"
-                            | "mixerGetControlDetailsA"
-                            | "mixerGetControlDetailsW"
-                            | "mixerSetControlDetails"
-                    ) {
-                        let flags = args.last_mut().unwrap();
-                        if *flags & 0xf0000000 == 0x90000000 {
-                            *flags &= !0x80000000;
-                            args[0] = 0;
-                        }
-                    }
-                }
-                if name.starts_with("midiOut")
-                    && let Err(error) = stream::pump(env)
-                {
-                    return Outcome::Fail(error);
-                }
-                #[cfg(feature = "gpu")]
-                if matches!(name, "timeSetEvent" | "timeKillEvent") {
-                    return frame_timer::call(env, name, args);
-                }
-                if exports::STUBS.contains(&name) {
-                    // Retail Windows exports these; Wine does not. Answer them
-                    // here so a proxy's GetProcAddress loop completes.
-                    return Outcome::Return(0);
-                }
-                forward(env, name, args)
-            },
+            call_registered,
+            index as u64,
+        );
+    }
+    for (index, &(name, _, argc)) in exports::EXPORTS.iter().enumerate() {
+        registry.add_with_data(
+            BASE_MODULE,
+            name,
+            Conv::Stdcall { argc },
+            call_base_registered,
             index as u64,
         );
     }
@@ -164,6 +122,12 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
         }
         std::fs::write(&saved, original).map_err(|e| e.to_string())?;
     }
+    // An application-local winmm can itself import the timer contract.
+    // Resolving it back to winmm would make its forwarding exports recurse.
+    machine.ext.insert(adv_nt::process::ApiSetHost(
+        "api-ms-win-mm-time-l1-1-0",
+        BASE_MODULE,
+    ));
     machine.ext.insert(Stats::default());
     machine.ext.insert(wave::Waves::default());
     machine.ext.insert(stream::Streams::default());
@@ -263,8 +227,82 @@ pub(super) fn install<B: Backend>(machine: &mut Machine<B>, drive: &Path) -> Res
     let out = raw(directory) + 24;
     bytes[out..out + 4].copy_from_slice(&(retained as u32).to_le_bytes());
     adv_unix::builtin::install_bytes(drive, MODULE, bytes).map_err(|e| e.to_string())?;
+    let base_exports: Vec<_> = exports::EXPORTS
+        .iter()
+        .map(|&(name, ordinal, _)| Export { name, ordinal })
+        .collect();
+    let base = ModuleImage::build(machine, BASE_MODULE, &base_exports, &imports)?;
+    adv_unix::builtin::install(drive, &base).map_err(|e| e.to_string())?;
     Ok(())
 }
+
+fn call_registered(env: &mut Env<'_>) -> Outcome {
+    let index = env.sys.thunks.get(env.thunk).f.data;
+    let (name, _, argc) = exports::EXPORTS[index as usize];
+    call_export(env, name, argc)
+}
+
+fn call_base_registered(env: &mut Env<'_>) -> Outcome {
+    let index = env.sys.thunks.get(env.thunk).f.data;
+    let (name, _, argc) = exports::EXPORTS[index as usize];
+    if name == "timeGetTime" {
+        return adv_machine::service::time_get_time(env);
+    }
+    call_export(env, name, argc)
+}
+
+fn call_export(env: &mut Env<'_>, name: &str, argc: u8) -> Outcome {
+    let mut args: Vec<_> = (0..u32::from(argc)).map(|i| env.arg(i)).collect();
+    if name.starts_with("waveOut") && !name.contains("ErrorText") {
+        return wave::call(env, name, args);
+    }
+    if name.starts_with("midiStream") {
+        return stream::call(env, name, args);
+    }
+    if matches!(
+        name,
+        "PlaySound" | "PlaySoundA" | "PlaySoundW" | "sndPlaySoundA" | "sndPlaySoundW"
+    ) {
+        return sound::call(env, name, args);
+    }
+    if name.starts_with("mixer") && !args.is_empty() && wave::is_native(env, args[0]) {
+        if name.contains("DevCaps") {
+            args[0] = 0;
+        } else if matches!(
+            name,
+            "mixerGetID"
+                | "mixerGetLineInfoA"
+                | "mixerGetLineInfoW"
+                | "mixerGetLineControlsA"
+                | "mixerGetLineControlsW"
+                | "mixerGetControlDetailsA"
+                | "mixerGetControlDetailsW"
+                | "mixerSetControlDetails"
+        ) {
+            let flags = args.last_mut().unwrap();
+            if *flags & 0xf0000000 == 0x90000000 {
+                *flags &= !0x80000000;
+                args[0] = 0;
+            }
+        }
+    }
+    if name.starts_with("midiOut")
+        && let Err(error) = stream::pump(env)
+    {
+        return Outcome::Fail(error);
+    }
+    #[cfg(feature = "gpu")]
+    if matches!(name, "timeSetEvent" | "timeKillEvent") {
+        return frame_timer::call(env, name, args);
+    }
+    if exports::STUBS.contains(&name) {
+        // Retail Windows exports these; Wine does not. Answer them
+        // here so a proxy's GetProcAddress loop completes.
+        return Outcome::Return(0);
+    }
+    forward(env, name, args)
+}
+
 fn pe_import(name: &str) -> adv_pe::Import {
     adv_pe::Import {
         name: ImportName::Name {
