@@ -4,7 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
   import { workKey, type Linked } from "../lib/metadata";
-  import { ReportDelivery } from "../lib/report-form.svelte";
+  import { FEEDBACK_HINT, ReportDelivery } from "../lib/report-form.svelte";
   import type { CrashEntry } from "../lib/failures.svelte";
   import type { ReceiptHistory } from "../lib/receipts.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -47,14 +47,14 @@
     <button class="quiet" onclick={() => void delivery.copy()}>{t(delivery.copied ? "已复制" : "复制报告")}</button>
   </details>
   <p>
-    {t("崩溃报告不含游戏名。请补充游戏全名、补丁名称和版本。")}
+    {t("崩溃报告不含游戏名。请补充游戏全名、游戏版本和所用补丁。")}
     {#if !game || !workKey(game)}
       {t("没打补丁可写「无补丁」，不清楚版本可写「版本未知」。")}
     {/if}
   </p>
   <div class="links">
     <button class="secondary" disabled={busy} onclick={() => void deliver(false)}><Icon name="file" />{t("导出报告")}</button>
-    <button class="secondary" disabled={busy} onclick={() => mail.open(report)}><Icon name="mail" />{t("邮件反馈")}</button>
+    <button class="secondary" disabled={busy} onclick={() => mail.open(delivery)}><Icon name="mail" />{t("邮件反馈")}</button>
     <button class="secondary" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />GitHub Issue</button>
     {#if !history.loading && !history.failed && (!receipt || receipt.pending)}
       <button class="primary" disabled={busy} onclick={() => nav.go({ name: "report", gameId: entry.id, crash: entry })}>
@@ -62,6 +62,7 @@
       </button>
     {/if}
   </div>
+  <p>{t(FEEDBACK_HINT)}</p>
   <div role="status">
     {#if delivery.savedPath}<p>{delivery.savedLocation}</p>{/if}
     {#if delivery.attachReport}<p>{t(delivery.copied ? "已复制报告内容，可直接粘贴到问题中或附上此文件" : "把文件附到问题中")}</p>{/if}

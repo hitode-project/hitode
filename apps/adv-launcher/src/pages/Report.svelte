@@ -147,8 +147,8 @@
 
         {#if ctx}
           <footer class="foot">
-            <button class="secondary big" onclick={() => form.save()} disabled={sending || form.recovering}>{t("保存为文件")}</button>
-            <button class="primary big" onclick={() => form.submit()} disabled={sending || form.recovering} aria-describedby="rp-privacy">
+            <button class="secondary big" onclick={() => form.save()} disabled={!form.canDeliver}>{t("保存为文件")}</button>
+            <button class="primary big" onclick={() => form.submit()} disabled={!form.canSubmit} aria-describedby="rp-privacy">
               {sending ? t("提交中…") : preview ? t("模拟提交") : t("匿名提交")}
             </button>
             <small id="rp-privacy">{preview ? t("预览不会上传报告。") : t("匿名提交会将所选内容发送至 reports.hitode.moe。请勿填写个人信息。")}</small>
@@ -469,7 +469,7 @@
   .secondary.big {
     padding: 0 20px;
   }
-  .primary.big:disabled {
+  .dlg[aria-busy="true"] .primary.big:disabled {
     background: var(--accent-fill);
     color: var(--on-accent);
   }

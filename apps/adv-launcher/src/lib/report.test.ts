@@ -1,7 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { gameCrashed, manualSituation, buildReport, crashDraft, crashReceipt, emailDraft, ISSUES, issueDraft, REPORT_SCHEMA, type ReportBase, type ReportInput } from "./report.ts";
+import {
+  buildReport, crashDraft, crashReceipt, emailDraft, gameCrashed, issueDraft, manualSituation, reportText,
+  EDITION_LIMIT, ISSUES, NOTE_LIMIT, REPORT_SCHEMA, type ReportBase, type ReportInput,
+} from "./report.ts";
 
 const base: ReportBase = {
   dedupe_key: "0123456789abcdef",
@@ -23,6 +26,69 @@ const input: ReportInput = {
   perf: { frame_ms_p50: 16.8, frame_ms_p95: 41.2, frame_ms_p99: 88.5 },
   apiGaps: { called: ["gdiplus.dll!GdipDrawCurve"], imported: ["ole32.dll!CoCreateGuid"] }, timeline: null,
 };
+
+// spec: REPORT-SEND-1, REPORT-FMT-3
+test("anonymous reports require an edition or an explicit unknown even with a matched title", () => {
+  const title = { vndb: "v123", name: "Example" };
+  for (const match of [title, null]) {
+    for (const blank of ["", "  ", "\t　"]) {
+      const draft = reportText(match, blank, "Launch failed");
+      assert.equal(draft.canSubmit, false);
+      assert.equal(draft.note, "Launch failed");
+    }
+    assert.equal(reportText(match, "不清楚", "").canSubmit, true);
+    assert.equal(reportText(match, "初回版 v1.0，无补丁", "").canSubmit, true);
+    assert.equal(reportText(match, "字".repeat(EDITION_LIMIT), "").canSubmit, true);
+    assert.equal(reportText(match, "字".repeat(EDITION_LIMIT + 1), "").canSubmit, false);
+  }
+});
+
+// spec: REPORT-ID-1, REPORT-FMT-3, REPORT-SAVE-2, REPORT-SAVE-5
+test("edition and patches survive title removal without duplicating the description in either draft", () => {
+  const edition = "Steam v1.2 + Translation v2.0 + Update 3";
+  const note = "After loading a save";
+  for (const match of [input.title, null]) {
+    const text = reportText(match, `  ${edition}   `, `  ${note}  `);
+    const report = buildReport(base, { ...input, title: text.title, keepTitle: !!match, note: text.note });
+    assert.equal(text.canSubmit, true);
+    if (match) {
+      assert.deepEqual(report.title, { ...match, edition });
+      assert.equal(report.note, note);
+    } else {
+      assert.equal(report.title, undefined);
+      assert.equal(report.note, `Game version and patches · ${edition}\n${note}`);
+      assert.doesNotMatch(JSON.stringify(report), /"Example"|v123/);
+    }
+
+    const mail = emailDraft(report, "Crash", (key) => key, text.message);
+    const issue = issueDraft(report, JSON.stringify(report), text.message);
+    const body = new URL(issue.url).searchParams.get("body")!.split("### Report / 报告")[0];
+    assert.ok(mail.body.includes(`游戏版本与补丁 · ${edition}\n`));
+    assert.ok(body.includes(`### Game version and patches / 游戏版本与补丁\n\n${edition}\n\n`));
+    for (const draft of [mail.body, body]) {
+      assert.equal(draft.split(edition).length, 2);
+      assert.equal(draft.split(note).length, 2);
+      if (!match) assert.doesNotMatch(draft, /\bExample\b|v123/);
+    }
+  }
+});
+
+// spec: REPORT-FMT-3, REPORT-SEND-1
+test("a title-free report counts the version line against the note limit and never truncates text", () => {
+  const edition = "不清楚";
+  const versionOnly = reportText(null, edition, "");
+  assert.equal(versionOnly.note, "Game version and patches · 不清楚");
+  assert.equal(versionOnly.message.note, "");
+  const space = NOTE_LIMIT - versionOnly.note!.length - 1;
+  const atLimit = "𠮷".repeat(space);
+  assert.equal(reportText(null, edition, atLimit).canSubmit, true);
+  const excess = reportText(null, edition, atLimit + "尾");
+  assert.equal(excess.overflow, 1);
+  assert.equal(excess.canSubmit, false);
+  assert.ok(excess.note!.endsWith("尾"));
+  assert.equal(reportText(input.title, edition, "字".repeat(NOTE_LIMIT)).canSubmit, true);
+});
+
 // spec: REPORT-SAVE-5
 test("email respects the reviewed fields and keeps report identifiers out of the draft", () => {
   const draft = (fields: ReportInput) => emailDraft(buildReport(base, fields), "Crash", (s) => s);
@@ -101,9 +167,10 @@ test("stutter retains only performance detail; never-run data stays absent", { t
   assert.equal("perf_issues" in buildReport(base, input), false);
   assert.deepEqual(buildReport(base, { ...input, situation: "ok" }).issues, []);
 });
-// spec: REPORT-ISSUE-1
-test("manual issue template and launcher drafts share symptom labels", { timeout: 1000 }, () => {
+// spec: REPORT-ISSUE-1, REPORT-SAVE-2
+test("manual issue template and launcher drafts share version and symptom labels", { timeout: 1000 }, () => {
   const template = readFileSync(new URL("../../../../.github/ISSUE_TEMPLATE/game-issue.yml", import.meta.url), "utf8");
+  assert.ok(template.includes("label: Game version and patches / 游戏版本与补丁"));
   const options = template.split("id: symptom")[1].split("validations:")[0].split("options:\n")[1].trim().split("\n").map((line) => line.trim().slice(2));
   assert.deepEqual(options, Object.values(ISSUES));
   for (const situation of Object.keys(ISSUES) as (keyof typeof ISSUES)[]) {

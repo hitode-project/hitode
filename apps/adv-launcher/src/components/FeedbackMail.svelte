@@ -34,12 +34,13 @@
     return () => { back(); key(); };
   });
 
-  export function open(report: Report | null) {
+  export function open(delivery: ReportDelivery) {
+    const { report, message } = delivery;
     if (!report) return;
     if (attachment?.report !== report) {
       attachment = new Attachment(report);
       const symptoms = report.issues.map((key) => t(SITUATIONS.find(([id]) => id === key)?.[1] ?? "其他"));
-      ({ subject, body } = emailDraft(report, symptoms.join(" / ") || t("能正常玩"), t));
+      ({ subject, body } = emailDraft(report, symptoms.join(" / ") || t("能正常玩"), t, message));
     }
     copied = error = "";
     visible = true;
@@ -108,7 +109,7 @@
     </div>
     <textarea rows="9" aria-label={t("正文")} bind:value={body}></textarea>
   </div>
-  <p>{t("可在邮件应用中手动添加报告或脱敏日志。请勿附上游戏文件。")}</p>
+  <p>{t("发送前，可在邮件应用中附上截图、诊断报告或脱敏日志。请勿发送游戏文件。")}</p>
   <div role="status">
     {#if attachment?.savedPath}<p class="path">{attachment.savedLocation}</p>{/if}
     {#if error}<p class="error">{error}</p>{/if}

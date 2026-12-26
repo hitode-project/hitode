@@ -12,7 +12,12 @@ import type { CrashEntry } from "./failures.svelte";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
 import { vndbId, workKey } from "./metadata";
-import { buildReport, crashDraft, issueDraft, manualSituation, NEW_ISSUE, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
+import {
+  buildReport, crashDraft, issueDraft, manualSituation, reportText, NEW_ISSUE, PERF_ISSUES,
+  type PerfIssue, type Report, type ReportApiGaps, type ReportBase, type ReportDiagnostics,
+  type ReportFailure, type ReportHang, type ReportMessage, type ReportPerf, type ReportRun,
+  type ReportSettings, type ReportTimeline, type ReportTitle, type Situation,
+} from "./report";
 import type { Game } from "./types";
 
 // The report form shared by the desktop and phone report screens: what the
@@ -22,6 +27,8 @@ import type { Game } from "./types";
 export type ReportView = "form" | "sending" | "sent" | "error" | "saved";
 /** Rows the user may leave out of the report. */
 export type Optional = "title" | "failure" | "perf" | "gaps" | "note";
+
+export const FEEDBACK_HINT = "通过邮件或 GitHub 反馈时，可以附上截图、诊断报告或脱敏日志，帮助我们更快定位问题并回复你。";
 
 export const SITUATIONS: [Situation, string][] = [
   ["no_start", "无法启动"], ["freeze", "卡死"], ["crash", "闪退"],
@@ -35,7 +42,7 @@ export interface ReportContext {
   gameId: string;
   base: ReportBase;
   hasMetadata: boolean;
-  title: ReportTitle | null;
+  title: Omit<ReportTitle, "edition"> | null;
   run: ReportRun | null;
   timeline: ReportTimeline | null;
   /** Header line under the game title. */
@@ -145,7 +152,7 @@ function describeReport(gameId: string, game: Game | undefined, base: ReportBase
     gameId,
     base,
     hasMetadata: !!game && workKey(game) !== null,
-    title: game && vndb ? { vndb, name: game.vndb?.title ?? game.works?.[0]?.title ?? game.title, edition: base.game.file_version ?? "" } : null,
+    title: game && vndb ? { vndb, name: game.vndb?.title ?? game.works?.[0]?.title ?? game.title } : null,
     run: summary?.run ?? null,
     timeline: summary?.timeline ?? null,
     build: `hitode ${app.version} · ${platformName}`,
@@ -167,7 +174,7 @@ export interface ReportRow {
   id: string;
   label: string;
   value: string;
-  /** Free text (the note) rather than a monospace value. */
+  /** Use the UI font for player text and titles. */
   txt?: boolean;
   locked: boolean;
   optional?: Optional;
@@ -214,6 +221,8 @@ export function openIssueTemplate() {
 
 export abstract class ReportDelivery {
   abstract readonly report: Report | null;
+  /** Archived reports use the fields on the saved report itself. */
+  get message(): ReportMessage | undefined { return undefined; }
   view = $state<ReportView>("form");
   deliveryError = $state("");
   attachReport = $state(false);
@@ -231,14 +240,14 @@ export abstract class ReportDelivery {
   }
 
   async openIssue(): Promise<void> {
-    const report = this.report;
+    const { report, message } = this;
     if (!report || this.sending) return;
     this.deliveryError = "";
     this.attachReport = false;
     this.copied = false;
     try {
       const json = await call<string>("report_json", { report }, JSON.stringify(report, null, 2));
-      const { url, attachReport } = issueDraft(report, json);
+      const { url, attachReport } = issueDraft(report, json, message);
       if (attachReport) {
         if (!(await this.save(json))) return;
         this.attachReport = true;
@@ -299,6 +308,7 @@ export class ReportForm extends ReportDelivery {
   submitError = $state("");
   situation = $state<Situation>("no_start");
   edition = $state("");
+  editionUnknown = $state(false);
   issues = $state<Partial<Record<PerfIssue, boolean>>>({});
   note = $state("");
   off = $state<Record<Optional, boolean>>({ title: false, failure: false, perf: false, gaps: false, note: false });
@@ -351,7 +361,6 @@ export class ReportForm extends ReportDelivery {
         (ctx) => {
           if (live) {
             this.context = ctx;
-            this.edition = ctx.title?.edition ?? "";
             this.situation = manualSituation(ctx, running);
           }
         },
@@ -370,7 +379,6 @@ export class ReportForm extends ReportDelivery {
     this.crashEnded = entry.ended;
     this.context = describeReport(entry.id, game, draft.base, draft.summary);
     this.situation = draft.situation;
-    this.edition = this.context.title?.edition ?? "";
   }
 
   async #openProblem(problem: LaunchProblem, game: Game, phone: boolean): Promise<void> {
@@ -381,7 +389,6 @@ export class ReportForm extends ReportDelivery {
         return;
       }
       this.context = await loadReportContext(game, problem.summary, phone, "failed");
-      this.edition = this.context.title?.edition ?? "";
     } catch (error) {
       this.loadError = String(error);
     }
@@ -389,14 +396,22 @@ export class ReportForm extends ReportDelivery {
 
   readonly isPerf = $derived(this.situation === "stutter");
   readonly trimmed = $derived(this.note.trim());
+  readonly text = $derived(reportText(
+    this.off.title ? null : this.context?.title ?? null,
+    this.editionUnknown ? t("不清楚") : this.edition,
+    this.off.note ? "" : this.note,
+  ));
+
+  override get message() { return this.text.message; }
+  readonly canDeliver = $derived(!!this.context && !this.sending && !this.recovering && !this.text.overflow);
+  readonly canSubmit = $derived(this.canDeliver && this.text.canSubmit);
+
   readonly reportHint = $derived.by(() => {
     const ctx = this.#ctx();
     if (!ctx || ctx.title || this.off.note) return "";
-    if (ctx.hasMetadata) return t("请在补充说明里注明游戏名、补丁名称和版本。");
-    return [
-      t("报告不会自动带上游戏名。请在补充说明里写明游戏全名、补丁名称和版本，如「《示例游戏》＋某组汉化 v1.2」。"),
-      t("没打补丁可写「无补丁」，不清楚版本可写「版本未知」。"),
-    ].join(" ");
+    return ctx.hasMetadata
+      ? t("请在补充说明里注明游戏全名。")
+      : t("报告不会自动带上游戏名。请在补充说明里写明游戏全名。");
   });
 
   readonly rows = $derived.by((): ReportRow[] => {
@@ -404,14 +419,16 @@ export class ReportForm extends ReportDelivery {
     if (!ctx) return [];
     const list: Omit<ReportRow, "removed">[] = [
       { id: "exe", label: t("程序指纹"), value: ctx.exeLabel, locked: true },
-      { id: "ver", label: t("版本"), value: ctx.versionLabel, locked: true },
+      { id: "ver", label: t("Hitode 版本"), value: ctx.versionLabel, locked: true },
       { id: "plat", label: t("平台"), value: ctx.platformLabel, locked: true },
       { id: "cp", label: t("编码"), value: ctx.codepageLabel, locked: true },
     ];
     if (ctx.title) {
-      const value = [ctx.title.name, ctx.title.vndb, this.edition.trim()].filter(Boolean).join(" · ");
-      list.push({ id: "title", label: t("作品与版本"), value, txt: true, locked: false, optional: "title" });
+      const value = [ctx.title.name, ctx.title.vndb].join(" · ");
+      list.push({ id: "title", label: t("游戏名称"), value, txt: true, locked: false, optional: "title" });
     }
+    if (this.message.edition)
+      list.push({ id: "edition", label: t("版本与补丁"), value: this.message.edition, txt: true, locked: true });
     // Keep observed failures and performance regardless of which symptom tile the player picks.
     if (ctx.failure)
       list.push({ id: "fail", label: t("失败信息"), value: ctx.failureLabel, locked: this.situation === "no_start", optional: "failure" });
@@ -425,16 +442,16 @@ export class ReportForm extends ReportDelivery {
   readonly report = $derived.by((): Report | null => {
     const ctx = this.#ctx();
     if (!ctx) return null;
-    const { situation, trimmed, off } = this;
+    const { situation, text, off } = this;
     const keepFailure = situation === "no_start" || !off.failure;
     return buildReport(ctx.base, {
       situation,
-      title: ctx.title ? { ...ctx.title, edition: this.edition.trim() } : null,
+      title: text.title,
       keepTitle: !off.title,
       run: ctx.run,
       timeline: ctx.timeline,
       perfIssues: PERF_ISSUES.filter((k) => this.issues[k]),
-      note: trimmed && !off.note ? trimmed : null,
+      note: text.note,
       failure: keepFailure ? ctx.failure : null,
       hang: ctx.hang,
       diagnostics: ctx.diagnostics,
@@ -443,7 +460,6 @@ export class ReportForm extends ReportDelivery {
     });
   });
 
-
   toggleIssue(key: PerfIssue): void {
     this.issues[key] = !this.issues[key];
   }
@@ -451,7 +467,7 @@ export class ReportForm extends ReportDelivery {
   async submit(): Promise<void> {
     const report = this.report;
     const gameId = this.context?.gameId;
-    if (!report || !gameId || this.sending) return;
+    if (!report || !gameId || !this.canSubmit) return;
     this.deliveryError = "";
     this.submitError = "";
     this.view = "sending";
