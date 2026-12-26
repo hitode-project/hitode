@@ -20,6 +20,7 @@
   } = $props();
   const recovery = $derived(problem.recovery);
   const busy = $derived(form?.sending || recovering);
+  const retryOnly = $derived(!form && !recovery && problem.situation === "crash");
   let registryFile = $state("");
   let error = $state("");
   let active = true;
@@ -68,8 +69,17 @@
   }
 </script>
 
+{#snippet retryButton()}
+  <button class="quiet retry" disabled={busy} onclick={() => retry()}>
+    <Icon name="refresh" />{t("再试一次")}
+  </button>
+{/snippet}
+
 <div class="recovery" class:embedded={!!form}>
-  <div class="reason"><Icon name="warning" size={17} /><strong>{problem.reason}</strong></div>
+  <div class="summary">
+    <div class="reason"><Icon name="warning" size={17} /><strong>{problem.reason}</strong></div>
+    {#if retryOnly}{@render retryButton()}{/if}
+  </div>
   {#if typeof recovery === "object"}
     <small>{t(recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
   {:else if recovery === "sync-error"}
@@ -106,9 +116,7 @@
     {:else if registryFile}
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-run", gameId })}>{t("脚本与注册表…")}</button>
     {/if}
-    {#if recovery !== "save-tx"}
-      <button class="secondary" disabled={busy} onclick={() => retry()}>{t("再试一次")}</button>
-    {/if}
+    {#if !form && !retryOnly && recovery !== "save-tx"}{@render retryButton()}{/if}
     {#if problem.situation === "no_start"}
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "game-settings", gameId })}>{t("此游戏的设置…")}</button>
     {/if}
@@ -117,9 +125,19 @@
         GitHub Issue · {t("公开")}
       </button>
     {/if}
-    <button class="quiet" disabled={form?.sending} onclick={() => nav.home()}>{t("返回游戏库")}</button>
+  </div>
+  <div class="choices">
+    <button class={form ? "secondary" : "primary"} disabled={form?.sending} onclick={() => nav.home()}>
+      <Icon name="grid" size={18} />{t("返回游戏库")}
+    </button>
     {#if !form}
-      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "report", gameId, problem })}>{t("报告问题…")}</button>
+      <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "report", gameId, problem })}>
+        <Icon name="file" size={18} />{t("报告问题")}
+      </button>
+    {:else if recovery !== "save-tx"}
+      <button class="secondary" disabled={busy} onclick={() => retry()}>
+        <Icon name="refresh" size={18} />{t("再试一次")}
+      </button>
     {/if}
   </div>
 </div>
@@ -132,10 +150,34 @@
   }
   .embedded { padding-bottom: var(--form-gap); border-bottom: 1px solid var(--line); }
   .recovery:not(.embedded) { gap: var(--form-gap); }
+  .summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--inline-gap); }
+  .retry { display: inline-flex; align-items: center; gap: var(--label-gap); }
   .reason { display: flex; align-items: flex-start; gap: var(--label-gap); color: var(--fg); font-size: var(--text-lead); }
   .reason :global(svg) { flex: none; color: var(--accent); }
   small { font-size: var(--text-caption); color: var(--fg2); line-height: 1.5; }
   small[role="alert"] { color: var(--danger); }
   .actions { display: flex; flex-wrap: wrap; gap: var(--label-gap); margin-top: var(--nav-inset); }
   button { box-sizing: border-box; min-height: var(--control-height); font-size: var(--text-body); border-radius: var(--radius-control); }
+  .actions:not(:has(> button)) { display: none; }
+  .actions:has(> button:nth-child(4)) {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .actions button { height: auto; justify-content: center; text-align: center; }
+  .actions .secondary { padding: var(--label-gap) var(--control-padding); }
+  .choices { display: flex; flex-wrap: wrap; gap: var(--form-gap); margin-top: var(--nav-inset); }
+  .choices button {
+    flex: 1 1 7.5em;
+    height: auto;
+    min-height: calc(var(--control-height) + var(--form-gap));
+    padding: var(--inline-gap) var(--control-padding);
+    gap: var(--inline-gap);
+    font-size: var(--text-heading);
+    font-weight: 600;
+    line-height: 1.3;
+    text-align: center;
+    text-wrap: balance;
+  }
+  .choices button:lang(en), .choices button:lang(ja) { flex-basis: 11em; }
+  .choices :global(svg) { flex: none; }
 </style>
