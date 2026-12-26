@@ -79,7 +79,10 @@ const FAKE_FOUND: ScanFound[] = [
 
 /** What library_scan would find under the fake root, `depth` levels down. */
 export function fakeScan(depth: number): ScanFound[] {
-  return FAKE_FOUND.filter((f) => f.depth <= depth);
+  return FAKE_FOUND.filter((f) => f.depth <= depth).map((f) => ({
+    ...f,
+    inLibrary: library.games.find((g) => g.path === f.folder)?.id ?? f.inLibrary,
+  }));
 }
 
 /* ---------- Phone storage access ---------- */
@@ -120,11 +123,14 @@ export function fakeInspection(): FolderInspection {
 
 /**
  * Simulates adding a game to the library and returns its id. A game already in
- * the fake library (same title) is reused, and found again if it was offline.
+ * the fake library is identified by folder and executable, even after a rename.
  */
 export function addToLibrary(title: string, enc: Enc, path: string, novel: Novel | null = null, exe = "Game.exe"): string {
-  const existing = library.games.find((g) => g.title === title);
+  const existing = library.games.find((g) => g.path === path && g.exe.toLowerCase() === exe.toLowerCase());
   if (existing) {
+    existing.title = title;
+    existing.codepage = CODEPAGES[enc];
+    if (novel) existing.vndb = novel;
     if (existing.offline) existing.offline = null;
     return existing.id;
   }

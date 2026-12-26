@@ -112,7 +112,6 @@ export class ScanPick {
   root = $state("");
   rows = $state<ScanRow[]>([]);
   depth = $state(2);
-  watch = $state(true);
   /** Results the user unticked. */
   off = $state<Record<string, boolean>>({});
   /** Encodings the user changed from the detected one. */
@@ -128,6 +127,7 @@ export class ScanPick {
   readonly pickable = $derived(this.list.filter((g) => !scanLocked(g)));
   readonly chosen = $derived(this.pickable.filter((g) => !this.off[g.id]));
   readonly allOn = $derived(this.chosen.length === this.pickable.length);
+  readonly canAdd = $derived(this.phase === "ready" && !this.adding && !this.done && this.chosen.length > 0);
   readonly addLabel = $derived(
     this.done ? t("已添加") : this.adding ? t("正在添加…") : this.chosen.length ? t("添加 {0} 个游戏", this.chosen.length) : t("添加"),
   );
@@ -169,11 +169,17 @@ export class ScanPick {
   async #run(): Promise<void> {
     const run = ++this.#scan;
     this.phase = "reading";
+    this.error = "";
+    this.rows = [];
     try {
       const found = inTauri ? await libraryScan(this.root, this.depth) : fakeScan(this.depth);
       if (run !== this.#scan) return;
       this.rows = found.map(scanRow);
-      this.off = Object.fromEntries(this.rows.filter((g) => g.unsure).map((g) => [g.id, true]));
+      // A folder can disappear at a shallower depth and return later.
+      for (const row of this.rows) {
+        this.off[row.id] ??= row.unsure;
+        if (!row.exes.includes(this.exe[row.id] ?? "")) delete this.exe[row.id];
+      }
       this.phase = "ready";
     } catch (error) {
       if (run === this.#scan) this.#fail(error);
@@ -204,7 +210,7 @@ export class ScanPick {
   }
 
   setDepth(n: number): void {
-    if (n === this.depth) return;
+    if (this.adding || this.done || (n === this.depth && this.phase !== "error")) return;
     this.depth = n;
     this.done = false;
     if (this.root) void this.#run();
@@ -232,26 +238,31 @@ export class ScanPick {
     this.installNote = g.id;
   }
 
-  /** Adds the ticked games one by one; a failure stops and is shown. */
+  /** Lock each committed row immediately so a retry starts at the failed one. */
   async add(): Promise<void> {
-    if (this.done || this.adding) return;
+    if (!this.canAdd) return;
     this.adding = true;
+    this.error = "";
+    const queue = this.chosen;
     try {
-      for (const g of this.chosen) {
+      for (const g of queue) {
+        if (this.#picker.signal.aborted) return;
         const exe = this.exeOf(g);
         if (!exe) continue;
         const codepage = CODEPAGES[this.encOf(g)];
         if (inTauri) {
           const added = await libraryAdd(g.found.folder, exe.path, codepage, g.name);
-          if (added) library.put(added);
+          if (!added) throw new Error(t("读不到这个文件夹"));
+          library.put(added);
         } else {
-          addToLibrary(g.name, this.encOf(g), g.found.folder);
+          addToLibrary(g.name, this.encOf(g), g.found.folder, null, exe.path);
         }
+        g.inLib = true;
       }
       await library.refresh();
       this.done = true;
     } catch (error) {
-      this.#fail(error);
+      this.error = String(error);
     } finally {
       this.adding = false;
     }
@@ -287,6 +298,8 @@ export class ImportPick {
   adding = $state(false);
   /** Library id once added. */
   addedId = $state<string | null>(null);
+  /** Only entries created by this visit can be edited from the import form. */
+  #created = $state<Record<string, string>>({});
   /** A new network copy that no library entry uses yet. */
   #unused: string | null = null;
   #left = false;
@@ -299,16 +312,18 @@ export class ImportPick {
       candidate: e,
     })),
   );
+  readonly editingId = $derived(this.#created[this.exes[this.exe]?.name ?? ""]);
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
   readonly addLabel = $derived(this.adding ? t("正在添加…")
     : this.addedId && !libraryOnly ? t("开始游戏")
-    : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看") : t("添加到游戏库"));
+    : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看")
+    : this.editingId ? t("保存") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
   readonly noExe = $derived(this.phase === "ready" && !this.exes.some((e) => !e.disabled));
   readonly encs = $derived(encChoices(this.title || (this.inspection?.title ?? "")));
   readonly canAdd = $derived(this.phase === "ready" && !this.noExe && this.exe >= 0 && this.title.trim() !== "" && !this.adding);
-  readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.addedId && !this.adding);
+  readonly canCopy = $derived(this.copyableUri !== null && this.phase === "ready" && !this.editingId && !this.addedId && !this.adding);
 
   constructor() {
     $effect(() => () => {
@@ -401,6 +416,7 @@ export class ImportPick {
 
   #show(inspection: FolderInspection, copyable: string | null): void {
     this.inspection = inspection;
+    this.#created = {};
     this.copyableUri = copyable;
     this.title = inspection.title;
     this.work = null;
@@ -413,7 +429,7 @@ export class ImportPick {
     this.phase = "ready";
   }
 
-  /** Any change after adding asks to add again with the new choices. */
+  /** A change after adding returns to editing this program's library entry. */
   #edit(apply: () => void): void {
     apply();
     this.addedId = null;
@@ -475,9 +491,13 @@ export class ImportPick {
         }
       }
       if (inTauri) {
-        const added = await libraryAdd(inspection.folder, exe.name, CODEPAGES[this.enc], title);
+        const codepage = CODEPAGES[this.enc];
+        const added = this.editingId
+          ? await libraryUpdate(this.editingId, { title, codepage })
+          : await libraryAdd(inspection.folder, exe.name, codepage, title);
         if (added) {
           this.addedId = library.put(added).id;
+          this.#created[exe.name] = added.id;
           this.#unused = null;
         }
         // The game stays added if its metadata cannot be fetched.
@@ -493,6 +513,7 @@ export class ImportPick {
         }
       } else {
         this.addedId = addToLibrary(title, this.enc, inspection.folder, vn, exe.name);
+        this.#created[exe.name] = this.addedId;
         const added = library.get(this.addedId);
         if (added && work) {
           if (!vn) await linkWork(added.id, work, title);

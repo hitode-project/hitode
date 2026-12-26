@@ -1055,7 +1055,6 @@ export const messages: Record<string, [string, string]> = {
   "重试": ["Retry", "再試行"],
   "已保存": ["Saved", "保存済み"],
   "子文件夹层数": ["Subfolder depth", "サブフォルダーの階層数"],
-  "以后自动发现新游戏": ["Discover new games automatically", "新しいゲームを自動検出"],
   "正在查找游戏…": ["Finding games…", "ゲームを検索中…"],
   "找到": ["Found", "検出"],
   "个": ["items", "件"],

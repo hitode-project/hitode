@@ -41,6 +41,7 @@
   let error = $state("");
 
   function save(next: { tuning?: Tuning; system?: GuestSystem }) {
+    if (gameId && !game) return;
     if (!setup || !gameId) {
       if (next.tuning) setPref("tuning", next.tuning);
       if (next.system) setPref("system", next.system);

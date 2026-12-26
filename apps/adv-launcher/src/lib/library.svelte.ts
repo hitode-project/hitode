@@ -153,6 +153,7 @@ class Library {
 
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
+  loading = $state(inTauri);
   #loaded = !inTauri;
   #seq = 0;
 
@@ -198,6 +199,8 @@ class Library {
       this.records = recs.map((r) => recordToGame(r, this.now, days));
     } catch (error) {
       console.error("library_list failed", error);
+    } finally {
+      if (seq === this.#seq) this.loading = false;
     }
   }
 

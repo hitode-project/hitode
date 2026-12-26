@@ -3,7 +3,6 @@
   import { t } from "../lib/i18n.svelte";
   import ImportFooter from "../components/ImportFooter.svelte";
   import ImportMini from "../components/ImportMini.svelte";
-  import ImportSwitch from "../components/ImportSwitch.svelte";
   import ScanExe from "../components/ScanExe.svelte";
   import Icon from "../components/Icon.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
@@ -27,22 +26,19 @@
         <span id="lbl-depth" style="flex: 1 1 200px; font-size: 14px">{t("子文件夹层数")}</span>
         <div class="seg" {@attach segGlide} role="group" aria-labelledby="lbl-depth">
           {#each SCAN_DEPTHS as n (n)}
-            <button class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
+            <button disabled={scan.adding || scan.done} class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
               >{n}</button
             >
           {/each}
         </div>
       </div>
-      <div class="line">
-        <span style="flex: 1 1 auto; font-size: 14px">{t("以后自动发现新游戏")}</span>
-        <ImportSwitch checked={scan.watch} label={t("以后自动发现新游戏")} onchange={(v) => (scan.watch = v)} />
-      </div>
     </section>
 
+    {#if scan.phase === "ready" && scan.error}<div class="status err" role="alert">{scan.error}</div>{/if}
     {#if scan.phase !== "ready"}
       <div class="status" class:err={scan.phase === "error"} role="status">{scan.phase === "error" ? scan.error : scan.copyStatus || (scan.phase === "picking" ? t("正在选择文件夹…") : t("正在查找游戏…"))}</div>
     {:else}
-        <section aria-labelledby="h-found" style="display: flex; flex-direction: column; gap: 10px">
+        <section inert={scan.adding || scan.done} aria-labelledby="h-found" style="display: flex; flex-direction: column; gap: 10px">
       <div style="display: flex; align-items: baseline; gap: 12px; padding: 0 2px">
         <h2 id="h-found" class="lbl">{t("找到")} {scan.list.length} {t("个")}</h2>
         <div style="flex: 1"></div>
@@ -92,7 +88,7 @@
 
 <ImportFooter width={720}>
   <button class="quiet" onclick={() => nav.back()}>{t("取消")}</button>
-  <button class="primary" onclick={() => scan.add()} disabled={scan.adding || (!scan.done && scan.chosen.length === 0)}>{scan.addLabel}</button>
+  <button class="primary" onclick={() => scan.add()} disabled={!scan.canAdd}>{scan.addLabel}</button>
 </ImportFooter>
 
 <style>

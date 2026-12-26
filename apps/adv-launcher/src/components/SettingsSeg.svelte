@@ -24,7 +24,7 @@
 
 <div class="seg {variant}" role="group" aria-label={label} {@attach segGlide}>
   {#each options as o (o.value)}
-    <button class:on={value === o.value} lang={o.lang} aria-pressed={value === o.value} onclick={() => onpick(o.value)}>
+    <button type="button" class:on={value === o.value} lang={o.lang} aria-pressed={value === o.value} onclick={() => onpick(o.value)}>
       {o.label}
     </button>
   {/each}

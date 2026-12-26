@@ -10,7 +10,7 @@
   let { label, checked, onchange, touch = false }: Props = $props();
 </script>
 
-<button class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
+<button type="button" class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
 
 <style>
   .sw {

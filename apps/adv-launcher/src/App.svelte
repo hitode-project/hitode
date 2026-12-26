@@ -281,6 +281,13 @@
         <About />
       {:else if route.name === "advanced"}
         <Advanced />
+      {:else if (route.name === "game-advanced" || route.name === "game-files") && !library.get(route.gameId)}
+        <Subpage title={t(route.name === "game-advanced" ? "高级设置" : "游戏文件")}>
+          <p role="status">{t(library.loading ? "加载中" : "找不到这个游戏")}</p>
+          {#if !library.loading}
+            <button class="secondary" onclick={() => nav.home()}>{t("返回游戏库")}</button>
+          {/if}
+        </Subpage>
       {:else if route.name === "game-advanced"}
         {#key route.gameId}<Advanced gameId={route.gameId} />{/key}
       {:else if route.name === "diagnostics"}
