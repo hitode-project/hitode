@@ -1095,7 +1095,7 @@ impl Upscaling {
     }
 
     /// Input pixels a change within `damage` reaches in the output, in cells.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn reached(&self, damage: &[Rect]) -> u64 {
         let reach = self.model.reach();
         let mut reached = Region::empty(self.size);
