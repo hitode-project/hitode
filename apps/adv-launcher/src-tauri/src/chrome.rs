@@ -18,10 +18,14 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{
-    NSButton, NSColor, NSImage, NSLayoutAttribute, NSTitlebarAccessoryViewController, NSWindow,
+    NSApplication, NSApplicationPresentationOptions as Presentation, NSButton, NSColor, NSImage,
+    NSLayoutAttribute, NSTitlebarAccessoryViewController, NSWindow, NSWindowButton,
     NSWindowStyleMask, NSWindowTitleVisibility,
 };
-use objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize, ns_string};
+use objc2_foundation::{
+    NSArgumentDomain, NSMutableCopying, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSUserDefaults, ns_string,
+};
 use std::cell::RefCell;
 use tauri::{Manager, WebviewWindow};
 
@@ -53,6 +57,18 @@ thread_local! {
 /// refresh rates in its WKWebView; the config's `transparent` is for the webview.
 pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     if let Some(window) = app.get_webview_window("main") {
+        // A persistent menu bar prevents AppKit from revealing the title bar
+        // on hover. Override it for this process only, preserving launch arguments.
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let domain = unsafe { NSArgumentDomain };
+        let args = defaults.volatileDomainForName(domain).mutableCopy();
+        args.insert(
+            ns_string!("AppleMenuBarVisibleInFullscreen"),
+            &NSNumber::new_bool(false),
+        );
+        // SAFETY: the domain contains property lists keyed by NSString.
+        unsafe { defaults.setVolatileDomain_forName(&args, domain) };
+
         let native = window.ns_window()?;
         // SAFETY: Tauri keeps the NSWindow alive while its WebviewWindow exists.
         paint(unsafe { &*native.cast::<NSWindow>() }, false);
@@ -137,6 +153,41 @@ fn paint(native: &NSWindow, game: bool) {
         NSColor::windowBackgroundColor()
     };
     native.setBackgroundColor(Some(&background));
+}
+
+/// On macOS 27 auto-hide can leave both bars over the game. Reveal them at
+/// the top edge and keep them accessible while the pointer crosses the title bar.
+pub fn update_full_screen_bars(window: &NSWindow) {
+    if !window.styleMask().contains(NSWindowStyleMask::FullScreen) {
+        return;
+    }
+    let app = NSApplication::sharedApplication(window.mtm());
+    let options = app.presentationOptions();
+    if !options.contains(Presentation::FullScreen) {
+        return;
+    }
+    let hidden = options.contains(Presentation::HideMenuBar);
+    let mouse = window.mouseLocationOutsideOfEventStream();
+    let size = window.frame().size;
+    let depth = if hidden {
+        1.0
+    } else {
+        window
+            .standardWindowButton(NSWindowButton::CloseButton)
+            .and_then(|button| button.window())
+            .filter(|bar| **bar != *window)
+            .map_or(1.0, |bar| bar.frame().size.height)
+    };
+    let reveal = (0.0..size.width).contains(&mouse.x) && mouse.y >= size.height - depth;
+
+    // AppKit requires HideDock together with HideMenuBar.
+    let auto = Presentation::AutoHideMenuBar | Presentation::AutoHideDock;
+    let hide = Presentation::HideMenuBar | Presentation::HideDock;
+    if reveal && hidden {
+        app.setPresentationOptions((options - hide) | auto);
+    } else if !reveal && !hidden {
+        app.setPresentationOptions((options - auto) | hide);
+    }
 }
 
 /// `title` is the game's while the game screen is shown, null after it.
