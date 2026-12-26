@@ -20,10 +20,16 @@ struct Params {
 
 @group(0) @binding(0) var<uniform> p: Params;
 @group(3) @binding(0) var<storage, read> s0: array<f32>;
+@group(3) @binding(0) var<storage, read> input4: array<vec4<f32>>;
 @group(3) @binding(1) var<storage, read> s1: array<f32>;
 @group(3) @binding(2) var<storage, read> s2: array<f32>;
-@group(3) @binding(3) var<storage, read> s3: array<f32>;
+@group(3) @binding(3) var<storage, read> s3: array<vec4<f32>>;
 @group(3) @binding(4) var<storage, read_write> out_buf: array<f32>;
+
+// Vector views for entry points whose channel counts are a multiple of four.
+@group(3) @binding(1) var<storage, read> aux4: array<vec4<f32>>;
+@group(3) @binding(2) var<storage, read> residual4: array<vec4<f32>>;
+@group(3) @binding(4) var<storage, read_write> output4: array<vec4<f32>>;
 
 const FLAG_BIAS: u32 = 1u;
 const FLAG_GELU: u32 = 2u;
@@ -67,187 +73,205 @@ fn pixel_unshuffle_2x(@builtin(global_invocation_id) id: vec3<u32>) {
     }
 }
 
-// 3x3 Conv2d (padding=1, zero-padded borders) via 16x16 shared-memory tiled GEMM.
-// Weights packed as [out_ch, 9, in_ch] in s3.
-// Dispatch: (ceil(out_ch / 16), ceil(w * h / 16), 1).
-var<workgroup> sh_a: array<f32, 256>;
-var<workgroup> sh_b: array<f32, 256>;
+// Dense weights are [tap, input channel, output channel padded to four].
+// Keep the original FP32 reduction order and reuse each input over four outputs.
+fn weight_at(i: u32) -> f32 {
+    return s3[i / 4u][i % 4u];
+}
 
-@compute @workgroup_size(16, 16, 1)
-fn conv2d_3x3(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let m_len = p.w * p.h;
-    let k_len = p.in_ch;
-    let n_len = p.out_ch;
-    let row = wid.y * 16u + lid.y;
-    let col = wid.x * 16u + lid.x;
-    let col_b = wid.x * 16u + lid.y;
-    let py = row / p.w;
-    let px = row % p.w;
+fn load_weights(i: u32) -> vec4<f32> {
+    return s3[i / 4u];
+}
 
-    var acc = 0.0;
-    for (var ky = 0u; ky < 3u; ky = ky + 1u) {
-        let iy = i32(py) + i32(ky) - 1;
-        let y_ok = (row < m_len) && (iy >= 0) && (iy < i32(p.h));
-        for (var kx = 0u; kx < 3u; kx = kx + 1u) {
-            let ix = i32(px) + i32(kx) - 1;
-            let valid_a = y_ok && (ix >= 0) && (ix < i32(p.w));
-            let k_idx = ky * 3u + kx;
-            let src_pix = select(0u, u32(iy) * p.w + u32(ix), valid_a);
+fn store_dense(row: u32, col: u32, value: vec4<f32>) {
+    var v = value;
+    let dst = row * p.out_ch + col;
+    if (p.flags & FLAG_BIAS) != 0u {
+        let b = p.b_off + col;
+        v.x += weight_at(b);
+        v.y += weight_at(b + 1u);
+        v.z += weight_at(b + 2u);
+        if p.out_ch != 3u { v.w += weight_at(b + 3u); }
+    }
+    if (p.flags & FLAG_GELU) != 0u {
+        v = vec4<f32>(gelu(v.x), gelu(v.y), gelu(v.z), gelu(v.w));
+    }
+    if (p.flags & FLAG_RESIDUAL) != 0u {
+        v += vec4<f32>(s2[dst], s2[dst + 1u], s2[dst + 2u], s2[dst + 3u]);
+    }
+    out_buf[dst] = v.x;
+    out_buf[dst + 1u] = v.y;
+    out_buf[dst + 2u] = v.z;
+    if p.out_ch != 3u { out_buf[dst + 3u] = v.w; }
+}
 
-            for (var k0 = 0u; k0 < k_len; k0 = k0 + 16u) {
-                let k = k0 + lid.x;
-                if valid_a && k < k_len {
-                    sh_a[lid.y * 16u + lid.x] = s0[src_pix * k_len + k];
-                } else {
-                    sh_a[lid.y * 16u + lid.x] = 0.0;
-                }
-                if col_b < n_len && k < k_len {
-                    sh_b[lid.y * 16u + lid.x] = s3[p.w_off + (col_b * 9u + k_idx) * k_len + k];
-                } else {
-                    sh_b[lid.y * 16u + lid.x] = 0.0;
-                }
-                workgroupBarrier();
+fn mul4(acc: vec4<f32>, offset: u32, weights: mat4x4<f32>) -> vec4<f32> {
+    let v = input4[offset / 4u];
+    let a = fma(vec4<f32>(v.x), weights[0], acc);
+    let b = fma(vec4<f32>(v.y), weights[1], a);
+    let c = fma(vec4<f32>(v.z), weights[2], b);
+    return fma(vec4<f32>(v.w), weights[3], c);
+}
 
-                let a_base = lid.y * 16u;
-                let b_base = lid.x * 16u;
-                for (var kk = 0u; kk < 16u; kk = kk + 1u) {
-                    acc = fma(sh_a[a_base + kk], sh_b[b_base + kk], acc);
-                }
-                workgroupBarrier();
+fn weight_block(i: u32, stride: u32) -> mat4x4<f32> {
+    return mat4x4<f32>(load_weights(i), load_weights(i + stride),
+                       load_weights(i + stride * 2u), load_weights(i + stride * 3u));
+}
+
+// Accumulate a four-pixel by four-channel tile in registers. The same
+// weight vectors serve all four pixels without a shared-memory barrier.
+fn accumulate4(idx: vec4<u32>, offset: u32, prev: mat4x4<f32>) -> mat4x4<f32> {
+    let base = idx * p.in_ch;
+    var a = prev[0];
+    var b = prev[1];
+    var c = prev[2];
+    var d = prev[3];
+    for (var k = 0u; k < p.in_ch; k += 4u) {
+        let weights = weight_block(offset + k * p.out_ch, p.out_ch);
+        a = mul4(a, base.x + k, weights);
+        b = mul4(b, base.y + k, weights);
+        c = mul4(c, base.z + k, weights);
+        d = mul4(d, base.w + k, weights);
+    }
+    return mat4x4<f32>(a,b,c,d);
+}
+
+fn store4(row: u32, col: u32, block: mat4x4<f32>) {
+    let count = p.w * p.h;
+    store_dense(row, col, block[0]);
+    if row + 1u < count { store_dense(row + 1u, col, block[1]); }
+    if row + 2u < count { store_dense(row + 2u, col, block[2]); }
+    if row + 3u < count { store_dense(row + 3u, col, block[3]); }
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn linear_1x1(@builtin(global_invocation_id) id: vec3<u32>) {
+    let row = id.y * 4u;
+    let col = id.x * 4u;
+    let count = p.w * p.h;
+    if row >= count || col >= p.out_ch { return; }
+    let idx = min(row + vec4<u32>(0u, 1u, 2u, 3u), vec4<u32>(count - 1u));
+    store4(row, col, accumulate4(idx, p.w_off + col, mat4x4<f32>()));
+}
+
+fn accumulate_tap(pixel: u32, tap: u32, col: u32, prev: vec4<f32>) -> vec4<f32> {
+    let stride = max(p.out_ch, 4u);
+    let base = p.w_off + tap * p.in_ch * stride + col;
+    var acc = prev;
+    let src = pixel * p.in_ch;
+    if p.in_ch == 3u {
+        for (var k = 0u; k < 3u; k++) {
+            acc = fma(vec4<f32>(input4[(src+k)/4u][(src+k)%4u]), load_weights(base + k * stride), acc);
+        }
+    } else {
+        for (var k = 0u; k < p.in_ch; k += 4u) {
+            acc = mul4(acc, src + k, weight_block(base + k * stride, stride));
+        }
+    }
+    return acc;
+}
+
+// For the RGB head the entire workgroup processes pixels.
+fn spatial_coord(id: vec3<u32>) -> vec2<u32> {
+    return select(vec2<u32>(id.y, id.x * 4u), vec2<u32>(id.y * 8u + id.x, 0u), p.out_ch == 3u);
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn conv2d_3x3(@builtin(global_invocation_id) id: vec3<u32>) {
+    let rc = spatial_coord(id);
+    let col = rc.y;
+    if p.in_ch == 120u {
+        let first = id.y * 4u;
+        if first >= p.w * p.h || col >= p.out_ch { return; }
+        let pix = first + vec4<u32>(0u, 1u, 2u, 3u);
+        let y4 = pix / vec4<u32>(p.w);
+        let x4 = pix % vec4<u32>(p.w);
+        var acc4 = mat4x4<f32>();
+        for (var ky = 0u; ky < 3u; ky++) {
+            let iy = y4 + ky - 1u;
+            for (var kx = 0u; kx < 3u; kx++) {
+                let ix = x4 + kx - 1u;
+                let valid = select(vec4<bool>(false), ix < vec4<u32>(p.w), iy < vec4<u32>(p.h));
+                let idx = select(vec4<u32>(0u), iy * p.w + ix, valid);
+                let offset = p.w_off + (ky * 3u + kx) * p.in_ch * p.out_ch + col;
+                let next = accumulate4(idx, offset, acc4);
+                acc4[0] = select(acc4[0], next[0], valid.x);
+                acc4[1] = select(acc4[1], next[1], valid.y);
+                acc4[2] = select(acc4[2], next[2], valid.z);
+                acc4[3] = select(acc4[3], next[3], valid.w);
+            }
+        }
+        store4(first, col, acc4);
+        return;
+    }
+    let row = rc.x;
+    if row >= p.w * p.h || col >= p.out_ch { return; }
+    let y = row / p.w;
+    let x = row % p.w;
+    var acc = vec4<f32>(0.0);
+    for (var ky = 0u; ky < 3u; ky++) {
+        let iy = y + ky - 1u;
+        if iy >= p.h { continue; }
+        for (var kx = 0u; kx < 3u; kx++) {
+            let ix = x + kx - 1u;
+            if ix < p.w {
+                acc = accumulate_tap(iy * p.w + ix, ky * 3u + kx, col, acc);
             }
         }
     }
-
-    if row >= m_len || col >= n_len {
-        return;
-    }
-    if (p.flags & FLAG_BIAS) != 0u {
-        acc = acc + s3[p.b_off + col];
-    }
-    if (p.flags & FLAG_GELU) != 0u {
-        acc = gelu(acc);
-    }
-    let dst_idx = row * n_len + col;
-    if (p.flags & FLAG_RESIDUAL) != 0u {
-        acc = acc + s2[dst_idx];
-    }
-    out_buf[dst_idx] = acc;
+    store_dense(row, col, acc);
 }
 
-// 1x1 Linear / pointwise Conv2d via 16x16 shared-memory tiled SGEMM.
-// s0: [M, K] (M = w*h, K = in_ch), s3[w_off..]: [N, K] (N = out_ch).
-// Dispatch: (ceil(out_ch / 16), ceil(w*h / 16), 1).
-
-@compute @workgroup_size(16, 16, 1)
-fn linear_1x1(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let m_len = p.w * p.h;
-    let k_len = p.in_ch;
-    let n_len = p.out_ch;
-    let row = wid.y * 16u + lid.y;
-    let col = wid.x * 16u + lid.x;
-    let col_b = wid.x * 16u + lid.y;
-
-    var acc = 0.0;
-    for (var k0 = 0u; k0 < k_len; k0 = k0 + 16u) {
-        let k = k0 + lid.x;
-        if row < m_len && k < k_len {
-            sh_a[lid.y * 16u + lid.x] = s0[row * k_len + k];
-        } else {
-            sh_a[lid.y * 16u + lid.x] = 0.0;
-        }
-        if col_b < n_len && k < k_len {
-            sh_b[lid.y * 16u + lid.x] = s3[p.w_off + col_b * k_len + k];
-        } else {
-            sh_b[lid.y * 16u + lid.x] = 0.0;
-        }
-        workgroupBarrier();
-
-        let a_base = lid.y * 16u;
-        let b_base = lid.x * 16u;
-        for (var kk = 0u; kk < 16u; kk = kk + 1u) {
-            acc = fma(sh_a[a_base + kk], sh_b[b_base + kk], acc);
-        }
-        workgroupBarrier();
-    }
-
-    if row >= m_len || col >= n_len {
-        return;
-    }
-    if (p.flags & FLAG_BIAS) != 0u {
-        acc = acc + s3[p.b_off + col];
-    }
-    if (p.flags & FLAG_GELU) != 0u {
-        acc = gelu(acc);
-    }
-    let dst_idx = row * n_len + col;
-    if (p.flags & FLAG_RESIDUAL) != 0u {
-        acc = acc + s2[dst_idx];
-    }
-    out_buf[dst_idx] = acc;
-}
-
-// Depthwise 3x3 Conv2d (groups=in_ch, padding=1, no bias). Weights packed as [ch, 9] in s3.
+// Depthwise weights are tap-major, just like the feature vectors.
 @compute @workgroup_size(8, 8, 1)
 fn dwconv_3x3(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let c = id.z;
-    if x >= p.w || y >= p.h || c >= p.in_ch {
-        return;
-    }
-    let ch = p.in_ch;
-    let w_base = p.w_off + c * 9u;
-    var acc = 0.0;
-    for (var ky = 0u; ky < 3u; ky = ky + 1u) {
-        let iy = i32(y) + i32(ky) - 1;
-        if iy < 0 || iy >= i32(p.h) {
-            continue;
-        }
-        for (var kx = 0u; kx < 3u; kx = kx + 1u) {
-            let ix = i32(x) + i32(kx) - 1;
-            if ix < 0 || ix >= i32(p.w) {
-                continue;
+    let ch = p.in_ch / 4u;
+    if id.y >= p.w * p.h || id.x >= ch { return; }
+    let x = id.y % p.w;
+    let y = id.y / p.w;
+    var acc = vec4<f32>(0.0);
+    for (var ky = 0u; ky < 3u; ky++) {
+        let iy = y + ky - 1u;
+        for (var kx = 0u; kx < 3u; kx++) {
+            let ix = x + kx - 1u;
+            if iy < p.h && ix < p.w {
+                let v = input4[(iy * p.w + ix) * ch + id.x];
+                acc = fma(v, s3[p.w_off / 4u + (ky * 3u + kx) * ch + id.x], acc);
             }
-            let src_idx = (u32(iy) * p.w + u32(ix)) * ch + c;
-            acc = fma(s0[src_idx], s3[w_base + ky * 3u + kx], acc);
         }
     }
     if (p.flags & FLAG_GELU) != 0u {
-        acc = gelu(acc);
+        acc = vec4<f32>(gelu(acc.x), gelu(acc.y), gelu(acc.z), gelu(acc.w));
     }
-    out_buf[(y * p.w + x) * ch + c] = acc;
+    output4[id.y * ch + id.x] = acc;
 }
 
-// Per-pixel LayerNorm(dim, eps=1e-5). Gamma at w_off, beta at b_off in s3.
+fn dot4_ordered(acc: f32, v: vec4<f32>, w: vec4<f32>) -> f32 {
+    let a = fma(v.x, w.x, acc);
+    let b = fma(v.y, w.y, a);
+    return fma(v.w, w.w, fma(v.z, w.z, b));
+}
+
 @compute @workgroup_size(64, 1, 1)
 fn layer_norm(@builtin(global_invocation_id) id: vec3<u32>) {
-    let n = id.x;
-    let total = p.w * p.h;
-    if n >= total {
-        return;
-    }
-    let ch = p.in_ch;
-    let base = n * ch;
+    if id.x >= p.w * p.h { return; }
+    let ch = p.in_ch / 4u;
+    let base = id.x * ch;
     var sum = 0.0;
-    for (var c = 0u; c < ch; c = c + 1u) {
-        sum = sum + s0[base + c];
+    for (var c = 0u; c < ch; c++) {
+        let v = input4[base + c];
+        sum = sum + v.x + v.y + v.z + v.w;
     }
-    let mean = sum / f32(ch);
+    let mean = vec4<f32>(sum / f32(p.in_ch));
     var var_sum = 0.0;
-    for (var c = 0u; c < ch; c = c + 1u) {
-        let d = s0[base + c] - mean;
-        var_sum = fma(d, d, var_sum);
+    for (var c = 0u; c < ch; c++) {
+        let d = input4[base + c] - mean;
+        var_sum = dot4_ordered(var_sum, d, d);
     }
-    let inv_std = inverseSqrt(var_sum / f32(ch) + 1e-5);
-    for (var c = 0u; c < ch; c = c + 1u) {
-        let norm = (s0[base + c] - mean) * inv_std;
-        out_buf[base + c] = fma(norm, s3[p.w_off + c], s3[p.b_off + c]);
+    let inv_std = inverseSqrt(var_sum / f32(p.in_ch) + 1e-5);
+    for (var c = 0u; c < ch; c++) {
+        let norm = (input4[base + c] - mean) * inv_std;
+        output4[base + c] = fma(norm, s3[p.w_off / 4u + c], s3[p.b_off / 4u + c]);
     }
 }
 
@@ -255,6 +279,10 @@ fn layer_norm(@builtin(global_invocation_id) id: vec3<u32>) {
 // Dispatch: (ceil(w/8), ceil(h/8), num_heads).
 // s0 = QKV [h, w, 3 * dim], s3[w_off..] = bias [num_heads, 64, 64], out_buf = [h, w, dim].
 var<workgroup> sh_kv: array<f32, 1920>; // 64 * 30 = 7680 bytes
+
+fn read_value(i: u32) -> vec3<f32> {
+    return vec3<f32>(sh_kv[i], sh_kv[i + 1u], sh_kv[i + 2u]);
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn spatial_window_attn(
@@ -288,28 +316,29 @@ fn spatial_window_attn(
 
     let scale = inverseSqrt(f32(hd));
     let bias_base = p.w_off + (head * 64u + t) * 64u;
-    var scores: array<f32, 64>;
+    // Compute four key scores together, preserving the scalar softmax sum.
+    var scores: array<vec4<f32>, 16>;
     var max_s = -1e30;
-    for (var j = 0u; j < 64u; j = j + 1u) {
-        var dot = 0.0;
-        let k_base = j * 30u;
-        for (var d = 0u; d < 30u; d = d + 1u) {
-            dot = fma(q_loc[d], sh_kv[k_base + d], dot);
+    for (var j = 0u; j < 16u; j++) {
+        var dots = vec4<f32>(0.0);
+        for (var d = 0u; d < 30u; d++) {
+            let i = j * 120u + d;
+            let keys = vec4<f32>(sh_kv[i], sh_kv[i + 30u], sh_kv[i + 60u], sh_kv[i + 90u]);
+            dots = fma(vec4<f32>(q_loc[d]), keys, dots);
         }
-        let s = fma(dot, scale, s3[bias_base + j]);
-        scores[j] = s;
-        max_s = max(max_s, s);
+        let v = fma(dots, vec4<f32>(scale), load_weights(bias_base + j * 4u));
+        scores[j] = v;
+        max_s = max(max_s, max(max(v.x, v.y), max(v.z, v.w)));
     }
-
     var sum_exp = 0.0;
-    for (var j = 0u; j < 64u; j = j + 1u) {
-        let e = exp(scores[j] - max_s);
+    for (var j = 0u; j < 16u; j++) {
+        let e = exp(scores[j] - vec4<f32>(max_s));
         scores[j] = e;
-        sum_exp = sum_exp + e;
+        sum_exp = sum_exp + e.x + e.y + e.z + e.w;
     }
     let inv_sum = 1.0 / sum_exp;
-    for (var j = 0u; j < 64u; j = j + 1u) {
-        scores[j] = scores[j] * inv_sum;
+    for (var j = 0u; j < 16u; j++) {
+        scores[j] *= inv_sum;
     }
 
     workgroupBarrier();
@@ -324,12 +353,19 @@ fn spatial_window_attn(
 
     if in_bounds {
         let out_base = (y * p.w + x) * dim + h_off;
-        for (var d = 0u; d < 30u; d = d + 1u) {
-            var acc = 0.0;
-            for (var j = 0u; j < 64u; j = j + 1u) {
-                acc = fma(scores[j], sh_kv[j * 30u + d], acc);
+        for (var d = 0u; d < 30u; d += 3u) {
+            var acc = vec3<f32>(0.0);
+            for (var j = 0u; j < 16u; j++) {
+                let v = scores[j];
+                let i = j * 120u + d;
+                acc = fma(vec3<f32>(v.x), read_value(i), acc);
+                acc = fma(vec3<f32>(v.y), read_value(i + 30u), acc);
+                acc = fma(vec3<f32>(v.z), read_value(i + 60u), acc);
+                acc = fma(vec3<f32>(v.w), read_value(i + 90u), acc);
             }
-            out_buf[out_base + d] = acc;
+            out_buf[out_base + d] = acc.x;
+            out_buf[out_base + d + 1u] = acc.y;
+            out_buf[out_base + d + 2u] = acc.z;
         }
     }
 }
@@ -414,7 +450,7 @@ fn channel_qk_dot(
         acc[27] = fma(q4, k3, acc[27]); acc[28] = fma(q4, k4, acc[28]); acc[29] = fma(q4, k5, acc[29]);
     }
 
-    let temp = s3[p.w_off + head];
+    let temp = weight_at(p.w_off + head);
     for (var i = 0u; i < 30u; i = i + 1u) {
         sh_red[lid.x] = acc[i];
         workgroupBarrier();
@@ -464,27 +500,25 @@ fn channel_softmax(
 }
 
 // FastChannelAttention pass 4: apply attn [num_heads, hd, hd] to V in QKV.
-// Dispatch: (ceil(w/8), ceil(h/8), dim). s0 = QKV, s1 = attn.
-@compute @workgroup_size(8, 8, 1)
+// Ten lanes per head, three output channels per lane.
+@compute @workgroup_size(10, 8, 1)
 fn channel_apply(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let oc = id.z;
-    if x >= p.w || y >= p.h || oc >= p.in_ch {
-        return;
-    }
-    let dim = p.in_ch;
+    if id.y >= p.w * p.h { return; }
     let hd = p.p0;
-    let head = oc / hd;
-    let d1 = oc % hd;
-    let n = y * p.w + x;
-    let v_base = n * dim * 3u + dim * 2u + head * hd;
-    let a_base = (head * hd + d1) * hd;
-    var acc = 0.0;
-    for (var d2 = 0u; d2 < hd; d2 = d2 + 1u) {
-        acc = fma(s1[a_base + d2], s0[v_base + d2], acc);
+    let dim = p.in_ch;
+    let oc = id.x * 3u;
+    let v_base = id.y * dim * 3u + dim * 2u + (oc / hd) * hd;
+    let a_base = oc * hd;
+    var acc = vec3<f32>(0.0);
+    for (var k = 0u; k < hd; k++) {
+        let a = a_base + k;
+        let v = vec3<f32>(s0[v_base + k]);
+        acc = fma(vec3<f32>(s1[a], s1[a + hd], s1[a + 2u * hd]), v, acc);
     }
-    out_buf[n * dim + oc] = acc;
+    let base = id.y * dim + oc;
+    out_buf[base] = acc.x;
+    out_buf[base + 1u] = acc.y;
+    out_buf[base + 2u] = acc.z;
 }
 
 // SimplifiedAIM (spatial block) pass 1: global average pool over spatial dims.
@@ -515,7 +549,7 @@ fn global_avg_pool(
 }
 
 // SimplifiedAIM (spatial block) pass 2: 2-layer channel gate MLP (dim -> mid -> dim).
-// Dispatch: (1, 1, 1), workgroup_size(64, 1, 1). s0 = avg [dim], s3[w_off] = cg1, s3[b_off] = cg3.
+// Dispatch: (1, 1, 1), workgroup_size(64, 1, 1). s0 = avg [dim], weight_at(w_off) = cg1, weight_at(b_off) = cg3.
 var<workgroup> sh_mid: array<f32, 32>;
 
 @compute @workgroup_size(64, 1, 1)
@@ -527,7 +561,7 @@ fn aim_cg_mlp(@builtin(local_invocation_id) lid: vec3<u32>) {
         var acc = 0.0;
         let w1_base = p.w_off + k * dim;
         for (var c = 0u; c < dim; c = c + 1u) {
-            acc = fma(s0[c], s3[w1_base + c], acc);
+            acc = fma(s0[c], weight_at(w1_base + c), acc);
         }
         sh_mid[k] = gelu(acc);
     }
@@ -536,7 +570,7 @@ fn aim_cg_mlp(@builtin(local_invocation_id) lid: vec3<u32>) {
         var acc = 0.0;
         let w2_base = p.b_off + c * mid;
         for (var k = 0u; k < mid; k = k + 1u) {
-            acc = fma(sh_mid[k], s3[w2_base + k], acc);
+            acc = fma(sh_mid[k], weight_at(w2_base + k), acc);
         }
         out_buf[c] = sigmoid(acc);
     }
@@ -546,112 +580,55 @@ fn aim_cg_mlp(@builtin(local_invocation_id) lid: vec3<u32>) {
 // s0 = attn_feat, s1 = conv_feat, s2 = x_in, s3 = cm [dim].
 @compute @workgroup_size(8, 8, 1)
 fn aim_cg_fuse(@builtin(global_invocation_id) id: vec3<u32>) {
-    let x = id.x;
-    let y = id.y;
-    let c = id.z;
-    if x >= p.w || y >= p.h || c >= p.in_ch {
-        return;
-    }
-    let idx = (y * p.w + x) * p.in_ch + c;
-    out_buf[idx] = s2[idx] + fma(s0[idx], s3[c], s1[idx]);
+    let ch = p.in_ch / 4u;
+    if id.x >= ch || id.y >= p.w * p.h { return; }
+    let i = id.y * ch + id.x;
+    output4[i] = residual4[i] + fma(input4[i], s3[id.x], aux4[i]);
 }
 
-// SimplifiedAIM (channel block): sm = sigmoid(dot(sg, attn_feat)),
-// x_out = x_in + attn_feat + conv_feat * sm.
-// s0 = attn_feat, s1 = conv_feat, s2 = x_in, s3[w_off] = sg [dim].
 @compute @workgroup_size(64, 1, 1)
 fn aim_sg_fuse(@builtin(global_invocation_id) id: vec3<u32>) {
-    let n = id.x;
-    let total = p.w * p.h;
-    if n >= total {
-        return;
-    }
-    let dim = p.in_ch;
-    let base = n * dim;
+    if id.x >= p.w * p.h { return; }
+    let ch = p.in_ch / 4u;
+    let base = id.x * ch;
     var dot = 0.0;
-    for (var c = 0u; c < dim; c = c + 1u) {
-        dot = fma(s0[base + c], s3[p.w_off + c], dot);
+    for (var c = 0u; c < ch; c++) {
+        dot = dot4_ordered(dot, input4[base + c], s3[p.w_off / 4u + c]);
     }
-    let sm = sigmoid(dot);
-    for (var c = 0u; c < dim; c = c + 1u) {
-        let idx = base + c;
-        out_buf[idx] = s2[idx] + fma(s1[idx], sm, s0[idx]);
+    let sm = vec4<f32>(sigmoid(dot));
+    for (var c = 0u; c < ch; c++) {
+        let i = base + c;
+        output4[i] = residual4[i] + fma(aux4[i], sm, input4[i]);
     }
 }
 
-// ConvTranspose2d(kernel=4, stride=2, padding=1) via phase-grouped 16x16 tiled GEMM.
-// Input s0: [in_h, in_w, in_ch] (p.h, p.w = OUTPUT dims; in_h = p.h / 2, in_w = p.w / 2).
-// Weights packed as [out_ch, 16, in_ch] in s3.
-// Dispatch: (ceil(out_ch / 16), ceil(in_w * in_h / 16), 4) where wid.z = phase (0..3).
-@compute @workgroup_size(16, 16, 1)
-fn conv_transpose2d_4x4_s2(
-    @builtin(workgroup_id) wid: vec3<u32>,
-    @builtin(local_invocation_id) lid: vec3<u32>,
-) {
-    let in_w = p.w / 2u;
-    let in_h = p.h / 2u;
-    let in_total = in_w * in_h;
-    let k_len = p.in_ch;
-    let n_len = p.out_ch;
-
-    let phase = wid.z;
-    let py_p = phase / 2u;
-    let px_p = phase % 2u;
-    let in_pix = wid.y * 16u + lid.y;
-    let col = wid.x * 16u + lid.x;
-    let col_b = wid.x * 16u + lid.y;
-
-    let oy = (in_pix / in_w) * 2u + py_p;
-    let ox = (in_pix % in_w) * 2u + px_p;
-    let ky0 = (py_p + 1u) & 1u;
-    let kx0 = (px_p + 1u) & 1u;
-
-    var acc = 0.0;
-    for (var dy = 0u; dy < 2u; dy = dy + 1u) {
-        let ky = ky0 + dy * 2u;
-        let iy_num = i32(oy) + 1 - i32(ky);
-        let y_ok = (in_pix < in_total) && (iy_num >= 0) && (u32(iy_num / 2) < in_h);
-        let iy = select(0u, u32(iy_num / 2), y_ok);
-        for (var dx = 0u; dx < 2u; dx = dx + 1u) {
-            let kx = kx0 + dx * 2u;
-            let ix_num = i32(ox) + 1 - i32(kx);
-            let valid_a = y_ok && (ix_num >= 0) && (u32(ix_num / 2) < in_w);
-            let ix = select(0u, u32(ix_num / 2), valid_a);
-            let src_pix = iy * in_w + ix;
-            let k_idx = ky * 4u + kx;
-
-            for (var k0 = 0u; k0 < k_len; k0 = k0 + 16u) {
-                let k = k0 + lid.x;
-                if valid_a && k < k_len {
-                    sh_a[lid.y * 16u + lid.x] = s0[src_pix * k_len + k];
-                } else {
-                    sh_a[lid.y * 16u + lid.x] = 0.0;
-                }
-                if col_b < n_len && k < k_len {
-                    sh_b[lid.y * 16u + lid.x] = s3[p.w_off + (col_b * 16u + k_idx) * k_len + k];
-                } else {
-                    sh_b[lid.y * 16u + lid.x] = 0.0;
-                }
-                workgroupBarrier();
-
-                let a_base = lid.y * 16u;
-                let b_base = lid.x * 16u;
-                for (var kk = 0u; kk < 16u; kk = kk + 1u) {
-                    acc = fma(sh_a[a_base + kk], sh_b[b_base + kk], acc);
-                }
-                workgroupBarrier();
+// A stride-two output phase samples four of the 16 filter taps.
+@compute @workgroup_size(8, 8, 1)
+fn conv_transpose2d_4x4_s2(@builtin(global_invocation_id) id: vec3<u32>) {
+    let rc = spatial_coord(id);
+    let row = rc.x;
+    let col = rc.y;
+    let iw = p.w / 2u;
+    let ih = p.h / 2u;
+    if row >= iw * ih || col >= p.out_ch { return; }
+    let py = id.z / 2u;
+    let px = id.z % 2u;
+    let y = row / iw;
+    let x = row % iw;
+    let oy = y * 2u + py;
+    let ox = x * 2u + px;
+    let ky0 = 1u - py;
+    let kx0 = 1u - px;
+    var acc = vec4<f32>(0.0);
+    for (var dy = 0u; dy < 2u; dy++) {
+        let iy = y + py - dy;
+        for (var dx = 0u; dx < 2u; dx++) {
+            let ix = x + px - dx;
+            if iy < ih && ix < iw {
+                let tap = (ky0 + dy * 2u) * 4u + kx0 + dx * 2u;
+                acc = accumulate_tap(iy * iw + ix, tap, col, acc);
             }
         }
     }
-
-    if in_pix >= in_total || col >= n_len {
-        return;
-    }
-    if (p.flags & FLAG_BIAS) != 0u {
-        acc = acc + s3[p.b_off + col];
-    }
-    if (p.flags & FLAG_GELU) != 0u {
-        acc = gelu(acc);
-    }
-    out_buf[(oy * p.w + ox) * n_len + col] = acc;
+    store_dense(oy * p.w + ox, col, acc);
 }

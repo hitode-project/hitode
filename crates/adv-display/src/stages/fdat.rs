@@ -351,6 +351,29 @@ impl<'a> SafetensorsReader<'a> {
     }
 }
 
+// The FP32 kernels accumulate four adjacent output channels per invocation.
+// Transpose the checkpoint once on upload. RGB heads have a zero fourth lane.
+fn push_dense_f32(
+    words: &mut Vec<u32>,
+    taps: usize,
+    ic: usize,
+    oc: usize,
+    weight: impl Fn(usize, usize, usize) -> f32,
+) -> u32 {
+    let offset = words.len().next_multiple_of(4);
+    let stride = oc.next_multiple_of(4);
+    words.resize(offset + taps * ic * stride, 0);
+    for tap in 0..taps {
+        for i in 0..ic {
+            let row = offset + (tap * ic + i) * stride;
+            for o in 0..oc {
+                words[row + o] = weight(tap, i, o).to_bits();
+            }
+        }
+    }
+    offset as u32
+}
+
 impl PackedWeights {
     fn from_safetensors_f32(reader: &SafetensorsReader<'_>) -> Result<Self, String> {
         let mut words: Vec<u32> = Vec::with_capacity(4_200_000);
@@ -359,35 +382,28 @@ impl PackedWeights {
             words.extend(vals.iter().map(|v| v.to_bits()));
             off
         };
+        let push_depthwise = |words: &mut Vec<u32>, name: &str, ch: usize| -> Result<u32, String> {
+            let raw = reader.read_f32(name, &[ch, 1, 3, 3])?;
+            Ok(push_dense_f32(words, 9, 1, ch, |k, _, o| raw[o * 9 + k]))
+        };
+        let push_linear =
+            |words: &mut Vec<u32>, name: &str, oc: usize, ic: usize| -> Result<u32, String> {
+                let raw = reader.read_f32(name, &[oc, ic])?;
+                Ok(push_dense_f32(words, 1, ic, oc, |_, i, o| raw[o * ic + i]))
+            };
         let push_conv3x3 =
             |words: &mut Vec<u32>, name: &str, oc: usize, ic: usize| -> Result<u32, String> {
                 let raw = reader.read_f32(name, &[oc, ic, 3, 3])?;
-                let off = words.len() as u32;
-                words.resize(words.len() + oc * 9 * ic, 0);
-                let dst = &mut words[off as usize..];
-                for o in 0..oc {
-                    for i in 0..ic {
-                        for k in 0..9 {
-                            dst[(o * 9 + k) * ic + i] = raw[(o * ic + i) * 9 + k].to_bits();
-                        }
-                    }
-                }
-                Ok(off)
+                Ok(push_dense_f32(words, 9, ic, oc, |k, i, o| {
+                    raw[(o * ic + i) * 9 + k]
+                }))
             };
         let push_deconv4x4 =
             |words: &mut Vec<u32>, name: &str, ic: usize, oc: usize| -> Result<u32, String> {
                 let raw = reader.read_f32(name, &[ic, oc, 4, 4])?;
-                let off = words.len() as u32;
-                words.resize(words.len() + oc * 16 * ic, 0);
-                let dst = &mut words[off as usize..];
-                for i in 0..ic {
-                    for o in 0..oc {
-                        for k in 0..16 {
-                            dst[(o * 16 + k) * ic + i] = raw[(i * oc + o) * 16 + k].to_bits();
-                        }
-                    }
-                }
-                Ok(off)
+                Ok(push_dense_f32(words, 16, ic, oc, |k, i, o| {
+                    raw[(i * oc + o) * 16 + k]
+                }))
             };
 
         let dim = DIM as usize;
@@ -429,10 +445,7 @@ impl PackedWeights {
                         &reader.read_f32(&format!("{pfx}.n1.bias"), &[dim])?,
                     ),
                 };
-                let qkv = push_raw(
-                    &mut words,
-                    &reader.read_f32(&format!("{pfx}.attn.qkv.weight"), &[dim * 3, dim])?,
-                );
+                let qkv = push_linear(&mut words, &format!("{pfx}.attn.qkv.weight"), dim * 3, dim)?;
                 let attn = if b % 2 == 0 {
                     AttnKind::Spatial {
                         bias: push_raw(
@@ -449,19 +462,13 @@ impl PackedWeights {
                     }
                 };
                 let proj = LayerOff {
-                    w: push_raw(
-                        &mut words,
-                        &reader.read_f32(&format!("{pfx}.attn.proj.weight"), &[dim, dim])?,
-                    ),
+                    w: push_linear(&mut words, &format!("{pfx}.attn.proj.weight"), dim, dim)?,
                     b: push_raw(
                         &mut words,
                         &reader.read_f32(&format!("{pfx}.attn.proj.bias"), &[dim])?,
                     ),
                 };
-                let conv = push_raw(
-                    &mut words,
-                    &reader.read_f32(&format!("{pfx}.conv.0.weight"), &[dim, 1, 3, 3])?,
-                );
+                let conv = push_depthwise(&mut words, &format!("{pfx}.conv.0.weight"), dim)?;
                 let cg1 = push_raw(
                     &mut words,
                     &reader.read_f32(&format!("{pfx}.inter.cg.1.weight"), &[aim_mid, dim, 1, 1])?,
@@ -484,18 +491,9 @@ impl PackedWeights {
                         &reader.read_f32(&format!("{pfx}.n2.bias"), &[dim])?,
                     ),
                 };
-                let fc1 = push_raw(
-                    &mut words,
-                    &reader.read_f32(&format!("{pfx}.ffn.fc1.weight"), &[ffn_mid, dim])?,
-                );
-                let smix = push_raw(
-                    &mut words,
-                    &reader.read_f32(&format!("{pfx}.ffn.smix.weight"), &[ffn_mid, 1, 3, 3])?,
-                );
-                let fc2 = push_raw(
-                    &mut words,
-                    &reader.read_f32(&format!("{pfx}.ffn.fc2.weight"), &[dim, ffn_mid])?,
-                );
+                let fc1 = push_linear(&mut words, &format!("{pfx}.ffn.fc1.weight"), ffn_mid, dim)?;
+                let smix = push_depthwise(&mut words, &format!("{pfx}.ffn.smix.weight"), ffn_mid)?;
+                let fc2 = push_linear(&mut words, &format!("{pfx}.ffn.fc2.weight"), dim, ffn_mid)?;
                 blocks_vec.push(BlockOff {
                     n1,
                     qkv,
@@ -532,6 +530,7 @@ impl PackedWeights {
             b: push_raw(&mut words, &reader.read_f32("upsampler.3.bias", &[3])?),
         };
 
+        words.resize(words.len().next_multiple_of(4), 0);
         Ok(Self {
             words,
             off: ModelOff {
@@ -1737,13 +1736,15 @@ impl FdatUpscaler {
             },
         }
 
-        let tile_n = if mat { 128 } else { 16 };
-        let tile_m = if mat { 64 } else { 16 };
+        // An 8x8 FP32 workgroup covers 32x32 (pixels x channels) in
+        // hidden layers. Input and upsampling layers use one pixel per lane.
+        let tile_n = if mat { 128 } else { 32 };
+        let tile_m = if mat { 64 } else { 32 };
         let conv_grid = |out_ch: u32| -> (u32, u32, u32) {
             if mat {
                 (lw.div_ceil(8), lh.div_ceil(8), 1)
             } else {
-                (out_ch.div_ceil(16), l_pixels.div_ceil(16), 1)
+                (out_ch.div_ceil(tile_n), l_pixels.div_ceil(tile_m), 1)
             }
         };
 
@@ -1794,7 +1795,7 @@ impl FdatUpscaler {
                 out: BufId::Shallow,
                 out2: BufId::Norm,
                 gx: cgx,
-                gy: cgy,
+                gy: if mat { cgy } else { l_pixels.div_ceil(8) },
                 gz: cgz,
             });
         } else {
@@ -1822,7 +1823,7 @@ impl FdatUpscaler {
                 out: BufId::Shallow,
                 out2: BufId::Norm,
                 gx: cgx,
-                gy: cgy,
+                gy: if mat { cgy } else { l_pixels.div_ceil(8) },
                 gz: cgz,
             });
         }
@@ -1975,9 +1976,13 @@ impl FdatUpscaler {
                                 _pad0: 0,
                                 _pad1: 0,
                             }),
-                            gx: if mat { l_pixels.div_ceil(64) } else { wg_l.0 },
-                            gy: if mat { NUM_HEADS } else { wg_l.1 },
-                            gz: if mat { 1 } else { DIM },
+                            gx: if mat {
+                                l_pixels.div_ceil(64)
+                            } else {
+                                NUM_HEADS
+                            },
+                            gy: if mat { NUM_HEADS } else { l_pixels.div_ceil(8) },
+                            gz: 1,
                         });
                     }
                 }
@@ -2029,9 +2034,17 @@ impl FdatUpscaler {
                         }),
                         s0: BufId::Norm,
                         out: BufId::Conv,
-                        gx: if mat { lw.div_ceil(8) } else { wg_l.0 },
-                        gy: if mat { lh.div_ceil(4) } else { wg_l.1 },
-                        gz: if mat { 1 } else { DIM },
+                        gx: if mat {
+                            lw.div_ceil(8)
+                        } else {
+                            DIM.div_ceil(32)
+                        },
+                        gy: if mat {
+                            lh.div_ceil(4)
+                        } else {
+                            l_pixels.div_ceil(8)
+                        },
+                        gz: 1,
                     });
                 }
 
@@ -2087,9 +2100,13 @@ impl FdatUpscaler {
                             }),
                             x_in: cur_x,
                             out: BufId::Attn,
-                            gx: if mat { l_pixels.div_ceil(8) } else { wg_l.0 },
-                            gy: if mat { 1 } else { wg_l.1 },
-                            gz: if mat { 1 } else { DIM },
+                            gx: if mat {
+                                l_pixels.div_ceil(8)
+                            } else {
+                                DIM.div_ceil(32)
+                            },
+                            gy: if mat { 1 } else { l_pixels.div_ceil(8) },
+                            gz: 1,
                         });
                     }
                     AttnKind::Channel { .. } => {
@@ -2187,9 +2204,9 @@ impl FdatUpscaler {
                         }),
                         s0: BufId::Ffn,
                         out: BufId::Qkv,
-                        gx: wg_l.0,
-                        gy: wg_l.1,
-                        gz: FFN_MID,
+                        gx: FFN_MID.div_ceil(32),
+                        gy: l_pixels.div_ceil(8),
+                        gz: 1,
                     });
                 }
 
@@ -2332,12 +2349,12 @@ impl FdatUpscaler {
             gx: if mat {
                 lw.div_ceil(8)
             } else {
-                DIM.div_ceil(16)
+                DIM.div_ceil(tile_n)
             },
             gy: if mat {
                 lh.div_ceil(8)
             } else {
-                l_pixels.div_ceil(16)
+                l_pixels.div_ceil(8)
             },
             gz: 4,
         });
@@ -2403,7 +2420,7 @@ impl FdatUpscaler {
                 s0: BufId::Up0,
                 out: BufId::Up2,
                 gx: 1,
-                gy: up0_pixels.div_ceil(16),
+                gy: up0_pixels.div_ceil(64),
                 gz: 4,
             });
 
@@ -2427,7 +2444,7 @@ impl FdatUpscaler {
                 out: BufId::Out,
                 out2: BufId::Norm,
                 gx: 1,
-                gy: out_pixels.div_ceil(16),
+                gy: out_pixels.div_ceil(64),
                 gz: 1,
             });
         }
@@ -2824,42 +2841,51 @@ impl FdatUpscaler {
         };
 
         let param_len = std::mem::size_of::<Params>() as u64;
-        let mut enc = self.queue.encoder("fdat_tile");
-        {
-            let mut pass = enc.compute_pass(&ComputePassDesc {
-                timestamps: None,
-                label: "fdat",
-            });
-            for op in &ops {
-                let d = resolve_op(op);
-                pass.set_pipeline(d.pipe);
-                pass.bind(
-                    0,
-                    Bind::Uniform(self.params.slice(d.uoff..d.uoff + param_len)),
-                );
-                pass.bind(0, Bind::StorageBuffer(d.s0.slice(0..d.s0.desc().size)));
-                pass.bind(1, Bind::StorageBuffer(d.s1.slice(0..d.s1.desc().size)));
-                pass.bind(2, Bind::StorageBuffer(d.s2.slice(0..d.s2.desc().size)));
-                pass.bind(3, Bind::StorageBuffer(d.s3.slice(0..d.s3.desc().size)));
-                pass.bind(4, Bind::StorageBuffer(d.out.slice(0..d.out.desc().size)));
-                if mat {
-                    pass.bind(5, Bind::StorageBuffer(d.s4.slice(0..d.s4.desc().size)));
-                    pass.bind(6, Bind::StorageBuffer(d.out2.slice(0..d.out2.desc().size)));
+        // Long FP32 command buffers can time out on mobile Vulkan drivers.
+        // Bound individual submissions without changing the attention windows.
+        let batch = if cfg!(target_os = "android") && !mat {
+            32
+        } else {
+            ops.len()
+        };
+        for group in ops.chunks(batch) {
+            let mut enc = self.queue.encoder("fdat_tile");
+            {
+                let mut pass = enc.compute_pass(&ComputePassDesc {
+                    timestamps: None,
+                    label: "fdat",
+                });
+                for op in group {
+                    let d = resolve_op(op);
+                    pass.set_pipeline(d.pipe);
+                    pass.bind(
+                        0,
+                        Bind::Uniform(self.params.slice(d.uoff..d.uoff + param_len)),
+                    );
+                    pass.bind(0, Bind::StorageBuffer(d.s0.slice(0..d.s0.desc().size)));
+                    pass.bind(1, Bind::StorageBuffer(d.s1.slice(0..d.s1.desc().size)));
+                    pass.bind(2, Bind::StorageBuffer(d.s2.slice(0..d.s2.desc().size)));
+                    pass.bind(3, Bind::StorageBuffer(d.s3.slice(0..d.s3.desc().size)));
+                    pass.bind(4, Bind::StorageBuffer(d.out.slice(0..d.out.desc().size)));
+                    if mat {
+                        pass.bind(5, Bind::StorageBuffer(d.s4.slice(0..d.s4.desc().size)));
+                        pass.bind(6, Bind::StorageBuffer(d.out2.slice(0..d.out2.desc().size)));
+                    }
+                    pass.dispatch(d.gx, d.gy, d.gz);
                 }
-                pass.dispatch(d.gx, d.gy, d.gz);
             }
-        }
 
-        let ticket = self
-            .queue
-            .submit(enc)
-            .map_err(|e| format!("FDAT GPU submit failed: {e}"))?;
-        let done = self
-            .queue
-            .wait(ticket, Duration::from_secs(60))
-            .map_err(|e| format!("FDAT GPU wait failed: {e}"))?;
-        if !done {
-            return Err("FDAT GPU tile timed out".into());
+            let ticket = self
+                .queue
+                .submit(enc)
+                .map_err(|e| format!("FDAT GPU submit failed: {e}"))?;
+            let done = self
+                .queue
+                .wait(ticket, Duration::from_secs(60))
+                .map_err(|e| format!("FDAT GPU wait failed: {e}"))?;
+            if !done {
+                return Err("FDAT GPU tile timed out".into());
+            }
         }
         Ok(())
     }
@@ -3066,6 +3092,21 @@ mod tests {
         // 801x560 2x fits in a single tile on desktop.
         let (xs, ys) = compute_adaptive_tiles(801, 560, 2, 16, 8, MAX_LATENT_PX_MAT_DESKTOP);
         assert_eq!((xs.len(), ys.len()), (1, 1));
+    }
+
+    #[test]
+    fn dense_channels_are_aligned_and_rgb_tails_are_zero() {
+        let mut words = vec![99];
+        let start = push_dense_f32(&mut words, 2, 2, 3, |k, i, o| (k * 100 + i * 10 + o) as f32);
+        assert_eq!(start, 4);
+        assert_eq!(&words[..4], &[99, 0, 0, 0]);
+        assert_eq!(
+            &words[4..],
+            &[
+                0.0f32, 1., 2., 0., 10., 11., 12., 0., 100., 101., 102., 0., 110., 111., 112., 0.
+            ]
+            .map(f32::to_bits),
+        );
     }
 
     #[test]
