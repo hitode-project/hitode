@@ -21,7 +21,7 @@ export class SubtitleReader {
   private confidence = new SourceConfidence();
   private stable = $state("");
   private competing = $state(false);
-  preferred = $derived(this.manual || this.stable || this.hook || this.gdi || this.candidates.values().next().value || "");
+  preferred = $state("");
   hasAlternatives = $derived(!this.selected.length && !!this.stable && this.competing);
   needsConfirmation = $derived(this.selected.length
     ? this.selected.includes("") && this.candidates.size > 0
@@ -81,7 +81,7 @@ export class SubtitleReader {
     this.codeRequest++;
     this.explicit = false;
     this.restoreSelection();
-    this.manual = this.hook = this.gdi = this.activeCode = "";
+    this.manual = this.hook = this.gdi = this.preferred = this.activeCode = "";
   }
 
   private observe(change: Change, now: number, menu: boolean) {
@@ -165,7 +165,9 @@ export class SubtitleReader {
         } else if (this.observe(change, now, menu)) changed = true;
       }
       if (readings.length) {
-        const result = this.confidence.evaluate(this.lines, this.candidates, this.preferred, now);
+        const primary = this.manual || this.stable || this.hook || this.gdi || this.candidates.values().next().value || "";
+        const result = this.confidence.evaluate(this.lines, this.candidates, primary, now);
+        this.preferred = this.manual || result.preferred;
         this.stable = result.stable;
         this.competing = result.competing;
       }

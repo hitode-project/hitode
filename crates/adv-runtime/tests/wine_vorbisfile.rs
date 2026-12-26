@@ -171,9 +171,9 @@ fn shipped_module_admission_and_callback_decoding() {
                     stats.clears,
                     stats.active_streams
                 ),
-                (8, 1, 7, 0)
+                (10, 2, 8, 0)
             );
-            assert_eq!(stats.close_callbacks, 6);
+            assert_eq!(stats.close_callbacks, 7);
             assert!(
                 stats.decoded_packets > 0
                     && stats.decoded_frames >= 11025

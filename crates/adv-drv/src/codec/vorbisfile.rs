@@ -485,7 +485,7 @@ fn read_callback(
     let Some(s) = Provider::at(&e.sys.objects, id) else {
         return then(e, u32::MAX);
     };
-    let (source, scratch, [read, seek, _, tell]) = (s.datasource, s.arena, s.callbacks);
+    let (source, scratch, [read, _, _, tell]) = (s.datasource, s.arena, s.callbacks);
     let args = [scratch, 1, request, source];
     if !s.seekable || request == 1 || s.read_mode == ReadMode::Bytes {
         return callback(e, Callback::Read, read, args, move |e, r| {
@@ -514,7 +514,16 @@ fn read_callback(
             return read_callback(e, id, request, then);
         }
         let probing = s.read_mode == ReadMode::Probe;
+        // A callback using size alone can copy the full item even at the
+        // last byte. Bound the probe itself as well as subsequent blocks.
+        let Some(end) = s.codec.source_length() else {
+            return measure_block_source(e, id, start, request, then);
+        };
         let size = if probing { 2 } else { request.min(4096) };
+        let size = size.min(end.saturating_sub(u64::from(start)) as u32);
+        if size == 0 {
+            return then(e, 0);
+        }
         let args = [scratch, size, 1, source];
         callback(e, Callback::Read, read, args, move |e, r| {
             let n = r.value();
@@ -562,14 +571,72 @@ fn read_callback(
                         request
                     }
                 };
-                let args = [source, start, 0, 0];
-                callback(e, Callback::Seek, seek, args, move |e, r| {
-                    if r.value() != 0 {
+                seek_absolute(e, id, u64::from(start), move |e, ok| {
+                    if !ok {
                         return then(e, u32::MAX);
                     }
                     read_callback(e, id, retry, then)
                 })
             })
+        })
+    })
+}
+
+fn measure_block_source(
+    e: &mut Env<'_>,
+    id: Identity<StreamSlot>,
+    position: u32,
+    request: u32,
+    then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+) -> Outcome {
+    let s = Provider::at(&e.sys.objects, id).unwrap();
+    let (source, [_, seek, _, tell]) = (s.datasource, s.callbacks);
+    callback(e, Callback::Seek, seek, [source, 0, 0, 2], move |e, r| {
+        let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+            return then(e, u32::MAX);
+        };
+        if r.value() != 0 {
+            s.read_mode = ReadMode::Bytes;
+            return read_callback(e, id, request, then);
+        }
+        callback(e, Callback::Tell, tell, [source], move |e, r| {
+            let end = r.value() as i32;
+            seek_absolute(e, id, u64::from(position), move |e, ok| {
+                let Some(s) = Provider::at_mut(&mut e.sys.objects, id) else {
+                    return then(e, u32::MAX);
+                };
+                if !ok {
+                    return then(e, u32::MAX);
+                }
+                if end > position as i32 {
+                    s.codec.set_source_length(end as u64);
+                } else {
+                    s.read_mode = ReadMode::Bytes;
+                }
+                read_callback(e, id, request, then)
+            })
+        })
+    })
+}
+
+// Only commit decoder state or resume a read at a confirmed position.
+fn seek_absolute(
+    e: &mut Env<'_>,
+    id: Identity<StreamSlot>,
+    position: u64,
+    then: impl FnOnce(&mut Env<'_>, bool) -> Outcome + 'static,
+) -> Outcome {
+    let Some(s) = Provider::at(&e.sys.objects, id) else {
+        return then(e, false);
+    };
+    let (source, [_, seek, _, tell]) = (s.datasource, s.callbacks);
+    let args = [source, position as u32, (position >> 32) as u32, 0];
+    callback(e, Callback::Seek, seek, args, move |e, r| {
+        if r.value() != 0 || Provider::at(&e.sys.objects, id).is_none() {
+            return then(e, false);
+        }
+        callback(e, Callback::Tell, tell, [source], move |e, r| {
+            then(e, u64::from(r.value()) == position)
         })
     })
 }
@@ -1090,8 +1157,6 @@ struct BisectBest {
 struct Bisect {
     vf: u32,
     identity: Identity<StreamSlot>,
-    datasource: u32,
-    callbacks: [u32; 4],
     scratch: u32,
     serial: u32,
     target: u64,
@@ -1135,13 +1200,11 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
         .unwrap()
         .busy = true;
     if !ready_for_bisect {
-        return seek_linear(e, vf, identity, callbacks[1], datasource, target);
+        return seek_linear(e, vf, identity, target);
     }
     let bisect = Bisect {
         vf,
         identity,
-        datasource,
-        callbacks,
         scratch,
         serial,
         target,
@@ -1154,7 +1217,7 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
     };
     if let Some(end) = source_length {
         if data_offset >= end {
-            return seek_linear(e, vf, identity, callbacks[1], datasource, target);
+            return seek_linear(e, vf, identity, target);
         }
         return bisect_step(e, bisect);
     }
@@ -1169,47 +1232,26 @@ fn seek(e: &mut Env<'_>, vf: u32, target: u64) -> Outcome {
                 return error(OV_EINVAL);
             }
             if r.value() as i32 != 0 {
-                return seek_linear(
-                    e,
-                    bisect.vf,
-                    bisect.identity,
-                    bisect.callbacks[1],
-                    bisect.datasource,
-                    bisect.target,
-                );
+                return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
             }
             callback(
                 e,
                 Callback::Tell,
-                bisect.callbacks[3],
-                [bisect.datasource],
+                callbacks[3],
+                [datasource],
                 move |e, r| {
                     let mut bisect = bisect;
                     let Some(s) = Provider::at_mut(&mut e.sys.objects, bisect.identity) else {
                         return error(OV_EINVAL);
                     };
                     if (r.value() as i32) < 0 {
-                        return seek_linear(
-                            e,
-                            bisect.vf,
-                            bisect.identity,
-                            bisect.callbacks[1],
-                            bisect.datasource,
-                            bisect.target,
-                        );
+                        return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
                     }
                     let end = u64::from(r.value());
                     s.codec.set_source_length(end);
                     bisect.hi = end;
                     if bisect.lo >= bisect.hi {
-                        return seek_linear(
-                            e,
-                            bisect.vf,
-                            bisect.identity,
-                            bisect.callbacks[1],
-                            bisect.datasource,
-                            bisect.target,
-                        );
+                        return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
                     }
                     bisect_step(e, bisect)
                 },
@@ -1228,28 +1270,15 @@ fn bisect_step(e: &mut Env<'_>, mut bisect: Bisect) -> Outcome {
     let mid = bisect.lo + (bisect.hi - bisect.lo) / 2;
     bisect.probe_at = mid;
     bisect.probe.clear();
-    callback(
-        e,
-        Callback::Seek,
-        bisect.callbacks[1],
-        [bisect.datasource, mid as u32, (mid >> 32) as u32, 0],
-        move |e, r| {
-            if Provider::at(&e.sys.objects, bisect.identity).is_none() {
-                return error(OV_EINVAL);
-            }
-            if r.value() as i32 != 0 {
-                return seek_linear(
-                    e,
-                    bisect.vf,
-                    bisect.identity,
-                    bisect.callbacks[1],
-                    bisect.datasource,
-                    bisect.target,
-                );
-            }
-            bisect_read(e, bisect)
-        },
-    )
+    seek_absolute(e, bisect.identity, mid, move |e, ok| {
+        if Provider::at(&e.sys.objects, bisect.identity).is_none() {
+            return error(OV_EINVAL);
+        }
+        if !ok {
+            return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
+        }
+        bisect_read(e, bisect)
+    })
 }
 
 fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
@@ -1270,14 +1299,7 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
             return error(OV_EINVAL);
         }
         if length > request {
-            return seek_linear(
-                e,
-                bisect.vf,
-                bisect.identity,
-                bisect.callbacks[1],
-                bisect.datasource,
-                bisect.target,
-            );
+            return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
         }
         if length == 0 {
             bisect.hi = bisect.probe_at;
@@ -1290,14 +1312,7 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
             .read(bisect.scratch, &mut bisect.probe[old_len..])
             .is_err()
         {
-            return seek_linear(
-                e,
-                bisect.vf,
-                bisect.identity,
-                bisect.callbacks[1],
-                bisect.datasource,
-                bisect.target,
-            );
+            return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
         }
         // Inspect any CRC-verified Ogg pages already in the probe buffer.
         let mut scan_pos = 0usize;
@@ -1351,64 +1366,36 @@ fn bisect_read(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
 
 fn bisect_finish(e: &mut Env<'_>, bisect: Bisect) -> Outcome {
     let Some(best) = bisect.best else {
-        return seek_linear(
-            e,
-            bisect.vf,
-            bisect.identity,
-            bisect.callbacks[1],
-            bisect.datasource,
-            bisect.target,
-        );
+        return seek_linear(e, bisect.vf, bisect.identity, bisect.target);
     };
     let next_pos = best.offset + best.bytes.len() as u64;
     let vf = bisect.vf;
     let identity = bisect.identity;
-    let seek_cb = bisect.callbacks[1];
-    let datasource = bisect.datasource;
     let target = bisect.target;
-    callback(
-        e,
-        Callback::Seek,
-        seek_cb,
-        [datasource, next_pos as u32, (next_pos >> 32) as u32, 0],
-        move |e, r| {
-            let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
-                return error(OV_EINVAL);
-            };
-            if r.value() as i32 != 0 || s.codec.seek_to_page(best.offset, &best.bytes).is_err() {
-                return seek_linear(e, vf, identity, seek_cb, datasource, target);
-            }
-            advance(e, vf, Operation::Seek { target })
-        },
-    )
+    seek_absolute(e, identity, next_pos, move |e, ok| {
+        let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+            return error(OV_EINVAL);
+        };
+        if !ok || s.codec.seek_to_page(best.offset, &best.bytes).is_err() {
+            return seek_linear(e, vf, identity, target);
+        }
+        advance(e, vf, Operation::Seek { target })
+    })
 }
 
-fn seek_linear(
-    e: &mut Env<'_>,
-    vf: u32,
-    identity: Identity<StreamSlot>,
-    seek_callback: u32,
-    datasource: u32,
-    target: u64,
-) -> Outcome {
-    callback(
-        e,
-        Callback::Seek,
-        seek_callback,
-        [datasource, 0, 0, 0],
-        move |e, r| {
-            let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
-                return error(OV_EINVAL);
-            };
-            if r.value() as i32 != 0 {
-                s.busy = false;
-                return error(OV_EREAD);
-            }
-            // Re-read the three headers from the datasource; no eager PCM decode.
-            s.codec.reset();
-            advance(e, vf, Operation::Seek { target })
-        },
-    )
+fn seek_linear(e: &mut Env<'_>, vf: u32, identity: Identity<StreamSlot>, target: u64) -> Outcome {
+    seek_absolute(e, identity, 0, move |e, ok| {
+        let Some(s) = Provider::at_mut(&mut e.sys.objects, identity) else {
+            return error(OV_EINVAL);
+        };
+        if !ok {
+            s.busy = false;
+            return error(OV_EREAD);
+        }
+        // Re-read the three headers from the datasource; no eager PCM decode.
+        s.codec.reset();
+        advance(e, vf, Operation::Seek { target })
+    })
 }
 
 fn totals(e: &mut Env<'_>, vf: u32, link: i32, name: String) -> Outcome {
@@ -1524,22 +1511,15 @@ fn scan_total(e: &mut Env<'_>, vf: u32, name: String) -> Outcome {
                             // Two maximum Ogg pages cover an EOS page starting before the
                             // final 64KiB. No PCM is decoded while measuring duration.
                             scan.start = scan.end.saturating_sub(2 * 65_307);
-                            let start = scan.start;
-                            callback(
-                                e,
-                                Callback::Seek,
-                                scan.callbacks[1],
-                                [scan.datasource, start as u32, (start >> 32) as u32, 0],
-                                move |e, r| {
-                                    if Provider::at(&e.sys.objects, scan.identity).is_none() {
-                                        return total_error(&scan.name, OV_EINVAL);
-                                    }
-                                    if r.value() as i32 != 0 {
-                                        return restore_scan(e, scan, Err(OV_EREAD));
-                                    }
-                                    scan_read(e, scan)
-                                },
-                            )
+                            seek_absolute(e, scan.identity, scan.start, move |e, ok| {
+                                if Provider::at(&e.sys.objects, scan.identity).is_none() {
+                                    return total_error(&scan.name, OV_EINVAL);
+                                }
+                                if !ok {
+                                    return restore_scan(e, scan, Err(OV_EREAD));
+                                }
+                                scan_read(e, scan)
+                            })
                         },
                     )
                 },
@@ -1586,40 +1566,29 @@ fn restore_scan(e: &mut Env<'_>, scan: Scan, result: Result<u64, i32>) -> Outcom
     if Provider::at(&e.sys.objects, scan.identity).is_none() {
         return total_error(&scan.name, OV_EINVAL);
     }
-    callback(
-        e,
-        Callback::Seek,
-        scan.callbacks[1],
-        [
-            scan.datasource,
-            scan.saved as u32,
-            (scan.saved >> 32) as u32,
-            0,
-        ],
-        move |e, r| {
-            let Some(s) = Provider::at_mut(&mut e.sys.objects, scan.identity) else {
-                return total_error(&scan.name, OV_EINVAL);
-            };
-            s.busy = false;
-            if r.value() as i32 != 0 {
-                return total_error(&scan.name, OV_EREAD);
-            }
-            let total = match result {
-                Ok(total) => total,
-                Err(code) => return total_error(&scan.name, code),
-            };
-            s.codec.set_totals(total, scan.end);
-            let outcome = if scan.name == "ov_time_total" {
-                Outcome::ReturnF64(total as f64 / f64::from(s.codec.format().sample_rate))
-            } else if scan.name == "ov_pcm_total" {
-                Outcome::Return64(total)
-            } else {
-                Outcome::Return64(scan.end)
-            };
-            publish(e, scan.vf);
-            outcome
-        },
-    )
+    seek_absolute(e, scan.identity, scan.saved, move |e, ok| {
+        let Some(s) = Provider::at_mut(&mut e.sys.objects, scan.identity) else {
+            return total_error(&scan.name, OV_EINVAL);
+        };
+        s.busy = false;
+        if !ok {
+            return total_error(&scan.name, OV_EREAD);
+        }
+        let total = match result {
+            Ok(total) => total,
+            Err(code) => return total_error(&scan.name, code),
+        };
+        s.codec.set_totals(total, scan.end);
+        let outcome = if scan.name == "ov_time_total" {
+            Outcome::ReturnF64(total as f64 / f64::from(s.codec.format().sample_rate))
+        } else if scan.name == "ov_pcm_total" {
+            Outcome::Return64(total)
+        } else {
+            Outcome::Return64(scan.end)
+        };
+        publish(e, scan.vf);
+        outcome
+    })
 }
 
 #[cfg(test)]

@@ -15,7 +15,7 @@ typedef struct { int version,channels; long rate,upper,nominal,lower,window; voi
 typedef struct { char **comments; int *lengths,count; char *vendor; } COMMENT;
 typedef int (__cdecl *OPEN)(void *,VF *,const char *,long,CALLBACKS);
 typedef long (__cdecl *READ)(VF *,char *,int,int,int,int,int *);
-typedef struct { HANDLE file; DWORD position,length,closed,short_read,fail_read,fail_seek;
+typedef struct { HANDLE file; DWORD position,length,closed,short_read,fail_read,fail_seek,misplace_seek;
     VF *nested_vf; READ nested_read; DWORD nested_calls; } SOURCE;
 typedef int (__cdecl *CLEAR)(VF *);
 typedef int (__cdecl *TEST_OPEN)(VF *);
@@ -53,9 +53,17 @@ static SIZE_T __cdecl read_item(void *out,SIZE_T size,SIZE_T count,void *datasou
     if (!count || size>s->length-s->position) return 0;
     return read_cb(out,size,1,datasource);
 }
+/* This callback copies size bytes regardless of count. The caller must bound size. */
+static SIZE_T __cdecl read_size(void *out,SIZE_T size,SIZE_T count,void *datasource) {
+    SOURCE *s=(SOURCE *)datasource;
+    if (s->position==s->length) return 0;
+    check(size<=s->length-s->position);
+    return read_cb(out,1,size,datasource);
+}
 static int __cdecl seek_cb(void *datasource,I64 offset,int whence) {
     SOURCE *s=(SOURCE *)datasource; I64 target=offset;
     if (s->fail_seek) return -1;
+    if (s->misplace_seek && whence==0 && target>0) --target;
     if (whence==1) target+=s->position;
     if (whence==2) target+=s->length;
     if (target<0 || target>s->length) return -1;
@@ -229,6 +237,21 @@ void mainCRTStartup(void) {
         source.nested_vf=NULL;
         check(clear(&vf)==0 && source.closed==5);
         check(clear(&vf)==0 && source.closed==5);
+        callbacks.read=read_size;
+        reset(&source);
+        check(open(&source,&vf,NULL,0,callbacks)==0);
+        position=source.position;
+        source.misplace_seek=1;
+        check(time(&vf,-1)==-128.0);
+        source.misplace_seek=0;
+        check(seek_cb(&source,position,0)==0);
+        check(time(&vf,-1)>0.249 && time(&vf,-1)<0.251);
+        check(source.position==position && total(&vf,-1)==11025);
+        check(read(&vf,bytes,4096,0,2,1,&section)>0);
+        check(clear(&vf)==0 && source.closed==6);
+        /* After two single-byte reads the probe has only one byte left. */
+        reset(&source); source.length=3;
+        check(open(&source,&vf,NULL,0,callbacks)<0 && source.closed==6);
     }
     CloseHandle(source.file);
     ExitProcess(0);
