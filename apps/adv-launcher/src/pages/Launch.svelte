@@ -13,7 +13,7 @@
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { textLang } from "../lib/text-lang";
 
-  let { gameId, skipSync }: { gameId: string; skipSync: boolean } = $props();
+  let { gameId, skipSync, exe }: { gameId: string; skipSync: boolean; exe: string | undefined } = $props();
 
   const immersiveStage = new MediaQuery(IMMERSIVE_STAGE_MEDIA);
   const game = $derived(library.get(gameId));
@@ -23,7 +23,7 @@
       : undefined,
   );
   const coverUrl = $derived(game ? resolvedCoverUrl(game.id, rawCover) : undefined);
-  const flow = new LaunchFlow(() => gameId, () => skipSync);
+  const flow = new LaunchFlow(() => gameId, () => skipSync, () => exe);
   const tinted = $derived(appearance.skin.layout !== "split");
 
   let screen = $state<HTMLElement>();

@@ -133,8 +133,6 @@ class Runs {
   stopping = $state<Record<string, boolean>>({});
   /** start_game calls that have not answered yet, by game id. */
   #starting: Record<string, Promise<void>> = {};
-  /** Optional one-shot executable override for the next launch of `gameId`. */
-  #pendingExe: Record<string, string> = {};
   /** The last script started from the run page. */
   script = $state<ScriptRun | null>(null);
 
@@ -153,22 +151,18 @@ class Runs {
   /** Runs a script of `gameId` behind the run page. */
   runScript(gameId: string, file: string): void {
     this.script = { gameId, file, output: "", shown: false };
-    this.#pendingExe[gameId] = file;
-    this.start(gameId).catch((error: unknown) => {
+    this.start(gameId, file).catch((error: unknown) => {
       if (this.script?.gameId === gameId) this.script.result = { error: launchError(String(error)) };
     });
   }
 
   /** Launches a specific executable in `gameId`'s environment without changing its main exe. */
   launchExe(gameId: string, exe: string): void {
-    this.#pendingExe[gameId] = exe;
-    nav.go({ name: "launch", gameId });
+    nav.go({ name: "launch", gameId, exe });
   }
 
   /** Starts `gameId` through the host. */
-  start(gameId: string): Promise<void> {
-    const exe = this.#pendingExe[gameId];
-    delete this.#pendingExe[gameId];
+  start(gameId: string, exe?: string): Promise<void> {
     const started = startGame(gameId, exe).then(() => {
       if (this.#starting[gameId] !== started) return;
       this.running = gameId;
@@ -200,7 +194,13 @@ class Runs {
         return;
       }
     }
-    await quiet(stopGame(force), "stop_game");
+    try {
+      await stopGame(force);
+    } catch (error) {
+      // No game_finished will arrive for a stop the host could not deliver.
+      this.keep(gameId);
+      if (!String(error).includes(NO_GAME)) console.error("stop_game failed", error);
+    }
   }
 
   /** The game stays after a stop request it declined; the next stop asks again. */
@@ -325,16 +325,26 @@ export class LaunchFlow {
   recovering = $state(false);
   #gameId: () => string;
   #skipSync: () => boolean;
+  #exe: () => string | undefined;
   #alive = true;
+  #submitted = false;
 
   /** The conflict is with the server that the game's files come from. */
   get networkSaves(): boolean {
     return this.#syncSource === "network";
   }
 
-  constructor(gameId: () => string, skipSync: () => boolean) {
+  constructor(gameId: () => string, skipSync: () => boolean, exe: () => string | undefined) {
+    this.#exe = exe;
     this.#gameId = gameId;
     this.#skipSync = skipSync;
+    $effect(() => {
+      if (this.view !== "prepare") return;
+      return nav.onBack(() => {
+        this.cancel(true);
+        return true;
+      });
+    });
     // Defer even a synchronous preflight error until the launch page is mounted.
     queueMicrotask(() => {
       if (this.#alive) void this.#start();
@@ -468,13 +478,15 @@ export class LaunchFlow {
       }
     }
     if (!this.#alive || this.view !== "prepare") return;
-    runs.start(id).then(
+    this.#submitted = true;
+    runs.start(id, this.#exe()).then(
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
         if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) nav.replace({ name: "game", gameId: id });
       },
       (error: unknown) => {
+        this.#submitted = false;
         if (!this.#alive || this.view !== "prepare") return;
         if (runs.stopping[id]) return;
         if (isCancelled(error)) {
@@ -538,12 +550,16 @@ export class LaunchFlow {
    * 取消: ends the game once it has started and goes back to its detail. It is
    * forced: a quit prompt from a game the user never saw could not be answered.
    */
-  cancel(): void {
+  cancel(back = false): void {
+    if (!this.#alive) return;
     const id = this.#gameId();
     this.#alive = false;
-    void runs.stop(id, true);
-    library.focus = id;
-    nav.home();
+    if (this.#submitted) void runs.stop(id, true);
+    if (back) nav.back();
+    else {
+      library.focus = id;
+      nav.home();
+    }
   }
 
   retry(): void {

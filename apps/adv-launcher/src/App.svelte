@@ -314,7 +314,7 @@
       {:else if route.name === "game-settings"}
         {#if phonePage}<PhoneGameSettings gameId={route.gameId} />{:else}<GameSettings gameId={route.gameId} />{/if}
       {:else if route.name === "launch"}
-        {#if phonePage}<PhoneLaunch gameId={route.gameId} skipSync={route.skipSync ?? false} />{:else}<Launch gameId={route.gameId} skipSync={route.skipSync ?? false} />{/if}
+        {#if phonePage}<PhoneLaunch gameId={route.gameId} skipSync={route.skipSync ?? false} exe={route.exe} />{:else}<Launch gameId={route.gameId} skipSync={route.skipSync ?? false} exe={route.exe} />{/if}
       {:else if route.name === "recovery"}
         <Recovery gameId={route.gameId} problem={route.problem} />
       {:else if route.name === "report"}

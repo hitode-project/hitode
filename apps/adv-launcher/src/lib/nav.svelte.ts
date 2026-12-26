@@ -42,7 +42,7 @@ export type Route =
   | { name: "game-advanced"; gameId: string }
   | { name: "recovery"; gameId: string; problem: LaunchProblem }
   | { name: "report"; gameId: string; crash?: CrashEntry; problem?: LaunchProblem }
-  | { name: "launch"; gameId: string; skipSync?: boolean }
+  | { name: "launch"; gameId: string; skipSync?: boolean; exe?: string }
   | { name: "game"; gameId: string };
 
 const HOME: Route = { name: "library", filter: "all" };
@@ -52,7 +52,13 @@ const PER_GAME = ["game-review", "game-settings", "game-advanced", "game-saves",
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
 export function parseHash(hash: string): Route {
-  const [name = "", arg = ""] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  let name: string;
+  let arg: string;
+  try {
+    [name = "", arg = ""] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  } catch {
+    return HOME;
+  }
   if (name === "library" && FILTERS.includes(arg)) return { name, filter: arg as LibraryFilter };
   if (PLAIN.includes(name)) return { name } as Route;
   if (PER_GAME.includes(name) && arg) return { name, gameId: arg } as Route;
