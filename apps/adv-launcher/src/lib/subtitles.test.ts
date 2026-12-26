@@ -151,6 +151,21 @@ test("dialogue retains repeated lines in order and drops the oldest line at capa
 });
 
 // spec: HOST-OVL-11
+test("automatic selection prefers the original over a glyph redraw with a single final stop", () => {
+  const original = { source: "A", signature: "a", text: "おおきな雲。雨が降る。", at: 10, readyAt: 210 };
+  const redraw = { source: "B", signature: "b", text: "おおおおききなな雲雲。。雨雨がが降降るる。", at: 0, readyAt: 200 };
+  const lines = new Map([["A", original], ["B", redraw]]);
+  const candidates = new Set(lines.keys());
+  for (const first of candidates) {
+    const result = new SourceConfidence().evaluate(lines, candidates, first, 10);
+    assert.equal(result.preferred, "A");
+    assert.equal(result.competing, false);
+  }
+  original.at = 151;
+  assert.equal(new SourceConfidence().evaluate(lines, candidates, "B", 151).preferred, "B");
+});
+
+// spec: HOST-OVL-11
 test("source confirmation clears on removal and preserves established dialogue across brief competition", () => {
   const confidence = new SourceConfidence();
   const lines = new Map<string, Line>();
@@ -166,7 +181,7 @@ test("source confirmation clears on removal and preserves established dialogue a
   candidates.delete("B");
   assert.equal(confidence.evaluate(lines, candidates, "A", 50).competing, false);
   for (let i = 1; i <= 10; i++) show("A", i + "行目。", 500 * i);
-  assert.deepEqual(show("B", "別の文。", 5300), { stable: "A", competing: true });
+  assert.deepEqual(show("B", "別の文。", 5300), { preferred: "A", stable: "A", competing: true });
   candidates.delete("B");
-  assert.deepEqual(show("A", "続き。", 5800), { stable: "A", competing: false });
+  assert.deepEqual(show("A", "続き。", 5800), { preferred: "A", stable: "A", competing: false });
 });

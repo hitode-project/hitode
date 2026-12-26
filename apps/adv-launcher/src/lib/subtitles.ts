@@ -70,16 +70,23 @@ export class SourceConfidence {
       this.settled++;
     }
     this.last = line;
-    if (!line || !candidates.has(preferred)) return { stable: "", competing: !!preferred || candidates.size > 1 };
+    if (!line || !candidates.has(preferred)) return { preferred, stable: "", competing: !!preferred || candidates.size > 1 };
     let competing = false;
     let key: string | undefined;
+    let original: string | undefined;
+    let reading = preferred;
     for (const source of this.mirrors) if (!candidates.has(source)) this.mirrors.delete(source);
     for (const source of candidates) {
       if (source === preferred) continue;
       const other = lines.get(source)!;
       if (Math.abs(line.at - other.at) <= burstMs) {
         key ??= comparable(line.text);
-        if (comparable(other.text) === key) {
+        const otherKey = comparable(other.text);
+        // A redraw can end with a single punctuation mark. Compare glyphs
+        // after punctuation normalization, keeping the original source text.
+        original ??= deduplicate(key, true);
+        if (otherKey === original || deduplicate(otherKey, true) === original) {
+          if (key !== original && otherKey === original) reading = source;
           this.mirrors.add(source);
           continue;
         }
@@ -90,7 +97,7 @@ export class SourceConfidence {
     }
     const stable = this.settled >= 3 ? preferred : "";
     if (competing && !stable) this.settled = 0;
-    return { stable, competing };
+    return { preferred: reading, stable, competing };
   }
 }
 const ending = /[。、！？…」』]$/u;
