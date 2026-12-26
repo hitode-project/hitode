@@ -122,7 +122,7 @@
     {/if}
     {#if form?.loadError}
       <button class="quiet" disabled={busy} onclick={() => openIssueTemplate().catch(() => { error = t("没能打开问题页，请再试一次"); })}>
-        GitHub Issue · {t("公开")}
+        GitHub Issue
       </button>
     {/if}
   </div>

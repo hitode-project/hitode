@@ -961,8 +961,6 @@ export const messages: Record<string, [string, string]> = {
   "性能问题": ["Performance issues", "性能の問題"],
   "补充说明（可选）": ["Additional details (optional)", "補足説明（任意）"],
   "邮件反馈": ["Email feedback", "メールで報告"],
-  "私下沟通": ["Private", "非公開"],
-  "公开": ["Public", "公開"],
   "详细反馈可附报告文件或脱敏日志。": ["For more detail, attach a report or a redacted log.", "詳しい報告にはレポートや個人情報を除いたログを添付できます。"],
   "收件人": ["To", "宛先"],
   "邮件主题": ["Subject", "件名"],

@@ -160,7 +160,7 @@ The launcher opens an editable issue draft through GitHub's `title` and `body` U
 
 Linked games get a short hint. With a verified VNDB ID, the form shows the edition field above the optional note while the player keeps the title row. Without a verified VNDB ID, the form suggests including the game title and patch details in the note. Unlinked games also show examples. Archived crash reports omit the title, so their quick actions suggest adding these details on the issue page.
 
-The GitHub issue action below the note explains that submitted issues are public. It suggests attaching a saved report or a redacted log for detailed feedback.
+The buttons below the note show only the channel names, Email feedback and GitHub Issue. The form suggests attaching a saved report or a redacted log for detailed feedback.
 
 On Android and iOS, the launcher MUST open the issue URL in a browser rather than handing it to the GitHub app.
 

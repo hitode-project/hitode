@@ -29,10 +29,10 @@
   ></textarea>
   <div class="channels">
     <button onclick={() => mail.open(form.report)} disabled={form.sending || form.recovering}>
-      <Icon name="mail" size={16} />{t("邮件反馈")}<small>{t("私下沟通")}</small>
+      <Icon name="mail" size={16} />{t("邮件反馈")}
     </button>
     <button onclick={() => form.openIssue()} disabled={form.sending || form.recovering}>
-      GitHub Issue <Icon name="exit" size={14} /><small>{t("公开")}</small>
+      GitHub Issue <Icon name="exit" size={14} />
     </button>
   </div>
   <small>{t("详细反馈可附报告文件或脱敏日志。")}</small>
