@@ -1063,73 +1063,97 @@ impl FdatUpscaler {
                 .map_err(|e| format!("failed to create FDAT pipeline {entry}: {e}"))
         };
 
-        let p_unshuffle = make_pipe("pixel_unshuffle_2x")?;
-        let p_conv3x3 = make_pipe("conv2d_3x3")?;
-        let p_conv_first = if matrix {
-            Some(make_pipe("conv_first_3x3")?)
-        } else {
-            None
+        // Android's Vulkan driver compiles each entry separately. Run at most
+        // two helpers alongside the worker, only during FP32 initialization.
+        // The groups share immutable shader metadata, not a pipeline cache.
+        let conv = || -> Result<_, String> {
+            let p_unshuffle = make_pipe("pixel_unshuffle_2x")?;
+            let p_conv3x3 = make_pipe("conv2d_3x3")?;
+            let p_dwconv = make_pipe("dwconv_3x3")?;
+            let p_deconv = make_pipe(if matrix {
+                "deconv_up0_4x4"
+            } else {
+                "conv_transpose2d_4x4_s2"
+            })?;
+            Ok((p_unshuffle, p_conv3x3, p_dwconv, p_deconv))
         };
-        let p_conv3x3_rgb = if matrix {
-            Some(make_pipe("conv3x3_rgb")?)
-        } else {
-            None
+        let attention = || -> Result<_, String> {
+            let p_spatial_attn = make_pipe("spatial_window_attn")?;
+            let p_ch_norm = if matrix {
+                None
+            } else {
+                Some(make_pipe("channel_l2_norm")?)
+            };
+            let p_ch_qk = make_pipe(if matrix {
+                "channel_qk_part"
+            } else {
+                "channel_qk_dot"
+            })?;
+            let p_ch_softmax = make_pipe("channel_softmax")?;
+            let p_ch_apply = make_pipe("channel_apply")?;
+            Ok((p_spatial_attn, p_ch_norm, p_ch_qk, p_ch_softmax, p_ch_apply))
         };
-        let (p_linear, p_lin_qkv, p_lin_proj, p_lin_fc1, p_lin_fc2, p_ln) = if matrix {
-            (
-                None,
-                Some(make_pipe("linear_qkv")?),
-                Some(make_pipe("linear_proj")?),
-                Some(make_pipe("linear_fc1")?),
-                Some(make_pipe("linear_fc2_smix")?),
-                None,
-            )
-        } else {
-            (
-                Some(make_pipe("linear_1x1")?),
-                None,
-                None,
-                None,
-                None,
-                Some(make_pipe("layer_norm")?),
-            )
+        let body = || -> Result<_, String> {
+            let p_avg_pool = make_pipe("global_avg_pool")?;
+            let p_aim_cg_mlp = make_pipe("aim_cg_mlp")?;
+            let p_aim_cg_fuse = make_pipe(if matrix {
+                "aim_cg_fuse_ln"
+            } else {
+                "aim_cg_fuse"
+            })?;
+            let p_aim_sg_fuse = make_pipe(if matrix {
+                "aim_sg_fuse_ln"
+            } else {
+                "aim_sg_fuse"
+            })?;
+            let p_linear = (!matrix).then(|| make_pipe("linear_1x1")).transpose()?;
+            let p_ln = (!matrix).then(|| make_pipe("layer_norm")).transpose()?;
+            Ok((
+                p_linear,
+                p_ln,
+                p_avg_pool,
+                p_aim_cg_mlp,
+                p_aim_cg_fuse,
+                p_aim_sg_fuse,
+            ))
         };
-        let p_dwconv = make_pipe("dwconv_3x3")?;
-        let p_spatial_attn = make_pipe("spatial_window_attn")?;
-        let p_ch_norm = if matrix {
-            None
+        let (
+            (p_unshuffle, p_conv3x3, p_dwconv, p_deconv),
+            (p_spatial_attn, p_ch_norm, p_ch_qk, p_ch_softmax, p_ch_apply),
+            (p_linear, p_ln, p_avg_pool, p_aim_cg_mlp, p_aim_cg_fuse, p_aim_sg_fuse),
+        ) = if cfg!(target_os = "android") && !matrix {
+            std::thread::scope(|scope| -> Result<_, String> {
+                let a = std::thread::Builder::new().spawn_scoped(scope, conv);
+                let b = std::thread::Builder::new().spawn_scoped(scope, attention);
+                let other = body();
+                // Thread creation may fail on a busy device. Compile any
+                // unstarted group inline, and always join both helpers.
+                let conv_result = match a {
+                    Ok(worker) => worker
+                        .join()
+                        .map_err(|_| "FDAT convolution compiler failed")?,
+                    Err(_) => conv(),
+                };
+                let attention_result = match b {
+                    Ok(worker) => worker
+                        .join()
+                        .map_err(|_| "FDAT attention compiler failed")?,
+                    Err(_) => attention(),
+                };
+                Ok((conv_result?, attention_result?, other?))
+            })?
         } else {
-            Some(make_pipe("channel_l2_norm")?)
+            (conv()?, attention()?, body()?)
         };
-        let p_ch_qk = make_pipe(if matrix {
-            "channel_qk_part"
-        } else {
-            "channel_qk_dot"
-        })?;
-        let p_ch_softmax = make_pipe("channel_softmax")?;
-        let p_ch_apply = make_pipe("channel_apply")?;
-        let p_avg_pool = make_pipe("global_avg_pool")?;
-        let p_aim_cg_mlp = make_pipe("aim_cg_mlp")?;
-        let p_aim_cg_fuse = make_pipe(if matrix {
-            "aim_cg_fuse_ln"
-        } else {
-            "aim_cg_fuse"
-        })?;
-        let p_aim_sg_fuse = make_pipe(if matrix {
-            "aim_sg_fuse_ln"
-        } else {
-            "aim_sg_fuse"
-        })?;
-        let p_deconv = make_pipe(if matrix {
-            "deconv_up0_4x4"
-        } else {
-            "conv_transpose2d_4x4_s2"
-        })?;
-        let p_deconv_up2 = if matrix {
-            Some(make_pipe("deconv_up2_4x4")?)
-        } else {
-            None
-        };
+
+        let matrix_pipe = |entry| matrix.then(|| make_pipe(entry)).transpose();
+        let p_conv_first = matrix_pipe("conv_first_3x3")?;
+        let p_conv3x3_rgb = matrix_pipe("conv3x3_rgb")?;
+        let p_lin_qkv = matrix_pipe("linear_qkv")?;
+        let p_lin_proj = matrix_pipe("linear_proj")?;
+        let p_lin_fc1 = matrix_pipe("linear_fc1")?;
+        let p_lin_fc2 = matrix_pipe("linear_fc2_smix")?;
+        let p_deconv_up2 = matrix_pipe("deconv_up2_4x4")?;
 
         let storage_buf =
             |label: &'static str, words: usize, memory: Memory| -> Result<Buffer, String> {
