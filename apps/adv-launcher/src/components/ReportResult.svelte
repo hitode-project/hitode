@@ -41,7 +41,8 @@
     background: var(--surface);
     border-radius: 16px;
     box-shadow: 0 30px 80px rgba(0, 0, 0, 0.22), 0 0 0 1px var(--line);
-    overflow: hidden;
+    overflow: auto;
+    overflow-wrap: anywhere;
   }
   .x {
     all: unset;
@@ -66,6 +67,7 @@
     outline-offset: 2px;
   }
   .badge {
+    flex: none;
     width: 48px;
     height: 48px;
     border-radius: 24px;

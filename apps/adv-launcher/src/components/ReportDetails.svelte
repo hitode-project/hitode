@@ -26,7 +26,7 @@
       type="text"
       aria-describedby="edition-required edition-hint"
       required={!form.editionUnknown}
-      placeholder={t("如 Steam 版 v1.2 + 汉化补丁 v2.0")}
+      placeholder={t("如 Steam 版 v1.2 + 汉化 v2.0")}
       maxlength={EDITION_LIMIT}
       disabled={form.editionUnknown || form.sending}
       value={form.editionUnknown ? t("不清楚") : form.edition}

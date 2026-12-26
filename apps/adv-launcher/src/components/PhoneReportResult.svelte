@@ -38,6 +38,8 @@
   .res {
     flex: 1 1 0;
     min-height: 0;
+    overflow: auto;
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     padding: 0 max(20px, var(--safe-right)) max(var(--safe-bottom), 16px) max(20px, var(--safe-left));
@@ -48,6 +50,7 @@
   .x {
     all: unset;
     box-sizing: border-box;
+    flex: none;
     width: 44px;
     height: 44px;
     margin-left: -12px;
@@ -62,7 +65,7 @@
     outline-offset: 2px;
   }
   .mid {
-    flex: 1;
+    flex: 1 0 auto;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -88,6 +91,7 @@
     font-weight: 600;
   }
   .acts {
+    flex: none;
     display: flex;
     flex-direction: column;
     gap: 8px;

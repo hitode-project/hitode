@@ -5,6 +5,7 @@
   import type { LaunchProblem } from "../lib/launch-problem";
   import ReportRecovery from "../components/ReportRecovery.svelte";
   import ReportDetails from "../components/ReportDetails.svelte";
+  import ReportRows from "../components/ReportRows.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
   import ReportResult from "../components/ReportResult.svelte";
   import { pauser, runs } from "../lib/launch.svelte";
@@ -104,34 +105,7 @@
 
             <div>
               <p class="lbl">{t("报告内容")}</p>
-              <div class="list">
-                {#each form.rows as r (r.id)}
-                  <div class="rw" class:off={r.removed}>
-                    <span class="k">{r.label}</span>
-                    {#if r.optional === "title"}
-                      <span class="v txt" title={r.value}>
-                        <label><input type="checkbox" checked={!form.off.title} onchange={(event) => (form.off.title = !event.currentTarget.checked)} />{r.value}</label>
-                      </span>
-                    {:else}
-                      <span class="v" class:mono={!r.txt} class:txt={r.txt} title={r.value}>{r.value}</span>
-                    {/if}
-                    {#if r.locked}
-                      <span class="lock" role="img" aria-label={t("{0}：必需，无法移除", r.label)}>
-                        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5"></rect><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"></path></svg>
-                      </span>
-                    {:else if r.optional}
-                      {@const key = r.optional}
-                      {#if r.removed}
-                        <button class="addback" aria-label={t("加回{0}", r.label)} onclick={() => (form.off[key] = false)}>{t("加回")}</button>
-                      {:else}
-                        <button class="act" aria-label={t("不发送{0}", r.label)} onclick={() => (form.off[key] = true)}>
-                          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"></path></svg>
-                        </button>
-                      {/if}
-                    {/if}
-                  </div>
-                {/each}
-              </div>
+              <ReportRows {form} />
               <div class="foot-note">
                 <button class="rawbtn" class:open={form.rawOpen} aria-expanded={form.rawOpen} aria-controls="rp-raw" onclick={() => (form.rawOpen = !form.rawOpen)}>
                   <span>{t("查看原始数据")}</span>
@@ -276,6 +250,7 @@
     transform: scale(1.25);
   }
   .names {
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -323,77 +298,6 @@
     color: var(--fg3);
     letter-spacing: 0.06em;
   }
-  .list {
-    border-top: 1px solid var(--line);
-  }
-  .rw {
-    display: grid;
-    grid-template-columns: 72px minmax(0, 1fr) auto;
-    align-items: center;
-    gap: 12px;
-    min-height: 38px;
-    border-bottom: 1px solid var(--line);
-  }
-  .rw .k {
-    font-size: 13px;
-    color: var(--fg2);
-  }
-  .rw .v {
-    font-size: 12px;
-    color: var(--fg);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    word-break: normal;
-  }
-  .rw .v.txt {
-    font-size: 13px;
-  }
-  .rw.off .k {
-    color: var(--fg3);
-  }
-  .rw.off .v {
-    color: var(--fg3);
-    text-decoration: line-through;
-  }
-  .act {
-    all: unset;
-    box-sizing: border-box;
-    width: 28px;
-    height: 28px;
-    display: grid;
-    place-items: center;
-    border-radius: 14px;
-    color: var(--fg3);
-    cursor: pointer;
-  }
-  .act:hover {
-    background: var(--hover);
-    color: var(--fg);
-  }
-  .lock {
-    width: 28px;
-    height: 28px;
-    display: grid;
-    place-items: center;
-    color: var(--fg3);
-  }
-  .addback {
-    all: unset;
-    box-sizing: border-box;
-    height: 28px;
-    padding: 0 10px;
-    display: flex;
-    align-items: center;
-    border-radius: 14px;
-    font-size: 12px;
-    color: var(--accent);
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  .addback:hover {
-    background: var(--hover);
-  }
   .foot-note {
     display: flex;
     align-items: center;
@@ -433,7 +337,8 @@
     font-size: 11px;
     line-height: 1.6;
     color: var(--fg2);
-    white-space: pre;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     word-break: normal;
     overflow: auto;
     max-height: 180px;
@@ -499,6 +404,8 @@
   }
   .acts {
     display: flex;
+    flex-wrap: wrap;
+    max-width: 100%;
     justify-content: center;
     gap: 10px;
     margin-top: 28px;
@@ -530,8 +437,6 @@
   }
   .x:focus-visible,
   .chip:focus-visible,
-  .act:focus-visible,
-  .addback:focus-visible,
   .rawbtn:focus-visible,
   .reveal:focus-visible {
     outline: 2px solid var(--accent);

@@ -78,6 +78,15 @@
   pre { background: var(--field); padding: 12px; font-size: 12px; line-height: 1.5; max-height: 34vh; overflow: auto; border-radius: 10px; user-select: text; }
   p { margin: 6px 0; font-size: 12px; color: var(--fg2); line-height: 1.6; user-select: text; }
   .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 16px; }
-  .links button { min-height: 44px; flex: 1 0 auto; padding: 0 10px; border: 1px solid var(--line); }
+  .links button {
+    min-height: 44px;
+    height: auto;
+    flex: 1 1 auto;
+    padding: var(--label-gap) var(--control-padding);
+    border: 1px solid var(--line);
+    text-align: center;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
   .links .primary { flex-basis: 100%; border: none; }
 </style>

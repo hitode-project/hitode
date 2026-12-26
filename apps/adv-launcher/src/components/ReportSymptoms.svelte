@@ -45,8 +45,16 @@
 
 <style>
   p { margin: 0 0 var(--inline-gap); font-size: var(--text-caption); color: var(--fg3); }
-  .detected { display: flex; gap: var(--form-gap); align-items: center; font-size: var(--text-body); color: var(--fg2); }
-  .select-face, select { flex: 1; min-width: 0; }
+  .detected {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--label-gap) var(--form-gap);
+    align-items: center;
+    font-size: var(--text-body);
+    color: var(--fg2);
+  }
+  /* Let the longest option move the picker onto its own line. */
+  .select-face, select { flex: 1 1 auto; min-width: 0; }
   select {
     min-height: var(--control-height);
     padding-inline: var(--control-padding);
@@ -78,6 +86,7 @@
     font-size: var(--text-body);
     text-align: center;
     text-wrap: balance;
+    overflow-wrap: anywhere;
     cursor: pointer;
   }
   .chip { min-height: var(--control-height); padding-inline: var(--form-gap); border-radius: var(--radius-pill); }

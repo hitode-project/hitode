@@ -825,9 +825,9 @@ export const messages: Record<string, [string, string]> = {
   "游戏版本与补丁": ["Game version and patches", "ゲームのバージョンとパッチ"],
   "匿名提交必填": ["Required for anonymous reports", "匿名送信には必須"],
   "不清楚": ["Not sure", "不明"],
-  "如 Steam 版 v1.2 + 汉化补丁 v2.0": ["e.g. Steam v1.2 + translation patch v2.0", "例 Steam 版 v1.2 + 日本語化パッチ v2.0"],
+  "如 Steam 版 v1.2 + 汉化 v2.0": ["e.g. Steam v1.2 + patch v2.0", "例：Steam版1.2＋パッチ2.0"],
   "请填写本次游玩的版本。没打补丁可写「初回版 v1.0，无补丁」。": [
-    "Enter the edition you played. For an unpatched copy, try “First edition v1.0, no patches”.",
+    "Enter the version you played, e.g. First edition v1.0, no patches.",
     "今回プレイしたバージョンを記入してください。パッチ未適用の場合は「初回版 v1.0、パッチなし」などと記入できます。",
   ],
   "版本与补丁已计入备注，请再删减 {0} 个字符。": [
@@ -981,7 +981,7 @@ export const messages: Record<string, [string, string]> = {
   "邮件主题": ["Subject", "件名"],
   "正文": ["Body", "本文"],
   "复制{0}": ["Copy {0}", "{0}をコピー"],
-  "邮件不公开。维护者能看到你的发件邮箱并回复。发送后无法在这里撤回。": ["Email is private. The maintainer can see your email address and reply. You can’t withdraw sent mail here.", "メールは非公開です。開発者には差出人のアドレスが表示され、返信できます。送信後はここから取り消せません。"],
+  "邮件不公开。维护者能看到你的发件邮箱并回复。发送后无法在这里撤回。": ["Email is private. The maintainer can see your email address and reply. You cannot withdraw sent mail here.", "メールは非公開です。開発者には差出人のアドレスが表示され、返信できます。送信後はここから取り消せません。"],
   "发送前，可在邮件应用中附上截图、诊断报告或脱敏日志。请勿发送游戏文件。": [
     "You can attach screenshots, diagnostic reports or redacted logs in your mail app. Leave out game files.",
     "メールアプリでスクリーンショット、診断レポート、個人情報を除いたログを添付できます。ゲームファイルは送らないでください。",
@@ -997,7 +997,7 @@ export const messages: Record<string, [string, string]> = {
     "補足説明にゲームの正式名称を記入してください。",
   ],
   "报告不会自动带上游戏名。请在补充说明里写明游戏全名。": [
-    "The report won’t include the game title automatically. Add the full title in the additional details.",
+    "Add the full game title below. It is not included automatically.",
     "ゲーム名は自動でレポートに入りません。補足説明にゲームの正式名称を記入してください。",
   ],
   "崩溃报告不含游戏名。请补充游戏全名、游戏版本和所用补丁。": [
@@ -1005,7 +1005,7 @@ export const messages: Record<string, [string, string]> = {
     "クラッシュレポートにゲーム名は含まれません。ゲームの正式名称、バージョン、適用したパッチを記入してください。",
   ],
   "没打补丁可写「无补丁」，不清楚版本可写「版本未知」。": [
-    "You can write “no patch” or “version unknown” if applicable.",
+    "If you used no patches or do not know the version, say so.",
     "パッチを適用していない場合は「パッチなし」、バージョンが分からない場合は「バージョン不明」と書けます。",
   ],
   "30 天后删除": ["Delete after 30 days", "30 日後に削除"],
