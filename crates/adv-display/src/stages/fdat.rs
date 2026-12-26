@@ -89,9 +89,7 @@ const WINDOW_SIZE: u32 = 8;
 const BLEND_IN_F32: u32 = 8;
 const PAD_IN_F32: u32 = 16;
 
-// FP32 fallback tile geometry (MAX_LATENT = 152)
-const TILE_IN_2X_F32: u32 = 272;
-const TILE_IN_4X_F32: u32 = 120;
+// FP32 fallback scratch budget, measured in latent pixels, not input pixels.
 const MAX_LATENT_F32: u32 = 152;
 const MAX_LATENT_PX_F32: u32 = MAX_LATENT_F32 * MAX_LATENT_F32;
 
@@ -1277,30 +1275,7 @@ impl FdatUpscaler {
                 compute_adaptive_tiles(w, h, scale, pad_in, blend_in, self.max_latent_px);
             (xs, ys, blend_in)
         } else {
-            let tile_in = if scale == 2 {
-                TILE_IN_2X_F32
-            } else {
-                TILE_IN_4X_F32
-            };
-            let step = tile_in - BLEND_IN_F32;
-            let xs = tile_starts(w, tile_in, step)
-                .into_iter()
-                .map(|start| TileSpan {
-                    start,
-                    len: (w - start).min(tile_in),
-                    pad_lo: PAD_IN_F32,
-                    pad_hi: PAD_IN_F32,
-                })
-                .collect();
-            let ys = tile_starts(h, tile_in, step)
-                .into_iter()
-                .map(|start| TileSpan {
-                    start,
-                    len: (h - start).min(tile_in),
-                    pad_lo: PAD_IN_F32,
-                    pad_hi: PAD_IN_F32,
-                })
-                .collect();
+            let (xs, ys) = reflected_tiles(w, h, scale);
             (xs, ys, BLEND_IN_F32)
         };
 
@@ -1923,7 +1898,7 @@ impl FdatUpscaler {
                                     _pad0: 0,
                                     _pad1: 0,
                                 }),
-                                gx: DIM * 2,
+                                gx: DIM / 2,
                             });
                         }
                         ops.push(Op::ChQk {
@@ -2070,7 +2045,7 @@ impl FdatUpscaler {
                                 _pad0: 0,
                                 _pad1: 0,
                             }),
-                            gx: if mat { SPLIT_N } else { DIM },
+                            gx: if mat { SPLIT_N } else { DIM / 4 },
                         });
                         ops.push(Op::AimCgMlp {
                             off: push_param(Params {
@@ -2986,18 +2961,51 @@ fn f16_bits_to_u8(bits: u16) -> u8 {
     (v * 255.0 + 0.5) as u8
 }
 
-fn tile_starts(len: u32, tile: u32, step: u32) -> Vec<u32> {
-    if len <= tile {
-        return vec![0];
-    }
-    let mut starts = Vec::new();
-    let mut pos = 0;
-    while pos + tile < len {
-        starts.push(pos);
-        pos += step;
-    }
-    starts.push(len - tile);
-    starts
+// Account for the reflected border even on the outside of the image. A
+// square tile forced the final row/column back over already computed pixels.
+// Choose the least total work that fits the same scratch buffers instead.
+fn reflected_tiles(w: u32, h: u32, scale: u32) -> (Vec<TileSpan>, Vec<TileSpan>) {
+    let unit = if scale == 2 { 2 } else { 1 };
+    let blend = BLEND_IN_F32 / unit;
+    let border = 2 * PAD_IN_F32 / unit;
+    let extra = border + blend;
+    let width = w.div_ceil(unit);
+    let height = h.div_ceil(unit);
+    let count = |n: u32, capacity: u32| n.saturating_sub(blend).div_ceil(capacity - extra).max(1);
+    let cost =
+        |n: u32, tiles: u32| u64::from(n) + u64::from(tiles) * u64::from(extra) - u64::from(blend);
+    let (nx, ny) = (extra + 1..=MAX_LATENT_PX_F32 / (extra + 1))
+        .map(|x| (count(width, x), count(height, MAX_LATENT_PX_F32 / x)))
+        .min_by_key(|&(nx, ny)| {
+            (
+                cost(width, nx) * cost(height, ny),
+                u64::from(nx) * u64::from(ny),
+            )
+        })
+        .expect("FP32 scratch fits at least one padded pixel");
+
+    // Place seams on the unshuffle grid and divide remainders evenly.
+    // Only the very last tile may need an extra reflected column or row.
+    let spans = |total: u32, tiles: u32| {
+        let length = total.div_ceil(unit).saturating_sub(blend);
+        let start = |i: u32| ((u64::from(length) * u64::from(i)) / u64::from(tiles)) as u32 * unit;
+        (0..tiles)
+            .map(|i| {
+                let end = if i + 1 == tiles {
+                    total
+                } else {
+                    start(i + 1) + BLEND_IN_F32
+                };
+                TileSpan {
+                    start: start(i),
+                    len: end - start(i),
+                    pad_lo: PAD_IN_F32,
+                    pad_hi: PAD_IN_F32,
+                }
+            })
+            .collect()
+    };
+    (spans(w, nx), spans(h, ny))
 }
 
 fn reflect_coord(c: i32, len: i32) -> u32 {
@@ -3034,8 +3042,6 @@ mod tests {
 
     #[test]
     fn tile_helpers_cover_edges_and_reflect() {
-        assert_eq!(tile_starts(100, 272, 264), vec![0]);
-        assert_eq!(tile_starts(509, 272, 264), vec![0, 237]);
         assert_eq!(reflect_coord(-1, 10), 1);
         assert_eq!(reflect_coord(10, 10), 8);
         assert_eq!(reflect_coord(0, 1), 0);
@@ -3051,6 +3057,54 @@ mod tests {
         assert_eq!(f16_bits_to_u8(f32_to_f16(0.5)), 128);
         assert!(feather_weight(0, 64, 16, false, false) == 1.0);
         assert!(feather_weight(0, 64, 16, true, false) < 0.1);
+    }
+
+    #[test]
+    fn reflected_tiles_preserve_edges_grid_and_budget() {
+        for scale in [2, 4] {
+            let unit = if scale == 2 { 2 } else { 1 };
+            for (w, h) in [
+                (1, 1),
+                (1, 513),
+                (275, 275),
+                (1280, 720),
+                (723, 1281),
+                (387, 548),
+                (256, 384),
+                (4096, 17),
+                (2160, 3840),
+            ] {
+                let (xs, ys) = reflected_tiles(w, h, scale);
+                let verify = |spans: &[TileSpan], total: u32| {
+                    assert_eq!(spans[0].start, 0);
+                    let last = spans.last().unwrap();
+                    assert_eq!(last.start + last.len, total);
+                    for pair in spans.windows(2) {
+                        assert_eq!(pair[0].start + pair[0].len, pair[1].start + BLEND_IN_F32);
+                    }
+                    spans
+                        .iter()
+                        .map(|s| {
+                            assert!(s.len > 0);
+                            assert_eq!(s.start % unit, 0);
+                            assert_eq!((s.pad_lo, s.pad_hi), (PAD_IN_F32, PAD_IN_F32));
+                            (s.len + s.pad_lo + s.pad_hi).div_ceil(unit)
+                        })
+                        .max()
+                        .unwrap()
+                };
+                assert!(verify(&xs, w) * verify(&ys, h) <= MAX_LATENT_PX_F32);
+                if scale == 2 && w == 1280 {
+                    let sum = |spans: &[TileSpan]| {
+                        spans
+                            .iter()
+                            .map(|s| (s.len + s.pad_lo + s.pad_hi).div_ceil(unit))
+                            .sum::<u32>()
+                    };
+                    assert!(sum(&xs) * sum(&ys) < 15 * MAX_LATENT_PX_F32);
+                }
+            }
+        }
     }
 
     #[test]

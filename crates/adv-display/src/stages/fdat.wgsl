@@ -83,19 +83,21 @@ fn load_weights(i: u32) -> vec4<f32> {
     return s3[i / 4u];
 }
 
-fn store_dense(row: u32, col: u32, value: vec4<f32>) {
+fn postprocess(col: u32, value: vec4<f32>) -> vec4<f32> {
     var v = value;
-    let dst = row * p.out_ch + col;
     if (p.flags & FLAG_BIAS) != 0u {
-        let b = p.b_off + col;
-        v.x += weight_at(b);
-        v.y += weight_at(b + 1u);
-        v.z += weight_at(b + 2u);
-        if p.out_ch != 3u { v.w += weight_at(b + 3u); }
+        // The final RGB bias also has a padded fourth lane.
+        v += load_weights(p.b_off + col);
     }
     if (p.flags & FLAG_GELU) != 0u {
         v = vec4<f32>(gelu(v.x), gelu(v.y), gelu(v.z), gelu(v.w));
     }
+    return v;
+}
+
+fn store_dense(row: u32, col: u32, value: vec4<f32>) {
+    var v = postprocess(col, value);
+    let dst = row * p.out_ch + col;
     if (p.flags & FLAG_RESIDUAL) != 0u {
         v += vec4<f32>(s2[dst], s2[dst + 1u], s2[dst + 2u], s2[dst + 3u]);
     }
@@ -103,6 +105,13 @@ fn store_dense(row: u32, col: u32, value: vec4<f32>) {
     out_buf[dst + 1u] = v.y;
     out_buf[dst + 2u] = v.z;
     if p.out_ch != 3u { out_buf[dst + 3u] = v.w; }
+}
+
+fn store_linear(row: u32, col: u32, value: vec4<f32>) {
+    var v = postprocess(col, value);
+    let dst = (row * p.out_ch + col) / 4u;
+    if (p.flags & FLAG_RESIDUAL) != 0u { v += residual4[dst]; }
+    output4[dst] = v;
 }
 
 fn mul4(acc: vec4<f32>, offset: u32, weights: mat4x4<f32>) -> vec4<f32> {
@@ -146,6 +155,14 @@ fn store4(row: u32, col: u32, block: mat4x4<f32>) {
     if row + 3u < count { store_dense(row + 3u, col, block[3]); }
 }
 
+fn store_linear4(row: u32, col: u32, block: mat4x4<f32>) {
+    let count = p.w * p.h;
+    store_linear(row, col, block[0]);
+    if row + 1u < count { store_linear(row + 1u, col, block[1]); }
+    if row + 2u < count { store_linear(row + 2u, col, block[2]); }
+    if row + 3u < count { store_linear(row + 3u, col, block[3]); }
+}
+
 @compute @workgroup_size(8, 8, 1)
 fn linear_1x1(@builtin(global_invocation_id) id: vec3<u32>) {
     let row = id.y * 8u;
@@ -163,8 +180,8 @@ fn linear_1x1(@builtin(global_invocation_id) id: vec3<u32>) {
         a = mul_rows(a, lo + k, weights);
         b = mul_rows(b, hi + k, weights);
     }
-    store4(row, col, a);
-    if row + 4u < count { store4(row + 4u, col, b); }
+    store_linear4(row, col, a);
+    if row + 4u < count { store_linear4(row + 4u, col, b); }
 }
 
 fn accumulate_tap(pixel: u32, tap: u32, col: u32, prev: vec4<f32>) -> vec4<f32> {
@@ -261,7 +278,7 @@ fn dot4_ordered(acc: f32, v: vec4<f32>, w: vec4<f32>) -> f32 {
 @compute @workgroup_size(64, 1, 1)
 fn layer_norm(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= p.w * p.h { return; }
-    let ch = p.in_ch / 4u;
+    let ch = 30u; // 120 channels in all layer norms.
     let base = id.x * ch;
     var sum = 0.0;
     for (var c = 0u; c < ch; c++) {
@@ -377,8 +394,20 @@ fn spatial_window_attn(
 }
 
 // FastChannelAttention pass 1: L2 inverse norm of Q (0..dim) and K (dim..2*dim).
-// Dispatch: (2 * dim, 1, 1).
+// Each workgroup reduces four adjacent channels with the original tree.
 var<workgroup> sh_red: array<f32, 64>;
+var<workgroup> sh_red4: array<vec4<f32>, 64>;
+
+fn reduce4(lane: u32, acc: vec4<f32>) {
+    sh_red4[lane] = acc;
+    workgroupBarrier();
+    for (var step = 32u; step > 0u; step >>= 1u) {
+        if lane < step {
+            sh_red4[lane] += sh_red4[lane + step];
+        }
+        workgroupBarrier();
+    }
+}
 
 @compute @workgroup_size(64, 1, 1)
 fn channel_l2_norm(
@@ -388,22 +417,15 @@ fn channel_l2_norm(
     let idx = wid.x;
     let dim = p.in_ch;
     let total = p.w * p.h;
-    let stride = dim * 3u;
-    var acc = 0.0;
+    let stride = dim * 3u / 4u;
+    var acc = vec4<f32>(0.0);
     for (var n = lid.x; n < total; n = n + 64u) {
-        let v = s0[n * stride + idx];
+        let v = input4[n * stride + idx];
         acc = fma(v, v, acc);
     }
-    sh_red[lid.x] = acc;
-    workgroupBarrier();
-    for (var s = 32u; s > 0u; s = s >> 1u) {
-        if lid.x < s {
-            sh_red[lid.x] = sh_red[lid.x] + sh_red[lid.x + s];
-        }
-        workgroupBarrier();
-    }
+    reduce4(lid.x, acc);
     if lid.x == 0u {
-        out_buf[idx] = 1.0 / max(sqrt(sh_red[0]), 1e-12);
+        output4[idx] = vec4<f32>(1.0) / max(sqrt(sh_red4[0]), vec4<f32>(1e-12));
     }
 }
 
@@ -543,7 +565,7 @@ fn channel_apply(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // SimplifiedAIM (spatial block) pass 1: global average pool over spatial dims.
-// Dispatch: (dim, 1, 1). s0 = conv_feat [N, dim], out_buf = avg [dim].
+// Four channels per workgroup. s0 = conv_feat [N, dim], out_buf = avg [dim].
 @compute @workgroup_size(64, 1, 1)
 fn global_avg_pool(
     @builtin(workgroup_id) wid: vec3<u32>,
@@ -552,20 +574,13 @@ fn global_avg_pool(
     let c = wid.x;
     let dim = p.in_ch;
     let total = p.w * p.h;
-    var acc = 0.0;
+    var acc = vec4<f32>(0.0);
     for (var n = lid.x; n < total; n = n + 64u) {
-        acc = acc + s0[n * dim + c];
+        acc = acc + input4[n * (dim / 4u) + c];
     }
-    sh_red[lid.x] = acc;
-    workgroupBarrier();
-    for (var s = 32u; s > 0u; s = s >> 1u) {
-        if lid.x < s {
-            sh_red[lid.x] = sh_red[lid.x] + sh_red[lid.x + s];
-        }
-        workgroupBarrier();
-    }
+    reduce4(lid.x, acc);
     if lid.x == 0u {
-        out_buf[c] = sh_red[0] / f32(total);
+        output4[c] = sh_red4[0] / f32(total);
     }
 }
 
