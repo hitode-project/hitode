@@ -340,6 +340,29 @@ pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
     }
 }
 
+/// Align in destination space before clipping. Translate only the surviving
+/// pixels so no tile expansion changes the source mapping or published delta.
+fn translated_parts<'a>(
+    damage: &Region,
+    granularity: (u32, u32),
+    source: Rect,
+    destination: Rect,
+    scratch: &'a mut Vec<Rect>,
+) -> impl Iterator<Item = (Rect, Rect)> + use<'a> {
+    damage.aligned_parts_into_as(8, granularity, scratch);
+    scratch.iter().filter_map(move |r| {
+        let part = r.clipped(destination);
+        (!part.empty()).then(|| {
+            let read = Rect {
+                x: source.x + (part.x - destination.x),
+                y: source.y + (part.y - destination.y),
+                ..part
+            };
+            (read, part)
+        })
+    })
+}
+
 pub(super) fn execute(
     env: &mut Env<'_>,
     gpu: &mut Gpu,
@@ -406,16 +429,12 @@ pub(super) fn execute(
                 .as_ref()
                 .filter(|d| !env.ext.get::<State>().verify_frames && !d.is_whole())
             {
-                for part in damage.parts(8) {
-                    let part = Rect::from(part).clipped(destination);
-                    if !part.empty() {
-                        let read = Rect {
-                            x: from.x + (part.x - destination.x),
-                            y: from.y + (part.y - destination.y),
-                            ..part
-                        };
-                        gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
-                    }
+                let granularity = gpu.device().caps().swap_copy_granularity;
+                let scratch = &mut env.ext.get_mut::<State>().copy_scratch;
+                for (read, part) in
+                    translated_parts(damage, granularity, from, destination, scratch)
+                {
+                    gpu.copy(&source.image, read, &target.image, part.x, part.y)?;
                 }
             } else {
                 gpu.copy(

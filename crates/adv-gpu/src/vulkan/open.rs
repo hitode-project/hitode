@@ -1181,6 +1181,15 @@ impl Device {
             let use_indexing = plan.modern.contains(Modern::BINDLESS);
             let mut caps = Caps {
                 features: feature_bits,
+                // Render-area alignment alone is not a transfer constraint.
+                // Cover Mali tiles here and let software tests emulate them.
+                swap_copy_granularity: if adapter.props.vendor_id == ARM
+                    || options.render_area_granularity.is_some()
+                {
+                    render_area_granularity
+                } else {
+                    (1, 1)
+                },
                 ieee_f32: plan.use_ieee_f32,
                 modern: plan.modern,
                 adapter: CStr::from_ptr(adapter.props.device_name.as_ptr())

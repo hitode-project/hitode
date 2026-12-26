@@ -77,6 +77,7 @@ fn machine_with_limits(native: bool, references: u32) -> Machine<JitCpu> {
         gpu: None,
         upload_admission: 0,
         upload_scratch: Vec::new(),
+        copy_scratch: Vec::new(),
         provider,
         pending: Vec::new(),
         private_releases: Vec::new(),

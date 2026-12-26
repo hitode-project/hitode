@@ -330,7 +330,7 @@ impl Region {
         let (columns, rows) = cells(self.size);
         let (mut lo, mut hi, mut top, mut bottom) = (columns, 0, None, 0);
         for y in 0..rows {
-            for (a, b) in runs(self.row(y), columns) {
+            for (a, b) in runs(self.row(y), columns, 1) {
                 lo = lo.min(a);
                 hi = hi.max(b);
                 top.get_or_insert(y);
@@ -364,16 +364,58 @@ impl Region {
 
     /// Visits disjoint rectangles covering exactly the marked cells, clipped
     /// to the image, in [`rects`](Self::rects) order.
-    pub fn for_each_rect(&self, mut emit: impl FnMut(Rect)) {
+    pub fn for_each_rect(&self, emit: impl FnMut(Rect)) {
+        self.visit_grid((1, 1), usize::MAX, emit);
+    }
+
+    /// Visits the minimal union of tiles covering the change, clipped to the image.
+    pub fn for_each_aligned_rect(&self, granularity: (u32, u32), emit: impl FnMut(Rect)) {
+        self.visit_grid(grid_step(granularity), usize::MAX, emit);
+    }
+
+    /// Merge rows within a tile before extracting runs. Only a single row of
+    /// the original bitmap is needed, even for a highly fragmented region.
+    /// Stop as soon as the open and completed runs cannot fit the part limit.
+    fn visit_grid(
+        &self,
+        (sx, sy): (u32, u32),
+        mut remaining: usize,
+        mut emit: impl FnMut(Rect),
+    ) -> bool {
         let (columns, rows) = cells(self.size);
+        if columns == 0 || rows == 0 {
+            return true;
+        }
+        // 16 words cover an 8192-pixel row. Plain cell visits borrow the row.
+        let mut local = [0u64; 16];
+        let mut wide;
+        let scratch = if sy > 1 && self.stride > local.len() {
+            wide = vec![0; self.stride];
+            &mut wide[..]
+        } else {
+            &mut local[..]
+        };
         // Open runs as (first column, end column, first row), sorted by column.
-        let mut open = RunBuffer::default();
-        let mut next = RunBuffer::default();
-        for y in 0..rows {
+        let mut open = &mut RunBuffer::default();
+        let mut next = &mut RunBuffer::default();
+        for y in (0..rows).step_by(sy as usize) {
+            let end = (y + sy).min(rows);
+            let row = if end == y + 1 {
+                self.row(y)
+            } else {
+                let row = &mut scratch[..self.stride];
+                row.copy_from_slice(self.row(y));
+                for other in y + 1..end {
+                    for (dst, src) in row.iter_mut().zip(self.row(other)) {
+                        *dst |= *src;
+                    }
+                }
+                row
+            };
             let mut i = 0;
-            for (a, b) in runs(self.row(y), columns) {
+            let current = open.as_slice();
+            for (a, b) in runs(row, columns, sx) {
                 let mut extended = None;
-                let current = open.as_slice();
                 while i < current.len() && current[i].0 <= a {
                     let (oa, ob, top) = current[i];
                     if (oa, ob) == (a, b) {
@@ -383,9 +425,15 @@ impl Region {
                     }
                     i += 1;
                 }
+                if remaining != usize::MAX && extended.is_none() {
+                    if remaining == 0 {
+                        return false;
+                    }
+                    remaining -= 1;
+                }
                 next.push((a, b, extended.unwrap_or(y)));
             }
-            for &(a, b, top) in &open.as_slice()[i..] {
+            for &(a, b, top) in &current[i..] {
                 emit(self.pixels(a, b, top, y));
             }
             std::mem::swap(&mut open, &mut next);
@@ -394,6 +442,7 @@ impl Region {
         for &(a, b, top) in open.as_slice() {
             emit(self.pixels(a, b, top, rows));
         }
+        true
     }
 
     /// Disjoint rectangles covering exactly the marked cells, clipped to the
@@ -412,44 +461,35 @@ impl Region {
 
     /// Writes the covering rectangles in the caller's rectangle type.
     pub fn parts_into_as<R: From<Rect>>(&self, max: usize, out: &mut Vec<R>) {
-        out.clear();
-        self.for_each_rect(|r| out.push(r.into()));
-        let (columns, rows) = cells(self.size);
-        let mut k = 0;
-        let mut coarse = Region::default();
-        while out.len() > max.max(1) {
-            k += 1;
-            coarse.reset(
-                (
-                    columns.div_ceil(1 << k) * CELL,
-                    rows.div_ceil(1 << k) * CELL,
-                ),
-                false,
-            );
-            for y in 0..rows {
-                for (a, b) in runs(self.row(y), columns) {
-                    let (a, b) = (a >> k, (b - 1) >> k);
-                    coarse.add(Rect {
-                        x: a * CELL,
-                        y: (y >> k) * CELL,
-                        w: (b - a + 1) * CELL,
-                        h: CELL,
-                    });
-                }
-            }
+        self.aligned_parts_into_as(max, (1, 1), out);
+    }
+
+    /// Disjoint physical work for a logical change. Round out to whole tiles
+    /// before merging runs so two copies never write parts of the same tile.
+    /// Only the right and bottom image edges can cut a tile short.
+    pub fn aligned_parts(&self, max: usize, granularity: (u32, u32)) -> Vec<Rect> {
+        let mut out = Vec::new();
+        self.aligned_parts_into_as(max, granularity, &mut out);
+        out
+    }
+
+    /// As [`Self::aligned_parts`], reusing the caller's rectangle storage.
+    pub fn aligned_parts_into_as<R: From<Rect>>(
+        &self,
+        max: usize,
+        granularity: (u32, u32),
+        out: &mut Vec<R>,
+    ) {
+        let max = max.max(1);
+        let (mut sx, mut sy) = grid_step(granularity);
+        loop {
             out.clear();
-            coarse.for_each_rect(|r| {
-                let (x, y) = (r.x << k, r.y << k);
-                out.push(
-                    Rect {
-                        x,
-                        y,
-                        w: ((r.x + r.w) << k).min(self.size.0) - x,
-                        h: ((r.y + r.h) << k).min(self.size.1) - y,
-                    }
-                    .into(),
-                );
-            });
+            if self.visit_grid((sx, sy), max, |r| out.push(r.into())) {
+                return;
+            }
+            // Keep the native tile grid even under a tight rectangle limit.
+            sx = sx.saturating_mul(2);
+            sy = sy.saturating_mul(2);
         }
     }
 
@@ -457,9 +497,7 @@ impl Region {
     /// cell: the [`rects`](Self::rects) of the finest grid of `CELL << k`
     /// squares that needs no more of them.
     pub fn parts(&self, max: usize) -> Vec<Rect> {
-        let mut out = Vec::new();
-        self.parts_into(max, &mut out);
-        out
+        self.aligned_parts(max, (1, 1))
     }
 
     /// Cell range of `rect` clipped to the image, if any.
@@ -572,29 +610,51 @@ fn mask(lo: usize, hi: usize) -> u64 {
     ones << lo
 }
 
-/// Runs of marked cells in one row as (first, end) columns.
-fn runs(row: &[u64], columns: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
-    let columns = columns as usize;
-    let find = move |from: usize, set: bool| {
-        let mut x = from;
-        while x < columns {
-            let word = if set { row[x / 64] } else { !row[x / 64] } >> (x % 64);
-            if word != 0 {
-                return (x + word.trailing_zeros() as usize).min(columns);
-            }
-            x = (x / 64 + 1) * 64;
+fn grid_step(granularity: (u32, u32)) -> (u32, u32) {
+    (
+        lcm(CELL, granularity.0) / CELL,
+        lcm(CELL, granularity.1) / CELL,
+    )
+}
+
+/// Runs of marked cells in one row as (first, end) columns. Each group of
+/// `step` cells is one tile. Adjacent occupied tiles form one run.
+fn runs(row: &[u64], columns: u32, step: u32) -> impl Iterator<Item = (u32, u32)> + '_ {
+    // Consume each word once, joining runs across word boundaries before
+    // rounding to tiles. Padding in the final word is always zero.
+    let mut words = row.iter().copied();
+    let mut bits = words.next().unwrap_or(0);
+    let mut base = 0;
+    let mut cells = std::iter::from_fn(move || {
+        while bits == 0 {
+            bits = words.next()?;
+            base += 64;
         }
-        columns
-    };
-    let mut x = 0;
+        let first = bits.trailing_zeros();
+        let start = base + first;
+        let mut end = first + (bits >> first).trailing_ones();
+        while end == 64 {
+            base += 64;
+            bits = words.next().unwrap_or(0);
+            end = bits.trailing_ones();
+        }
+        bits &= u64::MAX << end;
+        (start < columns).then_some((start, (base + end).min(columns)))
+    })
+    .peekable();
     std::iter::from_fn(move || {
-        let a = find(x, true);
-        if a >= columns {
-            return None;
+        let (a, b) = cells.next()?;
+        if step == 1 {
+            return Some((a, b));
         }
-        let b = find(a, false);
-        x = b;
-        Some((a as u32, b as u32))
+        let start = a / step * step;
+        let mut end = b.div_ceil(step) * step;
+        while let Some((_, right)) = cells.next_if(|&(left, _)| left < end.saturating_add(step)) {
+            if right > end {
+                end = right.div_ceil(step) * step;
+            }
+        }
+        Some((start, end.min(columns)))
     })
 }
 
@@ -722,6 +782,68 @@ mod tests {
         assert_eq!(a.rects(), [rect(40, 40, 60, 10)]);
         a.union(&Region::empty((101, 50)));
         assert!(a.is_whole());
+    }
+
+    // spec: GFX-REC-5
+    #[test]
+    fn aligned_parts_union_before_copying_and_keep_partial_edges() {
+        let size = (131, 75);
+        let mut damage = Region::empty(size);
+        assert!(damage.aligned_parts(8, (32, 32)).is_empty());
+        for r in [rect(8, 8, 1, 1), rect(24, 16, 24, 1), rect(130, 74, 1, 1)] {
+            damage.add(r);
+        }
+        let original = damage.clone();
+        assert_eq!(damage.aligned_parts(8, (1, 1)), damage.rects());
+        assert_eq!(
+            damage.aligned_parts(8, (32, 32)),
+            [rect(0, 0, 64, 32), rect(128, 64, 3, 11)]
+        );
+        assert_eq!(damage.aligned_parts(0, (32, 32)), [rect(0, 0, 131, 75)]);
+        assert_eq!(damage, original);
+    }
+
+    // spec: GFX-REC-5
+    #[test]
+    fn aligned_row_visits_match_independent_tile_unions() {
+        for size in [(0, 0), (509, 97), (1280, 720), (8193, 77)] {
+            let mut damage = Region::empty(size);
+            for x in (0..size.0).step_by(53) {
+                damage.add(rect(x, (x / 53 * 17) % size.1, 9, 7));
+            }
+            for tile in [(1, 1), (32, 32), (48, 16), (16, 64)] {
+                let mut expected = Region::empty(size);
+                damage.for_each_rect(|r| expected.add(align_rect(r, tile, size)));
+                let mut actual = Vec::new();
+                damage.for_each_aligned_rect(tile, |r| actual.push(r));
+                assert_eq!(actual, expected.rects(), "{size:?} {tile:?}");
+            }
+        }
+    }
+
+    // spec: GFX-REC-5
+    #[test]
+    fn aligned_parts_keep_both_axes_aligned_under_a_rectangle_limit() {
+        let size = (643, 153);
+        let mut damage = Region::empty(size);
+        for i in 0..30 {
+            damage.add(rect(i * 21, i * 47 % size.1, 5, 2));
+        }
+        for granularity in [(16, 16), (32, 32), (64, 64), (12, 16)] {
+            for max in [1, 3, 8, usize::MAX] {
+                let parts = damage.aligned_parts(max, granularity);
+                assert!(parts.len() <= max);
+                let mut covered = Region::empty(size);
+                for r in parts {
+                    assert_eq!(align_rect(r, granularity, size), r);
+                    assert!(!covered.intersects(r));
+                    covered.add(r);
+                }
+                for r in damage.rects() {
+                    assert!(covered.covers_rect(r));
+                }
+            }
+        }
     }
 
     #[test]

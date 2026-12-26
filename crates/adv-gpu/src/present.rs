@@ -362,6 +362,11 @@ pub struct PresentImage {
 }
 
 impl PresentImage {
+    /// Tile coverage needed for a direct swap's buffer damage hint.
+    pub fn damage_granularity(&self) -> (u32, u32) {
+        self.pool.device.caps().swap_copy_granularity
+    }
+
     pub fn pool(&self) -> &PresentPool {
         &self.pool
     }

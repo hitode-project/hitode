@@ -574,6 +574,51 @@ fn upscaled_output_sizes_and_final_rotation() {
     }
 }
 
+// spec: HOST-VIEW-9
+#[test]
+fn output_keeps_tile_alignment_when_fragmented_damage_exceeds_the_limit() {
+    let canvas = (960, 512);
+    let mut damage = Region::empty(canvas);
+    for y in 0..16 {
+        for x in 1..=16 {
+            if (x + y) % 2 == 0 {
+                damage.add(rect(x * 48, y * 32, 1, 1).into());
+            }
+        }
+    }
+    let f = FrameInfo {
+        base: BaseKind::Gpu { presentable: false },
+        canvas,
+        damage,
+        ..frame()
+    };
+    let p = run(
+        &f,
+        &Settings {
+            view: canvas,
+            ..settings()
+        },
+        &CompositorCaps {
+            tile: (24, 32),
+            ..caps()
+        },
+        &warm(2, canvas, Some(1)),
+    );
+    let tiles = stage_tiles(&p.stages[0])[0];
+    assert_eq!(tiles.size, (48, 32));
+    assert!(tiles.rects.len() <= 64);
+    let mut covered = Region::empty(canvas);
+    for &r in &tiles.rects {
+        assert_eq!(
+            adv_gpu::region::align_rect(r.into(), tiles.size, canvas),
+            r.into()
+        );
+        assert!(!covered.intersects(r.into()));
+        covered.add(r.into());
+    }
+    f.damage.for_each_rect(|r| assert!(covered.covers_rect(r)));
+}
+
 // spec: HOST-VIEW-10
 #[test]
 fn damage_dilation_mapping_alignment_and_merging() {

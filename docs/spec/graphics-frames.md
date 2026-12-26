@@ -94,6 +94,8 @@ Immutable snapshot presentation MUST preserve known color damage, just as rotati
 Changes to presentation rectangles MUST preserve rendering history while preventing unchanged-frame elision.
 COPY MUST preserve front-buffer pixels outside its destination. It MUST reuse overlap with the same source mapping where the retained front and the backbuffer delta are known. New coverage and a changed mapping require copying the affected destination pixels. A new front or a changed publication source requires full published damage.
 
+Swap repairs from a complete previous image MUST cover the missing cells with disjoint rectangles on the swap copy grid. Mali uses the execution scissor grid for these transfers. Other adapters keep the original cell coverage. Image edges clip the outer tiles. An equal-size D3D9 COPY MAY expand work on that grid within its mapped destination. A partial swap copy that cuts a tile MUST preserve pixels outside the destination and execution clip. Physical alignment MUST NOT widen the published change or the swap's damage history.
+
 D3D11 MUST enqueue presentation without waiting for GPU completion. Outside verification, it MUST copy only recorded output damage when the previous publication remains current. A Present without output writes MUST preserve pacing and completion counts without a copy or publication when that publication remains current.
 The Wine session publishes DXGI frames through its shared surface store and frame accounting. A present blocked by GPU queue admission resumes on a host wake.
 

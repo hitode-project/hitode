@@ -13,6 +13,9 @@ pub struct Caps {
     /// behavior either way. For reports and the flight recorder only.
     pub modern: Modern,
     pub limits: Limits,
+    /// Tile size for conservative swap-buffer transfers. Unit dimensions
+    /// keep native partial copies on devices that need no workaround.
+    pub swap_copy_granularity: (u32, u32),
     /// Adapter name and driver version, for reports and the flight recorder.
     pub adapter: String,
     pub driver: String,
@@ -195,6 +198,7 @@ impl Caps {
             features,
             ieee_f32: false,
             modern: Modern::empty(),
+            swap_copy_granularity: (1, 1),
             limits,
             adapter: String::new(),
             driver: String::new(),
