@@ -58,10 +58,16 @@
   const failed = $derived(states.filter((o) => o.state === "failed").length);
   const bytes = $derived(gameStorage.summary?.coverBytes ?? 0);
   let disposed = false;
+  let fillController: AbortController | null = null;
+  function stop() {
+    stopping = true;
+    fillController?.abort();
+  }
   onMount(() => {
     void storage();
     return () => {
       disposed = true;
+      fillController?.abort();
     };
   });
   async function storage(remove = false) {
@@ -81,19 +87,24 @@
   async function fill() {
     if (running) return;
     running = true;
+    stopping = false;
+    total = 0;
     filled = null;
     error = "";
+    fillController = new AbortController();
     try {
-      filled = await fillFromNextmoe();
+      filled = await fillFromNextmoe(fillController.signal);
     } catch (e) {
       error = explainMetadata(e);
     } finally {
+      fillController = null;
       running = false;
     }
   }
   async function batch() {
     if (running) return;
     const queue = [...targets];
+    filled = null;
     outcomes = {};
     error = "";
     total = queue.length;
@@ -175,7 +186,7 @@
         disabled={running}
       /></label
     >
-    {#if running}<button class="primary" disabled={stopping} onclick={() => (stopping = true)}
+    {#if running}<button class="primary" disabled={stopping} onclick={stop}
         >{stopping ? t("正在停止…") : t("停止")}</button
       >
     {:else}<button class="primary" disabled={!targets.length || cleaning} onclick={batch}
@@ -191,7 +202,7 @@
   {#if unfilled || filled !== null}
     <div class="fill">
       <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介与横图 · {0}", unfilled)}</button>
-      <small role="status">{filled === null ? "" : t("已补充 {0} 部作品的资料", filled)}</small>
+      <small role="status">{filled === null ? "" : (stopping ? t("已停止") + " · " : "") + t("已补充 {0} 部作品的资料", filled)}</small>
     </div>
   {/if}
   {#if total}

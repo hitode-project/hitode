@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { call, inTauri } from "./bridge";
 import { searchNovels } from "./cover-art";
 import { previewEnrich, previewWorks } from "./fake-import";
@@ -196,14 +197,25 @@ export function enrichAllowed(id: string): void {
 }
 
 /** Asks NextMoe about every game linked to VNDB that lacks a NextMoe entry or banner. */
-export async function fillFromNextmoe(): Promise<number> {
+export async function fillFromNextmoe(signal?: AbortSignal): Promise<number> {
+  if (signal?.aborted) return 0;
   if (inTauri) {
-    const changed = await call<LibraryGame[]>("metadata_fill", { quality: prefs.coverQuality }, []);
-    if (changed.length) await library.refresh();
-    return changed.length;
+    const operation = signal ? crypto.randomUUID() : null;
+    const cancel = () => { void emit("metadata_fill_cancel", operation).catch(console.error); };
+    signal?.addEventListener("abort", cancel, { once: true });
+    try {
+      const changed = await call<LibraryGame[]>("metadata_fill", { quality: prefs.coverQuality, operation }, []);
+      if (changed.length) await library.refresh();
+      return changed.length;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
   }
   const games = library.games.filter(lacksNextmoe);
-  for (const game of games) await enrich(game.id, ["nextmoe"]);
+  for (const game of games) {
+    if (signal?.aborted) break;
+    await enrich(game.id, ["nextmoe"]);
+  }
   return games.filter((game) => !lacksNextmoe(game)).length;
 }
 

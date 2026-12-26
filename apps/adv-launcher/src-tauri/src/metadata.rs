@@ -1607,11 +1607,29 @@ pub async fn metadata_enrich(
 pub async fn metadata_fill(
     app: tauri::AppHandle,
     quality: Option<CoverQuality>,
+    operation: Option<String>,
 ) -> Result<Vec<LibraryGame>, String> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tauri::Listener;
+
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let quality = quality.unwrap_or_default();
-    blocking(move || {
-        let state = app.state::<Mutex<Library>>();
+    // A settings run can overlap a background fill started by the first-run guide.
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let listener = operation.map(|id| {
+        let flag = cancelled.clone();
+        app.listen("metadata_fill_cancel", move |event| {
+            if serde_json::from_str::<String>(event.payload()).is_ok_and(|value| value == id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+    });
+    let host = app.clone();
+    let result = blocking(move || {
+        let state = host.state::<Mutex<Library>>();
         let wanted: Vec<(String, String, bool)> = state
             .lock()
             .unwrap()
@@ -1633,16 +1651,25 @@ pub async fn metadata_fill(
             .collect();
         let mut changed = Vec::new();
         for batch in wanted.chunks(BATCH) {
+            if cancelled.load(Ordering::Relaxed) {
+                break;
+            }
             let ids: Vec<_> = batch.iter().map(|(_, vn, _)| vn.clone()).collect();
             let mut found = nextmoe::find_all(&ids)?;
-            for (_, vn, needs_banner) in batch {
-                if *needs_banner && let Some(work) = found.get_mut(vn) {
+            for (id, vn, needs_banner) in batch {
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Some(work) = found.get_mut(vn) else {
+                    continue;
+                };
+                if *needs_banner {
                     store_banner(work, &dir, quality);
                 }
-            }
-            let mut library = state.lock().unwrap();
-            for (id, vn, _) in batch {
-                let Some(work) = found.get(vn) else { continue };
+                if cancelled.load(Ordering::Relaxed) {
+                    break;
+                }
+                let mut library = state.lock().unwrap();
                 let key = Key(format!("vndb:{vn}"));
                 // The game may be gone or linked elsewhere by now.
                 if let Ok(game) = library.add_works(id, &key, None, vec![work.clone()]) {
@@ -1652,7 +1679,11 @@ pub async fn metadata_fill(
         }
         Ok(changed)
     })
-    .await
+    .await;
+    if let Some(listener) = listener {
+        app.unlisten(listener);
+    }
+    result
 }
 
 #[derive(Serialize)]
