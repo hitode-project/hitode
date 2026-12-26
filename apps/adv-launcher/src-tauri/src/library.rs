@@ -1,4 +1,7 @@
 //! Shared launcher game library and executable discovery.
+#[cfg(any(not(windows), test))]
+pub(crate) mod play_history;
+
 use crate::metadata::Work;
 use chrono::{Duration, Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -145,7 +148,7 @@ impl PlayRecord {
 pub struct Library {
     version: u32,
     #[serde(default = "tracking_default")]
-    track_play_time: bool,
+    pub(crate) track_play_time: bool,
     pub(crate) games: Vec<LibraryGame>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) records: Vec<PlayRecord>,
@@ -1358,15 +1361,25 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
         use tauri_plugin_storage::StorageExt;
         _app.storage().restore_folders().await?;
     }
-    let mut library = state.lock().unwrap();
-    if library.prune(now()) {
-        library.save().map_err(|e| e.to_string())?;
-    }
-    let mut games: Vec<_> = library.games.iter().cloned().map(present_game).collect();
-    for game in &mut games {
-        game.offline = offline(&game.folder);
-    }
-    Ok(games)
+    let mut games: Vec<_> = {
+        let mut library = state.lock().unwrap();
+        if library.prune(now()) {
+            library.save().map_err(|e| e.to_string())?;
+        }
+        library.games.iter().cloned().map(present_game).collect()
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(windows))]
+        if let Ok(dir) = _app.path().app_data_dir() {
+            crate::save_sync::history::present(&dir, &mut games);
+        }
+        for game in &mut games {
+            game.offline = offline(&game.folder);
+        }
+        games
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 // Discovery reads whole executables to detect their code page. Synchronous
 // commands run on the main thread, which also runs the game, so these run on

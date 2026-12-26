@@ -64,7 +64,7 @@
             {/if}
             <p>{new Date(entry.ended).toLocaleString()} · {failureLabel(entry.report)}</p>
           </summary>
-          <FailureReport {entry} {game} {history} inHistory />
+          <FailureReport {entry} {game} {history} />
         </details>
         <button class="trash" aria-label={t("删除「{0}」的本地崩溃报告", title)} title={t("删除本地崩溃报告")} onclick={() => remove(entry)}>
           <Icon name="trash" size={18} />
@@ -98,12 +98,12 @@
   p { margin: 6px 0 0; color: var(--fg2); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }
   .crash { position: relative; margin-top: 12px; border-top: 1px solid var(--line); }
   .trash {
-    all: unset; position: absolute; top: 2px; right: -8px; width: 44px; height: 44px;
+    all: unset; position: absolute; top: 2px; right: 0; width: 44px; height: 44px;
     display: grid; place-items: center; cursor: pointer; color: var(--fg2); border-radius: 50%;
   }
   .trash:hover { background: var(--hover); }
   .trash:focus-visible { outline: 2px solid var(--accent); }
-  summary { cursor: pointer; padding: 12px 40px 12px 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 500; }
+  summary { cursor: pointer; padding: 12px 44px 12px 0; overflow-wrap: anywhere; font-size: 15px; font-weight: 500; }
   summary p { margin-top: 3px; font-size: 12px; font-weight: 400; }
   .badge { display: inline-block; margin-left: 6px; padding: 3px 9px; border-radius: 12px; font-size: 12px; color: var(--accent); background: var(--field); }
   .badge.pending { color: var(--fg2); }

@@ -110,9 +110,22 @@ function normal(x: number): number {
   return x < 0 ? (1 - erf) / 2 : (1 + erf) / 2;
 }
 
-/** How much of a blurred bar from `from` to `to` reaches each of `count` pixels. */
-function bar(count: number, from: number, to: number, sigma: number): Float64Array {
-  return Float64Array.from({ length: count }, (_, i) => normal((to - i - .5) / sigma) - normal((from - i - .5) / sigma));
+/** Adjacent regions have one shared edge. Evaluate its blur once per pixel. */
+function bars(count: number, start: number, span: number, side: number, sigma: number): Float64Array[] {
+  const result: Float64Array[] = [];
+  const left = new Float64Array(count);
+  for (let i = 0; i < count; i++) left[i] = normal((start - i - .5) / sigma);
+  for (let j = 1; j <= side; j++) {
+    const to = start + j * span / side;
+    const band = new Float64Array(count);
+    for (let i = 0; i < count; i++) {
+      const right = normal((to - i - .5) / sigma);
+      band[i] = right - left[i]!;
+      left[i] = right;
+    }
+    result.push(band);
+  }
+  return result;
 }
 
 export interface RayArea {
@@ -127,43 +140,55 @@ export interface RayArea {
 export interface Ray { color: Lab; strength: number }
 
 /** A rectangle of as many regions across as down, blurred and mixed in OKLab, as straight RGBA. */
-export function rayPixels(rays: readonly Ray[], { width, height, x, y, w, h, falloff, gain = 1 }: RayArea): Uint8ClampedArray {
-  const side = Math.round(Math.sqrt(rays.length)), each = Array.from({ length: side }, (_, i) => i);
-  // Color times cover, and the cover alone, summed over the blurs.
-  const sum = new Float64Array(width * height * 5);
+export function rayPixels(
+  rays: readonly Ray[],
+  { width, height, x, y, w, h, falloff, gain = 1 }: RayArea,
+  out: Uint8ClampedArray = new Uint8ClampedArray(width * height * 4),
+): Uint8ClampedArray {
+  const side = Math.round(Math.sqrt(rays.length));
+  // Keep the horizontally blurred rows and their vertical weights. Accumulate
+  // one scanline at a time in the original order, still at double precision.
+  const layers: { line: Float64Array; weights: Float64Array }[] = [];
   for (const { sigma, share } of falloff) {
-    const across = each.map((i) => bar(width, x + i * w / side, x + (i + 1) * w / side, sigma));
-    const down = each.map((j) => bar(height, y + j * h / side, y + (j + 1) * h / side, sigma));
-    for (const j of each) {
-      // Each row of regions is spread sideways once, then down the picture.
+    const across = bars(width, x, w, side, sigma);
+    const down = bars(height, y, h, side, sigma);
+    for (let j = 0; j < side; j++) {
       const line = new Float64Array(width * 5);
-      for (const i of each) {
-        const { color, strength } = rays[j * side + i]!, bars = across[i]!, chroma = Math.hypot(color[1], color[2]);
+      for (let i = 0; i < side; i++) {
+        const { color, strength } = rays[j * side + i]!, band = across[i]!, chroma = Math.hypot(color[1], color[2]);
         for (let col = 0; col < width; col++) {
-          const part = bars[col]! * share * strength;
+          const part = band[col]! * share * strength;
           for (let c = 0; c < 3; c++) line[col * 5 + c]! += part * color[c]!;
           line[col * 5 + 3]! += part;
           line[col * 5 + 4]! += part * chroma;
         }
       }
-      for (let row = 0; row < height; row++) {
-        const part = down[j]![row]!;
-        if (part < 1e-6) continue;
-        for (let k = 0, at = row * width * 5; k < line.length; k++, at++) sum[at]! += line[k]! * part;
-      }
+      layers.push({ line, weights: down[j]! });
     }
   }
-  const out = new Uint8ClampedArray(width * height * 4);
-  for (let i = 0, k = 0; i < sum.length; i += 5, k += 4) {
-    const a = sum[i + 3]!;
-    if (a < 1e-4) continue;
-    // Colors far apart would meet in gray; keep chroma compensation gentle so cancelled residuals never invent false hues.
-    const left = Math.hypot(sum[i + 1]!, sum[i + 2]!), lift = left > 1e-4 ? Math.min(1.28, Math.max(1, .82 * sum[i + 4]! / left)) / a : 1 / a;
-    const [r, g, u] = toLinear([sum[i]! / a, sum[i + 1]! * lift, sum[i + 2]! * lift]);
-    out[k] = encode(r);
-    out[k + 1] = encode(g);
-    out[k + 2] = encode(u);
-    out[k + 3] = 255 * (1 - (1 - Math.min(1, a)) ** gain);
+  const sum = new Float64Array(width * 5);
+  for (let row = 0, k = 0; row < height; row++) {
+    sum.fill(0);
+    for (const { line, weights } of layers) {
+      const part = weights[row]!;
+      if (part < 1e-6) continue;
+      for (let i = 0; i < line.length; i++) sum[i]! += line[i]! * part;
+    }
+    for (let i = 0; i < sum.length; i += 5, k += 4) {
+      const a = sum[i + 3]!;
+      if (a < 1e-4) {
+        out[k] = out[k + 1] = out[k + 2] = out[k + 3] = 0;
+        continue;
+      }
+      // Colors far apart would meet in gray; avoid inventing hues through cancellation.
+      const left = Math.hypot(sum[i + 1]!, sum[i + 2]!);
+      const lift = left > 1e-4 ? Math.min(1.28, Math.max(1, .82 * sum[i + 4]! / left)) / a : 1 / a;
+      const [r, g, u] = toLinear([sum[i]! / a, sum[i + 1]! * lift, sum[i + 2]! * lift]);
+      out[k] = encode(r);
+      out[k + 1] = encode(g);
+      out[k + 2] = encode(u);
+      out[k + 3] = 255 * (1 - (1 - Math.min(1, a)) ** gain);
+    }
   }
   return out;
 }

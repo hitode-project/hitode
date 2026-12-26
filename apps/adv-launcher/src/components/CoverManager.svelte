@@ -7,6 +7,7 @@
   import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { batchTargets, coverQuery } from "../lib/cover-crop";
+  import { effectiveCoverFilter } from "../lib/cover-upscale-policy";
   import { refreshCover, searchNovels, type Candidates } from "../lib/cover-art";
   import { workKey } from "../lib/metadata";
   import { fillFromNextmoe, explainMetadata, lacksNextmoe } from "../lib/metadata-link.svelte";
@@ -20,6 +21,7 @@
 
   const qualities = [["high", "高"], ["medium", "中"], ["low", "低"]] as const;
   const thresholds = [["720p", "720p"], ["1080p", "1080p"], ["1440p", "1440p"], ["all", "全部"]] as const;
+  const thresholdDisabled = $derived(effectiveCoverFilter(prefs.coverFilter, prefs.filter) === "off");
   let query = $state(""),
     replace = $state(false),
     includeNames = $state(false),
@@ -58,10 +60,16 @@
   const failed = $derived(states.filter((o) => o.state === "failed").length);
   const bytes = $derived(gameStorage.summary?.coverBytes ?? 0);
   let disposed = false;
+  let fillController: AbortController | null = null;
+  function stop() {
+    stopping = true;
+    fillController?.abort();
+  }
   onMount(() => {
     void storage();
     return () => {
       disposed = true;
+      fillController?.abort();
     };
   });
   async function storage(remove = false) {
@@ -81,19 +89,24 @@
   async function fill() {
     if (running) return;
     running = true;
+    stopping = false;
+    total = 0;
     filled = null;
     error = "";
+    fillController = new AbortController();
     try {
-      filled = await fillFromNextmoe();
+      filled = await fillFromNextmoe(fillController.signal);
     } catch (e) {
       error = explainMetadata(e);
     } finally {
+      fillController = null;
       running = false;
     }
   }
   async function batch() {
     if (running) return;
     const queue = [...targets];
+    filled = null;
     outcomes = {};
     error = "";
     total = queue.length;
@@ -157,12 +170,12 @@
       onpick={(value) => setPref("coverFilter", value)}
     />
   </div>
-  <div class="quality">
+  <div class="quality" class:disabled={thresholdDisabled}>
     <strong>{t("自动超分阈值")}</strong>
     <div class="seg" role="group" aria-label={t("自动超分阈值")} {@attach segGlide}>
       {#each thresholds as [value, label]}
         <button class:on={prefs.coverUpscaleThreshold === value} aria-pressed={prefs.coverUpscaleThreshold === value}
-          onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
+          disabled={thresholdDisabled} onclick={() => setPref("coverUpscaleThreshold", value)}>{value === "all" ? t(label) : label}</button>
       {/each}
     </div>
   </div>
@@ -175,7 +188,7 @@
         disabled={running}
       /></label
     >
-    {#if running}<button class="primary" disabled={stopping} onclick={() => (stopping = true)}
+    {#if running}<button class="primary" disabled={stopping} onclick={stop}
         >{stopping ? t("正在停止…") : t("停止")}</button
       >
     {:else}<button class="primary" disabled={!targets.length || cleaning} onclick={batch}
@@ -191,7 +204,7 @@
   {#if unfilled || filled !== null}
     <div class="fill">
       <button class="quiet" disabled={running || !unfilled} onclick={fill}>{t("从 NextMoe 获取简介与横图 · {0}", unfilled)}</button>
-      <small role="status">{filled === null ? "" : t("已补充 {0} 部作品的资料", filled)}</small>
+      <small role="status">{filled === null ? "" : (stopping ? t("已停止") + " · " : "") + t("已补充 {0} 部作品的资料", filled)}</small>
     </div>
   {/if}
   {#if total}
@@ -286,8 +299,18 @@
     flex-wrap: wrap;
     margin-top: 16px;
   }
+  .quality.disabled {
+    color: var(--fg3);
+    --accent: var(--fg2);
+    --accent-fill: var(--fg3);
+    --seg-track: var(--line);
+    --seg-thumb: var(--panel);
+  }
   .quality > div {
     display: flex;
+    flex-wrap: wrap;
+    box-sizing: border-box;
+    max-width: 100%;
     padding: 3px;
     border-radius: 22px;
     background: var(--field);
@@ -347,7 +370,7 @@
     font-size: 13px;
   }
   .fill { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-top: 10px; }
-  .fill .quiet { margin-left: -12px; }
+  .fill .quiet { margin-left: -12px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
   .fill small { margin: 0; }
   .filters label {
     gap: 6px;
@@ -439,6 +462,10 @@
     white-space: normal;
     overflow-wrap: anywhere;
     color: var(--danger);
+  }
+  @container (max-width:240px) {
+    .item { flex-wrap: wrap; justify-content: flex-end; }
+    .edit { flex-basis: 100%; }
   }
   @container (max-width:420px) {
     .bar {

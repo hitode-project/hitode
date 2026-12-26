@@ -41,6 +41,14 @@
   --overview-width: 1152px;
   --text-body: 13px;
   --text-lead: 14px;
+  --text-caption: 12px;
+  --text-heading: 16px;
+  --form-gap: 12px;
+  --inline-gap: 8px;
+  --label-gap: 6px;
+  --control-height: 32px;
+  --control-padding: 10px;
+  --input-size: var(--text-lead);
   --z-header: 10;
   --z-scrim: 12;
   --z-modal: 13;
@@ -100,6 +108,11 @@
   --glass-blur: blur(12px) saturate(1.12);
   --toast-blur: blur(20px);
   --glass-shadow: 0 0 0 1px var(--line), 0 6px 18px rgba(0, 0, 0, 0.08);
+}
+
+:root[data-touch] {
+  --control-height: 40px;
+  --input-size: 16px;
 }
 
 :root[data-theme="dark"] {

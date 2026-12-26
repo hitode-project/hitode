@@ -25,6 +25,9 @@
 <style>
   .mini {
     isolation: isolate;
+    box-sizing: border-box;
+    max-width: 100%;
+    flex-wrap: wrap;
     flex: 0 0 auto;
     display: inline-flex;
     padding: 2px;

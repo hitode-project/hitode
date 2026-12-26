@@ -21,7 +21,7 @@
   import { motionMs } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
 
-  let { game, onclose, initial, onapplied }: { game: Game; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
+  let { game, onclose, initial, initialSource, onapplied }: { game: Game; initialSource?: Source; onclose: () => void; initial?: Candidates | undefined; onapplied?: () => void } = $props();
   const candidates = untrack(() => initial);
   let editing = $state(false);
   // Undefined keeps an existing override. Explicitly choosing the default clears it.
@@ -34,9 +34,9 @@
   let note = $state("");
   let query = $state(untrack(() => game.vndb?.title || game.title));
   let title = $state(untrack(() => game.title));
-  let selected = $state.raw<Candidate | null>(untrack(() => (game.vndb ? fromNovel(game.vndb) : null)));
+  let selected = $state.raw<Candidate | null>(untrack(() => (game.vndb && (!initialSource || initialSource === "vndb") ? fromNovel(game.vndb) : null)));
   const lookup = new WorkSearch(
-    untrack(() => (candidates ? "vndb" : workKey(game)?.source ?? "vndb")),
+    untrack(() => (candidates ? "vndb" : initialSource ?? workKey(game)?.source ?? "vndb")),
     candidates ? { results: candidates.results.map(fromNovel), more: candidates.more } : undefined,
     untrack(() => query),
   );

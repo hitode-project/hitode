@@ -83,7 +83,7 @@ fn main() {
                 .collect(),
         ),
     ] {
-        let compiled = if name == "fdat_matrix" {
+        let compiled = if matches!(name, "fdat_matrix" | "fdat") {
             adv_gpu::shader::precompile_with(
                 &wgsl,
                 &bindings,

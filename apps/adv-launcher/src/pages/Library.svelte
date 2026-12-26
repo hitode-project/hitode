@@ -3,6 +3,7 @@
 </script>
 
 <script lang="ts">
+  import { libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { libraryOnly } from "../lib/bridge";
   import { flushSync, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
@@ -52,8 +53,11 @@
     { value: "year", label: t("发行年份") },
   ];
 
-  let query = $state("");
+  const visit = nav.visit;
+  let query = $state(visit.libraryQuery ?? "");
+  $effect(() => { visit.libraryQuery = query; });
   let searchInput = $state<HTMLInputElement | null>(null);
+  let searchWidth = $state(0);
   /** The "更多操作" menu or a dialog it opens. */
   let popup = $state<"none" | "menu" | "vndb" | "cover" | "rename">("none");
   let moreButton = $state<HTMLButtonElement | null>(null);
@@ -61,15 +65,13 @@
   const contextGame = $derived(contextMenu ? library.get(contextMenu.gameId) : undefined);
   let manageId = $state<string | null>(null);
   const managed = $derived(manageId ? library.get(manageId) : undefined);
-  let undoToast = $state<{ id: string; title: string; key: number } | null>(null);
+  const undoToast = $derived(view.removal);
   let undoHover = $state(false);
-  let undoing = $state(false);
-  let toastSeq = 0;
+  let removeError = $state("");
 
   $effect(() => {
-    if (!undoToast || undoHover) return;
-    void undoToast.key;
-    const timer = setTimeout(() => (undoToast = null), 6000);
+    if (!undoToast || undoHover || undoToast.busy) return;
+    const timer = setTimeout(() => (view.removal = null), 6000);
     return () => clearTimeout(timer);
   });
 
@@ -208,20 +210,12 @@
     await gameStorage.removeGame(game.id, copy);
     if (view.selectedId === game.id) view.clearSelection();
     popup = "none";
-    undoToast = copy ? null : { id: game.id, title: game.title, key: ++toastSeq };
+    view.removed(game, !!copy);
   }
 
   async function undoRemoval() {
-    if (!undoToast || undoing) return;
-    const restoredId = undoToast.id;
-    undoing = true;
-    try {
-      await library.undoRemove();
-      view.selectedId = restoredId;
-      undoToast = null;
-    } finally {
-      undoing = false;
-    }
+    const restoredId = await view.undoRemoval();
+    if (restoredId) view.selectedId = restoredId;
   }
 
   function offlineLabel(game: Game): string {
@@ -255,6 +249,7 @@
 
   $effect(() => {
     void current?.id;
+    removeError = "";
     if (detailBody) detailBody.scrollTop = 0;
   });
 
@@ -266,6 +261,10 @@
       scroller.scrollTop = rememberedScroll;
     }
     showLastGame(size.scroller);
+    if (query && !spatialNav.active) {
+      const target = detailBody?.querySelector<HTMLElement>(".game-actions .settings") ?? searchInput;
+      target?.focus({ preventScroll: true });
+    }
   });
 
   /** A press outside the menu and its button closes the menu. */
@@ -297,7 +296,7 @@
   }
 
   function onkeydown(event: KeyboardEvent) {
-    if (event.isComposing) return;
+    if (event.isComposing || event.defaultPrevented || libraryShortcutsBlocked()) return;
     if (event.key === "Escape") {
       if (contextMenu) {
         event.preventDefault();
@@ -398,7 +397,8 @@
         <label class="field search">
           <Icon name="search" size={15} stroke={1.5} />
           <span class="sr">{t("搜索")}</span>
-          <input bind:this={searchInput} type="search" placeholder={t("搜索标题或品牌")} bind:value={query} />
+          <input bind:this={searchInput} type="search" bind:clientWidth={searchWidth}
+            placeholder={t(searchWidth < 132 ? "搜索" : "搜索标题或品牌")} bind:value={query} />
           {#if query}
             <button type="button" class="clear-search" aria-label={t("清除")} onclick={() => { query = ""; searchInput?.focus(); }}>
               <Icon name="close" size={13} stroke={1.7} />
@@ -480,7 +480,8 @@
                 </div>
               </GameActions>
               {#if game.offline === "missing" && !permissionBlocked(game)}
-                <button class="quiet remove" onclick={() => void remove(game)}>{t("从游戏库移除")}</button>
+                <button class="quiet remove" onclick={() => remove(game).catch((error) => { removeError = String(error); })}>{t("从游戏库移除")}</button>
+                {#if removeError}<p role="alert">{removeError}</p>{/if}
               {/if}
 
               <div class="rule"></div>
@@ -529,7 +530,7 @@
     onclose={() => (manageId = null)}
     onremoved={(deletedCopy) => {
       manageId = null;
-      undoToast = deletedCopy ? null : { id: removedGame.id, title: removedGame.title, key: ++toastSeq };
+      view.removed(removedGame, deletedCopy);
     }}
   />
 {/if}
@@ -544,14 +545,14 @@
     onmouseleave={() => (undoHover = false)}
   >
     <span class="undo-text">
-      <span class="undo-msg">{t("已从游戏库移除")}</span>
+      <span class="undo-msg">{t(undoToast.failed ? "撤销失败，请重试。" : "已从游戏库移除")}</span>
       <span class="undo-sep" aria-hidden="true">·</span>
       <span class="undo-title" lang={textLang(undoToast.title)}>{undoToast.title}</span>
     </span>
-    <button type="button" class="undo-btn" disabled={undoing} onclick={() => void undoRemoval()}>
+    <button type="button" class="undo-btn" disabled={undoToast.busy} onclick={() => void undoRemoval()}>
       {t("撤销")}
     </button>
-    <button type="button" class="undo-close" aria-label={t("关闭")} onclick={() => (undoToast = null)}>
+    <button type="button" class="undo-close" aria-label={t("关闭")} onclick={() => (view.removal = null)}>
       <Icon name="close" size={13} stroke={1.6} />
     </button>
   </div>

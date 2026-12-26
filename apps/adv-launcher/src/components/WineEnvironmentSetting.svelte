@@ -46,6 +46,7 @@
     white-space: nowrap;
   }
   .t {
+    overflow-wrap: anywhere;
     flex: 1;
     min-width: 0;
     display: flex;

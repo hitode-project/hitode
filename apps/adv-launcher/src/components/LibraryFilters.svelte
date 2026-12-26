@@ -108,5 +108,8 @@
     .gallery .nav { flex: 1; min-width: 0; padding: 0 2px; font-size: 13px; gap: 3px; }
     .gallery .nav :global(svg) { width: 14px; }
   }
-  @media(max-width: 365px) { .gallery .nav :global(svg) {display: none;} }
+  @media(max-width: 365px) {
+    .gallery .nav { flex-basis: auto; }
+    .gallery .nav :global(svg) { display: none; }
+  }
 </style>

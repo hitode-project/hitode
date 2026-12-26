@@ -49,6 +49,7 @@
   }
   .arguments {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: 5px;
     padding: 0 12px 14px;
   }

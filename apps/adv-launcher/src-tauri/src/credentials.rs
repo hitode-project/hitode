@@ -33,6 +33,21 @@ impl CredentialStore {
         self,
         path: &Path,
     ) -> io::Result<(T, Protection)> {
+        self.read_file(path, true)
+    }
+
+    /// Accounts have never had a plaintext format. In particular, a file
+    /// copied into the directory must not become a trusted connection.
+    pub(crate) fn read_protected<T: DeserializeOwned>(self, path: &Path) -> io::Result<Option<T>> {
+        self.read_file::<Option<T>>(path, false)
+            .map(|(value, _)| value)
+    }
+
+    fn read_file<T: DeserializeOwned + Default>(
+        self,
+        path: &Path,
+        allow_legacy: bool,
+    ) -> io::Result<(T, Protection)> {
         let bytes = match fs::read(path) {
             Ok(bytes) => Zeroizing::new(bytes),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -47,6 +62,12 @@ impl CredentialStore {
             return Ok((
                 serde_json::from_slice(&Zeroizing::new(plain))?,
                 Protection::Device,
+            ));
+        }
+        if !allow_legacy {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Expected protected credentials",
             ));
         }
         // Validate before migrating. Preserve the original if either the
@@ -68,6 +89,15 @@ impl CredentialStore {
             replace(path, &json)?;
             Ok(Protection::Plaintext)
         }
+    }
+
+    /// Account tokens have no legacy plaintext format or unprotected fallback.
+    pub(crate) fn save_protected(self, path: &Path, value: &impl Serialize) -> io::Result<()> {
+        let bytes = Zeroizing::new(serde_json::to_vec(value)?);
+        let sealed = self
+            .seal(&bytes)
+            .ok_or_else(|| io::Error::other("Device storage unavailable"))?;
+        replace(path, &sealed)
     }
 
     fn seal(self, plain: &[u8]) -> Option<Vec<u8>> {

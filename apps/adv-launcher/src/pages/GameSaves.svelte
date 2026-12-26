@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
@@ -89,7 +90,7 @@
   let renameValue = $state("");
 
   /// A destructive action waiting for the player's explicit confirmation.
-  let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
+  let pendingConfirm = $state<Confirmation | null>(null);
 
   let creatingSet = $state(false);
   let newSetName = $state("");
@@ -220,12 +221,6 @@
       return;
     }
     await act();
-  }
-
-  async function confirmPending() {
-    const ask = pendingConfirm;
-    pendingConfirm = null;
-    if (ask) await ask.act();
   }
 
   /** Names a few devices and counts the rest. */
@@ -447,12 +442,17 @@
     });
   }
 
-  async function doDeleteBackup(rev: SaveRevisionSummary) {
-    if (rev.pinned) return;
-    openBackupMenu = null;
-    await run(async () => {
-      await deleteBackup(gameId, rev.setId, rev.revId);
-    }, t("已删除"));
+  function doDeleteBackup(rev: SaveRevisionSummary) {
+    if (busy || rev.pinned) return;
+    pendingConfirm = {
+      text: t("删除「{0}」中 {1} 的备份（{2}）？此操作无法撤销。", setNameById(rev.setId),
+        formatSaveTime(rev.createdAt), storageSize(rev.totalBytes)),
+      label: t("删除"),
+      act: () => run(async () => {
+        openBackupMenu = null;
+        await deleteBackup(gameId, rev.setId, rev.revId);
+      }, t("已删除")),
+    };
   }
 
   async function doRecover(action: RecoveryAction) {
@@ -484,8 +484,7 @@
   onkeydown={(e) => {
     if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) {
       e.preventDefault();
-      if (importing) importing = false;
-      else nav.back();
+      if (!nav.requestBack()) nav.back();
     }
   }}
 />
@@ -526,15 +525,7 @@
         {#if error}<p class="alert" role="alert">{error}</p>{/if}
         {#if status}<p class="status" role="status">{status}</p>{/if}
         {#if pendingConfirm}
-          <div class="notice tx-notice" role="alertdialog">
-            <div class="tx-text"><strong>{pendingConfirm.text}</strong></div>
-            <div class="tx-actions">
-              <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
-                {pendingConfirm.label}
-              </button>
-              <button class="quiet" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
-            </div>
-          </div>
+          <ActionConfirmation request={pendingConfirm} {busy} onclose={() => (pendingConfirm = null)} />
         {/if}
 
         {#if loading && !setsView}
@@ -781,7 +772,7 @@
                         <button
                           class="chip danger"
                           disabled={busy || rev.pinned}
-                          onclick={() => void doDeleteBackup(rev)}
+                          onclick={() => doDeleteBackup(rev)}
                         >
                           {rev.pinned ? t("解锁后可删除") : t("删除")}
                         </button>
@@ -1127,12 +1118,6 @@
   }
   .status {
     color: var(--fg2);
-  }
-  .destructive-button {
-    background: var(--danger);
-  }
-  :global(:root[data-theme="dark"]) .destructive-button {
-    color: var(--bg);
   }
   .tx-notice {
     flex-direction: column;

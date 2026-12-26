@@ -77,7 +77,7 @@
   }
 
   function items(): HTMLElement[] {
-    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')) : [];
+    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')) : [];
   }
 
   // Focus moves into the menu (or its confirm step) as it opens; arrow keys reach the items.
@@ -110,7 +110,7 @@
     const i = list.indexOf(e.target as HTMLElement);
     let n = -1;
     if (e.key === "ArrowDown") n = (i + 1) % list.length;
-    else if (e.key === "ArrowUp") n = (i - 1 + list.length) % list.length;
+    else if (e.key === "ArrowUp") n = i < 0 ? list.length - 1 : (i - 1 + list.length) % list.length;
     else if (e.key === "Home") n = 0;
     else if (e.key === "End") n = list.length - 1;
     if (n >= 0) {
@@ -183,6 +183,10 @@
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>
       <span class="ic"><Icon name="image" size={15} /></span>
       <span>{t("更换封面")}</span>
+    </button>
+    <button class="mi" role="menuitem" onclick={() => go((game) => nav.go({ name: "game-review", gameId: game.id }))}>
+      <span class="ic"><Icon name="star" size={15} /></span>
+      <span>{t("游玩记录与评价")}</span>
     </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
       <span class="ic"><Icon name="search" size={15} /></span>

@@ -34,12 +34,13 @@
     return () => { back(); key(); };
   });
 
-  export function open(report: Report | null) {
+  export function open(delivery: ReportDelivery) {
+    const { report, message } = delivery;
     if (!report) return;
     if (attachment?.report !== report) {
       attachment = new Attachment(report);
       const symptoms = report.issues.map((key) => t(SITUATIONS.find(([id]) => id === key)?.[1] ?? "其他"));
-      ({ subject, body } = emailDraft(report, symptoms.join(" / ") || t("能正常玩"), t));
+      ({ subject, body } = emailDraft(report, symptoms.join(" / ") || t("能正常玩"), t, message));
     }
     copied = error = "";
     visible = true;
@@ -99,16 +100,21 @@
     </div>
     <div class="row">
       <span>{t("邮件主题")}</span>
-      <input aria-label={t("邮件主题")} bind:value={subject} />
       {@render copyButton(t("邮件主题"), subject)}
     </div>
+    <textarea
+      class="subject"
+      rows="2"
+      aria-label={t("邮件主题")}
+      bind:value={() => subject, (value) => subject = value.replace(/[\t\r\n]+/g, " ")}
+    ></textarea>
     <div class="row">
       <span>{t("正文")}</span>
       {@render copyButton(t("正文"), body)}
     </div>
     <textarea rows="9" aria-label={t("正文")} bind:value={body}></textarea>
   </div>
-  <p>{t("可在邮件应用中手动添加报告或脱敏日志。请勿附上游戏文件。")}</p>
+  <p>{t("发送前，可在邮件应用中附上截图、诊断报告或脱敏日志。请勿发送游戏文件。")}</p>
   <div role="status">
     {#if attachment?.savedPath}<p class="path">{attachment.savedLocation}</p>{/if}
     {#if error}<p class="error">{error}</p>{/if}
@@ -141,9 +147,22 @@
   .row + .row { border-top: 1px solid var(--line); }
   span { font-size: 13px; color: var(--fg2); }
   strong { flex: 1; font-weight: 500; overflow-wrap: anywhere; user-select: text; }
-  input, textarea { box-sizing: border-box; min-width: 0; color: var(--fg); font: inherit; border: 0; }
-  input { flex: 1; background: transparent; padding: 8px 0; }
-  textarea { width: 100%; background: var(--field); border-radius: 10px; padding: 10px; line-height: 1.5; resize: vertical; }
+  textarea {
+    box-sizing: border-box;
+    display: block;
+    width: 100%;
+    min-width: 0;
+    color: var(--fg);
+    font: inherit;
+    border: 0;
+    background: var(--field);
+    border-radius: var(--radius-control);
+    padding: var(--control-padding);
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    resize: vertical;
+  }
+  .subject { field-sizing: content; min-height: var(--control-height); }
   .path { user-select: text; overflow-wrap: anywhere; }
   .error { color: var(--danger); }
   .quiet { color: var(--accent); min-height: 40px; min-width: 40px; padding: 0 4px; }
@@ -151,5 +170,5 @@
   footer button { min-height: 44px; padding: 0 12px; }
   :global(:root[data-device="phone"]) footer button { flex: 1 0 auto; }
   :global(:root[data-device="phone"]) footer .primary { flex-basis: 100%; }
-  :global(:root[data-device="phone"]) :is(input, textarea) { font-size: 16px; }
+  :global(:root[data-device="phone"]) textarea { font-size: var(--input-size); }
 </style>

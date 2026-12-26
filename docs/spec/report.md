@@ -91,6 +91,8 @@ Performance data may also include long-frame counts (`>= 50 ms`, `>= 250 ms`), C
 **Rule**: Reports MAY include bounded path-free `hang` and `diagnostics` blocks without message bodies or guest text. Reports opened during play MUST capture a live snapshot from the running session. If the execution thread misses its timeout, the snapshot MUST record `exec_thread_responsive: false`.
 **Verification**: Test
 
+A missed 1.2-second snapshot deadline is diagnostic evidence only. A disconnected reply channel leaves responsiveness unknown. An unavailable live snapshot MUST NOT fall back to evidence from an earlier run.
+
 The `hang` block captures thread states, blocked APIs, up to 6 anonymized stack frames per thread, idle wait share, and top boundary counters. It is collected on live snapshots, terminal failures, force-closes and stalls. The `diagnostics` block holds path-free capability warnings, rejected probes, `err`/`fixme` Wine channel counts without bodies, and detected export hook forms. It may also hold handled exception counts, active graphics/audio/video fronts, allowlisted standard-font substitutions, window counts, and non-fatal host panics.
 
 ### REPORT-SITE-1 Crash sites
@@ -130,12 +132,16 @@ For `stutter` the player may select all six performance details together. The la
 
 ### REPORT-SAVE-4 Game failures
 
-**Rule**: The launcher MUST archive only a main executable crash or an automatic Wine debugger request, including before the first frame. User stops and host termination MUST NOT trigger recovery.
+**Rule**: Only a confirmed game crash may automatically open the report form while the player is on the launch or game screen. Normal exits, cancellation and ordinary user stops MUST NOT prompt for feedback. Only main executable crashes and automatic Wine debugger requests qualify for a local crash archive, including before the first frame.
 **Verification**: Test
 
 The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
-The failure screen and report history can both open the saved crash in the anonymous report form. The draft uses the captured executable identity, platform, settings and run evidence even if the game is offline or removed. Players can include a linked title, edit patch information and add a note without changing the archive. The local game ID and time of the crash stay on the device.
+The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Without a confirmed crash, failed starts and abnormal exits MUST show recovery actions first. This includes zero-frame exits, nonzero status codes, missing components, and blocking file or save errors. The launcher prepares a draft only when the player chooses to report the problem. Only the player selects a freeze. A force close, a static scene or a snapshot timeout alone MUST NOT prompt for feedback or select a freeze. Static scenes can wait indefinitely for input. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
+
+Rejected launches use current settings without borrowing another run or its draft notes. Local error messages and repair details stay outside the report. If the executable cannot be identified, the form keeps its repair actions and offers a blank public issue template.
+
+The report form and report history share the saved crash snapshot. The draft uses the captured executable identity, platform, settings and run evidence even if the game is offline or removed. Players can include a linked title, describe the game version and patches, and add a note without changing the archive. The local game ID and time of the crash stay on the device.
 
 Deleting a single local crash report takes effect immediately. Clearing the entire archive requires confirmation. Deleting one entry leaves other crashes, anonymous submissions and withdrawal credentials intact.
 
@@ -152,9 +158,11 @@ Deleting a single local crash report takes effect immediately. Clearing the enti
 
 The launcher opens an editable issue draft through GitHub's `title` and `body` URL parameters. Short drafts include pretty JSON in the body, and larger reports fall back to single-line minified JSON to stay within 8000 encoded characters. When even minified JSON exceeds the limit, the draft embeds a triage summary while the launcher saves the file and copies the JSON block. The manual issue form is `game-issue.yml`.
 
-Linked games get a short hint. With a verified VNDB ID, the form shows the edition field above the optional note while the player keeps the title row. Without a verified VNDB ID, the form suggests including the game title and patch details in the note. Unlinked games also show examples. Archived crash reports omit the title, so their quick actions suggest adding these details on the issue page.
+The report form has one field for the game version and any patches. The executable's file version stays separate. With a verified VNDB ID and the title selected, this field supplies `title.edition`. Otherwise, the launcher prefixes the note with the version and patches, without adding the game name. The combined note stays within REPORT-FMT-3. Removing the optional description leaves the version and patches intact.
 
-The GitHub issue action below the note explains that submitted issues are public. It suggests attaching a saved report or a redacted log for detailed feedback.
+The email and GitHub drafts show the version and patches separately from the description. Both drafts and local exports allow an empty version field. Archived crash reports omit the title, so their quick actions suggest adding these details to the draft.
+
+The buttons below the note show only the channel names, Email feedback and GitHub Issue. The form suggests attaching screenshots, diagnostic reports or redacted logs to help maintainers investigate and reply sooner.
 
 On Android and iOS, the launcher MUST open the issue URL in a browser rather than handing it to the GitHub app.
 
@@ -177,6 +185,8 @@ The user can copy the recipient, subject and body separately. The body includes 
 
 **Rule**: Uploading the selected report MUST require an explicit player request. The service MUST accept only validated reports up to 256 KiB. Retrying identical content with the same credential MUST create at most one private object.
 **Verification**: Test
+
+Before anonymous submission, the player MUST enter the game version and patches or select “Not sure”. Whitespace alone leaves submission disabled.
 
 The launcher validates the report and checks the service schema with a credential-free HEAD request before sending it to `https://reports.hitode.moe/v1/reports`. Crash capture, saving, sharing and issue drafts never trigger upload. The browser preview simulates delivery locally. The Worker validates with the same Rust report types compiled to WebAssembly. There is no public read or listing endpoint.
 

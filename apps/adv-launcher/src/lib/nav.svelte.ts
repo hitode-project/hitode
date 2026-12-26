@@ -4,6 +4,8 @@ import { coverInFlight, findCover, landLater, markCover, pressThrough, resumeFli
 import { claimMotion, device } from "./device.svelte";
 import { reducedMotion } from "./reflow";
 import type { LibraryFilter } from "./types";
+import type { Source } from "./metadata";
+import type { LaunchProblem } from "./launch-problem";
 import type { CrashEntry } from "./failures.svelte";
 
 /** Which screen edge triggered a mobile swipe-back gesture, when known. */
@@ -18,6 +20,8 @@ export type Route =
   | { name: "network" }
   | { name: "install"; gameId?: string }
   | { name: "settings" }
+  | { name: "play-accounts" }
+  | { name: "game-review"; gameId: string }
   | { name: "about" }
   | { name: "advanced" }
   | { name: "diagnostics" }
@@ -37,19 +41,25 @@ export type Route =
   | { name: "game-run"; gameId: string }
   | { name: "game-settings"; gameId: string }
   | { name: "game-advanced"; gameId: string }
-  | { name: "failure"; gameId: string }
-  | { name: "report"; gameId: string; crash?: CrashEntry }
-  | { name: "launch"; gameId: string }
+  | { name: "recovery"; gameId: string; problem: LaunchProblem }
+  | { name: "report"; gameId: string; crash?: CrashEntry; problem?: LaunchProblem }
+  | { name: "launch"; gameId: string; skipSync?: boolean; exe?: string }
   | { name: "game"; gameId: string };
 
 const HOME: Route = { name: "library", filter: "all" };
 const FILTERS = ["all", "recent", "favorite", "unstarted"];
-const PLAIN = ["stats", "import", "scan", "network", "settings", "about", "advanced", "diagnostics", "reports", "appearance", "covers", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
-const PER_GAME = ["game-settings", "game-advanced", "game-saves", "game-run", "game-files", "failure", "report", "launch", "game", "install"];
+const PLAIN = ["play-accounts", "stats", "import", "scan", "network", "settings", "about", "advanced", "diagnostics", "reports", "appearance", "covers", "gamepad", "radial", "subtitles", "game-storage", "screenshot-storage", "save-storage", "save-sync", "wine-env"];
+const PER_GAME = ["game-review", "game-settings", "game-advanced", "game-saves", "game-run", "game-files", "report", "launch", "game", "install"];
 
 /** The screen a location hash names: `#/settings`, `#/library/recent`, `#/launch/g1`. */
 export function parseHash(hash: string): Route {
-  const [name = "", arg = ""] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  let name: string;
+  let arg: string;
+  try {
+    [name = "", arg = ""] = hash.replace(/^#\/?/, "").split("/").map(decodeURIComponent);
+  } catch {
+    return HOME;
+  }
   if (name === "library" && FILTERS.includes(arg)) return { name, filter: arg as LibraryFilter };
   if (PLAIN.includes(name)) return { name } as Route;
   if (PER_GAME.includes(name) && arg) return { name, gameId: arg } as Route;
@@ -58,7 +68,8 @@ export function parseHash(hash: string): Route {
 
 export function routeHash(route: Route): string {
   // A snapshot stays in memory. Reloading must not silently switch to a live report.
-  if (route.name === "report" && route.crash) return "#/reports";
+  if (route.name === "report" && (route.crash || route.problem?.archive)) return "#/reports";
+  if (route.name === "recovery" || (route.name === "report" && route.problem)) return "";
   if (route.name === "library") return route.filter === "all" ? "" : `#/library/${route.filter}`;
   return "gameId" in route ? `#/${route.name}/${encodeURIComponent(route.gameId)}` : `#/${route.name}`;
 }
@@ -72,8 +83,12 @@ function sharedCover(from: Route, to: Route): string | null {
   return from.name === "launch" && to.name === "library" ? from.gameId : null;
 }
 
+/** View state belongs to one visit, never to a URL or a future visit. */
+type Visit = { libraryQuery?: string; reviewSource?: Source };
+
 type HistoryEntry = {
   route: Route;
+  visit: Visit;
   scrollTop: number;
   focusKey: string | null;
 };
@@ -99,6 +114,10 @@ class Navigator {
   route = $state<Route>(typeof location === "undefined" ? HOME : parseHash(location.hash));
   canGoBack = $state(false);
   #history: HistoryEntry[] = [];
+  #visit: Visit = {};
+
+  get visit(): Visit { return this.#visit; }
+
   #handlers: { handle: (edge?: BackEdge) => boolean; layer: (() => Element | null | undefined) | undefined }[] = [];
   #guarded = false;
   #ignorePop = false;
@@ -129,21 +148,25 @@ class Navigator {
   go(route: Route): void {
     this.#history.push({
       route: this.#target,
+      visit: this.#visit,
       scrollTop: this.#readScroll(),
       focusKey: this.#focusHooks?.capture() ?? null,
     });
     if (this.#history.length > 50) this.#history.shift();
+    this.#visit = {};
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
 
   /** Replaces the current screen without adding a back entry (e.g. launch → game). */
   replace(route: Route): void {
+    if (route.name !== this.#target.name) this.#visit = {};
     this.#show(route, "fade");
   }
 
   back(): void {
     const prev = this.#history.pop();
+    this.#visit = prev?.visit ?? {};
     this.#show(prev?.route ?? HOME, "back", prev?.scrollTop, prev?.focusKey ?? null);
     this.#sync();
   }
@@ -164,6 +187,7 @@ class Navigator {
   /** Returns to the library and drops the back stack. */
   home(filter: LibraryFilter = "all"): void {
     this.#history = [];
+    if (this.#target.name !== "library") this.#visit = {};
     this.#show({ name: "library", filter }, this.#target.name === "library" ? "fade" : "back");
     this.#sync();
   }

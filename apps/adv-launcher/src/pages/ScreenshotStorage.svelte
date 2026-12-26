@@ -296,6 +296,17 @@
   .list { display: flex; flex-direction: column; }
   .row { display: flex; align-items: center; gap: 12px; padding: 10px 0; border-top: 1px solid var(--line); }
   .row button { flex: 0 0 auto; white-space: nowrap; }
+  .list, .orphans { container-type: inline-size; }
+  @container (max-width: 24rem) {
+    .row {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr) auto auto;
+      row-gap: var(--label-gap);
+    }
+    .info { grid-column: 2 / -1; }
+    .orphans .info { grid-column: 1 / -1; }
+    .size { grid-column: 1 / 3; }
+  }
   .info { flex: 1; min-width: 0; display: grid; gap: 2px; overflow-wrap: anywhere; }
   .size { white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--fg3); font-size: 13px; }
   .empty { margin-top: 8px; }

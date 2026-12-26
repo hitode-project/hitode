@@ -24,7 +24,7 @@
 
 <div class="seg {variant}" role="group" aria-label={label} {@attach segGlide}>
   {#each options as o (o.value)}
-    <button class:on={value === o.value} lang={o.lang} aria-pressed={value === o.value} onclick={() => onpick(o.value)}>
+    <button type="button" class:on={value === o.value} lang={o.lang} aria-pressed={value === o.value} onclick={() => onpick(o.value)}>
       {o.label}
     </button>
   {/each}
@@ -32,15 +32,13 @@
 
 <style>
   /* controls.css draws the card styles. */
-  :global([data-panels="cards"]) .seg {
-    max-width: 100%;
-    box-sizing: border-box;
-    flex-wrap: wrap;
-  }
   :global([data-panels="cards"]) .phone button { flex: 1; padding-inline: 9px; }
   .seg {
     --seg-on: var(--seg-thumb);
     isolation: isolate;
+    max-width: 100%;
+    box-sizing: border-box;
+    flex-wrap: wrap;
     flex: 0 0 auto;
     display: inline-flex;
     padding: 2px;

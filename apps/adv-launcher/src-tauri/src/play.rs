@@ -589,35 +589,15 @@ pub async fn disc_changed(
     .map_err(|error| error.to_string())?
 }
 
-/// Waits briefly for a live report snapshot from the execution thread; if the
-/// execution thread does not answer within 1.2s, returns a wedged snapshot.
+/// Waits off the UI thread for the live report snapshot. A missed deadline
+/// records the result of this request without diagnosing a game freeze.
 pub async fn live_summary_wait(
     result: std::sync::mpsc::Receiver<adv_report::RunSummary>,
     settings: adv_report::Settings,
 ) -> Result<adv_report::RunSummary, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let mut summary = match result.recv_timeout(std::time::Duration::from_millis(1200)) {
-            Ok(summary) => summary,
-            Err(_) => adv_report::RunSummary {
-                run: Some(adv_report::RunInfo {
-                    jit: true,
-                    stop: adv_report::StopReason::LiveSnapshot,
-                    exit_code: None,
-                    processes: 1,
-                    failed_is_child: false,
-                    crash: None,
-                    dialogs_shown: 0,
-                    present_size: None,
-                }),
-                hang: Some(adv_report::HangSnapshot {
-                    exec_thread_responsive: false,
-                    idle_wait_pct: None,
-                    threads: Vec::new(),
-                    top_boundaries: Vec::new(),
-                }),
-                ..Default::default()
-            },
-        };
+        let reply = result.recv_timeout(std::time::Duration::from_millis(1200));
+        let mut summary = crate::report::live_snapshot(reply);
         summary.settings = Some(settings);
         summary
     })

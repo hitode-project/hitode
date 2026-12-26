@@ -41,6 +41,7 @@
   let error = $state("");
 
   function save(next: { tuning?: Tuning; system?: GuestSystem }) {
+    if (gameId && !game) return;
     if (!setup || !gameId) {
       if (next.tuning) setPref("tuning", next.tuning);
       if (next.system) setPref("system", next.system);
@@ -90,7 +91,8 @@
   }
 
   const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
-  const zoneLabel = (zone: (typeof TIME_ZONES)[number]) => `${t(zone.label)} (UTC${zone.offset})`;
+  const zoneLabel = (zone: (typeof TIME_ZONES)[number]) =>
+    zone.offset ? `${t(zone.label)} (UTC${zone.offset})` : t(zone.label);
 </script>
 
 {#snippet back(row: Row, label: string)}
@@ -261,6 +263,7 @@
   strong { display: block; color: var(--fg); font-size: 15px; font-weight: 600; }
   .toolbar button { margin-left: auto; }
   select, input { font: inherit; color: var(--fg); background: var(--field); border: 1px solid var(--line); padding: 6px 12px; border-radius: 10px; max-width: 100%; box-sizing: border-box; }
+  select { padding-inline: var(--inline-gap); }
   .variable { display: flex; align-items: center; gap: 10px; padding-bottom: 14px; }
   .variable input { flex: 1 1 0; min-width: 0; font-family: var(--font-mono); font-size: 13px; }
   .variable input:first-child { flex-grow: .7; }

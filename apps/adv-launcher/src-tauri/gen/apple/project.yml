@@ -69,8 +69,8 @@ targets:
         # Finder file sharing also exposes the app's Documents folder.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
-        CFBundleShortVersionString: 0.3.4
-        CFBundleVersion: "0.3.4"
+        CFBundleShortVersionString: 0.3.5
+        CFBundleVersion: "0.3.5"
     entitlements:
       path: adv-launcher_iOS/adv-launcher_iOS.entitlements
     scheme:
@@ -137,8 +137,8 @@ targets:
       path: JitHelper/Info.plist
       properties:
         CFBundleDisplayName: Hitode JIT
-        CFBundleShortVersionString: 0.3.4
-        CFBundleVersion: "0.3.4"
+        CFBundleShortVersionString: 0.3.5
+        CFBundleVersion: "0.3.5"
         NSLocalNetworkUsageDescription: Connect to this device through LocalDevVPN to enable JIT.
         NSExtension:
           NSExtensionPointIdentifier: com.apple.ar.viewer

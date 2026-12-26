@@ -1,4 +1,5 @@
 import { inTauri, onHostEvent } from "./bridge";
+import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
   libraryDeleteRecord,
@@ -152,6 +153,7 @@ class Library {
 
   /** Removed entries as the host returned them, for undo. */
   #removed: { entry: LibraryGame | null; game: Game; index: number } | null = null;
+  loading = $state(inTauri);
   #loaded = !inTauri;
   #seq = 0;
 
@@ -169,11 +171,16 @@ class Library {
     if (!inTauri) return;
     void this.refresh();
     onHostEvent("game_finished", () => void this.refresh());
+    window.addEventListener("online", () => this.#retryMinutes());
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && !this.#loaded) void this.refresh();
       });
     }
+  }
+
+  #retryMinutes() {
+    if (prefs.trackPlayTime) for (const game of this.games) void uploadMinutes(game, true);
   }
 
   async refresh(): Promise<void> {
@@ -182,14 +189,18 @@ class Library {
     try {
       const [list, recs] = await Promise.all([libraryList(), libraryRecords()]);
       if (seq !== this.#seq) return;
+      const firstLoad = !this.#loaded;
       this.#loaded = true;
       this.now = Date.now();
       this.#recentNow = this.now;
       const days = dayWindow(this.now, 0, 30);
       this.games = list.map((g) => toGame(g, this.now, days));
+      if (firstLoad) this.#retryMinutes();
       this.records = recs.map((r) => recordToGame(r, this.now, days));
     } catch (error) {
       console.error("library_list failed", error);
+    } finally {
+      if (seq === this.#seq) this.loading = false;
     }
   }
 
@@ -297,16 +308,8 @@ class Library {
   async remove(id: string): Promise<void> {
     const index = this.games.findIndex((g) => g.id === id);
     const game = this.games[index];
-    if (!game) return;
-    let entry: LibraryGame | null = null;
-    if (inTauri) {
-      try {
-        entry = await libraryRemove(id);
-      } catch (error) {
-        console.error("library_remove failed", error);
-        return;
-      }
-    }
+    if (!game) throw new Error("game not found");
+    const entry = inTauri ? await libraryRemove(id) : null;
     this.#removed = { entry, game, index };
     this.games = this.games.filter((g) => g.id !== id);
     if (inTauri) {
@@ -321,22 +324,17 @@ class Library {
   }
 
   /** Puts the last removed game back where it was. */
-  async undoRemove(): Promise<void> {
+  async undoRemove(id: string): Promise<boolean> {
     const removed = this.#removed;
-    if (!removed) return;
-    this.#removed = null;
-    if (removed.entry) {
-      try {
-        await libraryRestore(removed.entry, removed.index);
-      } catch (error) {
-        console.error("library_restore failed", error);
-        return;
-      }
-    }
+    if (!removed || removed.game.id !== id) return false;
+    if (removed.entry) await libraryRestore(removed.entry, removed.index);
+    if (this.#removed === removed) this.#removed = null;
+    if (this.get(id)) return true;
     this.records = this.records.filter((r) => r.id !== removed.game.id);
     const games = [...this.games];
     games.splice(Math.min(removed.index, games.length), 0, removed.game);
     this.games = games;
+    return true;
   }
 
   /** Re-imports an archived play record by picking a game folder, restoring its id, stats and saves. */
@@ -529,6 +527,29 @@ export class LibraryView {
   clearSelection() {
     this.selectedId = null;
     this.detailOpen = false;
+  }
+
+  /** The toast and the undo command refer to the same completed removal. */
+  removal = $state<{ id: string; title: string; busy: boolean; failed: boolean } | null>(null);
+
+  removed(game: Game, deletedFiles: boolean): void {
+    this.removal = deletedFiles ? null : { id: game.id, title: game.title, busy: false, failed: false };
+  }
+
+  async undoRemoval(): Promise<string | null> {
+    const notice = this.removal;
+    if (!notice || notice.busy) return null;
+    notice.busy = true;
+    try {
+      const restored = await library.undoRemove(notice.id);
+      if (this.removal === notice) this.removal = null;
+      return restored ? notice.id : null;
+    } catch {
+      notice.failed = true;
+      return null;
+    } finally {
+      notice.busy = false;
+    }
   }
 
   dismiss = () => { this.dismissed = true; };

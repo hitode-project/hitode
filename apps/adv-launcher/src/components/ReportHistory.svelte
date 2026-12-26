@@ -30,8 +30,8 @@
   {@const title = library.get(r.gameId)?.title ?? t("已移除的游戏")}
   {@const kind = SITUATIONS.find(([key]) => key === (r.issue ?? "ok"))?.[1]}
   <div class="receipt" role="group" aria-label={title}>
-    <span class="details" class:expanded={confirming === r.id}>
-      <span lang={textLang(title)} class="ellipsis">{title}</span>
+    <span class="details">
+      <span lang={textLang(title)}>{title}</span>
       <small>{new Date(r.created).toLocaleString()} · <span class="symptom">{t(kind ?? "其他")}</span></small>
       {#if r.pending && !history.withdrawn[r.id]}<small>{t("提交结果未确认，仍可撤回")}</small>{/if}
     </span>
@@ -61,10 +61,17 @@
   .receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; padding: 10px 0; border-top: 1px solid var(--line); }
   .receipt:first-of-type { margin-top: 12px; }
   .receipt:last-of-type { padding-bottom: 0; }
-  .details { min-width: 0; flex: 1; display: grid; gap: 3px; font-size: 15px; font-weight: 500; }
-  .expanded { flex-basis: min(100%, 180px); }
+  .details {
+    min-width: 0;
+    flex: 1 1 min(100%, 12em);
+    display: grid;
+    gap: 3px;
+    font-size: 15px;
+    font-weight: 500;
+    overflow-wrap: anywhere;
+  }
+  .receipt > .secondary { margin-inline-start: auto; }
   .symptom { display: inline-block; }
-  .ellipsis { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   small, p { color: var(--fg2); font-size: 12px; font-weight: 400; line-height: 1.55; }
   p { font-size: 13px; margin: 12px 0 0; }
   .actions, .done { display: flex; align-items: center; margin-left: auto; gap: 6px; flex-wrap: wrap; }

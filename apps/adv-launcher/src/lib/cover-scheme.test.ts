@@ -90,7 +90,12 @@ test("the words on the button can be read, whatever its color", () => {
 
 test("the light of wide art fades evenly and runs out", () => {
   const width = 200, rays = Array.from({ length: 64 }, () => ({ color: reachable(.8, .1, 250), strength: 1 }));
-  const data = rayPixels(rays, { width, height: 118, x: 110, y: 20, w: 70, h: 78, falloff: [{ sigma: 6, share: .5 }, { sigma: 14, share: .5 }] });
+  const area = { width, height: 118, x: 110, y: 20, w: 70, h: 78, falloff: [{ sigma: 6, share: .5 }, { sigma: 14, share: .5 }] };
+  const data = rayPixels(rays, area);
+  // Painting directly into an existing canvas buffer must overwrite even transparent pixels.
+  const target = new Uint8ClampedArray(data.length).fill(255);
+  assert.equal(rayPixels(rays, area, target), target);
+  assert.deepEqual(target, data);
   const alpha = (x: number) => data[(59 * width + x) * 4 + 3]!;
   for (let x = 1; x < 110; x++) assert.ok(alpha(x) >= alpha(x - 1), `${x}`);
   assert.equal(alpha(20), 0);

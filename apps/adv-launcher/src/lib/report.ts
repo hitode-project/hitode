@@ -246,17 +246,42 @@ export type ReportBase = Pick<Report, "dedupe_key" | "app" | "platform" | "game"
 
 export const FEEDBACK_ADDRESS = "feedback@hitode.moe"; // privacy: allow the public project mailbox
 
+export const EDITION_LIMIT = 80;
+export const NOTE_LIMIT = 2000;
+export interface ReportMessage { edition: string; note: string }
+
+/** Keep draft fields separate even when the wire format needs a single note. */
+export function reportText(title: Omit<ReportTitle, "edition"> | null, edition: string, note: string) {
+  const message: ReportMessage = { edition: edition.trim(), note: note.trim() };
+  // Schema /3 only has a dedicated edition field inside a verified title.
+  const version = !title && message.edition ? `Game version and patches · ${message.edition}` : "";
+  const body = [version, message.note].filter(Boolean).join("\n");
+  // The validator counts Unicode scalar values. Avoid copying short notes on every edit.
+  const overflow = body.length > NOTE_LIMIT ? Math.max(0, Array.from(body).length - NOTE_LIMIT) : 0;
+  return {
+    message,
+    title: title ? { ...title, edition: message.edition } : null,
+    note: body || null,
+    overflow,
+    canSubmit: !!message.edition && message.edition.length <= EDITION_LIMIT && !overflow,
+  };
+}
+
+function savedMessage(report: Report): ReportMessage {
+  return { edition: report.title?.edition ?? "", note: report.note ?? "" };
+}
+
 /** Use only the reviewed fields, including for a title-free crash from history. */
-export function emailDraft(report: Report, symptom: string, t: (key: string) => string) {
+export function emailDraft(report: Report, symptom: string, t: (key: string) => string, message = savedMessage(report)) {
   const { title, platform, app } = report;
   const subject = ["[Hitode]", symptom, title?.name].filter(Boolean).join(" ").replace(/\s+/g, " ");
   const body = [
     t("游戏全名") + " · " + (title?.name || "____"),
-    t("补丁名称和版本") + " · " + (title?.edition || "____"),
+    t("游戏版本与补丁") + " · " + (message.edition || "____"),
     "Hitode " + app.version + " (" + app.build + ") · " + platform.os + " " + platform.os_major,
     "",
     report.perf_issues?.map((key) => t(ISSUE_LABELS[key])).join(" · ") || symptom,
-    report.note || t("请描述实际发生的情况。"),
+    message.note || t("请描述实际发生的情况。"),
     "",
     t("复现步骤"),
     "1. ",
@@ -294,6 +319,16 @@ export interface ReportInput {
 export function gameCrashed({ run, failure }: { run?: ReportRun | null; failure?: ReportFailure | null }, stopped: boolean): boolean {
   if (stopped || !failure || !run || (run.stop !== "guest_exit" && run.stop !== "guest_failure")) return false;
   return run.crash === "winedbg" || (run.crash === "main" && !run.failed_is_child);
+}
+
+/** Only the player can say whether a slow or static game actually froze. */
+export function manualSituation(
+  { run, timeline, failure, hang }: Pick<ReportInput, "run" | "timeline" | "failure" | "hang">,
+  running: boolean,
+): Situation {
+  if (running || run?.stop === "live_snapshot" || run?.stop === "user_force_close" || run?.stop === "user_close") return "other";
+  if (failure) return timeline?.frames ? "crash" : "no_start";
+  return timeline?.frames || hang ? "other" : "no_start";
 }
 
 export function situationOutcome(situation: Situation): Outcome {
@@ -396,16 +431,17 @@ function compactJson(json: string): string | null {
   }
 }
 
+export const NEW_ISSUE = "https://github.com/hitode-project/hitode/issues/new?";
+
 /** Use GitHub's editable issue body: form dropdowns do not accept URL prefills. */
-export function issueDraft(report: Report, json: string): { url: string; attachReport: boolean } {
+export function issueDraft(report: Report, json: string, message = savedMessage(report)): { url: string; attachReport: boolean } {
   const symptoms = report.issues.map((issue) => ISSUES[issue]).join(", ") || "Runs normally / 能正常玩";
   const platform = { macos: "macOS", ios: "iOS / iPadOS", android: "Android" }[report.platform.os];
   const title = report.title ? `${report.title.name}: ${symptoms}` : symptoms;
-  const page = "https://github.com/hitode-project/hitode/issues/new?";
   const issue = (details: string, attachment: string) => {
     const fields = [
       ["Game / 游戏", report.title ? `${report.title.name} (https://vndb.org/${report.title.vndb})` : ""],
-      ["Patch / 补丁", report.title?.edition ?? ""],
+      ["Game version and patches / 游戏版本与补丁", message.edition],
       ["Platform / 平台", platform ?? report.platform.os],
       ["Device and Hitode version / 设备与 Hitode 版本", `${report.platform.model} · Hitode ${report.app.version} (${report.app.build})`],
       ["Symptom / 现象", symptoms],
@@ -413,9 +449,9 @@ export function issueDraft(report: Report, json: string): { url: string; attachR
       ["Report / 报告", attachment],
     ];
     const body = fields.map(([label, value]) => `### ${label}\n\n${value}`).join("\n\n");
-    return `${page}${new URLSearchParams({ title, body })}`;
+    return `${NEW_ISSUE}${new URLSearchParams({ title, body })}`;
   };
-  const note = report.note ?? "";
+  const note = message.note;
   const limit = 8000;
   const full = issue(note, `\`\`\`json\n${json}\n\`\`\``);
   if (full.length <= limit) return { url: full, attachReport: false };

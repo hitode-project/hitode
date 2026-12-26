@@ -165,7 +165,10 @@
     {/each}
     <div class="acts"><button class="primary" onclick={() => edit(blank())}>{t("添加服务器")}</button></div>
   {:else if view === "form"}
-    <div class="form">
+    <form class="form" onsubmit={(event) => {
+      event.preventDefault();
+      if (form.address.trim() && !busy) connect();
+    }}>
       <SettingsSeg
         label={t("类型")}
         variant={device.phone ? "phone" : "page"}
@@ -189,7 +192,6 @@
       <label>
         <span class="sub">{t("密码或应用专用密码")}</span>
         <input type="password" autocomplete="current-password" bind:value={password}
-          onkeydown={(event) => { if (event.key === "Enter" && form.address.trim() && !busy) connect(); }}
           placeholder={keepsPassword ? t("已保存（留空保持不变）") : ""} />
       </label>
       {#if form.kind === "webdav"}
@@ -202,10 +204,10 @@
         <p role="alert" class="destructive problem" {@attach (node) => node.scrollIntoView({ block: "nearest" })}>{problem}</p>
       {/if}
       <div class="acts">
-        <button class="primary" disabled={busy || !form.address.trim()} onclick={connect}>{busy ? t("正在连接…") : t("连接")}</button>
-        {#if form.id}<button class="quiet destructive" disabled={busy} onclick={remove}>{t("移除服务器")}</button>{/if}
+        <button type="submit" class="primary" disabled={busy || !form.address.trim()}>{busy ? t("正在连接…") : t("连接")}</button>
+        {#if form.id}<button type="button" class="quiet destructive" disabled={busy} onclick={remove}>{t("移除服务器")}</button>{/if}
       </div>
-    </div>
+    </form>
   {:else if adding}
     <p role="status">{progress}</p>
     <div class="acts"><button class="secondary" onclick={() => network.cancel()}>{t("取消")}</button></div>

@@ -56,7 +56,7 @@ export const TIME_ZONES: { value: string; iana: string; label: string; offset: s
   { value: "W. Europe Standard Time", iana: "Europe/Berlin", label: "柏林", offset: "+1" },
   { value: "Romance Standard Time", iana: "Europe/Paris", label: "巴黎", offset: "+1" },
   { value: "GMT Standard Time", iana: "Europe/London", label: "伦敦", offset: "+0" },
-  { value: "UTC", iana: "UTC", label: "协调世界时", offset: "" },
+  { value: "UTC", iana: "UTC", label: "协调世界时（UTC）", offset: "" },
   { value: "E. South America Standard Time", iana: "America/Sao_Paulo", label: "圣保罗", offset: "−3" },
   { value: "Eastern Standard Time", iana: "America/New_York", label: "纽约", offset: "−5" },
   { value: "Central Standard Time", iana: "America/Chicago", label: "芝加哥", offset: "−6" },

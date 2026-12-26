@@ -61,7 +61,7 @@
     min-width: 0;
     font-size: 12px;
     color: var(--fg3);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .row.sm .val {
     flex: 1 1 0;

@@ -257,12 +257,13 @@ pub(crate) fn lookup(query: &str, page: u32, purpose: Lookup) -> Result<Results,
     kana("vn", &body)
 }
 
+pub(super) static KANA_PACE: Pace = Pace::new(1600);
+
 pub(crate) fn kana<T: serde::de::DeserializeOwned>(
     endpoint: &str,
     body: &serde_json::Value,
 ) -> Result<T, String> {
-    static PACE: Pace = Pace::new(1600);
-    PACE.wait();
+    KANA_PACE.wait();
     let request = shared_client()?
         .post(format!("https://api.vndb.org/kana/{endpoint}"))
         .json(body);

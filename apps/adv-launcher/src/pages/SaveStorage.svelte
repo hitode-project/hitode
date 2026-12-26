@@ -1,4 +1,5 @@
 <script lang="ts">
+  import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
   import { onMount } from "svelte";
   import Cover from "../components/Cover.svelte";
@@ -25,7 +26,7 @@
   let pendingTxs = $state<PendingTransaction[]>([]);
   let selected = $state<Record<string, boolean>>({});
   /// A destructive action waiting for the player's explicit confirmation.
-  let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
+  let pendingConfirm = $state<Confirmation | null>(null);
 
   const selectedIds = $derived(
     saveOverview.games.filter((g) => selected[g.gameId]).map((g) => g.gameId),
@@ -138,12 +139,6 @@
     };
   }
 
-  async function confirmPending() {
-    const ask = pendingConfirm;
-    pendingConfirm = null;
-    if (ask) await ask.act();
-  }
-
   async function recoverTx(gameId: string, action: RecoveryAction) {
     await run(async () => {
       await recoverPendingTransaction(gameId, action);
@@ -156,15 +151,7 @@
   {#if error}<p class="alert" role="alert">{error}</p>{/if}
   {#if status}<p class="status" role="status">{status}</p>{/if}
   {#if pendingConfirm}
-    <div class="notice tx-row" role="alertdialog">
-      <div class="tx-info"><strong>{pendingConfirm.text}</strong></div>
-      <div class="tx-acts">
-        <button class="primary sm destructive-button" disabled={busy} onclick={() => void confirmPending()}>
-          {pendingConfirm.label}
-        </button>
-        <button class="quiet sm" onclick={() => (pendingConfirm = null)}>{t("取消")}</button>
-      </div>
-    </div>
+    <ActionConfirmation request={pendingConfirm} {busy} onclose={() => (pendingConfirm = null)} />
   {/if}
 
   {#if pendingTxs.length}
@@ -302,12 +289,6 @@
 </Subpage>
 
 <style>
-  .destructive-button {
-    background: var(--danger);
-  }
-  :global(:root[data-theme="dark"]) .destructive-button {
-    color: var(--bg);
-  }
   h2 {
     margin: 0;
     font-size: 12px;
@@ -357,6 +338,7 @@
   }
   .tx-acts {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 6px;
   }
@@ -416,14 +398,19 @@
     flex: 1;
     cursor: pointer;
   }
+  .orphan-sec .row { flex-wrap: wrap; }
   .orphan-lead {
     display: flex;
     align-items: center;
     gap: 12px;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 12em;
+    overflow-wrap: anywhere;
   }
   .row-acts {
+    margin-left: auto;
+    flex-wrap: wrap;
+    max-width: 100%;
     display: flex;
     align-items: center;
     gap: 4px;

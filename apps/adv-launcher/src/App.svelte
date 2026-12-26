@@ -41,6 +41,7 @@
   import Launch from "./pages/Launch.svelte";
   import Library from "./pages/Library.svelte";
   import Network from "./pages/Network.svelte";
+  import Recovery from "./pages/Recovery.svelte";
   import Report from "./pages/Report.svelte";
   import SaveStorage from "./pages/SaveStorage.svelte";
   import SaveSync from "./pages/SaveSync.svelte";
@@ -49,13 +50,14 @@
   import GalleryLibrary from "./pages/GalleryLibrary.svelte";
   import CoverManager from "./components/CoverManager.svelte";
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
-  import Failure from "./pages/Failure.svelte";
   import Subpage from "./components/Subpage.svelte";
   import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Reports from "./pages/Reports.svelte";
   import Settings from "./pages/Settings.svelte";
+  import PlayAccounts from "./pages/PlayAccounts.svelte";
+  import GameReview from "./pages/GameReview.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
   import PhoneGameSettings from "./phone/GameSettings.svelte";
@@ -81,12 +83,12 @@
 
   const route = $derived(nav.route);
   /** Screens drawn without the library sidebar. */
-  const fullscreen = $derived(route.name === "failure" || route.name === "launch" || route.name === "report");
+  const fullscreen = $derived(route.name === "launch" || route.name === "recovery" || route.name === "report");
   /**
    * Flows that keep the phone screens on touch at any width, so resizing the
    * window mid-flow restyles them instead of starting them over.
    */
-  const flow = $derived(route.name === "launch" || route.name === "report" || route.name === "scan" || route.name === "import");
+  const flow = $derived(fullscreen || route.name === "scan" || route.name === "import");
   const phonePage = $derived(device.phone || (device.touch && flow));
   const gallery = $derived(route.name === "library" && appearance.gallery);
   const sidebar = $derived(!device.phone && !fullscreen && !gallery);
@@ -269,12 +271,23 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "network"}
         <Network />
+      {:else if route.name === "play-accounts"}
+        <PlayAccounts />
+      {:else if route.name === "game-review"}
+        {#key route.gameId}<GameReview gameId={route.gameId} />{/key}
       {:else if route.name === "settings"}
         <Settings />
       {:else if route.name === "about"}
         <About />
       {:else if route.name === "advanced"}
         <Advanced />
+      {:else if (route.name === "game-advanced" || route.name === "game-files") && !library.get(route.gameId)}
+        <Subpage title={t(route.name === "game-advanced" ? "高级设置" : "游戏文件")}>
+          <p role="status">{t(library.loading ? "加载中" : "找不到这个游戏")}</p>
+          {#if !library.loading}
+            <button class="secondary" onclick={() => nav.home()}>{t("返回游戏库")}</button>
+          {/if}
+        </Subpage>
       {:else if route.name === "game-advanced"}
         {#key route.gameId}<Advanced gameId={route.gameId} />{/key}
       {:else if route.name === "diagnostics"}
@@ -308,14 +321,14 @@
       {:else if route.name === "game-settings"}
         {#if phonePage}<PhoneGameSettings gameId={route.gameId} />{:else}<GameSettings gameId={route.gameId} />{/if}
       {:else if route.name === "launch"}
-        {#if phonePage}<PhoneLaunch gameId={route.gameId} />{:else}<Launch gameId={route.gameId} />{/if}
-      {:else if route.name === "failure"}
-        <Failure gameId={route.gameId} />
+        {#if phonePage}<PhoneLaunch gameId={route.gameId} skipSync={route.skipSync ?? false} exe={route.exe} />{:else}<Launch gameId={route.gameId} skipSync={route.skipSync ?? false} exe={route.exe} />{/if}
+      {:else if route.name === "recovery"}
+        <Recovery gameId={route.gameId} problem={route.problem} />
       {:else if route.name === "report"}
         {#if phonePage}
-          <PhoneReport gameId={route.gameId} crash={route.crash} />
+          <PhoneReport gameId={route.gameId} crash={route.crash} problem={route.problem} />
         {:else}
-          <Report gameId={route.gameId} crash={route.crash} />
+          <Report gameId={route.gameId} crash={route.crash} problem={route.problem} />
         {/if}
       {/if}
     </div>

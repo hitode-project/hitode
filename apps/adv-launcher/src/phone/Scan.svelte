@@ -8,7 +8,6 @@
   import PhoneImportMini from "../components/PhoneImportMini.svelte";
   import PhoneImportPage from "../components/PhoneImportPage.svelte";
   import PhoneImportPermission from "../components/PhoneImportPermission.svelte";
-  import PhoneImportSwitch from "../components/PhoneImportSwitch.svelte";
   import { inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { depthLabel, SCAN_DEPTHS, SCAN_ENC_OPTIONS, scanLocked, scanNote, ScanPick } from "../lib/import-flow.svelte";
@@ -45,21 +44,18 @@
           <div class="lbl" id="p-lbl-depth">{t("子文件夹层数")}</div>
           <div class="seg" {@attach segGlide} role="group" aria-labelledby="p-lbl-depth">
             {#each SCAN_DEPTHS as n (n)}
-              <button class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
+              <button disabled={scan.adding || scan.done} class:on={scan.depth === n} aria-pressed={scan.depth === n} aria-label={depthLabel(n)} onclick={() => scan.setDepth(n)}
                 >{n}</button
               >
             {/each}
           </div>
-          <div class="watch">
-            <span style="flex: 1; font-size: 15px">{t("以后自动发现新游戏")}</span>
-            <PhoneImportSwitch checked={scan.watch} label={t("以后自动发现新游戏")} onchange={(v) => (scan.watch = v)} />
-          </div>
         </div>
 
+        {#if scan.phase === "ready" && scan.error}<div class="status err" role="alert">{scan.error}</div>{/if}
         {#if scan.phase !== "ready"}
           <div class="status" class:err={scan.phase === "error"} role="status">{scan.phase === "error" ? scan.error : scan.copyStatus || (scan.phase === "picking" ? t("正在选择文件夹…") : t("正在查找游戏…"))}</div>
         {:else}
-                <section aria-labelledby="p-h-found" style="display: flex; flex-direction: column; gap: 6px">
+                <section inert={scan.adding || scan.done} aria-labelledby="p-h-found" style="display: flex; flex-direction: column; gap: 6px">
           <div style="display: flex; align-items: center; gap: 12px">
             <h2 id="p-h-found" class="lbl" style="margin: 0; flex: 1">{t("找到")} {scan.list.length} {t("个")}</h2>
             {#if scan.pickable.length > 0}
@@ -82,7 +78,7 @@
                 </span>
               </label>
               <div class="sub">
-                <span style="flex: 1; min-width: 0; display: flex">
+                <span class="program">
                   {#if locked}
                     <span class="mono ell" style="color: var(--fg2)">{g.exe}</span>
                   {:else}
@@ -108,7 +104,7 @@
 
     {#if !sheetOpen}
       <PhoneImportFooter>
-        <button class="primary" onclick={() => scan.add()} disabled={scan.adding || (!scan.done && scan.chosen.length === 0)}>{scan.addLabel}</button>
+        <button class="primary" onclick={() => scan.add()} disabled={!scan.canAdd}>{scan.addLabel}</button>
       </PhoneImportFooter>
     {/if}
   </div>
@@ -139,7 +135,7 @@
     display: flex;
     flex-direction: column;
   }
-  :global([data-panels="cards"]) .body > div:has(.watch),
+  :global([data-panels="cards"]) .body > div:has(.seg),
   :global([data-panels="cards"]) .body > section {
     background: var(--panel);
     box-shadow: var(--shadow);
@@ -209,13 +205,6 @@
     background: var(--seg-on);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
   }
-  .watch {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    min-height: 52px;
-    border-bottom: 1px solid var(--line);
-  }
   .link {
     font-size: 14px;
     padding: 10px 0;
@@ -277,11 +266,16 @@
     outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
+  .program { display: flex; min-width: 0; flex: 1 1 auto; }
   .sub {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 10px;
     padding-left: 34px;
+  }
+  @media (max-width: 360px) {
+    .sub { padding-left: 0; }
   }
   .ell {
     white-space: nowrap;

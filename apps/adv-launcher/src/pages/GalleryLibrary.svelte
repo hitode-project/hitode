@@ -27,7 +27,7 @@
   import SettingsAccent from "../components/SettingsAccent.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import { device } from "../lib/device.svelte";
-  import { dialogFocus } from "../lib/dialog-focus";
+  import { dialogFocus, libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { gameStorage, type GameCopy } from "../lib/game-storage.svelte";
   import { lastGame } from "../lib/last-game.svelte";
 import { library, type LibraryView } from "../lib/library.svelte";
@@ -76,7 +76,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   let modalDialog = $state<{ kind: "cover" | "vndb" | "rename"; gameId: string } | null>(null);
   const manage = $derived(manageId ? library.get(manageId) : undefined);
   const modalGame = $derived(modalDialog ? library.get(modalDialog.gameId) : undefined);
-  let undo = $state(false);
+  const undo = $derived(view.removal);
   let overview = $state(false);
   let last = $state<string | null>(null);
   let headerEl = $state<HTMLElement>();
@@ -94,7 +94,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
   const current = $derived(feature ?? selected);
   const paused = $derived(!!manage || !!modalGame || inspector || sorting || palette);
   const canClose = $derived(
-    !!current || searching || !!query || palette || inspector || (overview && !collage && !!items.length),
+    (collage && !!selected) || searching || !!query || palette || inspector || (overview && !collage && !!items.length),
   );
 
   function pick(game: Game) {
@@ -138,7 +138,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     await gameStorage.removeGame(game.id, copy);
     closeManage();
     inspector = false;
-    undo = !copy;
+    view.removed(game, !!copy);
   }
   function clear() {
     view.clearSelection();
@@ -154,7 +154,6 @@ import { library, type LibraryView } from "../lib/library.svelte";
       query = "";
       input?.blur();
     } else if (collage) clear();
-    else if (feature) browse();
     else dismissOverview();
     return true;
   }
@@ -178,8 +177,8 @@ import { library, type LibraryView } from "../lib/library.svelte";
     if (modalDialog && !modalGame) modalDialog = null;
   });
   $effect(() => {
-    if (!undo) return;
-    const timer = setTimeout(() => (undo = false), 5000);
+    if (!undo || undo.busy) return;
+    const timer = setTimeout(() => (view.removal = null), 5000);
     return () => clearTimeout(timer);
   });
   $effect(() => {
@@ -200,7 +199,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
       manage ||
       modalGame ||
       sorting ||
-      document.querySelector(".add-game .options, dialog[open], [role=dialog], .intro-source-menu")
+      libraryShortcutsBlocked()
     )
       return;
     if (e.key === "Escape" && canClose) {
@@ -424,13 +423,11 @@ import { library, type LibraryView } from "../lib/library.svelte";
   {/if}
   {#if undo}
     <div class="undo" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
-      {t("已从游戏库移除")}
+      {t(undo.failed ? "撤销失败，请重试。" : "已从游戏库移除")}
       <button
         class="quiet"
-        onclick={() => {
-          void library.undoRemove();
-          undo = false;
-        }}>{t("撤销")}</button
+        disabled={undo.busy}
+        onclick={() => void view.undoRemoval()}>{t("撤销")}</button
       >
     </div>
   {/if}
@@ -496,6 +493,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     onremove={(copy) => removeFromMenu(target, copy)}
   />
 {:else if manage}
+  {@const target = manage}
   <PhoneManageSheet
     game={manage}
     returnTo={current?.id ?? null}
@@ -503,7 +501,7 @@ import { library, type LibraryView } from "../lib/library.svelte";
     onremoved={(deleted) => {
       closeManage();
       inspector = false;
-      undo = !deleted;
+      view.removed(target, deleted);
     }}
   />
 {/if}

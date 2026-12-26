@@ -1,6 +1,11 @@
 const FOCUSABLE = "a[href], button, input, select, textarea, summary, [tabindex]";
 const LAYER = 'dialog, [role="dialog"], [role="alertdialog"], [role="menu"], [aria-modal="true"]';
 
+/** Library-wide shortcuts must not move focus out of a foreground layer. */
+export function libraryShortcutsBlocked(): boolean {
+  return !!document.querySelector('.add-game .options, dialog[open], [role="dialog"], [aria-modal="true"], [role="menu"], .intro-source-menu');
+}
+
 /** Where focus goes back to when a dialog closes, best first. */
 const openers = new WeakMap<Element, HTMLElement[]>();
 let left: EventTarget | null = null;

@@ -481,13 +481,13 @@ impl Display {
         &self.pools
     }
     /// Whether the selected model is installed, taking a finished build.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn upscaler_ready(&mut self, queue: &mut Queue) -> bool {
         self.install(queue).unwrap() || self.upscaled.is_some()
     }
     /// Service until the upscaler is installed and has drawn the shown frame.
     /// `upscaler_ready` alone installs it without drawing.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn service_upscaler(&mut self, queue: &mut Queue) {
         while self.upscaled.is_none() || self.deferred.is_some() {
             self.service(queue).unwrap();
@@ -515,12 +515,12 @@ impl Display {
         self.single
     }
     /// The base image the compositor shows last.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn shown_base(&self) -> Image {
         shown(&self.screen, LayerId::Base).unwrap().image().clone()
     }
     /// The upscaler's whole output, resampled 1:1 into a readable image.
-    #[cfg(test)]
+    #[cfg(all(test, any(target_vendor = "apple", target_os = "android")))]
     pub(crate) fn upscaled_copy(&mut self, queue: &mut Queue) -> Image {
         use adv_gpu::{encode, resource};
         let u = self.upscaled.as_ref().expect("upscaler");

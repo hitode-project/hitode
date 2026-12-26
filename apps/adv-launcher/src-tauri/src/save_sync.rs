@@ -39,6 +39,8 @@
 //!      executable-fingerprint mismatches require explicit `CompatResolution`,
 //!      and single-set failures never abort other sets in the same game.
 
+pub(crate) mod history;
+
 use crate::library::{self, LibraryGame};
 use crate::save_archive::{
     SnapshotGroup, SnapshotRegistryGroup, is_safe_save_registry_key, is_unsafe_import_target,
@@ -139,6 +141,8 @@ pub struct SyncLocalState {
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     subtitles: SubtitlePreferences,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    history: BTreeMap<String, history::Sharing>,
     /// Explicit manual cross-device work-key overrides (`local_game_id -> work_key`).
     #[serde(default)]
     pub work_key_overrides: BTreeMap<String, String>,
@@ -781,6 +785,8 @@ pub struct DeviceHeadsDoc {
     pub version: u32,
     #[serde(default, skip_serializing_if = "SubtitlePreferences::is_empty")]
     pub(crate) subtitles: SubtitlePreferences,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) play_history: BTreeMap<String, history::Counters>,
     pub device_id: String,
     pub device_name: String,
     pub platform: String,
@@ -797,7 +803,7 @@ pub enum HeadFetchResult {
     NotFound,
     NotModified,
     Fetched {
-        doc: DeviceHeadsDoc,
+        doc: Box<DeviceHeadsDoc>,
         etag: Option<String>,
     },
 }
@@ -1952,7 +1958,7 @@ fn fetch_all_device_heads(
             && validate_device_heads(&doc, id).is_ok()
             && doc.seq >= newest
         {
-            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc });
+            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc: *doc });
         }
         if let Some(cached) = head_cache.get(&key) {
             docs.push(cached.doc.clone());
@@ -1974,6 +1980,7 @@ fn fetch_self_device_heads(
         HeadFetchResult::Fetched { doc, etag }
             if validate_device_heads(&doc, &identity.device_id).is_ok() && doc.seq >= prev_seq =>
         {
+            let doc = *doc;
             head_cache.insert(
                 ckey,
                 CachedDeviceHeads {
@@ -1991,6 +1998,7 @@ fn fetch_self_device_heads(
                     HeadFetchResult::Fetched { doc, etag }
                         if validate_device_heads(&doc, &identity.device_id).is_ok() =>
                     {
+                        let doc = *doc;
                         head_cache.insert(
                             ckey,
                             CachedDeviceHeads {
@@ -2027,6 +2035,7 @@ fn empty_device_heads(identity: &DeviceIdentity) -> DeviceHeadsDoc {
         seq: 0,
         updated_at: library::now(),
         subtitles: SubtitlePreferences::default(),
+        play_history: BTreeMap::new(),
         works: BTreeMap::new(),
     }
 }
@@ -3708,6 +3717,7 @@ fn sync_game_once(
     let mut dirty_self_doc = false;
     for former in &snap.former_keys {
         dirty_self_doc |= self_doc.works.remove(former).is_some();
+        dirty_self_doc |= self_doc.play_history.remove(former).is_some();
     }
     // Moving to a new device copies the identity, and the old device may stay in
     // use, so the heads under this device's own name can be the other one's.
@@ -3776,6 +3786,12 @@ fn sync_game_once(
     let local = &working_state.subtitles;
     let shared = &mut self_doc.subtitles;
     if transport.protected() {
+        dirty_self_doc |= history::publish(
+            &working_state,
+            game,
+            &snap.work_key,
+            &mut self_doc.play_history,
+        );
         if let Some(game_settings) = local.games.get(&game.id) {
             if shared.games.get(&snap.work_key) != Some(game_settings)
                 || shared.global != local.global
@@ -3799,6 +3815,10 @@ fn sync_game_once(
         }
     }
 
+    if !transport.protected() && !self_doc.play_history.is_empty() {
+        self_doc.play_history.clear();
+        dirty_self_doc = true;
+    }
     for ssid in all_sync_ids {
         let local_set = snap.local_sets.get(&ssid);
         let remote_cands = remotes_by_sync_id.get(&ssid).cloned().unwrap_or_default();
@@ -3864,6 +3884,15 @@ fn sync_game_once(
     let head_published = matches!(put, Some(HeadPut::Written(_)));
 
     with_sync_state_mut(data_dir, |state| {
+        if transport.protected() {
+            history::receive(
+                state,
+                game,
+                &snap.work_key,
+                &remote_docs,
+                &snap.identity.device_id,
+            );
+        }
         for (k, v) in working_state.set_ancestors {
             state.set_ancestors.insert(k, v);
         }
@@ -4869,6 +4898,7 @@ pub(crate) fn build_local_device_heads_doc(
     let state = load_sync_state(data_dir);
     let mut works: BTreeMap<String, BTreeMap<String, RemoteSetHead>> = BTreeMap::new();
     let mut latest_updated = identity.created_at;
+    let mut play_history = BTreeMap::new();
     let mut subtitles = SubtitlePreferences {
         global: state.subtitles.global.clone(),
         ..Default::default()
@@ -4878,6 +4908,7 @@ pub(crate) fn build_local_device_heads_doc(
         let Some(work_key) = resolve_work_key(game, &state, &identity.device_id, None) else {
             continue;
         };
+        history::publish(&state, game, &work_key, &mut play_history);
         if let Some(data) = state.subtitles.games.get(&game.id) {
             subtitles.games.insert(work_key.clone(), data.clone());
         }
@@ -4947,6 +4978,7 @@ pub(crate) fn build_local_device_heads_doc(
         seq: state.local_head_seq.max(1),
         updated_at: latest_updated,
         subtitles,
+        play_history,
         works,
     })
 }
@@ -5184,7 +5216,7 @@ mod tests {
                 return Ok(HeadFetchResult::NotModified);
             }
             Ok(HeadFetchResult::Fetched {
-                doc,
+                doc: Box::new(doc),
                 etag: Some(etag),
             })
         }
@@ -5614,6 +5646,47 @@ mod tests {
         assert!(sync_game_core(&dev.game, &dev.roots(), &dev.reg, &remote, &|| true).is_err());
     }
 
+    // spec: HOST-VNDB-8
+    #[test]
+    fn history_is_opt_in_protected_and_deduplicated() {
+        let mut remote = MemorySyncTransport::new();
+        let mut a = TestDevice::new("A", "a", Some("v100"), b"EXE", 932);
+        let b = TestDevice::new("B", "b", Some("v100"), b"EXE", 932);
+        a.game.play_seconds = 70;
+        a.game.daily.insert("2026-01-01".into(), 70);
+        let enable = |d: &TestDevice| {
+            with_sync_state_mut(&d.data_dir, |s| {
+                s.history
+                    .insert(d.game.id.clone(), history::Sharing::new("vndb:v100".into()));
+            })
+            .unwrap()
+        };
+        enable(&a);
+        a.sync(&remote).unwrap();
+        assert!(
+            remote
+                .inner
+                .lock()
+                .unwrap()
+                .heads
+                .values()
+                .all(|(_, d)| d.play_history.is_empty())
+        );
+        remote.id = "mem:protected".into();
+        a.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        let mut shown = b.game.clone();
+        history::present(&b.data_dir, std::slice::from_mut(&mut shown));
+        assert_eq!(shown.play_seconds, 0);
+        enable(&b);
+        b.sync(&remote).unwrap();
+        b.sync(&remote).unwrap();
+        history::present(&b.data_dir, std::slice::from_mut(&mut shown));
+        assert_eq!(shown.play_seconds, 70);
+        assert_eq!(shown.daily["2026-01-01"], 70);
+        assert_eq!(b.game.play_seconds, 0);
+    }
+
     // spec: HOST-SAVE-8, HOST-OVL-11
     #[test]
     fn subtitle_sharing_requires_protection_and_opt_in_at_both_ends() {
@@ -6030,6 +6103,7 @@ mod tests {
             seq: 1,
             updated_at: 10,
             subtitles: SubtitlePreferences::default(),
+            play_history: BTreeMap::new(),
             works: BTreeMap::new(),
         };
         rogue_doc

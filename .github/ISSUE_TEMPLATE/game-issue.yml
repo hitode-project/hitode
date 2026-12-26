@@ -18,8 +18,8 @@ body:
   - type: input
     id: patch
     attributes:
-      label: Patch / 补丁
-      description: Patch name and version, “none” or “version unknown”. / 请写明补丁名称和版本，如「某组汉化 v1.2」。没打补丁可写「无补丁」，不清楚版本可写「版本未知」。
+      label: Game version and patches / 游戏版本与补丁
+      description: Include the edition you played and any patches, or write “unknown”. / 请注明本次游玩的版本和所用补丁，如「Steam 版 v1.2 + 汉化补丁 v2.0」或「初回版 v1.0，无补丁」。不确定可写「不清楚」。
   - type: dropdown
     id: platform
     attributes:

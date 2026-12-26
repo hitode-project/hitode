@@ -4,7 +4,7 @@
 const cache = new Map<string, string>();
 
 /** Decodes a base64 ThumbHash string into RGBA pixels and dimensions. */
-export function decodeThumbHash(base64: string): { w: number; h: number; rgba: Uint8ClampedArray } | null {
+export function decodeThumbHash(base64: string): { w: number; h: number; rgba: Uint8ClampedArray<ArrayBuffer> } | null {
   let bytes: Uint8Array;
   try {
     const raw = atob(base64.trim());
@@ -52,37 +52,40 @@ export function decodeThumbHash(base64: string): { w: number; h: number; rgba: U
   const w = Math.round(ratio > 1 ? 32 : 32 * ratio);
   const h = Math.round(ratio > 1 ? 32 / ratio : 32);
   const rgba = new Uint8ClampedArray(w * h * 4);
-  const fx: number[] = [];
-  const fy: number[] = [];
+  // The horizontal basis repeats on every row. The vertical coefficients
+  // repeat across the row. Keep the calculation in double precision.
+  const nx = Math.max(lx, hasAlpha ? 5 : 3);
+  const ny = Math.max(ly, hasAlpha ? 5 : 3);
+  const fx = new Float64Array(w * nx);
+  const fy = new Float64Array(ny);
+  for (let x = 0; x < w; x++) {
+    for (let cx = 0; cx < nx; cx++) fx[x * nx + cx] = Math.cos((Math.PI / w) * (x + 0.5) * cx);
+  }
 
   for (let y = 0, i = 0; y < h; y++) {
+    for (let cy = 0; cy < ny; cy++) fy[cy] = Math.cos((Math.PI / h) * (y + 0.5) * cy) * 2;
     for (let x = 0; x < w; x++, i += 4) {
+      const offset = x * nx;
       let l = lDc, p = pDc, q = qDc, a = aDc;
-      for (let cx = 0, n = Math.max(lx, hasAlpha ? 5 : 3); cx < n; cx++) {
-        fx[cx] = Math.cos((Math.PI / w) * (x + 0.5) * cx);
-      }
-      for (let cy = 0, n = Math.max(ly, hasAlpha ? 5 : 3); cy < n; cy++) {
-        fy[cy] = Math.cos((Math.PI / h) * (y + 0.5) * cy);
-      }
       for (let cy = 0, j = 0; cy < ly; cy++) {
-        const fy2 = fy[cy]! * 2;
+        const fy2 = fy[cy]!;
         for (let cx = cy ? 0 : 1; cx * ly < lx * (ly - cy); cx++, j++) {
-          l += lAc[j]! * fx[cx]! * fy2;
+          l += lAc[j]! * fx[offset + cx]! * fy2;
         }
       }
       for (let cy = 0, j = 0; cy < 3; cy++) {
-        const fy2 = fy[cy]! * 2;
+        const fy2 = fy[cy]!;
         for (let cx = cy ? 0 : 1; cx < 3 - cy; cx++, j++) {
-          const f = fx[cx]! * fy2;
+          const f = fx[offset + cx]! * fy2;
           p += pAc[j]! * f;
           q += qAc[j]! * f;
         }
       }
       if (hasAlpha) {
         for (let cy = 0, j = 0; cy < 5; cy++) {
-          const fy2 = fy[cy]! * 2;
+          const fy2 = fy[cy]!;
           for (let cx = cy ? 0 : 1; cx < 5 - cy; cx++, j++) {
-            a += aAc[j]! * fx[cx]! * fy2;
+            a += aAc[j]! * fx[offset + cx]! * fy2;
           }
         }
       }
@@ -104,6 +107,7 @@ export function thumbHashDataUrl(base64: string | undefined): string | null {
   const hit = cache.get(base64);
   if (hit !== undefined) return hit || null;
   const decoded = decodeThumbHash(base64);
+  if (cache.size >= 256) cache.delete(cache.keys().next().value!);
   if (!decoded) {
     cache.set(base64, "");
     return null;
@@ -113,10 +117,9 @@ export function thumbHashDataUrl(base64: string | undefined): string | null {
   canvas.height = decoded.h;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  ctx.putImageData(new ImageData(new Uint8ClampedArray(decoded.rgba), decoded.w, decoded.h), 0, 0);
+  ctx.putImageData(new ImageData(decoded.rgba, decoded.w, decoded.h), 0, 0);
   const url = canvas.toDataURL("image/png");
   canvas.width = canvas.height = 0;
-  if (cache.size >= 256) cache.delete(cache.keys().next().value!);
   cache.set(base64, url);
   return url;
 }

@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import { libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { onDestroy, tick, untrack } from "svelte";
   import { cubicInOut } from "svelte/easing";
   import { MediaQuery } from "svelte/reactivity";
@@ -278,7 +279,7 @@
       event.altKey ||
       event.metaKey ||
       event.ctrlKey ||
-      document.querySelector(".add-game .options, [role=dialog], .intro-source-menu")
+      libraryShortcutsBlocked()
     )
       return;
     if (

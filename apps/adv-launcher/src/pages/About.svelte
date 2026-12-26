@@ -574,7 +574,8 @@
     border-top: 1px solid var(--line);
   }
   .toggle-btn {
-    height: 30px;
+    min-height: 30px;
+    flex: none;
     padding: 0 12px;
     border-radius: var(--radius-pill);
   }

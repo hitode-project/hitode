@@ -1,3 +1,4 @@
+import { libraryShortcutsBlocked } from "./dialog-focus";
 import { tick } from "svelte";
 import type { Action } from "svelte/action";
 import { arrowIndex, coverSlots, moveTo } from "./arrange";
@@ -317,7 +318,7 @@ export const cardDrag: Action<HTMLElement, CardDragOptions> = (grid, initial) =>
   }
 
   function key(event: KeyboardEvent) {
-    if (!event.altKey || !options.movable || drag || !event.key.startsWith("Arrow")) return;
+    if (!event.altKey || !options.movable || drag || !event.key.startsWith("Arrow") || libraryShortcutsBlocked()) return;
     const target = event.target as HTMLElement;
     if (target.closest("input, select, textarea, [contenteditable], [role=dialog]")) return;
     const focused = cardOf(target);

@@ -7,6 +7,39 @@ use tauri::{AppHandle, Manager, Runtime};
 
 pub mod delivery;
 
+/// A session may end while its snapshot is queued. Only a timeout supplies
+/// evidence about how quickly the execution thread answered.
+#[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
+pub(crate) fn live_snapshot(
+    reply: Result<adv_report::RunSummary, std::sync::mpsc::RecvTimeoutError>,
+) -> adv_report::RunSummary {
+    use std::sync::mpsc::RecvTimeoutError;
+
+    match reply {
+        Ok(summary) => summary,
+        Err(RecvTimeoutError::Disconnected) => adv_report::RunSummary::default(),
+        Err(RecvTimeoutError::Timeout) => adv_report::RunSummary {
+            run: Some(adv_report::RunInfo {
+                jit: true,
+                stop: adv_report::StopReason::LiveSnapshot,
+                exit_code: None,
+                processes: 1,
+                failed_is_child: false,
+                crash: None,
+                dialogs_shown: 0,
+                present_size: None,
+            }),
+            hang: Some(adv_report::HangSnapshot {
+                exec_thread_responsive: false,
+                idle_wait_pct: None,
+                threads: Vec::new(),
+                top_boundaries: Vec::new(),
+            }),
+            ..Default::default()
+        },
+    }
+}
+
 /// The report fields the user cannot remove (`ReportBase` in report.ts).
 #[derive(Serialize)]
 pub struct ReportBase {
@@ -224,6 +257,28 @@ pub async fn share_report(app: AppHandle, path: PathBuf) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    // spec: REPORT-DIAG-1
+    #[test]
+    fn a_dropped_snapshot_sender_does_not_count_as_a_timeout() {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+
+        let ended = super::live_snapshot(Err(Disconnected));
+        assert_eq!(ended, adv_report::RunSummary::default());
+
+        let late = super::live_snapshot(Err(Timeout));
+        assert_eq!(late.run.unwrap().stop, adv_report::StopReason::LiveSnapshot);
+        assert!(!late.hang.unwrap().exec_thread_responsive);
+
+        let captured = adv_report::RunSummary {
+            timeline: Some(adv_report::Timeline {
+                frames: 12,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(super::live_snapshot(Ok(captured.clone())), captured);
+    }
+
     // spec: REPORT-SAVE-5
     #[test]
     fn email_encodes_fields_for_one_fixed_recipient() {
