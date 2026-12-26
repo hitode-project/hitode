@@ -1,6 +1,7 @@
 <script lang="ts">
+  import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import Subpage from "../components/Subpage.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
@@ -72,6 +73,8 @@
 
   let cloudEncrypt = $state(true);
   let cloudPassphrase = $state("");
+  let passphraseField = $state<HTMLInputElement>();
+  let passphraseError = $state(false);
   let showPassphrase = $state(false);
   let revealedPassphrase = $state<string | null>(null);
   let editingPassphrase = $state(false);
@@ -86,7 +89,7 @@
   let importBundleText = $state("");
   let importProtectCode = $state("");
 
-  let pendingConfirm = $state<{ text: string; label: string; act: () => Promise<void> } | null>(null);
+  let pendingConfirm = $state<Confirmation | null>(null);
 
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
   const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v2e#"));
@@ -366,12 +369,6 @@
     };
   }
 
-  async function confirmPending() {
-    const ask = pendingConfirm;
-    pendingConfirm = null;
-    if (ask) await ask.act();
-  }
-
   async function saveCloudSettings() {
     if (
       cloudKind !== "none" &&
@@ -379,9 +376,15 @@
       !cloudPassphrase.trim() &&
       !(cloudView?.hasPassphrase && sameSavedCloudBackend)
     ) {
-      error = t("开启端到端加密前，请输入加密口令");
+      error = "";
+      notice = "";
+      passphraseError = true;
+      await tick();
+      passphraseField?.focus({ preventScroll: true });
+      passphraseField?.scrollIntoView({ block: "center" });
       return;
     }
+    passphraseError = false;
     await run(async () => {
       cloudSync.notifyConfigChanged();
       const updated = await configureCloud(buildCloudInput());
@@ -408,6 +411,7 @@
     notice = "";
     try {
       cloudPassphrase = await generateCloudPassphrase();
+      passphraseError = false;
       showPassphrase = true;
       revealedPassphrase = null;
       notice = t("已生成恢复密钥，请妥善保存");
@@ -585,21 +589,7 @@
   {/if}
 
   {#if pendingConfirm}
-    <div class="confirm-bar" role="alertdialog" aria-label={t("确认操作")}>
-      <span class="confirm-text">{pendingConfirm.text}</span>
-      <div class="confirm-acts">
-        <button class="quiet" disabled={busy} onclick={() => (pendingConfirm = null)}>
-          {t("取消")}
-        </button>
-        <button
-          class="primary destructive-button"
-          disabled={busy}
-          onclick={() => void confirmPending()}
-        >
-          {pendingConfirm.label}
-        </button>
-      </div>
-    </div>
+    <ActionConfirmation request={pendingConfirm} {busy} onclose={() => (pendingConfirm = null)} />
   {/if}
 
   {#if loading}
@@ -912,6 +902,7 @@
           label={t("云端服务")}
           value={cloudKind}
           onpick={(v) => {
+            passphraseError = false;
             cloudKind = v as "none" | "webDav" | "s3";
             error = "";
             notice = "";
@@ -1150,7 +1141,7 @@
               touch={device.touch}
               label={t("端到端加密")}
               checked={cloudEncrypt}
-              onchange={(v) => (cloudEncrypt = v)}
+              onchange={(v) => { cloudEncrypt = v; passphraseError = false; }}
             />
           </div>
 
@@ -1215,6 +1206,10 @@
               {:else}
                 <input
                   id="cloud-e2ee-passphrase"
+                  bind:this={passphraseField}
+                  aria-invalid={passphraseError}
+                  aria-describedby={passphraseError ? "cloud-key-error" : undefined}
+                  oninput={() => (passphraseError = false)}
                   name="hitode-e2ee-passphrase"
                   class="field"
                   class:mono={showPassphrase}
@@ -1227,6 +1222,9 @@
                   }
                   bind:value={cloudPassphrase}
                 />
+                {#if passphraseError}
+                  <p class="alert" id="cloud-key-error" role="alert">{t("开启端到端加密前，请输入加密口令")}</p>
+                {/if}
               {/if}
             </div>
           {/if}
@@ -1558,32 +1556,6 @@
   }
   .status {
     color: var(--fg2);
-  }
-  .confirm-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-    padding: 12px 14px;
-    border-radius: 10px;
-    background: var(--pop);
-    border: 1px solid var(--line);
-  }
-  .confirm-text {
-    font-size: 13px;
-    color: var(--fg);
-    flex: 1 1 200px;
-  }
-  .confirm-acts {
-    display: flex;
-    gap: 8px;
-  }
-  .destructive-button {
-    background: var(--danger);
-  }
-  :global(:root[data-theme="dark"]) .destructive-button {
-    color: var(--bg);
   }
   .empty,
   .hint {

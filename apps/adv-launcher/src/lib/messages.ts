@@ -939,6 +939,7 @@ export const messages: Record<string, [string, string]> = {
     "This cannot be undone. You can still withdraw anonymous reports separately.",
     "この操作は元に戻せません。送信済みの匿名レポートは引き続き個別に取り消せます。",
   ],
+  "删除「{0}」中 {1} 的备份（{2}）？此操作无法撤销。": ["Delete the {1} backup ({2}) from “{0}”? This cannot be undone.", "「{0}」の {1} のバックアップ（{2}）を削除しますか？この操作は取り消せません。"],
   "删除失败，请重试。": ["Could not delete. Try again.", "削除できませんでした。もう一度お試しください。"],
   "确认清空": ["Confirm clear", "消去する"],
   "暂无崩溃报告": ["No crash reports yet", "クラッシュレポートはありません"],

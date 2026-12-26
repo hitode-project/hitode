@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { nav } from "../lib/nav.svelte";
   import Icon from "./Icon.svelte";
   import { storageSize } from "../lib/storage";
   import { segGlide } from "../lib/seg-glide";
@@ -30,6 +31,10 @@
   let plan = $state<ImportPlan | null>(null);
   let loading = $state(false);
   let running = $state(false);
+  $effect(() => nav.onBack(() => {
+    if (!running) onclose();
+    return true;
+  }));
   let error = $state("");
 
   let selectedFiles = $state<Record<string, boolean>>({});
