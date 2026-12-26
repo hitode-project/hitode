@@ -1,7 +1,6 @@
 # Builds a version tag into a draft release: the macOS DMG, both iOS IPAs,
 # the signed Android APK, license texts, the Wine source and checksums.
-# Signing waits for a maintainer to approve the `release` environment; the
-# maintainer tests the draft's files on devices, edits its notes and publishes.
+# Each platform produces its own artifacts. Only the draft waits for all three.
 name: Release
 
 on:
@@ -44,20 +43,21 @@ env:
   XCODE: /Applications/Xcode_26.6.app
 
 jobs:
-  build:
-    name: build (${{ matrix.platform }})
-    runs-on: ${{ matrix.platform == 'android' && 'ubuntu-24.04' || 'macos-26' }}
+  build-macos:
+    name: build (macos)
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'macos' }}
+    runs-on: macos-26
     timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        platform: ${{ fromJSON((inputs.platform || 'all') == 'all' && '["macos","ios","android"]' || format('["{0}"]', inputs.platform)) }}
+    env:
+      RUST_TARGET: aarch64-apple-darwin
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - &checkout-tag
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ env.TAG }}
           persist-credentials: false
-      - name: Check the tag against the workspace version
+      - &check-version
+        name: Check the tag against the workspace version
         run: |
           # A suffix after the version, as in v0.2.3-ci.1, marks a trial run.
           version="${TAG#v}"
@@ -65,59 +65,39 @@ jobs:
           test "$(node --print "require('./apps/adv-launcher/package.json').version")" = "${version%%-*}"
           echo "VERSION=$version" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/dist"
-      - name: Install toolchains
+      - &setup-xcode
+        name: Select Xcode
         run: |
-          if [[ "${{ matrix.platform }}" != android ]]; then
-            sudo xcode-select --switch "$XCODE"
-            xcodebuild -version
-            echo "LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib" >> "$GITHUB_ENV"
-          else
-            sudo apt-get update
-            sudo apt-get install -y libclang-dev
-            libclang=$(find /usr/lib -name 'libclang*.so*' -print -quit)
-            test -n "$libclang"
-            echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
-          fi
+          sudo xcode-select --switch "$XCODE"
+          xcodebuild -version
+          echo "LIBCLANG_PATH=$(dirname "$(dirname "$(xcrun --find clang)")")/lib" >> "$GITHUB_ENV"
+      - &setup-rust
+        name: Install Rust toolchain
+        run: |
           rustup toolchain install --no-self-update
-          case "${{ matrix.platform }}" in
-            macos) rustup target add aarch64-apple-darwin ;;
-            ios) rustup target add aarch64-apple-ios ;;
-            android) rustup target add aarch64-linux-android ;;
-          esac
+          rustup target add "$RUST_TARGET"
           rustc --version
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - &setup-node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '24'
-      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
-        if: matrix.platform == 'android'
-        with:
-          distribution: temurin
-          java-version: '21'
-      - name: Install the Android NDK
-        if: matrix.platform == 'android'
-        run: |
-          ndk=28.2.13676358
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" "build-tools;36.0.0" "platforms;android-36" > /dev/null
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
-      - name: Install the launcher's packages
+      - &install-launcher
+        name: Install the launcher's packages
         run: |
           npm install --global "$(node --print "require('./apps/adv-launcher/package.json').packageManager")"
           pnpm --dir apps/adv-launcher install --frozen-lockfile
-      - name: Fetch the pinned Wine build
+      - &fetch-wine
+        name: Fetch the pinned Wine build
         run: |
           mkdir -p "$RUNNER_TEMP/wine"
           python3 tools/release/fetch_wine.py "$RUNNER_TEMP/wine"
           echo "ADV_WINE_DIST=$RUNNER_TEMP/wine/wine11-sse-strip" >> "$GITHUB_ENV"
-
       - name: Build the macOS app
-        if: matrix.platform == 'macos'
         run: |
           python3 tools/macos/build.py --ffmpeg-only
           cd apps/adv-launcher
           PATH="$GITHUB_WORKSPACE/target/macos-ffmpeg/bin:$PATH" pnpm tauri build --ci --target aarch64-apple-darwin --bundles app
       - name: Sign ad hoc and make the DMG
-        if: matrix.platform == 'macos'
         run: |
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage"
@@ -136,16 +116,35 @@ jobs:
           COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/Hitode-$VERSION-macos-arm64.app.tar.gz" \
             -C "$stage" Hitode.app
       - name: Collect license texts
-        if: matrix.platform == 'macos'
         run: |
           cargo fetch --locked --manifest-path apps/adv-launcher/src-tauri/Cargo.toml
           name="Hitode-$VERSION-licenses"
           python3 tools/release/licenses.py "$RUNNER_TEMP/$name" "$VERSION" "$RUNNER_TEMP/wine/wine-11.0"
           (cd "$RUNNER_TEMP" && zip -qrX "dist/$name.zip" "$name")
           cp "$RUNNER_TEMP/wine/wine-11.0.tar.xz" "$RUNNER_TEMP/dist/"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macos
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
 
+  build-ios:
+    name: build (ios)
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'ios' }}
+    runs-on: macos-26
+    timeout-minutes: 150
+    env:
+      RUST_TARGET: aarch64-apple-ios
+    steps:
+      - *checkout-tag
+      - *check-version
+      - *setup-xcode
+      - *setup-rust
+      - *setup-node
+      - *install-launcher
+      - *fetch-wine
       - name: Build the iOS app
-        if: matrix.platform == 'ios'
         run: |
           python3 apps/adv-launcher/scripts/icons.py
           python3 tools/macos/build.py --ios
@@ -157,7 +156,6 @@ jobs:
           if codesign -dv "$RUNNER_TEMP/ipa/Payload/Hitode.app" 2>/dev/null; then echo "tauri signed the IPA"; exit 1; fi
 
       - name: Sign the iOS IPAs with their entitlements
-        if: matrix.platform == 'ios'
         run: |
           brew install ldid
           dist="$RUNNER_TEMP/dist"
@@ -172,9 +170,48 @@ jobs:
           fi
           python3 tools/ios/sign_ipa.py "$unsigned" "$dist/Hitode-$VERSION-ios.ipa"
           python3 tools/ios/sign_ipa.py --trollstore "$unsigned" "$dist/Hitode-$VERSION-ios-trollstore.ipa"
+      - &scan-packages
+        name: Scan the packages for private data
+        run: python3 tools/privacy/scan.py --artifacts "$RUNNER_TEMP"/dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ios
+          path: ${{ runner.temp }}/dist/
+          if-no-files-found: error
+          retention-days: 14
 
+  build-android:
+    name: build (android)
+    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'android' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUST_TARGET: aarch64-linux-android
+    steps:
+      - *checkout-tag
+      - *check-version
+      - name: Install libclang
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libclang-dev
+          libclang=$(find /usr/lib -name 'libclang*.so*' -print -quit)
+          test -n "$libclang"
+          echo "LIBCLANG_PATH=$(dirname "$libclang")" >> "$GITHUB_ENV"
+      - *setup-rust
+      - *setup-node
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install the Android NDK
+        run: |
+          ndk=28.2.13676358
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk" "build-tools;36.0.0" "platforms;android-36" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$ndk" >> "$GITHUB_ENV"
+      - *install-launcher
+      - *fetch-wine
       - name: Build the Android APK
-        if: matrix.platform == 'android'
         run: |
           python3 tools/macos/build.py --android
           cd apps/adv-launcher
@@ -186,7 +223,6 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/android/check-apk.py" "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-unsigned.apk"
 
       - name: Collect Android FFmpeg for development hosts
-        if: matrix.platform == 'android'
         run: |
           prefix=(target/android-ffmpeg/*/install)
           out="$RUNNER_TEMP/android-ffmpeg"
@@ -195,25 +231,20 @@ jobs:
           cp "$prefix"/lib/*.a "$out/lib/"
           python3 tools/privacy/scan.py --artifacts "$out"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: matrix.platform == 'android'
         with:
           name: android-ffmpeg
           path: ${{ runner.temp }}/android-ffmpeg/
           if-no-files-found: error
-
-      - name: Scan the packages for private data
-        if: matrix.platform != 'macos'
-        run: python3 tools/privacy/scan.py --artifacts "$RUNNER_TEMP"/dist/*
+      - *scan-packages
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ matrix.platform }}
+          name: android
           path: ${{ runner.temp }}/dist/
           if-no-files-found: error
           retention-days: 14
 
   sign-android:
-    needs: build
-    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'android' }}
+    needs: build-android
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -251,8 +282,7 @@ jobs:
           retention-days: 14
 
   sign-macos:
-    needs: build
-    if: ${{ (inputs.platform || 'all') == 'all' || inputs.platform == 'macos' }}
+    needs: build-macos
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     environment: release
@@ -289,7 +319,7 @@ jobs:
           retention-days: 14
 
   draft:
-    needs: [build, sign-android, sign-macos]
+    needs: [sign-android, build-ios, sign-macos]
     if: ${{ (inputs.platform || 'all') == 'all' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
