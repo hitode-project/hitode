@@ -25,8 +25,6 @@ function read(): CrashEntry[] {
 // The local game id and wall clock never enter the shared file.
 export const failures = $state({
   entries: read(),
-  pending: new Map<string, number>(),
-  unavailable: new Set<string>(),
   stored: true,
 });
 
@@ -50,10 +48,12 @@ export function deleteFailures(target: CrashEntry | "all"): boolean {
   return true;
 }
 
-export async function captureFailure(game: Game, summary: RunSummary) {
+const pending = new Map<string, number>();
+
+export async function captureFailure(game: Game, summary: RunSummary): Promise<CrashEntry | undefined> {
   const id = game.id;
   const ended = Date.now();
-  failures.pending = new Map(failures.pending).set(id, ended);
+  pending.set(id, ended);
   try {
     const ctx = await loadReportContext(game, summary, device.touch);
     const report = buildReport(ctx.base, {
@@ -63,17 +63,14 @@ export async function captureFailure(game: Game, summary: RunSummary) {
       hang: ctx.hang, diagnostics: ctx.diagnostics, perf: ctx.perf, apiGaps: ctx.apiGaps,
     });
     const json = await call<string>("report_json", { report }, JSON.stringify(report));
-    if (failures.pending.get(id) !== ended) return;
-    failures.entries = [{ id, ended, report: JSON.parse(json) }, ...failures.entries.filter((entry) => entry.id !== id)];
-    failures.unavailable.delete(id);
+    if (pending.get(id) !== ended) return;
+    const entry: CrashEntry = { id, ended, report: JSON.parse(json) };
+    failures.entries = [entry, ...failures.entries.filter((item) => item.id !== id)];
     failures.stored = persist(failures.entries);
+    return entry;
   } catch {
-    if (failures.pending.get(id) === ended) failures.unavailable.add(id);
+    return undefined;
   } finally {
-    if (failures.pending.get(id) === ended) {
-      const pending = new Map(failures.pending);
-      pending.delete(id);
-      failures.pending = pending;
-    }
+    if (pending.get(id) === ended) pending.delete(id);
   }
 }

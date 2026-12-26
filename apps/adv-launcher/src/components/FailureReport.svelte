@@ -9,11 +9,10 @@
   import type { ReceiptHistory } from "../lib/receipts.svelte";
   import { nav } from "../lib/nav.svelte";
 
-  let { entry, game, history, inHistory = false }: {
+  let { entry, game, history }: {
     entry: CrashEntry;
     game: Linked | undefined;
     history: ReceiptHistory;
-    inHistory?: boolean;
   } = $props();
   const receipt = $derived(history.forCrash(entry));
   const report = $derived(entry.report);
@@ -57,18 +56,7 @@
     <button class="secondary" disabled={busy} onclick={() => void deliver(false)}><Icon name="file" />{t("导出报告")}</button>
     <button class="secondary" disabled={busy} onclick={() => mail.open(report)}><Icon name="mail" />{t("邮件反馈")}</button>
     <button class="secondary" disabled={busy} onclick={() => void deliver(true)}><Icon name="exit" />GitHub Issue</button>
-    {#if receipt && !receipt.pending}
-      {#if !inHistory}
-        <button class="secondary status" onclick={() => nav.go({ name: "reports" })}>
-          <Icon name="check" /> {t("已匿名提交")} · {t("报告记录")} <Icon name="chevron-right" size={14} />
-        </button>
-      {/if}
-    {:else if history.failed}
-      {#if !inHistory}
-        <p role="alert">{t("无法读取提交记录。")} <button class="quiet" onclick={() => history.load()}>{t("重试")}</button></p>
-      {/if}
-    {:else if !history.loading}
-      {#if receipt && !inHistory}<p>{t("提交结果未确认，仍可撤回")}</p>{/if}
+    {#if !history.loading && !history.failed && (!receipt || receipt.pending)}
       <button class="primary" disabled={busy} onclick={() => nav.go({ name: "report", gameId: entry.id, crash: entry })}>
         {receipt ? t("预览并重试") : t("预览并匿名提交")} <Icon name="chevron-right" size={14} />
       </button>
@@ -90,5 +78,5 @@
   p { margin: 6px 0; font-size: 12px; color: var(--fg2); line-height: 1.6; user-select: text; }
   .links { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 16px; }
   .links button { min-height: 44px; flex: 1 0 auto; padding: 0 10px; border: 1px solid var(--line); }
-  .links .primary, .links .status { flex-basis: 100%; border: none; }
+  .links .primary { flex-basis: 100%; border: none; }
 </style>

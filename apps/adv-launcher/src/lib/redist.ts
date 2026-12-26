@@ -33,18 +33,3 @@ export function missingRuntimeComponent(message: string): RuntimeComponent | nul
   const missing = /^missing_dll:(.+)$/.exec(message);
   return missing?.[1] ? componentForDll(missing[1]) : null;
 }
-
-/**
- * Whether an unprompted exit presented zero frames and should check the game
- * folder for a registry script or `.reg` file before returning to the library.
- */
-export function exitedWithoutFrame(
-  event: { error?: string; summary?: { timeline?: { frames: number } | null } },
-  stopped: boolean,
-  hasSetup: boolean,
-  isScript: boolean,
-): boolean {
-  if ("error" in event && event.error !== undefined) return false;
-  if (stopped || hasSetup || isScript) return false;
-  return event.summary?.timeline?.frames === 0;
-}

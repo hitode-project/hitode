@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { componentForDll, exitedWithoutFrame, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist.ts";
+import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist.ts";
 
 test("componentForDll matches VC140 MFC modules regardless of case", () => {
   assert.deepEqual(componentForDll("mfc140u.dll"), {
@@ -32,16 +32,4 @@ test("isDotnetRuntimeDll recognizes mscoree.dll regardless of case", () => {
   assert.equal(isDotnetRuntimeDll("mscoree.dll"), true);
   assert.equal(isDotnetRuntimeDll(" MSCOREE.DLL "), true);
   assert.equal(isDotnetRuntimeDll("mfc140u.dll"), false);
-});
-
-test("exitedWithoutFrame detects silent zero-frame exits only", () => {
-  assert.equal(exitedWithoutFrame({ summary: { timeline: { frames: 0 } } }, false, false, false), true);
-  assert.equal(exitedWithoutFrame({ summary: { timeline: { frames: 1 } } }, false, false, false), false);
-  assert.equal(exitedWithoutFrame({ summary: { timeline: { frames: 0 } } }, true, false, false), false);
-  assert.equal(exitedWithoutFrame({ summary: { timeline: { frames: 0 } } }, false, true, false), false);
-  assert.equal(exitedWithoutFrame({ summary: { timeline: { frames: 0 } } }, false, false, true), false);
-  assert.equal(
-    exitedWithoutFrame({ error: "boom", summary: { timeline: { frames: 0 } } }, false, false, false),
-    false,
-  );
 });

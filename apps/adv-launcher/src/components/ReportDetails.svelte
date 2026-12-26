@@ -28,10 +28,10 @@
     maxlength="2000"
   ></textarea>
   <div class="channels">
-    <button onclick={() => mail.open(form.report)} disabled={form.sending}>
+    <button onclick={() => mail.open(form.report)} disabled={form.sending || form.recovering}>
       <Icon name="mail" size={16} />{t("邮件反馈")}<small>{t("私下沟通")}</small>
     </button>
-    <button onclick={() => form.openIssue()} disabled={form.sending}>
+    <button onclick={() => form.openIssue()} disabled={form.sending || form.recovering}>
       GitHub Issue <Icon name="exit" size={14} /><small>{t("公开")}</small>
     </button>
   </div>

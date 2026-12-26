@@ -64,7 +64,7 @@
             {/if}
             <p>{new Date(entry.ended).toLocaleString()} · {failureLabel(entry.report)}</p>
           </summary>
-          <FailureReport {entry} {game} {history} inHistory />
+          <FailureReport {entry} {game} {history} />
         </details>
         <button class="trash" aria-label={t("删除「{0}」的本地崩溃报告", title)} title={t("删除本地崩溃报告")} onclick={() => remove(entry)}>
           <Icon name="trash" size={18} />

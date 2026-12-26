@@ -396,12 +396,13 @@ function compactJson(json: string): string | null {
   }
 }
 
+export const NEW_ISSUE = "https://github.com/hitode-project/hitode/issues/new?";
+
 /** Use GitHub's editable issue body: form dropdowns do not accept URL prefills. */
 export function issueDraft(report: Report, json: string): { url: string; attachReport: boolean } {
   const symptoms = report.issues.map((issue) => ISSUES[issue]).join(", ") || "Runs normally / 能正常玩";
   const platform = { macos: "macOS", ios: "iOS / iPadOS", android: "Android" }[report.platform.os];
   const title = report.title ? `${report.title.name}: ${symptoms}` : symptoms;
-  const page = "https://github.com/hitode-project/hitode/issues/new?";
   const issue = (details: string, attachment: string) => {
     const fields = [
       ["Game / 游戏", report.title ? `${report.title.name} (https://vndb.org/${report.title.vndb})` : ""],
@@ -413,7 +414,7 @@ export function issueDraft(report: Report, json: string): { url: string; attachR
       ["Report / 报告", attachment],
     ];
     const body = fields.map(([label, value]) => `### ${label}\n\n${value}`).join("\n\n");
-    return `${page}${new URLSearchParams({ title, body })}`;
+    return `${NEW_ISSUE}${new URLSearchParams({ title, body })}`;
   };
   const note = report.note ?? "";
   const limit = 8000;

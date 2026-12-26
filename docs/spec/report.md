@@ -130,12 +130,16 @@ For `stutter` the player may select all six performance details together. The la
 
 ### REPORT-SAVE-4 Game failures
 
-**Rule**: The launcher MUST archive only a main executable crash or an automatic Wine debugger request, including before the first frame. User stops and host termination MUST NOT trigger recovery.
+**Rule**: Failed starts and abnormal game exits MUST open the editable report form while the player is on the launch or game screen. Normal exits, cancellation and ordinary user stops MUST NOT prompt for feedback. Only main executable crashes and automatic Wine debugger requests qualify for a local crash archive, including before the first frame.
 **Verification**: Test
 
 The launcher offers an editable issue draft and keeps the latest validated, title-free crash report per game in local storage. A successful run leaves it intact. The runtime sets `run.crash` to `main` for an unhandled main-process exception or `winedbg` for automatic postmortem debugging. An exit code alone does not qualify. An unavailable graphics adapter uses `unknown` identity fields on failure, so opening a report never needs to restart a failed GPU.
 
-The failure screen and report history can both open the saved crash in the anonymous report form. The draft uses the captured executable identity, platform, settings and run evidence even if the game is offline or removed. Players can include a linked title, edit patch information and add a note without changing the archive. The local game ID and time of the crash stay on the device.
+The form preselects the symptom and offers retry, return and relevant repairs without requiring submission. Zero-frame exits, nonzero status codes, runtime failures and host errors can open drafts without qualifying for the archive. A force close suggests a freeze only with a hang snapshot. It requires an unresponsive execution thread or at least five seconds without a frame. Scripts retain their console output and a successful setup proceeds to executable selection. Save conflicts and version mismatches still ask the player which data to use.
+
+Rejected launches use current settings without borrowing another run or its draft notes. Local error messages and repair details stay outside the report. If the executable cannot be identified, the form keeps its repair actions and offers a blank public issue template.
+
+The report form and report history share the saved crash snapshot. The draft uses the captured executable identity, platform, settings and run evidence even if the game is offline or removed. Players can include a linked title, edit patch information and add a note without changing the archive. The local game ID and time of the crash stay on the device.
 
 Deleting a single local crash report takes effect immediately. Clearing the entire archive requires confirmation. Deleting one entry leaves other crashes, anonymous submissions and withdrawal credentials intact.
 

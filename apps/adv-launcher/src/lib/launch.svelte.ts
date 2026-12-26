@@ -1,18 +1,14 @@
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
-import { untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
-import { gameCrashed } from "./report";
+import { exitProblem, exitStatus, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
+import { failureLabel } from "./report-form.svelte";
 import { device } from "./device.svelte";
 import { playback } from "./playback";
 import {
-  importRuntimeComponent,
-  installRuntimeComponent,
-  libraryInspect,
   pauseGame,
-  pickComponentFile,
   startGame,
   stopGame,
   type GameFinished,
@@ -35,20 +31,10 @@ import { loadGameSetup, saveMissingFonts } from "./fake-settings";
 import { explainJit, jit } from "./jit.svelte";
 import { library } from "./library.svelte";
 import { nav } from "./nav.svelte";
-import { network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
+import { isCancelled, network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
-import {
-  componentForDll,
-  exitedWithoutFrame,
-  isDotnetRuntimeDll,
-  missingRuntimeComponent,
-  type RuntimeComponent,
-} from "./redist";
-import {
-  checkLaunchSaves,
-  recoverPendingTransaction,
-  type RecoveryAction,
-} from "./saves.svelte";
+import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist";
+import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
   firstCompatMismatch,
@@ -68,13 +54,8 @@ import {
   type SyncSource,
 } from "./save-sync.svelte";
 
-/**
- * The states of the launch screen; a game that fails to run comes back here as
- * "failed". iOS waits for a JIT request in progress ("jit-wait") and otherwise
- * recommends JIT once per session ("jit"): a game started without it runs
- * interpreted to its end.
- */
-export type LaunchState = "prepare" | "failed" | "unsupported" | "jit" | "jit-wait";
+/** The launch page owns preparation and choices that must precede play. */
+export type LaunchState = "prepare" | "conflict" | "unsupported" | "jit" | "jit-wait";
 
 /** The user chose to play without JIT this session. */
 let jitDeclined = false;
@@ -135,12 +116,7 @@ class Pauser {
 
 export const pauser = new Pauser();
 
-/**
- * The running game and what the last run of each game left behind: the run
- * summary (the report's failure and frame timing) and, for a run that failed,
- * the error the launch screen shows once. Errors are only kept for this
- * session; summaries fall back to the library's last-run record.
- */
+/** The running game and the summary of each game's most recent run. */
 class Runs {
   summaries = $state<Record<string, RunSummary | null>>({});
   /** The pause menu to restore when returning from an in-game report. */
@@ -151,13 +127,9 @@ class Runs {
     return true;
   }
 
-  /** Launch errors not yet shown, by game id. */
-  errors = $state<Record<string, string>>({});
-  /** Registry helper files discovered after a silent zero-frame exit, by game id. */
-  registryHints = $state<Record<string, string[]>>({});
   /** The game the host is running (start_game returned and it has not finished). */
   running = $state<string | null>(null);
-  /** Games the user asked to stop: their end is not a failure. */
+  /** Games the player asked to stop, including force closes after a stall. */
   stopping = $state<Record<string, boolean>>({});
   /** start_game calls that have not answered yet, by game id. */
   #starting: Record<string, Promise<void>> = {};
@@ -242,20 +214,6 @@ class Runs {
     return library.get(gameId)?.lastSummary ?? null;
   }
 
-  /** The launch error waiting for `gameId`'s launch screen, if any; reading it clears it. */
-  takeError(gameId: string): string | null {
-    const error = this.errors[gameId] ?? null;
-    delete this.errors[gameId];
-    return error;
-  }
-
-  /** Registry files waiting for `gameId`'s launch screen after a zero-frame exit. */
-  takeRegistryHint(gameId: string): string[] | null {
-    const files = this.registryHints[gameId] ?? null;
-    delete this.registryHints[gameId];
-    return files;
-  }
-
   #finished(event: GameFinished): void {
     const id = event.gameId;
     delete this.#starting[id];
@@ -278,46 +236,30 @@ class Runs {
     }
     const game = library.get(id);
     if (game && !script && !game.setup && prefs.trackPlayTime) void uploadMinutes(game);
-    if (game && !script && !game.setup && gameCrashed(event.summary, stopped)) {
-      void captureFailure(game, event.summary);
-      if (showing) nav.replace({ name: "failure", gameId: id });
-      return;
+    if (game && !script && (!game.setup || "error" in event)) {
+      const issue = exitProblem(event, stopped);
+      if (issue) {
+        const summary = event.summary;
+        const archive = issue.archive && !game.setup ? captureFailure(game, summary) : undefined;
+        if (!showing) return;
+        const problem: LaunchProblem = {
+          situation: issue.situation,
+          summary,
+          reason: exitReason(event, issue.situation),
+          ...(archive ? { archive } : {}),
+        };
+        const component = "error" in event ? missingRuntimeComponent(event.error) : null;
+        if (component) problem.recovery = component;
+        else if (!archive && issue.situation === "no_start") problem.recovery = "registry";
+        nav.replace({ name: "report", gameId: id, problem });
+        return;
+      }
     }
-    if ("error" in event && !stopped) {
-      this.errors[id] = event.error;
-      if (showing) nav.replace({ name: "launch", gameId: id });
+    if (script && "error" in event && !stopped) {
+      if (showing) nav.back();
     } else if (game?.setup) {
-      // A setup that ran picks what it installed next.
       if (showing) nav.replace({ name: "install", gameId: id });
-    } else if (
-      showing &&
-      inTauri &&
-      game &&
-      exitedWithoutFrame(event, stopped, !!game.setup, !!script)
-    ) {
-      void libraryInspect(game.path)
-        .then((found) => {
-          const stillShowing =
-            (nav.route.name === "game" || nav.route.name === "launch") &&
-            "gameId" in nav.route &&
-            nav.route.gameId === id &&
-            this.running !== id;
-          if (!stillShowing) return;
-          const files = found?.registryFiles ?? [];
-          if (files.length > 0) {
-            this.registryHints[id] = files;
-            nav.replace({ name: "launch", gameId: id });
-          } else {
-            library.focus = id;
-            nav.home();
-          }
-        })
-        .catch(() => {
-          library.focus = id;
-          if (showing) nav.home();
-        });
     } else {
-      // A requested stop (including a forced one) is a normal session end.
       // The library decides whether to show details or a compact player.
       library.focus = { afterPlay: id };
       if (showing) nav.home();
@@ -326,6 +268,18 @@ class Runs {
 }
 
 export const runs = new Runs();
+
+/** Localized details stay in the launcher, separate from the structured report. */
+function exitReason(event: GameFinished, situation: LaunchProblem["situation"]): string {
+  if (situation === "freeze") return t("游戏可能已停止响应");
+  const { failure } = event.summary;
+  if (failure?.code === "0xc0000005") return t("内存访问异常（0xc0000005）");
+  if ("error" in event && event.error) return launchError(event.error);
+  if (failure) return failureLabel(event.summary);
+  if (situation === "no_start") return t("游戏未显示画面就退出了");
+  const code = exitStatus(event);
+  return code ? t("游戏意外退出（代码 {0}）", code) : t("游戏意外停止了");
+}
 
 /** Words a host launch error that names its cause for the player. */
 function launchError(message: string): string {
@@ -365,26 +319,13 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
-  recovery = $state<
-    | "missing"
-    | "access"
-    | "permission"
-    | "component"
-    | "registry"
-    | "save-tx"
-    | "sync-conflict"
-    | "sync-compat"
-    | "sync-error"
-    | null
-  >(null);
-  missingComponent = $state<RuntimeComponent | null>(null);
-  registryFiles = $state<string[]>([]);
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
   #syncSource = $state<SyncSource | "network">("lan");
-  installError = $state("");
+  syncError = $state("");
   recovering = $state(false);
   #gameId: () => string;
+  #skipSync: () => boolean;
   #alive = true;
 
   /** The conflict is with the server that the game's files come from. */
@@ -392,48 +333,28 @@ export class LaunchFlow {
     return this.#syncSource === "network";
   }
 
-  get registryFile(): string | null {
-    return this.registryFiles[0] ?? null;
-  }
-
-  constructor(gameId: () => string) {
+  constructor(gameId: () => string, skipSync: () => boolean) {
     this.#gameId = gameId;
-    // A pending error or zero-frame registry hint is shown by the effects below.
-    if (!(gameId() in runs.errors) && !(gameId() in runs.registryHints)) void this.#start();
-    $effect(() => {
-      const id = this.#gameId();
-      if (runs.errors[id] === undefined) return;
-      const error = untrack(() => runs.takeError(id));
-      if (error !== null) this.#failFromMessage(error);
-    });
-    $effect(() => {
-      const id = this.#gameId();
-      if (runs.registryHints[id] === undefined) return;
-      const files = untrack(() => runs.takeRegistryHint(id));
-      if (files && files.length > 0) {
-        this.recovery = "registry";
-        this.registryFiles = files;
-        this.installError = "";
-        this.#fail("failed", t("游戏未显示画面就退出了"));
-      }
+    this.#skipSync = skipSync;
+    // Defer even a synchronous preflight error until the launch page is mounted.
+    queueMicrotask(() => {
+      if (this.#alive) void this.#start();
     });
     $effect(() => () => {
       this.#alive = false;
     });
   }
 
-  async #start(skipSync = false): Promise<void> {
+  async #start(): Promise<void> {
     const id = this.#gameId();
     this.view = "prepare";
     this.reason = "";
-    this.recovery = null;
-    this.missingComponent = null;
-    this.registryFiles = [];
     this.syncConflict = null;
     this.syncCompat = null;
-    this.installError = "";
+    this.syncError = "";
     if (jit.active && !playback(id).tuning?.interpreter && !jitDeclined) {
       if (!jit.status) await jit.refresh();
+      if (!this.#alive) return;
       if (jit.busy) {
         this.view = "jit-wait";
         await jit.settled();
@@ -449,17 +370,16 @@ export class LaunchFlow {
     const discs = loadGameSetup(id, game?.codepage ?? 932).discs;
     const discBlocked = discs.some((disc) => androidStorage.blocked(disc, null));
     if ((game && androidStorage.blocked(game.path, game.offline)) || discBlocked) {
-      this.recovery = "permission";
-      this.#fail("unsupported", t("需要文件访问权限"));
+      this.#report(t("需要文件访问权限"), "permission");
       return;
     }
     if (game?.offline) {
-      this.#fail("unsupported", game.offline === "disk" ? t("所在磁盘未连接") : t("找不到文件夹"));
-      if (game.offline === "missing") this.recovery = "missing";
+      if (game.offline === "disk") this.#report(t("所在磁盘未连接"), "access");
+      else this.#report(t("找不到文件夹"), "missing");
       return;
     }
     if (libraryOnly) {
-      this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
+      this.#unsupported();
       return;
     }
     if (!inTauri) {
@@ -470,21 +390,20 @@ export class LaunchFlow {
         if (this.#alive && this.view === "prepare") nav.replace({ name: "game", gameId: id });
         return;
       }
-      this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
+      this.#unsupported();
       return;
     }
     try {
       const check = await checkLaunchSaves(id);
       if (!this.#alive || this.view !== "prepare") return;
       if (check.kind === "pendingTxBlocked") {
-        this.recovery = "save-tx";
-        this.#fail("failed", t("上次存档切换未完成"));
+        this.#report(t("上次存档切换未完成"), "save-tx");
         return;
       }
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
-    if (!skipSync) {
+    if (!this.#skipSync()) {
       let info = null;
       try {
         info = await getGameSyncInfo(id);
@@ -500,16 +419,14 @@ export class LaunchFlow {
           if (conflict) {
             this.#syncSource = "lan";
             this.syncConflict = conflict;
-            this.recovery = "sync-conflict";
-            this.#fail("failed", t("检测到存档同步冲突"));
+            this.view = "conflict";
             return;
           }
           const compat = firstCompatMismatch(summary.report);
           if (compat) {
             this.#syncSource = "lan";
             this.syncCompat = compat;
-            this.recovery = "sync-compat";
-            this.#fail("failed", t("远端主程序版本与本机不同"));
+            this.view = "conflict";
             return;
           }
         } catch {
@@ -524,16 +441,14 @@ export class LaunchFlow {
           if (conflict) {
             this.#syncSource = "cloud";
             this.syncConflict = conflict;
-            this.recovery = "sync-conflict";
-            this.#fail("failed", t("检测到存档同步冲突"));
+            this.view = "conflict";
             return;
           }
           const compat = firstCompatMismatch(cloudReport);
           if (compat) {
             this.#syncSource = "cloud";
             this.syncCompat = compat;
-            this.recovery = "sync-compat";
-            this.#fail("failed", t("远端主程序版本与本机不同"));
+            this.view = "conflict";
             return;
           }
           if (isCloudReportConfirmed(cloudReport)) {
@@ -546,9 +461,7 @@ export class LaunchFlow {
           const msg = String(err);
           cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
-            this.recovery = "sync-error";
-            this.installError = msg;
-            this.#fail("failed", t("云端存档同步失败"));
+            this.#report(t("云端存档同步失败"), "sync-error");
             return;
           }
           // Transient offline/timeout cloud error degrades cleanly to local launch.
@@ -564,24 +477,26 @@ export class LaunchFlow {
       },
       (error: unknown) => {
         if (!this.#alive || this.view !== "prepare") return;
+        if (runs.stopping[id]) return;
+        if (isCancelled(error)) {
+          nav.back();
+          return;
+        }
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
-        if (/start_game.*not found/i.test(message)) this.#fail("unsupported", t(UNSUPPORTED_PLATFORM));
+        if (/start_game.*not found/i.test(message)) this.#unsupported();
         else if (message === "save_tx_pending") {
-          this.recovery = "save-tx";
-          this.#fail("failed", t("上次存档切换未完成"));
+          this.#report(t("上次存档切换未完成"), "save-tx");
         } else if (message === SAVES_CONFLICT) {
           void this.#chooseSaves(id);
         } else if (message === "launch_missing_file" || message === "launch_folder_access") {
           if (device.platform === "android" && androidStorage.supported && !androidStorage.granted) {
-            this.recovery = "permission";
-            this.#fail("failed", t("需要文件访问权限"));
+            this.#report(t("需要文件访问权限"), "permission");
           } else {
             const missing = message === "launch_missing_file";
-            this.recovery = missing ? "missing" : "access";
-            this.#fail("failed", t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"));
+            this.#report(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
           }
-        } else this.#failFromMessage(message);
+        } else this.#report(launchError(message), missingRuntimeComponent(message) ?? "registry");
       },
     );
   }
@@ -591,13 +506,12 @@ export class LaunchFlow {
     const sides = await network.saveSides(id).catch(() => null);
     if (!this.#alive || this.view !== "prepare") return;
     if (!sides) {
-      this.#fail("failed", networkError(SAVES_CONFLICT));
+      this.#report(networkError(SAVES_CONFLICT), "save-conflict");
       return;
     }
     this.#syncSource = "network";
     this.syncConflict = this.#conflictOf(sides);
-    this.recovery = "sync-conflict";
-    this.#fail("failed", t("检测到存档同步冲突"));
+    this.view = "conflict";
   }
 
   #conflictOf(sides: SaveSides): SyncConflict {
@@ -612,36 +526,13 @@ export class LaunchFlow {
     };
   }
 
-  #failFromMessage(message: string): void {
-    const component = missingRuntimeComponent(message);
-    if (component) {
-      this.recovery = "component";
-      this.missingComponent = component;
-      this.installError = "";
-      this.#fail("failed", t("需要 {0} 运行库（缺少 {1}）", component.name, component.dll));
-      return;
-    }
-    this.#fail("failed", launchError(message));
-    if (!/^missing_dll:/.test(message)) void this.#discoverRegistryFiles();
+  #report(reason: string, recovery: LaunchRecovery): void {
+    nav.replace({ name: "report", gameId: this.#gameId(), problem: startProblem(reason, recovery) });
   }
 
-  async #discoverRegistryFiles(): Promise<void> {
-    if (!inTauri) return;
-    const game = library.get(this.#gameId());
-    if (!game || game.setup) return;
-    try {
-      const found = await libraryInspect(game.path);
-      if (this.#alive && this.view === "failed" && this.recovery === null) {
-        this.registryFiles = found?.registryFiles ?? [];
-      }
-    } catch {
-      // Optional recovery hint; ignore inspection errors.
-    }
-  }
-
-  #fail(view: LaunchState, reason: string): void {
-    this.view = view;
-    this.reason = reason;
+  #unsupported(): void {
+    this.view = "unsupported";
+    this.reason = t(UNSUPPORTED_PLATFORM);
   }
 
   /**
@@ -650,6 +541,7 @@ export class LaunchFlow {
    */
   cancel(): void {
     const id = this.#gameId();
+    this.#alive = false;
     void runs.stop(id, true);
     library.focus = id;
     nav.home();
@@ -659,98 +551,11 @@ export class LaunchFlow {
     void this.#start();
   }
 
-  async recoverFolder(): Promise<void> {
-    this.recovering = true;
-    try {
-      const recovered = this.recovery === "permission"
-        ? await androidStorage.request()
-        : await library.relocate(this.#gameId());
-      if (!this.#alive) return;
-      if (recovered) this.retry();
-      else if (library.relocateError?.id === this.#gameId()) this.reason = library.relocateError.message;
-    } finally {
-      this.recovering = false;
-    }
-  }
-
-  /** Downloads and installs the missing redistributable component, then launches. */
-  async installComponent(): Promise<void> {
-    if (!this.missingComponent || this.recovering) return;
-    this.recovering = true;
-    this.installError = "";
-    try {
-      await installRuntimeComponent(this.missingComponent.id);
-      if (this.#alive) this.retry();
-    } catch (error) {
-      if (this.#alive) this.installError = String(error);
-    } finally {
-      this.recovering = false;
-    }
-  }
-
-  /** Imports the missing redistributable component from a local installer or 32-bit DLL, then launches. */
-  async importComponent(): Promise<void> {
-    if (!this.missingComponent || this.recovering) return;
-    this.installError = "";
-    let path: string | null;
-    try {
-      path = await pickComponentFile();
-    } catch (error) {
-      if (this.#alive) this.installError = String(error);
-      return;
-    }
-    if (!path || !this.#alive) return;
-    this.recovering = true;
-    try {
-      await importRuntimeComponent(this.missingComponent.id, path);
-      if (this.#alive) this.retry();
-    } catch (error) {
-      if (this.#alive) this.installError = String(error);
-    } finally {
-      this.recovering = false;
-    }
-  }
-
-  /** Opens the game's scripts and registry page in place of the launch screen. */
-  openRunPage(): void {
-    nav.replace({ name: "game-run", gameId: this.#gameId() });
-  }
-
-  /** Opens the game's saves page in place of the launch screen. */
-  openSavesPage(): void {
-    nav.replace({ name: "game-saves", gameId: this.#gameId() });
-  }
-
-  /** Opens global save sync settings in place of the launch screen. */
-  openSyncSettings(): void {
-    nav.replace({ name: "save-sync" });
-  }
-
-  /** Starts the game immediately with local saves, skipping pre-launch sync. */
-  launchWithoutSync(): void {
-    void this.#start(true);
-  }
-
-  /** Recovers an interrupted save transaction for this game, then launches. */
-  async recoverSaveTx(action: RecoveryAction): Promise<void> {
-    if (this.recovering) return;
-    this.recovering = true;
-    this.installError = "";
-    try {
-      await recoverPendingTransaction(this.#gameId(), action);
-      if (this.#alive) this.retry();
-    } catch (error) {
-      if (this.#alive) this.installError = String(error);
-    } finally {
-      this.recovering = false;
-    }
-  }
-
   /** Resolves a pre-launch save sync conflict, then launches. */
   async resolveSyncConflict(resolution: ConflictResolution): Promise<void> {
     if (!this.syncConflict || this.recovering) return;
     this.recovering = true;
-    this.installError = "";
+    this.syncError = "";
     try {
       if (this.#syncSource === "network") {
         const shown = this.syncConflict.remoteBranches[0]?.revId ?? "";
@@ -771,16 +576,15 @@ export class LaunchFlow {
 
   async #choiceFailed(error: string): Promise<void> {
     if (error === "save_tx_pending") {
-      this.recovery = "save-tx";
-      this.reason = t("上次存档切换未完成");
+      this.#report(t("上次存档切换未完成"), "save-tx");
     } else if (error === SAVES_CONFLICT) {
       // Either side has saved again since it was shown.
       const sides = await network.saveSides(this.#gameId()).catch(() => null);
       if (!this.#alive || !sides) return;
       this.syncConflict = this.#conflictOf(sides);
-      this.installError = t("存档又有更改，请重新选择。");
+      this.syncError = t("存档又有更改，请重新选择。");
     } else {
-      this.installError = networkError(error);
+      this.syncError = networkError(error);
     }
   }
 
@@ -788,7 +592,7 @@ export class LaunchFlow {
   async resolveSyncCompat(resolution: CompatResolution): Promise<void> {
     if (!this.syncCompat || this.recovering) return;
     this.recovering = true;
-    this.installError = "";
+    this.syncError = "";
     try {
       if (this.#syncSource === "cloud") {
         await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
@@ -798,7 +602,7 @@ export class LaunchFlow {
       }
       if (this.#alive) this.retry();
     } catch (error) {
-      if (this.#alive) this.installError = String(error);
+      if (this.#alive) this.syncError = String(error);
     } finally {
       this.recovering = false;
     }
@@ -816,11 +620,6 @@ export class LaunchFlow {
   withoutJit(): void {
     jitDeclined = true;
     void this.#start();
-  }
-
-  /** Replaces the launch screen so leaving the report does not relaunch the game. */
-  report(): void {
-    nav.replace({ name: "report", gameId: this.#gameId() });
   }
 
   /** 更换主程序: the game's settings, in place of the launch screen. */

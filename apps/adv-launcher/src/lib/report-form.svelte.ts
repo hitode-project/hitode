@@ -7,11 +7,12 @@ import { reportedSystem } from "./advanced";
 import { prefs } from "./prefs.svelte";
 import { gameFilter } from "./upscaling.svelte";
 import { fakeReportBase, fakeSavedPath, fakeSubmit } from "./fake-report";
+import type { LaunchProblem } from "./launch-problem";
 import type { CrashEntry } from "./failures.svelte";
 import { codepageLabel } from "./format";
 import { liveReportSummary, type RunSummary } from "./host";
 import { vndbId, workKey } from "./metadata";
-import { buildReport, crashDraft, issueDraft, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
+import { buildReport, crashDraft, issueDraft, NEW_ISSUE, PERF_ISSUES, type PerfIssue, type Report, type ReportBase, type ReportApiGaps, type ReportDiagnostics, type ReportFailure, type ReportHang, type ReportPerf, type ReportRun, type Situation, type ReportTitle, type ReportTimeline, type ReportSettings } from "./report";
 import type { Game } from "./types";
 
 // The report form shared by the desktop and phone report screens: what the
@@ -26,7 +27,7 @@ export const SITUATIONS: [Situation, string][] = [
   ["no_start", "无法启动"], ["freeze", "卡死"], ["crash", "闪退"],
   ["stutter", "卡顿、掉帧"], ["graphics", "画面异常"], ["sound_video", "声音或视频异常"],
   ["input", "操作异常"], ["save", "存档读档异常"], ["heat", "发热、耗电异常"],
-  ["other", "其他"], ["ok", "能正常玩"],
+  ["other", "其他"],
 ];
 
 /** What the report screen shows and sends besides the user's own choices. */
@@ -100,9 +101,9 @@ export async function loadReportContext(
   game: Game,
   summary: RunSummary | null | undefined,
   phone: boolean,
-  liveRunning = false,
+  mode: "live" | "failed" | "last" = "last",
 ): Promise<ReportContext> {
-  if (liveRunning) {
+  if (mode === "live") {
     const live = await liveReportSummary().catch(() => null);
     if (live) summary = live;
   }
@@ -128,7 +129,7 @@ export async function loadReportContext(
       };
   const base = await call<ReportBase>(
     "report_base",
-    { exe: `${game.path}/${game.exe}`, codepage: game.codepage, settings, graphics: summary?.graphics ?? null, failed: !!summary?.failure },
+    { exe: `${game.path}/${game.exe}`, codepage: game.codepage, settings, graphics: summary?.graphics ?? null, failed: mode === "failed" || !!summary?.failure },
     fakeReportBase(game, phone),
   );
   base.platform.settings = settings;
@@ -200,6 +201,17 @@ export async function copyText(text: string, parent: HTMLElement = document.body
   }
 }
 
+async function openIssueUrl(url: string) {
+  if (!inTauri) window.open(url, "_blank", "noopener");
+  else if (device.platform === "android") await invokeHost("open_issue_in_browser", { url });
+  else await invokeHost("plugin:opener|open_url", device.platform === "ios" ? { url, with: "inAppBrowser" } : { url });
+}
+
+/** A missing executable cannot produce a validated attachment. Open a blank public template. */
+export function openIssueTemplate() {
+  return openIssueUrl(NEW_ISSUE + "template=game-issue.yml");
+}
+
 export abstract class ReportDelivery {
   abstract readonly report: Report | null;
   view = $state<ReportView>("form");
@@ -232,9 +244,7 @@ export abstract class ReportDelivery {
         this.attachReport = true;
         await this.copy();
       }
-      if (!inTauri) window.open(url, "_blank", "noopener");
-      else if (device.platform === "android") await invokeHost("open_issue_in_browser", { url });
-      else await invokeHost("plugin:opener|open_url", device.platform === "ios" ? { url, with: "inAppBrowser" } : { url });
+      await openIssueUrl(url);
     } catch {
       this.view = "form";
       this.deliveryError = t("没能打开问题页，请再试一次");
@@ -284,7 +294,8 @@ export abstract class ReportDelivery {
 const drafts = new Map<string, string>();
 
 export class ReportForm extends ReportDelivery {
-  readonly crashEnded: number | undefined;
+  crashEnded = $state<number>();
+  recovering = $state(false);
   submitError = $state("");
   situation = $state<Situation>("no_start");
   edition = $state("");
@@ -304,18 +315,20 @@ export class ReportForm extends ReportDelivery {
     game: () => Game | undefined,
     summary: () => RunSummary | null | undefined,
     phone: boolean,
-    isRunning: () => boolean = () => false,
-    crash: () => CrashEntry | undefined = () => undefined,
+    isRunning: () => boolean,
+    source: () => { crash: CrashEntry | undefined; problem: LaunchProblem | undefined },
   ) {
     super();
-    // Do not consult the current executable, last run or unrelated unsent notes.
-    const entry = untrack(crash);
-    this.crashEnded = entry?.ended;
-    if (entry) {
-      const draft = crashDraft(entry.report);
-      this.context = describeReport(entry.id, untrack(game), draft.base, draft.summary);
-      this.situation = draft.situation;
-      this.edition = this.context.title?.edition ?? "";
+    // Automatic reports and history must never pick up a previous session or its notes.
+    const { crash, problem } = untrack(source);
+    if (crash) {
+      this.#useCrash(crash, untrack(game));
+      return;
+    }
+    if (problem) {
+      this.situation = problem.situation;
+      const current = untrack(game);
+      if (current) void this.#openProblem(problem, current, phone);
       return;
     }
     const id = untrack(game)?.id;
@@ -334,7 +347,7 @@ export class ReportForm extends ReportDelivery {
       this.loadError = "";
       if (!g) return;
       let live = true;
-      loadReportContext(g, s, phone, running).then(
+      loadReportContext(g, s, phone, running ? "live" : "last").then(
         (ctx) => {
           if (live) {
             this.context = ctx;
@@ -355,8 +368,29 @@ export class ReportForm extends ReportDelivery {
     });
   }
 
+  #useCrash(entry: CrashEntry, game: Game | undefined): void {
+    const draft = crashDraft(entry.report);
+    this.crashEnded = entry.ended;
+    this.context = describeReport(entry.id, game, draft.base, draft.summary);
+    this.situation = draft.situation;
+    this.edition = this.context.title?.edition ?? "";
+  }
+
+  async #openProblem(problem: LaunchProblem, game: Game, phone: boolean): Promise<void> {
+    try {
+      const entry = await problem.archive;
+      if (entry) {
+        this.#useCrash(entry, game);
+        return;
+      }
+      this.context = await loadReportContext(game, problem.summary, phone, "failed");
+      this.edition = this.context.title?.edition ?? "";
+    } catch (error) {
+      this.loadError = String(error);
+    }
+  }
+
   readonly isPerf = $derived(this.situation === "stutter");
-  readonly hasFail = $derived(["no_start", "freeze", "crash"].includes(this.situation));
   readonly trimmed = $derived(this.note.trim());
   readonly reportHint = $derived.by(() => {
     const ctx = this.#ctx();
@@ -382,7 +416,7 @@ export class ReportForm extends ReportDelivery {
       list.push({ id: "title", label: t("作品与版本"), value, txt: true, locked: false, optional: "title" });
     }
     // Keep observed failures and performance regardless of which symptom tile the player picks.
-    if (ctx.failure || this.hasFail)
+    if (ctx.failure)
       list.push({ id: "fail", label: t("失败信息"), value: ctx.failureLabel, locked: this.situation === "no_start", optional: "failure" });
     if (ctx.perf || this.isPerf) list.push({ id: "perf", label: t("性能"), value: ctx.perfLabel, locked: false, optional: "perf" });
     // Gaps the game survived matter in every situation.
