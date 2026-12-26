@@ -7,11 +7,13 @@
 //! VNDB and Bangumi entries of a work, and a Bangumi entry may link to VNDB.
 //! Without one, only an exact name with the same year or developer counts;
 //! anything less is left to the user.
+pub(crate) mod accounts;
 mod medium;
 pub(crate) mod vndb;
 
 use crate::library::{Library, LibraryGame, present_game};
-use reqwest::{Url, header::USER_AGENT};
+use accounts::Catalog;
+use reqwest::{Method, Url, header::USER_AGENT};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, sync::Mutex};
@@ -65,7 +67,7 @@ impl Source {
         }
     }
 
-    fn search(self, query: &str, page: u32) -> Result<Works, String> {
+    fn search(self, catalog: Catalog<'_>, query: &str, page: u32) -> Result<Works, String> {
         if self == Self::Vndb {
             let found = vndb::lookup(query, page, vndb::Lookup::Preview)?;
             return Ok(Works {
@@ -79,7 +81,7 @@ impl Source {
         }
         if let Some(reference) = reference(query, self)? {
             let work = match (self, reference) {
-                (Self::Bangumi, Reference::Bangumi(id)) => bangumi::entry(&id)?,
+                (Self::Bangumi, Reference::Bangumi(id)) => bangumi::entry(catalog, &id)?,
                 (Self::Nextmoe, Reference::Nextmoe(id)) => nextmoe::entry(&id)?,
                 (Self::Nextmoe, Reference::Bangumi(id)) => nextmoe::find("bangumi", &id)?,
                 (Self::Nextmoe, Reference::Vndb(id)) => nextmoe::find("vndb", &id)?,
@@ -92,13 +94,13 @@ impl Source {
             });
         }
         match self {
-            Self::Bangumi => bangumi::search(query, page),
+            Self::Bangumi => bangumi::search(catalog, query, page),
             Self::Nextmoe => nextmoe::search(query, page),
             Self::Vndb => unreachable!(),
         }
     }
 
-    fn entry(self, id: &str) -> Result<Work, String> {
+    fn entry(self, catalog: Catalog<'_>, id: &str) -> Result<Work, String> {
         if self == Self::Vndb {
             return Err("Use vndb_apply for VNDB entries".into());
         }
@@ -106,7 +108,7 @@ impl Source {
             return Err("Select an entry".into());
         }
         match self {
-            Self::Bangumi => bangumi::entry(id),
+            Self::Bangumi => bangumi::entry(catalog, id),
             Self::Nextmoe => nextmoe::entry(id),
             Self::Vndb => unreachable!(),
         }?
@@ -364,16 +366,11 @@ fn reference(query: &str, source: Source) -> Result<Option<Reference>, String> {
     Ok(None)
 }
 
-fn get(url: Url, source: Source) -> Result<Option<Value>, String> {
-    static BANGUMI: Pace = Pace::new(1000);
+fn get_nextmoe(url: Url) -> Result<Option<Value>, String> {
     static NEXTMOE: Pace = Pace::new(2000);
-    match source {
-        Source::Vndb => {}
-        Source::Bangumi => BANGUMI.wait(),
-        Source::Nextmoe => NEXTMOE.wait(),
-    }
+    NEXTMOE.wait();
     let request = shared_client()?.get(url).header(USER_AGENT, CLIENT);
-    read_json(request, source.name())
+    read_json(request, Source::Nextmoe.name())
 }
 
 fn text(value: &Value) -> Option<String> {
@@ -394,14 +391,11 @@ mod bangumi {
 
     /// Without a token Bangumi hides restricted entries: they are missing from
     /// searches and unknown by identifier.
-    pub(super) fn search(query: &str, page: u32) -> Result<Works, String> {
-        static PACE: Pace = Pace::new(1000);
-        PACE.wait();
+    pub(super) fn search(catalog: Catalog<'_>, query: &str, page: u32) -> Result<Works, String> {
         let offset = (page - 1) * PAGE;
-        let url = format!("https://api.bgm.tv/v0/search/subjects?limit={PAGE}&offset={offset}");
-        let request = shared_client()?
-            .post(url)
-            .header(USER_AGENT, CLIENT)
+        let path = format!("search/subjects?limit={PAGE}&offset={offset}");
+        let request = catalog
+            .bangumi(Method::POST, &path)?
             .json(&json!({"keyword": query, "filter": {"type": [4]}}));
         let found: Value = read_json(request, "Bangumi")?.unwrap_or_default();
         Ok(Works {
@@ -410,9 +404,9 @@ mod bangumi {
         })
     }
 
-    pub(super) fn entry(id: &str) -> Result<Option<Work>, String> {
-        let url = Url::parse(&format!("https://api.bgm.tv/v0/subjects/{id}"));
-        let found = get(url.map_err(|e| e.to_string())?, Source::Bangumi)?;
+    pub(super) fn entry(catalog: Catalog<'_>, id: &str) -> Result<Option<Work>, String> {
+        let request = catalog.bangumi(Method::GET, &format!("subjects/{id}"))?;
+        let found: Option<Value> = read_json(request, "Bangumi")?;
         Ok(found.as_ref().and_then(work))
     }
 
@@ -482,10 +476,9 @@ mod bangumi {
         })
     }
 
-    pub(super) fn characters(id: &str) -> Result<Roster, String> {
-        let url = Url::parse(&format!("https://api.bgm.tv/v0/subjects/{id}/characters"))
-            .map_err(|e| e.to_string())?;
-        let cast = get(url, Source::Bangumi)?.unwrap_or_default();
+    pub(super) fn characters(catalog: Catalog<'_>, id: &str) -> Result<Roster, String> {
+        let request = catalog.bangumi(Method::GET, &format!("subjects/{id}/characters"))?;
+        let cast: Value = read_json(request, "Bangumi")?.unwrap_or_default();
         // The roster has no localized names. Fetch details only on explicit
         // import and bound the number of individual lookups.
         let ids: Vec<u64> = ["主角", "配角"]
@@ -495,9 +488,7 @@ mod bangumi {
             .take(16)
             .collect();
         details(&ids, |cid| {
-            let url = Url::parse(&format!("https://api.bgm.tv/v0/characters/{cid}"))
-                .map_err(|e| e.to_string())?;
-            let request = shared_client()?.get(url).header(USER_AGENT, CLIENT);
+            let request = catalog.bangumi(Method::GET, &format!("characters/{cid}"))?;
             read_json(request, "Bangumi")
         })
     }
@@ -592,7 +583,7 @@ mod nextmoe {
         url.query_pairs_mut()
             .extend_pairs(parameters)
             .extend_pairs([("include", INCLUDE), ("nsfw", "true")]);
-        Ok(get(url, Source::Nextmoe)?.unwrap_or_default())
+        Ok(get_nextmoe(url)?.unwrap_or_default())
     }
 
     fn subresource_items(id: &str, kind: &str) -> Result<Vec<Value>, String> {
@@ -614,7 +605,7 @@ mod nextmoe {
                     pairs.append_pair("cursor", c);
                 }
             }
-            let page = get(url, Source::Nextmoe)?.unwrap_or_default();
+            let page = get_nextmoe(url)?.unwrap_or_default();
             let items: Vec<Value> = list(&page["items"]).cloned().collect();
             if items.is_empty() {
                 break;
@@ -975,7 +966,7 @@ mod nextmoe {
             ("fields", "id"),
             ("nsfw", "true"),
         ]);
-        let data = get(url, Source::Nextmoe)?.unwrap_or_default();
+        let data = get_nextmoe(url)?.unwrap_or_default();
         let Some([item]) = data["items"].as_array().map(Vec::as_slice) else {
             return Ok(Vec::new());
         };
@@ -996,7 +987,7 @@ mod nextmoe {
             ("fields", "id,characters"),
             ("nsfw", "true"),
         ]);
-        let data = get(url, Source::Nextmoe)?.unwrap_or_default();
+        let data = get_nextmoe(url)?.unwrap_or_default();
         let cast = data["characters"]
             .as_array()
             .ok_or("Invalid NextMoe roster")?;
@@ -1213,7 +1204,11 @@ impl Known {
 
 /// Asks the allowed sources about the linked work. A source that fails or does
 /// not know the work leaves the others alone.
-fn gather(game: &LibraryGame, sources: &[Source]) -> Result<Vec<Work>, String> {
+fn gather(
+    catalog: Catalog<'_>,
+    game: &LibraryGame,
+    sources: &[Source],
+) -> Result<Vec<Work>, String> {
     let known = Known::of(game).ok_or("Link a work first")?;
     let held = |source| game.works.iter().find(|work| work.source == source);
     let mut found = Vec::new();
@@ -1244,9 +1239,9 @@ fn gather(game: &LibraryGame, sources: &[Source]) -> Result<Vec<Work>, String> {
     bangumi = bangumi.or_else(|| held(Source::Nextmoe)?.bangumi.clone());
     if sources.contains(&Source::Bangumi) {
         let work = keep(if let Some(id) = &bangumi {
-            bangumi::entry(id)
+            bangumi::entry(catalog, id)
         } else {
-            bangumi::search(&known.names[0], 1).map(|works| known.recognize(works.results))
+            bangumi::search(catalog, &known.names[0], 1).map(|works| known.recognize(works.results))
         });
         found.extend(work);
     }
@@ -1273,8 +1268,13 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[tauri::command]
-pub async fn metadata_search(source: Source, query: String, page: u32) -> Result<Works, String> {
-    blocking(move || source.search(&query, page)).await
+pub async fn metadata_search(
+    app: tauri::AppHandle,
+    source: Source,
+    query: String,
+    page: u32,
+) -> Result<Works, String> {
+    blocking(move || source.search(Catalog(Some(&app)), &query, page)).await
 }
 
 #[derive(Serialize)]
@@ -1301,6 +1301,7 @@ pub struct ArtworkList {
 
 #[tauri::command]
 pub async fn metadata_artworks(
+    app: tauri::AppHandle,
     source: Source,
     work: Option<String>,
     vndb: Option<String>,
@@ -1339,7 +1340,7 @@ pub async fn metadata_artworks(
                 });
             };
             let items = source
-                .entry(&id)?
+                .entry(Catalog(Some(&app)), &id)?
                 .image
                 .map(|image| ArtworkOption {
                     id: format!("bangumi-{id}"),
@@ -1429,6 +1430,7 @@ fn store_banner(work: &mut Work, dir: &Path, quality: CoverQuality) {
 /// webview never names a download, and saved entries keep only the thumbnail.
 #[tauri::command]
 pub async fn metadata_cover_source(
+    app: tauri::AppHandle,
     source: Source,
     work: String,
     thumbnail: String,
@@ -1438,7 +1440,7 @@ pub async fn metadata_cover_source(
     vndb::cover_job(quality, move |quality| {
         let image = match (source, kind.as_deref()) {
             (Source::Nextmoe, Some("banner")) => source
-                .entry(&work)?
+                .entry(Catalog(Some(&app)), &work)?
                 .banner_image
                 .filter(|image| image.thumbnail == thumbnail)
                 .or_else(|| {
@@ -1453,7 +1455,7 @@ pub async fn metadata_cover_source(
                 .find(|item| item.image.thumbnail == thumbnail)
                 .map(|item| item.image),
             _ => source
-                .entry(&work)?
+                .entry(Catalog(Some(&app)), &work)?
                 .image
                 .filter(|image| image.thumbnail == thumbnail)
                 .or_else(|| {
@@ -1492,7 +1494,7 @@ pub async fn metadata_apply(
     }
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     vndb::cover_job(quality, move |quality| {
-        let mut work = source.entry(&work)?;
+        let mut work = source.entry(Catalog(Some(&app)), &work)?;
         let mut novel: Option<Novel> = match &work.vndb {
             Some(vn) => vndb::lookup(vn, 1, quality.lookup())?
                 .results
@@ -1548,7 +1550,7 @@ pub async fn metadata_enrich(
             library.games[library.game(&id).map_err(|e| e.to_string())?].clone()
         };
         let key = Key::of(&game).ok_or("Link a work first")?;
-        let mut found = gather(&game, &sources)?;
+        let mut found = gather(Catalog(Some(&app)), &game, &sources)?;
         // VNDB may list the work by now. Without an answer the next refresh asks again.
         let mut novel = if game.vndb.is_none() {
             named_vndb(&game, &found).and_then(|vn| {
@@ -1697,10 +1699,10 @@ fn work_ref(source: Source, work: &str) -> Result<(Source, &str), String> {
 }
 
 impl Source {
-    fn characters(self, work: &str) -> Result<Roster, String> {
+    fn characters(self, catalog: Catalog<'_>, work: &str) -> Result<Roster, String> {
         let (linked, key) = work_ref(self, work)?;
         let names = match (self, linked) {
-            (Self::Bangumi, Self::Bangumi) => return bangumi::characters(key),
+            (Self::Bangumi, Self::Bangumi) => return bangumi::characters(catalog, key),
             (Self::Vndb, Self::Vndb) => vndb::characters(key),
             (Self::Nextmoe, Self::Nextmoe) => nextmoe::characters(key),
             (Self::Nextmoe, Self::Vndb) => nextmoe::characters_by_vndb(key),
@@ -1711,8 +1713,12 @@ impl Source {
 }
 
 #[tauri::command]
-pub async fn metadata_characters(source: Source, work: String) -> Result<Roster, String> {
-    blocking(move || source.characters(&work)).await
+pub async fn metadata_characters(
+    app: tauri::AppHandle,
+    source: Source,
+    work: String,
+) -> Result<Roster, String> {
+    blocking(move || source.characters(Catalog(Some(&app)), &work)).await
 }
 
 #[tauri::command]

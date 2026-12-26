@@ -56,6 +56,8 @@
   import Diagnostics from "./pages/Diagnostics.svelte";
   import Reports from "./pages/Reports.svelte";
   import Settings from "./pages/Settings.svelte";
+  import PlayAccounts from "./pages/PlayAccounts.svelte";
+  import GameReview from "./pages/GameReview.svelte";
   import Stats from "./pages/Stats.svelte";
   import WineEnvironment from "./pages/WineEnvironment.svelte";
   import PhoneGameSettings from "./phone/GameSettings.svelte";
@@ -269,6 +271,10 @@
         {#if phonePage}<PhoneScan />{:else}<Scan />{/if}
       {:else if route.name === "network"}
         <Network />
+      {:else if route.name === "play-accounts"}
+        <PlayAccounts />
+      {:else if route.name === "game-review"}
+        {#key route.gameId}<GameReview gameId={route.gameId} />{/key}
       {:else if route.name === "settings"}
         <Settings />
       {:else if route.name === "about"}

@@ -184,6 +184,10 @@
       <span class="ic"><Icon name="image" size={15} /></span>
       <span>{t("更换封面")}</span>
     </button>
+    <button class="mi" role="menuitem" onclick={() => go((game) => nav.go({ name: "game-review", gameId: game.id }))}>
+      <span class="ic"><Icon name="star" size={15} /></span>
+      <span>{t("游玩记录与评价")}</span>
+    </button>
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={onvndb}>
       <span class="ic"><Icon name="search" size={15} /></span>
       <span>{t("搜索／关联资料…")}</span>

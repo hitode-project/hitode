@@ -183,6 +183,10 @@
             <span class="ic"><Icon name="image" size={20} stroke={1.3} /></span>
             <span>{t("更换封面")}</span>
           </button>
+          <button class="si" role="menuitem" onclick={() => go({ name: "game-review", gameId: game.id })}>
+            <span class="ic"><Icon name="star" size={20} /></span>
+            <span>{t("游玩记录与评价")}</span>
+          </button>
           <button class="si" role="menuitem" onclick={() => metadata = true}>
             <span class="ic"><Icon name="search" size={20} stroke={1.3} /></span>
             <span>{t("搜索／关联资料…")}</span>

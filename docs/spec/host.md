@@ -414,11 +414,36 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher
 **Verification**: Test
 
-### HOST-UPDATE-1 Update check
+### HOST-VNDB-7 Account connections and play records
 
-**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only VNDB pages, Bangumi subjects, NextMoe works on kungal.com, and hitode-project repository, author, and community pages.
+**Rule**: Each source MUST have its own account connection and keep its existing metadata consent. Reading or publishing records MUST use the linked work ID and current account. A manual write MUST check for remote changes and preserve fields outside the confirmed edit.
 **Applies to**: Launcher
 **Verification**: Test
+
+- Bangumi MAY use its account for searches, entry details and character queries only at its API.
+- Secrets MUST stay in host memory or device-protected storage and MUST NOT enter save synchronization.
+- Only per-game NextMoe opt-in with tracking enabled MAY automatically upload a higher cumulative playtime.
+- VNDB notes MUST remain separate from reviews.
+
+### HOST-VNDB-8 Cross-device playtime
+
+**Rule**: Sharing cumulative and daily playtime MUST require per-game consent and the corresponding save work key. Only paired LAN and end-to-end encrypted cloud transports MAY carry this data. Each device MUST publish only its own counters.
+**Applies to**: Launcher
+**Verification**: Test
+
+- Statistics MUST count each device once across transports and ignore older totals and invalid counters.
+- Imported counters MUST leave local sessions and third-party uploads unchanged.
+
+### HOST-UPDATE-1 Update check
+
+**Rule**: The launcher MUST offer manual checks in Settings and check at most once per day in the foreground library when automatic checks are enabled. The check MUST read only the latest hitode-project release and compare its numeric version. External links MUST open only the following destinations.
+**Applies to**: Launcher
+**Verification**: Test
+
+- VNDB pages
+- Bangumi subjects and the personal token page
+- NextMoe works on kungal.com and the NextMoe account authorization page
+- hitode-project repository, author and community pages
 
 ### HOST-UPDATE-2 Signed macOS in-app update
 

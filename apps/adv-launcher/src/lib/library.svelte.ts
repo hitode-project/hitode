@@ -1,4 +1,5 @@
 import { inTauri, onHostEvent } from "./bridge";
+import { uploadMinutes } from "./play-sync.svelte";
 import { fakeLibrary, fakeRecords } from "./fake";
 import {
   libraryDeleteRecord,
@@ -169,11 +170,16 @@ class Library {
     if (!inTauri) return;
     void this.refresh();
     onHostEvent("game_finished", () => void this.refresh());
+    window.addEventListener("online", () => this.#retryMinutes());
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", () => {
         if (!document.hidden && !this.#loaded) void this.refresh();
       });
     }
+  }
+
+  #retryMinutes() {
+    if (prefs.trackPlayTime) for (const game of this.games) void uploadMinutes(game, true);
   }
 
   async refresh(): Promise<void> {
@@ -182,11 +188,13 @@ class Library {
     try {
       const [list, recs] = await Promise.all([libraryList(), libraryRecords()]);
       if (seq !== this.#seq) return;
+      const firstLoad = !this.#loaded;
       this.#loaded = true;
       this.now = Date.now();
       this.#recentNow = this.now;
       const days = dayWindow(this.now, 0, 30);
       this.games = list.map((g) => toGame(g, this.now, days));
+      if (firstLoad) this.#retryMinutes();
       this.records = recs.map((r) => recordToGame(r, this.now, days));
     } catch (error) {
       console.error("library_list failed", error);

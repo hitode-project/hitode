@@ -43,10 +43,37 @@ export interface CharacterCatalog {
 
 export type Linked = Pick<Game, "vndb"> & Partial<Pick<Game, "works">>;
 
-export const SOURCES: Record<Source, { name: string; host: string; about: string; page: (id: string) => string }> = {
-  vndb: { name: "VNDB", host: "vndb.org", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}` },
-  nextmoe: { name: "NextMoe", host: "api.nextmoe.dev", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}` },
-  bangumi: { name: "Bangumi", host: "api.bgm.tv", about: "中文资料", page: (id) => `https://bgm.tv/subject/${id}` },
+interface Catalog {
+  name: string;
+  host: string;
+  about: string;
+  page: (id: string) => string;
+  account: { description: string; tokenUrl: string | null; lookupNotice?: string };
+}
+
+export const SOURCES: Record<Source, Catalog> = {
+  vndb: {
+    name: "VNDB", host: "vndb.org", about: "作品编号、封面和英文简介", page: (id) => `https://vndb.org/${id}`,
+    account: {
+      description: "需要 listread 和 listwrite 权限，支持标签、日期、投票和列表备注。",
+      tokenUrl: "https://vndb.org/u/tokens",
+    },
+  },
+  nextmoe: {
+    name: "NextMoe", host: "api.nextmoe.dev", about: "中文和日文简介", page: (id) => `https://www.kungal.com/galgame/${id}`,
+    account: {
+      description: "用浏览器授权，支持游玩状态、累计时长、评分和短评。",
+      tokenUrl: null,
+    },
+  },
+  bangumi: {
+    name: "Bangumi", host: "api.bgm.tv", about: "中文资料", page: (id) => `https://bgm.tv/subject/${id}`,
+    account: {
+      description: "使用有收藏写入权限的个人令牌，支持收藏状态、评分和吐槽。",
+      tokenUrl: "https://next.bgm.tv/demo/access-token",
+      lookupNotice: "绑定后，搜索作品、查看条目和查询角色都会使用你的 Bangumi 账号。",
+    },
+  },
 };
 
 /** The setting that allows each source to be asked without a click. */

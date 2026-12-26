@@ -278,7 +278,12 @@ fn public_sources_agree_on_one_work() {
         }),
         vec![],
     );
-    let found = gather(&linked, &[Source::Nextmoe, Source::Bangumi]).unwrap();
+    let found = gather(
+        Catalog::default(),
+        &linked,
+        &[Source::Nextmoe, Source::Bangumi],
+    )
+    .unwrap();
     assert_eq!(found.len(), 2);
     assert!(found.iter().all(|work| !work.intros.is_empty()));
     assert_eq!(found[0].bangumi.as_deref(), Some(found[1].id.as_str()));
@@ -289,7 +294,9 @@ fn public_sources_agree_on_one_work() {
         let data = vndb::cover_data(image, host, CoverQuality::High).unwrap();
         assert!(data.starts_with("data:image/"));
     }
-    let by_name = Source::Nextmoe.search("Summer Pockets", 1).unwrap();
+    let by_name = Source::Nextmoe
+        .search(Catalog::default(), "Summer Pockets", 1)
+        .unwrap();
     assert!(by_name.results.iter().any(|work| work.id == found[0].id));
 }
 

@@ -1554,6 +1554,10 @@ fn store_inbox_heads(
             existing.seq = existing.seq.max(doc.seq);
             existing.updated_at = existing.updated_at.max(doc.updated_at);
             existing.subtitles.merge_push(doc);
+            existing
+                .play_history
+                .retain(|key, _| !doc.works.contains_key(key));
+            existing.play_history.extend(doc.play_history.clone());
             for (wk, sets) in &doc.works {
                 existing.works.insert(wk.clone(), sets.clone());
             }
@@ -1713,7 +1717,7 @@ impl SyncTransport for LocalInboxTransport {
             return Ok(HeadFetchResult::NotModified);
         }
         Ok(HeadFetchResult::Fetched {
-            doc,
+            doc: Box::new(doc),
             etag: Some(etag),
         })
     }
@@ -1991,7 +1995,10 @@ impl SyncTransport for LanPeerTransport {
         {
             LanResponse::HeadsNotFound => Ok(HeadFetchResult::NotFound),
             LanResponse::HeadsNotModified => Ok(HeadFetchResult::NotModified),
-            LanResponse::HeadsFetched { doc, etag } => Ok(HeadFetchResult::Fetched { doc, etag }),
+            LanResponse::HeadsFetched { doc, etag } => Ok(HeadFetchResult::Fetched {
+                doc: Box::new(doc),
+                etag,
+            }),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for GetHeads".into()),
         }
@@ -4492,6 +4499,7 @@ fn collect_into_inbox(
     let HeadFetchResult::Fetched { doc, .. } = transport.get_device_heads(peer, None)? else {
         return Ok(());
     };
+    let doc = *doc;
     save_sync::validate_device_heads(&doc, peer)?;
     let Some(sets) = doc.works.get(work_key) else {
         return Ok(());
@@ -4515,6 +4523,8 @@ fn collect_into_inbox(
         ..doc.clone()
     });
     inbox.subtitles = doc.subtitles;
+    inbox.play_history.remove(work_key);
+    inbox.play_history.extend(doc.play_history);
     inbox.works.insert(work_key.to_owned(), sets.clone());
     store_inbox_heads(data_dir, peer, &inbox, false).map(|_| ())
 }
@@ -5256,6 +5266,7 @@ fn prefetch_peer_to_inbox(
         HeadFetchResult::NotModified => Ok((prev_etag.map(str::to_owned), 0)),
         HeadFetchResult::NotFound => Ok((None, 0)),
         HeadFetchResult::Fetched { doc, etag } => {
+            let doc = *doc;
             save_sync::validate_device_heads(&doc, peer_id)?;
             let cas = CasStore::new(data_dir);
             let deadline = std::time::Instant::now() + Duration::from_secs(PREFETCH_DEADLINE_SECS);
@@ -6691,6 +6702,7 @@ mod tests {
         };
         // 2. Full snapshot populates work A & work B at seq = 2.
         let mut full_doc = DeviceHeadsDoc {
+            play_history: BTreeMap::new(),
             subtitles: subtitles("vndb:v2"),
             version: SYNC_SCHEMA_VERSION,
             device_id: peer_id.into(),
@@ -6714,6 +6726,7 @@ mod tests {
 
         // 3. Incremental push updates ONLY work A at seq = 3 -> work B MUST survive!
         let mut inc_doc = DeviceHeadsDoc {
+            play_history: BTreeMap::new(),
             subtitles: subtitles("vndb:v1"),
             version: SYNC_SCHEMA_VERSION,
             device_id: peer_id.into(),

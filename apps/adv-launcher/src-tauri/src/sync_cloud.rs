@@ -1657,7 +1657,10 @@ impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
                 };
                 let doc = serde_json::from_slice::<DeviceHeadsDoc>(&plain)
                     .map_err(|e| format!("decode remote heads for {device_id}: {e}"))?;
-                Ok(HeadFetchResult::Fetched { doc, etag })
+                Ok(HeadFetchResult::Fetched {
+                    doc: Box::new(doc),
+                    etag,
+                })
             }
         }
     }
@@ -4663,6 +4666,7 @@ mod tests {
         );
         let cloud = CloudSyncTransport::new(store.unwrap(), None, None, false, None);
         let doc = |seq| DeviceHeadsDoc {
+            play_history: BTreeMap::new(),
             subtitles: Default::default(),
             version: SYNC_SCHEMA_VERSION,
             device_id: "phone".into(),

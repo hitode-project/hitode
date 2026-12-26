@@ -1,4 +1,5 @@
 import { t } from "./i18n.svelte";
+import { uploadMinutes } from "./play-sync.svelte";
 import { untrack } from "svelte";
 import { androidStorage } from "./android-access.svelte";
 import { inTauri, libraryOnly, onHostEvent } from "./bridge";
@@ -276,6 +277,7 @@ class Runs {
       if (!script.shown) return;
     }
     const game = library.get(id);
+    if (game && !script && !game.setup && prefs.trackPlayTime) void uploadMinutes(game);
     if (game && !script && !game.setup && gameCrashed(event.summary, stopped)) {
       void captureFailure(game, event.summary);
       if (showing) nav.replace({ name: "failure", gameId: id });
