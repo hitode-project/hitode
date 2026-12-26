@@ -46,9 +46,11 @@ This spec covers the host shells. It includes launcher overlay input, the game v
 
 ### HOST-OVL-8 Game title bar
 
-**Rule**: On macOS the game screen MUST make the window and title bar opaque and show the game's title above the game. Its pause button MUST send the same `pause` event, and the overlay MUST NOT float one over the game. Leaving the game screen MUST restore the transparent window and title bar.
+**Rule**: In windowed mode the game screen MUST show the game's title in an opaque title bar above the game. Full screen MUST hide the title bar and system menu bar until the pointer reaches the top edge. Leaving the game screen MUST restore the transparent title bar.
 **Applies to**: Launcher, macOS
 **Verification**: Review — AppKit title bars need a headed window, which no test runs.
+
+The window MUST remain opaque. The title bar's pause button MUST send the same `pause` event. The overlay MUST NOT float a pause button over the game.
 
 ### HOST-OVL-9 Hidden overlay
 

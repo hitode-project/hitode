@@ -17,8 +17,8 @@ use objc2_app_kit::{
     NSApplication, NSApplicationDidBecomeActiveNotification,
     NSApplicationDidResignActiveNotification, NSEvent, NSView, NSWindow,
     NSWindowDidChangeOcclusionStateNotification, NSWindowDidDeminiaturizeNotification,
-    NSWindowDidMiniaturizeNotification, NSWindowOcclusionState, NSWorkspace,
-    NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification,
+    NSWindowDidMiniaturizeNotification, NSWindowDidUpdateNotification, NSWindowOcclusionState,
+    NSWorkspace, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
@@ -122,6 +122,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                 NSWindowDidMiniaturizeNotification,
                 NSWindowDidDeminiaturizeNotification,
                 NSWindowDidChangeOcclusionStateNotification,
+                NSWindowDidUpdateNotification,
             ]
         } {
             let block = block2::RcBlock::new(
@@ -129,6 +130,10 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
                     MainThreadMarker::new().unwrap();
                     let object = unsafe { note.as_ref().object() }.unwrap();
                     let window = object.downcast_ref::<NSWindow>().unwrap();
+                    if name == unsafe { NSWindowDidUpdateNotification } {
+                        crate::chrome::update_full_screen_bars(window);
+                        return;
+                    }
                     HOST.with_borrow(|host| {
                         if let Some(session) = host.as_ref().and_then(|host| host.session.as_ref())
                         {
