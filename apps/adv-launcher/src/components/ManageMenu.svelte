@@ -77,7 +77,7 @@
   }
 
   function items(): HTMLElement[] {
-    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]')) : [];
+    return menu ? Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not(:disabled)')) : [];
   }
 
   // Focus moves into the menu (or its confirm step) as it opens; arrow keys reach the items.
@@ -110,7 +110,7 @@
     const i = list.indexOf(e.target as HTMLElement);
     let n = -1;
     if (e.key === "ArrowDown") n = (i + 1) % list.length;
-    else if (e.key === "ArrowUp") n = (i - 1 + list.length) % list.length;
+    else if (e.key === "ArrowUp") n = i < 0 ? list.length - 1 : (i - 1 + list.length) % list.length;
     else if (e.key === "Home") n = 0;
     else if (e.key === "End") n = list.length - 1;
     if (n >= 0) {

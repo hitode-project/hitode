@@ -4,6 +4,7 @@ import { coverInFlight, findCover, landLater, markCover, pressThrough, resumeFli
 import { claimMotion, device } from "./device.svelte";
 import { reducedMotion } from "./reflow";
 import type { LibraryFilter } from "./types";
+import type { Source } from "./metadata";
 import type { LaunchProblem } from "./launch-problem";
 import type { CrashEntry } from "./failures.svelte";
 
@@ -82,8 +83,12 @@ function sharedCover(from: Route, to: Route): string | null {
   return from.name === "launch" && to.name === "library" ? from.gameId : null;
 }
 
+/** View state belongs to one visit, never to a URL or a future visit. */
+type Visit = { libraryQuery?: string; reviewSource?: Source };
+
 type HistoryEntry = {
   route: Route;
+  visit: Visit;
   scrollTop: number;
   focusKey: string | null;
 };
@@ -109,6 +114,10 @@ class Navigator {
   route = $state<Route>(typeof location === "undefined" ? HOME : parseHash(location.hash));
   canGoBack = $state(false);
   #history: HistoryEntry[] = [];
+  #visit: Visit = {};
+
+  get visit(): Visit { return this.#visit; }
+
   #handlers: { handle: (edge?: BackEdge) => boolean; layer: (() => Element | null | undefined) | undefined }[] = [];
   #guarded = false;
   #ignorePop = false;
@@ -139,21 +148,25 @@ class Navigator {
   go(route: Route): void {
     this.#history.push({
       route: this.#target,
+      visit: this.#visit,
       scrollTop: this.#readScroll(),
       focusKey: this.#focusHooks?.capture() ?? null,
     });
     if (this.#history.length > 50) this.#history.shift();
+    this.#visit = {};
     this.#show(route, route.name === this.#target.name ? "fade" : "forward");
     this.#sync();
   }
 
   /** Replaces the current screen without adding a back entry (e.g. launch → game). */
   replace(route: Route): void {
+    if (route.name !== this.#target.name) this.#visit = {};
     this.#show(route, "fade");
   }
 
   back(): void {
     const prev = this.#history.pop();
+    this.#visit = prev?.visit ?? {};
     this.#show(prev?.route ?? HOME, "back", prev?.scrollTop, prev?.focusKey ?? null);
     this.#sync();
   }
@@ -174,6 +187,7 @@ class Navigator {
   /** Returns to the library and drops the back stack. */
   home(filter: LibraryFilter = "all"): void {
     this.#history = [];
+    if (this.#target.name !== "library") this.#visit = {};
     this.#show({ name: "library", filter }, this.#target.name === "library" ? "fade" : "back");
     this.#sync();
   }

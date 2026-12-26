@@ -56,11 +56,12 @@
   let animateDetail = $state(false);
   let manageId = $state<string | null>(null);
   /** "已从游戏库移除" with undo, shown for a few seconds after a removal. */
-  let undoToast = $state(false);
+  const undoToast = $derived(view.removal);
+  let removeError = $state("");
 
   $effect(() => {
-    if (!undoToast) return;
-    const timer = setTimeout(() => (undoToast = false), 5000);
+    if (!undoToast || undoToast.busy) return;
+    const timer = setTimeout(() => (view.removal = null), 5000);
     return () => clearTimeout(timer);
   });
 
@@ -90,12 +91,17 @@
     if (searching) queueMicrotask(() => searchInput?.focus());
   }
 
-  function remove(game: Game) {
-    void library.remove(game.id);
-    removed();
+  async function remove(game: Game) {
+    try {
+      await library.remove(game.id);
+      removed(game, false);
+    } catch (error) {
+      removeError = String(error);
+    }
   }
 
   function openDetail(id: string) {
+    removeError = "";
     animateDetail = true;
     view.selectedId = id;
     view.detailOpen = true;
@@ -122,10 +128,10 @@
     }) as () => TransitionConfig;
   }
 
-  function removed(deletedFiles = false) {
+  function removed(game: Game, deletedFiles: boolean) {
     closeDetail();
     manageId = null;
-    undoToast = !deletedFiles;
+    view.removed(game, deletedFiles);
   }
 
   onMount(() => {
@@ -335,6 +341,7 @@
           </GameActions>
           {#if game.offline === "missing" && !blocked}
             <button class="quiet remove" onclick={() => remove(game)}>{t("从游戏库移除")}</button>
+            {#if removeError}<p role="alert">{removeError}</p>{/if}
           {/if}
 
           <DetailMetadata {game} phone />
@@ -346,7 +353,8 @@
 {/if}
 
 {#if managed}
-  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} inDetail={current !== null} onclose={() => (manageId = null)} onremoved={removed} />
+  {@const target = managed}
+  <PhoneManageSheet game={managed} returnTo={current?.id ?? null} inDetail={current !== null} onclose={() => (manageId = null)} onremoved={(deleted) => removed(target, deleted)} />
 {/if}
 
 {#if arranging}
@@ -355,8 +363,8 @@
 
 {#if undoToast}
   <div class="toast" role="status" transition:fly={{ y: 16, duration: motionMs("base") }}>
-    <span style="flex: 1">{t("已从游戏库移除")}</span>
-    <button onclick={() => { void library.undoRemove(); undoToast = false; }}>{t("撤销")}</button>
+    <span style="flex: 1">{t(undoToast.failed ? "撤销失败，请重试。" : "已从游戏库移除")}</span>
+    <button disabled={undoToast.busy} onclick={() => void view.undoRemoval()}>{t("撤销")}</button>
   </div>
 {/if}
 

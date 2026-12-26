@@ -12,6 +12,7 @@
 </script>
 
 <script lang="ts">
+  import { libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { libraryOnly } from "../lib/bridge";
   import { flushSync, onDestroy, onMount, tick, untrack } from "svelte";
   import { MediaQuery, SvelteMap } from "svelte/reactivity";
@@ -336,7 +337,7 @@
       e.metaKey ||
       e.ctrlKey ||
       e.target instanceof HTMLInputElement ||
-      document.querySelector(".add-game .options")
+      libraryShortcutsBlocked()
     )
       return;
     if (e.key.startsWith("Arrow")) {

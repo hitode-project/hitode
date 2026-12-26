@@ -1103,6 +1103,7 @@ export const messages: Record<string, [string, string]> = {
   "时间范围": ["Period", "期間"],
   "取消添加": ["Cancel adding", "追加をキャンセル"],
   "支持哪些游戏？": ["Which games are supported?", "対応ゲームは？"],
+  "撤销失败，请重试。": ["Could not undo. Try again.", "取り消せませんでした。もう一度お試しください。"],
   "已从游戏库移除": ["Removed from library", "ライブラリから削除しました"],
   "撤销": ["Undo", "元に戻す"],
   "全部": ["All", "すべて"],
