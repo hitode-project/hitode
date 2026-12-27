@@ -782,6 +782,8 @@ A deletion names the last save that it covers. That save and those it came from 
 
 Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. A conflict choice requires the same set of observed heads, including copies under the local identity. On cloud servers they are replaced only if they are still the ones that were compared.
 
+Before applying a download, the launcher MUST recheck the live save and the local set identity. Keeping all branches MUST persist the forks before committing their merge. Retrying after interruption reuses complete forks.
+
 Devices are looked for at the same time, so that absent ones cost no more than one. A conflict on the LAN first collects the saves of every reachable peer in the inbox. Cached manifests that no device names are deleted after an hour, and their blobs follow.
 
 ### HOST-SAVE-12 Work identity across devices

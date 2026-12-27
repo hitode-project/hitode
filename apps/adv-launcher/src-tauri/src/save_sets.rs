@@ -3268,16 +3268,32 @@ pub fn create_save_set_core(
     clone_from_set_id: Option<&str>,
     compat: Option<LaunchFingerprint>,
 ) -> Result<SaveSetMeta, String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return Err("save set name cannot be empty".into());
-    }
     let mut index =
         ensure_game_sets(data_dir, game_id, work_key.clone()).map_err(|e| e.to_string())?;
     let base_profile = clone_from_set_id
         .and_then(|id| load_set_meta(data_dir, id))
         .map(|m| m.profile)
         .unwrap_or_default();
+    let meta = new_set_meta(game_id, work_key, name, base_profile, compat)?;
+    save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
+    index.set_ids.push(meta.set_id.clone());
+    save_game_sets(data_dir, game_id, &index).map_err(|e| e.to_string())?;
+    Ok(meta)
+}
+
+/// Build a set without making it selectable. Sync attaches a complete
+/// revision before linking the set into the game's index.
+pub(crate) fn new_set_meta(
+    game_id: &str,
+    work_key: Option<String>,
+    name: String,
+    base_profile: SaveProfile,
+    compat: Option<LaunchFingerprint>,
+) -> Result<SaveSetMeta, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("save set name cannot be empty".into());
+    }
     let now = library::now();
     let meta = SaveSetMeta {
         version: STORE_VERSION,
@@ -3294,9 +3310,6 @@ pub fn create_save_set_core(
         created_at: now,
         updated_at: now,
     };
-    save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
-    index.set_ids.push(meta.set_id.clone());
-    save_game_sets(data_dir, game_id, &index).map_err(|e| e.to_string())?;
     Ok(meta)
 }
 

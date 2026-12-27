@@ -591,3 +591,5 @@ fn a_remote_deletion_keeps_a_local_recovery_snapshot() {
     );
     assert_eq!(slot(&phone), "main");
 }
+
+mod during_transfer;
