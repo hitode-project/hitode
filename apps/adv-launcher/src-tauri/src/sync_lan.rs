@@ -29,6 +29,9 @@
 //!      writes only to `saves-sync/lan-inbox/<peer_id>/heads.json`.
 //!    - Passive peers serve only their own authenticated heads (never relaying
 //!      unsigned third-party heads) and never mutate live game directories.
+//! 5. A separate repository grant permits access to opaque encrypted objects,
+//!    including the holder's own device head. It never extends peer sync or
+//!    library grants to any other device.
 
 use crate::library::{self, LibraryGame};
 use crate::save_sets::{
@@ -39,6 +42,7 @@ use crate::save_sync::{
     DeviceHeadsDoc, GameSyncReport, HeadFetchResult, HeadPut, RemoteRepoMeta, RemoteRevision,
     SYNC_SCHEMA_VERSION, Seen, SetSyncOutcome, SyncConflict, SyncTransport,
 };
+use crate::sync_cloud::hub;
 use argon2::{
     Algorithm as Argon2Algorithm, Argon2, Params as Argon2Params, Version as Argon2Version,
 };
@@ -479,6 +483,8 @@ pub struct LanConfig {
     pub preferred_port: Option<u16>,
     #[serde(default)]
     pub peers: Vec<TrustedPeer>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    hub_peers: BTreeSet<String>,
 }
 
 impl Default for LanConfig {
@@ -488,6 +494,7 @@ impl Default for LanConfig {
             enabled: true,
             preferred_port: None,
             peers: Vec::new(),
+            hub_peers: BTreeSet::new(),
         }
     }
 }
@@ -526,6 +533,24 @@ pub fn set_lan_enabled(data_dir: &Path, enabled: bool) -> Result<LanConfig, Stri
     with_lan_config_mut(data_dir, |cfg| {
         cfg.enabled = enabled;
         Ok(cfg.clone())
+    })
+}
+
+/// The grant is stored and revoked in the same atomic update as the pairing.
+pub(crate) fn set_hub_access(data: &Path, device_id: &str, enabled: bool) -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("network_unsupported".into());
+    }
+    with_lan_config_mut(data, |cfg| {
+        if enabled {
+            if !cfg.peers.iter().any(|peer| peer.device_id == device_id) {
+                return Err("network_denied".into());
+            }
+            cfg.hub_peers.insert(device_id.to_owned());
+        } else {
+            cfg.hub_peers.remove(device_id);
+        }
+        Ok(())
     })
 }
 
@@ -578,6 +603,7 @@ fn add_trusted_peer_inner(
         }
         #[cfg(windows)]
         crate::sharing::host::forget(data_dir, &peer.device_id)?;
+        cfg.hub_peers.remove(&peer.device_id);
         cfg.peers.push(peer.clone());
         Ok(peer)
     })
@@ -592,6 +618,7 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
     let removed = with_lan_config_mut(data_dir, |cfg| {
         let before = cfg.peers.len();
         cfg.peers.retain(|p| p.device_id != device_id);
+        cfg.hub_peers.remove(device_id);
         Ok(cfg.peers.len() < before)
     })?;
     if valid_id(device_id) {
@@ -1433,6 +1460,9 @@ fn derive_session_keys(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "op")]
 enum LanRequest {
+    Repository {
+        request: hub::Request,
+    },
     Library {
         request: crate::sharing::protocol::Request,
     },
@@ -1465,12 +1495,17 @@ enum LanRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 enum LanResponse {
+    Repository {
+        response: hub::Response,
+    },
     Library {
         response: crate::sharing::protocol::Response,
     },
     Devices {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         library: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hub: Option<u8>,
         ids: Vec<String>,
     },
     HeadsNotFound,
@@ -1962,6 +1997,28 @@ impl LanPeerTransport {
 
     #[cfg(any(not(windows), test))]
     pub(crate) fn for_library(data: &Path, peer_id: &str) -> Result<Self, String> {
+        Self::for_service(data, peer_id, |r| {
+            matches!(
+                r,
+                LanResponse::Devices {
+                    library: Some(1),
+                    ..
+                }
+            )
+        })
+    }
+
+    pub(crate) fn for_hub(data: &Path, peer_id: &str) -> Result<Self, String> {
+        Self::for_service(data, peer_id, |r| {
+            matches!(r, LanResponse::Devices { hub: Some(1), .. })
+        })
+    }
+
+    fn for_service(
+        data: &Path,
+        peer_id: &str,
+        supports: impl Fn(&LanResponse) -> bool,
+    ) -> Result<Self, String> {
         let cfg = load_lan_config(data)?;
         let peer = cfg
             .peers
@@ -1975,20 +2032,31 @@ impl LanPeerTransport {
                     else {
                         continue;
                     };
-                    return match t
+                    let (reply, _) = t
                         .rpc(&LanRequest::ListDevices, &[])
-                        .map_err(|_| "network_unreachable")?
-                        .0
-                    {
-                        LanResponse::Devices {
-                            library: Some(1), ..
-                        } => Ok(t),
-                        _ => Err("network_unsupported".into()),
-                    };
+                        .map_err(|_| "network_unreachable")?;
+                    return supports(&reply)
+                        .then_some(t)
+                        .ok_or_else(|| "network_unsupported".into());
                 }
             }
         }
         Err("network_unreachable".into())
+    }
+
+    pub(crate) fn repository(
+        &self,
+        request: hub::Request,
+        body: &[u8],
+    ) -> Result<(hub::Response, Vec<u8>), String> {
+        let (reply, bytes) = self
+            .rpc(&LanRequest::Repository { request }, body)
+            .map_err(|_| "network_unreachable")?;
+        match reply {
+            LanResponse::Repository { response } => Ok((response, bytes)),
+            LanResponse::Err { message } if message == "network_storage" => Err(message),
+            _ => Err("network_denied".into()),
+        }
     }
 
     #[cfg(any(not(windows), test))]
@@ -3288,16 +3356,16 @@ fn handle_incoming_sync(
         let Ok((req, tail)) = channel.recv_message::<LanRequest>() else {
             break;
         };
-        let still_authorized = !server_stop.load(Ordering::Acquire)
-            && load_lan_config(data_dir).is_ok_and(|c| {
-                c.enabled
-                    && c.peers.iter().any(|p| {
-                        p.device_id == client_id
-                            && p.pubkey_b64 == peer.pubkey_b64
-                            && p.mldsa_pubkey_b64 == peer.mldsa_pubkey_b64
-                    })
-            });
-        if !still_authorized {
+        // Check the session keys and any extra grant against one snapshot.
+        let Some(config) = load_lan_config(data_dir).ok().filter(|c| {
+            !server_stop.load(Ordering::Acquire)
+                && c.enabled
+                && c.peers.iter().any(|p| {
+                    p.device_id == client_id
+                        && p.pubkey_b64 == peer.pubkey_b64
+                        && p.mldsa_pubkey_b64 == peer.mldsa_pubkey_b64
+                })
+        }) else {
             let _ = channel.send_message(
                 &LanResponse::Err {
                     message: "LAN sync disabled or peer revoked".into(),
@@ -3305,6 +3373,15 @@ fn handle_incoming_sync(
                 &[],
             );
             break;
+        };
+        if matches!(req, LanRequest::Repository { .. }) && !config.hub_peers.contains(&client_id) {
+            channel.send_message(
+                &LanResponse::Err {
+                    message: "network_denied".into(),
+                },
+                &[],
+            )?;
+            continue;
         }
         let (resp, resp_tail) = handle_rpc_request(
             data_dir,
@@ -3375,6 +3452,26 @@ fn handle_rpc_request(
     tail: &[u8],
 ) -> (LanResponse, Vec<u8>) {
     match req {
+        #[cfg(windows)]
+        LanRequest::Repository { request } => {
+            match hub::serve(data_dir, authenticated_peer_id, request, tail) {
+                Ok((response, bytes)) => (LanResponse::Repository { response }, bytes),
+                // Never disclose server filesystem paths in a remote error.
+                Err(_) => (
+                    LanResponse::Err {
+                        message: "network_storage".into(),
+                    },
+                    Vec::new(),
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        LanRequest::Repository { .. } => (
+            LanResponse::Err {
+                message: "network_unsupported".into(),
+            },
+            Vec::new(),
+        ),
         LanRequest::Library { request } if !tail.is_empty() || !request.valid() => (
             LanResponse::Err {
                 message: "network_denied".into(),
@@ -3418,6 +3515,7 @@ fn handle_rpc_request(
         LanRequest::ListDevices => (
             LanResponse::Devices {
                 library: cfg!(windows).then_some(1),
+                hub: cfg!(windows).then_some(1),
                 ids: vec![self_device_id.to_owned()],
             },
             Vec::new(),
@@ -5032,6 +5130,7 @@ pub struct LanStatusView {
     pub port: Option<u16>,
     pub addresses: Vec<String>,
     pub peers: Vec<TrustedPeer>,
+    pub hub_peers: BTreeSet<String>,
     pub pairing: Option<PairingSessionView>,
 }
 
@@ -5184,6 +5283,7 @@ impl LanRuntime {
             port,
             addresses,
             peers: cfg.peers,
+            hub_peers: cfg.hub_peers,
             pairing,
         })
     }
@@ -5746,6 +5846,7 @@ pub struct GameSyncInfoView {
 fn cloud_backend_kind_str(cfg: &crate::sync_cloud::CloudConfig) -> &'static str {
     match cfg.backend {
         crate::sync_cloud::CloudBackendConfig::None => "none",
+        crate::sync_cloud::CloudBackendConfig::Hub { .. } => "hub",
         crate::sync_cloud::CloudBackendConfig::WebDav { .. } => "webdav",
         crate::sync_cloud::CloudBackendConfig::S3 { .. } => "s3",
     }
@@ -5830,6 +5931,19 @@ pub async fn save_sync_lan_pair_peer(
     app.state::<LanRuntime>()
         .sync_listener_state(&data_dir, app_games_provider(&app));
     Ok(peer)
+}
+
+#[tauri::command]
+pub async fn save_sync_set_hub_access(
+    app: tauri::AppHandle,
+    device_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    use tauri::Manager;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || set_hub_access(&data, &device_id, enabled))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -6050,8 +6164,16 @@ mod tests {
     fn old_peers_keep_their_save_only_session() {
         let msg: LanResponse =
             serde_json::from_str(r#"{"status":"devices","ids":["device"]}"#).unwrap();
-        assert!(matches!(&msg, LanResponse::Devices { library: None, .. }));
-        assert!(serde_json::to_value(msg).unwrap().get("library").is_none());
+        assert!(matches!(
+            &msg,
+            LanResponse::Devices {
+                library: None,
+                hub: None,
+                ..
+            }
+        ));
+        let json = serde_json::to_value(msg).unwrap();
+        assert!(json.get("library").is_none() && json.get("hub").is_none());
         let req = LanRequest::Library {
             request: crate::sharing::protocol::Request::Catalog { cursor: 0 },
         };

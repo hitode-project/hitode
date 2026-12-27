@@ -28,6 +28,8 @@
 //!      cross-origin/downgrade redirects are blocked; HTTP response bodies are
 //!      strictly size-bounded; connection testing is strictly read-only.
 
+pub(crate) mod directory;
+pub(crate) mod hub;
 mod repository;
 use repository::*;
 
@@ -117,6 +119,9 @@ fn lock_cloud_state() -> std::sync::MutexGuard<'static, ()> {
 )]
 pub enum CloudBackendConfig {
     None,
+    Hub {
+        peer: String,
+    },
     WebDav {
         url: String,
         username: String,
@@ -144,6 +149,7 @@ fn default_true() -> bool {
 fn backend_identity_matches(a: &CloudBackendConfig, b: &CloudBackendConfig) -> bool {
     match (a, b) {
         (CloudBackendConfig::None, CloudBackendConfig::None) => true,
+        (CloudBackendConfig::Hub { peer: a }, CloudBackendConfig::Hub { peer: b }) => a == b,
         (
             CloudBackendConfig::WebDav {
                 url: u1,
@@ -232,6 +238,7 @@ struct CloudSecrets {
 fn backend_identity_tag(backend: &CloudBackendConfig) -> Option<String> {
     match backend {
         CloudBackendConfig::None => None,
+        CloudBackendConfig::Hub { peer } => Some(short_hash_id("hub", peer)),
         CloudBackendConfig::WebDav { url, username, .. } => {
             Some(short_hash_id("dav", &format!("{url}\n{username}")))
         }
@@ -726,6 +733,9 @@ pub fn configure_cloud(
     );
 
     let enabled = input.enabled && !matches!(normalized_backend, CloudBackendConfig::None);
+    if enabled && matches!(normalized_backend, CloudBackendConfig::Hub { .. }) && !input.encrypt {
+        return Err("Hitode repositories require encryption".into());
+    }
     if enabled && input.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
         return Err("encryption requires a non-empty passphrase".into());
     }
@@ -863,6 +873,9 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
         return Err("cloud sync is not configured".into());
     }
+    if !portable_backend(&cfg.backend) {
+        return Err("Choose this device or folder on the receiving device".into());
+    }
     let bundle = CloudConfigBundle {
         v: CLOUD_BUNDLE_VERSION,
         backend: cfg.backend,
@@ -929,7 +942,7 @@ pub fn import_cloud_bundle(
         ));
     }
     let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
-    if matches!(normalized_backend, CloudBackendConfig::None) {
+    if !portable_backend(&normalized_backend) {
         return Err("cloud config bundle has no backend configured".into());
     }
     let secrets = CloudSecrets {
@@ -984,11 +997,24 @@ pub fn import_cloud_bundle(
     Ok(cloud_status(cfg, &secrets, protection))
 }
 
+fn portable_backend(backend: &CloudBackendConfig) -> bool {
+    matches!(
+        backend,
+        CloudBackendConfig::WebDav { .. } | CloudBackendConfig::S3 { .. }
+    )
+}
+
 fn validate_and_normalize_backend(
     backend: CloudBackendConfig,
 ) -> Result<CloudBackendConfig, String> {
     match backend {
         CloudBackendConfig::None => Ok(CloudBackendConfig::None),
+        CloudBackendConfig::Hub { peer } => {
+            if !valid_id(&peer) && !(cfg!(windows) && peer.is_empty()) {
+                return Err("Select a paired Hitode device".into());
+            }
+            Ok(CloudBackendConfig::Hub { peer })
+        }
         CloudBackendConfig::WebDav {
             url,
             username,
@@ -2288,6 +2314,7 @@ fn build_active_cloud_transport(
         return Err("cloud sync is not enabled".into());
     }
     build_transport_from(
+        data_dir,
         &cfg,
         &secrets,
         Some(data_dir.to_path_buf()),
@@ -2297,6 +2324,7 @@ fn build_active_cloud_transport(
 }
 
 fn build_transport_from(
+    local_data: &Path,
     cfg: &CloudConfig,
     secrets: &CloudSecrets,
     data_dir: Option<PathBuf>,
@@ -2306,6 +2334,12 @@ fn build_transport_from(
     let secrets = secrets_for_backend(&cfg.backend, secrets);
     let store: Box<dyn RepositoryStore> = match &cfg.backend {
         CloudBackendConfig::None => return Err("no cloud backend configured".into()),
+        CloudBackendConfig::Hub { peer } => {
+            if !cfg.encrypt {
+                return Err("Hitode repositories require encryption".into());
+            }
+            Box::new(hub::HubStore::new(local_data, peer)?)
+        }
         CloudBackendConfig::WebDav {
             url,
             username,
@@ -2400,6 +2434,7 @@ pub fn test_cloud_connection(
         }
     };
     let active = build_transport_from(
+        data_dir,
         &cfg,
         &secrets,
         None,
@@ -2483,6 +2518,7 @@ pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
     }
     let active = match secrets.and_then(|(secrets, _)| {
         build_transport_from(
+            data_dir,
             &cfg,
             &secrets,
             None,
@@ -3299,6 +3335,8 @@ pub async fn save_sync_resolve_compat_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod hub;
     use super::*;
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};

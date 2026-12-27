@@ -256,6 +256,14 @@ Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry
 A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
+A Windows companion can host an encrypted save repository while the manager
+is closed. Grant access separately to each paired device. Members share the
+repository passphrase and can read and write the whole repository. Ordinary
+pairing and game sharing grant no repository access. Revocation stops future
+requests but cannot remove data already copied. The host needs neither a local
+copy of the game nor elevated privileges. Device A and device B can connect at
+different times as long as the host is reachable at each handoff.
+
 Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`). While active it listens and advertises this device even before pairing, including while the Windows companion runs in the tray. Turning off LAN sync stops both. Pairing permits save sync. Sharing a game needs a separate grant. A tray sync request during play waits until the game exits. Devices find each other's saves by the linked work: its VNDB, Bangumi or NextMoe ID, or the executable's fingerprint when no work is linked. A game takes the ID another device already uses, and devices in sync by fingerprint stay so after one of them links a work. The save page shows the key and accepts a manual one. Cloud credentials use [local credential protection](#local-credentials). Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
 
 Automatic update checks default to on (`autoCheckUpdates`). The launcher checks the latest GitHub release in the foreground library at most once every 24 hours. Settings shows the installed version and offers manual checks even when automatic checks are off. A newer release is offered as a download link, and on macOS from a writable `.app` bundle it can also download, verify its hybrid Ed25519 + ML-DSA-87 signature, replace the bundle and relaunch in place.
