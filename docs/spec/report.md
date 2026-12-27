@@ -206,4 +206,11 @@ The receipt holds a local game identifier, timestamp, symptom, content digest, s
 
 The daily summary contains counts by platform and symptom. Each upload includes these fixed categories as private object metadata. Withdrawal clears the metadata. The digest uses a conditional write to reserve the date and releases that reservation on delivery failure.
 
+### REPORT-SEND-4 Failure reasons
+
+**Rule**: The launcher MUST report a storage failure only when reading or writing a receipt fails. A delivery task that ends abnormally MUST surface as an unconfirmed result and MUST NOT block later submissions or withdrawals.
+**Verification**: Test
+
+On Android, report delivery trusts the system certificate store directly, like every other HTTPS connection of the launcher. The TLS library's platform verifier needs JNI setup there and panics during the handshake without it.
+
 Withdrawn: none

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -14,6 +14,22 @@ const ENDPOINT: &str = "https://reports.hitode.moe/v1/reports";
 const MAX_BYTES: usize = 256 * 1024;
 // All windows share one writer. Blocking I/O runs outside the UI thread.
 static WRITER: Mutex<()> = Mutex::new(());
+
+/// The lock guards no memory, and receipts are replaced atomically, so a
+/// panic in an earlier delivery must not block the later ones.
+fn writer() -> MutexGuard<'static, ()> {
+    WRITER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs a delivery task off the UI thread. A task that dies is a bug with an
+/// unknown outcome, never a storage failure.
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(task)
+        .await
+        .map_err(|_| "internal")?
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,11 +112,13 @@ fn history(dir: &Path) -> Result<Vec<Summary>, String> {
 }
 
 fn connect(endpoint: &str) -> Result<Client, String> {
-    let client = Client::builder()
+    let builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|_| "network")?;
+        .timeout(Duration::from_secs(20));
+    #[cfg(target_os = "android")]
+    let builder =
+        builder.tls_certs_only(crate::metadata::system_certificates().map_err(|_| "unavailable")?);
+    let client = builder.build().map_err(|_| "unavailable")?;
     // A wildcard DNS record can answer before the Worker is bound. Probe
     // the fixed endpoint without sending a credential or report first.
     let response = client.head(endpoint).send().map_err(|_| "unavailable")?;
@@ -159,7 +177,7 @@ fn submit(
     if bytes.len() > MAX_BYTES {
         return Err("large".into());
     }
-    let _guard = WRITER.lock().map_err(|_| "storage")?;
+    let _guard = writer();
     // A crash can be edited before submission. Use one receipt for the event
     // even if the user later changes the note, title or selected fields.
     let id = match crash_ended {
@@ -185,7 +203,7 @@ fn submit(
         Some(r) => r,
         None => {
             let mut random = [0; 32];
-            getrandom::fill(&mut random).map_err(|_| "storage")?;
+            getrandom::fill(&mut random).map_err(|_| "internal")?;
             let r = Receipt {
                 summary: Summary {
                     id,
@@ -217,7 +235,7 @@ fn withdraw(dir: &Path, id: &str, endpoint: &str) -> Result<(), String> {
     if !is_id(id) {
         return Err("invalid".into());
     }
-    let _guard = WRITER.lock().map_err(|_| "storage")?;
+    let _guard = writer();
     let path = dir.join(format!("{id}.json"));
     let Some(receipt) = load(&path)? else {
         return Ok(());
@@ -234,7 +252,7 @@ pub async fn submit_report<R: Runtime>(
     report: Report,
 ) -> Result<(), String> {
     let dir = directory(&app)?;
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking(move || {
         report.validate().map_err(|_| "invalid")?;
         let bytes = serde_json::to_vec(&report).map_err(|_| "invalid")?;
         submit(
@@ -247,23 +265,18 @@ pub async fn submit_report<R: Runtime>(
         )
     })
     .await
-    .map_err(|_| "storage")?
 }
 
 #[tauri::command]
 pub async fn report_history<R: Runtime>(app: AppHandle<R>) -> Result<Vec<Summary>, String> {
     let dir = directory(&app)?;
-    tauri::async_runtime::spawn_blocking(move || history(&dir))
-        .await
-        .map_err(|_| "storage")?
+    blocking(move || history(&dir)).await
 }
 
 #[tauri::command]
 pub async fn withdraw_report<R: Runtime>(app: AppHandle<R>, id: String) -> Result<(), String> {
     let dir = directory(&app)?;
-    tauri::async_runtime::spawn_blocking(move || withdraw(&dir, &id, ENDPOINT))
-        .await
-        .map_err(|_| "storage")?
+    blocking(move || withdraw(&dir, &id, ENDPOINT)).await
 }
 
 #[cfg(test)]
@@ -271,6 +284,23 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+
+    // spec: REPORT-SEND-4
+    #[test]
+    fn a_panicked_delivery_is_not_a_storage_failure_and_blocks_no_later_one() {
+        let died = tauri::async_runtime::block_on(blocking(|| -> Result<(), String> {
+            let _guard = writer();
+            panic!("synthetic delivery panic");
+        }));
+        assert_eq!(died.unwrap_err(), "internal");
+        assert!(WRITER.is_poisoned());
+        // Without a receipt, withdrawal takes the lock and has nothing to do.
+        let dir = std::env::temp_dir().join(format!("hitode-poisoned-{}", std::process::id()));
+        assert_eq!(
+            withdraw(&dir, &sha256(b"none"), "http://127.0.0.1:1"),
+            Ok(())
+        );
+    }
 
     // spec: REPORT-SEND-1, REPORT-SEND-2
     #[test]
