@@ -3475,6 +3475,8 @@ mod tests {
     #[cfg(windows)]
     mod hub;
     #[cfg(windows)]
+    mod live_nas;
+    #[cfg(windows)]
     mod live_smb;
     use super::*;
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};

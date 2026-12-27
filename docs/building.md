@@ -390,6 +390,38 @@ python3 tools/macos/package_launcher.py android --install   # build and install 
 
 For a macOS release, run `python3 tools/macos/build.py --ffmpeg-only`, then put its printed wrapper folder first on `PATH` and run `pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg`. The wrapper selects the static FFmpeg, remaps build paths and strips release debug records. Preserve a separate dSYM when needed, and run `strip -x` on the bundled executable before its final signature to remove local symbols. The bundle is signed ad hoc with Hardened Runtime and only the `allow-jit` entitlement. The version comes from `package.json`, and must match the Cargo workspace version.
 
+## NAS save repository
+
+Use the [Compose project](../tools/nas/compose.yaml) on a Linux NAS with
+Docker Compose, an amd64 or arm64 CPU and a persistent local filesystem
+supporting file locks and extended attributes. It runs VersityGW on a
+single volume. Run one writer service per volume.
+
+1. Prepare a PEM certificate chain and its private key outside the checkout.
+   Use a hostname covered by the certificate and trusted by each client.
+   Set `HITODE_NAS_CERT` and `HITODE_NAS_KEY` to their absolute file paths.
+2. Generate a separate secret outside the checkout with
+   `(umask 077 && openssl rand -hex 32 > player.secret)` in a new private
+   directory. Set `HITODE_NAS_SECRET` to the absolute path of this file.
+3. Set `HITODE_NAS_BIND` to the NAS's private IPv4 address for LAN access.
+   The default exposes the service only on the NAS loopback interface.
+   Run `docker compose -f tools/nas/compose.yaml up -d --build` from the
+   checkout. Use [the S3 settings](configuration.md#launcher-runtime-and-library-settings)
+   on the clients.
+
+The player account can list the bucket and read and write objects. It cannot
+delete objects or change bucket policy. Protect the account like a write key.
+Back up the entire `saves` volume while the service is stopped. Keep the
+secrets separately. `docker compose down -v` removes the volume.
+
+For a disposable gateway test, use a certificate covering `127.0.0.1` and
+listen on loopback port 7443. On Windows, pipe the test secret on the first
+line followed by the test CA in PEM to
+`cargo test --locked -p adv-launcher --lib nas_conditional_writes_and_encrypted_relay -- --ignored --nocapture`.
+The test scopes trust to that client, creates a random prefix, exercises
+conditional writes and exchanges encrypted saves. It leaves test objects in
+the disposable volume.
+
 ## Native GPU tests
 
 Run `python3 tools/gpu_test.py host` for the Metal or Vulkan conformance suites.

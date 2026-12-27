@@ -115,7 +115,17 @@ fn only_regular_unlinked_objects_inside_the_repository_are_served() {
     let other = Root::new();
     let original = other.0.join("unrelated");
     fs::write(&original, b"private").unwrap();
-    fs::hard_link(&original, root.0.join("repo.json")).unwrap();
+    let link = root.0.join("repo.json");
+    match fs::hard_link(&original, &link) {
+        Ok(()) => {}
+        // Android's shell policy can deny creating hard links even between
+        // two test files. Still exercise rejection of a linked leaf there.
+        #[cfg(target_os = "android")]
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            std::os::unix::fs::symlink(&original, &link).unwrap();
+        }
+        Err(e) => panic!("creating hard link fixture: {e}"),
+    }
     assert!(store.get("repo.json", None, 16).is_err());
     assert!(store.put("repo.json", b"write", "").is_err());
     assert_eq!(fs::read(original).unwrap(), b"private");
