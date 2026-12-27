@@ -281,6 +281,8 @@ region is still pending. Invalidation alone does not wait for painting.
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
 **Verification**: Test
 
+A suspended thread MUST NOT acquire objects through a pending in-process wait. On resume the wait MUST check the objects again with its original deadline.
+
 ### WINE-THR-4 Termination
 
 **Rule**: Terminating another thread, or a process's other threads before it exits, MUST end their contexts where they stand, with no detach work. Waiters MUST see each thread signaled with the given exit code. Termination MUST remove pending suspension and saved signal state before host polling.

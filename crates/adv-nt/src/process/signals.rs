@@ -16,6 +16,7 @@ struct Suspended {
     state: ArchitecturalState,
     initial: Option<(u32, u32)>,
     sent: bool,
+    wait: Option<crate::ntsync::Waiter>,
 }
 #[derive(Default)]
 struct Signals(BTreeMap<CtxId, Suspended>);
@@ -64,6 +65,7 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
             .read(at, &mut image)
             .map_err(|_| status::ACCESS_VIOLATION)?;
     }
+    let wait = crate::ntsync::suspend_wait(server::current_tid(env)?);
     env.ext.get_mut::<Signals>().0.insert(
         env.context,
         Suspended {
@@ -71,6 +73,7 @@ pub fn suspend(env: &mut Env<'_>) -> Result<(), Error> {
             state,
             initial,
             sent: false,
+            wait,
         },
     );
     select(env)
@@ -187,6 +190,10 @@ fn select(env: &mut Env<'_>) -> Result<(), Error> {
                 env.cpu
                     .restore_architecture(&suspended.state)
                     .map_err(|e| Error::Unsupported(e.to_string()))?;
+            }
+            if let Some(wait) = suspended.wait {
+                wait.resume();
+                crate::sync::deliver_inproc(env);
             }
             if env.sys.contexts[context as usize].suspend_count != 0 {
                 env.sys.resume_context(context);
