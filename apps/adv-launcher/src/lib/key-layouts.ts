@@ -12,6 +12,12 @@ export const SUBTITLE_BINDINGS = [
   { kind: "sys", sys: "subtitle-hide", label: "字幕显隐" },
 ] as const;
 export type SubtitleAction = (typeof SUBTITLE_BINDINGS)[number]["sys"];
+/** The shortcuts of the macOS application menu (src-tauri/src/menu.rs). */
+export const MAC_SHORTCUTS: Record<SubtitleAction, string> = {
+  "subtitle-translate": "⌘⇧T",
+  "subtitle-history": "⌘⇧Y",
+  "subtitle-hide": "⌘⇧U",
+};
 
 /**
  * `radial` holds the quick radial open and `fine` slows the cursor while

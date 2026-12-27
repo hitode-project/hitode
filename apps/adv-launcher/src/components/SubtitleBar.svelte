@@ -1,7 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
+  import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
+  import { MAC_SHORTCUTS } from "../lib/key-layouts";
   import { EASE, MOTION } from "../lib/motion";
   import { region } from "../lib/overlay";
   import { prefs, savePrefs, subtitleBackground, translationColor } from "../lib/prefs.svelte";
@@ -54,8 +56,9 @@
   const showOriginal = $derived(!!text && (!translationOnly || (!translation && !waiting) || !!problem || needsConfirmation));
   const openLabel = $derived(needsConfirmation ? t("确认文本来源") : t("字幕与翻译"));
   const canTranslate = $derived(!!ontranslate && !waiting);
-  const translateLabel = $derived((translation ? t("重新翻译") : t("翻译本句")) + " · " +
-    (automatic ? t("长按关闭自动翻译") : t("长按开启自动翻译")));
+  const translateLabel = $derived(translation ? t("重新翻译") : t("翻译本句"));
+  const translateKey = $derived(device.platform === "macos" ? MAC_SHORTCUTS["subtitle-translate"] : "");
+  const holdLabel = $derived(automatic ? t("长按关闭自动翻译") : t("长按开启自动翻译"));
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();
   let line = $state<HTMLDivElement>();
@@ -287,13 +290,14 @@
     {/if}
     <div class="side" bind:this={side}>
       {#if translatable}
-        <button class="translate" class:holding class:automatic aria-disabled={!canTranslate} aria-label={translateLabel} title={translateLabel}
+        <button class="translate" class:holding class:automatic aria-disabled={!canTranslate} aria-label={`${translateLabel} · ${holdLabel}`}
+          title={`${translateLabel}${translateKey && ` ${translateKey}`} · ${holdLabel}`}
           onclick={translate} onpointerdown={press} onpointerup={release} onpointerleave={release} onpointercancel={release}
           oncontextmenu={event => { event.preventDefault(); switchAutomatic(); }} {@attach () => release}>
           <Icon name="translate" size={18} />
         </button>
       {/if}
-      <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
+      <button aria-label={lockLabel} title={translator && translateKey ? `${lockLabel} · ${t("锁定后可按 {0} 翻译", translateKey)}` : lockLabel} aria-pressed={style.locked}
         onclick={toggleLock} {@attach interactive ? undefined : region}>
         <Icon name={style.locked ? "lock" : "unlock"} size={17} />
       </button>

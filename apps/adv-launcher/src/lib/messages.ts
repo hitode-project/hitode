@@ -686,6 +686,7 @@ export const messages: Record<string, [string, string]> = {
   "字幕上移": ["Move up", "上に移動"],
   "字幕下移": ["Move down", "下に移動"],
   "锁定字幕框": ["Lock subtitle position", "字幕の位置を固定"],
+  "锁定后可按 {0} 翻译": ["Press {0} to translate while locked", "固定中は {0} で翻訳"],
   "解锁字幕框": ["Unlock subtitle position", "字幕の位置固定を解除"],
   "样式预览": ["Style preview", "プレビュー"],
   "字号": ["Text size", "文字サイズ"],

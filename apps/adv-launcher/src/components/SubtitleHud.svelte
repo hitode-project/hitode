@@ -9,7 +9,7 @@
   import { addCard, ankiSupported, dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
   import { characterAt, wordStart, type Lookup, type Word } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
-  import type { SubtitleAction } from "../lib/key-layouts";
+  import { MAC_SHORTCUTS, type SubtitleAction } from "../lib/key-layouts";
   import { modal, region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
@@ -445,6 +445,7 @@
 
   $effect(() => onHostEvent<SubtitleAction>("subtitle-shortcut", action => {
     if (playing) shortcut(action);
+    else if (panel && tab === "text" && !configuring && !quick) panelShortcut(action);
   }));
 
   $effect(() => {
@@ -586,6 +587,15 @@
     } else onopen();
   }
 
+  /** The same shortcuts press the buttons of the open panel. */
+  function panelShortcut(action: SubtitleAction) {
+    if (action === "subtitle-history") {
+      if (live || selected || history.length) review();
+    } else if (action === "subtitle-hide") {
+      if (enabled && !browsing) hidden = !hidden;
+    } else if (current && service?.model && !choice && !pending && !current.finishing && !switching) request(current, true);
+  }
+
   let readingSection = $state<HTMLElement>();
   function readEntry(entry: Dialogue) {
     dismiss();
@@ -710,6 +720,10 @@
   });
 </script>
 
+{#snippet shortcutKey(action: SubtitleAction)}
+  {#if device.platform === "macos"}<kbd>{MAC_SHORTCUTS[action]}</kbd>{/if}
+{/snippet}
+
 {#snippet selectionActions()}
   {#each menuItems as item}
     <button class="quiet" onclick={() => menuAction(item.action)}>{item.title}</button>
@@ -766,7 +780,7 @@
             <span>{visible?.source ?? ""}</span>
             {#if tab === "text" && (live || selected || history.length)}
               <button class="quiet" onclick={review} aria-pressed={browsing}>
-                <Icon name="clock" />{browsing ? t("返回当前") : t("回看")}
+                <Icon name="clock" />{browsing ? t("返回当前") : t("回看")}{@render shortcutKey("subtitle-history")}
               </button>
             {/if}
           </div>
@@ -789,7 +803,7 @@
                 {#if !integrated || device.platform === "macos"}{@render selectionActions()}{/if}
               {:else if service?.model && tab !== "streams"}
                 <button class="secondary" disabled={!!pending || !!current?.finishing || switching} onclick={() => request(current, true)}>
-                  {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}
+                  {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}{@render shortcutKey("subtitle-translate")}
                 </button>
               {/if}
               <button class="quiet" onclick={toggleSelection}>{choice ? t("取消选择") : t("选中原文")}</button>
@@ -885,7 +899,7 @@
             {#if enabled}
               <div class="actions">
                 <button class="quiet" onclick={() => hidden = !hidden}>
-                  <Icon name={hidden ? "eye" : "eye-off"} />{hidden ? t("显示字幕") : t("隐藏字幕")}
+                  <Icon name={hidden ? "eye" : "eye-off"} />{hidden ? t("显示字幕") : t("隐藏字幕")}{@render shortcutKey("subtitle-hide")}
                 </button>
                 {#if service?.model}
                   <button class="quiet" onclick={clearContext}>{t("清空上下文")}</button>
@@ -1005,6 +1019,7 @@
   .heading { font-weight: 600; min-height: 34px; white-space: nowrap; }
   .heading span, .hint, .error { font-size: 12px; color: var(--fg3); font-weight: 400; }
   .heading span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  kbd { font: inherit; font-size: 11px; font-weight: 400; color: var(--fg3); }
   .empty { color: var(--fg2); line-height: 1.6; margin: auto 0; }
   .original { white-space: pre-wrap; text-wrap: balance; font-size: clamp(16px, 2.5vmin, 21px);
     line-height: 1.55; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
