@@ -8,6 +8,7 @@
   import { originalLang } from "../lib/subtitles";
   import type { TranslationTarget } from "../lib/translation";
   import Icon from "./Icon.svelte";
+  import MarkedText from "./MarkedText.svelte";
 
   interface Props {
     text: string;
@@ -21,6 +22,8 @@
     selecting: boolean;
     /** A tap on the original text looks a word up. */
     lookup: boolean;
+    /** The looked-up part of the text. */
+    mark: { start: number; length: number } | undefined;
     needsConfirmation: boolean;
     waiting: boolean;
     profile: string;
@@ -30,7 +33,7 @@
     ontranslate: (() => void) | undefined;
     onauto: (() => void) | undefined;
   }
-  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, lookup, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, lookup, mark, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(translationColor(target?.color ?? "zh", profile));
   const passthrough = $derived(style.locked && !style.selectLocked && !lookup);
@@ -166,7 +169,7 @@
     {#if text || needsConfirmation}
       <div class="line" class:reserve class:left={style.align === "left"} class:waiting role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
         {@attach interactive ? selectable : undefined}>
-        {#if showOriginal}<span data-subtitle="original" lang={originalLang(text)}>{text}</span>{/if}
+        {#if showOriginal}<span data-subtitle="original" lang={originalLang(text)}><MarkedText {text} {mark} /></span>{/if}
         {#if needsConfirmation}
           {#if passthrough}
             <span class="prompt">{t("自动翻译已暂停，请用字幕按钮确认文本来源")}</span>

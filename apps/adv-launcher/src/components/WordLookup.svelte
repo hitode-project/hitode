@@ -56,7 +56,7 @@
           </button>
         {/if}
       </div>
-      {#if card?.state === "failed"}<p class="error">{card.error}</p>{/if}
+      {#if card?.state === "failed"}<p class="error" role="alert" {@attach node => node.scrollIntoView({ block: "nearest" })}>{card.error}</p>{/if}
       <p class="reading" lang="ja">
         {#each word.pitches as fall}
           <span class="pitch">{#each pitchPattern(reading, fall) as mora}<span class:high={mora.high} class:falls={mora.falls}>{mora.text}</span>{/each}<small>[{fall}]</small></span>

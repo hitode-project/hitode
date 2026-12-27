@@ -7,7 +7,7 @@
   import type { Linked } from "../lib/metadata";
   import { device } from "../lib/device.svelte";
   import { addCard, ankiSupported, dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
-  import { characterAt, highlight, wordStart, type Lookup, type Word } from "../lib/dictionary";
+  import { characterAt, wordStart, type Lookup, type Word } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleAction } from "../lib/key-layouts";
   import { modal, region } from "../lib/overlay";
@@ -30,6 +30,7 @@
   import TranslationService from "./TranslationService.svelte";
   import TranslationProfileSelect from "./TranslationProfileSelect.svelte";
   import WordLookup from "./WordLookup.svelte";
+  import MarkedText from "./MarkedText.svelte";
 
   interface Props {
     gameId: string;
@@ -352,9 +353,9 @@
     if (untrack(() => dictionaries.items.length)) return;
     void loadDictionaries().catch(() => {});
   });
-  $effect(() => {
+  const mark = $derived.by(() => {
     const length = word?.result?.words[0]?.length;
-    if (word && length) return highlight(word.element, word.offset, length);
+    return word && length ? { start: word.offset, length } : undefined;
   });
   /** Close the open lookup, if there is one. */
   export function dismissLookup() {
@@ -782,7 +783,7 @@
                 <button class="quiet" onclick={() => browse(1)}>{t("下一句")}<Icon name="chevron-right"/></button>
               </div>
             {/if}
-            <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}>{visible.text}</p>
+            <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}><MarkedText text={visible.text} {mark} /></p>
             {#if visible.translation}
               <p class="original translated" data-subtitle="translation" lang={visible.language} bind:this={translated}>{visible.translation}</p>
             {:else if visible.waiting}
@@ -917,7 +918,7 @@
 {:else if enabled && playing && !hidden}
   <!-- Under the bar, so the next tap on its text looks up another word. -->
   {#if word}<div class="backdrop" role="presentation" onclick={dismiss} {@attach modal}></div>{/if}
-  <SubtitleBar lookup={canLookUp} profile={service?.profileId || "1"} waiting={!!visible?.waiting}
+  <SubtitleBar lookup={canLookUp} {mark} profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
     {reader} onopen={openBar} onfix={blocked ? configure : undefined}
     ontranslate={service?.model && live && !choice && (!automatic || failed === live)
@@ -940,7 +941,6 @@
 <svelte:window onresize={() => { if (word) dismiss(); }} />
 
 <style>
-  :global(::highlight(lookup)) { color: #102744; background: #c6dcff; text-shadow: none; }
   .backdrop { position: absolute; inset: 0; pointer-events: auto; }
   .lookup {
     position: absolute;

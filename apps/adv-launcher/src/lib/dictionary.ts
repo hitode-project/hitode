@@ -54,25 +54,17 @@ export function characterAt(element: Element, x: number, y: number): number | un
   if (!caret || !(node instanceof Text) || !element.contains(node)) return;
   // The caret goes to the nearer side of the character.
   const range = document.createRange();
+  // A marked word splits the text into several nodes.
+  range.setStart(element, 0);
+  range.setEnd(node, 0);
+  const before = range.toString().length;
   for (const offset of [caret.startOffset, caret.startOffset - 1]) {
     if (offset < 0 || offset >= node.length) continue;
     range.setStart(node, offset);
     range.setEnd(node, offset + 1);
     for (const box of range.getClientRects()) {
       const slack = box.height / 4;
-      if (x >= box.left && x <= box.right && y >= box.top - slack && y <= box.bottom + slack) return offset;
+      if (x >= box.left && x <= box.right && y >= box.top - slack && y <= box.bottom + slack) return before + offset;
     }
   }
-}
-
-/** Mark the looked-up part of `element`'s text until the returned function runs. */
-export function highlight(element: Element, offset: number, length: number): () => void {
-  const node = element.firstChild;
-  // Before Safari 17.2 the popup alone names the word.
-  if (!("highlights" in CSS) || !(node instanceof Text)) return () => {};
-  const range = new StaticRange({
-    startContainer: node, startOffset: offset, endContainer: node, endOffset: Math.min(node.length, offset + length),
-  });
-  CSS.highlights.set("lookup", new Highlight(range));
-  return () => CSS.highlights.delete("lookup");
 }
