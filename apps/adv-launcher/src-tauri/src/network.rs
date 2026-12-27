@@ -519,6 +519,17 @@ impl Network {
         let limit = self.make_room(home, &id, config.limit)?;
         let store = self.open(home, &id, &origin, limit)?;
         store.set_limit(limit).map_err(|e| e.to_string())?;
+        // Once pinned and complete the local edition plays without contacting
+        // the publisher, even if the device was unpaired or the drive removed.
+        if origin.paired.is_some() && offline(&store) {
+            origin.last_used = crate::library::now();
+            home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
+            return Ok(Some(Ready {
+                id,
+                store,
+                online: false,
+            }));
+        }
         // A folder without the game is not the game: its drive may be missing.
         // Only a program that the server never had says nothing.
         let program = exe.strip_prefix(store.root()).ok();
@@ -731,6 +742,10 @@ pub(crate) fn clear_after_play(app: &AppHandle, id: &str) -> Reply<()> {
     let origin = game(&home, id)?;
     let store = network().open(&home, id, &origin, u64::MAX)?;
     store.set_limit(0).map_err(|e| e.to_string())
+}
+
+fn offline(store: &Store) -> bool {
+    store.kept() && !store.is_empty() && store.has(|_| true)
 }
 
 /// Whether every file of the managed copy `id` is here.
@@ -1048,6 +1063,9 @@ fn stage_copy(
             .filter(|entry| !entry.directory && host_files(Path::new(&entry.path)))
             .map(|entry| entry.version.size)
             .sum();
+        if origin.paired.is_some() {
+            hitode::require_space(store.root(), total)?;
+        }
         store
             .complete(host_files, |bytes| {
                 report(Progress {
@@ -1174,7 +1192,7 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
                 cached: status.cached,
                 total: status.total,
                 kept: store.kept(),
-                offline: store.kept() && !store.is_empty() && store.has(|_| true),
+                offline: offline(&store),
                 id,
             })
         });
@@ -1221,8 +1239,14 @@ pub async fn network_download(
         let _files = files;
         let origin = game(&home, &id)?;
         let store = network().open(&home, &id, &origin, u64::MAX)?;
-        if origin.paired.is_some() {
-            return Err("network_denied".into());
+        if let Some(paired) = &origin.paired {
+            if offline(&store) {
+                return Ok(());
+            }
+            return paired.download(&home, &id, &store, &saves::library(&app), |p| {
+                let _ = progress.send(p);
+                !cancelled.load(Ordering::Acquire)
+            });
         }
         let total = store.status().total;
         store

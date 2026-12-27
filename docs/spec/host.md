@@ -593,6 +593,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, macOS / iOS / Android
 **Verification**: Test
 
+### HOST-NET-17 Offline paired copies
+
+**Rule**: Offline transfers MUST batch bounded missing ranges, preserve completed blocks across cancellation and reject truncated replies. Only complete, retained copies may play offline or acknowledge an offer. Releasing a download MUST preserve local edits and saves.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

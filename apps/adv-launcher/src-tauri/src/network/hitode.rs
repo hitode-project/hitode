@@ -3,7 +3,7 @@
 use super::*;
 use crate::library::{self, Library};
 use crate::sharing::Client;
-use crate::sharing::protocol::{Access, Game, MAX_READ, Range, Request, Response};
+use crate::sharing::protocol::{Access, Game, MAX_RANGES, MAX_READ, Range, Request, Response};
 use std::collections::HashSet;
 
 /// Stable keys for a managed copy. The title never selects a game or its saves.
@@ -14,12 +14,117 @@ pub(super) struct Paired {
     edition: String,
 }
 
+pub(super) fn require_space(path: &Path, needed: u64) -> Reply<()> {
+    if needed > 0
+        && crate::save_sets::available_space(path)
+            .is_none_or(|bytes| bytes < needed.saturating_add(1 << 20))
+    {
+        return Err("network_storage".into());
+    }
+    Ok(())
+}
+
+/// A failed acknowledgement leaves the invitation on the host for a retry.
+/// The receiver must have a complete local copy of the offered edition.
+#[tauri::command]
+pub async fn network_accept_shared(app: AppHandle, id: String) -> Reply<()> {
+    let files = app.state::<Activity>().acquire()?;
+    let home = Home::of(&app)?;
+    blocking(move || {
+        let _files = files;
+        let origin = game(&home, &id)?;
+        let pair = origin.paired.as_ref().ok_or("network_missing")?;
+        let store = network().open(&home, &id, &origin, u64::MAX)?;
+        if !offline(&store) {
+            return Err("network_incomplete".into());
+        }
+        let (Response::Accepted, bytes) = pair.source(&home).client.request(Request::Accept {
+            share: pair.share.clone(),
+            edition: pair.edition.clone(),
+        })?
+        else {
+            return Err("network_unsupported".into());
+        };
+        if !bytes.is_empty() {
+            return Err("network_unsupported".into());
+        }
+        Ok(())
+    })
+    .await
+}
+
 impl Paired {
     pub(super) fn source(&self, home: &Home) -> LibrarySource {
         LibrarySource {
             paired: self.clone(),
             client: Client::new(&home.0, &self.peer),
         }
+    }
+
+    /// Download requests always carry their own access mode, including
+    /// retries. Ordinary reads from the same open Store remain play requests.
+    pub(super) fn download(
+        &self,
+        home: &Home,
+        id: &str,
+        store: &Store,
+        library: &[LibraryGame],
+        progress: impl Fn(Progress) -> bool,
+    ) -> Reply<()> {
+        let source = self.source(home);
+        let listing = source.listing(true, |files| {
+            progress(Progress {
+                files,
+                bytes: 0,
+                total: 0,
+            })
+        })?;
+        if !saves::games_in(home, id, library).any(|game| {
+            listing.iter().any(|entry| {
+                !entry.directory && store.root().join(&entry.path) == game.folder.join(&game.exe)
+            })
+        }) {
+            return Err("network_missing".into());
+        }
+        let held = saves::held(home, id, library, store)?;
+        store
+            .update_except(&listing, held)
+            .map_err(|e| e.to_string())?;
+        let status = store.status();
+        require_space(store.root(), status.total.saturating_sub(status.cached))?;
+        store
+            .download_batches(
+                MAX_RANGES,
+                |runs| {
+                    let ranges = runs
+                        .iter()
+                        .map(|run| Range {
+                            tag: run.version.tag.clone(),
+                            offset: run.offset,
+                            length: run.length,
+                        })
+                        .collect();
+                    source.read_ranges(ranges, true).map_err(|error| {
+                        if error.kind() == io::ErrorKind::InvalidData {
+                            io::Error::other(Trouble::Changed(runs[0].path.to_owned()))
+                        } else {
+                            error
+                        }
+                    })
+                },
+                |bytes| {
+                    progress(Progress {
+                        files: listing.len(),
+                        bytes,
+                        total: status.total,
+                    })
+                },
+            )
+            .map_err(code)?;
+        if !offline(store) {
+            return Err("network_incomplete".into());
+        }
+        Ok(())
     }
 
     fn validate(&self, game: &Game) -> Reply<()> {

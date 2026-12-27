@@ -682,32 +682,31 @@ fn canon_missing(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(unix)]
+pub(crate) fn available_space(path: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let probe = path.ancestors().find(|p| p.exists())?;
+    let cpath = CString::new(probe.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs fills the output on success. The C path outlives the call.
+    let mut stat = std::mem::MaybeUninit::uninit();
+    if unsafe { libc::statvfs(cpath.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    // SAFETY: statvfs returned success.
+    let stat = unsafe { stat.assume_init() };
+    #[allow(clippy::unnecessary_cast)]
+    Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+}
+
 /// Checks that the volume containing `path` has at least `needed * 2.5` free bytes.
 pub fn check_disk_space(path: &Path, needed_bytes: u64) -> Result<(), String> {
     if needed_bytes == 0 {
         return Ok(());
     }
     #[cfg(unix)]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let mut probe = path;
-        while !probe.exists() {
-            let Some(parent) = probe.parent() else {
-                return Ok(());
-            };
-            probe = parent;
-        }
-        let Ok(cpath) = CString::new(probe.as_os_str().as_bytes()) else {
-            return Ok(());
-        };
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
-        if rc == 0 {
-            #[allow(clippy::unnecessary_cast)]
-            let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-            return require_space(avail, needed_bytes);
-        }
+    if let Some(bytes) = available_space(path) {
+        return require_space(bytes, needed_bytes);
     }
     #[cfg(windows)]
     if !path.as_os_str().is_empty() {
