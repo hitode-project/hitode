@@ -254,6 +254,12 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 **Rule**: Decoded ASF WMA audio, including WMA Pro, MUST follow sample counts across missing timestamps and packet jitter within 100 ms. Larger discontinuities MUST establish a new anchor.
 **Verification**: Test
 
+### MEDIA-STREAM-13 Audio sample events
+
+**Rule**: `IStreamSample::Update` on a running audio sample MUST clear a supplied event and return `MS_S_PENDING`. The event MUST be signalled once the sample is filled. At the end of the stream the call MUST return `MS_S_ENDOFSTREAM` and signal the event, and a stopped stream MUST leave it alone.
+**Verification**: Test
+**Basis**: Windows 11.
+
 ## Windows Media decoder wrappers
 
 ### MEDIA-DMO-1 Decoder admission

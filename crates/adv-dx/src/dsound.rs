@@ -1891,7 +1891,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     return Ok(INVALID);
                 }
                 let mut caps = [0u8; 96];
-                for (off, value) in [(0, 96u32), (4, 0xf3f), (8, 100), (12, 200000), (16, 1)] {
+                // Windows 11's values: continuous rates and every PCM shape,
+                // certified state and driver emulation left out.
+                for (off, value) in [
+                    (0, 96u32),
+                    (4, 0xf1f),
+                    (8, 100),
+                    (12, 200000),
+                    (16, 1),
+                    (20, 1),
+                    (24, 1),
+                    (28, 1),
+                ] {
                     caps[off..off + 4].copy_from_slice(&value.to_le_bytes());
                 }
                 e.cpu.write(b, &caps)?;
@@ -3122,6 +3133,7 @@ mod tests {
             output,
         )
     }
+    // spec: DEV-AUDIO-13
     #[test]
     fn com_activation_uses_the_same_audio_owner_and_requires_initialize() {
         let mut m = machine();
@@ -3160,6 +3172,11 @@ mod tests {
             assert_eq!(invoke(&mut m, "IDirectSound8::Release", &[unknown]), 0);
             m.cpu.write_u32(DATA, 96).unwrap();
             assert_eq!(invoke(&mut m, "IDirectSound8::GetCaps", &[ptr, DATA]), 0);
+            let caps: Vec<_> = (0..24)
+                .map(|i| m.cpu.read_u32(DATA + i * 4).unwrap())
+                .collect();
+            assert_eq!(caps[..8], [96, 0xf1f, 100, 200_000, 1, 1, 1, 1]);
+            assert!(caps[8..].iter().all(|&value| value == 0));
             assert_eq!(invoke(&mut m, "IDirectSound8::Release", &[ptr]), 0);
             assert_eq!(m.sys.objects.object_count(), owners);
         }

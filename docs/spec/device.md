@@ -222,6 +222,12 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `dsound8` and `propset` tests, which pass on Windows.
 
+### DEV-AUDIO-13 DirectSound capabilities
+
+**Rule**: `IDirectSound::GetCaps` MUST report Windows 11's flags, rates and buffer counts for its playback device. `DSCAPS_EMULDRIVER` MUST stay clear, because games warn about an emulated driver.
+**Verification**: Test
+**Basis**: Windows 11.
+
 ### DEV-AUDIO-10 DirectSound buffer descriptions
 
 **Rule**: `CreateSoundBuffer` MUST reject inconsistent descriptions with `DSERR_INVALIDPARAM` in Windows's order, keeping `DSERR_BADFORMAT` for consistent unmixable formats. Lengths MUST round up to whole frames, and `GetFormat` MUST return formats as given, set on primaries only from DSSCL_PRIORITY. Each device MUST keep one primary buffer, without `IDirectSoundBuffer8`, alive at zero references until the device ends.
