@@ -72,7 +72,6 @@ pub(crate) struct View {
 impl Settings {
     fn enabled(&self, game: &str, tool: Tool) -> bool {
         self.paths.contains_key(&tool)
-            && STANDALONE.contains(&tool)
             && self
                 .games
                 .get(game)
@@ -82,13 +81,28 @@ impl Settings {
                 .unwrap_or(false)
     }
 
+    // Existing per-program selections predate automatic tool settings.
+    // An explicit off suppresses them without losing the player's path.
+    fn locale(&self, game: &str, selected: Option<PathBuf>) -> Option<PathBuf> {
+        let tool = Tool::LocaleEmulator;
+        if self.games.get(game).and_then(|rules| rules.get(&tool)) == Some(&false) {
+            return None;
+        }
+        selected.or_else(|| {
+            self.paths
+                .get(&tool)
+                .filter(|_| self.enabled(game, tool))
+                .cloned()
+        })
+    }
+
     fn set_launch(
         &mut self,
         game: Option<&str>,
         tool: Tool,
         enabled: Option<bool>,
     ) -> Result<(), &'static str> {
-        if !STANDALONE.contains(&tool) || !self.paths.contains_key(&tool) {
+        if !self.paths.contains_key(&tool) && !(game.is_some() && tool == Tool::LocaleEmulator) {
             return Err("invalid_tool");
         }
         if let Some(game) = game {
@@ -180,6 +194,17 @@ fn config_path(app: &AppHandle) -> Result<PathBuf, &'static str> {
         .app_data_dir()
         .map_err(|_| "tool_settings")?
         .join("windows-tools.json"))
+}
+
+/// LEProc wraps the game in the existing tracked launch. It must never
+/// run as a standalone tool, including when a game is detected externally.
+pub(super) fn locale_for_game(
+    app: &AppHandle,
+    game: &str,
+    selected: Option<PathBuf>,
+) -> Result<Option<PathBuf>, &'static str> {
+    let _guard = ACCESS.lock().map_err(|_| "tool_settings")?;
+    Ok(load(&config_path(app)?)?.locale(game, selected))
 }
 
 // Start independent processes outside the game job. A missing or broken
@@ -286,10 +311,20 @@ mod tests {
         let mut cfg: Settings = serde_json::from_str(r#"{"magpie":"Magpie.exe","lunaTranslator":"LunaTranslator.exe","localeEmulator":"LEProc.exe"}"#).unwrap();
         let [luna, magpie] = STANDALONE;
         assert!(STANDALONE.iter().all(|&tool| !cfg.enabled("a", tool)));
-        assert!(
-            cfg.set_launch(None, Tool::LocaleEmulator, Some(true))
-                .is_err()
+        let le = Tool::LocaleEmulator;
+        assert!(cfg.locale("a", None).is_none());
+        cfg.set_launch(None, le, Some(true)).unwrap();
+        assert_eq!(cfg.locale("a", None), cfg.paths.get(&le).cloned());
+        assert!(!cfg.enabled("a", luna));
+        cfg.set_launch(Some("a"), le, Some(false)).unwrap();
+        assert_eq!(cfg.locale("a", Some("custom".into())), None);
+        assert!(cfg.locale("b", None).is_some());
+        cfg.set_launch(Some("a"), le, None).unwrap();
+        assert_eq!(
+            cfg.locale("a", Some("custom".into())),
+            Some("custom".into())
         );
+        assert!(!STANDALONE.contains(&le));
         cfg.set_launch(None, luna, Some(true)).unwrap();
         cfg.set_launch(Some("a"), luna, Some(false)).unwrap();
         cfg.set_launch(Some("a"), magpie, Some(true)).unwrap();

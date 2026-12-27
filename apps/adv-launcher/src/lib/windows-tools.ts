@@ -8,9 +8,13 @@ export const tools = {
 } as const;
 
 export type Tool = keyof typeof tools;
-export const standalone = ["lunaTranslator", "magpie"] as const;
-type Standalone = typeof standalone[number];
-type Choices = Partial<Record<Standalone, boolean>>;
+export const toolIds = Object.keys(tools) as Tool[];
+type Choices = Partial<Record<Tool, boolean>>;
+
+export function launchLabel(tool: Tool) {
+  return tool === "localeEmulator" ? t("使用 Locale Emulator 转区") : t("{0} 随游戏启动", tools[tool].name);
+}
+
 export type ToolSettings = {
   paths: Partial<Record<Tool, string>>;
   defaults: Choices;
@@ -19,7 +23,7 @@ export type ToolSettings = {
 export type ToolAction =
   | { kind: "list" }
   | { kind: "choose" | "remove" | "start"; tool: Tool }
-  | { kind: "setLaunch"; tool: Standalone; enabled: boolean | null };
+  | { kind: "setLaunch"; tool: Tool; enabled: boolean | null };
 
 export function windowsTools(action: ToolAction = { kind: "list" }, gameId?: string) {
   return invokeHost<ToolSettings>("windows_tools", { action, gameId });

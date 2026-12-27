@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { standalone, tools, windowsTools, type ToolSettings, type ToolAction } from "../lib/windows-tools";
+  import { launchLabel, toolIds, tools, windowsTools, type ToolSettings, type ToolAction, type Tool } from "../lib/windows-tools";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
@@ -17,13 +17,23 @@
   let saving = $state(false);
   const shared = $derived(settings?.paths.localeEmulator);
   const useShared = $derived(form.nativeOptions?.useGlobalLocale === true);
-  const emulated = $derived(useShared || !!form.nativeOptions?.localeEmulator);
+  const selected = $derived(useShared || !!form.nativeOptions?.localeEmulator);
+  const emulated = $derived(form.supportsLocale && (rule("localeEmulator") ?? settings?.defaults.localeEmulator ?? false));
+
+  function rule(tool: Tool) {
+    return settings?.overrides[tool] ?? (tool === "localeEmulator" && selected ? true : undefined);
+  }
+
   async function configure(action: ToolAction) {
     if (saving) return;
     saving = true;
     error = "";
     try {
       settings = await windowsTools(action, form.game.id);
+      if (action.kind === "setLaunch" && action.tool === "localeEmulator") {
+        if (action.enabled === null && selected) form.nativeOption("localeEmulator", "");
+        else if (useShared) form.nativeOption("localeEmulator", "");
+      }
     } catch {
       error = t("无法读取设置或启动工具，请检查本机路径。");
     } finally {
@@ -60,6 +70,7 @@
         return;
       }
       form.nativeOption("localeEmulator", exe);
+      await configure({ kind: "setLaunch", tool: "localeEmulator", enabled: true });
     } catch (e) {
       error = String(e);
     }
@@ -92,23 +103,45 @@
         oninput={e => form.nativeOption("workingDirectory", e.currentTarget.value)} />
     </span>
   </div>
-  {#if form.supportsLocale || emulated}
-    <div class="row">
-      <span>{t("转区工具")}</span>
-      {#if useShared}
-        <span class="shared" title={shared}>{t("跟随全局（{0}）", shared ? "LEProc.exe" : t("未设置"))}</span>
-      {:else if shared}
-        <button class="quiet" title={shared} onclick={() => form.useGlobalLocale()}>{t("使用全局转区工具")}</button>
-      {/if}
-      <button class="quiet" onclick={chooseLauncher} title={form.nativeOptions?.localeEmulator}>
-        {form.nativeOptions?.localeEmulator ? "LEProc.exe" : t("选择 LEProc.exe")}
-      </button>
-      {#if emulated}
-        <button class="quiet" onclick={() => form.nativeOption("localeEmulator", "")}>{t("移除")}</button>
-      {/if}
-    </div>
+  {#if device.windowsNative}
+    {#each toolIds as tool}
+      {@const label = launchLabel(tool)}
+      {@const le = tool === "localeEmulator"}
+      {@const current = rule(tool)}
+      <div class="row">
+        <span>{label}</span>
+        {#if le && !form.supportsLocale}
+          <span class="shared">{t("由 Windows 直接启动，不转区")}</span>
+        {:else if settings?.paths[tool] || (le && selected)}
+          <fieldset disabled={saving}>
+            <SettingsSeg variant="sheet" {label}
+              value={current == null ? "inherit" : current ? "on" : "off"}
+              options={[
+                { value: "inherit", label: t("跟随全局（{0}）", settings?.defaults[tool] ? t("开") : t("关")) },
+                { value: "on", label: t("开") }, { value: "off", label: t("关") },
+              ]}
+              onpick={value => configure({ kind: "setLaunch", tool, enabled: value === "inherit" ? null : value === "on" })} />
+          </fieldset>
+        {:else if le}
+          <button class="quiet" disabled={saving} onclick={chooseLauncher}>{t("选择 LEProc.exe")}</button>
+        {:else if settings}
+          <span class="shared">{t("请先在「设置 → 外部工具」中选择 {0}。", tools[tool].file)}</span>
+        {/if}
+      </div>
+    {/each}
     {#if emulated}
       <div class="profile" transition:expand>
+        <div class="row">
+          <span>{t("转区工具")}</span>
+          {#if form.nativeOptions?.localeEmulator && shared}
+            <button class="quiet" title={shared} onclick={() => form.useGlobalLocale()}>{t("使用全局转区工具")}</button>
+          {:else if !form.nativeOptions?.localeEmulator}
+            <span class="shared" title={shared}>{t("跟随全局（{0}）", shared ? "LEProc.exe" : t("未设置"))}</span>
+          {/if}
+          <button class="quiet" disabled={saving} onclick={chooseLauncher} title={form.nativeOptions?.localeEmulator}>
+            {form.nativeOptions?.localeEmulator ? "LEProc.exe" : t("选择 LEProc.exe")}
+          </button>
+        </div>
         <div class="row">
           <label for={id + "-profile"}>{t("转区配置 GUID")}</label>
           <span class="field input-wrap">
@@ -120,28 +153,6 @@
         <p>{t("工作目录和附加参数由 Locale Emulator 配置决定。")}</p>
       </div>
     {/if}
-  {/if}
-  {#if device.windowsNative}
-    {#each standalone as tool}
-      {@const label = t("{0} 随游戏启动", tools[tool].name)}
-      {@const rule = settings?.overrides[tool]}
-      <div class="row">
-        <span>{label}</span>
-        {#if settings?.paths[tool]}
-          <fieldset disabled={saving}>
-            <SettingsSeg variant="sheet" {label}
-              value={rule == null ? "inherit" : rule ? "on" : "off"}
-              options={[
-                { value: "inherit", label: t("跟随全局（{0}）", settings.defaults[tool] ? t("开") : t("关")) },
-                { value: "on", label: t("开") }, { value: "off", label: t("关") },
-              ]}
-              onpick={value => configure({ kind: "setLaunch", tool, enabled: value === "inherit" ? null : value === "on" })} />
-          </fieldset>
-        {:else if settings}
-          <span class="shared">{t("请先在「设置 → 外部工具」中选择 {0}。", tools[tool].file)}</span>
-        {/if}
-      </div>
-    {/each}
   {/if}
   <div class="row">
     <span>{t("启动命令")}</span>

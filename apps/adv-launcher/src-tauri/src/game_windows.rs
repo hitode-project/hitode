@@ -113,6 +113,11 @@ pub(crate) async fn start_game(
     .await?;
     let main_program = installed && exe == program;
     let game_folder = exe.parent().unwrap().to_owned();
+    let locale_emulator = if main_program {
+        tools::locale_for_game(&app, &id, locale_emulator)?
+    } else {
+        locale_emulator
+    };
     let working_directory = working_directory
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
@@ -122,10 +127,9 @@ pub(crate) async fn start_game(
         let journal = WriteJournal::begin(&observed_folder, main_program);
         let since = Instant::now();
         let args = launch_arguments.as_deref().unwrap_or_default();
-        let process = if let Some(le) = locale_emulator {
-            if library::machine(&exe) != "x86" {
-                return Err(io::Error::other("Locale Emulator requires a 32-bit game"));
-            }
+        let process = if let Some(le) = locale_emulator
+            && library::machine(&exe) == "x86"
+        {
             let guid = locale_profile.as_deref().unwrap_or_default().trim();
             Process::with_locale(&exe, &le, guid, args)
         } else {

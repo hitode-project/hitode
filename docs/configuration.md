@@ -29,25 +29,26 @@ There is no default address. The scheduled trigger runs at 01:00 UTC and skips d
 The main program runs in its folder by default. Game settings remember a working
 directory and launch arguments for each program.
 
-In **Settings → External tools**, select the installed `LEProc.exe` once.
-For each x86 program that needs Locale Emulator, choose the shared tool or
-select a separate executable in the game's settings. You can also enter a
-profile GUID. Locale Emulator chooses the working directory and may supply
-its own arguments. Removing the shared path leaves games that use it waiting
-for a new selection.
+In **Settings → External tools**, Locale Emulator, LunaTranslator and Magpie
+each have their own default switch, off initially. A game can follow each
+default or turn that tool on or off independently. Paths and preferences stay
+on this PC. Removing a shared path clears its automatic launch choices and
+leaves the installed tool intact.
 
-In the same section, choose `LunaTranslator.exe` or `Magpie.exe` to enable its
-**Start** button. Hitode opens the selected tool in its own folder on request.
-Each tool has a **Start with games** switch, off by default. In a game's
-settings choose the global default, on or off for each tool. These choices
-also apply to main games detected outside Hitode. Installers and alternate
-files do not start tools. Hitode skips running tools and leaves them open
-after play. Removing a path clears that tool's launch choices and leaves
-the installed tool intact. Paths and launch choices stay on this PC.
+- Windows runs both x86 and x64 games. When locale switching is enabled,
+  Hitode uses `LEProc.exe` for x86 games and launches x64 games directly.
+  You can choose a different executable and profile GUID per program.
+  The tool controls the working directory and may supply its own arguments.
+  Existing program selections stay active until you disable them or return
+  to the global default. Hitode cannot change the locale of a running game.
+- Select `LunaTranslator.exe` and `Magpie.exe` to enable their **Start** buttons
+  and automatic launches, including for main games detected outside Hitode.
+  Installers and alternate files do not start either tool. Hitode skips
+  running tools and leaves them open after play.
+
 The Anki controls here use the same deck and connection as **Dictionaries**.
 
-Use **Copy launch command**
-to make a Windows shortcut or an entry in another launcher. The command uses
+Use **Copy launch command** to make a Windows shortcut or an entry in another launcher. The command uses
 `--launch` with the registered game ID and follows the ordinary save preflight.
 It always uses the current main program. A path or extra arguments on this
 command line cannot override that choice.

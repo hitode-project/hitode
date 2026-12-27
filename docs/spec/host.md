@@ -357,7 +357,7 @@ An auxiliary program MUST retain the registered main program's save identity. A 
 
 After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
 
-External tool paths stay on this PC. A game may use the shared Locale Emulator path or a per-program override. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Automatic starts default to off. A per-game on or off overrides the global choice for that tool. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
+External tool paths stay on this PC. Each tool has an independent global default and per-game override. Locale Emulator wraps only 32-bit launches from Hitode and may use a per-program path. LunaTranslator and Magpie run on request or after a main game starts, including detected external sessions. Automatic starts default to off. A per-game on or off overrides the global choice for that tool. Use only registered executables without arguments, skip tools already running in this player session and never count their lifetime as play time.
 
 ### HOST-LIB-15 Windows companion
 

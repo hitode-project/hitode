@@ -1,11 +1,10 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
-  import { tools, windowsTools, type Tool, type ToolAction, type ToolSettings } from "../lib/windows-tools";
+  import { launchLabel, toolIds, tools, windowsTools, type ToolAction, type ToolSettings } from "../lib/windows-tools";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import AnkiSetting from "./AnkiSetting.svelte";
 
-  const ids = Object.keys(tools) as Tool[];
   let settings = $state<ToolSettings>();
   let busy = $state(false);
   let status = $state("");
@@ -37,7 +36,7 @@
 
 <section class="sec" aria-labelledby="g-tools">
   <h2 id="g-tools">{t("外部工具")}</h2>
-  {#each ids as tool}
+  {#each toolIds as tool}
     {@const path = settings?.paths[tool]?.replace(/^\\\\\?\\/, "")}
     {@const name = tools[tool].name}
     <div class="row">
@@ -57,14 +56,12 @@
         {/if}
       </div>
     </div>
-    {#if tool !== "localeEmulator"}
-      <div class="auto">
-        <span>{t("随游戏启动")}</span>
-        <SettingsSwitch label={t("{0} 随游戏启动", name)} disabled={busy || !path}
-          checked={!!settings?.defaults[tool]}
-          onchange={enabled => run({ kind: "setLaunch", tool, enabled })} />
-      </div>
-    {/if}
+    <div class="auto">
+      <span>{tool === "localeEmulator" ? t("启动游戏时自动转区") : t("随游戏启动")}</span>
+      <SettingsSwitch label={launchLabel(tool)} disabled={busy || !path}
+        checked={!!settings?.defaults[tool]}
+        onchange={enabled => run({ kind: "setLaunch", tool, enabled })} />
+    </div>
   {/each}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if status}<p role="status">{status}</p>{/if}

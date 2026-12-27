@@ -1,5 +1,6 @@
 <script lang="ts">
   import { t } from "../lib/i18n.svelte";
+  import { device } from "../lib/device.svelte";
   import type { ImportPick } from "../lib/import-flow.svelte";
   import { appearance, prefs } from "../lib/prefs.svelte";
   import { textLang } from "../lib/text-lang";
@@ -50,7 +51,7 @@
     {#if pick.noExe}
       <div class="empty" role="status">
         <div class="msg">{t("没找到程序")}</div>
-        <div class="hint">{t("这个文件夹里没有能运行的 32 位 Windows 程序")}</div>
+        <div class="hint">{device.windowsNative ? t("这个文件夹里没有能运行的 Windows 程序") : t("这个文件夹里没有能运行的 32 位 Windows 程序")}</div>
         <button class="quiet" style="margin-left: -12px" onclick={() => void pick.pick()}>{t("重新选择文件夹…")}</button>
       </div>
     {:else}

@@ -277,7 +277,7 @@ export class ScanPick {
 export interface ExeRow {
   name: string;
   size: string;
-  /** 64-bit programs cannot run. */
+  /** The current host cannot run this program. */
   disabled: boolean;
   candidate: ExeCandidate;
 }
