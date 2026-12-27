@@ -3,7 +3,7 @@
 //! view that adv-shell presents into.
 #[cfg(target_os = "android")]
 pub mod android;
-#[cfg(any(target_os = "macos", target_os = "android"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android"))]
 mod anki;
 #[cfg(any(target_os = "macos", test))]
 mod close;
@@ -14,7 +14,7 @@ mod covers;
 mod credentials;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 mod dictionary;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod distribution;
@@ -208,7 +208,7 @@ pub fn run() {
         gamepad::init(app.handle().clone(), &data_dir);
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(translation::Translations::new(&data_dir));
-        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(dictionary::Dictionaries::new(&data_dir));
         let library = library::Library::load(data_dir.clone())?;
         save_sync::history::set_tracking(library.track_play_time);
@@ -463,6 +463,12 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
+        anki::anki_connect,
+        anki::anki_add,
+        dictionary::dictionary_list,
+        dictionary::dictionary_import,
+        dictionary::dictionary_delete,
+        dictionary::dictionary_lookup,
         game_windows::start_game,
         game_windows::running_game,
         game_windows::shortcut::windows_take_launch,

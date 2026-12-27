@@ -1,10 +1,14 @@
 //! Anki cards for looked-up words (HOST-OVL-13): through the AnkiConnect
-//! add-on on macOS and AnkiDroid's content provider on Android. Both get the
+//! add-on on Windows and macOS and AnkiDroid's content provider on Android. Both get the
 //! same note type, which the first card creates.
-use crate::{dictionary, game};
+use crate::dictionary;
+#[cfg(not(windows))]
+use crate::game;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+#[cfg(not(windows))]
+use std::fs;
+use std::path::Path;
 use tauri::{Manager, WebviewWindow};
 
 /// The note type.
@@ -69,6 +73,7 @@ pub(crate) struct Card {
     /// The game's name.
     source: String,
     /// The line is still on screen, so a screenshot shows its scene.
+    #[cfg(not(windows))]
     current: bool,
 }
 
@@ -153,6 +158,7 @@ impl Card {
 }
 
 /// The game's current frame as a JPEG.
+#[cfg(not(windows))]
 async fn picture(window: &WebviewWindow, dir: &Path) -> Result<Vec<u8>, String> {
     let path = dir.join("frame.png");
     game::capture(window, path.clone()).await?;
@@ -180,6 +186,11 @@ pub(crate) async fn anki_add(
 ) -> Result<bool, String> {
     let dir = window.path().app_cache_dir().map_err(|_| "failed")?;
     let dir = dir.join("anki");
+    // The Windows reader uses selected glossary text or a pasted sentence.
+    // It has no embedded frame to capture.
+    #[cfg(windows)]
+    let picture = None;
+    #[cfg(not(windows))]
     let picture = if card.current {
         picture(&window, &dir)
             .await
@@ -198,7 +209,7 @@ pub(crate) async fn anki_add(
     .await
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod backend {
     use super::*;
     use base64::Engine;
@@ -208,9 +219,10 @@ mod backend {
 
     /// Run an action of AnkiConnect's version 6 interface.
     async fn ask(url: &str, action: &str, params: Value) -> Result<Value, String> {
-        // not-android: only macOS uses AnkiConnect.
+        // not-android: AnkiConnect is used only on Windows and macOS.
         let client = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|_| "failed")?;
@@ -220,21 +232,24 @@ mod backend {
             .send()
             .await
             .map_err(|_| "unreachable")?
+            .error_for_status()
+            .map_err(|_| "unreachable")?
             .json()
             .await
             .map_err(|_| "unreachable")?;
-        match reply["error"].as_str() {
-            None => Ok(reply["result"].clone()),
-            Some(error) if error.contains("duplicate") => Err("duplicate".into()),
-            Some(error) => {
-                log::warn!("AnkiConnect {action}: {error}");
-                Err("failed".into())
-            }
+        match reply.get("error") {
+            Some(Value::Null) => reply.get("result").cloned().ok_or_else(|| "failed".into()),
+            Some(Value::String(error)) if error.contains("duplicate") => Err("duplicate".into()),
+            // AnkiConnect can echo the contents of a note in an error.
+            _ => Err("failed".into()),
         }
     }
 
     pub async fn connect() -> Result<(), String> {
-        ask(URL, "version", json!({})).await.map(drop)
+        match ask(URL, "version", json!({})).await?.as_u64() {
+            Some(6..) => Ok(()),
+            _ => Err("failed".into()),
+        }
     }
 
     pub async fn add(
@@ -253,10 +268,7 @@ mod backend {
         picture: Option<(String, Vec<u8>)>,
     ) -> Result<bool, String> {
         let known = ask(url, "modelNames", json!({})).await?;
-        if !known
-            .as_array()
-            .is_some_and(|all| all.contains(&json!(NAME)))
-        {
+        if !known.as_array().ok_or("failed")?.contains(&json!(NAME)) {
             let model = json!({
                 "modelName": NAME, "inOrderFields": FIELDS, "css": CSS,
                 "cardTemplates": [{ "Name": "Card 1", "Front": FRONT, "Back": BACK }],
@@ -277,7 +289,8 @@ mod backend {
             note["picture"] = json!([{ "data": data, "filename": name, "fields": ["Picture"] }]);
         }
         match ask(url, "addNote", json!({ "note": note })).await {
-            Ok(_) => Ok(true),
+            Ok(id) if id.is_u64() => Ok(true),
+            Ok(_) => Err("failed".into()),
             Err(error) if error == "duplicate" => Ok(false),
             Err(error) => Err(error),
         }

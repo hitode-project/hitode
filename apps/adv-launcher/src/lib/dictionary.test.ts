@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { card } from "./anki.ts";
+import { splitEntry } from "./glossary.ts";
+import { card, glossaryCard } from "./anki.ts";
 import { pitchPattern, wordStart, type Word } from "./dictionary.ts";
 
 // spec: HOST-OVL-12
@@ -40,4 +41,16 @@ test("a card quotes the word as written and keeps the first dictionary", () => {
   assert.deepEqual(made.definitions.map(d => d.content), [[["to look up"]], [["to admire"]]]);
   assert.equal(made.pitches[0]!.map(m => m.text).join(""), "見上げる");
   assert.equal(made.source, "Game");
+});
+
+// spec: HOST-OVL-13
+test("a glossary card marks the exact original and never requests a screenshot", () => {
+  const { original, translation } = splitEntry("白い 花 ＝ a <white> flower = blossom");
+  const note = glossaryCard(original, translation, "Test");
+  assert.equal(note.word, "白い 花");
+  assert.deepEqual(note.sentence, ["", note.word, ""]);
+  assert.equal(note.translation, "a <white> flower = blossom");
+  assert.equal(note.source, "Test");
+  assert.equal(note.current, false);
+  assert.equal(splitEntry("no translation").translation, "");
 });

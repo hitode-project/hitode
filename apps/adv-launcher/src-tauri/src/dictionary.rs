@@ -16,11 +16,18 @@ use std::{
     collections::{HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
     io::{self, BufWriter, Read, Write},
-    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
 };
 use tauri::{AppHandle, State};
+
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+
+#[cfg(windows)]
+mod positioned;
+#[cfg(windows)]
+use positioned::ReadAt;
 
 const MAGIC: &[u8; 8] = b"HTDICT01";
 const EXTENSION: &str = "dict";

@@ -24,6 +24,14 @@ export function original(line: string) {
   return line.split(/[=＝]/, 1)[0]!.replace(/\s/g, "");
 }
 
+export function splitEntry(row: string) {
+  const split = row.search(/[=＝]/);
+  return {
+    original: split < 0 ? row : row.slice(0, split).trim(),
+    translation: split < 0 ? "" : row.slice(split + 1).trim(),
+  };
+}
+
 function keys(...tables: string[]) {
   return new Set(tables.flatMap(t => t.split("\n").map(original)));
 }

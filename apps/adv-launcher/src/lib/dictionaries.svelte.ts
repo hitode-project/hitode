@@ -25,9 +25,9 @@ export function lookUp(text: string): Promise<Lookup> {
   return call<Lookup>("dictionary_lookup", { text }, { words: [] });
 }
 
-/** Whether this platform's Anki can take cards while a game runs. */
+/** Whether the local Anki app can take cards. */
 export function ankiSupported(): boolean {
-  return device.platform === "macos" || device.platform === "android";
+  return device.platform === "windows" || device.platform === "macos" || device.platform === "android";
 }
 
 /** Check that Anki can take cards. Android asks for AnkiDroid's permission. */

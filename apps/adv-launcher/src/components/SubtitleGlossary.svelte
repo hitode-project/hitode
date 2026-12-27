@@ -1,4 +1,5 @@
 <script lang="ts">
+  import GlossaryAnki from "./GlossaryAnki.svelte";
   import { tick, untrack } from "svelte";
   import { device } from "../lib/device.svelte";
   import { getGameSyncInfo } from "../lib/save-sync.svelte";
@@ -16,10 +17,11 @@
     target: TranslationTarget;
     game?: Linked | null | undefined;
     gameId?: string;
+    source?: string;
     local?: Vocabulary;
     onsave?: (tables: Vocabulary) => void;
   }
-  let { target, game, gameId, local, onsave }: Props = $props();
+  let { target, game, gameId, source = "", local, onsave }: Props = $props();
   let saved = $state(untrack(() => local ?? globalVocabulary(target.id)));
   let terms = $state(untrack(() => saved.terms));
   let names = $state(untrack(() => saved.names));
@@ -182,6 +184,9 @@
   {/if}
   <button class="primary" disabled={busy || !dirty} onclick={save}>{t("保存")}</button>
 </div>
+{#if device.windowsNative && prefs.ankiCards && !dirty}
+  {#key saved}<GlossaryAnki tables={saved} {source} />{/key}
+{/if}
 <p role="status">{note || (local ? t("{0} · 游戏词条优先，保存后随翻译请求发送。", target.label)
   : t("每行一条。保存后，使用此语言的游戏会随翻译请求发送全局词条。"))}</p>
 

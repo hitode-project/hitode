@@ -1,5 +1,8 @@
 <script lang="ts">
-  import { translationTarget, type TranslationConfig } from "../lib/translation";
+  import { device } from "../lib/device.svelte";
+  import { dictionaries } from "../lib/dictionaries.svelte";
+  import WindowsLookup from "../components/WindowsLookup.svelte";
+  import { glossaryTargets, translationTarget, type TranslationConfig } from "../lib/translation";
   import { t } from "../lib/i18n.svelte";
   import Dictionaries from "../components/Dictionaries.svelte";
   import Icon from "../components/Icon.svelte";
@@ -10,24 +13,32 @@
 
   let saved = $state<TranslationConfig>();
   let language = $state("");
+  const windows = $derived(device.windowsNative);
+  let target = $state(translationTarget("auto").id);
+  let glossary = $state<SubtitleGlossary>();
   let showGlossary = $state(false);
 </script>
 
 <Subpage title={t("字幕与翻译")} backLabel={t("返回设置")} grouped>
+  {#if !windows}
+    <div class="section-stack">
+      <TranslationService bind:saved bind:language />
+    </div>
+  {/if}
   <div class="section-stack">
-    <TranslationService bind:saved bind:language />
-  </div>
-  <div class="section-stack">
-    <section class="sec" aria-labelledby="subtitle-style">
-      <h2 id="subtitle-style">{t("字幕外观")}</h2>
-      <SubtitleAppearance target={translationTarget(language.trim() || "auto")} profile={saved} />
-    </section>
+    {#if !windows}
+      <section class="sec" aria-labelledby="subtitle-style">
+        <h2 id="subtitle-style">{t("字幕外观")}</h2>
+        <SubtitleAppearance target={translationTarget(language.trim() || "auto")} profile={saved} />
+      </section>
+    {/if}
     <section class="sec" aria-labelledby="dictionaries">
       <h2 id="dictionaries">{t("词典")}</h2>
       <Dictionaries />
+      {#if windows && dictionaries.items.length}<WindowsLookup />{/if}
     </section>
-    {#if saved}
-      {@const lang = translationTarget(saved.target)}
+    {#if windows || saved}
+      {@const lang = translationTarget(saved?.target ?? target)}
       <section class="sec">
         <h2>
           <button class="toggle" aria-expanded={showGlossary} onclick={() => showGlossary = !showGlossary}>
@@ -36,7 +47,17 @@
           </button>
         </h2>
         <div hidden={!showGlossary}>
-          {#key lang.id}<SubtitleGlossary target={lang} />{/key}
+          {#if windows}
+            <label>{t("目标语言")}
+              <select value={target} onchange={event => {
+                if (!glossary || glossary.save()) target = event.currentTarget.value;
+                else event.currentTarget.value = target;
+              }}>
+                {#each glossaryTargets(target) as id}<option value={id}>{translationTarget(id).label}</option>{/each}
+              </select>
+            </label>
+          {/if}
+          {#key lang.id}<SubtitleGlossary bind:this={glossary} target={lang} />{/key}
         </div>
       </section>
     {/if}

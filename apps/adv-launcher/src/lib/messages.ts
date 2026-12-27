@@ -2252,6 +2252,16 @@ export const messages: Record<string, [string, string]> = {
   "词典操作失败：{0}": ["The dictionary operation failed: {0}", "辞書の操作に失敗しました：{0}"],
   "加到 Anki": ["Add to Anki", "Anki に追加"],
   "Anki 里已有": ["Already in Anki", "Anki に登録済み"],
+  "可从已保存的词表或查词结果制卡。请用 Anki 自带的同步在其他设备上复习。": [
+    "Make cards from saved glossary entries or lookup results. Use Anki sync to review them on other devices.",
+    "保存した用語集や辞書の検索結果からカードを作成できます。他の端末で復習するには Anki で同期してください。",
+  ],
+  "导入 Yomitan 格式的 .zip 词典，即可粘贴原文离线查词。": [
+    "Import a Yomitan .zip dictionary to look up words offline in pasted text.",
+    "Yomitan 形式の .zip 辞書をインポートすると、貼り付けた原文からオフラインで辞書を引けます。",
+  ],
+  "选择词条": ["Choose an entry", "項目を選択"],
+  "粘贴原文，将光标放在要查的词前": ["Paste text and place the cursor before a word", "原文を貼り付け、調べる単語の前にカーソルを置きます"],
   "制作 Anki 卡片": ["Make Anki cards", "Anki カードを作成"],
   "牌组": ["Deck", "デッキ"],
   "查词时可把单词、台词、译文和游戏截图加到 Anki。": ["A lookup can add the word, its line, the translation and a screenshot to Anki.", "引いた単語をセリフ、訳文、スクリーンショットと一緒に Anki へ追加できます。"],

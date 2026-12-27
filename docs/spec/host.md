@@ -108,7 +108,9 @@ The displayed line stays in place while a lookup is open. The overlay is modal t
 **Applies to**: Launcher, macOS and Android
 **Verification**: Test — adding through AnkiDroid also requires device review.
 
-On macOS the launcher uses the AnkiConnect add-on at its default address, `127.0.0.1:8765`, without a proxy. On Android it uses AnkiDroid's content provider, and turning cards on asks for AnkiDroid's permission. Both get the same note type, `Hitode`, which the first card creates along with the deck. The launcher never changes an existing note type, so the player can restyle it.
+On Windows and macOS the launcher uses the AnkiConnect add-on at its default address, `127.0.0.1:8765`, without a proxy. On Android it uses AnkiDroid's content provider, and turning cards on asks for AnkiDroid's permission. Both get the same note type, `Hitode`, which the first card creates along with the deck. The launcher never changes an existing note type, so the player can restyle it.
+
+Windows uses the same dictionary and note type for pasted lines and also accepts a saved glossary entry as the marked word and its translation. Neither has a game frame. The player chooses the entry and requests the card. Dictionaries, decks, cards and review progress stay outside save sync.
 
 A card holds the word, reading, pitch accent, definitions of the first dictionary that has the word, line, translation, game name and a screenshot. The screenshot is the game's frame without the overlay, as a JPEG with a longest edge of up to 1280 pixels. Only the current line gets one, because for an older line the frame shows a later scene. A card is still added if the screenshot fails. Errors carry a code without the text of the card.
 

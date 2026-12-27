@@ -4,7 +4,7 @@
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { GameForm } from "../lib/settings-form.svelte";
-  import { translationConfig, translationTarget } from "../lib/translation";
+  import { glossaryTargets, translationConfig, translationTarget } from "../lib/translation";
   import SubtitleGlossary from "./SubtitleGlossary.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
   import Icon from "./Icon.svelte";
@@ -13,7 +13,7 @@
   let open = $state(false);
   let language = $state(translationTarget("auto").id);
   let globalTable = $state(false);
-  const languages = $derived([...new Set(["zh-CN", "zh-TW", "en", "ja", language, ...Object.keys(form.setup.vocabulary ?? {})])]);
+  const languages = $derived(device.windowsNative ? glossaryTargets(language, form.setup.vocabulary) : []);
   let glossary = $state<SubtitleGlossary>();
   function toggle() {
     if (!open || !glossary || glossary.save()) open = !open;
@@ -72,7 +72,7 @@
           {#if globalTable}
             <SubtitleGlossary bind:this={glossary} target={translationTarget(language)} />
           {:else}
-            <SubtitleGlossary bind:this={glossary} target={translationTarget(language)} game={form.game} gameId={form.game.id}
+            <SubtitleGlossary bind:this={glossary} target={translationTarget(language)} game={form.game} gameId={form.game.id} source={form.game.title}
               local={setup.vocabulary?.[language] ?? { terms: "", names: "" }}
               onsave={next => setup.vocabulary = { ...setup.vocabulary, [language]: next }} />
           {/if}

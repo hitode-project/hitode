@@ -39,7 +39,7 @@ fn a_card_marks_the_word_and_escapes_every_text() {
     assert_eq!(FIELDS.len(), card().fields().len() + 1);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod anki_connect {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
@@ -113,6 +113,23 @@ mod anki_connect {
             note["picture"],
             json!([{ "data": "aGk=", "filename": "a.jpg", "fields": ["Picture"] }])
         );
+    }
+
+    // spec: HOST-OVL-13
+    #[test]
+    fn a_text_only_card_requires_a_note_id_and_preserves_the_existing_model() {
+        let (url, asked) = serve(json!([NAME]), json!({ "result": 42, "error": null }));
+        assert_eq!(add(&url, None), Ok(true));
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 3);
+        let note = &asked[2]["params"]["note"];
+        assert_eq!(note["modelName"], NAME);
+        assert_eq!(note["fields"]["Word"], card().fields()[0]);
+        assert!(note.get("picture").is_none());
+        for reply in [json!({}), json!({ "error": null, "result": null })] {
+            let (url, _) = serve(json!([NAME]), reply);
+            assert_eq!(add(&url, None), Err("failed".into()));
+        }
     }
 
     // spec: HOST-OVL-13

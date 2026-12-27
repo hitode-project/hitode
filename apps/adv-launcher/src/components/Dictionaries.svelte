@@ -55,27 +55,29 @@
 </script>
 
 <div class="dictionaries">
-  {#if dictionaries.items.length}
+  {#if dictionaries.items.length && !device.windowsNative}
     <div class="row">
       {t("点击原文查词")}
       <SettingsSwitch touch={device.touch || device.phone} label={t("点击原文查词")} checked={prefs.subtitleStyle.lookup}
         onchange={lookup => setPref("subtitleStyle", { ...prefs.subtitleStyle, lookup })} />
     </div>
     <p class="hint">{t("开启后始终显示原文，锁定的字幕框也会接收点击。")}</p>
-    {#if ankiSupported()}
-      <div class="row">
-        {t("制作 Anki 卡片")}
-        <SettingsSwitch touch={device.touch || device.phone} label={t("制作 Anki 卡片")} checked={prefs.ankiCards || busy === "anki"}
-          onchange={setCards} />
-      </div>
-      <p class="hint">{t("查词时可把单词、台词、译文和游戏截图加到 Anki。")}</p>
-      {#if prefs.ankiCards}
-        <label class="row">
-          {t("牌组")}
-          <span class="field input-wrap"><input value={prefs.ankiDeck} autocapitalize="none" autocomplete="off" spellcheck="false"
-            onchange={event => setPref("ankiDeck", event.currentTarget.value = event.currentTarget.value.trim() || "Hitode")} /></span>
-        </label>
-      {/if}
+  {/if}
+  {#if ankiSupported() && (device.windowsNative || dictionaries.items.length)}
+    <div class="row">
+      {t("制作 Anki 卡片")}
+      <SettingsSwitch touch={device.touch || device.phone} label={t("制作 Anki 卡片")} checked={prefs.ankiCards || busy === "anki"}
+        onchange={setCards} />
+    </div>
+    <p class="hint">{device.windowsNative
+      ? t("可从已保存的词表或查词结果制卡。请用 Anki 自带的同步在其他设备上复习。")
+      : t("查词时可把单词、台词、译文和游戏截图加到 Anki。")}</p>
+    {#if prefs.ankiCards}
+      <label class="row">
+        {t("牌组")}
+        <span class="field input-wrap"><input value={prefs.ankiDeck} autocapitalize="none" autocomplete="off" spellcheck="false"
+          onchange={event => setPref("ankiDeck", event.currentTarget.value = event.currentTarget.value.trim() || "Hitode")} /></span>
+      </label>
     {/if}
   {/if}
   {#each dictionaries.items as item (item.id)}
@@ -88,7 +90,9 @@
       <button class="quiet" disabled={!!busy} aria-label={t("删除词典「{0}」", item.title)} onclick={() => confirmDelete(item)}>{t("删除")}</button>
     </div>
   {:else}
-    <p class="hint">{t("导入词典后，点击字幕原文即可离线查词。支持 Yomitan 格式的 .zip 词典，例如 Jitendex。")}</p>
+    <p class="hint">{device.windowsNative
+      ? t("导入 Yomitan 格式的 .zip 词典，即可粘贴原文离线查词。")
+      : t("导入词典后，点击字幕原文即可离线查词。支持 Yomitan 格式的 .zip 词典，例如 Jitendex。")}</p>
   {/each}
   <button class="secondary" disabled={!!busy} onclick={() => run("import", importDictionary)}>
     {busy === "import" ? t("正在导入…") : t("导入词典")}

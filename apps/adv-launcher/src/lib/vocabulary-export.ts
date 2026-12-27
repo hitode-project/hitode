@@ -1,4 +1,4 @@
-import { entries } from "./glossary.ts";
+import { entries, splitEntry } from "./glossary.ts";
 import type { Vocabulary } from "./translation";
 
 /** A user-edited glossary entry. Deleted originals only retain their normalized key. */
@@ -34,11 +34,9 @@ export async function vocabularyExport(workKey: string, language: string, tables
     const base = { id: await entryId(workKey, language, key), language, editedAt: edits.get(key) ?? 0 };
     const item = rows.get(key);
     if (!item) return { ...base, original: key, translation: "", kind: null, deleted: true };
-    const split = item.row.search(/[=＝]/);
     return {
       ...base,
-      original: split < 0 ? item.row : item.row.slice(0, split).trim(),
-      translation: split < 0 ? "" : item.row.slice(split + 1).trim(),
+      ...splitEntry(item.row),
       kind: item.kind === "names" ? "name" : "term",
       deleted: false,
     };
