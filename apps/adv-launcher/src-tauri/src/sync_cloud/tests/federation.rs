@@ -156,3 +156,81 @@ fn one_decision_preserves_every_branch_across_lan_hosted_folder_and_webdav() {
         }
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22
+#[test]
+fn audit_synthetic_windows_hub_after_migration_and_stale_choice() {
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let e = entry.unwrap();
+            let dest = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &dest);
+            } else {
+                fs::copy(e.path(), dest).unwrap();
+            }
+        }
+    }
+    let pc = TestCloudDevice::new("audit_host6", "Windows", "v4406");
+    let phone = TestCloudDevice::new("audit_player6", "Phone", "v4406");
+    let other = TestCloudDevice::new("audit_player6", "New phone", "v4406");
+    let game = pc.game.clone();
+    let server = LanServerHandle::start(
+        pc.data_dir.clone(),
+        Arc::new(move |_| vec![game.clone()]),
+        Ipv4Addr::LOCALHOST.into(),
+        false,
+    )
+    .unwrap();
+    let (host, client) = hub::pair(&pc.data_dir, &server, &phone);
+    sync_lan::set_hub_access(&pc.data_dir, &client, true).unwrap();
+    let cfg = |peer| CloudConfigureInput {
+        backend: CloudBackendConfig::Hub { peer },
+        ..files::input(&pc.root)
+    };
+    configure_cloud(&pc.data_dir, cfg(String::new())).unwrap();
+    configure_cloud(&phone.data_dir, cfg(host)).unwrap();
+    pc.write_save(SLOT, b"shared base");
+    synced(&pc);
+    synced(&phone);
+    assert_eq!(phone.read_save(SLOT), b"shared base");
+    fs::rename(&other.data_dir, other.root.join("unused")).unwrap();
+    copy_tree(&phone.data_dir, &other.data_dir);
+    copy_tree(&phone.game_dir, &other.game_dir);
+    other.write_save(SLOT, b"new phone chosen chapter");
+    phone.write_save(SLOT, b"old phone chapter 1");
+    synced(&phone);
+    let first = files::run(&other).unwrap();
+    let [SetSyncOutcome::Conflict(c)] = first.outcomes.as_slice() else {
+        panic!("not a conflict: {first:?}")
+    };
+    phone.write_save(SLOT, b"old phone chapter 2");
+    synced(&phone);
+    let group = build_active_cloud_transport(
+        &other.data_dir,
+        Duration::from_secs(3),
+        Duration::from_secs(10),
+    )
+    .unwrap();
+    let result = group.resolve(|t| {
+        save_sync::resolve_conflict_core(
+            &other.game,
+            c,
+            &ConflictResolution::KeepLocal,
+            &other.roots(),
+            &NoopRegistryIo,
+            t,
+            &|| false,
+        )
+    });
+    assert!(result.unwrap_err().contains("stale"));
+    assert_eq!(
+        files::run(&other).unwrap().disposition(),
+        ReportDisposition::NeedsResolution
+    );
+    assert_eq!(other.read_save(SLOT), b"new phone chosen chapter");
+    assert_eq!(pc.read_save(SLOT), b"shared base");
+    synced(&pc);
+    assert_eq!(pc.read_save(SLOT), b"old phone chapter 2");
+}

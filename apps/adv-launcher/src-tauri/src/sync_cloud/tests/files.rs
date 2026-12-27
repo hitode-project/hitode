@@ -351,3 +351,28 @@ fn a_pull_during_publication_requeues_destinations_already_visited() {
     run(&early).unwrap();
     assert_eq!(early.read_save("slot.sav"), b"late");
 }
+
+pub(super) fn audit_open(dev: &TestCloudDevice) -> group::Group {
+    build_active_cloud_transport(
+        &dev.data_dir,
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    )
+    .unwrap()
+}
+
+pub(super) fn audit_heads(dev: &TestCloudDevice) -> save_sync::DeviceHeadsDoc {
+    let group = audit_open(dev);
+    let t = group.primary();
+    t.ensure_repo().unwrap();
+    let own = save_sync::load_or_create_device_identity(&dev.data_dir)
+        .unwrap()
+        .device_id;
+    let HeadFetchResult::Fetched { doc, .. } = t.get_device_heads(&own, None).unwrap() else {
+        panic!("no own head")
+    };
+    *doc
+}
+
+mod deletion;
+mod stale;

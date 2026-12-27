@@ -169,6 +169,7 @@ export type SyncConflict = {
   local?: ConflictLocalBranch | null;
   expectedLocalHeadRev?: string | null;
   remoteBranches: ConflictRemoteBranch[];
+  observedHeads?: string;
   commonAncestorRev?: string | null;
 };
 

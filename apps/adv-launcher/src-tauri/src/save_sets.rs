@@ -967,7 +967,7 @@ impl<'a> CasStore<'a> {
         Ok(encoded.len() as u64)
     }
 
-    fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn verify_encoded_blob(expected_sha: &str, raw: &[u8]) -> Result<Vec<u8>, String> {
         if expected_sha.len() != 64 || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("invalid blob sha256: {expected_sha}"));
         }
@@ -4702,7 +4702,11 @@ pub(crate) fn delete_save_set_core(
         && let (Some(work_key), Some(sync_set_id)) =
             (meta.work_key.as_deref(), meta.sync_set_id.as_deref())
     {
-        let _ = crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id);
+        let last = meta
+            .head_rev
+            .as_deref()
+            .and_then(|id| load_revision(data_dir, set_id, id));
+        crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id, last.as_ref())?;
     }
     remove_set_storage(data_dir, game_id, set_id);
     let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));

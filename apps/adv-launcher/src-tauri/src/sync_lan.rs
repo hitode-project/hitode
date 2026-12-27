@@ -2113,6 +2113,10 @@ impl LanPeerTransport {
 }
 
 impl SyncTransport for LanPeerTransport {
+    fn resolution_inbox(&self) -> Option<Box<dyn SyncTransport>> {
+        Some(Box::new(LocalInboxTransport::new(self.data_dir.clone())))
+    }
+
     fn protected(&self) -> bool {
         true
     }

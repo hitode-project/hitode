@@ -40,6 +40,7 @@
 //!      and single-set failures never abort other sets in the same game.
 
 mod collection;
+mod deletion;
 pub(crate) use collection::Collection;
 pub(crate) mod history;
 
@@ -172,6 +173,9 @@ pub struct SyncLocalState {
     /// Non-default set tombstones (`work_key -> sync_set_id -> deleted_at_ms`).
     #[serde(default)]
     pub tombstones: BTreeMap<String, BTreeMap<String, u64>>,
+    /// Immutable evidence for a deletion, separate from later gameplay.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    deleted_heads: BTreeMap<String, AncestorRef>,
     /// Persistent monotonic device-head publish sequence shared across active
     /// pushes and passive LAN head snapshots so `seq` never mixes timestamps
     /// with small counters.
@@ -598,8 +602,13 @@ fn carry_set_state(state: &mut SyncLocalState, from: &str, to: &str, sync_set_id
     if let Some(deleted) = state.tombstones.get(from).cloned() {
         let held = state.tombstones.entry(to.to_owned()).or_default();
         for (id, at) in deleted {
-            let known = held.entry(id).or_insert(at);
-            *known = (*known).max(at);
+            let known = held.entry(id.clone()).or_insert(at);
+            if *known <= at {
+                *known = at;
+                if let Some(head) = state.deleted_heads.get(&scope_key(from, &id)).cloned() {
+                    state.deleted_heads.insert(scope_key(to, &id), head);
+                }
+            }
         }
     }
 }
@@ -862,6 +871,11 @@ pub trait SyncTransport: Sync {
     /// ETags or compare sequence numbers from different repositories.
     fn sources(&self) -> &[&dyn SyncTransport] {
         &[]
+    }
+
+    /// A direct peer can publish a choice made over a wider offline inbox.
+    fn resolution_inbox(&self) -> Option<Box<dyn SyncTransport>> {
+        None
     }
 
     fn protected(&self) -> bool {
@@ -1397,8 +1411,7 @@ fn deleted_head(
     ssid: &str,
     deleted_at: u64,
 ) -> RemoteSetHead {
-    let known = state.set_ancestors.get(&scope_key(work_key, ssid));
-    let last = known.and_then(|known| known.first()).cloned();
+    let last = state.deleted_heads.get(&scope_key(work_key, ssid)).cloned();
     let (head_rev, content_digest) = last
         .map(|last| (last.rev_id, last.content_digest))
         .unwrap_or_default();
@@ -1421,48 +1434,6 @@ struct Deletion {
     at: u64,
     /// The last saves that it covers.
     heads: Vec<AncestorRef>,
-}
-
-/// Whether nothing newer than the deletion is among `remotes`. A save counts as
-/// covered if it is one that the deleted set came from, and as newer if it was
-/// made from the deleted one. The clocks decide about others.
-fn stays_deleted(
-    data_dir: &Path,
-    transport: &dyn SyncTransport,
-    work_key: &str,
-    ssid: &str,
-    deleted_at: u64,
-    covered: &[AncestorRef],
-    remotes: &[HeadCandidate],
-) -> bool {
-    let among = |list: &[AncestorRef], rev: &str| list.iter().any(|item| item.rev_id == rev);
-    let mut open: Vec<_> = remotes
-        .iter()
-        .filter(|remote| !among(covered, &remote.rev_id))
-        .collect();
-    if open.is_empty() {
-        return true;
-    }
-    let manifest =
-        |rev: &str| fetch_remote_revision_cached(data_dir, transport, rev, work_key, ssid);
-    // This device may never have had the set, and then knows only its last save.
-    for last in covered.iter().take(MAX_PARENT_REVS) {
-        if let Ok(Some(last)) = manifest(&last.rev_id) {
-            open.retain(|remote| !among(&last.recent_ancestors, &remote.rev_id));
-            break;
-        }
-    }
-    open.iter().all(|remote| match manifest(&remote.rev_id) {
-        Ok(Some(rev))
-            if rev
-                .recent_ancestors
-                .iter()
-                .any(|item| among(covered, &item.rev_id)) =>
-        {
-            false
-        }
-        _ => remote.updated_at <= deleted_at,
-    })
 }
 
 /// Every revision that a known device names as its head of this set.
@@ -1534,6 +1505,9 @@ pub struct SyncConflict {
     pub expected_local_head_rev: Option<String>,
     /// Competing remote frontier heads (1+ for `LocalVsRemote`, 2+ for `RemoteDivergence`).
     pub remote_branches: Vec<ConflictRemoteBranch>,
+    /// Includes dominated, deleted and excess heads without growing the dialog.
+    #[serde(default)]
+    pub observed_heads: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub common_ancestor_rev: Option<String>,
 }
@@ -2663,7 +2637,8 @@ enum StagedSetCommit {
     DeleteLocalSet {
         sync_set_id: String,
         local_set_id: String,
-        expected_head_rev: Option<String>,
+        expected_head_rev: String,
+        evidence: AncestorRef,
         deleted_at: u64,
     },
 }
@@ -2781,85 +2756,75 @@ fn phase2_process_one_set(
                 })
         });
     let scope = scope_key(work_key, ssid);
-    let remote_tombstone = remote_deletion.map(|deletion| deletion.at);
-    let covered: Vec<AncestorRef> = {
-        let remote = remote_deletion.into_iter().flat_map(|d| &d.heads);
-        let known = working_state.set_ancestors.get(&scope);
-        remote.chain(known.into_iter().flatten()).cloned().collect()
-    };
-    let deleted_since = |remotes: &[HeadCandidate], del_at: u64| {
-        stays_deleted(
-            data_dir, transport, work_key, ssid, del_at, &covered, remotes,
-        )
-    };
-    let deleted_here = |snap: &LocalSetSnapshot, del_at: u64| {
-        del_at > snap.meta.updated_at
-            || remote_deletion.is_some_and(|deletion| {
-                snap.head_rev
-                    .as_ref()
-                    .is_some_and(|head| deletion.heads.iter().any(|d| d.rev_id == head.rev_id))
-            })
-    };
-    if let (Some(snap), Some(del_at)) = (local_snap, remote_tombstone)
-        && !has_pending_tx
-        && ssid != DEFAULT_SET_NAME
-        && !snap.is_active
-        && snap.pinned_revs.is_empty()
-        && !has_unpublished_local_progress
-        && deleted_here(snap, del_at)
-        && deleted_since(remote_cands, del_at)
-    {
-        return Ok(StagedSetCommit::DeleteLocalSet {
-            sync_set_id: ssid.to_owned(),
-            local_set_id: snap.meta.set_id.clone(),
-            expected_head_rev: snap.head_rev.as_ref().map(|r| r.rev_id.clone()),
-            deleted_at: del_at,
-        });
-    }
-
-    // A set that this or any other device deleted stays deleted, unless a remote
-    // updated it afterwards. A device that rests may list it for a long time.
     let local_tombstone = working_state
         .tombstones
         .get(work_key)
         .and_then(|m| m.get(ssid))
         .copied();
+    let remote_tombstone = remote_deletion.map(|deletion| deletion.at);
+    let mut covered = remote_deletion.map(|d| d.heads.clone()).unwrap_or_default();
     if local_snap.is_none()
-        && ssid != DEFAULT_SET_NAME
-        && let Some(del_at) = local_tombstone.max(remote_tombstone)
-        && deleted_since(remote_cands, del_at)
+        && let Some(last) = working_state.deleted_heads.get(&scope)
     {
-        if let Some(deletion) = remote_deletion
-            && !deletion.heads.is_empty()
-        {
-            let known = working_state.set_ancestors.entry(scope);
-            known.or_insert_with(|| deletion.heads.clone());
-        }
-        working_state
-            .tombstones
-            .entry(work_key.to_owned())
-            .or_default()
-            .insert(ssid.to_owned(), del_at);
-        let published_tombstone = self_doc
-            .works
-            .get(work_key)
-            .and_then(|w| w.get(ssid))
-            .is_some_and(|h| h.deleted_at == Some(del_at));
-        if !published_tombstone {
-            self_doc
-                .works
+        covered.push(last.clone());
+    }
+    if ssid != DEFAULT_SET_NAME
+        && let Some(del_at) = remote_tombstone.or(local_tombstone)
+        && deletion::covers(data_dir, transport, work_key, ssid, &covered, remote_cands)
+    {
+        if let Some(snap) = local_snap {
+            // Only an exact, published local head can be removed by another device.
+            if !has_pending_tx
+                && !snap.is_active
+                && snap.pinned_revs.is_empty()
+                && !has_unpublished_local_progress
+                && let Some(rev) = &snap.head_rev
+                && let Some(evidence) = covered
+                    .iter()
+                    .find(|h| h.rev_id == rev.rev_id && h.content_digest == rev.content_digest)
+            {
+                return Ok(StagedSetCommit::DeleteLocalSet {
+                    sync_set_id: ssid.to_owned(),
+                    local_set_id: snap.meta.set_id.clone(),
+                    expected_head_rev: rev.rev_id.clone(),
+                    evidence: evidence.clone(),
+                    deleted_at: del_at,
+                });
+            }
+        } else {
+            let del_at = local_tombstone.unwrap_or(del_at);
+            if let Some(head) = covered.first() {
+                working_state
+                    .deleted_heads
+                    .entry(scope)
+                    .or_insert_with(|| head.clone());
+            }
+            working_state
+                .tombstones
                 .entry(work_key.to_owned())
                 .or_default()
-                .insert(
-                    ssid.to_owned(),
-                    deleted_head(working_state, work_key, ssid, del_at),
-                );
-            *dirty_self_doc = true;
+                .insert(ssid.to_owned(), del_at);
+            let published_tombstone = self_doc
+                .works
+                .get(work_key)
+                .and_then(|w| w.get(ssid))
+                .is_some_and(|h| h.deleted_at == Some(del_at));
+            if !published_tombstone {
+                self_doc
+                    .works
+                    .entry(work_key.to_owned())
+                    .or_default()
+                    .insert(
+                        ssid.to_owned(),
+                        deleted_head(working_state, work_key, ssid, del_at),
+                    );
+                *dirty_self_doc = true;
+            }
+            return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::UpToDate {
+                sync_set_id: ssid.to_owned(),
+                rev_id: None,
+            }));
         }
-        return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::UpToDate {
-            sync_set_id: ssid.to_owned(),
-            rev_id: None,
-        }));
     }
 
     // Filter out incompatible remote revisions the player already forked away.
@@ -3237,6 +3202,7 @@ fn phase2_process_one_set(
                     }),
                     expected_local_head_rev: Some(local.rev_id),
                     remote_branches: conflict_branches(&remotes),
+                    observed_heads: String::new(),
                     common_ancestor_rev: common_ancestor,
                 }),
             )))
@@ -3261,6 +3227,7 @@ fn phase2_process_one_set(
                     local: None,
                     expected_local_head_rev: local_snap.and_then(|s| s.meta.head_rev.clone()),
                     remote_branches: conflict_branches(&remotes),
+                    observed_heads: String::new(),
                     common_ancestor_rev: common_ancestor,
                 }),
             )))
@@ -3593,6 +3560,7 @@ fn phase3_commit_one_set(
             sync_set_id,
             local_set_id,
             expected_head_rev,
+            evidence,
             deleted_at,
         } => {
             let _guard = saves::lock_profiles();
@@ -3615,7 +3583,7 @@ fn phase3_commit_one_set(
             }
             let current_head =
                 load_set_meta(roots.data_dir, &local_set_id).and_then(|m| m.head_rev);
-            if current_head != expected_head_rev {
+            if current_head.as_ref() != Some(&expected_head_rev) {
                 return Ok(SetSyncOutcome::Skipped {
                     sync_set_id,
                     reason: "local save set changed concurrently; kept despite remote tombstone"
@@ -3631,6 +3599,10 @@ fn phase3_commit_one_set(
                     reason: "local set has locked backups; kept despite remote tombstone".into(),
                 });
             }
+            deletion::backup(roots.data_dir, &index, &local_set_id, &evidence)?;
+            working_state
+                .deleted_heads
+                .insert(scope_key(work_key, &sync_set_id), evidence);
             remove_set_storage(roots.data_dir, &game.id, &local_set_id);
             working_state
                 .tombstones
@@ -3909,7 +3881,12 @@ fn sync_game_once(
             &mut self_doc,
             &mut dirty_self_doc,
         ) {
-            Ok(outcome) => outcomes.push(outcome),
+            Ok(mut outcome) => {
+                if let SetSyncOutcome::Conflict(conflict) = &mut outcome {
+                    conflict.observed_heads = conflict.snapshot(&remote_docs)?;
+                }
+                outcomes.push(outcome);
+            }
             Err(err) => outcomes.push(SetSyncOutcome::Skipped {
                 sync_set_id: ssid,
                 reason: err,
@@ -3943,12 +3920,15 @@ fn sync_game_once(
             state.set_ancestors.insert(k, v);
         }
         for (wk, map) in working_state.tombstones {
-            let entry = state.tombstones.entry(wk).or_default();
+            let entry = state.tombstones.entry(wk.clone()).or_default();
             for (ssid, ts) in map {
-                entry
-                    .entry(ssid)
-                    .and_modify(|cur| *cur = (*cur).max(ts))
-                    .or_insert(ts);
+                let key = scope_key(&wk, &ssid);
+                if entry.get(&ssid).is_none_or(|old| *old <= ts) {
+                    entry.insert(ssid, ts);
+                    if let Some(head) = working_state.deleted_heads.get(&key) {
+                        state.deleted_heads.insert(key, head.clone());
+                    }
+                }
             }
         }
         for (k, v) in working_state.remote_head_cache {
@@ -4101,6 +4081,58 @@ fn create_or_reuse_fork_set(
     Ok((forked, f_ssid, fork_rev))
 }
 
+impl SyncConflict {
+    /// Ignore listing order, mirrored copies and changes to other games. A
+    /// shared identity can still name distinct saves on different repositories.
+    fn snapshot(&self, docs: &[DeviceHeadsDoc]) -> Result<String, String> {
+        let mut heads = BTreeSet::new();
+        for doc in docs {
+            if let Some(head) = doc
+                .works
+                .get(&self.work_key)
+                .and_then(|sets| sets.get(&self.sync_set_id))
+            {
+                heads.insert((
+                    &doc.device_id,
+                    &head.head_rev,
+                    &head.content_digest,
+                    head.deleted_at,
+                    &head.pinned_revs,
+                ));
+            }
+        }
+        let bytes = serde_json::to_vec(&heads).map_err(|e| e.to_string())?;
+        Ok(crate::save_archive::sha256_hex(&bytes))
+    }
+
+    /// Publish with the tag obtained by this comparison. Looking up a newer
+    /// tag later would authorize replacing progress the player never saw.
+    fn recheck(
+        &self,
+        transport: &dyn SyncTransport,
+        identity: &DeviceIdentity,
+        state: &mut SyncLocalState,
+    ) -> Result<DeviceHeadsDoc, String> {
+        let cache = &mut state.remote_head_cache;
+        let mut docs = fetch_all_device_heads(transport, &identity.device_id, cache)?;
+        for source in transport.sources() {
+            docs.extend(fetch_all_device_heads(*source, "", cache)?);
+        }
+        let own = fetch_self_device_heads(transport, identity, cache)?;
+        if let Some(inbox) = transport.resolution_inbox() {
+            // A LAN peer serves only its own head. The sender's cached receipt
+            // is not another branch of the inbox that produced this choice.
+            docs.extend(fetch_all_device_heads(inbox.as_ref(), "", cache)?);
+        } else {
+            docs.push(own.clone());
+        }
+        if self.snapshot(&docs)? != self.observed_heads {
+            return Err("sync conflict is stale; re-sync before resolving".into());
+        }
+        Ok(own)
+    }
+}
+
 /// Resolves a `SyncConflict` with three-phase locking and stale-conflict protection.
 pub fn resolve_conflict_core(
     game: &LibraryGame,
@@ -4114,6 +4146,9 @@ pub fn resolve_conflict_core(
     let _op_guard = lock_sync_op();
     let data_dir = roots.data_dir;
 
+    if conflict.game_id != game.id || conflict.remote_branches.len() > MAX_CONFLICT_BRANCHES {
+        return Err("sync conflict is stale; re-sync before resolving".into());
+    }
     if conflict.kind == ConflictKind::RemoteDivergence
         && matches!(
             resolution,
@@ -4173,6 +4208,9 @@ pub fn resolve_conflict_core(
             &conflict.work_key,
             &conflict.sync_set_id,
         )?;
+        if rrev.content_digest != branch.content_digest {
+            return Err("sync conflict is stale; remote revision digest changed".into());
+        }
         remote_revs.insert(branch.rev_id.clone(), rrev);
     }
 
@@ -4198,8 +4236,7 @@ pub fn resolve_conflict_core(
         ));
     }
 
-    let mut self_doc =
-        fetch_self_device_heads(transport, &identity, &mut state_snap.remote_head_cache)?;
+    let mut self_doc = conflict.recheck(transport, &identity, &mut state_snap)?;
     self_doc.device_name = identity.device_name.clone();
     self_doc.platform = identity.platform.clone();
 
@@ -4540,7 +4577,12 @@ pub fn resolve_conflict_core(
     let put = if transport.is_local_only() {
         None
     } else {
-        Some(transport.put_device_heads(&self_doc, seen)?)
+        match transport.put_device_heads(&self_doc, seen)? {
+            HeadPut::Changed => {
+                return Err("sync conflict is stale; re-sync before resolving".into());
+            }
+            written => Some(written),
+        }
     };
     with_sync_state_mut(data_dir, |state| {
         for (k, v) in state_snap.set_ancestors {
@@ -4851,12 +4893,25 @@ pub fn record_set_tombstone(
     data_dir: &Path,
     work_key: &str,
     sync_set_id: &str,
+    last: Option<&SaveRevision>,
 ) -> Result<(), String> {
     if sync_set_id == DEFAULT_SET_NAME || !valid_work_key(work_key) || !valid_id(sync_set_id) {
         return Ok(());
     }
     let now = library::now();
     with_sync_state_mut(data_dir, |state| {
+        let key = scope_key(work_key, sync_set_id);
+        if let Some(last) = last {
+            state.deleted_heads.insert(
+                key,
+                AncestorRef {
+                    rev_id: last.rev_id.clone(),
+                    content_digest: last.content_digest.clone(),
+                },
+            );
+        } else {
+            state.deleted_heads.remove(&key);
+        }
         state
             .tombstones
             .entry(work_key.to_owned())

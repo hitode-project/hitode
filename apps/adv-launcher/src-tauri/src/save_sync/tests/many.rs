@@ -569,3 +569,25 @@ fn keeping_all_works_with_names_of_the_greatest_length() {
     assert!(kept.iter().all(|(name, _)| name.len() <= MAX_NAME_LEN));
     settled(&fleet[1], &remote, "take");
 }
+
+// spec: HOST-SAVE-7, HOST-SAVE-11
+#[test]
+fn a_remote_deletion_keeps_a_local_recovery_snapshot() {
+    let remote = MemorySyncTransport::new();
+    let (mac, phone) = (device("Mac"), device("Phone"));
+    deleted_set(&remote, &mac, &phone);
+    settled(&phone, &remote, "delete");
+    assert_eq!(sets(&phone).len(), 1);
+    let index = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
+    let copies = list_set_revisions(&phone.data_dir, &index.active_set_id);
+    let backup = copies
+        .iter()
+        .find(|r| r.kind == RevisionKind::PreSync && r.label.as_deref() == Some("Side"))
+        .unwrap();
+    let sha = &backup.groups[0].files[0].sha256;
+    assert_eq!(
+        CasStore::new(&phone.data_dir).get_blob(sha).unwrap(),
+        b"side"
+    );
+    assert_eq!(slot(&phone), "main");
+}
