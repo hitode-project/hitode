@@ -18,7 +18,7 @@ use std::{
     io::{self, BufWriter, Read, Write},
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError},
 };
 use tauri::{AppHandle, State};
 
@@ -388,6 +388,9 @@ fn hiragana(text: &str) -> String {
 /// Convert `archive` into a dictionary in `dir`. One with the same title is
 /// an update: it takes the place of the old one.
 fn import(archive: &[u8], dir: &Path, now: u64) -> Result<(), Error> {
+    // The player can leave the page and start another import meanwhile.
+    static IMPORTING: Mutex<()> = Mutex::new(());
+    let _one = IMPORTING.lock().unwrap_or_else(PoisonError::into_inner);
     let files =
         save_archive::list_zip(archive, 932, usize::from(u16::MAX)).map_err(|_| "format")?;
     let index = files.iter().find(|f| f.path == "index.json");

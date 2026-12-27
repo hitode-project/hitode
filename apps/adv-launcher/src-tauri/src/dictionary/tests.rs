@@ -246,3 +246,26 @@ fn a_rejected_archive_leaves_nothing_behind() {
     fs::write(dir.0.join("bad.dict"), b"HTDICT01").unwrap();
     assert_eq!(open_all(&dir.0).unwrap().len(), 1);
 }
+
+// spec: HOST-OVL-12
+#[test]
+fn imports_at_the_same_time_do_not_mix() {
+    let dir = Folder::new("parallel");
+    std::thread::scope(|scope| {
+        for title in ["A", "B", "C", "D"] {
+            let dir = &dir;
+            scope.spawn(move || {
+                let rows: Vec<_> = (0..5000)
+                    .map(|i| entry(&format!("{title}{i}"), "", "", 1, &format!("{title} {i}")))
+                    .collect();
+                dir.import(title, 1, &[("term_bank_1.json", json!(rows))])
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(open_all(&dir.0).unwrap().len(), 4);
+    for title in ["A", "B", "C", "D"] {
+        let text = format!("{title}4999");
+        assert_eq!(found(&dir.lookup(&text))[0], (text.as_str(), 5));
+    }
+}
