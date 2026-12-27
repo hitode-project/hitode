@@ -38,8 +38,12 @@ for a new selection.
 
 In the same section, choose `LunaTranslator.exe` or `Magpie.exe` to enable its
 **Start** button. Hitode opens the selected tool in its own folder on request.
-Starting a game never starts either tool. Removing a path keeps the installed
-tool intact. The paths stay on this PC and are excluded from save sync.
+Each tool has a **Start with games** switch, off by default. In a game's
+settings choose the global default, on or off for each tool. These choices
+also apply to main games detected outside Hitode. Installers and alternate
+files do not start tools. Hitode skips running tools and leaves them open
+after play. Removing a path clears that tool's launch choices and leaves
+the installed tool intact. Paths and launch choices stay on this PC.
 The Anki controls here use the same deck and connection as **Dictionaries**.
 
 Use **Copy launch command**

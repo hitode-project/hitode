@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { windowsTools } from "../lib/windows-tools";
+  import { standalone, tools, windowsTools, type ToolSettings, type ToolAction } from "../lib/windows-tools";
+  import SettingsSeg from "./SettingsSeg.svelte";
   import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -12,11 +13,26 @@
   const id = $props.id();
   let error = $state("");
 
-  let shared = $state<string>();
+  let settings = $state<ToolSettings>();
+  let saving = $state(false);
+  const shared = $derived(settings?.paths.localeEmulator);
   const useShared = $derived(form.nativeOptions?.useGlobalLocale === true);
   const emulated = $derived(useShared || !!form.nativeOptions?.localeEmulator);
+  async function configure(action: ToolAction) {
+    if (saving) return;
+    saving = true;
+    error = "";
+    try {
+      settings = await windowsTools(action, form.game.id);
+    } catch {
+      error = t("无法读取设置或启动工具，请检查本机路径。");
+    } finally {
+      saving = false;
+    }
+  }
+
   onMount(() => {
-    if (device.windowsNative) void windowsTools().then(paths => shared = paths.localeEmulator).catch(() => {});
+    if (device.windowsNative) void configure({ kind: "list" });
   });
 
   let copied = $state("");
@@ -105,6 +121,28 @@
       </div>
     {/if}
   {/if}
+  {#if device.windowsNative}
+    {#each standalone as tool}
+      {@const label = t("{0} 随游戏启动", tools[tool].name)}
+      {@const rule = settings?.overrides[tool]}
+      <div class="row">
+        <span>{label}</span>
+        {#if settings?.paths[tool]}
+          <fieldset disabled={saving}>
+            <SettingsSeg variant="sheet" {label}
+              value={rule == null ? "inherit" : rule ? "on" : "off"}
+              options={[
+                { value: "inherit", label: t("跟随全局（{0}）", settings.defaults[tool] ? t("开") : t("关")) },
+                { value: "on", label: t("开") }, { value: "off", label: t("关") },
+              ]}
+              onpick={value => configure({ kind: "setLaunch", tool, enabled: value === "inherit" ? null : value === "on" })} />
+          </fieldset>
+        {:else if settings}
+          <span class="shared">{t("请先在「设置 → 外部工具」中选择 {0}。", tools[tool].file)}</span>
+        {/if}
+      </div>
+    {/each}
+  {/if}
   <div class="row">
     <span>{t("启动命令")}</span>
     <button class="quiet" onclick={copyCommand}>{t(copied === form.exe ? "已复制" : "复制启动命令")}</button>
@@ -124,6 +162,7 @@
   }
   .row > :first-child { margin-inline-end: auto; }
   .row .field { width: min(100%, 24rem); min-width: 0; flex: 0 1 24rem; }
+  fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
   .shared { color: var(--fg2); font-size: var(--text-body); }
   .row input { font-family: var(--font-mono); }
   .row .field:has(:disabled) { opacity: .6; }

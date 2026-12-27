@@ -88,7 +88,7 @@ pub(crate) async fn start_game(
     locale_profile: Option<String>,
 ) -> Result<(), String> {
     let lease = app.state::<Activity>().acquire()?;
-    let (folder, main) = {
+    let (folder, main, installed) = {
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = library
@@ -96,7 +96,7 @@ pub(crate) async fn start_game(
             .iter()
             .find(|game| game.id == id)
             .ok_or("Game not found")?;
-        (game.folder.clone(), game.exe.clone())
+        (game.folder.clone(), game.exe.clone(), game.setup.is_none())
     };
     let locale_emulator = locale_emulator.filter(|path| !path.as_os_str().is_empty());
     let (program, exe) = game_storage::worker(move || {
@@ -111,6 +111,7 @@ pub(crate) async fn start_game(
         Ok((program, exe))
     })
     .await?;
+    let main_program = installed && exe == program;
     let game_folder = exe.parent().unwrap().to_owned();
     let working_directory = working_directory
         .filter(|p| !p.as_os_str().is_empty())
@@ -146,6 +147,7 @@ pub(crate) async fn start_game(
                 started,
                 journal,
                 minimized: tray::minimize_for_game(&app),
+                main_program,
             },
         ),
         Err(error) => {
@@ -167,6 +169,7 @@ struct Session {
     started: Instant,
     journal: WriteJournal,
     minimized: Option<isize>,
+    main_program: bool,
 }
 
 fn watch(
@@ -183,6 +186,9 @@ fn watch(
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
         process.observe(&mut session.journal);
+        if session.main_program {
+            tools::accompany(&app, &id);
+        }
         let result = process.wait(&folder);
         finish(&app, &id, session, result, lease, revert);
     });

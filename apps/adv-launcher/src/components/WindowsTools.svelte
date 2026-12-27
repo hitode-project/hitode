@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
-  import { tools, windowsTools, type Tool, type ToolAction, type ToolPaths } from "../lib/windows-tools";
+  import { tools, windowsTools, type Tool, type ToolAction, type ToolSettings } from "../lib/windows-tools";
+  import SettingsSwitch from "./SettingsSwitch.svelte";
   import AnkiSetting from "./AnkiSetting.svelte";
 
   const ids = Object.keys(tools) as Tool[];
-  let paths = $state<ToolPaths>({});
+  let settings = $state<ToolSettings>();
   let busy = $state(false);
   let status = $state("");
   let error = $state("");
@@ -20,10 +21,10 @@
     busy = true;
     status = error = "";
     try {
-      paths = await windowsTools(action);
+      settings = await windowsTools(action);
       if (action.kind === "start") status = t("已启动 {0}", tools[action.tool].name);
     } catch (reason) {
-      if (reason === "tool_running") status = t("正在运行");
+      if (reason === "tool_running" && action.kind === "start") status = t("{0} 已在运行", tools[action.tool].name);
       else if (reason === "invalid_tool" && action.kind !== "list") error = t("请选择已安装的 {0}。", tools[action.tool].file);
       else error = t("无法读取设置或启动工具，请检查本机路径。");
     } finally {
@@ -37,7 +38,7 @@
 <section class="sec" aria-labelledby="g-tools">
   <h2 id="g-tools">{t("外部工具")}</h2>
   {#each ids as tool}
-    {@const path = paths[tool]?.replace(/^\\\\\?\\/, "")}
+    {@const path = settings?.paths[tool]?.replace(/^\\\\\?\\/, "")}
     {@const name = tools[tool].name}
     <div class="row">
       <span class="tool">{name}
@@ -56,10 +57,18 @@
         {/if}
       </div>
     </div>
+    {#if tool !== "localeEmulator"}
+      <div class="auto">
+        <span>{t("随游戏启动")}</span>
+        <SettingsSwitch label={t("{0} 随游戏启动", name)} disabled={busy || !path}
+          checked={!!settings?.defaults[tool]}
+          onchange={enabled => run({ kind: "setLaunch", tool, enabled })} />
+      </div>
+    {/if}
   {/each}
   {#if error}<p role="alert">{error}</p>{/if}
   {#if status}<p role="status">{status}</p>{/if}
-  <p>{t("工具路径仅保存在本机。转区需在单个游戏中启用，其他工具可在这里手动启动。")}</p>
+  <p>{t("路径和启动偏好仅保存在本机。可在单个游戏中单独设置，已运行的工具不会重复启动。")}</p>
   <AnkiSetting />
 </section>
 
@@ -69,6 +78,15 @@
   .row, .row-acts { display: flex; align-items: center; flex-wrap: wrap; gap: var(--inline-gap); }
   .row { min-height: var(--setting-row-height); padding-block: var(--label-gap); box-sizing: border-box; }
   .row-acts { margin-inline-start: auto; justify-content: flex-end; }
+  .auto {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: var(--setting-row-height);
+    border-bottom: 1px solid var(--line);
+    color: var(--fg2);
+    font-size: var(--text-body);
+  }
   .tool { flex: 1 1 9rem; min-width: 0; }
   .path { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   p { margin-block: var(--label-gap); }

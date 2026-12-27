@@ -75,7 +75,7 @@ fn observe(app: &AppHandle, since: Instant) {
     if !tray::observing(app) {
         return;
     }
-    let folder = {
+    let (folder, main_program) = {
         let library = library.lock().unwrap();
         let Some(game) = library
             .games
@@ -84,7 +84,7 @@ fn observe(app: &AppHandle, since: Instant) {
         else {
             return;
         };
-        game.folder.clone()
+        (game.folder.clone(), game.setup.is_none())
     };
     if folder.canonicalize().ok().as_ref() != Some(&program.folder) {
         return;
@@ -102,6 +102,7 @@ fn observe(app: &AppHandle, since: Instant) {
             started,
             journal: super::WriteJournal::external(&program.folder),
             minimized: None,
+            main_program,
         },
     );
 }
