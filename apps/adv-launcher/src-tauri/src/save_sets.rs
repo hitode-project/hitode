@@ -51,6 +51,10 @@ use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
 use crate::saves::windows;
+#[cfg(windows)]
+mod native;
+#[cfg(windows)]
+pub(crate) use native::{backup_after_run, check_native_head};
 
 type Reply<T> = Result<T, String>;
 
@@ -389,8 +393,8 @@ pub struct PruneReport {
     pub freed_bytes: u64,
 }
 
-/// Abstracts live Wine registry export/restore so core engine logic is 100%
-/// unit-testable offline and delegates to `adv_shell::Execution` in production.
+/// Registry transport for the shared snapshot engine. Hosts provide either
+/// the Wine server or locally approved Windows user keys.
 pub trait RegistryIo {
     fn export_trees(
         &self,
@@ -700,22 +704,32 @@ pub fn check_disk_space(path: &Path, needed_bytes: u64) -> Result<(), String> {
         if rc == 0 {
             #[allow(clippy::unnecessary_cast)]
             let avail = (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64);
-            let required = needed_bytes
-                .saturating_mul(5)
-                .saturating_div(2)
-                .max(needed_bytes.saturating_add(1024 * 1024));
-            if avail < required {
-                return Err(format!(
-                    "insufficient disk space: need at least {} MiB available, only {} MiB free",
-                    required / (1024 * 1024),
-                    avail / (1024 * 1024)
-                ));
-            }
+            return require_space(avail, needed_bytes);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if !path.as_os_str().is_empty() {
+        return require_space(native::available_space(path)?, needed_bytes);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, windows))]
+fn require_space(avail: u64, needed_bytes: u64) -> Result<(), String> {
+    let required = needed_bytes
+        .saturating_mul(5)
+        .saturating_div(2)
+        .max(needed_bytes.saturating_add(1024 * 1024));
+    if avail < required {
+        return Err(format!(
+            "insufficient disk space: need at least {} MiB available, only {} MiB free",
+            required / (1024 * 1024),
+            avail / (1024 * 1024)
+        ));
     }
     Ok(())
 }
@@ -1539,6 +1553,21 @@ fn is_auto_safety_backup(kind: RevisionKind) -> bool {
     )
 }
 
+fn matching_backup(
+    data_dir: &Path,
+    set_id: &str,
+    digest: &str,
+    groups: &[SnapshotGroup],
+    registry: &[SnapshotRegistryGroup],
+) -> Option<SaveRevision> {
+    let targets = snapshot_exact_targets(groups, registry);
+    list_set_revisions(data_dir, set_id).into_iter().find(|r| {
+        r.kind != RevisionKind::ActiveHead
+            && r.content_digest == digest
+            && snapshot_exact_targets(&r.groups, &r.registry_groups) == targets
+    })
+}
+
 /// Captures a verified, content-addressed snapshot of `meta`'s live host files
 /// and tracked registry subtrees into the CAS store, plus any untracked
 /// `extra_locations` and `extra_reg_keys` an operation is about to overwrite.
@@ -1562,6 +1591,8 @@ pub fn capture_live_snapshot(
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     let strict_limits = kind == RevisionKind::Manual;
+    #[cfg(windows)]
+    let strict_limits = strict_limits || windows::native(roots.drive_c);
 
     let primary_count = meta.profile.locations.iter().filter(|l| l.enabled).count();
     let enabled_locs: Vec<TrackedLocation> = meta
@@ -1673,15 +1704,13 @@ pub fn capture_live_snapshot(
     // `PreSync` / `PreImport`) when a visible backup in this save set already captures
     // the exact same files and registry contents (ignoring file mtime changes from swaps).
     if is_auto_safety_backup(effective_kind) && !pinned && label.is_none() {
-        let wanted_targets = snapshot_exact_targets(&groups, &registry_groups);
-        if let Some(existing) = list_set_revisions(roots.data_dir, &meta.set_id)
-            .into_iter()
-            .find(|r| {
-                r.kind != RevisionKind::ActiveHead
-                    && r.content_digest == digest
-                    && snapshot_exact_targets(&r.groups, &r.registry_groups) == wanted_targets
-            })
-        {
+        if let Some(existing) = matching_backup(
+            roots.data_dir,
+            &meta.set_id,
+            &digest,
+            &groups,
+            &registry_groups,
+        ) {
             if meta.head_rev.is_none() {
                 meta.head_rev = Some(existing.rev_id.clone());
                 meta.updated_at = library::now();
@@ -2079,6 +2108,7 @@ where
     }
     #[cfg(windows)]
     if windows::native(roots.drive_c) {
+        native::require_idle(roots)?;
         if !opts.extra_reg_imports.is_empty() {
             return Err("Use a portable Hitode registry snapshot on Windows".into());
         }
@@ -2095,12 +2125,15 @@ where
         }
         windows::authorize_revision(roots, game_id, target_rev)?;
         windows::authorize_removals(roots, game_id, opts.removed)?;
+        native::preflight(roots, target_rev)?;
     }
 
     // Pre-check disk space on app_data_dir and target volumes.
     check_disk_space(roots.data_dir, target_rev.total_bytes)?;
-    check_disk_space(roots.game_folder, target_rev.total_bytes)?;
-    check_disk_space(roots.drive_c, target_rev.total_bytes)?;
+    if !cfg!(windows) || !roots.drive_c.as_os_str().is_empty() {
+        check_disk_space(roots.game_folder, target_rev.total_bytes)?;
+        check_disk_space(roots.drive_c, target_rev.total_bytes)?;
+    }
 
     // Resolve every destination before touching anything, and abort up front if
     // any existing destination file exceeds the single-blob backup limit so we
@@ -2325,6 +2358,11 @@ where
         staging_dir: stage_dir.clone(),
         created_at: library::now(),
     };
+    #[cfg(windows)]
+    if let Err(error) = native::require_idle(roots) {
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(error);
+    }
     if let Err(e) = save_pending_tx(roots.data_dir, &tx) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("persist save transaction journal: {e}"));
@@ -2579,6 +2617,8 @@ pub fn switch_active_set_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<bool, String> {
+    #[cfg(windows)]
+    native::require_idle(roots)?;
     if load_pending_tx(roots.data_dir, game_id).is_some() {
         return Err(
             "cannot switch save sets while an interrupted transaction for this game needs recovery"
@@ -2795,11 +2835,14 @@ pub fn recover_pending_tx_core(
 
     #[cfg(windows)]
     if windows::native(roots.drive_c) {
+        native::require_idle(roots)?;
         windows::authorize_revision(roots, game_id, &rollback_rev)?;
         if let Some(revision) = &target_rev {
             windows::authorize_revision(roots, game_id, revision)?;
         }
         windows::authorize_removals(roots, game_id, &tx.removed)?;
+        check_disk_space(roots.data_dir, apply_rev.total_bytes)?;
+        native::preflight(roots, &apply_rev)?;
     }
     let mut destinations = Vec::new();
     for (g_idx, group) in apply_rev.groups.iter().enumerate() {
@@ -2843,6 +2886,8 @@ pub fn recover_pending_tx_core(
     let cas = CasStore::new(roots.data_dir);
     let staged_ops = stage_target(&cas, &apply_rev, &destinations, &tx.staging_dir, &[])?;
 
+    #[cfg(windows)]
+    native::require_idle(roots)?;
     apply_removals(&removals)?;
     for (staged, dest, rel) in &staged_ops {
         install_staged_file(staged, dest).map_err(|e| format!("recover {rel}: {e}"))?;
@@ -2966,6 +3011,10 @@ pub fn inspect_launch_save_set(
     if let Some(set_id) = launch_set_id(&index, &fp.key())
         && let Some(meta) = load_set_meta(data_dir, &set_id)
     {
+        #[cfg(windows)]
+        if windows::native(roots.drive_c) && !native::compatible(&meta, &fp) {
+            return Err("save_variant_mismatch".into());
+        }
         let will_swap = meta.set_id != index.active_set_id && {
             let cur = load_set_meta(data_dir, &index.active_set_id);
             find_conflicting_occupant_set_id(data_dir, &meta, roots, cur.as_ref()).is_some()
@@ -3052,6 +3101,14 @@ pub fn prepare_launch_save_set(
             Ok((updated.active_set_id, updated.temporary_revert_to))
         }
         LaunchSaveCheck::NewLaunchVariant { current_set_id, .. } => {
+            #[cfg(windows)]
+            if windows::native(roots.drive_c)
+                && let Some(fp) = fp_opt
+                && let Some(meta) = load_set_meta(roots.data_dir, &current_set_id)
+                && !native::compatible(&meta, &fp)
+            {
+                return Err("save_variant_mismatch".into());
+            }
             // Do NOT silently fork an invisible save set on codepage or exe
             // changes: continue using the current active save set safely.
             // Players who want edition isolation explicitly create & bind a
@@ -4580,6 +4637,8 @@ pub async fn save_set_bind_launch_key(
     game_id: String,
     set_id: String,
 ) -> Reply<()> {
+    #[cfg(windows)]
+    let _activity = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = lookup_game(&app, &game_id)?;
     tauri::async_runtime::spawn_blocking(move || {
@@ -4589,6 +4648,8 @@ pub async fn save_set_bind_launch_key(
             return Err("save set does not belong to this game".into());
         }
         let exe_path = game.folder.join(&game.exe);
+        #[cfg(windows)]
+        native::require_idle(&build_roots(&data_dir, Path::new(""), &game))?;
         let fp = compute_launch_fingerprint(&exe_path, game.codepage)
             .map_err(|e| format!("fingerprint executable: {e}"))?;
         index.by_launch_key.insert(fp.key(), set_id.clone());
@@ -4596,7 +4657,11 @@ pub async fn save_set_bind_launch_key(
         if let Some(mut meta) = load_set_meta(&data_dir, &set_id) {
             meta.compat = Some(fp);
             meta.updated_at = library::now();
-            let _ = save_set_meta(&data_dir, &meta);
+            let saved = save_set_meta(&data_dir, &meta);
+            #[cfg(windows)]
+            saved.map_err(|e| e.to_string())?;
+            #[cfg(not(windows))]
+            let _ = saved;
         }
         Ok(())
     })
@@ -5693,10 +5758,9 @@ pub async fn save_tx_recover(app: AppHandle, game_id: String, action: RecoveryAc
 /// thread before booting a game session, returning the save set the session
 /// records into (`None`: the active set) and the set to revert to afterwards.
 ///
-/// Only an interrupted transaction blocks the launch; any other save-set
-/// failure leaves the active set and its files untouched, so the game starts
-/// on them.
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+/// Interrupted transactions block launch. On Windows a failed preflight also
+/// blocks launch so an incompatible executable cannot write the live saves.
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) async fn prepare_for_launch(
     app: &AppHandle,
     game_id: &str,
@@ -5715,15 +5779,18 @@ pub(crate) async fn prepare_for_launch(
         match prepared {
             Ok((set_id, revert_to)) => {
                 drop(guard);
+                #[cfg(not(windows))]
                 crate::network::saves::before_start(&app_clone, &game.id)?;
                 Ok((Some(set_id), revert_to))
             }
-            // Only an interrupted transaction blocks the launch; the frontend
-            // maps this code to its recovery screen.
+            // The frontend maps this code to its recovery screen.
             Err(error) if load_pending_tx(&data_dir, &game.id).is_some() => {
                 eprintln!("save transaction pending for {}: {error}", game.id);
                 Err("save_tx_pending".to_owned())
             }
+            #[cfg(windows)]
+            Err(error) => Err(error),
+            #[cfg(not(windows))]
             Err(error) => {
                 eprintln!("save set not prepared for {}: {error}", game.id);
                 Ok((None, None))
@@ -5736,7 +5803,7 @@ pub(crate) async fn prepare_for_launch(
 
 /// Automatically reverts a temporary one-shot save set (e.g. full-CG viewing)
 /// back to the player's primary save set after the game exits.
-#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+#[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, revert_to: &str) {
     let Ok(data_dir) = app.path().app_data_dir() else {
         return;
@@ -5873,7 +5940,7 @@ mod tests {
         }
     }
 
-    fn tracked_dir(anchor: Anchor, path: &str) -> TrackedLocation {
+    pub(super) fn tracked_dir(anchor: Anchor, path: &str) -> TrackedLocation {
         TrackedLocation {
             anchor,
             path: path.into(),

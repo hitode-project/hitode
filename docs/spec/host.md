@@ -705,6 +705,12 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-SAVE-14 Native save revisions
+
+**Rule**: Windows MUST preserve progress before switching save sets, block replacement while the game runs, and back up tracked progress after exit. A changed executable MUST require a compatible binding before the launcher publishes its saves.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ## macOS packaging
 
 ### HOST-PKG-1 FFmpeg build

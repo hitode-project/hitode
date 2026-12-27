@@ -187,8 +187,10 @@
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档")}</h2>
         <SaveStorageSetting />
-        <SaveSyncSetting />
-        <PlaytimeSync />
+        {#if device.saveSync}
+          <SaveSyncSetting />
+          <PlaytimeSync />
+        {/if}
       </section>
     {/if}
 

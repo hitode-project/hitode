@@ -519,7 +519,9 @@ export class LaunchFlow {
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#unsupported();
-        else if (message === "save_tx_pending") {
+        else if (message === "save_variant_mismatch") {
+          this.#blocked(t("程序版本已更改。请新建存档集，或确认兼容后绑定当前启动项。"), "save-conflict");
+        } else if (message === "save_tx_pending") {
           this.#blocked(t("上次存档切换未完成"), "save-tx");
         } else if (message === SAVES_CONFLICT) {
           void this.#chooseSaves(id);

@@ -235,7 +235,7 @@ export class GameForm {
   }
 
   get supportsLocale(): boolean {
-    return this.#candidates.some(e => e.path === this.exe && e.arch === "x86");
+    return this.#candidates.some(e => e.path.toLowerCase() === this.exe.toLowerCase() && e.arch === "x86");
   }
 
   nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string) {

@@ -2369,7 +2369,7 @@ fn path_has_any_file(path: &Path) -> bool {
 /// Captures the live active save set into CAS if it changed on disk, tagging
 /// any newly created snapshot with this device's identity. Caller MUST hold
 /// `saves::lock_profiles()`.
-fn refresh_active_local_head(
+pub(crate) fn refresh_active_local_head(
     game: &LibraryGame,
     index: &GameSaveSets,
     roots: &HostRoots<'_>,
@@ -2393,6 +2393,13 @@ fn refresh_active_local_head(
             .any(|r| r.enabled && !r.shared_conflict);
     if !has_tracked {
         return Ok(());
+    }
+    #[cfg(windows)]
+    if crate::saves::windows::native(roots.drive_c) {
+        if crate::game_windows::game_running(game).map_err(|e| e.to_string())? {
+            return Err("A game or file operation is already running.".into());
+        }
+        crate::save_sets::check_native_head(&mut meta, roots)?;
     }
     // Guard against unplugged external drives or revoked storage permissions:
     // never capture an empty or partial snapshot when the game directory itself

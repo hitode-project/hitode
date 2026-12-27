@@ -4,7 +4,9 @@ mod process;
 
 use crate::game_storage::{self, Activity, Lease};
 use crate::library::{self, LastRun, Library};
+use crate::save_sets;
 use process::Process;
+pub(crate) use process::{exe_running, game_running};
 use serde::Serialize;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -88,6 +90,7 @@ pub(crate) async fn start_game(
     let working_directory = working_directory
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
+    let (_, revert) = save_sets::prepare_for_launch(&app, &id, exe.clone()).await?;
     let process = game_storage::worker(move || {
         let args = launch_arguments.as_deref().unwrap_or_default();
         if let Some(le) = locale_emulator {
@@ -100,22 +103,49 @@ pub(crate) async fn start_game(
             Process::launch(&exe, &working_directory, args)
         }
     })
-    .await?;
-    watch(app, id, game_folder, process, lease);
+    .await;
+    match process {
+        Ok(process) => watch(app, id, game_folder, process, lease, revert),
+        Err(error) => {
+            if let Some(set_id) = revert {
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _lease = lease;
+                    save_sets::revert_temporary_set_after_run(&app, &id, &set_id);
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            }
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
-fn watch(app: AppHandle, id: String, folder: PathBuf, process: Process, lease: Lease) {
+fn watch(
+    app: AppHandle,
+    id: String,
+    folder: PathBuf,
+    process: Process,
+    lease: Lease,
+    revert: Option<String>,
+) {
     let started = Instant::now();
     *app.state::<Sessions>().0.lock().unwrap() = Some(id.clone());
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
         let result = process.wait(&folder);
-        finish(&app, &id, started, result, lease);
+        finish(&app, &id, started, result, lease, revert);
     });
 }
 
-fn finish(app: &AppHandle, id: &str, started: Instant, result: io::Result<u32>, lease: Lease) {
+fn finish(
+    app: &AppHandle,
+    id: &str,
+    started: Instant,
+    result: io::Result<u32>,
+    lease: Lease,
+    revert: Option<String>,
+) {
     let seconds = started.elapsed().as_secs().min(u64::from(u32::MAX)) as u32;
     let run = LastRun {
         ended: library::now(),
@@ -135,8 +165,12 @@ fn finish(app: &AppHandle, id: &str, started: Instant, result: io::Result<u32>, 
         eprintln!("could not save play session: {error}");
     }
     let began = library::now().saturating_sub(started.elapsed().as_millis() as u64);
-    if let Err(error) = crate::saves::observe_windows(app, id, began) {
-        let _ = app.emit("save_failed", (id, error));
+    if let Some(set_id) = revert {
+        save_sets::revert_temporary_set_after_run(app, id, &set_id);
+    } else if let Err(error) = crate::saves::observe_windows(app, id, began)
+        .and_then(|()| save_sets::backup_after_run(app, id))
+    {
+        let _ = app.emit("backup_failed", error);
     }
     *app.state::<Sessions>().0.lock().unwrap() = None;
     let _ = app.emit(

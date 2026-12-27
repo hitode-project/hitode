@@ -1,6 +1,7 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
   "添加注册表项": ["Add registry key", "レジストリキーを追加"],
+  "程序版本已更改。请新建存档集，或确认兼容后绑定当前启动项。": ["The executable changed. Create a save set or confirm compatibility and bind the current executable.", "プログラムが変更されました。新規セーブセットを作成するか、互換性を確認して現在の起動項目を関連付けてください。"],
   "游戏专用注册表项": ["Game registry key", "ゲーム専用レジストリキー"],
   "仅选择本作专用项。备份和恢复会包含其子项。": ["Choose a key used only by this game. Backups and restores include its subkeys.", "このゲーム専用のキーを選択してください。サブキーもバックアップ・復元されます。"],
   "文件夹": ["Folder", "フォルダー"],

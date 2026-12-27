@@ -168,14 +168,14 @@
         listSaveSets(id),
         listBackups(id, null),
         getSaveProfile(id),
-        getGameSyncInfo(id).catch(() => null),
+        device.saveSync ? getGameSyncInfo(id).catch(() => null) : null,
       ]);
       if (id !== gameId) return;
       setsView = sets;
       backups = revs;
       profile = prof;
       syncInfo = sinfo;
-      syncInfoFailed = !sinfo;
+      syncInfoFailed = device.saveSync && !sinfo;
     } catch (e) {
       error = String(e);
     } finally {

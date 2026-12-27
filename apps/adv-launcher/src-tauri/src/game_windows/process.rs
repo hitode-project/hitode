@@ -21,6 +21,22 @@ pub(super) struct Process {
     handle: OwnedHandle,
 }
 
+/// Check again before replacing live saves, even while external session
+/// detection is paused or has yet to see a new process.
+pub(crate) fn game_running(game: &crate::library::LibraryGame) -> io::Result<bool> {
+    let exe = super::entry(&game.folder.canonicalize()?, &game.exe)?;
+    exe_running(&exe)
+}
+
+pub(crate) fn exe_running(exe: &Path) -> io::Result<bool> {
+    let exe = match exe.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    Ok(Process::running(&exe)?.is_some())
+}
+
 /// Read the process table only when looking for a hand-off. Resolve full
 /// image paths only for entries that can belong to this game.
 fn visit(mut inspect: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {

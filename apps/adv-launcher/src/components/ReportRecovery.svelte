@@ -110,6 +110,8 @@
       <button class="secondary" disabled={busy} onclick={() => repair(() => recoverPendingTransaction(gameId, "rollback"))}>{t("回滚原存档")}</button>
       <button class="secondary" disabled={busy} onclick={() => repair(() => recoverPendingTransaction(gameId, "retry"))}>{t("继续完成")}</button>
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("存档…")}</button>
+    {:else if recovery === "save-conflict"}
+      <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("存档…")}</button>
     {:else if recovery === "sync-error"}
       <button class="secondary" disabled={busy} onclick={() => retry(true)}>{t("使用本机存档启动")}</button>
       <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档同步设置…")}</button>
