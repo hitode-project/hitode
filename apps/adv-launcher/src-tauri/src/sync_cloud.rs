@@ -482,7 +482,15 @@ fn enqueue_cloud(
         existing.destination_id = dest.clone();
         existing.generation = next_gen;
         existing.updated_at = now;
-        if !from_inbox || !matches!(existing.reason.as_str(), "auth" | "conflict") {
+        // A new LAN revision can still reach the other repositories. Leave
+        // a single blocked destination and all pending choices asleep.
+        let wait_for_user = from_inbox
+            && match existing.reason.as_str() {
+                "conflict" => true,
+                "auth" => profiles::directories(data_dir)?.is_empty(),
+                _ => false,
+            };
+        if !wait_for_user {
             existing.reason = reason.to_owned();
             existing.last_error = last_error;
         }

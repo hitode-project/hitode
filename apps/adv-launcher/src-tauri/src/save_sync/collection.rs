@@ -4,7 +4,29 @@
 use super::*;
 
 pub(crate) struct Collection<'a> {
-    pub sources: Vec<&'a dyn SyncTransport>,
+    sources: Vec<&'a dyn SyncTransport>,
+    inventory: std::sync::OnceLock<Inventory<'a>>,
+}
+
+#[derive(Default)]
+struct Inventory<'a> {
+    available: Vec<&'a dyn SyncTransport>,
+    failed: BTreeMap<usize, String>,
+}
+
+impl<'a> Collection<'a> {
+    pub(crate) fn new(sources: Vec<&'a dyn SyncTransport>) -> Self {
+        Self {
+            sources,
+            inventory: Default::default(),
+        }
+    }
+
+    /// Indices refer to the original order, even for two routes with the
+    /// same transport ID. The caller performs publication in this order.
+    pub(crate) fn failures(self) -> BTreeMap<usize, String> {
+        self.inventory.into_inner().unwrap_or_default().failed
+    }
 }
 
 impl SyncTransport for Collection<'_> {
@@ -21,7 +43,38 @@ impl SyncTransport for Collection<'_> {
     }
 
     fn sources(&self) -> &[&dyn SyncTransport] {
-        &self.sources
+        self.inventory.get().map_or(&self.sources, |i| &i.available)
+    }
+
+    fn read_sources(
+        &self,
+        device: &str,
+        cache: &mut BTreeMap<String, CachedDeviceHeads>,
+    ) -> Result<Vec<DeviceHeadsDoc>, String> {
+        let mut inventory = Inventory::default();
+        let mut docs = Vec::new();
+        for (i, &source) in self.sources.iter().enumerate() {
+            match fetch_all_device_heads(source, device, true, cache) {
+                Ok(batch) => {
+                    inventory.available.push(source);
+                    docs.extend(batch);
+                }
+                Err(e) => {
+                    inventory.failed.insert(i, e);
+                }
+            }
+        }
+        if inventory.available.is_empty() {
+            return Err(inventory
+                .failed
+                .into_values()
+                .next()
+                .unwrap_or_else(|| "no readable save repositories".into()));
+        }
+        self.inventory
+            .set(inventory)
+            .map_err(|_| "collection already read")?;
+        Ok(docs)
     }
 
     fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
@@ -48,7 +101,7 @@ impl SyncTransport for Collection<'_> {
 
     fn get_revision(&self, id: &str) -> Result<Option<RemoteRevision>, String> {
         let mut last = None;
-        for source in &self.sources {
+        for source in self.sources() {
             match source.get_revision(id) {
                 Ok(Some(rev)) => return Ok(Some(rev)),
                 Ok(None) => (),
@@ -60,7 +113,7 @@ impl SyncTransport for Collection<'_> {
 
     fn get_blob(&self, sha: &str) -> Result<Vec<u8>, String> {
         let mut last = "missing repository blob".to_owned();
-        for source in &self.sources {
+        for source in self.sources() {
             match source.get_blob(sha) {
                 Ok(bytes) => return Ok(bytes),
                 Err(e) => last = e,

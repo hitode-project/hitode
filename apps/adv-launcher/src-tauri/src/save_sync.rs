@@ -928,6 +928,16 @@ pub trait SyncTransport: Sync {
         &[]
     }
 
+    /// Only the planning pass can defer a failed route. A pending conflict
+    /// choice always rechecks every source directly.
+    fn read_sources(
+        &self,
+        _device: &str,
+        _cache: &mut BTreeMap<String, CachedDeviceHeads>,
+    ) -> Result<Vec<DeviceHeadsDoc>, String> {
+        Ok(Vec::new())
+    }
+
     /// A direct peer can publish a choice made over a wider offline inbox.
     fn resolution_inbox(&self) -> Option<Box<dyn SyncTransport>> {
         None
@@ -1749,17 +1759,19 @@ pub(crate) fn in_parallel<T: Sync, R: Send>(
 fn fetch_all_device_heads(
     transport: &dyn SyncTransport,
     self_device_id: &str,
+    include_self: bool,
     head_cache: &mut BTreeMap<String, CachedDeviceHeads>,
 ) -> Result<Vec<DeviceHeadsDoc>, String> {
     let mut device_ids = transport.list_devices()?;
-    device_ids.retain(|id| id != self_device_id && valid_id(id));
+    device_ids.retain(|id| (include_self || id != self_device_id) && valid_id(id));
     let tid = transport.transport_id();
     let known = &*head_cache;
     let answers = in_parallel(&device_ids, HEAD_FETCHES, |id| {
         let cached = known.get(&cache_key(tid, id));
         transport.get_device_heads(id, cached.and_then(|c| c.etag.as_deref()))
     });
-    let mut docs = Vec::new();
+    // Install receipts only once the entire repository has validated.
+    let mut pending = Vec::new();
     for (id, answer) in device_ids.iter().zip(answers) {
         let key = cache_key(tid, id);
         let newest = head_cache.get(&key).map_or(0, |cached| cached.doc.seq);
@@ -1769,13 +1781,29 @@ fn fetch_all_device_heads(
                 if doc.seq < newest {
                     return Err("remote device sequence regressed".into());
                 }
-                head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc: *doc });
+                pending.push((key, Some(CachedDeviceHeads { etag, doc: *doc })));
             }
             HeadFetchResult::NotModified if head_cache.contains_key(&key) => (),
+            // A directory listing can retain our own empty device directory.
+            HeadFetchResult::NotFound
+                if id == self_device_id && transport.stores_device_heads() =>
+            {
+                pending.push((key, None));
+            }
             _ => return Err("listed device head is unavailable".into()),
         }
-        docs.push(head_cache[&key].doc.clone());
     }
+    for (key, change) in pending {
+        if let Some(entry) = change {
+            head_cache.insert(key, entry);
+        } else {
+            head_cache.remove(&key);
+        }
+    }
+    let docs = device_ids
+        .iter()
+        .filter_map(|id| head_cache.get(&cache_key(tid, id)).map(|c| c.doc.clone()))
+        .collect();
     Ok(docs)
 }
 
@@ -3656,10 +3684,9 @@ fn sync_game_once(
     let mut working_state = snap.state_snapshot;
     let received = (|| -> Result<Vec<DeviceHeadsDoc>, String> {
         let cache = &mut working_state.remote_head_cache;
-        let mut docs = fetch_all_device_heads(transport, &snap.identity.device_id, cache)?;
-        for source in transport.sources() {
-            docs.extend(fetch_all_device_heads(*source, "", cache)?);
-        }
+        let device = &snap.identity.device_id;
+        let mut docs = fetch_all_device_heads(transport, device, false, cache)?;
+        docs.extend(transport.read_sources(device, cache)?);
         Ok(docs)
     })();
     let mut remote_docs = match received {
@@ -4144,15 +4171,25 @@ impl SyncConflict {
         state: &mut SyncLocalState,
     ) -> Result<DeviceHeadsDoc, String> {
         let cache = &mut state.remote_head_cache;
-        let mut docs = fetch_all_device_heads(transport, &identity.device_id, cache)?;
+        let mut docs = fetch_all_device_heads(transport, &identity.device_id, false, cache)?;
         for source in transport.sources() {
-            docs.extend(fetch_all_device_heads(*source, "", cache)?);
+            docs.extend(fetch_all_device_heads(
+                *source,
+                &identity.device_id,
+                true,
+                cache,
+            )?);
         }
         let own = fetch_self_device_heads(transport, identity, cache)?;
         if let Some(inbox) = transport.resolution_inbox() {
             // A LAN peer serves only its own head. The sender's cached receipt
             // is not another branch of the inbox that produced this choice.
-            docs.extend(fetch_all_device_heads(inbox.as_ref(), "", cache)?);
+            docs.extend(fetch_all_device_heads(
+                inbox.as_ref(),
+                &identity.device_id,
+                true,
+                cache,
+            )?);
         } else {
             docs.push(own.clone());
         }

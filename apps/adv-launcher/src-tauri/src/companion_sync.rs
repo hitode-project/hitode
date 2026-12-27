@@ -113,9 +113,9 @@ pub(crate) fn setup(app: &AppHandle) {
             if (manual || Instant::now() >= retry)
                 && sync_cloud::list_pending_cloud(&data)
                     .iter()
-                    .any(|task| !matches!(task.reason.as_str(), "auth" | "conflict"))
+                    .any(|task| task.reason != "conflict" && (manual || task.reason != "auth"))
             {
-                let result = sync_cloud::retry_pending_cloud_uploads(&app, false, None);
+                let result = sync_cloud::retry_pending_cloud_uploads(&app, manual, None);
                 if result.is_ok_and(|res| {
                     res.remaining
                         .iter()

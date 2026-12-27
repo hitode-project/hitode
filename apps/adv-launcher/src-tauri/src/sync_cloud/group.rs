@@ -112,7 +112,6 @@ impl Group {
                     } else {
                         t.ensure_existing_repo()?;
                     }
-                    t.list_devices()?;
                     Ok(t)
                 });
             match result {
@@ -137,7 +136,7 @@ impl Group {
         if let Some(inbox) = &self.inbox {
             sources.push(inbox);
         }
-        Collection { sources }
+        Collection::new(sources)
     }
 
     /// A single-store operation keeps its original immediate publication.
@@ -180,12 +179,21 @@ impl Group {
             return run(single.transport.as_ref().map_err(Clone::clone)?);
         }
         let ready = self.ready(true)?;
-        let mut report = run(&self.collection(&ready))?;
+        let collection = self.collection(&ready);
+        let mut report = run(&collection)?;
+        let excluded = collection.failures();
         if report.disposition() != ReportDisposition::Confirmed {
             return Ok(report);
         }
         let mut failures = ready.failures;
-        for (i, (dir, t)) in ready.members.into_iter().enumerate() {
+        let eligible = ready
+            .members
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, member)| (!excluded.contains_key(&index)).then_some(member))
+            .collect::<Vec<_>>();
+        failures.extend(excluded.into_values());
+        for (i, (dir, t)) in eligible.into_iter().enumerate() {
             match run(t) {
                 Ok(result) => {
                     let disposition = result.disposition();

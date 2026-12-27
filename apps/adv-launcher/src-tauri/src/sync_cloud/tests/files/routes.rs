@@ -33,7 +33,18 @@ fn audit_synthetic_mixed_auth_and_outage() {
     configure_cloud(&fresh.data_dir, input(&b)).unwrap();
     assert_eq!(run(&fresh).unwrap().disposition(), Confirmed);
     assert_eq!(fresh.read_save("slot.sav"), b"pc");
-    assert_eq!(list_pending_cloud(&pc.data_dir)[0].reason, "auth");
+    let blocked = &list_pending_cloud(&pc.data_dir)[0];
+    assert_eq!(blocked.reason, "auth");
+    enqueue_from_inbox(&pc.data_dir, &pc.game.id).unwrap();
+    let queued = &list_pending_cloud(&pc.data_dir)[0];
+    assert_eq!(queued.reason, "offline");
+    assert!(queued.generation > blocked.generation);
+    mark_pending_cloud(&pc.data_dir, &pc.game.id, "conflict", None).unwrap();
+    enqueue_from_inbox(&pc.data_dir, &pc.game.id).unwrap();
+    assert_eq!(list_pending_cloud(&pc.data_dir)[0].reason, "conflict");
+    mark_pending_cloud(&fresh.data_dir, &fresh.game.id, "auth", None).unwrap();
+    enqueue_from_inbox(&fresh.data_dir, &fresh.game.id).unwrap();
+    assert_eq!(list_pending_cloud(&fresh.data_dir)[0].reason, "auth");
 }
 
 // spec: HOST-SAVE-12, HOST-SAVE-22

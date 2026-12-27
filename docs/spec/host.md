@@ -767,6 +767,8 @@ An observed LAN conflict remains visible if its data transfer fails. Observation
 
 Confirming a choice does not confirm delivery. A failed sign-in at one repository cannot stop retries to another.
 
+A broken device index excludes its repository from that pass, including reads of its content and writes to it. Its partial receipts stay out of the cache. New LAN progress reactivates delivery to healthy destinations without clearing a pending choice.
+
 A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
 
 A confirmed repository needs its own device index, revision manifests and content. Losing a repository index invalidates the cached receipt. Repairs preserve any different intact manifest.

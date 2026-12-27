@@ -28,6 +28,14 @@ fn audit_synthetic_damaged_head_on_second_store() {
     mark_pending_cloud(&pc.data_dir, &pc.game.id, "offline", None).unwrap();
     let r = run(&pc).unwrap();
     let pending = list_pending_cloud(&pc.data_dir).len();
+    assert_eq!(fs::read(&file).unwrap(), &original[..original.len() / 2]);
+    let fresh = TestCloudDevice::new("healthy", "Reader", "v4401");
+    configure_cloud(&fresh.data_dir, input(&a)).unwrap();
+    assert_eq!(
+        run(&fresh).unwrap().disposition(),
+        ReportDisposition::Confirmed
+    );
+    assert_eq!(fresh.read_save("slot.sav"), b"local_chapter");
     fs::write(&file, &original).unwrap();
     let again = run(&pc).unwrap();
     assert_eq!(pending, 1);
