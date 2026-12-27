@@ -1338,7 +1338,7 @@ impl Translator<'_> {
 
     /// A 1- or 2-byte `mov` or ALU operation. Values are zero-extended into
     /// the recipe temporaries, so PF and AF recipes see their low bits; the
-    /// flags come from the operands shifted to the top of a W register.
+    /// sign and overflow flags need operands shifted to the top of a W register.
     /// Stores precede the flags (A64-FLAG-4).
     pub(super) fn narrow_op(
         &mut self,
@@ -1399,13 +1399,12 @@ impl Translator<'_> {
         };
         self.narrow_read(dst, width, address, temp(0));
         let left = Operand::Temp(0);
-        let value = right_reg(self);
         let stored = match alu {
-            Alu::Add => Some(add(W, X6, temp(0), value, Lsl, 0)),
-            Alu::Sub => Some(sub(W, X6, temp(0), value, Lsl, 0)),
-            Alu::And => Some(and(W, X6, temp(0), value, Lsl, 0)),
-            Alu::Or => Some(orr(W, X6, temp(0), value, Lsl, 0)),
-            Alu::Xor => Some(eor(W, X6, temp(0), value, Lsl, 0)),
+            Alu::Add => Some(add(W, X6, temp(0), right_reg(self), Lsl, 0)),
+            Alu::Sub => Some(sub(W, X6, temp(0), right_reg(self), Lsl, 0)),
+            Alu::And => Some(and(W, X6, temp(0), right_reg(self), Lsl, 0)),
+            Alu::Or => Some(orr(W, X6, temp(0), right_reg(self), Lsl, 0)),
+            Alu::Xor => Some(eor(W, X6, temp(0), right_reg(self), Lsl, 0)),
             Alu::Cmp | Alu::Test => None,
         };
         if let Some(word) = stored {
@@ -1429,6 +1428,16 @@ impl Translator<'_> {
             _ => (temp(1), shift),
         };
         let (sense, recipe) = match alu {
+            // Zero extension preserves equality and unsigned order. Only SF
+            // and OF need the narrow sign bit at the top of the register.
+            Alu::Cmp if !self.out.any(FlagSet::SF.or(FlagSet::OF)) => {
+                let word = match right {
+                    Operand::Imm(n) if n < 4096 => cmp_imm(W, temp(0), n, false),
+                    _ => subs(W, Reg::ZR, temp(0), right_reg(self), Lsl, 0),
+                };
+                self.emit(word);
+                (Sense::Subtraction, Recipe::Sub(left, right))
+            }
             Alu::Add | Alu::Sub | Alu::Cmp => {
                 let (reg, amount) = shifted(self);
                 self.emit(lsl_imm(W, X17, temp(0), shift));
