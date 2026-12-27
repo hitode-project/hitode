@@ -325,13 +325,17 @@
     const result = await lookUp(line.text.slice(offset)).catch(() => undefined);
     if (id !== lookups) return;
     pinned = line;
-    // The popup takes the larger side of the bar.
+    // The popup takes the larger side of the bar. If that is too low to read
+    // in, it starts from the edge of the screen and covers part of the bar.
     const box = (element.closest(".caption") ?? element).getBoundingClientRect();
     const below = innerHeight - box.bottom > box.top;
+    const space = Math.max(box.top, innerHeight - box.bottom) - 8;
+    const low = space < 240;
+    const height = `${Math.max(space, 240)}px`;
     word = {
       element, text: line.text, offset, result,
-      place: below ? { top: `${box.bottom + 8}px`, height: `${innerHeight - box.bottom - 8}px` }
-        : { bottom: `${innerHeight - box.top + 8}px`, height: `${box.top - 8}px` },
+      place: below ? { height, ...(low ? { bottom: "max(8px, var(--safe-bottom))" } : { top: `${box.bottom + 8}px` }) }
+        : { height, ...(low ? { top: "max(8px, var(--safe-top))" } : { bottom: `${innerHeight - box.top + 8}px` }) },
     };
   }
   function addWord(found: Word) {
