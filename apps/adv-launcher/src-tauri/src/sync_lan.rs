@@ -208,20 +208,16 @@ pub fn mark_pending_lan(data_dir: &Path, game_id: &str, peer_ids: &[String]) {
             if !existing.peer_ids.contains(pid) {
                 existing.peer_ids.push(pid.clone());
             }
-            let next_gen = existing
+            let previous = existing.peer_generations.get(pid).copied().unwrap_or(0);
+            existing
                 .peer_generations
-                .get(pid)
-                .copied()
-                .unwrap_or(0)
-                .saturating_add(1)
-                .max(1);
-            existing.peer_generations.insert(pid.clone(), next_gen);
+                .insert(pid.clone(), save_sync::next_delivery_generation(previous));
         }
         existing.updated_at = now;
     } else {
         let mut peer_generations = BTreeMap::new();
         for pid in peer_ids {
-            peer_generations.insert(pid.clone(), 1);
+            peer_generations.insert(pid.clone(), save_sync::next_delivery_generation(0));
         }
         list.push(PendingLanEntry {
             game_id: game_id.to_owned(),
@@ -247,7 +243,7 @@ fn current_pending_lan_gen(data_dir: &Path, game_id: &str, peer_id: &str) -> Opt
 }
 
 /// Conditionally clears `peer_id` from `game_id`'s LAN outbox ONLY when its
-/// stored generation has not advanced past `expected_gen`.
+/// stored generation matches `expected_gen`.
 pub fn confirm_pending_lan_for_peer(
     data_dir: &Path,
     game_id: &str,
@@ -259,9 +255,9 @@ pub fn confirm_pending_lan_for_peer(
     let mut changed = false;
     for entry in &mut list {
         if entry.game_id == game_id {
-            let stored_gen = entry.peer_generations.get(peer_id).copied().unwrap_or(0);
+            let stored_gen = entry.peer_generations.get(peer_id).copied().unwrap_or(1);
             if let Some(exp) = expected_gen
-                && stored_gen > exp
+                && stored_gen != exp
             {
                 continue;
             }
@@ -4893,7 +4889,7 @@ fn sync_game_over_lan_with_app(
     let mut collected = true;
 
     for (peer, addrs) in targets {
-        let expected_gen = current_pending_lan_gen(data_dir, &game.id, &peer.device_id);
+        let expected_gen = current_pending_lan_gen(data_dir, &game.id, &peer.device_id).or(Some(0));
         let connected = addrs
             .iter()
             .filter(|addr| open.contains(*addr))
@@ -4952,6 +4948,7 @@ fn sync_game_over_lan_with_app(
         if collected {
             final_report.outcomes.retain(|outcome| !is_blocker(outcome));
         }
+        adopted_any_remote |= everyone.has_adopted_remote();
         final_report.add_later(everyone);
     }
 
@@ -7099,19 +7096,39 @@ mod tests {
             "g1",
             &["peer_a".to_owned(), "peer_b".to_owned()],
         );
-        // Enqueue a newer generation for peer_b -> stale gen 1 confirm MUST NOT clear it.
+        let first = list_pending_lan(&dev.data_dir).remove(0);
+        // A stale confirmation must retain the new delivery for the same peer.
         mark_pending_lan(&dev.data_dir, "g1", &["peer_b".to_owned()]);
-        confirm_pending_lan_for_peer(&dev.data_dir, "g1", "peer_b", Some(1));
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_b",
+            Some(first.peer_generations["peer_b"]),
+        );
         let list = list_pending_lan(&dev.data_dir);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].peer_ids, vec!["peer_a", "peer_b"]);
-        assert_eq!(list[0].peer_generations.get("peer_b"), Some(&2));
+        assert!(list[0].peer_generations["peer_b"] > first.peer_generations["peer_b"]);
 
-        confirm_pending_lan_for_peer(&dev.data_dir, "g1", "peer_a", Some(1));
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_a",
+            Some(first.peer_generations["peer_a"]),
+        );
         let list = list_pending_lan(&dev.data_dir);
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].peer_ids, vec!["peer_b"]);
 
+        mark_pending_lan(&dev.data_dir, "g1", &["peer_a".to_owned()]);
+        confirm_pending_lan_for_peer(
+            &dev.data_dir,
+            "g1",
+            "peer_a",
+            Some(first.peer_generations["peer_a"]),
+        );
+        assert_eq!(list_pending_lan(&dev.data_dir)[0].peer_ids.len(), 2);
+        clear_pending_lan_for_removed_peer(&dev.data_dir, "peer_a");
         clear_pending_lan_for_removed_peer(&dev.data_dir, "peer_b");
         assert!(list_pending_lan(&dev.data_dir).is_empty());
     }

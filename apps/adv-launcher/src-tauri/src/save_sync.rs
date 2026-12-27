@@ -43,6 +43,21 @@ mod collection;
 pub(crate) use collection::Collection;
 pub(crate) mod history;
 
+/// An old completion can arrive after its entry was acknowledged and the
+/// same game queued again. Do not reuse receipt numbers within a process.
+/// Values from previous runs remain valid until the next enqueue.
+pub(crate) fn next_delivery_generation(previous: u64) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let floor = library::now().max(previous.saturating_add(1));
+    let last = NEXT.fetch_max(floor, Ordering::Relaxed);
+    if last < floor {
+        floor
+    } else {
+        NEXT.fetch_add(1, Ordering::Relaxed) + 1
+    }
+}
+
 use crate::library::{self, LibraryGame};
 use crate::save_archive::{
     SnapshotGroup, SnapshotRegistryGroup, is_safe_save_registry_key, is_unsafe_import_target,

@@ -315,6 +315,8 @@ adb shell rmdir /data/local/tmp/hitode-lan
 The test uses temporary libraries, a loopback listener and a temporary ADB
 reverse mapping. It pairs, interrupts and resumes a synthetic download, revokes
 access, checks the retained copy and exchanges a save in both directions.
+It also writes a separate encrypted save to the Windows repository and
+checks that a third device can retrieve it without changing the desktop save.
 Test Wi-Fi discovery and platform credential storage separately.
 
 To keep builds on the checkout drive, set these in PowerShell before installing

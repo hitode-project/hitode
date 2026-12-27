@@ -53,6 +53,18 @@ pub(super) struct HubStore {
     id: String,
 }
 
+#[cfg(all(test, any(windows, target_os = "android")))]
+pub(crate) fn device_test_transport(data: &Path, peer: &str) -> impl save_sync::SyncTransport {
+    RepositoryTransport::new(
+        Box::new(HubStore::new(data, peer).unwrap()),
+        None,
+        None,
+        true,
+        Some("synthetic sync fixture".into()),
+    )
+    .with_test_kdf_iterations(MIN_ARGON2_ITERATIONS)
+}
+
 impl HubStore {
     pub(super) fn new(data: &Path, peer: &str) -> Result<Self, String> {
         #[cfg(windows)]

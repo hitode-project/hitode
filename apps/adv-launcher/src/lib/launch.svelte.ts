@@ -441,19 +441,16 @@ export class LaunchFlow {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
+      // A repository pass also sees the paired inbox. Let it present all
+      // known branches together, keeping LAN available if the stores fail.
+      let pendingLan: SyncConflict | null = null;
       if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
         try {
           const summary = await syncGameLan(id, true);
           if (!this.#alive || this.view !== "prepare") return;
           if (summary.report.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
-          const conflict = firstSyncConflict(summary.report);
-          if (conflict) {
-            this.#syncSource = "lan";
-            this.syncConflict = conflict;
-            this.view = "conflict";
-            return;
-          }
-          const compat = firstCompatMismatch(summary.report);
+          pendingLan = firstSyncConflict(summary.report);
+          const compat = !pendingLan && firstCompatMismatch(summary.report);
           if (compat) {
             this.#syncSource = "lan";
             this.syncCompat = compat;
@@ -485,6 +482,8 @@ export class LaunchFlow {
             return;
           }
           if (isCloudReportConfirmed(cloudReport)) {
+            // A peer may have published a merge since the LAN pass.
+            pendingLan = null;
             cloudSync.markSynced(id);
           } else {
             void cloudSync.refreshPending();
@@ -494,12 +493,18 @@ export class LaunchFlow {
           const msg = String(err);
           if (this.#needsSaveSetup(msg)) return;
           cloudSync.markError(msg);
-          if (isPersistentCloudSyncError(msg)) {
+          if (!pendingLan && isPersistentCloudSyncError(msg)) {
             this.#blocked(t("存档仓库同步失败"), "sync-error");
             return;
           }
           // Transient offline/timeout cloud error degrades cleanly to local launch.
         }
+      }
+      if (pendingLan) {
+        this.#syncSource = "lan";
+        this.syncConflict = pendingLan;
+        this.view = "conflict";
+        return;
       }
     }
     if (!this.#alive || this.view !== "prepare") return;

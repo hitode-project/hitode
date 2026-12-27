@@ -134,3 +134,191 @@ fn lan_absent_peers_do_not_hide_a_present_one() {
     let open = reachable_addrs(&targets, Duration::from_secs(1));
     assert_eq!(open, BTreeSet::from([present]));
 }
+
+fn snapshot(device: &TestPeerEnv) -> DeviceHeadsDoc {
+    save_sync::build_local_device_heads_doc(&device.data_dir, std::slice::from_ref(&device.game))
+        .unwrap()
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn lan_late_peer_keeps_its_pending_save_until_conflict_is_settled() {
+    let player = TestPeerEnv::new("late_player", "Laptop", "v914");
+    let online = TestPeerEnv::new("late_online", "Phone", "v914");
+    let late = TestPeerEnv::new("late_offline", "Phone", "v914");
+    let first = listen(&online);
+    let second = listen(&late);
+    pair(&player, &online, &first);
+    pair(&player, &late, &second);
+    play(&player, "start");
+    assert_eq!(sync(&player).synced_peers.len(), 2);
+    for device in [&online, &late] {
+        sync(device);
+        assert_eq!(device.read_save(SLOT), b"start");
+    }
+
+    drop(second);
+    let ids = [snapshot(&online).device_id, snapshot(&late).device_id];
+    let pending = || list_pending_lan(&player.data_dir);
+    for save in ["first", "latest"] {
+        play(&player, save);
+        mark_pending_lan(&player.data_dir, &player.game.id, &ids);
+        let result = sync(&player);
+        assert_eq!(result.synced_peers.len(), 1);
+        assert_eq!(result.unreachable_peers.len(), 1);
+        assert_eq!(pending()[0].peer_ids, ids[1..]);
+    }
+    sync(&online);
+    assert_eq!(online.read_save(SLOT), b"latest");
+
+    // The offline phone advanced independently. Rediscover it on a new port
+    // without pairing again. A completed handshake is not a save receipt.
+    play(&late, "away");
+    let second = listen(&late);
+    let address = format!("127.0.0.1:{}", second.port());
+    touch_peer_seen(&player.data_dir, &ids[1], "Phone", Some(&address));
+    let blocked = sync(&player);
+    let [SetSyncOutcome::Conflict(conflict)] = blocked.report.outcomes.as_slice() else {
+        panic!("expected late conflict, got {:?}", blocked.report.outcomes);
+    };
+    assert_eq!(pending()[0].peer_ids, ids[1..]);
+    assert_eq!(conflict.remote_branches.len(), 1);
+    assert_eq!(conflict.remote_branches[0].device_id, ids[1]);
+    resolve_conflict_over_lan(
+        &player.game,
+        conflict,
+        &ConflictResolution::UseRemote { rev_id: None },
+        &player.roots(),
+        &NoopRegistryIo,
+        &|| false,
+    )
+    .unwrap();
+    assert!(!report_has_blocker(&sync(&player).report));
+    assert!(pending().is_empty());
+    for device in [&online, &late, &player] {
+        assert!(!report_has_blocker(&sync(device).report));
+        assert_eq!(device.read_save(SLOT), b"away");
+    }
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn lan_concurrent_retries_preserve_all_branches_for_one_offline_choice() {
+    const WORK: &str = "vndb:v913";
+    let receiver = TestPeerEnv::new("retry_receiver", "Laptop", "v913");
+    let server = listen(&receiver);
+    let address = format!("127.0.0.1:{}", server.port());
+    let peers = ["Phone", "Phone", "Tablet"].map(|name| TestPeerEnv::new("retry", name, "v913"));
+    let mut branches = Vec::new();
+    for (index, sender) in peers.iter().enumerate() {
+        pair(sender, &receiver, &server);
+        play(sender, &format!("before {index}"));
+        let sent = sync(sender);
+        assert!(sent.report.head_published);
+        let sender_id = snapshot(sender).device_id;
+        let old = load_inbox_heads(&receiver.data_dir, &sender_id).unwrap();
+        play(sender, &format!("route {index}"));
+        let new = snapshot(sender);
+        assert!(new.seq > old.seq);
+        let head = &new.works[WORK][DEFAULT_SET_NAME];
+        let revision = save_sync::load_local_remote_revision(
+            &sender.data_dir,
+            std::slice::from_ref(&sender.game),
+            &head.head_rev,
+        )
+        .unwrap();
+        branches.push((old, new, revision));
+    }
+
+    // Independent TCP sessions can overlap even though in-process sync_game_core
+    // calls serialize. Disconnect after sending the revision but before its head.
+    let start = std::sync::Barrier::new(peers.len());
+    thread::scope(|scope| {
+        let (start, address, receiver) = (&start, address.as_str(), &receiver);
+        for (sender, (old, new, revision)) in peers.iter().zip(&branches) {
+            scope.spawn(move || {
+                start.wait();
+                let connect = || {
+                    LanPeerTransport::connect(
+                        &sender.data_dir,
+                        address,
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap()
+                };
+                let first = connect();
+                let cas = CasStore::new(&sender.data_dir);
+                let blob = &revision.groups[0].files[0].sha256;
+                first
+                    .put_blob(blob, &cas.get_raw_blob(blob).unwrap())
+                    .unwrap();
+                first.put_revision(revision).unwrap();
+                drop(first);
+                let received = || load_inbox_heads(&receiver.data_dir, &new.device_id).unwrap();
+                assert_eq!(received().seq, old.seq);
+
+                let retry = connect();
+                assert!(
+                    retry
+                        .existing_blobs(std::slice::from_ref(blob))
+                        .unwrap()
+                        .contains(blob)
+                );
+                retry.put_revision(revision).unwrap();
+                for doc in [new, new, old] {
+                    retry.put_device_heads(doc, Seen::Untagged).unwrap();
+                    let after = received();
+                    assert_eq!(after.seq, new.seq);
+                    assert_eq!(
+                        after.works[WORK][DEFAULT_SET_NAME].head_rev,
+                        revision.rev_id
+                    );
+                }
+            });
+        }
+    });
+
+    // Only the receiver listens. All three senders have gone offline and even
+    // aggressive garbage collection must leave each acknowledged save usable.
+    assert_eq!(inbox_docs(&receiver.data_dir).len(), peers.len());
+    assert!(!receiver.game_dir.join("savedata").join(SLOT).exists());
+    prune_and_gc(&receiver.data_dir, None, Duration::ZERO).unwrap();
+    let summary = sync(&receiver);
+    let [SetSyncOutcome::Conflict(conflict)] = summary.report.outcomes.as_slice() else {
+        panic!("expected one conflict, got {:?}", summary.report.outcomes);
+    };
+    assert_eq!(conflict.kind, ConflictKind::RemoteDivergence);
+    assert_eq!(conflict.remote_branches.len(), peers.len());
+    let resolved = resolve_conflict_over_lan(
+        &receiver.game,
+        conflict,
+        &ConflictResolution::KeepAllRemote {
+            launch_rev_id: branches[1].2.rev_id.clone(),
+            fork_set_names: BTreeMap::new(),
+        },
+        &receiver.roots(),
+        &NoopRegistryIo,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(resolved.fork_set_ids.len(), peers.len() - 1);
+
+    // Two rounds exercise both first delivery and retries of the same merge.
+    let expected: BTreeSet<_> = branches
+        .iter()
+        .map(|(_, _, rev)| rev.content_digest.clone())
+        .collect();
+    for _ in 0..2 {
+        for device in std::iter::once(&receiver).chain(&peers) {
+            let report = sync(device).report;
+            assert!(!report_has_blocker(&report), "{report:?}");
+            assert_eq!(device.read_save(SLOT), b"route 1");
+            let doc = snapshot(device);
+            let sets = &doc.works[WORK];
+            assert_eq!(sets.len(), peers.len());
+            let actual: BTreeSet<_> = sets.values().map(|s| s.content_digest.clone()).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+}

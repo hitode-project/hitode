@@ -459,7 +459,7 @@ pub fn mark_pending_cloud(
         .iter_mut()
         .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
     {
-        let next_gen = existing.generation.saturating_add(1).max(1);
+        let next_gen = save_sync::next_delivery_generation(existing.generation);
         existing.destination_id = dest.clone();
         existing.generation = next_gen;
         existing.updated_at = now;
@@ -467,15 +467,16 @@ pub fn mark_pending_cloud(
         existing.last_error = last_error;
         next_gen
     } else {
+        let generation = save_sync::next_delivery_generation(0);
         list.push(PendingCloudEntry {
             game_id: game_id.to_owned(),
             destination_id: dest.clone(),
-            generation: 1,
+            generation,
             updated_at: now,
             reason: reason.to_owned(),
             last_error,
         });
-        1
+        generation
     };
     save_pending_cloud_unlocked(data_dir, &list)?;
     Ok(Some((dest, generation)))
@@ -502,7 +503,7 @@ fn update_pending_cloud_for_gen(
         .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
     {
         if let Some(g) = expected_gen
-            && existing.generation > g
+            && existing.generation != g
         {
             return;
         }
@@ -514,7 +515,7 @@ fn update_pending_cloud_for_gen(
         list.push(PendingCloudEntry {
             game_id: game_id.to_owned(),
             destination_id: dest.to_owned(),
-            generation: expected_gen.unwrap_or(1).max(1),
+            generation: save_sync::next_delivery_generation(expected_gen.unwrap_or_default()),
             updated_at: now,
             reason: reason.to_owned(),
             last_error,
@@ -526,7 +527,7 @@ fn update_pending_cloud_for_gen(
 }
 
 /// Conditionally removes a pending cloud entry ONLY if it matches `dest` and
-/// has not been superseded by a newer generation (`entry.generation > expected_gen`).
+/// has not been superseded by a newer generation (`entry.generation != expected_gen`).
 pub fn confirm_pending_cloud(
     data_dir: &Path,
     game_id: &str,
@@ -547,7 +548,7 @@ pub fn confirm_pending_cloud(
             return true;
         }
         if let Some(g) = expected_gen
-            && e.generation > g
+            && e.generation != g
         {
             return true;
         }
@@ -606,25 +607,32 @@ fn record_known_repo_id(
     data_dir: &Path,
     expected_backend: Option<&CloudBackendConfig>,
     repo_id: &str,
-) {
+) -> Result<(), String> {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
-    if let Some(expected) = expected_backend
-        && !backend_identity_matches(&cfg.backend, expected)
-    {
-        // Cloud settings changed to a different endpoint while this request was
-        // in flight; never pin the new endpoint to the old repository ID.
-        return;
+    if let Some(expected) = expected_backend {
+        if !cfg.enabled || !backend_identity_matches(&cfg.backend, expected) {
+            return Err("repository settings changed during sync".into());
+        }
+        if cfg.known_repo_id.as_deref().is_some_and(|id| id != repo_id) {
+            return Err("repository ID mismatch during sync".into());
+        }
     }
     if cfg.known_repo_id.as_deref() != Some(repo_id) {
         cfg.known_repo_id = Some(repo_id.to_owned());
-        let _ = write_json_atomic(&cloud_config_path(data_dir), &cfg);
+        write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|err| err.to_string())?;
     }
+    Ok(())
 }
 
-fn touch_cloud_synced(data_dir: &Path) {
+fn touch_cloud_synced(data_dir: &Path, destination: Option<&str>) {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
+    if !cfg.enabled
+        || destination.is_some_and(|id| backend_identity_tag(&cfg.backend).as_deref() != Some(id))
+    {
+        return;
+    }
     cfg.last_synced_at = Some(library::now());
     let _ = write_json_atomic(&cloud_config_path(data_dir), &cfg);
 }
@@ -2635,17 +2643,16 @@ fn settle_cloud_report(
     report: &GameSyncReport,
 ) -> save_sync::ReportDisposition {
     let disposition = report.disposition();
+    // A successful pull must reach LAN peers even if another store is down.
+    if report.has_adopted_remote()
+        && let Some(handle) = app
+    {
+        crate::sync_lan::mark_all_peers_pending_for_game(handle, game_id);
+    }
     match disposition {
         save_sync::ReportDisposition::Confirmed => {
-            touch_cloud_synced(data_dir);
+            touch_cloud_synced(data_dir, Some(dest));
             confirm_pending_cloud(data_dir, game_id, Some(dest), expected_gen);
-            if report.has_adopted_remote()
-                && let Some(handle) = app
-            {
-                // Cross-transport propagation: when Cloud adopts a newer save,
-                // mark paired LAN peers pending so LAN-only devices converge too.
-                crate::sync_lan::mark_all_peers_pending_for_game(handle, game_id);
-            }
         }
         save_sync::ReportDisposition::NeedsResolution => {
             update_pending_cloud_for_gen(data_dir, game_id, dest, expected_gen, "conflict", None);
@@ -2685,7 +2692,14 @@ fn sync_game_over_cloud_with_transport(
     is_game_running: &dyn Fn() -> bool,
     activity: Option<&crate::game_storage::Activity>,
 ) -> Result<(GameSyncReport, save_sync::ReportDisposition), String> {
-    let report = active.sync(game, roots, reg_io, is_game_running, activity)?;
+    active.check_routes(roots.data_dir, dest)?;
+    let mut report = active.sync(game, roots, reg_io, is_game_running, activity)?;
+    if let Err(reason) = active.check_routes(roots.data_dir, dest) {
+        report.outcomes.push(SetSyncOutcome::Skipped {
+            sync_set_id: "repository".into(),
+            reason,
+        });
+    }
     let disposition =
         settle_cloud_report(app, roots.data_dir, &game.id, dest, expected_gen, &report);
     Ok((report, disposition))
@@ -2706,22 +2720,39 @@ fn sync_game_over_cloud_with_timeouts(
         let _guard = lock_cloud_state();
         let dest = active_destination_id_unlocked(roots.data_dir)
             .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
-        let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest);
+        let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest).or(Some(0));
         (dest, generation)
     };
-    let active = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)?;
-    let (report, _) = sync_game_over_cloud_with_transport(
-        app,
-        &active,
-        &dest,
-        expected_gen,
-        game,
-        roots,
-        reg_io,
-        is_game_running,
-        activity,
-    )?;
-    Ok(report)
+    let result = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)
+        .and_then(|active| {
+            sync_game_over_cloud_with_transport(
+                app,
+                &active,
+                &dest,
+                expected_gen,
+                game,
+                roots,
+                reg_io,
+                is_game_running,
+                activity,
+            )
+        });
+    if let Err(err) = &result {
+        let reason = if classify_cloud_error(err) == "auth_error" {
+            "auth"
+        } else {
+            "offline"
+        };
+        update_pending_cloud_for_gen(
+            roots.data_dir,
+            &game.id,
+            &dest,
+            expected_gen,
+            reason,
+            Some(err.clone()),
+        );
+    }
+    result.map(|(report, _)| report)
 }
 
 fn sync_game_over_cloud_with_app(
@@ -3002,6 +3033,7 @@ pub fn retry_pending_cloud_uploads(
             },
         });
     };
+    let multiple = profiles::directories(&data_dir).is_ok_and(|dirs| !dirs.is_empty());
     let actionable: Vec<PendingCloudEntry> = pending
         .into_iter()
         .filter(|entry| {
@@ -3010,7 +3042,7 @@ pub fn retry_pending_cloud_uploads(
             {
                 return false;
             }
-            entry.reason != "conflict" && (include_auth || entry.reason != "auth")
+            entry.reason != "conflict" && (multiple || include_auth || entry.reason != "auth")
         })
         .collect();
     if actionable.is_empty() {
@@ -3110,7 +3142,9 @@ pub fn retry_pending_cloud_uploads(
                             checked_at: library::now(),
                             error: Some(err.to_owned()),
                         };
-                        break;
+                        if !multiple {
+                            break;
+                        }
                     }
                 }
             }
@@ -3332,6 +3366,7 @@ pub async fn save_sync_resolve_conflict_cloud(
             Duration::from_secs(20),
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        active.check_routes(&data_dir, &dest)?;
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             let resolution = active.resolve(|transport| {
                 save_sync::resolve_conflict_core(
@@ -3345,6 +3380,7 @@ pub async fn save_sync_resolve_conflict_cloud(
                 )
             })?;
             // Keep the decision durable if the second phase loses a peer.
+            crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
             update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
             sync_game_over_cloud_with_transport(
                 Some(&app_clone),
@@ -3359,7 +3395,6 @@ pub async fn save_sync_resolve_conflict_cloud(
             )?;
             Ok::<_, String>(resolution)
         })?;
-        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3393,6 +3428,7 @@ pub async fn save_sync_resolve_compat_cloud(
             Duration::from_secs(20),
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        active.check_routes(&data_dir, &dest)?;
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
             let resolution = active.resolve(|transport| {
                 save_sync::resolve_compat_mismatch_core(
@@ -3406,6 +3442,7 @@ pub async fn save_sync_resolve_compat_cloud(
                 )
             })?;
             // Keep the decision durable if the second phase loses a peer.
+            crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
             update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
             sync_game_over_cloud_with_transport(
                 Some(&app_clone),
@@ -3420,7 +3457,6 @@ pub async fn save_sync_resolve_compat_cloud(
             )?;
             Ok::<_, String>(resolution)
         })?;
-        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3433,6 +3469,8 @@ pub async fn save_sync_resolve_compat_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod federation;
     mod files;
     #[cfg(windows)]
     mod hub;

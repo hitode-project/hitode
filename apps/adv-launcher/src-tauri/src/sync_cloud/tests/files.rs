@@ -165,3 +165,126 @@ fn offline_primary_does_not_starve_backups_or_acknowledge_partial_delivery() {
     run(&tablet).unwrap();
     assert_eq!(tablet.read_save("slot.sav"), b"later");
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-10, HOST-SAVE-22
+#[test]
+fn in_flight_replies_cannot_replace_a_pin_or_clear_a_later_delivery() {
+    let dev = TestCloudDevice::new("flight", "Host", "v933");
+    let data = &dev.data_dir;
+    let a = dev.root.join("first");
+    let b = dev.root.join("second");
+    for dir in [&a, &b] {
+        fs::create_dir(dir).unwrap();
+    }
+    configure_cloud(data, input(&a)).unwrap();
+    let (dest, gen1) = mark_pending_cloud(data, &dev.game.id, "offline", None)
+        .unwrap()
+        .unwrap();
+    let open = || {
+        build_active_cloud_transport(data, Duration::from_secs(1), Duration::from_secs(3)).unwrap()
+    };
+    let old = open();
+    let old_pin = old.primary().ensure_repo().unwrap().repo_id;
+    assert!(record_known_repo_id(data, Some(&input(&a).backend), "other_repo").is_err());
+    assert_eq!(load_cloud_config(data).known_repo_id, Some(old_pin));
+    profiles::configure(data, None, input(&b)).unwrap();
+    assert!(old.check_routes(data, &dest).is_err());
+    let second = open();
+    let slot = profiles::list(data).unwrap().remove(0);
+    let slot_dir = profiles::directories(data).unwrap().remove(0);
+    profiles::remove(data, &slot.id).unwrap();
+    assert!(second.check_routes(data, &dest).is_err());
+    touch_cloud_synced(&slot_dir, None);
+    assert!(!cloud_config_path(&slot_dir).exists());
+    confirm_pending_cloud(data, &dev.game.id, Some(&dest), Some(gen1));
+    let (_, gen2) = mark_pending_cloud(data, &dev.game.id, "offline", None)
+        .unwrap()
+        .unwrap();
+    assert!(gen2 > gen1);
+    for stale in [0, gen1] {
+        confirm_pending_cloud(data, &dev.game.id, Some(&dest), Some(stale));
+        update_pending_cloud_for_gen(data, &dev.game.id, &dest, Some(stale), "conflict", None);
+        assert_eq!(list_pending_cloud(data)[0].reason, "offline");
+    }
+    confirm_pending_cloud(data, &dev.game.id, Some(&dest), Some(gen2));
+    assert!(list_pending_cloud(data).is_empty());
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn eight_stores_rejoin_after_partitioned_play_without_reviving_rejected_branches() {
+    use save_sync::ReportDisposition::Confirmed;
+    let host = TestCloudDevice::new("many_stores", "Desktop", "v952");
+    let mut fleet = vec![];
+    for n in 0..8 {
+        let dir = host.root.join(format!("store_{n}"));
+        fs::create_dir(&dir).unwrap();
+        let device = TestCloudDevice::new(&format!("island_{n}"), "Phone", "v952");
+        let config = || CloudConfigureInput {
+            passphrase: Some(format!("separate fixture {n}")),
+            ..input(&dir)
+        };
+        if n == 0 {
+            configure_cloud(&host.data_dir, config()).unwrap();
+        } else {
+            profiles::configure(&host.data_dir, None, config()).unwrap();
+        }
+        configure_cloud(&device.data_dir, config()).unwrap();
+        fleet.push(device);
+    }
+    host.write_save("slot.sav", b"base");
+    assert_eq!(run(&host).unwrap().disposition(), Confirmed);
+    for (n, device) in fleet.iter().enumerate() {
+        assert_eq!(run(device).unwrap().disposition(), Confirmed);
+        assert_eq!(device.read_save("slot.sav"), b"base");
+        device.write_save("slot.sav", &[n as u8 + 1]);
+        assert_eq!(run(device).unwrap().disposition(), Confirmed);
+    }
+    host.write_save("slot.sav", b"host");
+    let current = || {
+        let report = run(&host).unwrap();
+        let [SetSyncOutcome::Conflict(c)] = report.outcomes.as_slice() else {
+            panic!("expected a conflict, got {report:?}");
+        };
+        assert_eq!(host.read_save("slot.sav"), b"host");
+        c.clone()
+    };
+    let conflict = current();
+    assert_eq!(conflict.remote_branches.len(), 8);
+    let group = build_active_cloud_transport(
+        &host.data_dir,
+        Duration::from_secs(2),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    // A ninth write arrives after the choice was displayed. It must prompt again.
+    fleet[7].write_save("slot.sav", b"late");
+    run(&fleet[7]).unwrap();
+    let choose = |conflict| {
+        group
+            .resolve(|transport| {
+                save_sync::resolve_conflict_core(
+                    &host.game,
+                    conflict,
+                    &ConflictResolution::KeepLocal,
+                    &host.roots(),
+                    &NoopRegistryIo,
+                    transport,
+                    &|| false,
+                )
+            })
+            .unwrap()
+    };
+    choose(&conflict);
+    let late = current();
+    assert_eq!(late.remote_branches.len(), 1);
+    choose(&late);
+    for _ in 0..2 {
+        assert_eq!(run(&host).unwrap().disposition(), Confirmed);
+        for device in fleet.iter().rev() {
+            assert_eq!(run(device).unwrap().disposition(), Confirmed);
+            assert_eq!(device.read_save("slot.sav"), b"host");
+        }
+        assert!(list_pending_cloud(&host.data_dir).is_empty());
+    }
+}

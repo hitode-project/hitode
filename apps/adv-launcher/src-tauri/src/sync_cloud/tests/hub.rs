@@ -14,7 +14,11 @@ fn listen(host: &Path) -> LanServerHandle {
     .unwrap()
 }
 
-fn pair(host: &Path, server: &LanServerHandle, client: &TestCloudDevice) -> (String, String) {
+pub(super) fn pair(
+    host: &Path,
+    server: &LanServerHandle,
+    client: &TestCloudDevice,
+) -> (String, String) {
     let pairing = server.start_pairing(host, Duration::from_secs(60)).unwrap();
     let address = format!("127.0.0.1:{}", server.port());
     let peer = sync_lan::pair_with_peer(

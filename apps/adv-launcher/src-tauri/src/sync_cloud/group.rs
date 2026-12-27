@@ -58,6 +58,21 @@ impl Group {
         })
     }
 
+    pub(super) fn check_routes(&self, data: &Path, destination: &str) -> Result<(), String> {
+        let _lock = lock_cloud_state();
+        if active_destination_id_unlocked(data).as_deref() != Some(destination)
+            || !self
+                .members
+                .iter()
+                .skip(1)
+                .map(|m| &m.dir)
+                .eq(profiles::directories(data)?.iter())
+        {
+            return Err("repository settings changed during sync".into());
+        }
+        Ok(())
+    }
+
     pub(super) fn probe(&self) -> Result<(), String> {
         let mut last = String::new();
         for member in &self.members {
@@ -159,7 +174,7 @@ impl Group {
                 Ok(result) => {
                     let disposition = result.disposition();
                     if disposition == ReportDisposition::Confirmed && dir != roots.data_dir {
-                        touch_cloud_synced(dir);
+                        touch_cloud_synced(dir, None);
                     }
                     if disposition == ReportDisposition::IncompleteRetryable {
                         failures.push(

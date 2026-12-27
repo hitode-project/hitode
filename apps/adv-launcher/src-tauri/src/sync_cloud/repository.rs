@@ -161,7 +161,7 @@ impl RepositoryTransport {
             }
         }
         if let Some(ref dir) = self.data_dir {
-            record_known_repo_id(dir, self.expected_backend.as_ref(), &meta.repo_id);
+            record_known_repo_id(dir, self.expected_backend.as_ref(), &meta.repo_id)?;
         }
         Ok(meta)
     }
@@ -231,6 +231,19 @@ impl SyncTransport for RepositoryTransport {
             ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
             ObjectGet::NotFound | ObjectGet::NotModified => {
                 // CRITICAL: NEVER silently recreate repo.json if we already know a repo_id!
+                // Another pass might have pinned or removed this destination
+                // after the transport was constructed.
+                if let (Some(dir), Some(expected)) = (&self.data_dir, &self.expected_backend) {
+                    let cfg = load_cloud_config(dir);
+                    if !cfg.enabled
+                        || !backend_identity_matches(&cfg.backend, expected)
+                        || cfg.known_repo_id.is_some()
+                    {
+                        return Err(
+                            "repository is missing or its settings changed during sync".into()
+                        );
+                    }
+                }
                 if self.known_repo_id.is_some() {
                     return Err(
                         "remote repo.json is missing for a known cloud repository; refusing to recreate to avoid key mismatch"
@@ -273,7 +286,7 @@ impl SyncTransport for RepositoryTransport {
                     ConditionalPut::Written(_) => {
                         self.set_cipher(cipher);
                         if let Some(ref dir) = self.data_dir {
-                            record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id);
+                            record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id)?;
                         }
                         Ok(meta)
                     }

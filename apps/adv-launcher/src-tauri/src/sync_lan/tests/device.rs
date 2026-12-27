@@ -14,8 +14,20 @@ fn sync(env: &TestPeerEnv) {
     .unwrap();
 }
 
+fn sync_repository(env: &TestPeerEnv, peer: &str) {
+    let transport = crate::sync_cloud::hub::device_test_transport(&env.data_dir, peer);
+    save_sync::sync_game_core(
+        &env.game,
+        &env.roots(),
+        &NoopRegistryIo,
+        &transport,
+        &|| false,
+    )
+    .unwrap();
+}
+
 #[cfg(target_os = "android")]
-// spec: HOST-NET-17, HOST-SAVE-9
+// spec: HOST-NET-17, HOST-SAVE-9, HOST-SAVE-20
 #[test]
 #[ignore = "started by windows_to_android_over_usb"]
 fn android_receiver() {
@@ -23,17 +35,24 @@ fn android_receiver() {
     let mut input = String::new();
     std::io::stdin().read_line(&mut input).unwrap();
     let peer = pair_with_peer(&guest.data_dir, input.trim(), "", Duration::from_secs(5)).unwrap();
-    let program =
-        crate::network::hitode::tests::receive_from_windows(&guest.data_dir, peer.device_id);
+    let program = crate::network::hitode::tests::receive_from_windows(
+        &guest.data_dir,
+        peer.device_id.clone(),
+    );
     fs::copy(program, guest.game_dir.join(&guest.game.exe)).unwrap();
     sync(&guest);
     assert_eq!(guest.read_save("slot.sav"), b"desktop");
     guest.write_save("slot.sav", b"tablet");
     sync(&guest);
+
+    // A distinct revision goes only to the repository after game sharing was
+    // revoked. This uses the same pairing and USB port as direct LAN sync.
+    guest.write_save("slot.sav", b"repository only");
+    sync_repository(&guest, &peer.device_id);
 }
 
 #[cfg(windows)]
-// spec: HOST-NET-13, HOST-NET-17, HOST-SAVE-9
+// spec: HOST-NET-13, HOST-NET-17, HOST-SAVE-9, HOST-SAVE-20
 #[test]
 #[ignore = "needs the matching Android test binary and one authorized USB device"]
 fn windows_to_android_over_usb() {
@@ -114,6 +133,7 @@ fn windows_to_android_over_usb() {
                 &host.game,
                 &NoopRegistryIo,
             );
+            set_hub_access(&host.data_dir, &peer.device_id, true).unwrap();
             publisher
                 .grant(&peer.device_id, &host.game, Some(Access::Download), true)
                 .unwrap();
@@ -124,5 +144,29 @@ fn windows_to_android_over_usb() {
 
     assert_eq!(host.read_save("slot.sav"), b"desktop");
     sync(&host);
+    assert_eq!(host.read_save("slot.sav"), b"tablet");
+
+    // Android has exited. A newly paired device can still pick up the later
+    // revision, without applying it to the Windows player's active save.
+    let next = TestPeerEnv::new("usb_next", "next", "v123");
+    fs::write(
+        next.game_dir.join("game.exe"),
+        crate::sharing::test_program(),
+    )
+    .unwrap();
+    let session = server
+        .start_pairing(&host.data_dir, Duration::from_secs(60))
+        .unwrap();
+    let peer = pair_with_peer(
+        &next.data_dir,
+        &format!("127.0.0.1:{}", server.port()),
+        &session.code,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let id = save_sync::load_or_create_device_identity(&next.data_dir).unwrap();
+    set_hub_access(&host.data_dir, &id.device_id, true).unwrap();
+    sync_repository(&next, &peer.device_id);
+    assert_eq!(next.read_save("slot.sav"), b"repository only");
     assert_eq!(host.read_save("slot.sav"), b"tablet");
 }
