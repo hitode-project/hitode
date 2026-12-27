@@ -122,6 +122,10 @@ An allocation without a base MUST be placed first-fit bottom-up from the lowest 
 Control-flow-guard protection bits MUST follow Windows. Allocation accepts `PAGE_TARGETS_INVALID` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER`. A protection change accepts `PAGE_TARGETS_NO_UPDATE` and `0x20000000` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER_4`. Accepted bits MUST NOT be stored in the page protection.
 **Verification**: Test
 
+`NtSetLdtEntries` MUST publish Wine's i386 selector bases and packed limits and flags through `PEB.SpareUlongs[0]`. A selector above 0xffff MUST reject both updates with `STATUS_INVALID_LDT_DESCRIPTOR`. A zero selector leaves the table unchanged.
+
+When Wine requests its DOS area at address 1 with a rounded extent of 0x110000, the allocation MUST relocate around existing low mappings.
+
 ### NT-SYS-3 Guest system state
 
 **Rule**: Locale and execution-state updates MUST affect only guest state. License queries MUST read `\Registry\Machine\Software\Wine\LicenseInformation` with Wine's type and length reporting.
@@ -134,7 +138,7 @@ Control-flow-guard protection bits MUST follow Windows. Allocation accepts `PAGE
 
 ### NT-SYS-5 System stubs
 
-**Rule**: Fixed system stubs MUST retain Wine 11.0 statuses and output writes. Syscall-table stubs MUST raise Wine's noncontinuable stub exception. Unsupported LDT updates MUST return `STATUS_NOT_IMPLEMENTED`.
+**Rule**: Fixed system stubs MUST retain Wine 11.0 statuses and output writes. Syscall-table stubs MUST raise Wine's noncontinuable stub exception.
 **Verification**: Review — the implementations are compared with Wine's Unix sources and syscall stub table.
 
 ### NT-SYS-6 Exception stack exhaustion
