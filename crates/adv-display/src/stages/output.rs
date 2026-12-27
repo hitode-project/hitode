@@ -1,6 +1,6 @@
 //! One tile draw scales and rotates encoded RGB; the compositor owns the letterbox.
 use super::{bindings, ingest};
-use crate::plan::{Rotation, Scale, Tiles, Transform};
+use crate::plan::{DisplayProfile, Rotation, Scale, Tiles, Transform};
 use adv_gpu::encode::Bind;
 use adv_gpu::pipeline::{
     ColorTarget, Cull, PipelineCache, Primitive, RenderPipelineDesc, Topology,
@@ -9,6 +9,12 @@ use adv_gpu::{Device, Extent, Format, ImageView, RenderPass, RenderPipeline, Rin
 
 pub enum Source<'a> {
     Image(&'a ImageView),
+    Profile {
+        view: &'a ImageView,
+        sampler: &'a adv_gpu::Sampler,
+        canvas: (u32, u32),
+        profile: DisplayProfile,
+    },
     Retained {
         view: &'a ImageView,
         canvas: (u32, u32),
@@ -16,6 +22,30 @@ pub enum Source<'a> {
     },
     Software(ingest::Source<'a>),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Fragment {
+    Image,
+    Software,
+    Dedither,
+    Profile,
+}
+
+impl Fragment {
+    /// Compile optional treatments only on first use at each target format.
+    pub(crate) fn cached<'a>(
+        self,
+        slot: &'a mut Option<RenderPipeline>,
+        device: &Device,
+        format: Format,
+        cache: Option<&PipelineCache>,
+    ) -> adv_gpu::Result<&'a RenderPipeline> {
+        if slot.is_none() {
+            *slot = Some(compile(device, format, self, cache)?);
+        }
+        Ok(slot.as_ref().unwrap())
+    }
+}
+
 pub fn pipeline(
     device: &Device,
     format: Format,
@@ -30,6 +60,20 @@ pub fn pipeline_with_cache(
     software: bool,
     cache: Option<&PipelineCache>,
 ) -> adv_gpu::Result<RenderPipeline> {
+    let fragment = if software {
+        Fragment::Software
+    } else {
+        Fragment::Image
+    };
+    compile(device, format, fragment, cache)
+}
+
+fn compile(
+    device: &Device,
+    format: Format,
+    fragment: Fragment,
+    cache: Option<&PipelineCache>,
+) -> adv_gpu::Result<RenderPipeline> {
     let shader = device.create_shader(adv_gpu::shader::ShaderDesc {
         source: adv_gpu::shader::Source::Precompiled {
             spirv: &include!(concat!(env!("OUT_DIR"), "/output.spv.rs")),
@@ -39,25 +83,24 @@ pub fn pipeline_with_cache(
         identity: include!(concat!(env!("OUT_DIR"), "/output.identity.rs")),
         label: "display output",
     })?;
+    let entry = match fragment {
+        Fragment::Image => "fs",
+        Fragment::Software => "fs_software",
+        Fragment::Dedither => "fs_dedither",
+        Fragment::Profile => "fs_profile",
+    };
+    let mut layout = bindings::OUTPUT.to_vec();
+    if fragment == Fragment::Software {
+        layout.retain(|b| !matches!(b.kind, adv_gpu::pipeline::BindingKind::SampledImage { .. }));
+        layout.extend(bindings::INGEST);
+    } else if fragment == Fragment::Profile {
+        layout.push(bindings::OUTPUT_SAMPLER);
+    }
     device.create_render_pipeline(
         &RenderPipelineDesc {
             vertex: shader.entry("vs", adv_gpu::shader::Stage::Vertex)?,
-            fragment: Some(shader.entry(
-                if software { "fs_software" } else { "fs" },
-                adv_gpu::shader::Stage::Fragment,
-            )?),
-            bindings: bindings::OUTPUT
-                .into_iter()
-                .filter(|b| {
-                    !software
-                        || !matches!(b.kind, adv_gpu::pipeline::BindingKind::SampledImage { .. })
-                })
-                .chain(if software {
-                    bindings::INGEST.to_vec()
-                } else {
-                    vec![]
-                })
-                .collect(),
+            fragment: Some(shader.entry(entry, adv_gpu::shader::Stage::Fragment)?),
+            bindings: layout,
             primitive: Primitive {
                 topology: Topology::Triangles,
                 cull: Cull::None,
@@ -97,7 +140,7 @@ pub fn encode(
     }
     let extent = match &source {
         Source::Retained { canvas, .. } => *canvas,
-        Source::Image(v) => (v.size().width, v.size().height),
+        Source::Image(v) | Source::Profile { view: v, .. } => (v.size().width, v.size().height),
         Source::Software(s) => s.extent,
     };
     let (prescale, linear) = match scale {
@@ -154,6 +197,14 @@ pub fn encode(
             _ => 0,
         };
         bytes[48..52].copy_from_slice(&source_rotation.to_ne_bytes());
+        if let Source::Profile {
+            canvas, profile, ..
+        } = &source
+        {
+            bytes[52..56].copy_from_slice(&(*profile as u32).to_ne_bytes());
+            bytes[56..60].copy_from_slice(&(canvas.0 as f32).to_ne_bytes());
+            bytes[60..64].copy_from_slice(&(canvas.1 as f32).to_ne_bytes());
+        }
         for (out, r) in bytes[rects_offset as usize..(rects_offset + rects_len) as usize]
             .as_chunks_mut::<16>()
             .0
@@ -186,6 +237,10 @@ pub fn encode(
         Bind::StorageBuffer(buffer.slice(base + rects_offset..base + rects_offset + rects_len)),
     );
     match &source {
+        Source::Profile { view, sampler, .. } => {
+            pass.bind(0, Bind::Sampled(view));
+            pass.bind(0, Bind::Sampler(sampler));
+        }
         Source::Image(view) | Source::Retained { view, .. } => pass.bind(0, Bind::Sampled(view)),
         Source::Software(s) => ingest::bind_slice(
             pass,

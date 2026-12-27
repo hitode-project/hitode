@@ -2,7 +2,7 @@ import { writable } from "svelte/store";
 import { call, commandQueue } from "./bridge";
 import { globalTables, saveGlobal, syncTables } from "./glossary";
 import { fontFileList, type FontFile } from "./font-setup";
-import { prefs, savePrefs, type FastForward, type Filter } from "./prefs.svelte";
+import { prefs, savePrefs, type DisplayEffects, type FastForward, type Filter } from "./prefs.svelte";
 import { resolveSystem } from "./advanced";
 import type { GuestSystem, Tuning } from "./report";
 import type { Vocabulary } from "./translation";
@@ -46,7 +46,7 @@ export type GlyphSmoothing = "game" | "on" | "off";
 /** "auto", "sans", "serif", or "font:<name>" for a local or imported font. */
 export type FontChoice = string;
 
-export interface GameValues {
+export interface GameValues extends DisplayEffects {
   scale: GameScale;
   customAspect: number;
   customZoom: number;

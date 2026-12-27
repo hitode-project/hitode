@@ -1,8 +1,12 @@
 // Output coordinates and tiles are in the target, including pre-rotation.
-struct Output { extent: vec2<f32>, source: vec2<f32>, dst: vec4<f32>, prescale: vec2<f32>, rotation: u32, linear: u32, source_rotation: u32 }
+struct Output {
+    extent: vec2<f32>, source: vec2<f32>, dst: vec4<f32>, prescale: vec2<f32>,
+    rotation: u32, linear: u32, source_rotation: u32, profile: u32, canvas: vec2<f32>,
+}
 @group(0) @binding(0) var<uniform> output: Output;
 @group(3) @binding(2) var<storage, read> tiles: array<vec4<u32>>;
 @group(1) @binding(0) var image: texture_2d<f32>;
+fn max_channel(c: vec3<f32>) -> f32 { return max(max(c.r, c.g), c.b); }
 @vertex fn vs(@builtin(vertex_index) vertex: u32, @builtin(instance_index) tile: u32) -> @builtin(position) vec4<f32> {
     let corners = array<vec2<u32>, 6>(vec2(0u,0u),vec2(1u,0u),vec2(0u,1u),vec2(0u,1u),vec2(1u,0u),vec2(1u,1u));
     let r = tiles[tile];

@@ -69,6 +69,8 @@ fn settings() -> Settings {
         rotation: Rotation::None,
         upscaler: Upscaler::Off,
         background: [0.; 3],
+        dedither: false,
+        profile: Default::default(),
         damage_overlay: false,
     }
 }
@@ -1445,7 +1447,7 @@ fn a_frame_clock_encodes_and_attaches_at_most_once_per_refresh() {
     assert_eq!(*reads.lock().unwrap(), [1, 3, 4]);
 }
 
-// spec: HOST-VIEW-10, HOST-SES-10
+// spec: HOST-VIEW-10, HOST-VIEW-14, HOST-SES-10
 #[test]
 fn paced_upscaling_compares_the_newest_composition_to_the_last_encoded_input() {
     let (d, mut q) = Device::open(&queue::DeviceOptions {
@@ -1594,6 +1596,36 @@ fn paced_upscaling_compares_the_newest_composition_to_the_last_encoded_input() {
     assert_eq!(display.recorder().latest().unwrap().frame.serial, 3);
     let partial = display.upscaled_copy(&mut q);
     let partial = read(&d, &mut q, &partial);
+
+    // The next frame is encoded but cannot attach yet. Changing the style
+    // redraws it while captures must still see the last attached input.
+    let mut styled = settings.clone();
+    styled.profile = DisplayProfile::Trinitron;
+    latch(&events, 3);
+    display.refreshed(1);
+    display.settings(&mut q, styled.clone()).unwrap();
+    assert_eq!(
+        display.recorder().latest().unwrap().statistics.stages[0].tiles,
+        0
+    );
+    display.refreshed(2);
+    display
+        .present(&mut q, frame(4, &images[0], all()))
+        .unwrap();
+    styled.profile = DisplayProfile::Ccfl;
+    display.settings(&mut q, styled.clone()).unwrap();
+    // Changing the model input now requires a real write to its other slot.
+    styled.dedither = true;
+    display.settings(&mut q, styled).unwrap();
+    let (send, done) = std::sync::mpsc::channel();
+    display.capture(&mut q, Box::new(move |r| send.send(r).unwrap()));
+    let captured = done
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert_eq!(captured.serial, 3);
+    assert_eq!(&captured.bgra[(40 * 64 + 50) * 4..][..3], &[255, 0, 128]);
+
     let mut whole = Display::new(d.clone(), compositor(&Arc::default()), settings).unwrap();
     ready(&mut whole, &mut q, &images[2]);
     whole.present(&mut q, frame(1, &images[2], all())).unwrap();
@@ -2641,4 +2673,144 @@ fn two_unlatched_transactions_overlap_and_third_holds_and_merges_until_latch() {
     assert_eq!(history2.lock().unwrap().len(), 3);
     assert_eq!(paced.recorder().latest().unwrap().frame.serial, 3);
     crate::recorder::replay(&crate::recorder::parse(&paced.recorder().dump()).unwrap()).unwrap();
+}
+
+// spec: HOST-VIEW-14, HOST-VIEW-10, HOST-VIEW-3
+#[test]
+fn retro_filters_preserve_strokes_captures_and_damage_boundaries() {
+    let (d, mut q, mut display, _) = setup();
+    let mut cfg = Settings {
+        dedither: true,
+        ..settings()
+    };
+    display.settings(&mut q, cfg.clone()).unwrap();
+    let mut pixels = (0..64 * 48)
+        .map(|i| {
+            if i % 64 == 9 {
+                0u8
+            } else if (i % 64 + i / 64) % 2 == 0 {
+                98
+            } else {
+                156
+            }
+        })
+        .collect::<Vec<_>>();
+    let software = |serial, pixels: &[u8], damage| {
+        let buffer = d
+            .create_buffer(&BufferDesc {
+                size: pixels.len() as u64,
+                usage: BufferUsage::STORAGE,
+                memory: Memory::Upload,
+                label: "indexed checkerboard",
+            })
+            .unwrap();
+        // SAFETY: the new buffer has no GPU readers.
+        unsafe { buffer.mapped().unwrap().as_mut() }.copy_from_slice(pixels);
+        Frame {
+            info: info(serial, BaseKind::Software { indexed: true }, damage),
+            base: Base::Software {
+                buffer,
+                pitch: 64,
+                extent: (64, 48),
+                format: crate::stages::ingest::PixelFormat::Indexed8,
+                palette: Some(Arc::new(std::array::from_fn(|i| {
+                    [i as u8, i as u8, i as u8, 255]
+                }))),
+            },
+            video: vec![],
+            windows: vec![],
+            published_at: std::time::Instant::now(),
+            on_read: None,
+        }
+    };
+    display
+        .present(&mut q, software(1, &pixels, all()))
+        .unwrap();
+    let plain = read(&d, &mut q, &display.shown_base());
+    for row in plain.as_chunks::<{ 64 * 4 }>().0 {
+        assert_eq!(row[9 * 4], 0);
+        assert!(
+            row[12 * 4..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|p| *p == [127, 127, 127, 255])
+        );
+    }
+    cfg.view = (192, 144);
+    for profile in [
+        DisplayProfile::Ccfl,
+        DisplayProfile::WarmPaper,
+        DisplayProfile::Trinitron,
+    ] {
+        cfg.profile = profile;
+        display.settings(&mut q, cfg.clone()).unwrap();
+        let shown = read(&d, &mut q, &display.shown_base());
+        if profile == DisplayProfile::WarmPaper {
+            assert_ne!(shown[0], shown[2]);
+        } else {
+            assert_eq!(shown.len(), 192 * 144 * 4);
+            assert_ne!(shown[..4], shown[4..8]);
+            assert_eq!(shown[..4], shown[12..16]);
+            assert_eq!(
+                shown[..4] != shown[192 * 4..192 * 4 + 4],
+                profile == DisplayProfile::Trinitron
+            );
+        }
+    }
+    let (send, done) = std::sync::mpsc::channel();
+    display.capture(&mut q, Box::new(move |r| send.send(r).unwrap()));
+    let captured = done
+        .recv_timeout(std::time::Duration::from_secs(20))
+        .unwrap()
+        .unwrap();
+    assert!(
+        captured
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(&pixels)
+            .all(|(p, v)| *p == [*v, *v, *v, 255])
+    );
+
+    cfg.upscaler = Upscaler::Cunny;
+    display.settings(&mut q, cfg.clone()).unwrap();
+    display.service_upscaler(&mut q);
+    for serial in 2..=4 {
+        display
+            .present(&mut q, software(serial, &pixels, all()))
+            .unwrap();
+    }
+    let point = |x, y| cells(&[Rect { x, y, w: 1, h: 1 }]);
+    // Keep the older model input's debt disjoint from the cell boundary.
+    display
+        .present(&mut q, software(5, &pixels, point(0, 0)))
+        .unwrap();
+    pixels[16 * 64 + 32] = 0;
+    display
+        .present(&mut q, software(6, &pixels, point(32, 16)))
+        .unwrap();
+    let partial = read(&d, &mut q, &display.shown_base());
+    let latest = display.recorder().latest().unwrap();
+    assert!(latest.statistics.stages[1].pixels < 64 * 48);
+    assert!(latest.statistics.stages[2].pixels < 192 * 144);
+    let mut raw = cfg.clone();
+    raw.dedither = false;
+    display.settings(&mut q, raw.clone()).unwrap();
+    for profile in [DisplayProfile::Original, DisplayProfile::Ccfl] {
+        raw.profile = profile;
+        display.settings(&mut q, raw.clone()).unwrap();
+        let styled = display.recorder().latest().unwrap();
+        assert_eq!(styled.statistics.stages[0].tiles, 0);
+        assert_eq!(styled.statistics.passes, 1);
+    }
+    display.settings(&mut q, cfg.clone()).unwrap();
+    let whole = read(&d, &mut q, &display.shown_base());
+    assert!(partial == whole, "filtered damage differs from full redraw");
+    cfg.profile = DisplayProfile::Ccfl;
+    display.settings(&mut q, cfg).unwrap();
+    let styled = display.recorder().latest().unwrap();
+    assert_eq!(styled.statistics.stages[1].tiles, 0);
+    assert!(styled.statistics.stages[2].tiles > 0);
 }

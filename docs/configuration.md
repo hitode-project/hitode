@@ -26,15 +26,21 @@ There is no default address. The scheduled trigger runs at 01:00 UTC and skips d
 
 ## Launcher upscaling
 
+Expand **Picture effects** in Settings, Game settings or the pause menu to change upscaling, de-dithering and display style.
+
 The global filter offers Off, Anime4K, CuNNy, ArtCNN and k7_modernAnime; Off is the default.
 This user-selected image treatment is an approved exception to the default-on feature rule.
 Each game inherits the global choice unless it has an override, including an explicit Off choice.
 Global preferences use `adv-launcher.prefs`; overrides use `adv-launcher.upscaling` in webview local storage.
-The game overlay changes the override immediately. Filtering applies only when the physical viewport enlarges the game canvas.
-Video at 720p or above bypasses super-resolution. This includes canvas-sized video a guest DirectShow renderer presents through Direct3D 9 during `Receive`. Redraws on that device keep the same treatment until the stream ends.
+The game overlay changes the override immediately. Super-resolution applies only when the physical viewport enlarges the game canvas.
+Video at 720p or above bypasses super-resolution, de-dithering and display styles. This includes canvas-sized video a guest DirectShow renderer presents through Direct3D 9 during `Receive`. Redraws on that device keep the same treatment until the stream ends.
 The models are Anime4K Upscale Denoise L, CuNNy2 4x12 NVL, neutral ArtCNN C4F16 and k7_modernAnime FHD x2.
 Each runs once at 2x; linear resampling fits the result to the viewport.
 With upscaling off, native GPU presentation uses sharp-bilinear sampling: integer enlargement retains hard pixels, while fractional enlargement blends pixel boundaries.
+
+**De-dithering** defaults to Off. Adaptive blends checkerboard shading at the original canvas size before scaling.
+**Display style** defaults to Original. Trinitron CRT and Retro CCFL LCD soften their grids at low magnification. Warm paper changes the color balance without a grid.
+Both controls work independently of upscaling, including at native size and when shrinking the view. They affect only the game picture. Global choices live in `adv-launcher.prefs` and per-game overrides in `adv-launcher.game-settings`. The pause menu applies overrides immediately.
 
 ## Launcher subtitles
 

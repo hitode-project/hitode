@@ -48,9 +48,10 @@ fn main() {
         ),
         (
             "output",
-            software.clone() + &read("output"),
+            software.clone() + &read("output") + &read("dedither") + &read("profile"),
             bindings::OUTPUT
                 .into_iter()
+                .chain([bindings::OUTPUT_SAMPLER])
                 .chain(bindings::INGEST)
                 .collect(),
         ),

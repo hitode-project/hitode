@@ -20,14 +20,18 @@
   import AppMark from "../components/AppMark.svelte";
   import Icon from "../components/Icon.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
+  import SettingsDisclosure from "../components/SettingsDisclosure.svelte";
+  import { pictureSummary } from "../lib/upscaling.svelte";
+  import DisplaySelect from "../components/DisplaySelect.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
+  import { DEFAULT_SOURCE_ORDER, SOURCE_PREF } from "../lib/metadata";
   import SourceSettings from "../components/SourceSettings.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import JitRow from "../components/JitRow.svelte";
   import { jit } from "../lib/jit.svelte";
   import { reportContents } from "../lib/fake-settings";
   import { nav } from "../lib/nav.svelte";
-  import { prefs, appearance } from "../lib/prefs.svelte";
+  import { prefs, appearance, displayEffects } from "../lib/prefs.svelte";
   import { general, retryTracking, setPref as set } from "../lib/settings-form.svelte";
   import { playtimeTracking } from "../lib/play-sync.svelte";
   import { motionMs } from "../lib/reduced-motion";
@@ -35,6 +39,7 @@
 
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
+  const enabledSources = $derived(DEFAULT_SOURCE_ORDER.filter((source) => prefs[SOURCE_PREF[source]]).length);
   const touch = $derived(phone || device.touch);
   const updateAvailable = $derived(typeof updates.status === "object" && Boolean(updates.status.latest));
   const aboutMeta = $derived.by(() => {
@@ -85,10 +90,20 @@
         />
       </div>
     {/if}
-    <div class="row upscaling">
-      <span class="t">{t("超分辨率")}</span>
-      <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
-    </div>
+    <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(prefs.filter, prefs)}>
+      <div class="row upscaling">
+        <span class="t">{t("超分辨率")}</span>
+        <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
+      </div>
+      {#if device.gameView || preview}
+        {#each displayEffects as { key, label, options } (key)}
+          <div class="row upscaling">
+            <span class="t">{t(label)}</span>
+            <DisplaySelect label={t(label)} {options} value={prefs[key]} onpick={(v) => { if (v !== "inherit") set(key, v); }} />
+          </div>
+        {/each}
+      {/if}
+    </SettingsDisclosure>
     {#if device.gameView || preview}
       <div class="row">
         <span class="t">{t("快进键")}</span>
@@ -140,8 +155,10 @@
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
         {t("封面刮削")}<Icon name="chevron-right" />
       </button>
-      <SourceSettings {touch} />
-      <p class="credit">{t("资料来自 VNDB、NextMoe（鲲 Galgame 论坛）和 Bangumi")}</p>
+      <SettingsDisclosure label={t("资料源与账号")} value={t("自动获取 {0}/{1}", enabledSources, DEFAULT_SOURCE_ORDER.length)}>
+        <SourceSettings {touch} standalone />
+        <p class="credit">{t("资料来自 VNDB、NextMoe（鲲 Galgame 论坛）和 Bangumi")}</p>
+      </SettingsDisclosure>
       <div class="row">
         <span class="t">{t("遮挡成人内容封面")}</span>
         <SettingsSwitch {touch} label={t("遮挡成人内容封面")} checked={prefs.blurAdult} onchange={(v) => set("blurAdult", v)} />
@@ -284,11 +301,11 @@
   }
   :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
   :global([data-device="phone"]) .row.upscaling {
-    flex-wrap: wrap;
-    justify-content: flex-end;
-    row-gap: var(--label-gap);
-    padding-block: var(--label-gap);
-    box-sizing: border-box;
+    gap: 6px;
+  }
+  :global([data-device="phone"]) .row.upscaling .t {
+    flex-shrink: 0;
+    max-width: 40%;
   }
   :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
   :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }

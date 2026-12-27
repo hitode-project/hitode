@@ -7,7 +7,7 @@ use adv_display::{
 };
 use adv_gpu::{Device, Queue};
 use adv_sync::WakeEvent;
-pub use plan::Upscaler;
+pub use plan::{DisplayProfile, Upscaler};
 use std::{
     collections::VecDeque,
     sync::{
@@ -16,6 +16,12 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[derive(Clone, Copy, Default)]
+pub struct ViewSettings {
+    pub scaling: crate::Scaling,
+    pub dedither: bool,
+    pub profile: DisplayProfile,
+}
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     pub rectangle: [f32; 4],
@@ -156,10 +162,15 @@ impl Ui {
             m.poke();
         }
     }
-    pub fn set_scaling(&mut self, value: crate::Scaling) {
+    pub fn set_view_settings(&mut self, value: ViewSettings) {
         let mut m = self.shared.settings.lock().unwrap();
-        if m.settings.placement != value {
-            m.settings.placement = value;
+        if m.settings.placement != value.scaling
+            || m.settings.dedither != value.dedither
+            || m.settings.profile != value.profile
+        {
+            m.settings.placement = value.scaling;
+            m.settings.dedither = value.dedither;
+            m.settings.profile = value.profile;
             m.dirty = true;
             m.poke();
         }
@@ -362,6 +373,8 @@ pub(crate) fn channel_with_cache(
         placement: plan::Placement::Fit,
         scale: 1.,
         upscaler: Upscaler::Off,
+        dedither: false,
+        profile: DisplayProfile::Original,
         background: [0.; 3],
         damage_overlay: false,
     };
@@ -758,7 +771,7 @@ fn statistics(
     };
     for (i, stage) in r.plan.stages.iter().enumerate() {
         let index = match stage {
-            plan::Stage::Ingest { .. } => 0,
+            plan::Stage::Ingest { .. } | plan::Stage::Dedither { .. } => 0,
             plan::Stage::Video { .. } => 1,
             plan::Stage::Output { .. } => 2,
             plan::Stage::Upscale { .. } => 3,
@@ -849,6 +862,8 @@ mod tests {
                     placement: crate::Scaling::Fit,
                     scale: 1.,
                     upscaler: Upscaler::Off,
+                    dedither: false,
+                    profile: DisplayProfile::Original,
                     background: [0.; 3],
                     damage_overlay: false,
                 },
@@ -875,20 +890,28 @@ mod tests {
         let shared = shared();
         let mut ui = ui(shared);
         ui.set_upscaler(Upscaler::Cunny);
-        ui.set_scaling(crate::Scaling::Stretch);
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Stretch,
+            dedither: true,
+            profile: DisplayProfile::Trinitron,
+        });
         assert_eq!(
             ui.report_settings(),
             (adv_report::Upscaler::Cunny, adv_report::Scaling::Stretch)
         );
     }
 
-    // spec: HOST-VIEW-1
+    // spec: HOST-VIEW-1, HOST-VIEW-14
     #[test]
     fn settings_mailbox_reads_the_latest_complete_settings_and_retains_the_filter() {
         let shared = shared();
         let mut ui = ui(shared.clone());
         ui.set_upscaler(Upscaler::Artcnn);
-        ui.set_scaling(crate::Scaling::Integer);
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Integer,
+            dedither: true,
+            profile: DisplayProfile::Ccfl,
+        });
         for n in 1..=100 {
             ui.update((n * 8, n * 6), 1.);
         }
@@ -896,6 +919,8 @@ mod tests {
         assert_eq!(s.view, (800, 600));
         assert_eq!(s.placement, crate::Scaling::Integer);
         assert_eq!(s.upscaler, Upscaler::Artcnn);
+        assert!(s.dedither);
+        assert_eq!(s.profile, DisplayProfile::Ccfl);
         let (device, mut queue) = open(false, None).unwrap();
         let (mut startup, _) = channel(
             device,
@@ -909,6 +934,12 @@ mod tests {
         .unwrap();
         startup.presenter.shared = shared;
         queue = startup.queue;
+        startup.presenter.update(&mut queue).unwrap();
+        // Disabling the effects restores direct presentation at native size.
+        ui.set_view_settings(ViewSettings {
+            scaling: crate::Scaling::Integer,
+            ..Default::default()
+        });
         startup.presenter.update(&mut queue).unwrap();
         assert!(startup.presenter.display.presentable((640, 480)));
     }

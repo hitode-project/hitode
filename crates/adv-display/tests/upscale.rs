@@ -443,6 +443,8 @@ fn conservative_damage_matches_whole_frames_in_all_forms_and_buffer_ages() {
                     scale: 1.,
                     rotation: Rotation::None,
                     background: [0.; 3],
+                    dedither: false,
+                    profile: Default::default(),
                     damage_overlay: false,
                 };
                 // Independent presentation pools exercise actual planner repair

@@ -4,8 +4,10 @@
   import { onMount, untrack } from "svelte";
   import SubtitleHud from "../components/SubtitleHud.svelte";
   import UpscalingSelect from "../components/UpscalingSelect.svelte";
-  import { appearance, prefs, savePrefs, type FastForward } from "../lib/prefs.svelte";
-  import { filterOverride, gameFilter, setGameFilter } from "../lib/upscaling.svelte";
+  import SettingsDisclosure from "../components/SettingsDisclosure.svelte";
+  import DisplaySelect from "../components/DisplaySelect.svelte";
+  import { appearance, displayEffects, prefs, savePrefs, type DisplayEffects, type FastForward } from "../lib/prefs.svelte";
+  import { filterOverride, gameFilter, pictureSummary, setGameFilter } from "../lib/upscaling.svelte";
   import { playback } from "../lib/playback";
   import { clampVolume } from "../lib/game-audio";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
@@ -103,6 +105,14 @@
   let customZoom = $state<number>(untrack(() => playback(gameId).customZoom));
   let naturalAspect = $state<number | null>(null);
   let ff = $state<FastForward>(untrack(() => playback(gameId).toggle ? "toggle" : "hold"));
+  let effects = $state<Partial<DisplayEffects>>(untrack(() => loadGameSetup(gameId, game?.codepage ?? 932).overrides));
+  function pickEffect<K extends keyof DisplayEffects>(key: K, value: DisplayEffects[K] | "inherit") {
+    const setup = loadGameSetup(gameId, game?.codepage ?? 932);
+    if (value === "inherit") delete setup.overrides[key];
+    else setup.overrides[key] = value;
+    effects = setup.overrides;
+    saveGameSetup(gameId, setup);
+  }
   let filterError = $state("");
   $effect(() => {
     const filter = gameFilter(gameId);
@@ -136,7 +146,7 @@
   $effect(() => {
     if (!gameView) return;
     const value = {
-      ...playback(gameId),
+      ...playback(gameId, undefined, effects),
       scale,
       customAspect,
       customZoom,
@@ -1009,11 +1019,20 @@
               <div class="sep"></div>
             {/if}
             <div class="rows">
-              <div class="prow">
-                <span>{t("超分辨率")}</span>
-                <UpscalingSelect value={filterOverride(gameId) ?? "inherit"} inherit={prefs.filter}
-                  onpick={(value) => setGameFilter(gameId, value)} />
-              </div>
+              <SettingsDisclosure label={t("画面效果")} value={pictureSummary(gameFilter(gameId), effects)}>
+                <div class="prow">
+                  <span>{t("超分辨率")}</span>
+                  <UpscalingSelect value={filterOverride(gameId) ?? "inherit"} inherit={prefs.filter}
+                    onpick={(value) => setGameFilter(gameId, value)} />
+                </div>
+                {#each displayEffects as { key, label, options } (key)}
+                  <div class="prow">
+                    <span>{t(label)}</span>
+                    <DisplaySelect label={t(label)} {options} value={effects[key] ?? "inherit"} inherit={prefs[key]}
+                      onpick={(v) => pickEffect(key, v)} />
+                  </div>
+                {/each}
+              </SettingsDisclosure>
               {#if filterError}<p role="alert">{filterError}</p>{/if}
             </div>
             <div class="sep"></div>
@@ -2757,6 +2776,15 @@
   }
   .phone .drawer .rows { padding-inline: 16px; }
   .phone .drawer .prow { min-height: 46px; gap: 6px; flex-wrap: wrap; }
+  :global(.phone .rows .settings-disclosure) .prow {
+    min-height: 52px;
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  :global(.phone .rows .settings-disclosure) .prow > span {
+    max-width: 38%;
+    white-space: normal;
+  }
   .phone .drawer .seg { max-width: 100%; flex-wrap: wrap; }
   .phone .drawer .seg button { border-radius: 99px; }
   .phone .drawer .sep { display: none; }
