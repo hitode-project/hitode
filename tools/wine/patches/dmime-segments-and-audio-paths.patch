@@ -2,10 +2,14 @@ dmime: load short RIFF waves and create audio paths on DirectSound's terms
 
 Windows 11 loads, downloads and plays a wave whose RIFF size ends inside its
 data chunk, as long as the data chunk's header lies inside the RIFF chunk.
+It rejects a wave without a format or data.
 
 DirectSound creates a buffer with DSBCAPS_CTRLFX only if it holds at least
 DSBSIZE_FX_MIN, 150 ms. A shorter one fails with DSERR_BUFFERTOOSMALL, which
 left a performance without any audio path.
+
+The DirectSound device that DirectMusic creates by itself is a version 8 one,
+as on Windows 11. An older device refuses every effect buffer.
 
 --- a/dlls/dmusic/dmobject.c
 +++ b/dlls/dmusic/dmobject.c
@@ -31,6 +35,17 @@ left a performance without any audio path.
      }
  
      if (chunk->id != FOURCC_LIST && chunk->id != FOURCC_RIFF)
+--- a/dlls/dmusic/wave.c
++++ b/dlls/dmusic/wave.c
+@@ -173,7 +173,7 @@
+     }
+ 
+     if (This->format && This->data) return S_OK;
+-    return hr;
++    return FAILED(hr) ? hr : DMUS_E_UNSUPPORTED_STREAM;
+ }
+ 
+ static inline struct wave *impl_from_IDirectMusicObject(IDirectMusicObject *iface)
 --- a/dlls/dmime/performance.c
 +++ b/dlls/dmime/performance.c
 @@ -26,6 +26,9 @@
@@ -43,6 +58,15 @@ left a performance without any audio path.
  enum dmus_internal_message_type
  {
      DMUS_PMSGT_INTERNAL_FIRST = 0x10,
+@@ -463,7 +466,7 @@
+     IDirectSound *dsound;
+     HRESULT hr;
+ 
+-    if (FAILED(hr = DirectSoundCreate(NULL, &dsound, NULL))) return hr;
++    if (FAILED(hr = DirectSoundCreate8(NULL, (IDirectSound8 **)&dsound, NULL))) return hr;
+ 
+     if (!hwnd) hwnd = GetForegroundWindow();
+     hr = IDirectSound_SetCooperativeLevel(dsound, hwnd, DSSCL_PRIORITY);
 @@ -1718,6 +1721,7 @@
      if (FAILED(hr))
          return hr;

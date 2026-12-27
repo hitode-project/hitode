@@ -19,16 +19,37 @@ mod wine {
     ));
 }
 
-// spec: WINE-AUD-13
-#[test]
-fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
-    let root = std::env::temp_dir().join(format!("adv-wine-dmusic-{}", std::process::id()));
+struct Played {
+    stop: Stop,
+    text: String,
+    nonzero: usize,
+    peak: f32,
+    stats: adv_dx::dmsynth::Stats,
+}
+
+/// Runs a probe while an audio device consumes its output at real speed. `None`
+/// in the parent process and without a Wine dist: the in-process Wine server
+/// is global, so each test runs in its own process.
+fn play(test: &str, probe: &str) -> Option<Played> {
+    if std::env::var_os("ADV_DMUSIC_PROBE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("ADV_DMUSIC_PROBE_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return None;
+    }
+    let wine::Wine { dist, probes } = wine::wine()?;
+    let root = std::env::temp_dir().join(format!("adv-wine-{probe}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
-    std::fs::copy(probes.join("dmusic.exe"), game.join("dmusic.exe")).unwrap();
+    std::fs::copy(probes.join(probe), game.join(probe)).unwrap();
     let stdout = File::create(root.join("stdout")).unwrap();
     let config = Config {
         dist: &dist,
@@ -36,7 +57,7 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
         drive: None,
         locale: 0x409,
         fonts: "",
-        exe: Some(&game.join("dmusic.exe")),
+        exe: Some(&game.join(probe)),
         width: 64,
         height: 32,
         jit: true,
@@ -81,7 +102,33 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
     drop(session);
     drop(stdout);
     let text = std::fs::read_to_string(root.join("stdout")).unwrap();
-    eprintln!("{text}\npeak={peak:.4}");
+    eprintln!("{text}\npeak={peak:.4} nonzero={nonzero}");
+    std::fs::remove_dir_all(root).unwrap();
+    Some(Played {
+        stop,
+        text,
+        nonzero,
+        peak,
+        stats,
+    })
+}
+
+// spec: WINE-AUD-13
+#[test]
+fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
+    let Some(Played {
+        stop,
+        text,
+        nonzero,
+        peak,
+        stats,
+    }) = play(
+        "dmusic_default_gm_collection_and_native_synth_produce_pcm",
+        "dmusic.exe",
+    )
+    else {
+        return;
+    };
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert!(text.contains("dmusic ok"), "{text}");
     assert!(stats.downloads >= 1, "{stats:?}");
@@ -97,5 +144,27 @@ fn dmusic_default_gm_collection_and_native_synth_produce_pcm() {
         peak > 0.05,
         "DirectMusic default port output unexpectedly quiet: peak={peak:.4}"
     );
-    std::fs::remove_dir_all(root).unwrap();
+}
+
+// spec: WINE-AUD-13
+#[test]
+fn dmusic_loads_misstated_waves_and_creates_audio_paths() {
+    let Some(Played {
+        stop,
+        text,
+        nonzero,
+        peak,
+        ..
+    }) = play(
+        "dmusic_loads_misstated_waves_and_creates_audio_paths",
+        "dmusic_segment.exe",
+    )
+    else {
+        return;
+    };
+    assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
+    assert_eq!(text.matches("=ok").count(), 19, "{text}");
+    // Eight segments sound for 200 ms each, at the level of their samples.
+    assert!(nonzero > 100_000, "segments fell silent: {nonzero}");
+    assert!((0.08..0.1).contains(&peak), "peak={peak:.4}");
 }

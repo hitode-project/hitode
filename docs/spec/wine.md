@@ -791,7 +791,7 @@ Native forwarding MUST bind imports through the entering image, and callbacks MU
 **Rule**: DirectMusic software synthesis MUST run through `adv-device::midi::Synth` and the session mixer on host time. Prefixes MUST install a default General MIDI collection when absent without replacing an existing file. Structured MIDI messages, SysEx messages and volume properties MUST control synthesized PCM output.
 **Verification**: Test
 **Basis**: Wine 11.0 `dmsynth.dll`, `dmusic.dll` and `dmloader.dll`.
-The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and audio paths create effect buffers of at least 150 ms.
+The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and one without a format or data fails to load. DirectMusic creates a DirectSound 8 device when the game passes none, and audio paths create effect buffers of at least 150 ms. Windows 11 gives the same results.
 
 ## Native XAudio2
 
