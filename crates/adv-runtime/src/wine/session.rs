@@ -718,6 +718,9 @@ fn run(
         {
             let _ = machine.visit_context(None, adv_nt::server::run);
         }
+        if let Err(error) = deliver_signals(machine) {
+            return Stop::Failed(error);
+        }
         let step = Instant::now();
         let result = machine.run_slice(Duration::from_millis(10));
         if let Some(metrics) = metrics.as_deref_mut() {
@@ -751,6 +754,12 @@ fn run(
             Ok(_) => {}
             Err(error) => return Stop::Failed(error),
         }
+        // A call of the last slice can have suspended or ended a thread.
+        match deliver_signals(machine) {
+            Ok(changed) if changed || any_ready(machine) => continue,
+            Ok(_) => {}
+            Err(error) => return Stop::Failed(error),
+        }
         let deadline = with_notices(machine, deadline);
         if presented(machine) {
             return Stop::Paused;
@@ -776,6 +785,22 @@ fn run(
         }
         let _ = machine.visit_context(None, adv_nt::server::run);
     }
+}
+
+/// Delivers the server's thread signals and wakes to a machine that runs
+/// without its family. True when a thread changed.
+fn deliver_signals(machine: &mut Machine<Cpu>) -> Result<bool, String> {
+    let shared = machine.ext.get::<Shared>().clone();
+    let pid = shared.id.get();
+    let own: Vec<_> = {
+        let signals = &mut shared.driver.borrow_mut().signals;
+        signals.extract_if(.., |signal| signal.0 == pid).collect()
+    };
+    let signaled = !own.is_empty();
+    for (_, tid, sig) in own {
+        process::signals::deliver(machine, tid, sig)?;
+    }
+    Ok(process::signals::wake(machine)? || signaled)
 }
 
 /// When DirectSound next has position notifications to deliver.

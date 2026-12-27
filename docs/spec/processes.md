@@ -103,7 +103,7 @@ Kernelbase creates every thread suspended, so its first turn follows `NtResumeTh
 The head start counts only the creator's own execution, so a deadline that ends its turn early does not shorten it.
 Translating the creator's code can take all of it.
 The creator therefore also completes the instructions Windows would leave it, within ten such parts.
-Other wakes keep their handoff (PROC-MACH-5).
+Lock handoffs and urgent wakes still go first (PROC-MACH-5).
 
 ### PROC-MACH-6 Audio callbacks
 

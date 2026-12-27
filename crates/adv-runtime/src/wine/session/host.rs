@@ -184,7 +184,7 @@ impl Host {
             graphics_driver: super::super::GRAPHICS_DRIVER,
             fonts: "",
         };
-        process::start_connected(
+        let started = process::start_connected(
             &mut boot,
             ntdll,
             apisets,
@@ -196,14 +196,18 @@ impl Host {
         .map_err(|e| format!("wineboot: {e}"))?;
         boot.ext.insert(shared.clone());
         adv_nt::identity::note_ntdll(&mut boot, &config.dist.join(NTDLL), ntdll);
-        match run(
+        // The server's signals and memory access name the process they mean.
+        shared.id.set(started.thread.unix_pid);
+        let stop = run(
             &mut boot,
             wake,
             Instant::now() + BOOT,
             |_| Ok(false),
             None,
             None,
-        ) {
+        );
+        shared.id.set(0);
+        match stop {
             Stop::Exited(0) => {}
             stop => return Err(format!("wineboot: {stop:?}")),
         }
