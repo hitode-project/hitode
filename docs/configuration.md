@@ -91,7 +91,12 @@ persistent access choose the all-users installer and its default Program
 Files location. A standard account may need an administrator to approve the
 request. Declining it leaves directory observation and known backups usable.
 An attributed write and a file changed by an unknown writer are labeled
-separately. Review new locations before including them in backups.
+separately. With a complete trace, Hitode automatically includes recognized
+save slots written by the main game. A paired device can suggest a folder,
+but Hitode checks every file against this game's local writes before adopting
+that folder. Mixed folders, ambiguous writes and new registry keys can still
+need review. Removing an automatically tracked location keeps it ignored
+until you clear the rule.
 
 External detection periodically checks for the registered main executable
 in its library folder. It can follow one game at a time, including launches

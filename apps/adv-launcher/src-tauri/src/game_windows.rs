@@ -252,7 +252,7 @@ fn finish(
         save_sets::revert_temporary_set_after_run(app, id, &set_id);
         None
     } else if let Err(error) = backup_progress(
-        crate::saves::observe_windows(app, id, began, evidence),
+        crate::saves::observe_windows(app, id, began, evidence, session.main_program),
         || save_sets::backup_after_run(app, id),
     ) {
         let _ = app.emit("backup_failed", error);

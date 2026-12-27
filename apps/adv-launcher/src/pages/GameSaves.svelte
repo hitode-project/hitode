@@ -977,7 +977,7 @@
                 {:else if profile.discovery === "limited"}
                   <p class="meta">{t("上次仅观察到文件变化，新增位置需确认。")}</p>
                 {:else if profile.discovery === "process"}
-                  <p class="meta">{t("已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。")}</p>
+                  <p class="meta">{t("已使用 ETW 追踪游戏进程。已识别的存档会自动备份，未确认的位置不会写入。")}</p>
                 {/if}
                 {#if device.windowsNative && profile.discovery !== "process"}
                   <WindowsObserver disabled={busy || syncing} />

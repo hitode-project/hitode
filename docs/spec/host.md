@@ -868,9 +868,11 @@ Try existing permissions and observers first. After access denial, request Windo
 
 ### HOST-SAVE-15 Native write journal
 
-**Rule**: Windows MUST arm available observers before native launch, report late attachment and retain only bounded save candidates. New destinations outside the game and registry trees MUST require local approval, even with process attribution. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
+**Rule**: Windows MUST arm available observers before native launch, report late attachment and retain only bounded save candidates. Windows MAY automatically track narrow save targets confirmed by complete local game-process writes. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
 **Applies to**: Launcher, Windows
 **Verification**: Test
+
+A remote layout can suggest grouping a directory only if all its files were independently observed. Mixed directories MUST NOT grant access to unobserved siblings. Respect ignored paths, disabled locations, other games' ownership and manual permissions. Unattributed notifications and partial traces MUST NOT grant new external access. Registry keys require local approval.
 
 A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 

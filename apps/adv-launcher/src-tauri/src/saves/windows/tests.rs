@@ -5,16 +5,16 @@ use crate::saves::{IgnoredRule, windows_observation};
 use std::collections::BTreeMap;
 use winreg::{RegKey, enums::*};
 
-struct Fixture(PathBuf);
+pub(super) struct Fixture(pub(super) PathBuf);
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(save_sets::new_random_id("native-saves"));
         fs::create_dir(&path).unwrap();
         Self(path.canonicalize().unwrap())
     }
 
-    fn roots(&self) -> HostRoots<'_> {
+    pub(super) fn roots(&self) -> HostRoots<'_> {
         HostRoots {
             data_dir: &self.0,
             game_folder: &self.0,

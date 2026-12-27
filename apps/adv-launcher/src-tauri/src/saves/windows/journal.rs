@@ -1,5 +1,6 @@
 //! A game session owns its watches. Directory events have no writer identity,
 //! so even a convincing save name outside the game stays a local suggestion.
+mod adoption;
 pub(crate) mod check;
 mod directories;
 mod etw;

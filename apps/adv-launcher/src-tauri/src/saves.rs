@@ -1905,15 +1905,15 @@ pub struct SaveProfileView {
     pub updated_at: u64,
 }
 
-/// Native programs do not publish a Wine journal. Only a known, game-local
-/// save directory written during this session can be adopted automatically.
-/// Existing rules, other candidates and shared user folders need a choice.
+/// Merge local observations before making the exit backup. Only the main
+/// game may establish new permissions from the native process journal.
 #[cfg(windows)]
 pub(crate) fn observe_windows(
     app: &AppHandle,
     game_id: &str,
     started_at: u64,
     evidence: windows::journal::Evidence,
+    main_program: bool,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = crate::save_sets::lookup_game(app, game_id)?;
@@ -1929,7 +1929,16 @@ pub(crate) fn observe_windows(
     let shared = games
         .iter()
         .any(|g| g.id != game_id && g.folder == game.folder);
-    let obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
+    let mut obs = windows_observation(
+        &roots,
+        &profile,
+        &mut local,
+        started_at,
+        shared || !main_program,
+    );
+    if main_program && !shared {
+        evidence.adopt(&roots, game_id, &games, &profile, &mut local, &mut obs);
+    }
     evidence.merge(&roots, &profile, &mut local);
     local.write(&data_dir, game_id)?;
     if obs.entries.is_empty() && obs.candidates.is_empty() {
@@ -2244,7 +2253,11 @@ async fn add_manual_location_impl(
         crate::save_sets::validate_save_location(anchor, &clean, kind, &roots)?;
         #[cfg(windows)]
         {
-            windows::check_ownership(&roots, &game_id, &games, anchor, &clean)?;
+            windows::Ownership::others(&data_dir, &game_id, &games)?.check(
+                roots.game_folder,
+                anchor,
+                &clean,
+            )?;
             let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
             local.set_file(anchor, &clean, Some(kind));
             local.write(&data_dir, &game_id)?;
@@ -2345,6 +2358,16 @@ pub async fn save_profile_remove_location(
             local.write(&data_dir, &game_id)?;
         }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
+            #[cfg(windows)]
+            if profile.locations.iter().any(|loc| {
+                loc.anchor == anchor && loc.source == TrackSource::Auto && ci_eq(&loc.path, &clean)
+            }) && !is_ignored(profile, anchor, &clean)
+            {
+                profile.ignored.push(IgnoredRule {
+                    anchor,
+                    path: clean.clone(),
+                });
+            }
             profile
                 .locations
                 .retain(|loc| !(loc.anchor == anchor && ci_eq(&loc.path, &clean)));

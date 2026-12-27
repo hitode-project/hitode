@@ -440,35 +440,46 @@ pub(crate) fn authorize_removals(
     Ok(())
 }
 
-/// Vendor folders are often shared by multiple games. A manual rule may
-/// narrow the selection to the game's own subfolder or files.
-pub(crate) fn check_ownership(
-    roots: &save_sets::HostRoots<'_>,
-    game: &str,
-    games: &[crate::library::LibraryGame],
-    anchor: Anchor,
-    relative: &str,
-) -> Reply<()> {
-    let key = |path: PathBuf| {
-        fs::canonicalize(&path)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/")
-            .to_lowercase()
-    };
-    let target = key(resolve(anchor, relative, roots.game_folder).ok_or("Unsafe save location")?);
-    for peer in games.iter().filter(|peer| peer.id != game) {
-        let local = Permissions::read(roots.data_dir, &peer.id)?;
-        for file in local.files {
-            if let Some(path) = resolve(file.anchor, &file.path, &peer.folder) {
-                let other = key(path);
-                if ci_is_under(&target, &other) || ci_is_under(&other, &target) {
-                    return Err("Another game already uses this Windows save location".into());
+/// Resolve the other games' permissions only once per observation, even
+/// when many individual slots are saved at exit.
+pub(crate) struct Ownership(Vec<String>);
+
+fn physical_key(path: PathBuf) -> String {
+    fs::canonicalize(&path)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_lowercase()
+}
+
+impl Ownership {
+    pub(crate) fn others(
+        data: &Path,
+        game: &str,
+        games: &[crate::library::LibraryGame],
+    ) -> Reply<Self> {
+        let mut occupied = Vec::new();
+        for peer in games.iter().filter(|peer| peer.id != game) {
+            for file in Permissions::read(data, &peer.id)?.files {
+                if let Some(path) = resolve(file.anchor, &file.path, &peer.folder) {
+                    occupied.push(physical_key(path));
                 }
             }
         }
+        Ok(Self(occupied))
     }
-    Ok(())
+
+    pub(crate) fn check(&self, folder: &Path, anchor: Anchor, path: &str) -> Reply<()> {
+        let target = physical_key(resolve(anchor, path, folder).ok_or("Unsafe save location")?);
+        if self
+            .0
+            .iter()
+            .any(|other| ci_is_under(&target, other) || ci_is_under(other, &target))
+        {
+            return Err("Another game already uses this Windows save location".into());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

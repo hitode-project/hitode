@@ -23,7 +23,7 @@ export const messages: Record<string, [string, string]> = {
   "只检测到注册表写入，未检测到文件写入。": ["Only the registry write was detected. The file write was missed.", "レジストリへの書き込みのみ検出されました。ファイルへの書き込みは未検出です。"],
   "自检记录不完整，请重试。": ["The check was incomplete. Try again.", "記録が不完全です。再試行してください。"],
   "仍可检测文件变化。": ["File change detection is still available.", "ファイルの変更は引き続き検出できます。"],
-  "已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。": ["ETW tracked the game process. Review new locations before including them in backups.", "ETW でゲームプロセスを追跡しました。新しい場所は確認後にバックアップに含まれます。"],
+  "已使用 ETW 追踪游戏进程。已识别的存档会自动备份，未确认的位置不会写入。": ["ETW tracked this game. Recognized saves are backed up automatically. Unconfirmed locations are left untouched.", "ETW でゲームを追跡しました。識別済みのセーブは自動でバックアップし、未確認の場所には書き込みません。"],
   "跨设备游玩": ["Play across devices", "ほかの端末でプレイ"],
   "发送到已配对设备": ["Send to a paired device", "ペアリング済みの端末に送る"],
   "请在电脑上更新 Hitode 并开启游戏共享。": ["Update Hitode on the PC and share a game first.", "PC で Hitode を更新し、ゲームを共有してください。"],
