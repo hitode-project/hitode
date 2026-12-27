@@ -1,0 +1,5 @@
+{
+  "spec": ["NT-SYS-2"],
+  "exe": "ldt_entries.exe",
+  "seconds": 10
+}

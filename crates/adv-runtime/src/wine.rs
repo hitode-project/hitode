@@ -149,6 +149,10 @@ pub fn install<B: Backend>(
             },
         },
     )?;
+    machine
+        .ext
+        .get_mut::<adv_dx::ddraw::front::State>()
+        .set_window_rect_provider(adv_drv::user::set_window_rect);
     #[cfg(feature = "gpu")]
     {
         adv_dx::ddraw::d3d::install(machine)?;

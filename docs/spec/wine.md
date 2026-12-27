@@ -281,6 +281,8 @@ region is still pending. Invalidation alone does not wait for painting.
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
 **Verification**: Test
 
+A suspended thread MUST NOT acquire objects through a pending in-process wait. On resume the wait MUST check the objects again with its original deadline.
+
 ### WINE-THR-4 Termination
 
 **Rule**: Terminating another thread, or a process's other threads before it exits, MUST end their contexts where they stand, with no detach work. Waiters MUST see each thread signaled with the given exit code. Termination MUST remove pending suspension and saved signal state before host polling.
@@ -348,7 +350,7 @@ region is still pending. Invalidation alone does not wait for painting.
 **Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. Bound base flushes MUST present without copying, and binding a drawn replacement MUST present the whole base. When redraw is enabled, replacing a bound surface MUST invalidate the window and its children.
 **Verification**: Test
 
-Other windows follow WINE-GFX-10.
+A replacement surface for a non-layered window other than the desktop MUST start black. This keeps unpainted regions black during partial redraws. Other windows follow WINE-GFX-10.
 
 ### WINE-GFX-5 In-process desktop
 
@@ -381,18 +383,22 @@ when its guest device window is hidden.
 **Rule**: The driver MUST report one 2560x1440 monitor, so win32u never clamps a framed 1920x1080 game window. The mode list MUST include it. Its work area MUST leave out a 40-pixel taskbar at the bottom.
 **Verification**: Test
 
+`EnumDisplayMonitors` MUST report the full monitor through the first screen DC returned by `GetDC(NULL)` after desktop creation.
+
 ### WINE-GFX-10 Window planes
 
 **Rule**: The largest shown top-level window MUST be the base, whose frames come from its front while one presents it, else from its surface. Other shown windows in front of it MUST show over it in z-order, each its own layer at a whole scale near native windows'. A plane that appears, moves, changes or goes away MUST show the base beneath again without a guest draw.
 **Verification**: Test
 
-Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins a tie. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Moving, resizing or promoting a GPU plane uses its last submitted pixels, even while the next frame is being drawn. A child front uses the drawing area's screen coordinates and inherited visibility. Input targets the child within its top-level window's z-order. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
+Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins ties between different content rectangles. Among coincident non-layered windows, the frontmost MUST be the base even when the previous base disappears. A windowed DirectDraw primary already presenting the base keeps it and carries the covering windows as planes across repaints. Coincident content rectangles MUST stay aligned even when the window borders extend beyond them. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Moving, resizing or promoting a GPU plane uses its last submitted pixels, even while the next frame is being drawn. A child front uses the drawing area's screen coordinates and inherited visibility. Input targets the child within its top-level window's z-order. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
 
 ### WINE-GFX-11 DirectDraw and GDI content handoff
 
 **Rule**: A fresh base-window GDI flush overlapping window content MUST replace a shared DirectDraw frame. Geometry-only recomposition, empty dirt, noncontent dirt and other windows MUST NOT transfer that ownership. A subsequent DirectDraw frame MUST reclaim shared content without changing Direct3D 9 ownership rules.
 **Verification**: Test
 **Basis**: DirectDraw and GDI interoperability on the display surface.
+
+In exclusive fullscreen mode, a successful DirectDraw `SetDisplayMode` MUST place the device window at the monitor origin with the requested dimensions. This applies even without a primary surface. With `DDSCL_NOWINDOWCHANGES`, the window MUST keep its position and size. If a mode change publishes a pending software frame, its completion MUST be reported before window placement.
 
 Exclusive-mode DirectDraw frames retain non-shared base ownership and display mode geometry across window surface flushes until the device leaves exclusive mode.
 
@@ -464,6 +470,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 **Rule**: A shown top-level window MUST be read before its first flush. A dialog the host projects, such as a message box, MUST NOT present frames. Its icon MUST NOT show as an unavailable control.
 **Verification**: Test
+
+While a child process shows an activatable native dialog, it MUST receive input even when another process continues to present frames. When the last such dialog closes or hides, input MUST return to the last presenter without waiting for a new frame or process exit.
 
 ### WINE-UI-10 Native dialog controls
 

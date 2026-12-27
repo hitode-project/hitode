@@ -1067,6 +1067,38 @@ fn common_locked_forms_use_memory_for_shared_pages_and_native_private_pages() {
     }
 }
 
+// spec: A64-TR-4, A64-REG-6, A64-FLAG-4, A64-MEM-5
+#[test]
+fn enter_checks_the_new_stack_before_saving_the_frame_pointer() {
+    let p = fixture(|a| a.enter(0x1003, 0).unwrap());
+    let frame = STACK_TOP - 4;
+    let locals = frame - 0x1003;
+    for config in configs() {
+        check(&p, config, 100, config.2 != Checks::Slow);
+        for interpreted in [false, true] {
+            let mut cpu = executor(&p, config, interpreted);
+            cpu.protect(STACK_TOP - 0x2000, 4096, 1).unwrap();
+            assert_eq!(
+                cpu.run(p.stop, 100).unwrap(),
+                RunOutcome::WriteFault {
+                    pc: CODE,
+                    address: locals
+                }
+            );
+            assert_eq!(cpu.state.regs, p.state.regs);
+            assert_eq!(cpu.memory().read(frame, 4).unwrap(), [0; 4]);
+            cpu.protect(STACK_TOP - 0x2000, 4096, 3).unwrap();
+            assert_eq!(cpu.run(p.stop, 100).unwrap(), RunOutcome::ReachedStop);
+            assert_eq!(&cpu.state.regs[4..6], &[locals, frame]);
+            assert_eq!(cpu.state.eflags, p.state.eflags);
+            assert_eq!(
+                cpu.memory().read(frame, 4).unwrap(),
+                p.state.regs[5].to_le_bytes()
+            );
+        }
+    }
+}
+
 // spec: A64-TR-4, A64-VER-1, A64-VER-2
 #[test]
 fn common_partial_stacks_and_segment_reads_match_on_both_host_sizes() {

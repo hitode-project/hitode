@@ -177,6 +177,40 @@ pub struct ControlMetrics {
     pub run_time: Duration,
 }
 
+/// A projected dialog temporarily takes input from the last process to
+/// present a window. Its owner need not draw a frame or exit (WINE-UI-7).
+#[derive(Clone, Copy)]
+struct Foreground {
+    presenter: i32,
+    dialog: Option<i32>,
+}
+
+impl Foreground {
+    fn id(self) -> i32 {
+        self.dialog.unwrap_or(self.presenter)
+    }
+
+    fn after_slice(mut self, id: i32, presented: bool, dialog: bool) -> Self {
+        if presented {
+            self.presenter = id;
+        }
+        if self.dialog.is_none() || self.dialog == Some(id) {
+            self.dialog = dialog.then_some(id);
+        }
+        self
+    }
+
+    fn after_exit(mut self, id: i32, next: i32) -> Self {
+        if self.presenter == id {
+            self.presenter = next;
+        }
+        if self.dialog == Some(id) {
+            self.dialog = None;
+        }
+        self
+    }
+}
+
 pub struct Session {
     pub machine: Machine<Cpu>,
     /// The original guest PID, independent of which window is in front.
@@ -201,7 +235,7 @@ pub struct Session {
     system: locale::SystemState,
     finished: Option<u32>,
     idle: BTreeMap<i32, Option<u64>>,
-    foreground: i32,
+    foreground: Foreground,
     schedule_cursor: i32,
     next_process: Option<i32>,
     delivered: u64,
@@ -1065,7 +1099,10 @@ impl Session {
             metrics: ControlMetrics::default(),
             fonts,
             system,
-            foreground: shared.id.get(),
+            foreground: Foreground {
+                presenter: shared.id.get(),
+                dialog: None,
+            },
             schedule_cursor: shared.id.get(),
             next_process: None,
             delivered: 0,
@@ -1131,16 +1168,10 @@ impl Session {
             self.failed_process = Some(self.machine.sys.pid);
         }
         let current = self.shared.id.get();
-        if current != self.foreground
-            && self
-                .shared
-                .driver
-                .borrow()
-                .parked
-                .contains_key(&self.foreground)
-        {
+        let foreground = self.foreground.id();
+        if current != foreground && self.shared.driver.borrow().parked.contains_key(&foreground) {
             self.next_process = Some(current);
-            if let Err(error) = self.select(self.foreground) {
+            if let Err(error) = self.select(foreground) {
                 return Stop::Failed(error);
             }
         }
@@ -1152,7 +1183,7 @@ impl Session {
             return Stop::Exited(code);
         }
         let frame = self.presented_frames();
-        let foreground = self.foreground;
+        let foreground = self.foreground.id();
         let mut check_children = true;
         let mut check_delivery = true;
         loop {
@@ -1200,13 +1231,15 @@ impl Session {
             };
             let id = self.shared.id.get();
             self.schedule_cursor = id;
-            // A single-process game is already foreground: skip the window view.
-            if self.presented_frames() != before
-                && self.foreground != id
-                && project::view(&self.machine.ext).top != 0
-                && let Err(error) = self.set_foreground(id)
-            {
-                return Stop::Failed(error);
+            if !self.shared.driver.borrow().parked.is_empty() {
+                let presented = self.presented_frames() != before
+                    && adv_drv::user::input::presented_window(&self.machine.ext).is_some();
+                let dialog = project::has_activatable_dialog(&self.machine.ext);
+                if let Err(error) =
+                    self.set_foreground(self.foreground.after_slice(id, presented, dialog))
+                {
+                    return Stop::Failed(error);
+                }
             }
             match result {
                 SliceResult::Complete(RunResult::Exited(code)) => {
@@ -1222,7 +1255,8 @@ impl Session {
                         log::warn!("hot-patch slack: {error}");
                     }
                     self.audio.remove_owner(self.machine.sys.pid);
-                    let shown = self.foreground == id && project::view(&self.machine.ext).top != 0;
+                    let shown =
+                        self.foreground.id() == id && project::view(&self.machine.ext).top != 0;
                     let visible = self
                         .shared
                         .driver
@@ -1251,8 +1285,8 @@ impl Session {
                         if let Err(error) = self.select(next) {
                             return Stop::Failed(error);
                         }
-                        if self.foreground == id
-                            && let Err(error) = self.set_foreground(next)
+                        if let Err(error) =
+                            self.set_foreground(self.foreground.after_exit(id, next))
                         {
                             return Stop::Failed(error);
                         }
@@ -1300,7 +1334,9 @@ impl Session {
             }
             // Let the live reader reattach before another process can take
             // the foreground again in this run.
-            if self.foreground != foreground && super::text_records::lines_only(&self.machine.ext) {
+            if self.foreground.id() != foreground
+                && super::text_records::lines_only(&self.machine.ext)
+            {
                 return Stop::Paused;
             }
             if matches!(result, SliceResult::Complete(RunResult::HostRequest))
@@ -1449,12 +1485,14 @@ impl Session {
         Ok(true)
     }
 
-    fn set_foreground(&mut self, id: i32) -> Result<(), String> {
-        if self.foreground == id {
+    fn set_foreground(&mut self, next: Foreground) -> Result<(), String> {
+        let id = next.id();
+        if self.foreground.id() == id {
+            self.foreground = next;
             return Ok(());
         }
         let current = self.shared.id.get();
-        self.select(self.foreground)?;
+        self.select(self.foreground.id())?;
         let mut target = self
             .shared
             .driver
@@ -1474,11 +1512,15 @@ impl Session {
             super::text_records::start_lines(&mut target.ext);
         }
         self.shared.driver.borrow_mut().parked.insert(id, target);
-        self.foreground = id;
+        self.foreground = next;
         self.select(current)
     }
 
     fn select(&mut self, id: i32) -> Result<(), String> {
+        // A closing dialog gives up the foreground in its own execution slice.
+        if id == self.shared.id.get() {
+            return Ok(());
+        }
         let mut next = self
             .shared
             .driver
@@ -2445,8 +2487,26 @@ fn next_ready_pid(
 
 #[cfg(test)]
 mod scheduler_tests {
-    use super::next_ready_pid;
+    use super::{Foreground, next_ready_pid};
     use std::collections::{BTreeMap, BTreeSet};
+
+    // spec: WINE-UI-7 WINE-SES-12
+    #[test]
+    fn child_dialog_keeps_input_until_hidden_or_exited() {
+        let parent = Foreground {
+            presenter: 10,
+            dialog: None,
+        };
+        let child = parent.after_slice(20, false, true);
+        assert_eq!(child.id(), 20);
+        assert_eq!(child.after_slice(10, true, false).id(), 20);
+        assert_eq!(child.after_slice(20, false, false).id(), 10);
+        assert_eq!(child.after_exit(20, 30).id(), 10);
+        assert_eq!(
+            child.after_exit(10, 20).after_slice(20, false, false).id(),
+            20
+        );
+    }
 
     #[test]
     fn three_ready_processes_schedule_round_robin_without_starvation() {

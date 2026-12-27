@@ -93,6 +93,7 @@ impl Region {
 #[derive(Default)]
 pub struct Memory {
     regions: BTreeMap<u32, Region>,
+    ldt_copy: Option<u32>,
     /// Readable pages also execute: the main image does not opt in to DEP.
     pub execute_readable: bool,
 }
@@ -164,6 +165,16 @@ pub fn allocate_committed(
 ) -> Option<u32> {
     let size = align_up(size, PAGE);
     let base = find_free(vm, size, false)?;
+    commit_at(cpu, vm, memory, base, size)
+}
+
+fn commit_at(
+    cpu: &mut dyn Guest,
+    vm: &mut Vm,
+    memory: &mut Memory,
+    base: u32,
+    size: u32,
+) -> Option<u32> {
     if !vm.reserve_at(base, size) {
         return None;
     }
@@ -559,6 +570,14 @@ fn allocate_in(
         return Ok(());
     }
 
+    // Wine uses address 1 to request the DOS area. The low megabyte holds
+    // process allocations here, so use Wine's relocated DOS mapping.
+    const DOS_SIZE: u32 = 0x11_0000;
+    let (address, size) = if address == 1 && pages(address, size)?.1 == DOS_SIZE {
+        (0, DOS_SIZE)
+    } else {
+        (address, size)
+    };
     let reserve = kind & MEM_RESERVE != 0 || address == 0;
     let (start, length) = if kind & MEM_REPLACE_PLACEHOLDER != 0 {
         let (start, length) = pages(address, size)?;
@@ -1481,10 +1500,45 @@ pub fn create_paging_file(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
     Outcome::Return(status::SUCCESS)
 }
 
-/// Wine returns STATUS_NOT_IMPLEMENTED without an LDT; the CPU interface
-/// has no operation for installing LDT descriptors.
-pub fn set_ldt_entries(_env: &mut Env<'_>, _args: &[u32]) -> Outcome {
-    Outcome::Return(status::NOT_IMPLEMENTED)
+/// Wine's i386 krnl386 reads the selector bases and packed ldt_bits through
+/// PEB.SpareUlongs[0] even when a Win32 caller only imports a Win16 thunk.
+pub fn set_ldt_entries(env: &mut Env<'_>, args: &[u32]) -> Outcome {
+    const SPARE_ULONGS: u32 = 0x220;
+    const BASES_SIZE: u32 = 8192 * 4;
+    const INVALID_LDT_DESCRIPTOR: Status = 0xc000_011a;
+    if (args[0] | args[3]) >> 16 != 0 {
+        return Outcome::Return(INVALID_LDT_DESCRIPTOR);
+    }
+    finish((|| {
+        for &[sel, low, high] in args.as_chunks::<3>().0 {
+            if sel == 0 {
+                continue;
+            }
+            let table = match memory(env).ldt_copy {
+                Some(table) => table,
+                None => {
+                    let size = BASES_SIZE * 2;
+                    let base = find_free(&env.sys.vm, size, true).ok_or(status::NO_MEMORY)?;
+                    let mem = env.ext.get_mut::<Memory>();
+                    let table = commit_at(env.cpu, &mut env.sys.vm, mem, base, size)
+                        .ok_or(status::NO_MEMORY)?;
+                    write(env, env.sys.peb + SPARE_ULONGS, table)?;
+                    memory(env).ldt_copy = Some(table);
+                    table
+                }
+            };
+            let slot = table + (sel >> 3) * 4;
+            let base = (low >> 16) | ((high & 0xff) << 16) | (high & 0xff00_0000);
+            let limit = (low & 0xffff) | (high & 0xf_0000);
+            let kind = (high >> 8) & 31;
+            let granularity = (high >> 23) & 1;
+            let big = (high >> 22) & 1;
+            let bits = limit | (kind << 24) | (granularity << 29) | (big << 30);
+            write(env, slot, base)?;
+            write(env, slot + BASES_SIZE, bits)?;
+        }
+        Ok(())
+    })())
 }
 
 /// NtFlushVirtualMemory(process, *base, *size, unknown)
