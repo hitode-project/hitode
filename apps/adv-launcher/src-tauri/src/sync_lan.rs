@@ -2831,6 +2831,7 @@ impl Drop for LanServerHandle {
             let _ = handle.join();
         }
         if let Some(handle) = self.udp_thread.take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -3890,6 +3891,28 @@ mod lan_udp {
         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port))
     }
 
+    fn bind_ready(port: u16) -> io::Result<UdpSocket> {
+        let sock = bind_responder_socket(port)?;
+        // Bound the wait in LanServerHandle::drop even on an idle network.
+        sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+        Ok(sock)
+    }
+
+    // Two Windows installations can overlap during an upgrade. Never steal
+    // the other socket using SO_REUSEADDR or give up for the entire session.
+    fn await_port(port: u16, stop: &AtomicBool) -> Option<UdpSocket> {
+        while !stop.load(Ordering::Acquire) {
+            match bind_ready(port) {
+                Ok(sock) => return Some(sock),
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                    thread::park_timeout(Duration::from_secs(1));
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+
     pub(super) fn start_responder_on(
         tcp_port: u16,
         fingerprint_short: String,
@@ -3897,11 +3920,19 @@ mod lan_udp {
         stop: Arc<AtomicBool>,
         discovery_port: u16,
     ) -> Option<(u16, thread::JoinHandle<()>)> {
-        let sock = bind_responder_socket(discovery_port).ok()?;
-        let bound_port = sock.local_addr().ok()?.port();
-        // Fail startup rather than spawning a thread that could block forever in Drop::join.
-        sock.set_read_timeout(Some(Duration::from_millis(250)))
-            .ok()?;
+        let (sock, bound_port) = match bind_ready(discovery_port) {
+            Ok(sock) => {
+                let port = sock.local_addr().ok()?.port();
+                (Some(sock), port)
+            }
+            Err(e)
+                if cfg!(windows) && discovery_port != 0 && e.kind() == io::ErrorKind::AddrInUse =>
+            {
+                log::warn!("LAN discovery port is occupied, waiting for it to become available");
+                (None, discovery_port)
+            }
+            Err(_) => return None,
+        };
         let self_fp8 = short_fingerprint(&fingerprint_short);
         let reply_bytes = serde_json::to_vec(&UdpDiscoveryReply {
             v: LAN_PROTOCOL_VERSION,
@@ -3913,6 +3944,9 @@ mod lan_udp {
         let handle = thread::Builder::new()
             .name("hitode-lan-udp-disc".into())
             .spawn(move || {
+                let Some(sock) = sock.or_else(|| await_port(bound_port, &stop)) else {
+                    return;
+                };
                 let mut buf = [0u8; 256];
                 while !stop.load(Ordering::Acquire) {
                     match sock.recv_from(&mut buf) {
@@ -5467,8 +5501,22 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     });
 }
 
+// A cached endpoint is only a dial candidate. Only a successful authenticated
+// connection can mark an undiscovered peer online. Check once on disappearance
+// and on explicit/full refresh, without polling every offline device forever.
+fn retry_known_lan_addr(addr: &str, full: bool, was_online: bool) -> bool {
+    (full || was_online)
+        && addr.parse::<SocketAddr>().is_ok_and(|addr| {
+            addr.port() != 0
+                && match addr.ip() {
+                    std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+                    std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+                }
+        })
+}
+
 /// Lightweight LAN presence probe and opportunistic reunion:
-/// - `full = false`: pure UDP probe (~60B packet, 400ms window, zero Bonjour churn).
+/// - `full = false`: UDP with authenticated fallback on loss, no Bonjour churn.
 /// - `full = true`: UDP + platform mDNS/Bonjour/NSD (used on startup, foreground, manual refresh).
 ///
 /// When an online peer transitions from offline to online, `full` is set, or
@@ -5536,7 +5584,8 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                 .unwrap_or_default();
             let online_now = !addrs.is_empty();
             let prev = map.entry(peer.device_id.clone()).or_default();
-            let became_online = online_now && !prev.online;
+            let was_online = prev.online;
+            let became_online = online_now && !was_online;
             prev.online = online_now;
             if online_now {
                 prev.last_seen_at = Some(now);
@@ -5548,12 +5597,18 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             let mut candidate_addrs = addrs;
             if let Some(last) = &peer.last_addr
                 && !candidate_addrs.contains(last)
-                && (online_now || (full && has_pending_for_peer))
+                && (online_now
+                    || (full && has_pending_for_peer)
+                    || retry_known_lan_addr(last, full, was_online))
             {
                 candidate_addrs.push(last.clone());
             }
             if !candidate_addrs.is_empty()
-                && (became_online || full || has_pending_for_peer || prev.retry_prefetch)
+                && (became_online
+                    || !online_now
+                    || full
+                    || has_pending_for_peer
+                    || prev.retry_prefetch)
             {
                 to_reconcile.push((peer.clone(), candidate_addrs, prev.last_etag.clone()));
             }
@@ -6814,6 +6869,47 @@ mod tests {
             .device_id;
         remove_trusted_peer(&host.data_dir, &client_id).unwrap();
         assert!(transport.list_devices().is_err());
+    }
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn missed_discovery_retries_only_known_local_endpoints() {
+        for addr in ["192.168.1.5:1045", "[fd00::2]:7340"] {
+            assert!(retry_known_lan_addr(addr, true, false));
+            assert!(retry_known_lan_addr(addr, false, true));
+            assert!(!retry_known_lan_addr(addr, false, false));
+        }
+        for addr in ["host:100", "192.0.2.1:1234", "127.0.0.1:100", "10.0.1.1:0"] {
+            assert!(!retry_known_lan_addr(addr, true, true));
+        }
+    }
+
+    // spec: HOST-SAVE-9
+    #[cfg(windows)]
+    #[test]
+    fn discovery_recovers_after_another_windows_instance_exits() {
+        let first = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = first.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let handle = lan_udp::start_responder(
+            54321,
+            "0123456789abcdef".into(),
+            "windows",
+            stop.clone(),
+            port,
+        )
+        .unwrap();
+        drop(first);
+        let target = [SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)];
+        let found = (0..9).any(|_| {
+            lan_udp::probe_peers("fedcba98", Duration::from_millis(240), port, &target)
+                .iter()
+                .any(|peer| peer.addr.ends_with(":54321"))
+        });
+        stop.store(true, Ordering::Release);
+        handle.thread().unpark();
+        handle.join().unwrap();
+        assert!(found);
     }
 
     // spec: HOST-SAVE-9
