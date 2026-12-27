@@ -15,7 +15,7 @@
   import WineEnvironmentSetting from "../components/WineEnvironmentSetting.svelte";
   import ClearCacheSetting from "../components/ClearCacheSetting.svelte";
   import StorageUsage from "../components/StorageUsage.svelte";
-  import { libraryOnly, preview } from "../lib/bridge";
+  import { preview } from "../lib/bridge";
   import SectionPage from "../components/SectionPage.svelte";
   import AppMark from "../components/AppMark.svelte";
   import Icon from "../components/Icon.svelte";
@@ -183,7 +183,7 @@
     {/if}
   </div>
   <div class="stack">
-    {#if !libraryOnly}
+    {#if device.saveSets}
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档")}</h2>
         <SaveStorageSetting />
@@ -203,7 +203,7 @@
       <CopyImportsSetting />
     </section>
 
-    {#if !libraryOnly}
+    {#if device.embedded}
       <section class="sec" aria-labelledby="g-runtime">
         <h2 id="g-runtime">{t("游戏运行")}</h2>
         <button class="look" onclick={() => nav.go({ name: "advanced" })}>

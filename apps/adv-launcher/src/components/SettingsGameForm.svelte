@@ -8,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import { libraryOnly, preview } from "../lib/bridge";
+  import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import UpscalingSelect from "./UpscalingSelect.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
@@ -100,7 +100,7 @@
               ]}
             />
           </div>
-          {#if !libraryOnly}
+          {#if device.saveSets}
             <div class="row">
               <span class="t">{t("存档")}</span>
               <button class="quiet" style="margin-right: var(--outdent, -10px)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
@@ -223,7 +223,7 @@
         </section>
       </div>
 
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || device.windowsNative || preview}
         <div class="section-stack">
           <section class="sec" aria-labelledby="gs-font">
             <h2 id="gs-font">{t("字体")}</h2>
@@ -314,7 +314,7 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || device.windowsNative || preview}
         <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>

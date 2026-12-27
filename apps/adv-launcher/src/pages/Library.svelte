@@ -4,7 +4,6 @@
 
 <script lang="ts">
   import { libraryShortcutsBlocked } from "../lib/dialog-focus";
-  import { libraryOnly } from "../lib/bridge";
   import { flushSync, onMount } from "svelte";
   import ResumeGame from "../components/ResumeGame.svelte";
   import { MediaQuery } from "svelte/reactivity";
@@ -368,7 +367,7 @@
         return;
       }
 
-      if (!libraryOnly && event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
+      if (device.canLaunch && event.key === "Enter" && current && current.offline === null && !permissionBlocked(current)) {
         const active = document.activeElement;
         const onSelectedCard =
           (active === document.body && !!detail) ||

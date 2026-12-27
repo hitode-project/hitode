@@ -1,8 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "identifier": "org.hitode.launcher.dev",
   "app": {
-    "appDirectoriesOverride": "./hitode-dev",
     "windows": [
       {
         "label": "main",

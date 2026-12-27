@@ -312,6 +312,8 @@ Removing a game with play history or saves archives it under `records`, keeping 
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
+The Windows native library MUST also allow selecting x64 programs in single imports, scans and game settings. Other hosts MUST keep x64 unavailable.
+
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
 ### HOST-LIB-3 Launch and play sessions

@@ -1,4 +1,5 @@
-import { call, libraryOnly } from "./bridge";
+import { device } from "./device.svelte";
+import { call } from "./bridge";
 
 /**
  * Publishes what the in-game overlay claims of the window's input, so the
@@ -156,7 +157,7 @@ function flush(): void {
   if (text !== lastSent) {
     lastSent = text;
     for (const listener of listeners) listener(input);
-    if (!libraryOnly) void call("set_overlay_input", { input }, null).catch((error: unknown) => {
+    if (device.embedded) void call("set_overlay_input", { input }, null).catch((error: unknown) => {
       console.error("set_overlay_input failed", error);
       lastSent = "";
     });

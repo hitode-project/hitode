@@ -1,7 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { fade } from "svelte/transition";
-  import { libraryOnly } from "../lib/bridge";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { cardDrag } from "../lib/card-drag";
   import type { CardSize } from "../lib/card-size.svelte";
@@ -90,7 +89,7 @@
         onfocus={() => { if (spatialNav.active) onselect?.(game.id); }}
         onclick={() => onpick(game)}
         oncontextmenu={oncontext ? (event) => oncontext?.(event, game) : undefined}
-        ondblclick={phone || libraryOnly ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
+        ondblclick={phone || !device.canLaunch ? undefined : () => game.offline === null && !blocked && nav.go({ name: "launch", gameId: game.id })}
       />
     {/each}
   </div>

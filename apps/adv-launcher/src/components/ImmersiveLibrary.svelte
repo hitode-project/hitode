@@ -5,13 +5,13 @@
 </script>
 
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { libraryShortcutsBlocked } from "../lib/dialog-focus";
   import { onDestroy, tick, untrack } from "svelte";
   import { cubicInOut } from "svelte/easing";
   import { MediaQuery } from "svelte/reactivity";
   import { fade, fly } from "svelte/transition";
   import { permissionBlocked } from "../lib/android-access.svelte";
-  import { libraryOnly } from "../lib/bridge";
   import { ambientSurface, imagePalette, slantSurface, solidSurface } from "../lib/cover-hue";
   import {
     BLEED,
@@ -307,7 +307,7 @@
     else if (event.key === "ArrowUp" && active <= 0) browse();
     else if (event.key === "ArrowDown" || event.key === "ArrowUp")
       choices[Math.min(choices.length - 1, active + (event.key === "ArrowDown" ? 1 : -1))]?.focus();
-    else if (!libraryOnly && event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
+    else if (device.canLaunch && event.key === "Enter" && document.activeElement === document.body && !event.repeat) choices[0]?.click();
     else return;
     event.preventDefault();
   }
@@ -396,7 +396,7 @@
           style:top={large.current ? box.y + "px" : undefined}
           style:height={large.current ? box.height + "px" : undefined}
           onclick={(e) => clickCover(e, currentGame)}
-          ondblclick={libraryOnly ? undefined : (e) => launchCover(e, currentGame)}
+          ondblclick={!device.canLaunch ? undefined : (e) => launchCover(e, currentGame)}
           in:fly={{ x: direction * (large.current ? 56 : 90), duration: motionMs(380) }}
           out:fly={{ x: -direction * (large.current ? 32 : 46), duration: motionMs(360) }}
         >

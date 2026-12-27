@@ -1,7 +1,7 @@
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
-import { inTauri, libraryOnly, onHostEvent } from "./bridge";
+import { inTauri, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
 import { exitProblem, exitStatus, problemRoute, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
 import { failureLabel } from "./report-form.svelte";
@@ -387,7 +387,7 @@ export class LaunchFlow {
       else this.#blocked(t("找不到文件夹"), "missing");
       return;
     }
-    if (libraryOnly) {
+    if (!device.canLaunch) {
       this.#unsupported();
       return;
     }

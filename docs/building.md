@@ -230,10 +230,14 @@ and `python tools/dev.py ui` starts Vite. For the native desktop window run
 `python tools/dev.py doctor desktop` and `python tools/dev.py ui desktop`.
 
 On Windows x64 install the Rust MSVC toolchain, Visual Studio C++ build tools,
-CMake, LLVM and WebView2. The Windows development window uses the native title
+CMake, LLVM and WebView2. Windows release builds use the regular per-user application data directory. The Windows debug window uses the native title
 bar and keeps its library, WebView2 profile and caches under `hitode-dev` beside
 the executable. Cleaning that target directory also removes this development
-profile. Test folder import, PE code page detection, library edits, VNDB,
+profile. To migrate the preview library, close both builds and copy
+`library.json` and `covers` from the preview app data folder to the empty
+release app data folder before adding games. Keep the preview copy until
+the library and covers have been verified. Test folder import, PE code
+page detection, library edits, VNDB,
 font selection and reports without Wine or FFmpeg. The Windows shell has no
 game execution, disc installation, save sets or sync. Use the browser preview
 for the simulated overlay and Android for a live game.

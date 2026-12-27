@@ -1,5 +1,7 @@
+import { device } from "./device.svelte";
+import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
-import { call, inTauri, libraryOnly } from "./bridge";
+import { call, inTauri } from "./bridge";
 import { prefs } from "./prefs.svelte";
 import { prepareCover, type CoverDraft } from "./cover-art";
 import {
@@ -81,13 +83,13 @@ export interface ScanRow {
 }
 
 function scanRow(f: ScanFound): ScanRow {
-  const exe = f.exe ?? f.exes.find((e) => e.arch === "x86") ?? null;
+  const exe = f.exe ?? f.exes.find((e) => acceptsProgram(e.arch, device.windowsNative)) ?? null;
   return {
     id: f.folder,
     name: f.title,
     path: f.relative || ".",
     exe: exe?.path ?? "",
-    exes: f.exes.filter((e) => e.arch === "x86").map((e) => e.path),
+    exes: f.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)).map((e) => e.path),
     inLib: f.inLibrary !== null,
     noExe: exe === null && !f.setup,
     unsure: f.exe === null && exe !== null,
@@ -308,7 +310,7 @@ export class ImportPick {
     (this.inspection?.exes ?? []).map((e) => ({
       name: e.path,
       size: sizeLabel(e.size),
-      disabled: e.arch === "x64",
+      disabled: !acceptsProgram(e.arch, device.windowsNative, true),
       candidate: e,
     })),
   );
@@ -316,7 +318,7 @@ export class ImportPick {
   /** The library entry of the chosen program, if it was added before. */
   readonly chosenInLibrary = $derived(this.exes[this.exe]?.candidate.inLibrary ?? null);
   readonly addLabel = $derived(this.adding ? t("正在添加…")
-    : this.addedId && !libraryOnly ? t("开始游戏")
+    : this.addedId && device.canLaunch ? t("开始游戏")
     : this.addedId || this.chosenInLibrary !== null ? t("在游戏库中查看")
     : this.editingId ? t("保存") : t("添加到游戏库"));
   /** No program that can run: the "没找到程序" state. */
@@ -402,7 +404,7 @@ export class ImportPick {
       const previousCover = this.cover;
       this.#show(inspection, null);
       if (customTitle !== null) this.title = customTitle;
-      const sameExe = previousExe ? inspection.exes.findIndex((e) => e.arch !== "x64" && e.path.toLowerCase() === previousExe) : -1;
+      const sameExe = previousExe ? inspection.exes.findIndex((e) => acceptsProgram(e.arch, device.windowsNative, true) && e.path.toLowerCase() === previousExe) : -1;
       if (sameExe >= 0) this.exe = sameExe;
       this.enc = previousEnc;
       this.work = previousWork;
@@ -422,9 +424,9 @@ export class ImportPick {
     this.work = null;
     this.cover = null;
     this.addedId = null;
-    const usable = inspection.exes.findIndex((e) => e.arch !== "x64");
+    const usable = inspection.exes.findIndex((e) => acceptsProgram(e.arch, device.windowsNative, true));
     const suggested = inspection.suggested;
-    this.exe = suggested !== null && inspection.exes[suggested]?.arch !== "x64" ? suggested : usable;
+    this.exe = suggested !== null && acceptsProgram(inspection.exes[suggested]?.arch ?? "", device.windowsNative, true) ? suggested : usable;
     this.enc = encOfCodepage(inspection.exes[this.exe]?.codepage ?? 932);
     this.phase = "ready";
   }
@@ -462,7 +464,7 @@ export class ImportPick {
 
   /** Start a newly added game where supported, otherwise show its library entry. */
   async add(): Promise<void> {
-    if (this.addedId && !libraryOnly) {
+    if (this.addedId && device.canLaunch) {
       nav.replace({ name: "launch", gameId: this.addedId });
       return;
     }

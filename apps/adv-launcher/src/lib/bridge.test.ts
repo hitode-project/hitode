@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { commandQueue, createHostBridge, isAclError, type HostInfo } from "./bridge.ts";
+import { acceptsProgram, commandQueue, createHostBridge, isAclError, type HostInfo } from "./bridge.ts";
 
 const ANDROID_INFO: HostInfo = {
   version: "0.2.7",
@@ -198,4 +198,14 @@ test("onHostEvent retries startup ACL rejections, cancels cleanly, and reports p
   emit?.("g2");
   assert.deepEqual(received, ["g1"]);
   assert.equal(stopped, 1);
+});
+
+// spec: HOST-LIB-2
+test("x64 is selectable only for the Windows native host", () => {
+  for (const single of [true, false]) {
+    assert.equal(acceptsProgram("x64", true, single), true);
+    assert.equal(acceptsProgram("x64", false, single), false);
+    assert.equal(acceptsProgram("x86", false, single), true);
+    assert.equal(acceptsProgram("other", false, single), single);
+  }
 });

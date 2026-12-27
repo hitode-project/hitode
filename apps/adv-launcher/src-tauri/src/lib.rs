@@ -7,7 +7,6 @@ pub mod android;
 mod close;
 mod cover_upscale;
 mod covers;
-#[cfg(not(windows))]
 mod credentials;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
@@ -81,6 +80,9 @@ struct HostInfo {
     version: &'static str,
     /// A native game view is attached under the webview.
     game_view: bool,
+    windows_native: bool,
+    save_sets: bool,
+    save_sync: bool,
     /// A Samsung device with an S Pen, which may send air actions.
     pen_air_actions: bool,
     /// An iPad, where Apple Pencil can double tap and squeeze.
@@ -93,6 +95,9 @@ fn host_info() -> HostInfo {
     HostInfo {
         platform: std::env::consts::OS,
         version: env!("CARGO_PKG_VERSION"),
+        windows_native: cfg!(windows),
+        save_sets: !cfg!(windows),
+        save_sync: !cfg!(windows),
         game_view: cfg!(any(
             target_os = "macos",
             target_os = "android",
@@ -137,7 +142,17 @@ pub fn run() {
         }
         game::prepare_jit();
     }
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        use tauri::Manager;
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }));
+    let builder = builder
         .manage(game_storage::Activity::default())
         .manage(metadata::accounts::Accounts::default())
         .plugin(tauri_plugin_opener::init())
@@ -1070,8 +1085,18 @@ pub fn run() {
         sync_cloud::save_sync_resolve_conflict_cloud,
         sync_cloud::save_sync_resolve_compat_cloud
     ]);
+    let context = tauri::generate_context!();
+    #[cfg(all(windows, debug_assertions))]
+    let context = {
+        use tauri::utils::config::AppDirectoriesOverride;
+        let mut context = context;
+        context.config_mut().identifier.push_str(".dev");
+        context.config_mut().app.app_directories_override =
+            Some(AppDirectoriesOverride::Root("./hitode-dev".into()));
+        context
+    };
     let app = builder
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the launcher failed to start");
     #[cfg(target_os = "macos")]
     app.run(game::run_event);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import type { Snippet } from "svelte";
   import { androidStorage, permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -47,7 +47,7 @@
       <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
       <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
     </button>
-  {:else if !libraryOnly}
+  {:else if device.canLaunch}
     <button
       class="primary"
       data-pad-default
@@ -58,7 +58,7 @@
       <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>
     </button>
   {/if}
-  {#if variant === "immersive" && !libraryOnly}
+  {#if variant === "immersive" && device.saveSets}
     <button class="ghost saves" aria-label={t("存档")} title={t("存档")}
       onclick={() => { library.focus = game.id; nav.go({ name: "game-saves", gameId: game.id }); }}>
       <Icon name="disk" /><span>{t("存档")}</span>

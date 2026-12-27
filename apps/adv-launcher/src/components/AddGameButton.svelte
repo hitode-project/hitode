@@ -3,7 +3,7 @@
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { call, libraryOnly, preview } from "../lib/bridge";
+  import { call, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { chooseInstallDisc, chooseInstallError } from "../lib/import-flow.svelte";
   import { motionMs } from "../lib/reduced-motion";
@@ -57,7 +57,7 @@
       <button class="quiet" onclick={() => pick("scan")}>{t("批量导入")}</button>
       <!-- Desktops mount servers themselves. -->
       {#if device.touch || preview}<button class="quiet" onclick={() => pick("network")}>{t("从网络添加")}</button>{/if}
-      {#if !libraryOnly}<button class="quiet" onclick={() => void install()}>{t("从光盘安装…")}</button>{/if}
+      {#if device.embedded}<button class="quiet" onclick={() => void install()}>{t("从光盘安装…")}</button>{/if}
     </div>
   {/if}
 </div>
