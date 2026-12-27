@@ -326,7 +326,12 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    white-space: nowrap;
+    /* As in the radial: a wedge is about 66 points wide here. */
+    width: max-content;
+    max-width: 82px;
+    line-height: 1.15;
+    text-align: center;
+    text-wrap: balance;
     cursor: pointer;
     transform: translate(-50%, -50%);
     -webkit-tap-highlight-color: transparent;

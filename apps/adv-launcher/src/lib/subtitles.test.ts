@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, type Dialogue, type Line } from "./subtitles.ts";
+import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, surroundings, type Dialogue, type Line } from "./subtitles.ts";
 import { dateEdits, mergeTables, syncTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
@@ -184,4 +184,27 @@ test("source confirmation clears on removal and preserves established dialogue a
   assert.deepEqual(show("B", "別の文。", 5300), { preferred: "A", stable: "A", competing: true });
   candidates.delete("B");
   assert.deepEqual(show("A", "続き。", 5800), { preferred: "A", stable: "A", competing: false });
+});
+
+// spec: HOST-OVL-11
+test("an earlier line brings the translated lines before it and an excerpt its own line", () => {
+  const line = (text: string, translation = "", target = "en"): Dialogue => ({ text, source: "", translation, target });
+  const [night, noon, rain, morning] = [line("夜", "night"), line("昼"), line("雨", "Regen", "de"), line("朝", "morning")];
+  const history = [night, noon, line("昼", "noon"), rain, morning, line("春", "spring")];
+  assert.deepEqual(surroundings(history, noon, "en", 4), { turns: [["春", "spring"], ["朝", "morning"]] });
+  assert.deepEqual(surroundings(history, noon, "en", 1), { turns: [["朝", "morning"]] });
+  assert.deepEqual(surroundings(history, noon, "en", 0), { turns: [] });
+  // The current line follows the whole history.
+  const live = line("星が光る。");
+  assert.deepEqual(surroundings(history, live, "en", 1), { turns: [["夜", "night"]] });
+  const word = { ...line("光る"), within: live };
+  assert.deepEqual(surroundings(history, word, "en", 4), { turns: [], line: "星が光る。" });
+  live.translation = "Stars shine.";
+  assert.deepEqual(surroundings(history, word, "en", 4), { turns: [["星が光る。", "Stars shine."]], line: "星が光る。" });
+  assert.deepEqual(surroundings(history, word, "en", 0), { turns: [], line: "星が光る。" });
+  // A cleared context stays out, though the lines are still on display.
+  morning.target = undefined;
+  assert.deepEqual(surroundings(history, noon, "en", 4), { turns: [["春", "spring"]] });
+  // Selecting everything is the same as translating the line.
+  assert.deepEqual(surroundings(history, { ...live, within: live }, "en", 1), { turns: [["夜", "night"]] });
 });

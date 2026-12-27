@@ -26,10 +26,7 @@ export class SubtitleReader {
   needsConfirmation = $derived(this.selected.length
     ? this.selected.includes("") && this.candidates.size > 0
     : !this.stable && this.competing);
-  reading = $derived(compose(
-    this.lines, this.selected.length ? this.selected : [this.preferred],
-    this.options.clean ?? [], !this.selected.length && !this.manual && !!this.hook,
-  ));
+  reading = $derived(this.read(this.selected.length ? this.selected : [this.preferred]));
   activeCode = $state("");
   skipping = $state(false);
   busy = $state(false);
@@ -42,6 +39,11 @@ export class SubtitleReader {
     this.codepage = codepage;
     this.options = loadGameSetup(gameId, codepage).subtitles ?? {};
     this.restoreSelection();
+  }
+
+  /** What `sources` say. An engine hook's redraws are cleaned whether or not the player chose it. */
+  read(sources: string[]) {
+    return compose(this.lines, sources, this.options.clean ?? [], !this.manual && !!this.hook);
   }
 
   save(patch: SubtitleOptions) {

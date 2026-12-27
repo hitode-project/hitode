@@ -22,11 +22,12 @@ export interface SubtitleStyle {
   translationOnly: boolean;
   align?: "left" | "center";
   selectLocked?: boolean;
+  /** Tap the original text to look a word up. It takes effect with a dictionary. */
+  lookup: boolean;
   position: { x: number; y: number } | null;
   locked: boolean;
   scale: number;
   width: number;
-  lines: number;
   background: string;
   transparency: number;
   colorBy: "language" | "source";
@@ -38,11 +39,11 @@ export interface SubtitleStyle {
 export const defaultSubtitleStyle: SubtitleStyle = {
   // The game already shows the original in its own text box.
   translationOnly: true,
+  lookup: true,
   position: null,
   locked: false,
   scale: 100,
   width: 90,
-  lines: 3,
   background: "#111824",
   transparency: 24,
   colorBy: "language",
@@ -74,6 +75,9 @@ export interface Prefs {
   tuning: Tuning;
   system: GuestSystem;
   subtitleStyle: SubtitleStyle;
+  /** Offer Anki cards for looked-up words. */
+  ankiCards: boolean;
+  ankiDeck: string;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   /** Ask these sources about linked works, and by name when VNDB lists nothing. */
@@ -143,6 +147,9 @@ const defaults: Prefs = {
   tuning: {},
   system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
+  // Anki is a separate app that the player has to set up first.
+  ankiCards: false,
+  ankiDeck: "Hitode",
   fetchVndb: false,
   fetchNextmoe: false,
   fetchBangumi: false,

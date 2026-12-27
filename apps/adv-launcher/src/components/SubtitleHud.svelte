@@ -1,18 +1,21 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { card } from "../lib/anki";
   import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { dateEdits, globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
   import type { Linked } from "../lib/metadata";
   import { device } from "../lib/device.svelte";
+  import { addCard, ankiSupported, dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
+  import { characterAt, wordStart, type Lookup, type Word } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
-  import type { SubtitleAction } from "../lib/key-layouts";
-  import { region } from "../lib/overlay";
+  import { MAC_SHORTCUTS, type SubtitleAction } from "../lib/key-layouts";
+  import { modal, region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
-  import { compose, endsDialogue, originalLang, remember, type Dialogue, type Reading } from "../lib/subtitles";
+  import { endsDialogue, originalLang, remember, surroundings, type Dialogue, type Reading } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
     translationStream, translationTarget, type TranslationConfig, type Usage, type Vocabulary,
@@ -26,10 +29,12 @@
   import SubtitleSources from "./SubtitleSources.svelte";
   import TranslationService from "./TranslationService.svelte";
   import TranslationProfileSelect from "./TranslationProfileSelect.svelte";
+  import WordLookup from "./WordLookup.svelte";
+  import MarkedText from "./MarkedText.svelte";
 
   interface Props {
     gameId: string;
-    game?: Linked | null | undefined;
+    game?: (Linked & { title: string }) | null | undefined;
     codepage: number;
     panel: boolean;
     playing: boolean;
@@ -47,7 +52,6 @@
   const reader = untrack(() => new SubtitleReader(gameId, codepage));
   let enabled = $state(untrack(() => !!reader.options.enabled));
   let trial = $state.raw<Map<string, string>>();
-  let offered = $state(untrack(() => !!reader.options.suggestAuto));
   let hidden = $state(false);
   let automatic = $state(false);
   let configuring = $state(false);
@@ -154,9 +158,8 @@
     if (value && blocked) return configure();
     const autoService = !value ? undefined : interrupted?.always ? service?.activationId : reader.options.autoService;
     automatic = value;
-    offered = false;
     interrupted = undefined;
-    reader.save({ suggestAuto: value, autoService });
+    reader.save({ autoService });
     if (value && reader.needsConfirmation && reader.candidates.size) {
       if (!panel) onopen();
       pickTab("streams");
@@ -191,16 +194,15 @@
     if (!service) {
       automatic = enabled && !!next.model && !!next.activationId && reader.options.autoService === next.activationId;
     } else if (service.activationId !== next.activationId) {
+      forgetContext();
       if (automatic || interrupted) {
         // Permission for later sessions stays with the address it was given for.
         const moved = service.protocol !== next.protocol || service.baseUrl !== next.baseUrl;
         interrupted = { always: !moved && (interrupted?.always ?? always) };
-        offered = true;
       }
       automatic = false;
       blocked = "";
     }
-    if (automatic) offered = false;
     if (reader.options.autoService && reader.options.autoService !== next.activationId) reader.save({ autoService: undefined });
     if (live && service) live.translation = "";
     error = "";
@@ -216,7 +218,7 @@
         reader.save({ enabled });
       }
       setAutomatic(true);
-    } else if (interrupted) offered = true;
+    }
   }
   async function switchProfile(id: string) {
     if (!finishEditing()) return;
@@ -243,14 +245,13 @@
   let stream = $state.raw<ReturnType<typeof translationStream>>();
   const current = $derived.by((): Dialogue | undefined => {
     if (tab !== "streams") return selected ?? live;
-    const preview = needsConfirmation
-      ? compose(reader.lines, previewSources, reader.options.clean ?? [])
-      : reader.reading;
+    const preview = needsConfirmation ? reader.read(previewSources) : reader.reading;
     if (preview?.source === live?.source && preview?.text === live?.text) return live;
     return preview && { text: preview.text, source: preview.source, translation: "" };
   });
   // Pin only the display. Reading, history and the active stream continue normally.
   const display = $derived(current && {
+    entry: current,
     text: current.text, source: current.source,
     translation: current === pending && (panel || partial) ? partial : current.translation,
     language: current === pending ? target?.lang : current.language,
@@ -265,7 +266,7 @@
   let menuShown = $state(false);
   const originalSelected = $derived(!!choice?.original);
   const singleEntry = $derived(!choice || !/[\n=＝]/.test(choice.text));
-  const canTranslate = $derived(tab !== "streams" && !switching);
+  const canTranslate = $derived(enabled && tab !== "streams" && !switching);
   const menuItems = $derived.by(() => {
     if (!originalSelected || !service?.model) return [];
     return [
@@ -298,19 +299,88 @@
     if (inTauri) publishMenu(fromButton ? [] : menuItems);
   });
 
-  function dismiss() {
+  function unpin() {
     if (choice) window.getSelection()?.removeAllRanges();
     choice = pinned = undefined;
     menuShown = fromButton = false;
   }
+  function dismiss() {
+    closeLookup();
+    unpin();
+  }
+
+  // The word looked up in the pinned line, from a tap on its original text.
+  const canLookUp = $derived(prefs.subtitleStyle.lookup && dictionaries.items.length > 0);
+  type Place = { top?: string; bottom?: string; height: string };
+  let word = $state.raw<{ element: HTMLElement; text: string; offset: number; result: Lookup | undefined; place: Place }>();
+  const nextWord = $derived(word && wordStart(word.text, word.offset + Math.max(1, word.result?.words[0]?.length ?? 0)));
+  let lookups = 0;
+  function closeLookup() {
+    lookups++;
+    word = undefined;
+  }
+  async function lookUpAt(element: HTMLElement, line: typeof display, offset: number) {
+    if (!line) return;
+    const id = ++lookups;
+    const result = await lookUp(line.text.slice(offset)).catch(() => undefined);
+    if (id !== lookups) return;
+    pinned = line;
+    // The popup takes the larger side of the bar. If that is too low to read
+    // in, it starts from the edge of the screen and covers part of the bar.
+    const box = (element.closest(".caption") ?? element).getBoundingClientRect();
+    const below = innerHeight - box.bottom > box.top;
+    const space = Math.max(box.top, innerHeight - box.bottom) - 8;
+    const low = space < 240;
+    const height = `${Math.max(space, 240)}px`;
+    word = {
+      element, text: line.text, offset, result,
+      place: below ? { height, ...(low ? { bottom: "max(8px, var(--safe-bottom))" } : { top: `${box.bottom + 8}px` }) }
+        : { height, ...(low ? { top: "max(8px, var(--safe-top))" } : { bottom: `${innerHeight - box.top + 8}px` }) },
+    };
+  }
+  function addWord(found: Word) {
+    const entry = pinned?.entry;
+    return addCard(card(found, word!.text, word!.offset, {
+      translation: entry?.translation ?? "", source: game?.title ?? "", current: entry === live,
+    }), prefs.ankiDeck);
+  }
+  const onadd = $derived(prefs.ankiCards && ankiSupported() ? addWord : undefined);
+  function lookUpNext() {
+    if (word && nextWord !== undefined) void lookUpAt(word.element, pinned, nextWord);
+  }
+  $effect(() => {
+    if (untrack(() => dictionaries.items.length)) return;
+    void loadDictionaries().catch(() => {});
+  });
+  const mark = $derived.by(() => {
+    const length = word?.result?.words[0]?.length;
+    return word && length ? { start: word.offset, length } : undefined;
+  });
+  /** Close the open lookup, if there is one. */
+  export function dismissLookup() {
+    if (!word) return false;
+    dismiss();
+    return true;
+  }
 
   function selectable(node: HTMLElement) {
     let pressing: number | undefined;
+    let pressed: { element: HTMLElement; line: typeof display; offset: number | undefined } | undefined;
     function press(event: PointerEvent) {
+      pressed = undefined;
       if (!event.isPrimary || event.button !== 0 || !(event.target as Element).closest("[data-subtitle]")) return;
       pressing = event.pointerId;
       fromButton = false;
       pinned ??= display;
+      const element = (event.target as Element).closest<HTMLElement>('[data-subtitle="original"]');
+      // A tap that clears a selection looks nothing up.
+      if (canLookUp && element && !choice) {
+        pressed = { element, line: pinned, offset: characterAt(element, event.clientX, event.clientY) };
+      }
+    }
+    function tap() {
+      if (pressed?.offset !== undefined && !choice) void lookUpAt(pressed.element, pressed.line, pressed.offset);
+      pressed = undefined;
     }
     function refresh() {
       const selection = window.getSelection();
@@ -318,6 +388,7 @@
         ? selection.toString().trim() : "";
       if (selection && text) {
         const range = selection.getRangeAt(0);
+        closeLookup();
         pinned ??= display;
         choice = {
           text,
@@ -326,7 +397,7 @@
         };
       } else {
         choice = undefined;
-        if (pressing === undefined) dismiss();
+        if (pressing === undefined && !word) unpin();
       }
     }
     function release(event: PointerEvent) {
@@ -335,12 +406,14 @@
       refresh();
     }
     node.addEventListener("pointerdown", press);
+    node.addEventListener("click", tap);
     document.addEventListener("selectionchange", refresh);
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
     return () => {
       publishMenu([]);
       node.removeEventListener("pointerdown", press);
+      node.removeEventListener("click", tap);
       document.removeEventListener("selectionchange", refresh);
       window.removeEventListener("pointerup", release, true);
       window.removeEventListener("pointercancel", release, true);
@@ -377,6 +450,7 @@
 
   $effect(() => onHostEvent<SubtitleAction>("subtitle-shortcut", action => {
     if (playing) shortcut(action);
+    else if (panel && tab === "text" && !configuring && !quick) panelShortcut(action);
   }));
 
   $effect(() => {
@@ -408,6 +482,7 @@
       } else {
         pending.translation = value;
         pending.language = target?.lang ?? "";
+        pending.target = target?.id;
       }
       pending = undefined;
       partial = "";
@@ -436,15 +511,26 @@
     if (!item || item === queuedSelection) queuedSelection = undefined;
     partial = problem = "";
     failed = undefined;
-    pending = item;
+    // Without subtitles nothing would answer.
+    pending = stream && item;
     if (!item || !service || !instructions) {
       stream?.submit(undefined, "normal", finish);
       return;
     }
-    const mode = item !== live ? "history" : manual && item.translation ? "retry" : "normal";
+    const mode = item !== live
+      ? { history: surroundings(history, item, instructions.target, service.contextTurns) }
+      : (manual || retry) && item.translation ? "retry" : "normal";
     stream?.submit({
       text: item.text, readyAt: manual ? 0 : live?.readyAt ?? 0, revision: service.revision, instructions,
     }, mode, finish);
+  }
+
+  function translateLive() {
+    // A lookup or a selection can hold an older line on the bar. Show the new
+    // one before paying for its translation.
+    const held = pinned && pinned.entry !== live;
+    dismiss();
+    if (live && !held && pending !== live) request(live, true);
   }
 
   // The service may charge for a request it already has. Let one for a line
@@ -452,13 +538,15 @@
   function finishInHistory(entry: Dialogue | undefined) {
     if (!entry || !history.includes(entry)) return;
     const language = target?.lang ?? "";
+    const id = target?.id;
     entry.finishing = true;
     return ({ text, error, usage: totals }: { text: string; error: string | null; usage?: Usage }) => {
       entry.finishing = false;
       if (totals) usage = totals;
-      if (error || entry.translation) return;
+      if (error) return;
       entry.translation = text;
       entry.language = language;
+      entry.target = id;
     };
   }
 
@@ -478,8 +566,14 @@
       request(active && !item?.translation ? item : undefined, false, false, open ? finishInHistory(pending) : undefined);
     });
   });
+  /** Keep the past translations on display, but out of later requests. */
+  function forgetContext() {
+    for (const entry of history) entry.target = undefined;
+    if (live) live.target = undefined;
+  }
   async function clearContext() {
     if (!service) return;
+    forgetContext();
     request();
     try {
       await clearTranslationContext(service.revision);
@@ -509,8 +603,18 @@
       hidden = !hidden;
     } else if (action === "subtitle-translate" && live && service?.model) {
       hidden = false;
-      request(live, true);
+      // Showing the bar restarts automatic translation or cancels a request.
+      void tick().then(translateLive);
     } else onopen();
+  }
+
+  /** The same shortcuts press the buttons of the open panel. */
+  function panelShortcut(action: SubtitleAction) {
+    if (action === "subtitle-history") {
+      if (live || selected || history.length) review();
+    } else if (action === "subtitle-hide") {
+      if (enabled && !browsing) hidden = !hidden;
+    } else if (current && service?.model && enabled && !choice && !pending && !current.finishing && !switching) request(current, true);
   }
 
   let readingSection = $state<HTMLElement>();
@@ -568,9 +672,11 @@
     }
   }
   function translateSelection(word: string) {
+    // The displayed line can be older than the live one.
+    const line = visible?.entry;
     if (!panel) onopen();
     pickTab("text");
-    selected = { text: word, source: t("选中文字"), translation: "" };
+    selected = { text: word, source: t("选中文字"), translation: "", within: line?.within ?? line };
     // The native menu may stay open across a new automatic request. Keep
     // its action usable without discarding the in-flight dialogue.
     if (pending) queuedSelection = selected;
@@ -618,7 +724,7 @@
     if (touch && vocabulary && !glossary?.hasChanges() && !choosing &&
       !vocabulary[kind].split("\n").some(row => entryKey(row) === entryKey(word))) {
       quickError = "";
-      quick = { word, kind, value: "", entry: current?.text === visible?.text ? current : undefined };
+      quick = { word, kind, value: "", entry: enabled && current?.text === visible?.text ? current : undefined };
       dismiss();
       await tick();
       quickInput?.focus();
@@ -634,6 +740,10 @@
     return () => clearTimeout(timer);
   });
 </script>
+
+{#snippet shortcutKey(action: SubtitleAction)}
+  {#if device.platform === "macos"}<kbd>{MAC_SHORTCUTS[action]}</kbd>{/if}
+{/snippet}
 
 {#snippet selectionActions()}
   {#each menuItems as item}
@@ -691,7 +801,7 @@
             <span>{visible?.source ?? ""}</span>
             {#if tab === "text" && (live || selected || history.length)}
               <button class="quiet" onclick={review} aria-pressed={browsing}>
-                <Icon name="clock" />{browsing ? t("返回当前") : t("回看")}
+                <Icon name="clock" />{browsing ? t("返回当前") : t("回看")}{@render shortcutKey("subtitle-history")}
               </button>
             {/if}
           </div>
@@ -702,7 +812,7 @@
                 <button class="quiet" onclick={() => browse(1)}>{t("下一句")}<Icon name="chevron-right"/></button>
               </div>
             {/if}
-            <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}>{visible.text}</p>
+            <p class="original" data-subtitle="original" lang={originalLang(visible.text)} bind:this={original}><MarkedText text={visible.text} {mark} /></p>
             {#if visible.translation}
               <p class="original translated" data-subtitle="translation" lang={visible.language} bind:this={translated}>{visible.translation}</p>
             {:else if visible.waiting}
@@ -712,12 +822,15 @@
             <div class="actions" role="group" onpointerdown={e => choice && e.preventDefault()}>
               {#if choice}
                 {#if !integrated || device.platform === "macos"}{@render selectionActions()}{/if}
-              {:else if service?.model && tab !== "streams"}
+              {:else if service?.model && enabled && tab !== "streams"}
                 <button class="secondary" disabled={!!pending || !!current?.finishing || switching} onclick={() => request(current, true)}>
-                  {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}
+                  {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}{@render shortcutKey("subtitle-translate")}
                 </button>
               {/if}
               <button class="quiet" onclick={toggleSelection}>{choice ? t("取消选择") : t("选中原文")}</button>
+              {#if canLookUp && !choice}
+                <button class="quiet" onclick={() => original && void lookUpAt(original, visible, wordStart(visible.text, 0) ?? 0)}>{t("查词")}</button>
+              {/if}
               <button class="quiet" onclick={() => copyText(original)}>{t("复制")}</button>
               {#if !choice && visible.translation && !visible.waiting}
                 <button class="quiet" onclick={() => copyText(translated)}>{t("复制译文")}</button>
@@ -730,7 +843,9 @@
           {/if}
         </section>
         <section class="controls scroll">
-          {#if tab === "streams"}
+          {#if word}
+            <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} {onadd} />
+          {:else if tab === "streams"}
             <SubtitleSources {reader} ontrial={tryReading} selected={previewSources} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
@@ -795,10 +910,17 @@
                 {service?.model ? t("翻译提供方") : t("配置翻译服务")}<Icon name="chevron-right" size={16} />
               </button>
             {/if}
+            {#if enabled && dictionaries.items.length}
+              <div class="row">
+                {t("点击原文查词")}
+                <SettingsSwitch {touch} label={t("点击原文查词")} checked={prefs.subtitleStyle.lookup}
+                  onchange={value => { prefs.subtitleStyle.lookup = value; savePrefs(); }} />
+              </div>
+            {/if}
             {#if enabled}
               <div class="actions">
                 <button class="quiet" onclick={() => hidden = !hidden}>
-                  <Icon name={hidden ? "eye" : "eye-off"} />{hidden ? t("显示字幕") : t("隐藏字幕")}
+                  <Icon name={hidden ? "eye" : "eye-off"} />{hidden ? t("显示字幕") : t("隐藏字幕")}{@render shortcutKey("subtitle-hide")}
                 </button>
                 {#if service?.model}
                   <button class="quiet" onclick={clearContext}>{t("清空上下文")}</button>
@@ -823,13 +945,20 @@
 {:else if enabled && playing && trial}
   <button class="trial primary" onclick={onopen} {@attach region}>{t("返回文本来源")}</button>
 {:else if enabled && playing && !hidden}
-  <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
+  <!-- Under the bar, so the next tap on its text looks up another word. -->
+  {#if word}<div class="backdrop" role="presentation" onclick={dismiss} {@attach modal}></div>{/if}
+  <SubtitleBar lookup={canLookUp} {mark} profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
     {reader} onopen={openBar} onfix={blocked ? configure : undefined}
-    ontranslate={service?.model && live && !choice && (!automatic || failed === live)
-      ? () => { offered = false; request(live, true); } : undefined}
-    onauto={offered && service?.model && !automatic ? () => setAutomatic(true) : undefined}
+    ontranslate={service?.model && live && !choice && !needsConfirmation
+      ? translateLive : undefined}
+    translator={!!service?.model} {automatic} onauto={() => setAutomatic(!automatic)}
     translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
+  {#if word}
+    <div class="lookup" role="dialog" aria-label={t("查词")} style:top={word.place.top} style:bottom={word.place.bottom} style:--space={word.place.height}>
+      <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} {onadd} />
+    </div>
+  {/if}
   {#if choice && !integrated && (menuItems.length || !inTauri)}
     <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
       {@render selectionActions()}
@@ -838,7 +967,27 @@
   {/if}
 {/if}
 
+<svelte:window onresize={() => { if (word) dismiss(); }} />
+
 <style>
+  .backdrop { position: absolute; inset: 0; pointer-events: auto; }
+  .lookup {
+    position: absolute;
+    pointer-events: auto;
+    inset-inline: var(--safe-left) var(--safe-right);
+    margin-inline: auto;
+    width: min(520px, calc(100% - 24px - var(--safe-left) - var(--safe-right)));
+    max-height: min(440px, calc(var(--space) - max(8px, var(--safe-top), var(--safe-bottom))));
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    padding: 4px 8px 12px 16px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    color: var(--fg);
+    background: var(--panel);
+    box-shadow: 0 12px 40px rgb(0 0 0 / 40%);
+  }
   .panel.quick { height: max-content; width: min(510px, 90%); padding: 12px 16px; gap: 8px; overflow: auto; }
   .quick .word { max-width: 40%; overflow-wrap: anywhere; max-height: 3em; overflow: auto; }
   .quick .field { flex: 1; min-width: 0; }
@@ -891,6 +1040,7 @@
   .heading { font-weight: 600; min-height: 34px; white-space: nowrap; }
   .heading span, .hint, .error { font-size: 12px; color: var(--fg3); font-weight: 400; }
   .heading span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+  kbd { font: inherit; font-size: 11px; font-weight: 400; color: var(--fg3); }
   .empty { color: var(--fg2); line-height: 1.6; margin: auto 0; }
   .original { white-space: pre-wrap; text-wrap: balance; font-size: clamp(16px, 2.5vmin, 21px);
     line-height: 1.55; overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }

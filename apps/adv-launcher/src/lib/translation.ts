@@ -1,5 +1,6 @@
 import { call, commandQueue, invokeHost, subscribeHost } from "./bridge";
 import { locale, t } from "./i18n.svelte";
+import type { Surroundings } from "./subtitles";
 
 export const defaultContextTurns = 4;
 
@@ -174,7 +175,7 @@ export function translationStream(show: (update: Update) => void) {
   // `finish` receives the end of the request this one replaces, with its
   // result if the service already had it. Without it that request is cancelled.
   function submit(reading?: { text: string; readyAt: number; revision: number; instructions: Instructions },
-    mode: "normal" | "retry" | "history" = "normal", finish?: (update: Update) => void) {
+    mode: "normal" | "retry" | { history: Surroundings } = "normal", finish?: (update: Update) => void) {
     if (finish) {
       if (active) finishing.set(active, finish);
       else finish(ended("", "cancelled"));

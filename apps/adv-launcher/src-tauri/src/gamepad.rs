@@ -712,14 +712,14 @@ fn dispatch_outputs(outputs: Vec<GamepadOutput>) {
         match output {
             GamepadOutput::Radial(input) => {
                 if input == adv_shell::radial::RadialInput::Open {
-                    crate::game::wake_overlay_for_gamepad();
+                    crate::game::wake_overlay();
                 }
                 if let Some(app) = APP.get() {
                     crate::radial::emit(app, input, crate::radial::Source::Pad);
                 }
             }
             GamepadOutput::System(action) => {
-                crate::game::wake_overlay_for_gamepad();
+                crate::game::wake_overlay();
                 if let Some(app) = APP.get() {
                     let _ = app.emit("gamepad_sys", action.as_str());
                 }
@@ -798,7 +798,7 @@ pub fn on_device_disconnected(id: &str) {
         && let (Some(_), false) = crate::game::gamepad_game_state()
         && let Some(app) = APP.get()
     {
-        crate::game::wake_overlay_for_gamepad();
+        crate::game::wake_overlay();
         let _ = app.emit("gamepad_lost", ());
     }
 }

@@ -168,10 +168,15 @@ fn request(
     config: &Config,
     instructions: &Instructions,
     context: &[Turn],
+    line: Option<&str>,
     text: &str,
 ) -> Result<RequestBuilder, Error> {
     let url = endpoint(config)?;
-    let prompt = prompt(config, instructions);
+    let mut prompt = prompt(config, instructions);
+    if let Some(line) = line {
+        prompt.push_str("\n\nThe final passage is an excerpt from the line below. Use the line only to understand the excerpt, and translate only the excerpt.\n");
+        prompt.push_str(line);
+    }
     let build = match config.protocol {
         Protocol::OpenAI => openai::request,
         Protocol::Gemini => gemini::request,
@@ -344,13 +349,14 @@ pub(super) async fn translate(
     config: &Config,
     instructions: &Instructions,
     context: &[Turn],
+    line: Option<&str>,
     text: &str,
     call: &mut Call,
     mut preview: impl FnMut(&str),
 ) -> Result<String, Error> {
     let client = shared_client().await?;
     let mut response = call
-        .post(request(client, config, instructions, context, text)?)
+        .post(request(client, config, instructions, context, line, text)?)
         .await?;
     // Only a named, rejected option can be removed, once per option.
     while matches!(response.status().as_u16(), 400 | 422) {
@@ -380,7 +386,14 @@ pub(super) async fn translate(
         }
         reduced.skip_usage |= call.omitted_usage;
         response = call
-            .post(request(client, &reduced, instructions, context, text)?)
+            .post(request(
+                client,
+                &reduced,
+                instructions,
+                context,
+                line,
+                text,
+            )?)
             .await?;
     }
     if response.status().as_u16() == 429 {

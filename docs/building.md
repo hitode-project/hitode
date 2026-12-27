@@ -22,7 +22,7 @@ After cloning, install the pre-commit hook:
 python3 tools/check.py --install-hook
 ```
 
-The hook runs `tools/check.py` on what is staged: formatting, whitespace, privacy, layering, specs, the document list and, when the launcher changed, its type check, Node tests and build. Run `pnpm --dir apps/adv-launcher install --frozen-lockfile` once before committing launcher changes.
+The hook runs `tools/check.py` on what is staged: formatting, whitespace, privacy, layering, the TLS roots of HTTP clients on Android, specs, the document list and, when the launcher changed, its type check, Node tests and build. Run `pnpm --dir apps/adv-launcher install --frozen-lockfile` once before committing launcher changes.
 
 ## Command-line runner
 

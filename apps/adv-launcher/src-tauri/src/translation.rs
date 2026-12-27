@@ -158,15 +158,45 @@ pub(crate) struct Instructions {
     names: String,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+/// What surrounds a history line or a selection. The overlay knows the order
+/// of the dialogue, including lines that were never translated.
+#[derive(Default, Deserialize, PartialEq, Eq)]
+pub(crate) struct Surroundings {
+    // Translated lines, oldest first.
+    turns: Vec<(String, String)>,
+    // The whole line, if the text is only a part of it.
+    line: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Mode {
     Normal,
     Retry,
-    History,
+    History(Surroundings),
 }
 
 type Turn = (Arc<str>, Arc<str>);
+
+/// The dialogue one request may carry, in UTF-8 bytes.
+const CONTEXT_BYTES: usize = 4096;
+
+/// How many of the newest whole turns fit both limits.
+fn newest<'a>(
+    sizes: impl DoubleEndedIterator<Item = (&'a str, &'a str)>,
+    turns: usize,
+    limit: usize,
+) -> usize {
+    let mut bytes = 0;
+    sizes
+        .rev()
+        .take(turns)
+        .take_while(|(a, b)| {
+            bytes += a.len() + b.len();
+            bytes <= limit
+        })
+        .count()
+}
 
 /// Superseded requests that may finish at once behind a stalled service.
 const FINISHING: usize = 4;
@@ -195,19 +225,23 @@ impl Cache {
         self.open.len() != open
     }
 
-    fn previous(&self, mode: Mode, text: &str) -> Vec<Turn> {
-        if mode == Mode::History {
-            return Vec::new();
+    fn previous(&self, mode: &Mode, text: &str, turns: usize) -> Vec<Turn> {
+        if let Mode::History(Surroundings { turns: lines, .. }) = mode {
+            let pairs = lines.iter().map(|(a, b)| (a.as_str(), b.as_str()));
+            let count = newest(pairs, turns, CONTEXT_BYTES);
+            return lines[lines.len() - count..]
+                .iter()
+                .map(|(a, b)| (a.as_str().into(), b.as_str().into()))
+                .collect();
         }
         self.context()
-            .filter(|(input, _)| mode != Mode::Retry || input.as_ref() != text)
+            .filter(|(input, _)| *mode != Mode::Retry || input.as_ref() != text)
             .cloned()
             .collect()
     }
 
     fn remember(&mut self, order: u64, mode: Mode, input: String, output: Arc<str>, turns: usize) {
-        const BYTES: usize = 4096;
-        if mode == Mode::History {
+        if matches!(mode, Mode::History(_)) {
             return;
         }
         // Commit a replacement only on success. A failed retry leaves the
@@ -245,18 +279,9 @@ impl Cache {
             .context()
             .map(|(a, b)| a.len() + b.len())
             .sum::<usize>();
-        if self.context_len > turns || size > BYTES {
-            let mut bytes = 0;
-            self.context_len = self
-                .recent
-                .iter()
-                .rev()
-                .take(turns.div_ceil(2))
-                .take_while(|(_, (a, b))| {
-                    bytes += a.len() + b.len();
-                    bytes <= BYTES / 2
-                })
-                .count();
+        if self.context_len > turns || size > CONTEXT_BYTES {
+            let pairs = self.recent.iter().map(|(_, (a, b))| (&**a, &**b));
+            self.context_len = newest(pairs, turns.div_ceil(2), CONTEXT_BYTES / 2);
         }
     }
 }
@@ -375,8 +400,15 @@ impl Session {
             tokio::time::sleep_until(until.map_or(ready, |limit| limit.max(ready))).await;
             dispatched.store(true, Ordering::Relaxed);
             let left = Instant::now();
-            let context = cache.lock().unwrap().previous(mode, &text);
             let config = &profiles.active;
+            let context = cache
+                .lock()
+                .unwrap()
+                .previous(&mode, &text, config.context_limit());
+            let line = match &mode {
+                Mode::History(around) => around.line.as_deref(),
+                _ => None,
+            };
             let mut call = api::Call {
                 usage,
                 ..Default::default()
@@ -385,6 +417,7 @@ impl Session {
                 config,
                 &instructions,
                 &context,
+                line,
                 &text,
                 &mut call,
                 |partial| {
@@ -559,15 +592,36 @@ mod tests {
         let mut cache = Cache::default();
         cache.remember(1, Mode::Normal, "風".into(), "wind".into(), 4);
         cache.remember(2, Mode::Normal, "雨".into(), "shower".into(), 4);
-        let previous = cache.previous(Mode::Retry, "雨");
+        let previous = cache.previous(&Mode::Retry, "雨", 4);
         assert_eq!(previous.len(), 1);
         assert_eq!(previous[0].0.as_ref(), "風");
         cache.remember(3, Mode::Retry, "雨".into(), "rain".into(), 4);
         assert_eq!(cache.context_len, 2);
         assert_eq!(cache.recent.len(), 2);
         assert_eq!(cache.recent.back().unwrap().1.1.as_ref(), "rain");
-        assert!(cache.previous(Mode::History, "風").is_empty());
-        cache.remember(4, Mode::History, "風".into(), "breeze".into(), 4);
+        let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+        let around = |turns| {
+            Mode::History(Surroundings {
+                turns,
+                ..Default::default()
+            })
+        };
+        let inputs = |mode: &Mode, turns| {
+            cache
+                .previous(mode, "風", turns)
+                .iter()
+                .map(|(input, _)| input.to_string())
+                .collect::<Vec<_>>()
+        };
+        // An earlier line brings its own surroundings, never the live ones.
+        assert!(inputs(&around(vec![]), 4).is_empty());
+        let earlier = around(vec![pair("朝", "morning"), pair("昼", "noon")]);
+        assert_eq!(inputs(&earlier, 4), ["朝", "昼"]);
+        assert_eq!(inputs(&earlier, 1), ["昼"]);
+        assert!(inputs(&earlier, 0).is_empty());
+        let long = around(vec![pair(&"あ".repeat(1400), "a"), pair("昼", "noon")]);
+        assert_eq!(inputs(&long, 4), ["昼"]);
+        cache.remember(4, earlier, "風".into(), "breeze".into(), 4);
         assert_eq!(cache.context_len, 2);
         assert_eq!(cache.recent.len(), 2);
         assert_eq!(cache.recent.front().unwrap().1.1.as_ref(), "wind");

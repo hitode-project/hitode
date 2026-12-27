@@ -277,6 +277,7 @@ fn download_client() -> Result<reqwest::blocking::Client, String> {
             attempt.follow()
         }
     });
+    // not-android: only macOS updates itself.
     reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(25))
         .timeout(Duration::from_secs(600))

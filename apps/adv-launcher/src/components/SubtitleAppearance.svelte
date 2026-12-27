@@ -38,12 +38,12 @@
   }
 </script>
 
-{#snippet slider(key: "scale" | "width" | "lines" | "transparency", label: string, min: number, max: number)}
+{#snippet slider(key: "scale" | "width" | "transparency", label: string, min: number, max: number)}
   <label class="slider">
     {label}
     <input type="range" aria-label={label} data-pad-default={key === "scale" ? "" : undefined} {min} {max} value={style[key]}
       oninput={(event) => change({ [key]: event.currentTarget.valueAsNumber })} />
-    <span>{style[key]}{key === "lines" ? "" : "%"}</span>
+    <span>{style[key]}%</span>
   </label>
 {/snippet}
 
@@ -71,7 +71,7 @@
         }}>{t("重置")}</button>
       </div>
       <div class="preview" style:--x={position?.x ?? 0.5} style:--y={position?.y ?? 0}>
-        <div class="lines" class:left={style.align === "left"} style:text-align={style.align} style:--lines={style.lines} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
+        <div class="lines" class:left={style.align === "left"} style:text-align={style.align} style:width="{style.width}%" style:font-size="{style.scale}%" style:background={subtitleBackground()}>
           {#if !style.translationOnly}
             <div class="original" lang={language === "ja" ? "en" : "ja"} style:color={style.original}>
               {language === "ja" ? "The rain has stopped. Shall we walk to the station together?" : "雨がやんだ。駅まで一緒に歩こうか？"}
@@ -95,7 +95,6 @@
     <div class="controls">
       {@render slider("scale", t("字号"), 75, 175)}
       {@render slider("width", t("窗口宽度"), 45, 100)}
-      {@render slider("lines", t("最大行数"), 1, 6)}
       {@render slider("transparency", t("背景透明度"), 0, 100)}
       {#if reader}
         <div class="mode">
@@ -170,13 +169,8 @@
   .position [aria-pressed="true"] { color: var(--accent); background: var(--sel); }
   .lines.left div { text-wrap: wrap; }
   .lines div {
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: var(--lines);
-    line-clamp: var(--lines);
     text-wrap: balance;
     overflow-wrap: anywhere;
-    overflow: hidden;
   }
   .lines .original { font-size: 0.9em; margin-bottom: 0.16em; }
   .lines div:last-child { font-weight: 600; }

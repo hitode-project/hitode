@@ -191,6 +191,8 @@ test("subtitle shortcuts round-trip through the quick wheel and on-screen keys",
   const stored = normalizeStoredKeyLayouts({ radial, profiles: [{ id: "p", name: "P", items }] });
   assert.deepEqual(stored.profiles.find(p => p.id === "p")?.items.map(item => item.type === "key" && item.binding), SUBTITLE_BINDINGS);
   assert.deepEqual(stored.radial.slice(0, radial.length), SUBTITLE_BINDINGS.map(binding => ({ binding, latch: false })));
+  const renamed = normalizeStoredKeyLayouts({ radial: [{ binding: { ...SUBTITLE_BINDINGS[2], label: "旧名" }, latch: false }] });
+  assert.deepEqual(renamed.radial[0]?.binding, SUBTITLE_BINDINGS[2]);
 });
 
 test("the radial and pen shortcuts can take a screenshot, on-screen keys cannot", () => {
