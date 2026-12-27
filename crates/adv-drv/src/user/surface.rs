@@ -19,13 +19,11 @@ use crate::{Provider, free_slot, slot, write_words};
 pub(super) const FUNCS: [&str; 3] = ["SurfaceSetClip", "SurfaceFlush", "SurfaceDestroy"];
 /// `sizeof(struct window_surface)` (i386); the driver adds no fields.
 const SURFACE_SIZE: u32 = 108;
-const DCX_WINDOW: u32 = 1;
 const WS_MINIMIZE: u32 = 0x2000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
 const SWP_NOSIZE: u32 = 0x1;
 const SWP_NOZORDER: u32 = 0x4;
 const SWP_NOACTIVATE: u32 = 0x10;
-const DCX_CACHE: u32 = 2;
 const D3DDDIFMT_A8R8G8B8: u32 = 21;
 /// hDc and hBitmap in `D3DKMT_CREATEDCFROMMEMORY` (i386).
 const CREATED_DC: u32 = 28;
@@ -146,57 +144,53 @@ fn wrap(
 ) -> Outcome {
     let pitch = width * 4;
     let pixels = check!(env.sys.vm.alloc(env.cpu, storage(pitch, height), Prot::RW));
-    let flags = DCX_CACHE | DCX_WINDOW;
-    call(
-        env,
-        "NtUserGetDCEx",
-        [hwnd, 0, flags],
-        move |env, device| {
-            let device = device.value();
-            let desc = check!(slot(env));
-            let words = [
-                pixels,
-                D3DDDIFMT_A8R8G8B8,
-                width,
-                height,
-                pitch,
-                device,
-                0,
-                0,
-                0,
-            ];
-            check!(write_words(env, desc, &words));
-            call(
-                env,
-                "NtGdiDdDDICreateDCFromMemory",
-                [desc],
-                move |env, status| {
-                    let created = check!(env.cpu.read_u32(desc + CREATED_DC));
-                    let bitmap = check!(env.cpu.read_u32(desc + CREATED_BITMAP));
-                    free_slot(env, desc);
-                    if status.value() != 0 {
-                        let _ = env.sys.vm.free(env.cpu, pixels);
-                        return call(env, "NtUserReleaseDC", [hwnd, device], |_, _| {
-                            Outcome::Return(1)
-                        });
-                    }
-                    call(env, "NtGdiDeleteObjectApp", [created], move |env, _| {
-                        call(env, "NtUserReleaseDC", [hwnd, device], move |env, _| {
-                            surface(
-                                env,
-                                hwnd,
-                                layered,
-                                bounds,
-                                output,
-                                (pixels, bitmap),
-                                (width, height, pitch),
-                            )
-                        })
+    // The window is still being created. A window DC here would cache
+    // the hidden desktop's empty visible region for the first GetDC(NULL).
+    call(env, "NtGdiCreateCompatibleDC", [0], move |env, device| {
+        let device = device.value();
+        let desc = check!(slot(env));
+        let words = [
+            pixels,
+            D3DDDIFMT_A8R8G8B8,
+            width,
+            height,
+            pitch,
+            device,
+            0,
+            0,
+            0,
+        ];
+        check!(write_words(env, desc, &words));
+        call(
+            env,
+            "NtGdiDdDDICreateDCFromMemory",
+            [desc],
+            move |env, status| {
+                let created = check!(env.cpu.read_u32(desc + CREATED_DC));
+                let bitmap = check!(env.cpu.read_u32(desc + CREATED_BITMAP));
+                free_slot(env, desc);
+                if status.value() != 0 {
+                    let _ = env.sys.vm.free(env.cpu, pixels);
+                    return call(env, "NtGdiDeleteObjectApp", [device], |_, _| {
+                        Outcome::Return(1)
+                    });
+                }
+                call(env, "NtGdiDeleteObjectApp", [created], move |env, _| {
+                    call(env, "NtGdiDeleteObjectApp", [device], move |env, _| {
+                        surface(
+                            env,
+                            hwnd,
+                            layered,
+                            bounds,
+                            output,
+                            (pixels, bitmap),
+                            (width, height, pitch),
+                        )
                     })
-                },
-            )
-        },
-    )
+                })
+            },
+        )
+    })
 }
 
 fn surface(

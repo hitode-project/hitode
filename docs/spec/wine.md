@@ -383,6 +383,8 @@ when its guest device window is hidden.
 **Rule**: The driver MUST report one 2560x1440 monitor, so win32u never clamps a framed 1920x1080 game window. The mode list MUST include it. Its work area MUST leave out a 40-pixel taskbar at the bottom.
 **Verification**: Test
 
+`EnumDisplayMonitors` MUST report the full monitor through the first screen DC returned by `GetDC(NULL)` after desktop creation.
+
 ### WINE-GFX-10 Window planes
 
 **Rule**: The largest shown top-level window MUST be the base, whose frames come from its front while one presents it, else from its surface. Other shown windows in front of it MUST show over it in z-order, each its own layer at a whole scale near native windows'. A plane that appears, moves, changes or goes away MUST show the base beneath again without a guest draw.
