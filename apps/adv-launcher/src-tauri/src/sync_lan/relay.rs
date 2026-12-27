@@ -24,7 +24,7 @@ pub(super) fn verify_push(
             if head.deleted_at.is_some() || old == Some(head) {
                 continue;
             }
-            for id in std::iter::once(&head.head_rev).chain(&head.pinned_revs) {
+            for (id, digest) in inbox::revisions(head) {
                 // A pull can publish this device's own revision back to it.
                 // Such a revision need not have crossed the wire as PutRev.
                 let (rev, local) = match save_sync::load_cached_remote_revision(data, id) {
@@ -36,7 +36,6 @@ pub(super) fn verify_push(
                         (local, true)
                     }
                 };
-                let digest = (id == &head.head_rev).then_some(head.content_digest.as_str());
                 if !rev.matches_head(id, work, set, digest) {
                     return Err("LAN save revision does not match its head".into());
                 }
@@ -56,7 +55,81 @@ pub(super) fn verify_push(
 
 pub(super) struct Receipt {
     pub etag: String,
-    pub changed: BTreeSet<String>,
+    pub changed: usize,
+    pub pending: BTreeSet<String>,
+}
+
+// On startup and after queue failures a local presence pass finishes any
+// interrupted handoffs, even if the original sender has gone offline.
+static RETRY: AtomicBool = AtomicBool::new(true);
+
+pub(super) fn recover(data: &Path, cfg: &LanConfig, games: &GamesProvider, full: bool) {
+    if !RETRY.swap(false, Ordering::AcqRel) && !full {
+        return;
+    }
+    for peer in &cfg.peers {
+        if recover_peer(data, &peer.device_id, games).is_err() {
+            RETRY.store(true, Ordering::Release);
+        }
+    }
+}
+
+fn recover_peer(data: &Path, peer: &str, games: &GamesProvider) -> Result<(), String> {
+    let path = lan_inbox_head_path(data, peer)?;
+    if let Some(record) = inbox::Record::read(&path, peer)?
+        && !record.pending.is_empty()
+    {
+        enqueue(data, peer, &record.pending, &doc_etag(&record.doc)?, games)?;
+    }
+    Ok(())
+}
+
+impl Receipt {
+    pub fn relay(&self, data: &Path, peer: &str, games: &GamesProvider) {
+        if !self.pending.is_empty()
+            && enqueue(data, peer, &self.pending, &self.etag, games).is_err()
+        {
+            RETRY.store(true, Ordering::Release);
+            eprintln!("could not queue received LAN saves for repository sync");
+        }
+    }
+}
+
+fn enqueue(
+    data: &Path,
+    peer: &str,
+    pending: &BTreeSet<String>,
+    etag: &str,
+    games: &GamesProvider,
+) -> Result<(), String> {
+    let cloud = crate::sync_cloud::load_cloud_config(data);
+    let lan = load_lan_config(data)?;
+    if !lan.enabled || !lan.peers.iter().any(|p| p.device_id == peer) {
+        return Ok(());
+    }
+    if cloud.enabled && cloud.auto_sync_on_exit {
+        let state = save_sync::load_sync_state(data)?;
+        let own = save_sync::load_or_create_device_identity(data).map_err(|e| e.to_string())?;
+        for game in games(None) {
+            if let Some(work) = save_sync::resolve_work_key(&game, &state, &own.device_id, None)
+                && pending.contains(&work)
+                && has_pending_inbox_for_work(data, &game.id, Some(&work))
+            {
+                crate::sync_cloud::enqueue_from_inbox(data, &game.id)?;
+            }
+        }
+    }
+    // Never acknowledge another receipt which arrived while enqueueing.
+    let _guard = lock_lan_state();
+    let path = lan_inbox_head_path(data, peer)?;
+    if let Some(mut record) = inbox::Record::read(&path, peer)?
+        && !record.pending.is_empty()
+        && doc_etag(&record.doc)? == etag
+    {
+        record.pending.clear();
+        write_json_atomic(&path, &record).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Sequence changes alone (including duplicate deliveries by another
@@ -75,34 +148,4 @@ pub(super) fn changed(
         })
         .map(|(work, _)| work.clone())
         .collect()
-}
-
-pub(super) fn enqueue(
-    data: &Path,
-    peer: &str,
-    changed: &BTreeSet<String>,
-    games: &GamesProvider,
-) -> Result<(), String> {
-    if changed.is_empty() {
-        return Ok(());
-    }
-    let cloud = crate::sync_cloud::load_cloud_config(data);
-    if !cloud.enabled || !cloud.auto_sync_on_exit {
-        return Ok(());
-    }
-    let lan = load_lan_config(data)?;
-    if !lan.enabled || !lan.peers.iter().any(|p| p.device_id == peer) {
-        return Ok(());
-    }
-    let state = save_sync::load_sync_state(data)?;
-    let own = save_sync::load_or_create_device_identity(data).map_err(|e| e.to_string())?;
-    for game in games(None) {
-        if let Some(work) = save_sync::resolve_work_key(&game, &state, &own.device_id, None)
-            && changed.contains(&work)
-            && has_pending_inbox_for_work(data, &game.id, Some(&work))
-        {
-            crate::sync_cloud::enqueue_from_inbox(data, &game.id)?;
-        }
-    }
-    Ok(())
 }

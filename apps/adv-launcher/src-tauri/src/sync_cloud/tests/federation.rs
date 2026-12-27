@@ -518,3 +518,37 @@ fn audit_synthetic_lan_conflict_when_inbox_copy_is_incomplete() {
     assert_eq!(lan.disposition(), ReportDisposition::NeedsResolution);
     assert_eq!(repo.disposition(), ReportDisposition::NeedsResolution);
 }
+
+// spec: HOST-SAVE-11
+#[test]
+fn a_lan_deletion_reaches_all_stores_after_the_sender_goes_offline() {
+    use files::deletion::{audit_play_side, audit_side};
+    let Federation {
+        server,
+        _dav,
+        pc,
+        lan,
+        hosted,
+        folder,
+        web,
+        ..
+    } = federation();
+    pc.write_save(SLOT, b"main");
+    synced(&pc);
+    audit_play_side(&pc, b"side");
+    synced(&pc);
+    for d in [&hosted, &folder, &web] {
+        synced(d);
+        assert!(audit_side(d).is_some());
+    }
+    direct(&lan, &pc, &server);
+    let side = audit_side(&lan).unwrap();
+    crate::save_sets::delete_save_set_core(&lan.data_dir, &lan.game.id, &side.set_id).unwrap();
+    direct(&lan, &pc, &server);
+    assert!(audit_side(&pc).is_some());
+    for d in [&pc, &hosted, &web, &folder] {
+        synced(d);
+        assert!(audit_side(d).is_none(), "{}", d.game.id);
+        assert_eq!(d.read_save(SLOT), b"main");
+    }
+}

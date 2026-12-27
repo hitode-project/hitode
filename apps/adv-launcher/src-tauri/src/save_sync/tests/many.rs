@@ -593,3 +593,29 @@ fn a_remote_deletion_keeps_a_local_recovery_snapshot() {
 }
 
 mod during_transfer;
+
+// spec: HOST-SAVE-11
+#[test]
+fn a_deletion_waits_until_the_recovery_copy_is_readable() {
+    let remote = MemorySyncTransport::new();
+    let (mac, phone) = (device("Mac"), device("Phone"));
+    deleted_set(&remote, &mac, &phone);
+    let cas = CasStore::new(&phone.data_dir);
+    let (sha, _) = cas.put_blob("s.sav", b"side").unwrap();
+    let blob = phone
+        .data_dir
+        .join("save-store/blobs")
+        .join(&sha[..2])
+        .join(format!("{sha}.blob"));
+    let bytes = std::fs::read(&blob).unwrap();
+    std::fs::write(&blob, b"incomplete").unwrap();
+    let failed = phone.sync(&remote);
+    assert!(
+        failed.is_err() || failed.unwrap().disposition() == ReportDisposition::IncompleteRetryable
+    );
+    std::fs::write(&blob, bytes).unwrap();
+    assert_eq!(sets(&phone).len(), 2);
+    settled(&phone, &remote, "retry");
+    assert_eq!(sets(&phone).len(), 1);
+    assert_eq!(slot(&phone), "main");
+}

@@ -738,6 +738,8 @@ Optional subtitle settings travel in protected device heads under the portable w
 
 An older LAN sequence or a different save under the same sequence MUST NOT receive a successful delivery receipt. Retries can supplement missing sets.
 
+A partial transfer advances only the sets received. A direct push carries only the selected work. The inbox retains pending handoffs until the outbox accepts them, including across a restart without the sender.
+
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
@@ -781,6 +783,8 @@ Copying files into a tracked live save location counts as local progress when th
 Each newly captured head records its lineage before offline cleanup. Only an initial save without prior progress may fast-forward by digest alone.
 
 A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. A relay never widens a deletion to later or unrelated saves. A remote deletion requires an exact match with the inactive local revision and a recovery backup in a remaining set.
+
+A relay checks this device’s previous publication for the same work, set, revision and digest. Before unlinking the set, it verifies that the recovery copy has every file. An unsuccessful index write leaves the original data intact.
 
 Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. A conflict choice requires the same set of observed heads, including copies under the local identity. On cloud servers they are replaced only if they are still the ones that were compared.
 

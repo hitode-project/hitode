@@ -3840,7 +3840,9 @@ pub fn execute_import_core(
                     Some(previous) => {
                         let _ = save_set_meta(roots.data_dir, previous);
                     }
-                    None => remove_set_storage(roots.data_dir, &game.id, &target_meta.set_id),
+                    None => {
+                        let _ = remove_set_storage(roots.data_dir, &game.id, &target_meta.set_id);
+                    }
                 }
             }
             return Err(e);
@@ -3944,19 +3946,20 @@ fn compose_import_revision(
 }
 
 /// Removes a save set from its game's index, the slot ledger and the store.
-pub(crate) fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) {
-    if let Ok(mut index) = ensure_game_sets(data_dir, game_id, None) {
-        index.set_ids.retain(|id| id != set_id);
-        index.by_launch_key.retain(|_, v| v != set_id);
-        if index.temporary_revert_to.as_deref() == Some(set_id) {
-            index.temporary_revert_to = None;
-        }
-        let _ = save_game_sets(data_dir, game_id, &index);
+pub(crate) fn remove_set_storage(data_dir: &Path, game_id: &str, set_id: &str) -> io::Result<()> {
+    let mut index = ensure_game_sets(data_dir, game_id, None)?;
+    index.set_ids.retain(|id| id != set_id);
+    index.by_launch_key.retain(|_, v| v != set_id);
+    if index.temporary_revert_to.as_deref() == Some(set_id) {
+        index.temporary_revert_to = None;
     }
+    // Unlink first. A failed index write must leave the referenced data intact.
+    save_game_sets(data_dir, game_id, &index)?;
     purge_ledger(data_dir, |entry| entry.set_id == set_id);
     if let Ok(dir) = set_dir(data_dir, set_id) {
         let _ = fs::remove_dir_all(dir);
     }
+    Ok(())
 }
 
 /// Tracks every registry subtree an import wrote, so switching sets later
@@ -4727,7 +4730,7 @@ pub(crate) fn delete_save_set_core(
             .and_then(|id| load_revision(data_dir, set_id, id));
         crate::save_sync::record_set_tombstone(data_dir, work_key, sync_set_id, last.as_ref())?;
     }
-    remove_set_storage(data_dir, game_id, set_id);
+    remove_set_storage(data_dir, game_id, set_id).map_err(|e| e.to_string())?;
     let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));
     Ok(())
 }
@@ -8077,7 +8080,7 @@ mod tests {
                 .any(|r| r.pinned)
         );
 
-        remove_set_storage(&data, "g1", &set_b.set_id);
+        remove_set_storage(&data, "g1", &set_b.set_id).unwrap();
         let ledger = load_physical_slots(&data);
         assert!(ledger.file_slots.values().all(|e| e.set_id != set_b.set_id));
         assert!(

@@ -33,7 +33,9 @@
 //!    including the holder's own device head. It never extends peer sync or
 //!    library grants to any other device.
 
+mod inbox;
 mod observation;
+mod prefetch;
 mod relay;
 
 use crate::library::{self, LibraryGame};
@@ -1582,12 +1584,10 @@ fn list_inbox_device_ids(data_dir: &Path, trusted_ids: &BTreeSet<String>) -> Vec
 
 fn load_inbox_heads(data_dir: &Path, peer_id: &str) -> Option<DeviceHeadsDoc> {
     let path = lan_inbox_head_path(data_dir, peer_id).ok()?;
-    let bytes = fs::read(&path).ok()?;
-    let doc = serde_json::from_slice::<DeviceHeadsDoc>(&bytes).ok()?;
-    if save_sync::validate_device_heads(&doc, peer_id).is_err() {
-        return None;
-    }
-    Some(doc)
+    inbox::Record::read(&path, peer_id)
+        .ok()
+        .flatten()
+        .map(|record| record.doc)
 }
 
 /// The documents of every device in the inbox.
@@ -1601,28 +1601,6 @@ pub(crate) fn inbox_docs(data_dir: &Path) -> Vec<DeviceHeadsDoc> {
         .collect()
 }
 
-fn check_same_sequence(existing: &DeviceHeadsDoc, doc: &DeviceHeadsDoc) -> Result<(), String> {
-    if doc.seq == existing.seq {
-        // The same snapshot can arrive in parts, including through
-        // prefetch. A retry may fill gaps but cannot change a saved head.
-        for (work, incoming) in &doc.works {
-            let Some(known) = existing.works.get(work) else {
-                continue;
-            };
-            for (set, head) in incoming {
-                if let Some(previous) = known.get(set)
-                    && (previous.head_rev != head.head_rev
-                        || previous.content_digest != head.content_digest
-                        || previous.deleted_at != head.deleted_at)
-                {
-                    return Err("LAN save changed without advancing its sequence".into());
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 fn store_inbox_heads(
     data_dir: &Path,
     authenticated_peer_id: &str,
@@ -1630,51 +1608,23 @@ fn store_inbox_heads(
     is_full_snapshot: bool,
 ) -> Result<relay::Receipt, String> {
     save_sync::validate_device_heads(doc, authenticated_peer_id)?;
+    // Do not nest the settings lock inside the inbox lock.
+    let cloud = crate::sync_cloud::load_cloud_config(data_dir);
     let _guard = lock_lan_state();
     let path = lan_inbox_head_path(data_dir, authenticated_peer_id)?;
     observation::check(data_dir, doc)?;
-    let previous = load_inbox_heads(data_dir, authenticated_peer_id);
-    let changed = relay::changed(previous.as_ref(), doc);
-    let merged = if let Some(mut existing) = previous {
-        if doc.seq < existing.seq {
-            // PutHeadsOk acknowledges delivery, even to older clients. The
-            // existing document's tag is not a receipt for this transmission.
-            return Err("LAN inbox already has a newer snapshot".into());
-        }
-        check_same_sequence(&existing, doc)?;
-        if is_full_snapshot && doc.seq > existing.seq {
-            let mut next = doc.clone();
-            next.updated_at = next.updated_at.max(existing.updated_at);
-            next
-        } else {
-            // Active per-game push: merge incoming works into existing inbox so
-            // other works previously prefetched or pushed from this peer remain intact.
-            existing.device_name = doc.device_name.clone();
-            existing.platform = doc.platform.clone();
-            existing.seq = existing.seq.max(doc.seq);
-            existing.updated_at = existing.updated_at.max(doc.updated_at);
-            existing.subtitles.merge_push(doc);
-            existing
-                .play_history
-                .retain(|key, _| !doc.works.contains_key(key));
-            existing.play_history.extend(doc.play_history.clone());
-            for (wk, sets) in &doc.works {
-                existing
-                    .works
-                    .entry(wk.clone())
-                    .or_default()
-                    .extend(sets.clone());
-            }
-            existing
-        }
-    } else {
-        doc.clone()
-    };
+    let previous = inbox::Record::read(&path, authenticated_peer_id)?;
+    let changed = relay::changed(previous.as_ref().map(|record| &record.doc), doc);
+    let mut merged = inbox::Record::merge(previous, doc, is_full_snapshot)?;
+    if cloud.enabled && cloud.auto_sync_on_exit {
+        merged.pending.extend(changed.iter().cloned());
+    }
     write_json_atomic(&path, &merged).map_err(|e| e.to_string())?;
     observation::delivered(data_dir, doc)?;
     Ok(relay::Receipt {
-        etag: doc_etag(&merged)?,
-        changed,
+        etag: doc_etag(&merged.doc)?,
+        changed: changed.len(),
+        pending: merged.pending,
     })
 }
 
@@ -1819,7 +1769,7 @@ impl SyncTransport for LocalInboxTransport {
         if !cfg.enabled || !cfg.peers.iter().any(|p| p.device_id == device_id) {
             return Ok(HeadFetchResult::NotFound);
         }
-        let Some(doc) = observation::view(&self.data_dir, device_id) else {
+        let Some(doc) = observation::view(&self.data_dir, device_id)? else {
             return Ok(HeadFetchResult::NotFound);
         };
         let etag = doc_etag(&doc)?;
@@ -2204,6 +2154,11 @@ impl SyncTransport for LanPeerTransport {
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for GetHeads".into()),
         }
+    }
+
+    // Acknowledgements cached for other works can lag the peer's passive prefetch.
+    fn incremental_heads(&self) -> bool {
+        true
     }
 
     /// Only this connection writes this device's document on the peer.
@@ -3605,16 +3560,7 @@ fn handle_rpc_request(
                     .and_then(|()| store_inbox_heads(data_dir, authenticated_peer_id, &doc, false));
             match received {
                 Ok(receipt) => {
-                    if relay::enqueue(
-                        data_dir,
-                        authenticated_peer_id,
-                        &receipt.changed,
-                        games_provider,
-                    )
-                    .is_err()
-                    {
-                        eprintln!("could not queue received LAN saves for repository sync");
-                    }
+                    receipt.relay(data_dir, authenticated_peer_id, games_provider);
                     (
                         LanResponse::PutHeadsOk {
                             etag: Some(receipt.etag),
@@ -4801,14 +4747,14 @@ fn collect_into_inbox(
         return Ok(());
     };
     for head in sets.values().filter(|head| head.deleted_at.is_none()) {
-        for rev_id in std::iter::once(&head.head_rev).chain(&head.pinned_revs) {
+        for (rev_id, digest) in inbox::revisions(head) {
             if let Err(error) = save_sync::download_revision_and_blobs(
                 data_dir,
                 transport,
                 rev_id,
                 work_key,
                 &head.sync_set_id,
-                (rev_id == &head.head_rev).then_some(head.content_digest.as_str()),
+                digest,
             ) {
                 observation::remember(data_dir, &doc, work_key)?;
                 return Err(error);
@@ -4817,9 +4763,7 @@ fn collect_into_inbox(
     }
     // Use the sequence that supplied these heads. Merge under the inbox
     // lock so a concurrent push to another work cannot be rolled back.
-    let mut selected = doc;
-    selected.works.retain(|key, _| key == work_key);
-    store_inbox_heads(data_dir, peer, &selected, false).map(|_| ())
+    store_inbox_heads(data_dir, peer, &doc.for_work(work_key), false).map(|_| ())
 }
 
 fn candidate_peer_addrs(
@@ -5169,6 +5113,7 @@ struct PeerPresenceState {
     last_seen_at: Option<u64>,
     addr: Option<String>,
     last_etag: Option<String>,
+    retry_prefetch: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -5519,177 +5464,12 @@ pub fn push_after_game_exit(app: &tauri::AppHandle, game_id: &str) {
     });
 }
 
-const PREFETCH_MAX_BYTES_PER_PEER: usize = 64 * 1024 * 1024;
-const PREFETCH_DEADLINE_SECS: u64 = 8;
-
-/// Ensures one remote revision and every blob it references are present and
-/// SHA-256 verified in local storage, respecting byte and time budgets.
-#[allow(clippy::too_many_arguments)]
-fn prefetch_one_revision(
-    data_dir: &Path,
-    cas: &CasStore,
-    transport: &LanPeerTransport,
-    rev_id: &str,
-    work_key: &str,
-    sync_set_id: &str,
-    digest: Option<&str>,
-    bytes_used: &mut usize,
-    deadline: std::time::Instant,
-) -> Result<bool, String> {
-    if !valid_id(rev_id) {
-        return Ok(false);
-    }
-    let rev = match save_sync::load_cached_remote_revision(data_dir, rev_id) {
-        Some(cached) => cached,
-        None => {
-            if std::time::Instant::now() >= deadline {
-                return Ok(false);
-            }
-            let Some(fetched) = transport.get_revision(rev_id)? else {
-                return Ok(false);
-            };
-            if save_sync::validate_remote_revision(&fetched).is_err() {
-                return Ok(false);
-            }
-            fetched
-        }
-    };
-    if !rev.matches_head(rev_id, work_key, sync_set_id, digest) {
-        return Ok(false);
-    }
-    for g in &rev.groups {
-        for f in &g.files {
-            if !save_sync::valid_sha256(&f.sha256) {
-                return Ok(false);
-            }
-            if !cas.has_valid_blob(&f.sha256) {
-                if std::time::Instant::now() >= deadline
-                    || *bytes_used >= PREFETCH_MAX_BYTES_PER_PEER
-                {
-                    return Ok(false);
-                }
-                let raw = transport.get_blob(&f.sha256)?;
-                *bytes_used = bytes_used.saturating_add(raw.len());
-                cas.put_raw_blob(&f.sha256, &raw)?;
-            }
-        }
-    }
-    Ok(
-        !(save_sync::load_cached_remote_revision(data_dir, rev_id).is_none()
-            && save_sync::store_cached_remote_revision(data_dir, &rev).is_err()),
-    )
-}
-
-/// Fetches a paired peer's signed heads, missing revisions (including pinned
-/// revisions), and verified CAS blobs for locally installed games into
-/// `lan-inbox/` without ever touching live game directories (`HOST-SAVE-9`).
-/// Only commits the new ETag when every installed work completed cleanly.
-fn prefetch_peer_to_inbox(
-    data_dir: &Path,
-    transport: &LanPeerTransport,
-    peer_id: &str,
-    prev_etag: Option<&str>,
-    installed_work_keys: &BTreeSet<String>,
-    games: &GamesProvider,
-) -> Result<(Option<String>, usize), String> {
-    let fetched = transport.get_device_heads(peer_id, prev_etag)?;
-    match fetched {
-        HeadFetchResult::NotModified => Ok((prev_etag.map(str::to_owned), 0)),
-        HeadFetchResult::NotFound => Ok((None, 0)),
-        HeadFetchResult::Fetched { doc, etag } => {
-            let doc = *doc;
-            save_sync::validate_device_heads(&doc, peer_id)?;
-            let cas = CasStore::new(data_dir);
-            let deadline = std::time::Instant::now() + Duration::from_secs(PREFETCH_DEADLINE_SECS);
-            let mut bytes_used = 0usize;
-            let mut all_complete = true;
-            let mut verified_works: BTreeMap<String, BTreeMap<String, save_sync::RemoteSetHead>> =
-                BTreeMap::new();
-
-            for (wk, sets) in &doc.works {
-                if !installed_work_keys.is_empty() && !installed_work_keys.contains(wk) {
-                    continue;
-                }
-                let mut verified_sets = BTreeMap::new();
-                for (ssid, rhead) in sets {
-                    if rhead.deleted_at.is_some() {
-                        verified_sets.insert(ssid.clone(), rhead.clone());
-                        continue;
-                    }
-                    if rhead.head_rev.is_empty() || !valid_id(&rhead.head_rev) {
-                        continue;
-                    }
-                    let head_ok = prefetch_one_revision(
-                        data_dir,
-                        &cas,
-                        transport,
-                        &rhead.head_rev,
-                        wk,
-                        ssid,
-                        Some(&rhead.content_digest),
-                        &mut bytes_used,
-                        deadline,
-                    )?;
-                    if !head_ok {
-                        all_complete = false;
-                        continue;
-                    }
-                    let mut pinned_ok = true;
-                    for pin_id in &rhead.pinned_revs {
-                        if !prefetch_one_revision(
-                            data_dir,
-                            &cas,
-                            transport,
-                            pin_id,
-                            wk,
-                            ssid,
-                            None,
-                            &mut bytes_used,
-                            deadline,
-                        )? {
-                            pinned_ok = false;
-                            all_complete = false;
-                            break;
-                        }
-                    }
-                    if pinned_ok {
-                        verified_sets.insert(ssid.clone(), rhead.clone());
-                    }
-                }
-                if !verified_sets.is_empty() {
-                    verified_works.insert(wk.clone(), verified_sets);
-                }
-            }
-
-            if !verified_works.is_empty() {
-                let mut filtered_doc = doc.clone();
-                filtered_doc.works = verified_works;
-                let full = all_complete && filtered_doc.works.len() == doc.works.len();
-                let receipt = store_inbox_heads(data_dir, peer_id, &filtered_doc, full)?;
-                relay::enqueue(data_dir, peer_id, &receipt.changed, games)?;
-                let next_etag = if all_complete {
-                    etag.or(Some(receipt.etag))
-                } else {
-                    prev_etag.map(str::to_owned)
-                };
-                return Ok((next_etag, receipt.changed.len()));
-            }
-            let next_etag = if all_complete {
-                etag.or_else(|| prev_etag.map(str::to_owned))
-            } else {
-                prev_etag.map(str::to_owned)
-            };
-            Ok((next_etag, 0))
-        }
-    }
-}
-
 /// Lightweight LAN presence probe and opportunistic reunion:
 /// - `full = false`: pure UDP probe (~60B packet, 400ms window, zero Bonjour churn).
 /// - `full = true`: UDP + platform mDNS/Bonjour/NSD (used on startup, foreground, manual refresh).
 ///
 /// When an online peer transitions from offline to online, `full` is set, or
-/// locally pending LAN pushes exist for that peer (and no game is running),
+/// LAN sends or budget-limited pulls remain pending (and no game is running),
 /// opens one authenticated session to pre-pull newer saves into `lan-inbox/`
 /// and flush pending local pushes.
 pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbeResult, String> {
@@ -5769,7 +5549,9 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             {
                 candidate_addrs.push(last.clone());
             }
-            if !candidate_addrs.is_empty() && (became_online || full || has_pending_for_peer) {
+            if !candidate_addrs.is_empty()
+                && (became_online || full || has_pending_for_peer || prev.retry_prefetch)
+            {
                 to_reconcile.push((peer.clone(), candidate_addrs, prev.last_etag.clone()));
             }
             views.push(LanPeerPresenceView {
@@ -5786,13 +5568,16 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
     let mut pulled_games = 0usize;
     let mut pushed_games = 0usize;
 
+    let games = app_games_provider(app);
+    if !is_running() {
+        relay::recover(&data_dir, &cfg, &games, full);
+    }
     if !is_running() && !to_reconcile.is_empty() {
         let drive_c = crate::save_sets::drive_c_for(app);
         let sync_state = save_sync::load_sync_state(&data_dir)?;
         let own_device = save_sync::load_or_create_device_identity(&data_dir)
             .map(|d| d.device_id)
             .unwrap_or_default();
-        let games = app_games_provider(app);
         let installed_work_keys: BTreeSet<String> = games(None)
             .into_iter()
             .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, &own_device, None))
@@ -5833,21 +5618,20 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                 v.addr = Some(connected_addr);
             }
 
-            if let Ok((next_etag, updated_works)) = prefetch_peer_to_inbox(
-                &data_dir,
-                &transport,
+            if let Ok(pull) = prefetch::Transfer::new(&data_dir, &transport).pull(
                 &peer.device_id,
                 prev_etag.as_deref(),
                 &installed_work_keys,
                 &games,
             ) {
-                pulled_games += updated_works;
+                pulled_games += pull.changed;
                 let mut map = runtime
                     .presence
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(entry) = map.get_mut(&peer.device_id) {
-                    entry.last_etag = next_etag;
+                    entry.last_etag = pull.etag;
+                    entry.retry_prefetch = pull.retry;
                 }
             }
 

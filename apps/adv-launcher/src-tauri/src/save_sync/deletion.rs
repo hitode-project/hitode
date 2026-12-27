@@ -2,6 +2,32 @@
 //! of what the deleting device had already seen.
 use super::*;
 
+/// A local-only pass has no outgoing index. Look for this device's own
+/// recorded publication, scoped to the same work, set and exact revision.
+pub(super) fn published(
+    state: &SyncLocalState,
+    transport: &dyn SyncTransport,
+    own: &DeviceHeadsDoc,
+    work: &str,
+    set: &str,
+    rev: &SaveRevision,
+) -> bool {
+    let matches = |doc: &DeviceHeadsDoc| {
+        doc.device_id == own.device_id
+            && doc
+                .works
+                .get(work)
+                .and_then(|sets| sets.get(set))
+                .is_some_and(|h| {
+                    h.deleted_at.is_none()
+                        && h.head_rev == rev.rev_id
+                        && h.content_digest == rev.content_digest
+                })
+    };
+    matches(own)
+        || (transport.is_local_only() && state.remote_head_cache.values().any(|c| matches(&c.doc)))
+}
+
 pub(super) fn covers(
     data: &Path,
     transport: &dyn SyncTransport,
@@ -52,6 +78,13 @@ pub(super) fn backup(
         || rev.content_digest != compute_content_digest(&rev.groups, &rev.registry_groups)
     {
         return Err("local deletion snapshot changed".into());
+    }
+    let cas = CasStore::new(data);
+    if revision_blob_shas(&rev.groups)
+        .iter()
+        .any(|sha| !cas.has_valid_blob(sha))
+    {
+        return Err("local deletion snapshot has missing or damaged content".into());
     }
     rev.kind = RevisionKind::PreSync;
     rev.rev_id = new_random_id("rev");

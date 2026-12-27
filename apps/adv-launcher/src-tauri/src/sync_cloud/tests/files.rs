@@ -379,7 +379,7 @@ pub(super) fn audit_heads(dev: &TestCloudDevice) -> save_sync::DeviceHeadsDoc {
     *doc
 }
 
-mod deletion;
+pub(super) mod deletion;
 mod replicas;
 mod stale;
 

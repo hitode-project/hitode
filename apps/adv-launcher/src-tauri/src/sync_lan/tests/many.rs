@@ -474,15 +474,8 @@ fn incomplete_or_misplaced_heads_cannot_replace_an_acknowledged_save() {
     assert_eq!(desktop.read_save(SLOT), b"verified replacement");
 }
 
-// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-22
-#[test]
-fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
+fn setup_repository(pc: &TestPeerEnv) -> PathBuf {
     use crate::sync_cloud::{self, CloudBackendConfig, CloudConfigureInput};
-
-    let pc = TestPeerEnv::new("prefetch", "Desktop", "v4492");
-    let phone = TestPeerEnv::new("player", "Phone", "v4492");
-    let server = listen(&phone);
-    pair(&pc, &phone, &server);
     let dir = pc.root.join("folder");
     fs::create_dir(&dir).unwrap();
     sync_cloud::configure_cloud(
@@ -502,6 +495,19 @@ fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
         },
     )
     .unwrap();
+    dir
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-22
+#[test]
+fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
+    use crate::sync_cloud;
+
+    let pc = TestPeerEnv::new("prefetch", "Desktop", "v4492");
+    let phone = TestPeerEnv::new("player", "Phone", "v4492");
+    let server = listen(&phone);
+    pair(&pc, &phone, &server);
+    let dir = setup_repository(&pc);
     let peer = snapshot(&phone).device_id;
     let t = LanPeerTransport::connect(
         &pc.data_dir,
@@ -510,21 +516,30 @@ fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
         Duration::from_secs(2),
     )
     .unwrap();
-    let pull = || {
-        prefetch_peer_to_inbox(
-            &pc.data_dir,
-            &t,
-            &peer,
-            None,
-            &BTreeSet::from(["vndb:v4492".to_owned()]),
-            &pc.games_provider(),
-        )
-        .unwrap()
-        .1
+    let fetch = |transfer: prefetch::Transfer<'_>| {
+        transfer
+            .pull(
+                &peer,
+                None,
+                &BTreeSet::from(["vndb:v4492".to_owned()]),
+                &pc.games_provider(),
+            )
+            .unwrap()
     };
+    let pull = || fetch(prefetch::Transfer::new(&pc.data_dir, &t)).changed;
     let queued = || sync_cloud::list_pending_cloud(&pc.data_dir);
+    phone.write_save("second.sav", b"extra");
     play(&phone, "first");
-    assert_eq!(pull(), 1);
+    let mut limited = prefetch::Transfer::new(&pc.data_dir, &t);
+    limited.bytes_left = 1;
+    let partial = fetch(limited);
+    assert!(partial.retry);
+    assert!(partial.etag.is_none());
+    assert!(queued().is_empty());
+    let complete = fetch(prefetch::Transfer::new(&pc.data_dir, &t));
+    assert!(!complete.retry);
+    assert!(complete.etag.is_some());
+    assert_eq!(complete.changed, 1);
     let initial = queued();
     assert_eq!(initial.len(), 1);
     assert_eq!(pull(), 0);
@@ -541,4 +556,184 @@ fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
     assert!(latest[0].generation > old);
     assert!(!pc.game_dir.join("savedata").join(SLOT).exists());
     assert!(!dir.join("repo.json").exists());
+}
+
+// spec: HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn partial_prefetch_can_finish_a_changed_set_at_the_same_sequence() {
+    let pc = TestPeerEnv::new("partial_pc", "Desktop", "v4480");
+    let phone = TestPeerEnv::new("partial_phone", "Phone", "v4480");
+    play(&phone, "base");
+    let mut old = snapshot(&phone);
+    let work = "vndb:v4480";
+    let mut side = old.works[work][DEFAULT_SET_NAME].clone();
+    side.sync_set_id = "side".into();
+    old.works.get_mut(work).unwrap().insert("side".into(), side);
+    let peer = &old.device_id;
+    // Existing installations have an ordinary heads document on disk.
+    write_json_atomic(&lan_inbox_head_path(&pc.data_dir, peer).unwrap(), &old).unwrap();
+    let send = |doc: &DeviceHeadsDoc, full| store_inbox_heads(&pc.data_dir, peer, doc, full);
+    let read = || load_inbox_heads(&pc.data_dir, peer).unwrap();
+    let mut latest = old.clone();
+    latest.seq += 1;
+    for (set, head) in latest.works.get_mut(work).unwrap() {
+        head.head_rev = format!("rev_{set}");
+    }
+    // The first page stopped before the side set's files were available.
+    let mut partial = latest.clone();
+    partial.works.get_mut(work).unwrap().remove("side");
+    send(&partial, false).unwrap();
+    assert_eq!(read().works[work]["side"], old.works[work]["side"]);
+    assert!(send(&old, false).is_err());
+    send(&latest, true).unwrap();
+    assert_eq!(read().works, latest.works);
+    let mut divergent = latest;
+    divergent
+        .works
+        .get_mut(work)
+        .unwrap()
+        .get_mut("side")
+        .unwrap()
+        .head_rev = "another".into();
+    assert!(send(&divergent, false).is_err());
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn a_push_cannot_replay_cached_receipts_for_another_game() {
+    let pc = TestPeerEnv::new("games_pc", "Desktop", "v4481");
+    let phone = TestPeerEnv::new("games_phone", "Phone", "v4481");
+    let server = listen(&pc);
+    pair(&phone, &pc, &server);
+    play(&phone, "first");
+    assert_eq!(sync(&phone).synced_peers.len(), 1);
+
+    // The PC fetches progress independently, without a push from the phone.
+    let peer = snapshot(&phone).device_id;
+    play(&phone, "second");
+    let sender = listen(&phone);
+    let t = LanPeerTransport::connect(
+        &pc.data_dir,
+        &format!("127.0.0.1:{}", sender.port()),
+        Some(&peer),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let pulled = prefetch::Transfer::new(&pc.data_dir, &t)
+        .pull(&peer, None, &BTreeSet::new(), &pc.games_provider())
+        .unwrap();
+    assert_eq!(pulled.changed, 1);
+    let latest = snapshot(&phone).works;
+
+    // A fresh work on the same device shares its identity and receipt cache.
+    let mut other = TestPeerEnv::new("games_other", "Phone", "v4482");
+    other.data_dir.clone_from(&phone.data_dir);
+    let first = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
+    let index =
+        ensure_game_sets(&other.data_dir, &other.game.id, Some("vndb:v4482".into())).unwrap();
+    let mut meta = load_set_meta(&other.data_dir, &index.active_set_id).unwrap();
+    meta.profile = load_set_meta(&phone.data_dir, &first.active_set_id)
+        .unwrap()
+        .profile;
+    save_set_meta(&other.data_dir, &meta).unwrap();
+    play(&other, "different game");
+    assert_eq!(sync(&other).synced_peers.len(), 1);
+    let received = load_inbox_heads(&pc.data_dir, &peer).unwrap();
+    assert_eq!(received.works["vndb:v4481"], latest["vndb:v4481"]);
+    assert_eq!(
+        received.works["vndb:v4482"],
+        snapshot(&other).works["vndb:v4482"]
+    );
+}
+
+// spec: HOST-SAVE-9, HOST-SAVE-22
+#[test]
+fn a_repeated_receipt_or_offline_restart_retries_a_failed_relay() {
+    for offline in [false, true] {
+        let pc = TestPeerEnv::new("queue_pc", "Desktop", "v4483");
+        let phone = TestPeerEnv::new("queue_phone", "Phone", "v4483");
+        let server = listen(&pc);
+        pair(&phone, &pc, &server);
+        let dir = setup_repository(&pc);
+        let blocked = save_sync::sync_dir(&pc.data_dir).join("pending-cloud.json");
+        fs::create_dir(&blocked).unwrap();
+        play(&phone, "first");
+        assert_eq!(sync(&phone).synced_peers.len(), 1);
+        let queued = || crate::sync_cloud::list_pending_cloud(&pc.data_dir);
+        assert!(queued().is_empty());
+        fs::remove_dir(&blocked).unwrap();
+
+        let peer = snapshot(&phone).device_id;
+        let doc = load_inbox_heads(&pc.data_dir, &peer).unwrap();
+        let cfg = load_lan_config(&pc.data_dir).unwrap();
+        if offline {
+            drop(server);
+            drop(phone);
+            relay::recover(&pc.data_dir, &cfg, &pc.games_provider(), true);
+        } else {
+            let transport = LanPeerTransport::connect(
+                &phone.data_dir,
+                &format!("127.0.0.1:{}", server.port()),
+                None,
+                Duration::from_secs(2),
+            )
+            .unwrap();
+            transport.put_device_heads(&doc, Seen::Untagged).unwrap();
+        }
+        let expected = queued();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].game_id, pc.game.id);
+        relay::recover(&pc.data_dir, &cfg, &pc.games_provider(), true);
+        assert_eq!(queued(), expected);
+        assert!(!pc.game_dir.join("savedata").join(SLOT).exists());
+        assert!(!dir.join("repo.json").exists());
+    }
+}
+
+// spec: HOST-SAVE-9, HOST-SAVE-22
+#[test]
+fn partial_observations_never_hide_delivered_progress_after_a_restart() {
+    let pc = TestPeerEnv::new("observed_pc", "Desktop", "v4484");
+    let phone = TestPeerEnv::new("observed_phone", "Phone", "v4484");
+    play(&phone, "first");
+    let prior = snapshot(&phone);
+    let peer = &prior.device_id;
+    let observed = lan_inbox_head_path(&pc.data_dir, peer)
+        .unwrap()
+        .with_file_name(observation::NAME);
+    play(&phone, "second");
+    let delivered = snapshot(&phone);
+    store_inbox_heads(&pc.data_dir, peer, &delivered, false).unwrap();
+    // A previous process committed the second save before removing the observation.
+    write_json_atomic(&observed, &prior).unwrap();
+    let mut other = delivered.clone();
+    other.seq += 1;
+    let sets = other.works.remove("vndb:v4484").unwrap();
+    other.works.insert("vndb:v4485".into(), sets);
+    store_inbox_heads(&pc.data_dir, peer, &other, false).unwrap();
+    let visible = observation::view(&pc.data_dir, peer).unwrap().unwrap();
+    assert_eq!(visible.works["vndb:v4484"], delivered.works["vndb:v4484"]);
+    assert_eq!(visible.works["vndb:v4485"], other.works["vndb:v4485"]);
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9
+#[test]
+fn legacy_pins_never_replace_the_primary_digest_check() {
+    let phone = TestPeerEnv::new("legacy_pin", "Phone", "v4486");
+    play(&phone, "chapter");
+    let mut doc = snapshot(&phone);
+    let head = doc
+        .works
+        .get_mut("vndb:v4486")
+        .unwrap()
+        .get_mut(DEFAULT_SET_NAME)
+        .unwrap();
+    head.pinned_revs = vec![head.head_rev.clone(), "standalone".into()];
+    assert_eq!(
+        inbox::revisions(head).collect::<Vec<_>>(),
+        [
+            (head.head_rev.as_str(), Some(head.content_digest.as_str())),
+            ("standalone", None)
+        ]
+    );
 }

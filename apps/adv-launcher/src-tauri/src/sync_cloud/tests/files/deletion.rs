@@ -5,7 +5,9 @@ fn audit_default(d: &TestCloudDevice) -> String {
         .unwrap()
         .active_set_id
 }
-fn audit_side(d: &TestCloudDevice) -> Option<crate::save_sets::SaveSetMeta> {
+pub(in crate::sync_cloud::tests) fn audit_side(
+    d: &TestCloudDevice,
+) -> Option<crate::save_sets::SaveSetMeta> {
     ensure_game_sets(&d.data_dir, &d.game.id, None)
         .unwrap()
         .set_ids
@@ -13,14 +15,14 @@ fn audit_side(d: &TestCloudDevice) -> Option<crate::save_sets::SaveSetMeta> {
         .filter_map(|id| load_set_meta(&d.data_dir, id))
         .find(|m| m.name == "Side")
 }
-fn audit_play_side(d: &TestCloudDevice, value: &[u8]) {
+pub(in crate::sync_cloud::tests) fn audit_play_side(d: &TestCloudDevice, value: &[u8]) {
     use crate::save_sets::{create_save_set_core, switch_active_set_core};
     let old = audit_default(d);
     let side = audit_side(d).unwrap_or_else(|| {
         create_save_set_core(
             &d.data_dir,
             &d.game.id,
-            Some("vndb:v504".to_string()),
+            load_set_meta(&d.data_dir, &old).unwrap().work_key,
             "Side".to_string(),
             Some(&old),
             None,

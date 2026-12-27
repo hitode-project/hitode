@@ -2677,18 +2677,6 @@ fn phase2_process_one_set(
 
     // Remote tombstone propagation for non-default inactive sets without locked
     // backups, interrupted transactions, or unpublished offline local progress.
-    let has_unpublished_local_progress = local_snap
-        .and_then(|snap| snap.head_rev.as_ref())
-        .is_some_and(|local_rev| {
-            self_doc
-                .works
-                .get(work_key)
-                .and_then(|w| w.get(ssid))
-                .is_none_or(|published| {
-                    published.head_rev != local_rev.rev_id
-                        && published.content_digest != local_rev.content_digest
-                })
-        });
     let scope = scope_key(work_key, ssid);
     let local_tombstone = working_state
         .tombstones
@@ -2711,8 +2699,8 @@ fn phase2_process_one_set(
             if !has_pending_tx
                 && !snap.is_active
                 && snap.pinned_revs.is_empty()
-                && !has_unpublished_local_progress
                 && let Some(rev) = &snap.head_rev
+                && deletion::published(working_state, transport, self_doc, work_key, ssid, rev)
                 && let Some(evidence) = covered
                     .iter()
                     .find(|h| h.rev_id == rev.rev_id && h.content_digest == rev.content_digest)
@@ -3573,7 +3561,8 @@ fn phase3_commit_one_set(
             working_state
                 .deleted_heads
                 .insert(scope_key(work_key, &sync_set_id), evidence);
-            remove_set_storage(roots.data_dir, &game.id, &local_set_id);
+            remove_set_storage(roots.data_dir, &game.id, &local_set_id)
+                .map_err(|e| e.to_string())?;
             working_state
                 .tombstones
                 .entry(work_key.to_owned())
