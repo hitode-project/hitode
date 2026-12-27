@@ -467,6 +467,7 @@
     else if (editingKeys) editingKeys = false;
     else if (editingFrame) editingFrame = false;
     else if (forceAsk) forceAsk = false;
+    else if (subtitles.dismissLookup()) return true;
     else if (view === "subtitles") {
       if (subtitles.finishEditing()) view = subtitleParent;
     }

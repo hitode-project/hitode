@@ -90,6 +90,18 @@ The native launcher requires fresh device owner authentication before showing, c
 
 The native launcher keeps API keys out of settings responses and scopes each key to a profile, protocol and endpoint. Changing a connection or switching providers requires renewed activation of automatic translation. Other profile settings keep it. The overlay then offers activation in one step. Resuming at the same protocol and endpoint restores the game's permission for later sessions. Plain HTTP beyond loopback requires explicit per-endpoint consent and a literal private IPv4 or unique local IPv6 address. Imports do not grant consent. Authentication and payment errors stop automatic requests and keep the player's permission. The player resumes with or without changing the profile. Rate limiting defers subsequent dispatches. Requests sent before a limit neither extend the backoff step nor clear it. A named unsupported reasoning or stream usage option may be omitted and retried once per option after HTTP 400 or 422. Only successful fallbacks are remembered. Session usage counts actual translation attempts and reported tokens independently of the result cache. A connection test sends only a fixed sample with built-in instructions. Model discovery uses authenticated GET requests to the configured models endpoint without prompts or readings. Only model identifiers cross into the overlay. Each profile stores reasoning effort and an optional output token limit. Provider default omits the effort parameter. Prompt expansion substitutes target, terms and names once without evaluating placeholders in vocabulary entries. OpenAI Chat Completions, Gemini GenerateContent and Claude Messages send only visible assistant text to the requesting window. Reasoning blocks, refusals and truncated responses never enter the translation history. Errors carry a code without service messages, URLs or subtitle text.
 
+### HOST-OVL-12 Dictionary lookup
+
+**Rule**: A lookup MUST list the longest word at the tapped character first and match inflected forms only by the entry's word class. An import MUST accept only Yomitan format version 3 within fixed size limits, and a failed import MUST leave the installed dictionaries unchanged. The overlay MUST receive definitions only as text and a fixed set of plain elements without attributes.
+**Applies to**: Launcher
+**Verification**: Test
+
+An archive is untrusted input. The import unpacks one bank at a time and writes one file per dictionary, with compressed entries and sorted keys. An archive with the title of an installed dictionary replaces it. The launcher keeps only the first key of each page in memory. It reads the rest from the file, which leaves the memory to the running game. Lookups never use the network.
+
+A lookup covers up to 24 characters and stops at punctuation, but continues over a line break. It also tries katakana as hiragana. Forms that need fewer rules come first, then the order of import, then the score of the entry. Spellings with the same reading and definitions share one entry. Links, images, scripts and styles in definitions are dropped, and an image leaves its description.
+
+The displayed line stays in place while a lookup is open. The overlay is modal then, so a tap outside closes the lookup without reaching the game. A tap that clears a selection looks nothing up. The lookup switch is on by default and takes effect once a dictionary is installed. It then shows the original text even with only the translation enabled, and a locked bar takes taps.
+
 ## Game view
 
 ### HOST-VIEW-1 Drawable size and letterbox

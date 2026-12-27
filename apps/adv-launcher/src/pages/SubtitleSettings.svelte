@@ -1,6 +1,7 @@
 <script lang="ts">
   import { translationTarget, type TranslationConfig } from "../lib/translation";
   import { t } from "../lib/i18n.svelte";
+  import Dictionaries from "../components/Dictionaries.svelte";
   import Icon from "../components/Icon.svelte";
   import Subpage from "../components/Subpage.svelte";
   import SubtitleAppearance from "../components/SubtitleAppearance.svelte";
@@ -20,6 +21,10 @@
     <section class="sec" aria-labelledby="subtitle-style">
       <h2 id="subtitle-style">{t("字幕外观")}</h2>
       <SubtitleAppearance target={translationTarget(language.trim() || "auto")} profile={saved} />
+    </section>
+    <section class="sec" aria-labelledby="dictionaries">
+      <h2 id="dictionaries">{t("词典")}</h2>
+      <Dictionaries />
     </section>
     {#if saved}
       {@const lang = translationTarget(saved.target)}
@@ -41,7 +46,7 @@
 <style>
   .sec { min-width: 0; }
   h2 { margin: 0; font-size: 12px; font-weight: 500; color: var(--fg3); }
-  #subtitle-style { margin-bottom: 12px; }
+  #subtitle-style, #dictionaries { margin-bottom: 12px; }
   .toggle {
     all: unset;
     display: flex;

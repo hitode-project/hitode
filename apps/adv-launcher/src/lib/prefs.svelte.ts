@@ -22,6 +22,8 @@ export interface SubtitleStyle {
   translationOnly: boolean;
   align?: "left" | "center";
   selectLocked?: boolean;
+  /** Tap the original text to look a word up. It takes effect with a dictionary. */
+  lookup: boolean;
   position: { x: number; y: number } | null;
   locked: boolean;
   scale: number;
@@ -38,6 +40,7 @@ export interface SubtitleStyle {
 export const defaultSubtitleStyle: SubtitleStyle = {
   // The game already shows the original in its own text box.
   translationOnly: true,
+  lookup: true,
   position: null,
   locked: false,
   scale: 100,

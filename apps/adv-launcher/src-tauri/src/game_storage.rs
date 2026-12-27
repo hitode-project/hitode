@@ -259,7 +259,14 @@ pub(crate) fn exclude_from_backup(path: &Path) {
 /// Excludes large rebuildable or re-importable directories from iCloud backup.
 #[cfg(target_os = "ios")]
 pub(crate) fn mark_backup_exclusions(data_dir: &Path) {
-    for name in ["runtime", "imports", "network", "files", crate::covers::DIR] {
+    for name in [
+        "runtime",
+        "imports",
+        "network",
+        "files",
+        "dictionaries",
+        crate::covers::DIR,
+    ] {
         let dir = data_dir.join(name);
         if real_directory(&dir).unwrap_or(false) {
             exclude_from_backup(&dir);

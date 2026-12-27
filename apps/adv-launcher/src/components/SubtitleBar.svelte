@@ -19,6 +19,8 @@
     inset: number;
     selectable: Attachment<HTMLElement>;
     selecting: boolean;
+    /** A tap on the original text looks a word up. */
+    lookup: boolean;
     needsConfirmation: boolean;
     waiting: boolean;
     profile: string;
@@ -28,16 +30,17 @@
     ontranslate: (() => void) | undefined;
     onauto: (() => void) | undefined;
   }
-  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, lookup, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(translationColor(target?.color ?? "zh", profile));
-  const passthrough = $derived(style.locked && !style.selectLocked);
+  const passthrough = $derived(style.locked && !style.selectLocked && !lookup);
   const interactive = $derived(!passthrough && !!text);
   let moving = $state.raw<{ x: number; y: number }>();
   const position = $derived(moving ?? reader.options.position ?? style.position);
   const movable = $derived(!style.locked && !!text);
-  const reserve = $derived(style.translationOnly && waiting && !needsConfirmation);
-  const showOriginal = $derived(!!text && (!style.translationOnly || (!translation && !waiting) || !!problem || needsConfirmation));
+  const translationOnly = $derived(style.translationOnly && !lookup);
+  const reserve = $derived(translationOnly && waiting && !needsConfirmation);
+  const showOriginal = $derived(!!text && (!translationOnly || (!translation && !waiting) || !!problem || needsConfirmation));
   const openLabel = $derived(needsConfirmation ? t("确认文本来源") : t("字幕与翻译"));
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();

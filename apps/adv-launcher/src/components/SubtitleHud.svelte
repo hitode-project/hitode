@@ -5,9 +5,11 @@
   import { dateEdits, globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
   import type { Linked } from "../lib/metadata";
   import { device } from "../lib/device.svelte";
+  import { dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
+  import { characterAt, highlight, wordStart, type Lookup } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleAction } from "../lib/key-layouts";
-  import { region } from "../lib/overlay";
+  import { modal, region } from "../lib/overlay";
   import { prefs, savePrefs } from "../lib/prefs.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
@@ -26,6 +28,7 @@
   import SubtitleSources from "./SubtitleSources.svelte";
   import TranslationService from "./TranslationService.svelte";
   import TranslationProfileSelect from "./TranslationProfileSelect.svelte";
+  import WordLookup from "./WordLookup.svelte";
 
   interface Props {
     gameId: string;
@@ -299,19 +302,76 @@
     if (inTauri) publishMenu(fromButton ? [] : menuItems);
   });
 
-  function dismiss() {
+  function unpin() {
     if (choice) window.getSelection()?.removeAllRanges();
     choice = pinned = undefined;
     menuShown = fromButton = false;
   }
+  function dismiss() {
+    closeLookup();
+    unpin();
+  }
+
+  // The word looked up in the pinned line, from a tap on its original text.
+  const canLookUp = $derived(prefs.subtitleStyle.lookup && dictionaries.items.length > 0);
+  type Place = { top?: string; bottom?: string; height: string };
+  let word = $state.raw<{ element: HTMLElement; text: string; offset: number; result: Lookup | undefined; place: Place }>();
+  const nextWord = $derived(word && wordStart(word.text, word.offset + Math.max(1, word.result?.length ?? 0)));
+  let lookups = 0;
+  function closeLookup() {
+    lookups++;
+    word = undefined;
+  }
+  async function lookUpAt(element: HTMLElement, line: typeof display, offset: number) {
+    if (!line) return;
+    const id = ++lookups;
+    const result = await lookUp(line.text.slice(offset)).catch(() => undefined);
+    if (id !== lookups) return;
+    pinned = line;
+    // The popup takes the larger side of the bar.
+    const box = (element.closest(".caption") ?? element).getBoundingClientRect();
+    const below = innerHeight - box.bottom > box.top;
+    word = {
+      element, text: line.text, offset, result,
+      place: below ? { top: `${box.bottom + 8}px`, height: `${innerHeight - box.bottom - 8}px` }
+        : { bottom: `${innerHeight - box.top + 8}px`, height: `${box.top - 8}px` },
+    };
+  }
+  function lookUpNext() {
+    if (word && nextWord !== undefined) void lookUpAt(word.element, pinned, nextWord);
+  }
+  $effect(() => {
+    if (untrack(() => dictionaries.items.length)) return;
+    void loadDictionaries().catch(() => {});
+  });
+  $effect(() => {
+    if (word?.result?.length) return highlight(word.element, word.offset, word.result.length);
+  });
+  /** Close the open lookup, if there is one. */
+  export function dismissLookup() {
+    if (!word) return false;
+    dismiss();
+    return true;
+  }
 
   function selectable(node: HTMLElement) {
     let pressing: number | undefined;
+    let pressed: { element: HTMLElement; line: typeof display; offset: number | undefined } | undefined;
     function press(event: PointerEvent) {
+      pressed = undefined;
       if (!event.isPrimary || event.button !== 0 || !(event.target as Element).closest("[data-subtitle]")) return;
       pressing = event.pointerId;
       fromButton = false;
       pinned ??= display;
+      const element = (event.target as Element).closest<HTMLElement>('[data-subtitle="original"]');
+      // A tap that clears a selection looks nothing up.
+      if (canLookUp && element && !choice) {
+        pressed = { element, line: pinned, offset: characterAt(element, event.clientX, event.clientY) };
+      }
+    }
+    function tap() {
+      if (pressed?.offset !== undefined && !choice) void lookUpAt(pressed.element, pressed.line, pressed.offset);
+      pressed = undefined;
     }
     function refresh() {
       const selection = window.getSelection();
@@ -319,6 +379,7 @@
         ? selection.toString().trim() : "";
       if (selection && text) {
         const range = selection.getRangeAt(0);
+        closeLookup();
         pinned ??= display;
         choice = {
           text,
@@ -327,7 +388,7 @@
         };
       } else {
         choice = undefined;
-        if (pressing === undefined) dismiss();
+        if (pressing === undefined && !word) unpin();
       }
     }
     function release(event: PointerEvent) {
@@ -336,12 +397,14 @@
       refresh();
     }
     node.addEventListener("pointerdown", press);
+    node.addEventListener("click", tap);
     document.addEventListener("selectionchange", refresh);
     window.addEventListener("pointerup", release, true);
     window.addEventListener("pointercancel", release, true);
     return () => {
       publishMenu([]);
       node.removeEventListener("pointerdown", press);
+      node.removeEventListener("click", tap);
       document.removeEventListener("selectionchange", refresh);
       window.removeEventListener("pointerup", release, true);
       window.removeEventListener("pointercancel", release, true);
@@ -726,6 +789,9 @@
                 </button>
               {/if}
               <button class="quiet" onclick={toggleSelection}>{choice ? t("取消选择") : t("选中原文")}</button>
+              {#if canLookUp && !choice}
+                <button class="quiet" onclick={() => original && void lookUpAt(original, visible, wordStart(visible.text, 0) ?? 0)}>{t("查词")}</button>
+              {/if}
               <button class="quiet" onclick={() => copyText(original)}>{t("复制")}</button>
               {#if !choice && visible.translation && !visible.waiting}
                 <button class="quiet" onclick={() => copyText(translated)}>{t("复制译文")}</button>
@@ -738,7 +804,9 @@
           {/if}
         </section>
         <section class="controls scroll">
-          {#if tab === "streams"}
+          {#if word}
+            <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} />
+          {:else if tab === "streams"}
             <SubtitleSources {reader} ontrial={tryReading} selected={previewSources} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
             <div class="heading">{t("本局回看")}<span>{history.length}</span></div>
@@ -803,6 +871,13 @@
                 {service?.model ? t("翻译提供方") : t("配置翻译服务")}<Icon name="chevron-right" size={16} />
               </button>
             {/if}
+            {#if enabled && dictionaries.items.length}
+              <div class="row">
+                {t("点击原文查词")}
+                <SettingsSwitch {touch} label={t("点击原文查词")} checked={prefs.subtitleStyle.lookup}
+                  onchange={value => { prefs.subtitleStyle.lookup = value; savePrefs(); }} />
+              </div>
+            {/if}
             {#if enabled}
               <div class="actions">
                 <button class="quiet" onclick={() => hidden = !hidden}>
@@ -831,13 +906,20 @@
 {:else if enabled && playing && trial}
   <button class="trial primary" onclick={onopen} {@attach region}>{t("返回文本来源")}</button>
 {:else if enabled && playing && !hidden}
-  <SubtitleBar profile={service?.profileId || "1"} waiting={!!visible?.waiting}
+  <!-- Under the bar, so the next tap on its text looks up another word. -->
+  {#if word}<div class="backdrop" role="presentation" onclick={dismiss} {@attach modal}></div>{/if}
+  <SubtitleBar lookup={canLookUp} profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
     {reader} onopen={openBar} onfix={blocked ? configure : undefined}
     ontranslate={service?.model && live && !choice && (!automatic || failed === live)
       ? () => { offered = false; request(live, true); } : undefined}
     onauto={offered && service?.model && !automatic ? () => setAutomatic(true) : undefined}
     translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
+  {#if word}
+    <div class="lookup" role="dialog" aria-label={t("查词")} style:top={word.place.top} style:bottom={word.place.bottom} style:--space={word.place.height}>
+      <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} />
+    </div>
+  {/if}
   {#if choice && !integrated && (menuItems.length || !inTauri)}
     <div class="selection" class:below={choice.below} role="group" onpointerdown={e => e.preventDefault()} {@attach region}>
       {@render selectionActions()}
@@ -846,7 +928,28 @@
   {/if}
 {/if}
 
+<svelte:window onresize={() => { if (word) dismiss(); }} />
+
 <style>
+  :global(::highlight(lookup)) { color: #102744; background: #c6dcff; text-shadow: none; }
+  .backdrop { position: absolute; inset: 0; pointer-events: auto; }
+  .lookup {
+    position: absolute;
+    pointer-events: auto;
+    inset-inline: var(--safe-left) var(--safe-right);
+    margin-inline: auto;
+    width: min(520px, calc(100% - 24px - var(--safe-left) - var(--safe-right)));
+    max-height: min(440px, calc(var(--space) - max(8px, var(--safe-top), var(--safe-bottom))));
+    display: flex;
+    flex-direction: column;
+    box-sizing: border-box;
+    padding: 4px 8px 12px 16px;
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    color: var(--fg);
+    background: var(--panel);
+    box-shadow: 0 12px 40px rgb(0 0 0 / 40%);
+  }
   .panel.quick { height: max-content; width: min(510px, 90%); padding: 12px 16px; gap: 8px; overflow: auto; }
   .quick .word { max-width: 40%; overflow-wrap: anywhere; max-height: 3em; overflow: auto; }
   .quick .field { flex: 1; min-width: 0; }

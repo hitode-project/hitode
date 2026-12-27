@@ -258,15 +258,24 @@ pub fn should_compress_name(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut crc = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                bit += 1;
+            }
+            table[i] = crc;
+            i += 1;
         }
-    }
-    !crc
+        table
+    };
+    !bytes
+        .iter()
+        .fold(!0, |crc, &b| (crc >> 8) ^ TABLE[usize::from(crc as u8 ^ b)])
 }
 
 pub fn write_zip(entries: &[ZipWriteEntry]) -> io::Result<Vec<u8>> {
@@ -382,7 +391,65 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-pub fn read_zip(bytes: &[u8], codepage: u32) -> Result<Vec<ZipReadEntry>, String> {
+/// A file in a ZIP archive, not yet unpacked.
+pub(crate) struct ZipFile {
+    pub path: String,
+    pub size: u64,
+    method: u16,
+    crc: u32,
+    packed: usize,
+    offset: usize,
+}
+
+impl ZipFile {
+    /// Unpack the file from the archive it was listed in.
+    pub fn read(&self, bytes: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+        let path = &self.path;
+        let offset = self.offset;
+        // Read local file header to find payload start.
+        if offset + 30 > bytes.len() || read_u32_le(bytes, offset)? != 0x0403_4B50 {
+            return Err(format!("corrupt local header for {path}"));
+        }
+        let local_name_len = read_u16_le(bytes, offset + 26)? as usize;
+        let local_extra_len = read_u16_le(bytes, offset + 28)? as usize;
+        let data_start = offset
+            .checked_add(30)
+            .and_then(|v| v.checked_add(local_name_len))
+            .and_then(|v| v.checked_add(local_extra_len))
+            .ok_or_else(|| "invalid ZIP local data offset".to_owned())?;
+        let data_end = data_start
+            .checked_add(self.packed)
+            .ok_or_else(|| "invalid ZIP compressed size".to_owned())?;
+        if data_end > bytes.len() {
+            return Err(format!("truncated payload for {path}"));
+        }
+        let packed = &bytes[data_start..data_end];
+        let data = match self.method {
+            0 => packed.to_vec(),
+            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(packed, limit)
+                .map_err(|e| format!("failed to inflate {path}: {e:?}"))?,
+            other => {
+                return Err(format!(
+                    "unsupported ZIP compression method {other} for {path}"
+                ));
+            }
+        };
+        if data.len() as u64 != self.size {
+            return Err(format!("size mismatch inflating {path}"));
+        }
+        if crc32(&data) != self.crc {
+            return Err(format!("CRC32 checksum mismatch for {path}"));
+        }
+        Ok(data)
+    }
+}
+
+/// List the files of an archive without unpacking them.
+pub(crate) fn list_zip(
+    bytes: &[u8],
+    codepage: u32,
+    max_entries: usize,
+) -> Result<Vec<ZipFile>, String> {
     if bytes.len() < 22 {
         return Err("file is not a valid ZIP archive".into());
     }
@@ -401,9 +468,9 @@ pub fn read_zip(bytes: &[u8], codepage: u32) -> Result<Vec<ZipReadEntry>, String
     let eocd =
         eocd_pos.ok_or_else(|| "ZIP end-of-central-directory record not found".to_owned())?;
     let total_entries = read_u16_le(bytes, eocd + 10)? as usize;
-    if total_entries > MAX_ZIP_ENTRIES {
+    if total_entries > max_entries {
         return Err(format!(
-            "ZIP archive has too many entries ({total_entries} > {MAX_ZIP_ENTRIES})"
+            "ZIP archive has too many entries ({total_entries} > {max_entries})"
         ));
     }
     let cd_size = read_u32_le(bytes, eocd + 12)? as usize;
@@ -417,7 +484,6 @@ pub fn read_zip(bytes: &[u8], codepage: u32) -> Result<Vec<ZipReadEntry>, String
 
     let mut out = Vec::new();
     let mut cursor = cd_offset;
-    let mut total_uncompressed = 0u64;
 
     for _ in 0..total_entries {
         if cursor + 46 > cd_end || read_u32_le(bytes, cursor)? != 0x0201_4B50 {
@@ -472,62 +538,46 @@ pub fn read_zip(bytes: &[u8], codepage: u32) -> Result<Vec<ZipReadEntry>, String
         }
         let clean_path = sanitize_rel_path(&normalized_raw)?;
 
-        if uncomp_size > MAX_ZIP_FILE_BYTES {
+        out.push(ZipFile {
+            path: clean_path,
+            size: uncomp_size,
+            method,
+            crc: expected_crc,
+            packed: comp_size,
+            offset: local_offset,
+        });
+    }
+
+    Ok(out)
+}
+
+pub fn read_zip(bytes: &[u8], codepage: u32) -> Result<Vec<ZipReadEntry>, String> {
+    let files = list_zip(bytes, codepage, MAX_ZIP_ENTRIES)?;
+    let mut total_uncompressed = 0u64;
+    for file in &files {
+        if file.size > MAX_ZIP_FILE_BYTES {
             return Err(format!(
-                "ZIP entry {clean_path} exceeds single-file limit ({uncomp_size} bytes)"
+                "ZIP entry {} exceeds single-file limit ({} bytes)",
+                file.path, file.size
             ));
         }
-        total_uncompressed = total_uncompressed.saturating_add(uncomp_size);
+        total_uncompressed = total_uncompressed.saturating_add(file.size);
         if total_uncompressed > MAX_ZIP_TOTAL_BYTES {
             return Err(format!(
                 "ZIP archive exceeds total uncompressed limit ({MAX_ZIP_TOTAL_BYTES} bytes)"
             ));
         }
-
-        // Read local file header to find payload start.
-        if local_offset + 30 > bytes.len() || read_u32_le(bytes, local_offset)? != 0x0403_4B50 {
-            return Err(format!("corrupt local header for {clean_path}"));
-        }
-        let local_name_len = read_u16_le(bytes, local_offset + 26)? as usize;
-        let local_extra_len = read_u16_le(bytes, local_offset + 28)? as usize;
-        let data_start = local_offset
-            .checked_add(30)
-            .and_then(|v| v.checked_add(local_name_len))
-            .and_then(|v| v.checked_add(local_extra_len))
-            .ok_or_else(|| "invalid ZIP local data offset".to_owned())?;
-        let data_end = data_start
-            .checked_add(comp_size)
-            .ok_or_else(|| "invalid ZIP compressed size".to_owned())?;
-        if data_end > bytes.len() {
-            return Err(format!("truncated payload for {clean_path}"));
-        }
-        let comp_slice = &bytes[data_start..data_end];
-        let data = match method {
-            0 => comp_slice.to_vec(),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(
-                comp_slice,
-                MAX_ZIP_FILE_BYTES as usize,
-            )
-            .map_err(|e| format!("failed to inflate {clean_path}: {e:?}"))?,
-            other => {
-                return Err(format!(
-                    "unsupported ZIP compression method {other} for {clean_path}"
-                ));
-            }
-        };
-        if data.len() as u64 != uncomp_size {
-            return Err(format!("size mismatch inflating {clean_path}"));
-        }
-        if crc32(&data) != expected_crc {
-            return Err(format!("CRC32 checksum mismatch for {clean_path}"));
-        }
-        out.push(ZipReadEntry {
-            path: clean_path,
-            data,
-        });
     }
-
-    Ok(out)
+    files
+        .into_iter()
+        .map(|file| {
+            let data = file.read(bytes, MAX_ZIP_FILE_BYTES as usize)?;
+            Ok(ZipReadEntry {
+                path: file.path,
+                data,
+            })
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
