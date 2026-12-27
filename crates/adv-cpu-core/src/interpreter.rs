@@ -1337,6 +1337,7 @@ enum Action {
     Loop(M, Operand, u8),
     Call(Operand),
     Ret(u16),
+    Enter(u16),
     Leave(u8),
     Sign(M),
     Flags(M),
@@ -1804,6 +1805,9 @@ fn predecode(i: &Instruction) -> Option<Action> {
             } else {
                 i.immediate16()
             })
+        }
+        M::Enter if i.code() == Code::Enterd_imm16_imm8 && i.immediate8_2nd() & 31 == 0 => {
+            Action::Enter(i.immediate16())
         }
         M::Leave if matches!(i.code(), Code::Leaved | Code::Leavew) => {
             Action::Leave(if i.code() == Code::Leavew { 2 } else { 4 })
@@ -2379,6 +2383,15 @@ impl Transaction {
                     target,
                     kind: crate::IndirectBranchKind::Return,
                 });
+            }
+            Action::Enter(bytes) => {
+                let frame = self.regs[4].wrapping_sub(4);
+                self.store(memory, Self::stack_operand(frame), self.regs[5])?;
+                let stack = frame.wrapping_sub(u32::from(bytes));
+                // ENTER checks write access at the final ESP without storing there.
+                self.check_write(memory, Self::stack_operand(stack))?;
+                self.regs[5] = frame;
+                self.regs[4] = stack;
             }
             Action::Leave(width) => {
                 let address = self.regs[5];

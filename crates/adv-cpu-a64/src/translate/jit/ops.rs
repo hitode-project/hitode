@@ -463,6 +463,22 @@ impl Translator<'_> {
             return;
         }
         self.canonicalize();
+        if let (M::Enter, Part::Imm(bytes)) = (kind, part) {
+            // Check the final ESP before committing the push. On refusal the
+            // interpreter checks both accesses in architectural order.
+            *self.uses_permissions = true;
+            let slow = self.leave_for_event(runtime::Event::CheckedAccess);
+            self.mov_imm(X6, bytes + 4);
+            self.emit(sub(W, X5, host(ESP), X6, Lsl, 0));
+            self.page_crossing(X5, 4, slow);
+            self.checked_base(X5, true, false, X6, slow);
+            self.push(host(5));
+            self.mov_register(5, Src::Reg(ESP));
+            self.mov_imm(X6, bytes);
+            self.emit(sub(W, X5, host(ESP), X6, Lsl, 0));
+            self.emit(add_ext(X, host(ESP), WINDOW, X5, Uxtw, 0));
+            return;
+        }
         if kind == M::Pop || kind == M::Leave {
             let source = if kind == M::Leave { host(5) } else { host(ESP) };
             self.access(Addr::Window(source), width, Dir::Load, X6);

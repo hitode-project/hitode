@@ -407,6 +407,12 @@ pub fn plan(instruction: &Instruction) -> Option<Op> {
             (Src::Reg(dst), source) => Op::Carry(mnemonic == M::Sbb, dst, source),
             _ => return None,
         },
+        M::Enter
+            if instruction.code() == iced_x86::Code::Enterd_imm16_imm8
+                && instruction.immediate8_2nd() & 31 == 0 =>
+        {
+            Op::Stack(M::Enter, Part::Imm(u32::from(instruction.immediate16())), 4)
+        }
         M::Leave if instruction.code() == iced_x86::Code::Leaved => Op::Leave,
         M::Push if count == 1 => Op::Push(operand(instruction, 0)?),
         M::Pop => match operand(instruction, 0)? {
