@@ -66,7 +66,8 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     else {
         unreachable!()
     };
-    status::finish((|| {
+    let mut started = false;
+    let result = status::finish((|| {
         crate::information::current_process(env, process)?;
         let supported = THREAD_CREATE_FLAGS_CREATE_SUSPENDED
             | THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
@@ -110,6 +111,9 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             write_u32(env, handle, reply.handle)?;
             if suspended {
                 process::signals::queue(env, id);
+            } else {
+                env.sys.start_after_current(id);
+                started = true;
             }
             Ok(())
         })();
@@ -122,7 +126,12 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             server::close(env, reply.handle)?;
         }
         initialized
-    })())
+    })());
+    if started {
+        // Ends the creator's quantum for its shorter head start.
+        return Outcome::host_request(move |_| result);
+    }
+    result
 }
 
 /// Marks the loader work the new thread skips, as Wine's `NtCreateThreadEx`.
@@ -220,22 +229,37 @@ pub fn suspend(env: &mut Env<'_>, args: &[u32]) -> Outcome {
 }
 
 /// NtResumeThread(thread, *previous_count)
+///
+/// kernelbase creates every thread suspended and resumes it here, so this is
+/// where a new thread starts. The server's wake reaches its context between
+/// slices: return the execution lease now, or the thread would wait for the
+/// rest of the slice while its creator keeps running (PROC-MACH-14).
 pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, previous] = args else {
         unreachable!()
     };
-    status::finish((|| {
+    let mut resumed = false;
+    let result = status::finish((|| {
         let mut request = ResumeThreadRequest {
             handle: thread,
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
         status::check(reply.header.error)?;
+        resumed = reply.count == 1;
         if previous != 0 {
             write_u32(env, previous, reply.count as u32)?;
         }
         Ok(())
-    })())
+    })());
+    if !resumed {
+        return result;
+    }
+    // A thread of another process has no context here.
+    if let Ok(Some(context)) = context_of(env, thread) {
+        env.sys.start_after_current(context);
+    }
+    Outcome::host_request(move |_| result)
 }
 
 /// NtTerminateThread(thread, exit_code)

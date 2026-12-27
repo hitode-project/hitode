@@ -64,6 +64,18 @@ impl WakeQueue {
         stamp.priority = stamp.priority.min(priority);
     }
 
+    /// Consumes the wake of a context that runs outside `pick`.
+    pub fn take(&mut self, id: u32) -> Option<WakeStamp> {
+        self.pending.get_mut(id as usize).and_then(Option::take)
+    }
+
+    /// Whether audio or input woke a context this accepts.
+    pub fn urgent(&self, ready: impl Fn(u32) -> bool) -> bool {
+        self.pending.iter().enumerate().any(|(id, stamp)| {
+            stamp.is_some_and(|stamp| stamp.priority != WakePriority::Normal) && ready(id as u32)
+        })
+    }
+
     /// Whether a context this accepts was woken and has not run since.
     pub fn waiting(&self, ready: impl Fn(u32) -> bool) -> bool {
         self.pending
