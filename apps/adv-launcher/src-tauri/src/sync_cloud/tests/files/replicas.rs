@@ -1,6 +1,8 @@
 //! A new replica must be independently restorable even after a partial failure.
 use super::*;
 
+mod manifests;
+
 // Each store holds the same verified revision. The damaged copy is only
 // truncated locally after a completed publication, using disposable data.
 fn audit_bad_copy(encrypted: bool, first_bad: bool, both: bool) {
@@ -218,6 +220,21 @@ fn paired_player_cannot_replace_a_blob_but_its_local_host_can_repair_it() {
     assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
     assert_eq!(audit_live(&phone).as_deref(), Some(AUDIT_VALUE));
     assert!(list_pending_cloud(&phone.data_dir).is_empty());
+
+    // The host has the same exclusive repair right for manifests.
+    let id = &audit_heads(&pc).works["vndb:v4513"]["default"].head_rev;
+    let manifest = save_sync::sync_dir(&pc.data_dir)
+        .join("hosted-repository")
+        .join("revs")
+        .join(format!("{id}.json"));
+    let original = fs::read(&manifest).unwrap();
+    let fragment = &original[..original.len() / 2];
+    fs::write(&manifest, fragment).unwrap();
+    assert_eq!(run(&phone).unwrap().disposition(), IncompleteRetryable);
+    assert_eq!(fs::read(&manifest).unwrap(), fragment);
+    assert_eq!(run(&pc).unwrap().disposition(), Confirmed);
+    assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
+    assert_ne!(fs::read(&manifest).unwrap(), fragment);
 }
 
 // spec: HOST-SAVE-10, HOST-SAVE-11
@@ -329,6 +346,23 @@ fn unchanged_cloud_replicas_transfer_no_blob_bodies_and_failed_repairs_stay_pend
     dav.if_match.store(0, Ordering::Release);
     assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
     assert_ne!(dav.objects.lock().unwrap()[&key], wrong);
+    assert!(list_pending_cloud(&phone.data_dir).is_empty());
+
+    let (key, fragment) = {
+        let mut objects = dav.objects.lock().unwrap();
+        let (key, data) = objects
+            .iter_mut()
+            .find(|(key, _)| key.contains("/revs/"))
+            .unwrap();
+        data.truncate(data.len() / 2);
+        (key.clone(), data.clone())
+    };
+    dav.if_match.store(501, Ordering::Release);
+    assert_eq!(run(&phone).unwrap().disposition(), IncompleteRetryable);
+    assert_eq!(dav.objects.lock().unwrap()[&key], fragment);
+    dav.if_match.store(0, Ordering::Release);
+    assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
+    assert_ne!(dav.objects.lock().unwrap()[&key], fragment);
     assert!(list_pending_cloud(&phone.data_dir).is_empty());
     for n in 0..8 {
         assert_eq!(phone.read_save(&format!("slot{n}.sav")), [n + 1; 1024]);

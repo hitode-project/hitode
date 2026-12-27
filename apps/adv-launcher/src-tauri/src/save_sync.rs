@@ -870,6 +870,20 @@ pub struct DeviceHeadsDoc {
     pub works: BTreeMap<String, BTreeMap<String, RemoteSetHead>>,
 }
 
+impl DeviceHeadsDoc {
+    /// A per-game LAN push must not replay what was sent for other games.
+    pub(crate) fn for_work(&self, work: &str) -> Self {
+        let mut doc = self.clone();
+        doc.works.retain(|key, _| key == work);
+        doc.play_history.retain(|key, _| key == work);
+        doc.subtitles.games.retain(|key, _| key == work);
+        if doc.subtitles.games.is_empty() {
+            doc.subtitles.global.clear();
+        }
+        doc
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HeadFetchResult {
     NotFound,
@@ -947,6 +961,30 @@ pub trait SyncTransport: Sync {
     ) -> Result<HeadFetchResult, String>;
     /// Replaces the document that was read as `seen`, and nothing newer.
     fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String>;
+    fn incremental_heads(&self) -> bool {
+        false
+    }
+
+    fn put_work_heads(
+        &self,
+        doc: &DeviceHeadsDoc,
+        seen: Seen<'_>,
+        work: &str,
+    ) -> Result<HeadPut, String> {
+        if self.incremental_heads() {
+            self.put_device_heads(&doc.for_work(work), seen)
+        } else {
+            self.put_device_heads(doc, seen)
+        }
+    }
+
+    /// Direct peers expose only their own heads. A repository also holds ours.
+    fn stores_device_heads(&self) -> bool {
+        false
+    }
+    fn verify_published_revision(&self, _rev: &RemoteRevision) -> Result<(), String> {
+        Ok(())
+    }
     fn verify_published_blobs(&self, _cas: &CasStore<'_>, _shas: &[String]) -> Result<(), String> {
         Ok(())
     }
@@ -1786,6 +1824,12 @@ fn fetch_self_device_heads(
                 }
             }
         }
+        HeadFetchResult::NotFound if transport.stores_device_heads() => {
+            // The destination lost its index. Rebuild this game's entry from
+            // local evidence, with a create-only write if another writer races.
+            head_cache.remove(&ckey);
+            Ok(empty_device_heads(identity))
+        }
         HeadFetchResult::NotFound => {
             // Direct LAN peers serve only their own heads. This entry is the
             // local record of what we have delivered to that peer.
@@ -1857,6 +1901,18 @@ fn upload_revision_and_blobs(
         uploaded += 1;
     }
 
+    let remote_rev = make_remote_revision(ctx, rev, meta, recent_ancestors, kind)?;
+    ctx.transport.put_revision(&remote_rev)?;
+    Ok(uploaded)
+}
+
+fn make_remote_revision(
+    ctx: &UploadContext<'_>,
+    rev: &SaveRevision,
+    meta: &SaveSetMeta,
+    recent_ancestors: Vec<AncestorRef>,
+    kind: SyncRevisionKind,
+) -> Result<RemoteRevision, String> {
     let remote_rev = RemoteRevision {
         version: SYNC_SCHEMA_VERSION,
         rev_id: rev.rev_id.clone(),
@@ -1883,8 +1939,7 @@ fn upload_revision_and_blobs(
         content_digest: rev.content_digest.clone(),
     };
     validate_remote_revision_for_scope(&remote_rev, ctx.work_key, ctx.sync_set_id)?;
-    ctx.transport.put_revision(&remote_rev)?;
-    Ok(uploaded)
+    Ok(remote_rev)
 }
 
 pub(crate) fn download_revision_and_blobs(
@@ -2079,6 +2134,19 @@ fn upload_pinned_backups(
                 SyncRevisionKind::ManualPinned,
             )?;
             already_published.insert(rev.rev_id.clone());
+        } else if ctx.transport.stores_device_heads() {
+            ctx.transport.verify_published_blobs(
+                &CasStore::new(ctx.data_dir),
+                &revision_blob_shas(&rev.groups),
+            )?;
+            ctx.transport
+                .verify_published_revision(&make_remote_revision(
+                    ctx,
+                    rev,
+                    meta,
+                    Vec::new(),
+                    SyncRevisionKind::ManualPinned,
+                )?)?;
         }
         pinned_ids.push(rev.rev_id.clone());
     }
@@ -2522,6 +2590,52 @@ fn is_published(doc: &DeviceHeadsDoc, work_key: &str, ssid: &str, snap: &LocalSe
     })
 }
 
+fn verify_published_set(
+    ctx: &UploadContext<'_>,
+    snap: &LocalSetSnapshot,
+    head: &SaveRevision,
+    working_state: &SyncLocalState,
+) -> Result<(), String> {
+    let shas: BTreeSet<_> = std::iter::once(head)
+        .chain(listed_backups(&snap.pinned_revs))
+        .flat_map(|rev| revision_blob_shas(&rev.groups))
+        .collect();
+    ctx.transport.verify_published_blobs(
+        &CasStore::new(ctx.data_dir),
+        &shas.into_iter().collect::<Vec<_>>(),
+    )?;
+    if ctx.transport.stores_device_heads() {
+        let recent = working_state
+            .set_ancestors
+            .get(&scope_key(ctx.work_key, ctx.sync_set_id))
+            .into_iter()
+            .flatten()
+            .filter(|a| a.rev_id != head.rev_id)
+            .take(MAX_RECENT_ANCESTORS)
+            .cloned()
+            .collect();
+        ctx.transport
+            .verify_published_revision(&make_remote_revision(
+                ctx,
+                head,
+                &snap.meta,
+                recent,
+                SyncRevisionKind::Head,
+            )?)?;
+        for pin in listed_backups(&snap.pinned_revs) {
+            ctx.transport
+                .verify_published_revision(&make_remote_revision(
+                    ctx,
+                    pin,
+                    &snap.meta,
+                    Vec::new(),
+                    SyncRevisionKind::ManualPinned,
+                )?)?;
+        }
+    }
+    Ok(())
+}
+
 /// Processes ONE save set during Phase 2 (unlocked network & verified CAS I/O).
 #[allow(clippy::too_many_arguments)]
 fn phase2_process_one_set(
@@ -2751,14 +2865,14 @@ fn phase2_process_one_set(
         && (transport.is_local_only() || is_published(self_doc, work_key, ssid, snap))
         && let Some(head) = &snap.head_rev
     {
-        let shas: BTreeSet<_> = std::iter::once(head)
-            .chain(listed_backups(&snap.pinned_revs))
-            .flat_map(|rev| revision_blob_shas(&rev.groups))
-            .collect();
-        transport.verify_published_blobs(
-            &CasStore::new(data_dir),
-            &shas.into_iter().collect::<Vec<_>>(),
-        )?;
+        let ctx = UploadContext {
+            data_dir,
+            transport,
+            identity,
+            work_key,
+            sync_set_id: ssid,
+        };
+        verify_published_set(&ctx, snap, head, working_state)?;
     }
     match decision {
         SetDecision::UpToDate => {
@@ -3781,7 +3895,7 @@ fn sync_game_once(
     if dirty_self_doc && !transport.is_local_only() {
         prepare_publication(data_dir, &mut self_doc, transport, &game.id, &snap.work_key)?;
         let seen = Seen::of(working_state.remote_head_cache.get(&self_ckey));
-        put = Some(transport.put_device_heads(&self_doc, seen)?);
+        put = Some(transport.put_work_heads(&self_doc, seen, &snap.work_key)?);
     }
     let raced = put == Some(HeadPut::Changed);
     let head_published = matches!(put, Some(HeadPut::Written(_)));
@@ -4191,7 +4305,7 @@ pub fn resolve_compat_mismatch_core(
             let put = if transport.is_local_only() {
                 None
             } else {
-                Some(transport.put_device_heads(&self_doc, seen)?)
+                Some(transport.put_work_heads(&self_doc, seen, &mismatch.work_key)?)
             };
             let scope = scope_key(&mismatch.work_key, &mismatch.sync_set_id);
             with_sync_state_mut(data_dir, |state| {
@@ -4301,7 +4415,7 @@ pub fn resolve_compat_mismatch_core(
             let put = if transport.is_local_only() {
                 None
             } else {
-                Some(transport.put_device_heads(&self_doc, seen)?)
+                Some(transport.put_work_heads(&self_doc, seen, &mismatch.work_key)?)
             };
             with_sync_state_mut(data_dir, |state| {
                 for (k, v) in state_snap.set_ancestors {

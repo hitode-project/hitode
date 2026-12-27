@@ -3,6 +3,8 @@
 use super::*;
 
 mod blobs;
+mod manifests;
+mod validators;
 
 // A probe may need to decrypt and inflate a full-size object on a phone.
 const BLOB_PROBES: usize = 2;
@@ -410,58 +412,20 @@ impl SyncTransport for RepositoryTransport {
         self.recheck_head(&key, &payload, ct, doc, seen)
     }
 
+    fn stores_device_heads(&self) -> bool {
+        true
+    }
+
+    fn verify_published_revision(&self, rev: &RemoteRevision) -> Result<(), String> {
+        self.publish_revision(rev, true)
+    }
+
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
-        let key = Self::rev_key(rev_id)?;
-        match self.store.get(&key, None, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::NotFound | ObjectGet::NotModified => Ok(None),
-            ObjectGet::Found { bytes, .. } => {
-                let plain = match self.current_cipher() {
-                    Some(c) => c.decrypt_object(&c.rev_key, &format!("rev:{rev_id}"), &bytes)?,
-                    None => bytes,
-                };
-                let rev = serde_json::from_slice::<RemoteRevision>(&plain)
-                    .map_err(|e| format!("decode remote revision {rev_id}: {e}"))?;
-                Ok(Some(rev))
-            }
-        }
+        self.read_revision(rev_id)
     }
 
     fn put_revision(&self, rev: &RemoteRevision) -> Result<(), String> {
-        let key = Self::rev_key(&rev.rev_id)?;
-        let json = serde_json::to_vec(rev).map_err(|e| e.to_string())?;
-        let (payload, ct) = match self.current_cipher() {
-            Some(c) => (
-                c.encrypt_object(&c.rev_key, &format!("rev:{}", rev.rev_id), &json)?,
-                "application/octet-stream",
-            ),
-            None => (json, "application/json"),
-        };
-        match self.store.put_if(&key, &payload, ct, Condition::Absent)? {
-            ConditionalPut::Written(_) => Ok(()),
-            ConditionalPut::Unsupported | ConditionalPut::PreconditionFailed => {
-                // Immutable manifest already exists remotely; verify identity & content
-                // match before idempotently reusing it (`HOST-SAVE-8` / RFC 9110).
-                let existing = self.get_revision(&rev.rev_id)?.ok_or_else(|| {
-                    format!(
-                        "remote revision {} disappeared after precondition failure",
-                        rev.rev_id
-                    )
-                })?;
-                save_sync::validate_remote_revision_for_scope(
-                    &existing,
-                    &rev.work_key,
-                    &rev.sync_set_id,
-                )?;
-                if existing.rev_id == rev.rev_id && existing.content_digest == rev.content_digest {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "immutable remote revision {} conflicts with existing manifest scope or digest",
-                        rev.rev_id
-                    ))
-                }
-            }
-        }
+        self.publish_revision(rev, false)
     }
 
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {

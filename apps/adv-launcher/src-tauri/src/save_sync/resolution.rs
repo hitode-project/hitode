@@ -468,7 +468,7 @@ impl MergePlan<'_> {
         let put = if transport.is_local_only() {
             None
         } else {
-            match transport.put_device_heads(&self_doc, seen)? {
+            match transport.put_work_heads(&self_doc, seen, &conflict.work_key)? {
                 HeadPut::Changed => {
                     return Err("sync conflict is stale; re-sync before resolving".into());
                 }

@@ -231,9 +231,9 @@ fn serve_request(
     if let Request::Write { key, tag } = &request {
         directory::validate_key(key)?;
         // Paired devices can only update their own head. The local player
-        // can also repair a verified damaged blob under its exact old tag.
+        // can also repair damaged content and manifests under their exact old tags.
         let head = key.starts_with(DEVICES);
-        let repair = local && key.starts_with("blobs/");
+        let repair = local && (key.starts_with("blobs/") || key.starts_with("revs/"));
         if body.len() > limit(key)
             || tag
                 .as_ref()

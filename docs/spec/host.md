@@ -767,6 +767,8 @@ Confirming a choice does not confirm delivery. A failed sign-in at one repositor
 
 A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
 
+A confirmed repository needs its own device index, revision manifests and content. Losing a repository index invalidates the cached receipt. Repairs preserve any different intact manifest.
+
 ### HOST-SAVE-11 Save synchronization among many devices
 
 **Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.

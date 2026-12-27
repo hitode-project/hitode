@@ -4,23 +4,6 @@ use super::*;
 use crate::save_sets::CasStore;
 
 const MEDIA: &str = "application/octet-stream";
-const MAX_TAGS: usize = 16384;
-
-// Strong validators only save bandwidth. Keep no save bytes, paths or
-// credentials in this bounded process cache. A pull always verifies the body.
-static VERIFIED: LazyLock<Mutex<HashMap<[u8; 32], String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn remember(id: [u8; 32], tag: Option<String>) {
-    let mut tags = VERIFIED.lock().unwrap_or_else(|p| p.into_inner());
-    tags.remove(&id);
-    if let Some(tag) = tag.filter(|tag| strong_tag(tag)) {
-        if tags.len() >= MAX_TAGS {
-            tags.clear();
-        }
-        tags.insert(id, tag);
-    }
-}
 
 enum Replica {
     Missing,
@@ -30,17 +13,6 @@ enum Replica {
 }
 
 impl RepositoryTransport {
-    fn validator_key(&self, key: &str) -> [u8; 32] {
-        Sha256::new()
-            .chain_update(self.store.transport_id())
-            .chain_update([0])
-            .chain_update(self.known_repo_id.get().map_or("", String::as_str))
-            .chain_update([0])
-            .chain_update(key)
-            .finalize()
-            .into()
-    }
-
     fn decode_blob(&self, sha: &str, bytes: Vec<u8>) -> Result<Vec<u8>, String> {
         let encoded = match self.current_cipher() {
             Some(c) => c.decrypt_object(&c.blob_key, &format!("blob:{sha}"), &bytes)?,
@@ -52,16 +24,8 @@ impl RepositoryTransport {
 
     fn replica(&self, sha: &str, probe: bool) -> Result<Replica, String> {
         let key = self.blob_key(sha)?;
-        let id = self.validator_key(&key);
-        let known = if probe {
-            VERIFIED
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&id)
-                .cloned()
-        } else {
-            None
-        };
+        let validator = self.validator(&key);
+        let known = if probe { validator.known() } else { None };
         let object = self
             .store
             .get(&key, known.as_deref(), MAX_BLOB_RESPONSE_BYTES)?;
@@ -74,10 +38,10 @@ impl RepositoryTransport {
         };
         let tag = etag.filter(|s| strong_tag(s));
         let Ok(encoded) = self.decode_blob(sha, bytes) else {
-            remember(id, None);
+            validator.remember(None);
             return Ok(Replica::Damaged(tag));
         };
-        remember(id, tag);
+        validator.remember(tag);
         Ok(Replica::Verified(encoded))
     }
 
@@ -108,7 +72,7 @@ impl RepositoryTransport {
         };
         match self.store.put_if(&key, body, MEDIA, Condition::Absent)? {
             ConditionalPut::Written(tag) => {
-                remember(self.validator_key(&key), tag);
+                self.validator(&key).remember(tag);
                 return Ok(());
             }
             ConditionalPut::PreconditionFailed | ConditionalPut::Unsupported => {}
