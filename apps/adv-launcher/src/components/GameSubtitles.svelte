@@ -31,9 +31,11 @@
 </script>
 
 <section class="sec">
-  <button class="quiet toggle" aria-expanded={open} onclick={toggle}>
-    {t("字幕与翻译")}<Icon name={open ? "chevron-down" : "chevron-right"} />
-  </button>
+  <h2>
+    <button class="toggle" aria-expanded={open} onclick={toggle}>
+      {t("字幕与翻译")}<Icon name={open ? "chevron-down" : "chevron-right"} />
+    </button>
+  </h2>
   {#if open}
     <div class="editor">
       <div class="sharing">
@@ -61,8 +63,12 @@
 </section>
 
 <style>
-  .toggle { display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 48px; padding: 0 16px; box-sizing: border-box; }
-  .editor { padding: 0 16px 10px; font-size: 13px; container-type: inline-size; }
+  /* As the headings of the other sections. */
+  h2 { margin: 0; font-size: 12px; font-weight: 500; color: var(--fg3); letter-spacing: 0.06em; }
+  .toggle { all: unset; display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; border-radius: 8px; cursor: pointer; }
+  .toggle:hover { color: var(--accent); }
+  .toggle:focus-visible { outline: 2px solid var(--accent); }
+  .editor { padding-bottom: 10px; font-size: 13px; container-type: inline-size; }
   .sharing { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   p { color: var(--fg3); line-height: 1.5; }
   .field { margin-bottom: 8px; }
