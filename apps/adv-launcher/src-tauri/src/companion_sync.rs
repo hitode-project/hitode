@@ -1,6 +1,6 @@
 //! Windows session handoff. The shared transfer engines own the durable
 //! queues, conflict rules and credentials. A closed webview has no JS timers.
-use crate::{game_storage::Activity, sync_cloud, sync_lan};
+use crate::{game_storage::Activity, game_windows::tray, sync_cloud, sync_lan};
 use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
@@ -20,6 +20,32 @@ impl Pending {
         let game = id.to_owned();
         std::thread::spawn(move || sync_lan::push_after_game_exit(&lan, &game));
         sync_cloud::push_after_game_exit(app, id, false, self.0);
+    }
+}
+
+pub(crate) fn cloud_event(app: &AppHandle, event: &sync_cloud::CloudSyncEvent) {
+    tray::refresh(app);
+    if app.get_webview_window("main").is_some() {
+        return;
+    }
+    match (event.phase.as_str(), event.reason.as_deref()) {
+        ("conflict", _) | ("failed", Some("conflict")) => tray::notify(
+            app,
+            [
+                "存档发生冲突，请选择要保留的进度。",
+                "セーブが競合しています。残すデータを選択してください。",
+                "Save conflict. Choose which progress to keep.",
+            ],
+        ),
+        ("failed", Some("auth")) => tray::notify(
+            app,
+            [
+                "云端存档需要重新验证，请检查同步设置。",
+                "クラウドの認証情報を確認してください。",
+                "Check your cloud credentials in Save sync.",
+            ],
+        ),
+        _ => {}
     }
 }
 
@@ -81,6 +107,7 @@ pub(crate) fn setup(app: &AppHandle) {
                 }
                 retry = Instant::now() + retry_delay(failures);
             }
+            tray::refresh(&app);
             if manual {
                 let _ = app.emit("windows_sync_checked", ());
             }

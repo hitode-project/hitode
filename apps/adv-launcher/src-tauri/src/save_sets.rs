@@ -56,7 +56,7 @@ use crate::saves::windows;
 #[cfg(windows)]
 mod native;
 #[cfg(windows)]
-pub(crate) use native::{backup_after_run, check_native_head};
+pub(crate) use native::{backup_after_run, check_native_head, native_revert_target};
 
 type Reply<T> = Result<T, String>;
 
@@ -1706,21 +1706,23 @@ pub fn capture_live_snapshot(
     // Deduplicate automatic pre-mutation safety backups (`PreSwitch` / `PreRestore` /
     // `PreSync` / `PreImport`) when a visible backup in this save set already captures
     // the exact same files and registry contents (ignoring file mtime changes from swaps).
-    if is_auto_safety_backup(effective_kind) && !pinned && label.is_none() {
-        if let Some(existing) = matching_backup(
+    if is_auto_safety_backup(effective_kind)
+        && !pinned
+        && label.is_none()
+        && let Some(existing) = matching_backup(
             roots.data_dir,
             &meta.set_id,
             &digest,
             &groups,
             &registry_groups,
-        ) {
-            if meta.head_rev.is_none() {
-                meta.head_rev = Some(existing.rev_id.clone());
-                meta.updated_at = library::now();
-                save_set_meta(roots.data_dir, meta).map_err(|e| format!("save set meta: {e}"))?;
-            }
-            return Ok(existing);
+        )
+    {
+        if meta.head_rev.is_none() {
+            meta.head_rev = Some(existing.rev_id.clone());
+            meta.updated_at = library::now();
+            save_set_meta(roots.data_dir, meta).map_err(|e| format!("save set meta: {e}"))?;
         }
+        return Ok(existing);
     }
 
     let now = library::now();
@@ -2609,9 +2611,9 @@ fn has_tracked_targets(profile: &SaveProfile) -> bool {
 /// an unmaterialized snapshot (e.g. an inactive import or inactive sync pull
 /// with disjoint paths).
 ///
-/// - `allow_empty_target`: ONLY honored for a brand-new uninitialized save set
-///   (`head_rev.is_none()`). Automatic launch swaps MUST pass `false` so empty
-///   targets can never wipe existing saves.
+/// Empty targets require explicit confirmation. On Windows an untouched set
+/// can have an internal empty head after a one-shot switch. Automatic swaps
+/// and reverts always pass false and can never clear non-empty progress.
 pub fn switch_active_set_core(
     game_id: &str,
     target_set_id: &str,
@@ -2636,6 +2638,21 @@ pub fn switch_active_set_core(
     }
     let target_meta = load_set_meta(roots.data_dir, target_set_id)
         .ok_or_else(|| format!("save set not found: {target_set_id}"))?;
+    let target_head = target_meta
+        .head_rev
+        .as_deref()
+        .and_then(|id| load_revision(roots.data_dir, target_set_id, id));
+    #[cfg(windows)]
+    if windows::native(roots.drive_c)
+        && let Some(id) = &target_meta.head_rev
+        && target_head.as_ref().is_none_or(|rev| {
+            rev.rev_id != *id
+                || rev.set_id != target_set_id
+                || rev.content_digest != compute_content_digest(&rev.groups, &rev.registry_groups)
+        })
+    {
+        return Err("Cannot switch to a missing or damaged save revision".into());
+    }
     let current_meta = load_set_meta(roots.data_dir, &index.active_set_id);
 
     let mut occupant = find_conflicting_occupant_set_id(
@@ -2716,11 +2733,12 @@ pub fn switch_active_set_core(
 
     let mut swapped = false;
     if let Some(mut occ_meta) = occupant {
-        let target_rev = match target_meta
-            .head_rev
-            .as_deref()
-            .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
-        {
+        let empty_target = target_meta.head_rev.is_none();
+        #[cfg(windows)]
+        let empty_target = empty_target
+            || (windows::native(roots.drive_c)
+                && target_head.as_ref().is_some_and(native::empty_head));
+        let target_rev = match target_head {
             Some(rev) => rev,
             None => {
                 let empty = empty_revision(target_set_id);
@@ -2743,7 +2761,7 @@ pub fn switch_active_set_core(
             &TxOptions {
                 op: "switch",
                 backup_kind: RevisionKind::PreSwitch,
-                allow_empty_overwrite: allow_empty_target && target_meta.head_rev.is_none(),
+                allow_empty_overwrite: allow_empty_target && empty_target,
                 remove_scope: RemoveScope::All,
                 removed: &[],
                 extra_reg_imports: &[],
@@ -2751,15 +2769,10 @@ pub fn switch_active_set_core(
             commit_index,
         )?;
         swapped = true;
-    } else if let Some(target_rev) = target_meta
-        .head_rev
-        .as_deref()
-        .and_then(|rev_id| load_revision(roots.data_dir, target_set_id, rev_id))
-        .filter(|rev| {
-            (revision_file_count(rev) > 0 || !rev.registry_groups.is_empty())
-                && !is_set_materialized_in_ledger(roots.data_dir, &target_meta, roots)
-        })
-    {
+    } else if let Some(target_rev) = target_head.filter(|rev| {
+        (revision_file_count(rev) > 0 || !rev.registry_groups.is_empty())
+            && !is_set_materialized_in_ledger(roots.data_dir, &target_meta, roots)
+    }) {
         // Target set holds a non-empty snapshot (e.g. inactive import or sync pull)
         // on disjoint paths not yet materialized onto disk: install it atomically.
         let mut self_occ = target_meta.clone();
@@ -4378,6 +4391,10 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
         for set_id in &index.set_ids {
             if let Some(meta) = load_set_meta(&data_dir, set_id) {
                 let revs = list_set_revisions(&data_dir, set_id);
+                #[cfg(windows)]
+                let head_rev = native::visible_head(&meta, &revs);
+                #[cfg(not(windows))]
+                let head_rev = meta.head_rev;
                 sets.push(SaveSetSummary {
                     set_id: meta.set_id.clone(),
                     name: meta.name,
@@ -4390,7 +4407,7 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
                         .iter()
                         .filter(|r| r.enabled && !r.shared_conflict)
                         .count(),
-                    head_rev: meta.head_rev,
+                    head_rev,
                     backup_count: revs
                         .iter()
                         .filter(|r| r.kind != RevisionKind::ActiveHead)
@@ -5809,10 +5826,14 @@ pub(crate) async fn prepare_for_launch(
 #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
 pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, revert_to: &str) {
     let Ok(data_dir) = app.path().app_data_dir() else {
+        #[cfg(windows)]
+        native::revert_failed(app);
         return;
     };
     let drive_c = drive_c_for(app);
     let Ok(game) = lookup_game(app, game_id) else {
+        #[cfg(windows)]
+        native::revert_failed(app);
         return;
     };
     let _guard = saves::lock_profiles();
@@ -5840,6 +5861,11 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
         }
         Err(error) => {
             eprintln!("could not revert temporary save set for {game_id}: {error}");
+            #[cfg(windows)]
+            {
+                drop(_guard);
+                native::revert_failed(app);
+            }
         }
     }
 }

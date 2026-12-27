@@ -24,7 +24,7 @@
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
   import { playtimeTracking } from "./lib/play-sync.svelte";
-  import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { cloudSync, lanSync, saveSetupProblem, startSyncCoordinator } from "./lib/save-sync.svelte";
   import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
@@ -69,8 +69,21 @@
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
 
+  $effect(() => {
+    if (!device.windowsNative) return;
+    const openSync = async () => {
+      if (await call("windows_take_sync_target", {}, false)) nav.go({ name: "save-sync" });
+    };
+    const stop = onHostEvent("windows_open_sync", openSync);
+    const checked = onHostEvent("windows_sync_checked", () => {
+      void Promise.allSettled([cloudSync.refresh(), lanSync.refresh()]);
+    });
+    void openSync();
+    return () => { stop(); checked(); };
+  });
+
   let backupError = $state("");
-  $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
+  $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = saveSetupProblem(error) ?? error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
   }));

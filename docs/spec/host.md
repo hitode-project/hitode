@@ -322,6 +322,12 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-LIB-15 Windows companion
+
+**Rule**: External sessions MUST match a registered executable by canonical path. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Exiting Hitode MUST leave native games running.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ### HOST-LIB-3 Launch and play sessions
 
 **Rule**: `start_game` MUST resolve the id's executable, code page and independent `<app_data_dir>/games/<id>` directory. Completion MUST update `lastPlayed` and persist nullable `lastRun` with end time, summary and any error. The library MUST be saved before emitting `game_finished`, whose exit and error payloads MUST include `gameId`.

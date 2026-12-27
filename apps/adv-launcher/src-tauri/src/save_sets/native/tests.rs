@@ -146,6 +146,62 @@ fn new_set_and_back_preserve_progress_and_block_a_changed_program() {
 
 // spec: HOST-SAVE-14
 #[test]
+fn one_shot_return_to_an_empty_set_requires_confirmation_and_keeps_progress() {
+    let f = Fixture::new();
+    let roots = f.roots();
+    let original = f.active().set_id;
+    let next = create_save_set_core(
+        &f.dir,
+        &f.game.id,
+        None,
+        "Fresh".into(),
+        Some(&original),
+        None,
+    )
+    .unwrap();
+    let switch = |set: &str, temporary, confirmed| {
+        switch_active_set_core(
+            &f.game.id,
+            set,
+            temporary,
+            confirmed,
+            &roots,
+            &NoopRegistryIo,
+        )
+    };
+    switch(&next.set_id, false, true).unwrap();
+    assert!(!f.slot().exists());
+    switch(&original, true, false).unwrap();
+    assert_eq!(fs::read(f.slot()).unwrap(), b"first");
+    fs::write(f.slot(), b"one shot").unwrap();
+    let empty = load_set_meta(&f.dir, &next.set_id).unwrap();
+    let revisions = list_set_revisions(&f.dir, &next.set_id);
+    assert!(empty.head_rev.is_some());
+    assert_eq!(visible_head(&empty, &revisions), None);
+    assert!(switch(&next.set_id, false, false).is_err());
+    assert_eq!(fs::read(f.slot()).unwrap(), b"one shot");
+    assert!(has_temporary_revert(&f.dir, &f.game.id));
+
+    // Losing the revision never turns a damaged set into a fresh one.
+    let mut damaged =
+        load_revision(&f.dir, &next.set_id, empty.head_rev.as_ref().unwrap()).unwrap();
+    let good = damaged.clone();
+    damaged.content_digest.clear();
+    save_revision(&f.dir, &damaged).unwrap();
+    assert!(visible_head(&empty, &[damaged]).is_some());
+    assert!(switch(&next.set_id, false, true).is_err());
+    assert_eq!(fs::read(f.slot()).unwrap(), b"one shot");
+    save_revision(&f.dir, &good).unwrap();
+
+    switch(&next.set_id, false, true).unwrap();
+    assert!(!has_temporary_revert(&f.dir, &f.game.id));
+    assert!(!f.slot().exists());
+    switch(&original, false, false).unwrap();
+    assert_eq!(fs::read(f.slot()).unwrap(), b"one shot");
+}
+
+// spec: HOST-SAVE-14
+#[test]
 fn recovery_rechecks_external_process_and_rollback_preserves_original() {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};

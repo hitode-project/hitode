@@ -38,6 +38,20 @@ specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them.
 
+In **Windows companion**, closing the window keeps the tray icon by default.
+Click the icon to recreate the library window. Use the tray menu to sync,
+pause external detection, review pending transfers or exit Hitode. Signing in
+starts Hitode in the background only if you enable that option. Turn off
+the tray option to exit when the window closes.
+
+External detection periodically checks for the registered main executable
+in its library folder. It can follow one game at a time, including launches
+from Explorer or another launcher. An external start skips pre-launch sync
+because the game may already be writing its saves. Extremely short sessions
+can finish between checks. Exiting Hitode leaves the game open and stops
+tracking it. Keep the companion running until the game closes for automatic
+backup and sync. Windows notification settings control whether alerts appear.
+
 The launcher checks for an interrupted save transaction before starting a game.
 After play it makes a local backup of changed tracked progress and queues enabled
 transfers. If the program changes, create a separate save set or review the

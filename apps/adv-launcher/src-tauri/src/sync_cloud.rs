@@ -3134,6 +3134,8 @@ fn sync_game_over_cloud_with_activity(
 
 fn emit_cloud_sync_event(app: &tauri::AppHandle, event: CloudSyncEvent) {
     use tauri::Emitter;
+    #[cfg(windows)]
+    crate::companion_sync::cloud_event(app, &event);
     let _ = app.emit("cloud_sync_status", event);
 }
 

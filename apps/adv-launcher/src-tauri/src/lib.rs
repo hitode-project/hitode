@@ -145,14 +145,7 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.manage(game_windows::Sessions::default()).plugin(
-        tauri_plugin_single_instance::init(|app, _, _| {
-            use tauri::Manager;
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }),
+        tauri_plugin_single_instance::init(|app, _, _| game_windows::open_window(app)),
     );
     let builder = builder
         .manage(game_storage::Activity::default())
@@ -209,7 +202,10 @@ pub fn run() {
         app.manage(std::sync::Mutex::new(library));
         sync_lan::init_runtime(app.handle());
         #[cfg(windows)]
-        companion_sync::setup(app.handle());
+        {
+            companion_sync::setup(app.handle());
+            game_windows::tray::setup(app.handle())?;
+        }
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(adv_shell::Execution::new(distribution::path(
             &app.path().app_data_dir()?,
@@ -440,6 +436,8 @@ pub fn run() {
         host_info,
         game_windows::start_game,
         game_windows::running_game,
+        game_windows::tray::windows_companion,
+        game_windows::tray::windows_take_sync_target,
         saves::game_save_profile,
         saves::save_profile_ignore,
         saves::save_profile_unignore,
@@ -1154,13 +1152,26 @@ pub fn run() {
         sync_cloud::save_sync_resolve_compat_cloud
     ]);
     let context = tauri::generate_context!();
-    #[cfg(all(windows, debug_assertions))]
+    #[cfg(windows)]
     let context = {
-        use tauri::utils::config::AppDirectoriesOverride;
         let mut context = context;
-        context.config_mut().identifier.push_str(".dev");
-        context.config_mut().app.app_directories_override =
-            Some(AppDirectoriesOverride::Root("./hitode-dev".into()));
+        #[cfg(debug_assertions)]
+        {
+            use tauri::utils::config::AppDirectoriesOverride;
+            context.config_mut().identifier.push_str(".dev");
+            context.config_mut().app.app_directories_override =
+                Some(AppDirectoriesOverride::Root("./hitode-dev".into()));
+        }
+        if game_windows::tray::background_start()
+            && let Some(main) = context
+                .config_mut()
+                .app
+                .windows
+                .iter_mut()
+                .find(|w| w.label == "main")
+        {
+            main.create = false;
+        }
         context
     };
     let app = builder
@@ -1168,6 +1179,8 @@ pub fn run() {
         .expect("the launcher failed to start");
     #[cfg(target_os = "macos")]
     app.run(game::run_event);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    app.run(game_windows::tray::run_event);
+    #[cfg(not(any(windows, target_os = "macos")))]
     app.run(|_, _| {});
 }

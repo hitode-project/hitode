@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WindowsCompanion from "../components/WindowsCompanion.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
@@ -183,6 +184,7 @@
     {/if}
   </div>
   <div class="stack">
+    {#if device.windowsNative}<WindowsCompanion />{/if}
     {#if device.saveSets}
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档")}</h2>

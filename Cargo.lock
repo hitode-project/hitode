@@ -266,6 +266,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-storage",
  "tokio",
+ "windows 0.62.2",
  "windows-sys 0.61.2",
  "winreg",
  "x25519-dalek",

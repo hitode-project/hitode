@@ -37,8 +37,7 @@ pub(crate) fn exe_running(exe: &Path) -> io::Result<bool> {
     Ok(Process::running(&exe)?.is_some())
 }
 
-/// Read the process table only when looking for a hand-off. Resolve full
-/// image paths only for entries that can belong to this game.
+/// Resolve full image paths only for entries that can belong to a game.
 fn visit(mut inspect: impl FnMut(&PROCESSENTRY32W)) -> io::Result<()> {
     // SAFETY: this snapshot needs no process handle and has one owner.
     let raw = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -158,16 +157,17 @@ impl Process {
                 exe.file_name()
                     .is_some_and(|s| s.eq_ignore_ascii_case(name))
             },
-            |path| path == exe,
+            |path| (path == exe).then_some(()),
         )
+        .map(|game| game.map(|(process, ())| process))
     }
 
     /// Filter on the image name before opening a handle. The caller must
     /// confirm the canonical image path before associating a running game.
-    pub(super) fn find(
+    pub(super) fn find<T>(
         candidate: impl Fn(&OsStr) -> bool,
-        matches: impl Fn(&Path) -> bool,
-    ) -> io::Result<Option<Self>> {
+        identify: impl Fn(&Path) -> Option<T>,
+    ) -> io::Result<Option<(Self, T)>> {
         let mut found = None;
         visit(|row| {
             if found.is_some() || row.th32ProcessID == std::process::id() {
@@ -177,9 +177,9 @@ impl Process {
             let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
             if candidate(&OsString::from_wide(&name[..end]))
                 && let Some(process) = Self::open(row.th32ProcessID)
-                && process.image().as_deref().is_some_and(&matches)
+                && let Some(game) = process.image().as_deref().and_then(&identify)
             {
-                found = Some(process);
+                found = Some((process, game));
             }
         })?;
         Ok(found)
@@ -202,6 +202,33 @@ impl Process {
             id,
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
         })
+    }
+
+    /// Include writes between process creation and the next observer scan.
+    /// Never account for time before observation started or was resumed.
+    pub(super) fn started_since(&self, since: Instant) -> Instant {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: self owns a live process handle. All four outputs are writable.
+        let ok = unsafe {
+            GetProcessTimes(
+                self.handle.as_raw_handle(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return Instant::now();
+        }
+        // Windows FILETIME counts 100 ns ticks since 1601.
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        let unix_ms = (ticks / 10_000).saturating_sub(11_644_473_600_000);
+        let age = Duration::from_millis(crate::library::now().saturating_sub(unix_ms));
+        let now = Instant::now();
+        now - age.min(now.duration_since(since))
     }
 
     fn image(&self) -> Option<PathBuf> {

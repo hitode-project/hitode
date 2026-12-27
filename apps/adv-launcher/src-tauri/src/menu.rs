@@ -105,6 +105,8 @@ pub fn set_menu_language<R: Runtime>(app: AppHandle<R>, language: String) -> Res
         "ja" => 1,
         _ => 2,
     };
+    #[cfg(windows)]
+    crate::game_windows::tray::set_language(&app, index);
     if let Some(items) = app.try_state::<GameItems<R>>() {
         for (item, (_, _, labels)) in items.0.iter().zip(GAME_ITEMS) {
             item.set_text(labels[index]).map_err(|e| e.to_string())?;

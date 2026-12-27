@@ -8,6 +8,51 @@ use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 #[cfg(test)]
 mod tests;
 
+/// An untouched set can acquire an internal empty head when switching away.
+/// Keep its revision and causal history, but require the same confirmation as
+/// for a new set. A missing or corrupt revision must never count as empty.
+pub(super) fn empty_head(rev: &SaveRevision) -> bool {
+    rev.kind == RevisionKind::ActiveHead
+        && !rev.pinned
+        && rev.total_bytes == 0
+        && revision_file_count(rev) == 0
+        && rev.registry_groups.is_empty()
+        && rev.content_digest == compute_content_digest(&rev.groups, &rev.registry_groups)
+}
+
+pub(super) fn visible_head(meta: &SaveSetMeta, revisions: &[SaveRevision]) -> Option<String> {
+    let id = meta.head_rev.as_ref()?;
+    if revisions
+        .iter()
+        .any(|r| r.rev_id == *id && r.set_id == meta.set_id && empty_head(r))
+    {
+        return None;
+    }
+    Some(id.clone())
+}
+
+/// External launches use the already materialized set and inherit its
+/// one-shot return target without performing any pre-launch disk swap.
+pub(crate) fn native_revert_target(app: &AppHandle, game_id: &str) -> Option<String> {
+    let data = app.path().app_data_dir().ok()?;
+    let index = read_existing_game_sets(&data, game_id)?;
+    index
+        .temporary_revert_to
+        .filter(|id| id != &index.active_set_id && index.set_ids.contains(id))
+}
+
+pub(super) fn revert_failed(app: &AppHandle) {
+    use crate::game_windows::tray;
+    use tauri::Emitter;
+    let message = [
+        "未能自动还原存档。请在存档页检查当前进度，再选择「立即还原」。",
+        "セーブデータを自動で戻せませんでした。セーブ画面で進行状況を確認してから手動で戻してください。",
+        "Could not switch back automatically. Check your progress in Saved data before restoring the previous set.",
+    ];
+    let _ = app.emit("backup_failed", tray::localized(app, message));
+    tray::notify(app, message);
+}
+
 pub(super) fn available_space(path: &Path) -> Reply<u64> {
     let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
     let dir = absolute

@@ -1,6 +1,9 @@
 //! Native Windows sessions (HOST-LIB-14). The library owns the executable
 //! and play history. A process handle, not the webview, owns the wait.
+mod external;
 mod process;
+pub(crate) mod tray;
+pub(crate) use tray::open_window;
 
 use crate::game_storage::{self, Activity, Lease};
 use crate::library::{self, LastRun, Library};
@@ -105,7 +108,7 @@ pub(crate) async fn start_game(
     })
     .await;
     match process {
-        Ok(process) => watch(app, id, game_folder, process, lease, revert),
+        Ok(process) => watch(app, id, game_folder, process, lease, revert, Instant::now()),
         Err(error) => {
             if let Some(set_id) = revert {
                 tauri::async_runtime::spawn_blocking(move || {
@@ -128,9 +131,10 @@ fn watch(
     process: Process,
     lease: Lease,
     revert: Option<String>,
+    started: Instant,
 ) {
-    let started = Instant::now();
     *app.state::<Sessions>().0.lock().unwrap() = Some(id.clone());
+    tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
         let result = process.wait(&folder);
@@ -172,6 +176,14 @@ fn finish(
         .and_then(|()| save_sets::backup_after_run(app, id))
     {
         let _ = app.emit("backup_failed", error);
+        tray::notify(
+            app,
+            [
+                "存档备份失败，请打开 Hitode 检查存档设置。",
+                "セーブデータのバックアップに失敗しました。Hitode で設定を確認してください。",
+                "Save backup failed. Check your save settings in Hitode.",
+            ],
+        );
         None
     } else {
         Some(crate::companion_sync::enqueue(app, id))
@@ -186,6 +198,7 @@ fn finish(
         },
     );
     drop(lease);
+    tray::refresh(app);
     if let Some(batch) = pending {
         batch.push(app, id);
     }
