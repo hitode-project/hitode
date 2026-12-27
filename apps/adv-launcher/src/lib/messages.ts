@@ -1862,6 +1862,10 @@ export const messages: Record<string, [string, string]> = {
   "改名": ["Rename", "名前変更"],
   "局域网同步": ["LAN sync", "LAN 同期"],
   "启用局域网同步": ["Enable LAN sync", "LAN 同期を有効にする"],
+  "启用后，附近设备可在配对前发现本机。共享游戏需要单独授权。": [
+    "When enabled, nearby devices can discover this device before pairing. Sharing games requires separate permission.",
+    "有効にすると、ペアリング前でも近くの端末からこの端末を検出できます。ゲームの共有には別途許可が必要です。",
+  ],
   "显示配对码": ["Show pairing code", "ペアリングコードを表示"],
   "停止配对": ["Stop pairing", "ペアリングを終了"],
   "添加设备…": ["Add device…", "デバイスを追加…"],

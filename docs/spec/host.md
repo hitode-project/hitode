@@ -326,7 +326,7 @@ An auxiliary program MUST retain the registered main program's save identity. A 
 
 ### HOST-LIB-15 Windows companion
 
-**Rule**: External sessions MUST match a registered executable by canonical path. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Exiting Hitode MUST leave native games running.
+**Rule**: External sessions MUST match a registered executable by canonical path, and exiting Hitode MUST leave native games running. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Tray sync requests received during play MAY be combined and MUST run when the activity lease becomes available.
 **Applies to**: Launcher, Windows
 **Verification**: Test
 

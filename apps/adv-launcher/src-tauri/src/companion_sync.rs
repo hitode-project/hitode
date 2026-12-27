@@ -55,6 +55,25 @@ pub(crate) fn request(app: &AppHandle) {
     let _ = app.state::<Wake>().0.try_send(());
 }
 
+/// Coalesce menu clicks and keep the request until the activity lease is
+/// available, including when the manager window has since reopened.
+#[derive(Default)]
+struct ManualSync(bool);
+
+impl ManualSync {
+    fn poll(&mut self, requested: bool, busy: bool) -> Option<bool> {
+        self.0 |= requested;
+        if busy {
+            return None;
+        }
+        Some(std::mem::take(&mut self.0))
+    }
+
+    fn interval(&self) -> Duration {
+        Duration::from_secs(if self.0 { 1 } else { 30 })
+    }
+}
+
 fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((30u64 << failures.min(5)).min(600))
 }
@@ -70,23 +89,24 @@ pub(crate) fn setup(app: &AppHandle) {
         let mut retry = Instant::now();
         let mut failures = 0u32;
         let mut first = true;
+        let mut pending = ManualSync::default();
         loop {
-            let manual = if first {
+            let requested = if first {
                 first = false;
                 false
             } else {
-                match rx.recv_timeout(Duration::from_secs(30)) {
+                match rx.recv_timeout(pending.interval()) {
                     Ok(()) => true,
                     Err(RecvTimeoutError::Timeout) => false,
                     Err(RecvTimeoutError::Disconnected) => return,
                 }
             };
+            let Some(manual) = pending.poll(requested, app.state::<Activity>().is_busy()) else {
+                continue;
+            };
             // While the manager is open its existing coordinator owns probes
             // and retries. Closing it never discards pending transfers.
             if !manual && app.get_webview_window("main").is_some() {
-                continue;
-            }
-            if app.state::<Activity>().is_busy() {
                 continue;
             }
             let _ = sync_lan::probe_lan_presence(&app, manual);
@@ -118,6 +138,23 @@ pub(crate) fn setup(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn tray_clicks_during_play_run_once_when_idle() {
+        let mut pending = ManualSync::default();
+        let activity = Activity::default();
+        let lease = activity.acquire().unwrap();
+        let idle_interval = pending.interval();
+        for click in [true, false, true, false] {
+            assert_eq!(pending.poll(click, activity.is_busy()), None);
+            assert!(pending.interval() < idle_interval);
+        }
+        drop(lease);
+        assert_eq!(pending.poll(false, activity.is_busy()), Some(true));
+        assert_eq!(pending.poll(false, activity.is_busy()), Some(false));
+        assert_eq!(pending.interval(), idle_interval);
+    }
 
     // spec: HOST-SAVE-10
     #[test]

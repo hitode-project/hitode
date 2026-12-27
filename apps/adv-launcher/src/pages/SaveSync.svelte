@@ -677,6 +677,7 @@
           onchange={(v) => void toggleEnabled(v)}
         />
       </div>
+      <p class="meta">{t("启用后，附近设备可在配对前发现本机。共享游戏需要单独授权。")}</p>
 
       <div class="toolbar">
         {#if statusView.pairing}

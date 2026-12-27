@@ -251,7 +251,11 @@ webview and opens an ETW session only while a local player requests observation.
 The launcher, game and Locale Emulator continue to run as the player. Per-user
 and portable installs can still collect file candidates without elevation.
 When ETW providers are unavailable, registry hints from paired saves and local
-approvals remain usable. The uninstaller removes the machine service.
+approvals remain usable. The installer checks the service state and reports
+registration or startup failures. An unconfirmed stop blocks replacement
+or removal. The uninstaller checks service removal and clears the current
+user's login entry only if it still targets this installation and the
+operation is not an update.
 
 To check the live Windows event providers, run
 `cargo test -p adv-launcher --lib live_etw_observes -- --ignored` from a
