@@ -24,6 +24,113 @@ The launcher builds reqwest with SOCKS support so that report submission and wit
 The report Worker reads the verified destination address from the Cloudflare secret `DIGEST_TO`.
 There is no default address. The scheduled trigger runs at 01:00 UTC and skips days without active reports.
 
+## Native Windows launch
+
+The main program runs in its folder by default. Game settings remember a working
+directory and launch arguments for each program. For x86 programs, select a
+local Locale Emulator LEProc executable and optionally a global profile GUID.
+Locale Emulator chooses the working directory and may supply its own arguments.
+The launcher keeps these choices on this computer. Use **Copy launch command**
+to make a Windows shortcut or an entry in another launcher. The command uses
+`--launch` with the registered game ID and follows the ordinary save preflight.
+It always uses the current main program. A path or extra arguments on this
+command line cannot override that choice.
+
+**Run another file** uses the selected program's launch options and shares the
+main program's save set. To use a different edition, change the main program
+and check its save binding first. Hitode groups newly launched processes in a
+Windows job when available so a short-lived launcher can hand off to a game
+in the same folder. Leaving Hitode open keeps tracking those processes.
+
+Use the game's Saves page to review detected save folders and add a location
+manually. Windows resolves relocated user folders on this PC. Only approve
+specific game folders and game keys under HKCU Software. The launcher keeps
+these permissions on this computer. A save profile from another device can
+suggest locations, but cannot grant access to them.
+
+In **Windows companion**, closing the window keeps the tray icon by default.
+Click the icon to recreate the library window. Use the tray menu to sync,
+pause external detection, review pending transfers or exit Hitode. Signing in
+starts Hitode in the background only if you enable that option. Turn off
+the tray option to exit when the window closes.
+
+In **Windows companion** or the tracked locations on a game's Saves page,
+use **Run check** to test ETW. The check briefly writes a disposable file and
+a volatile registry value under the current account. It uses the same event
+reader as a game. Both events must arrive without reported loss. The check
+does not start a game or add a location to the save profile.
+
+For a current-user or portable install, choose the authorization button to
+request Windows consent for this session. Hitode first tries existing access
+and the installed service. Only the observer may request elevation. The
+launcher and all games keep their usual rights. Consent lasts while Hitode
+is running, including time in the tray. Exit from the tray to end it. For
+persistent access choose the all-users installer and its default Program
+Files location. A standard account may need an administrator to approve the
+request. Declining it leaves directory observation and known backups usable.
+An attributed write and a file changed by an unknown writer are labeled
+separately. Review new locations before including them in backups.
+
+External detection periodically checks for the registered main executable
+in its library folder. It can follow one game at a time, including launches
+from Explorer or another launcher. An external start skips pre-launch sync
+because the game may already be writing its saves. Extremely short sessions
+can finish between checks. Exiting Hitode leaves the game open and stops
+tracking it. Keep the companion running until the game closes for automatic
+backup and sync. Windows notification settings control whether alerts appear.
+
+External sessions and launches where Windows disallows grouping use process
+snapshots. They can miss a relay that starts and exits between snapshots.
+If discovering new locations fails, Hitode still attempts the ordinary
+backup of previously approved locations.
+
+The launcher checks for an interrupted save transaction before starting a game.
+After play it makes a local backup of changed tracked progress and queues enabled
+transfers. If the program changes, create a separate save set or review the
+version and bind the program on the Saves page. A temporary set returns to the
+previous set. Temporary progress stays local even if you confirm the return
+manually or retry it after an interruption. Selecting that set permanently
+allows it to sync again. During recovery, Hitode keeps both required backups
+and their sets until the transaction finishes.
+
+To pair over LAN, display the temporary QR code in Save sync. Scan it on the
+other device and paste the link in Add device, or use the short code. Keep it
+private until it expires. The QR code is generated locally. Windows protects
+the LAN identity and cloud credentials with DPAPI for the signed-in user.
+
+Sharing games is separate from pairing. In **Save sync**, expand a paired
+device to allow browsing, on-demand play or offline download for a specific
+game. The send action grants download access and leaves an invitation on the
+PC. The receiver must accept the invitation to download it. Only share a
+dedicated game folder. On-demand access permits reading game files. Revoking
+access stops future reads but cannot recall copies already received.
+
+Hitode checks the program before granting play or download access, including
+when sending an invitation. Other devices can browse unsupported programs.
+OpenGL, disc and registry hints indicate possible extra setup.
+
+On the other device, open the PC library under paired devices. Add a title
+for on-demand play or download a retained copy for offline use. A paused
+download resumes from the existing cache. Release a retained copy before
+choosing a new edition. Local edits and saves stay on the receiving device.
+Changes to shared assets also count as a new edition. To update a copy after
+renaming the main program, restore its original filename on the PC first.
+Only a complete, retained copy starts offline. Save sync handles progress
+separately, including work matching and conflicts.
+
+Windows can edit shared subtitle settings without running a translation service.
+In the game's subtitle settings choose the language and either the game or
+global glossary. **Export for Anki** saves UTF-8 text with tab-separated fields.
+Use a note type with ID first and map Original and Translation to the fields
+shown on the card. Reimport into the same note type to update matching notes.
+The file contains current glossary entries. Removing a word does not delete a
+card. **Export sync data** saves version 1 JSON for other tools. Each entry
+includes an opaque ID, original, translation, kind, language, edit time in Unix
+milliseconds and deletion flag. Compare edit times per ID. Only an explicit
+deletion flag marks a removal. The ID depends on the work key (or local game
+ID), language and original term. Link the work before the first export to
+keep IDs consistent across devices. Both exports are manual file transfers.
+
 ## Launcher upscaling
 
 Expand **Picture effects** in Settings, Game settings or the pause menu to change upscaling, de-dithering and display style.
@@ -104,7 +211,10 @@ The optional manual input accepts a subset of LunaHook x86 H-Codes. String types
 
 Translation profiles and cloud save credentials share device protection. macOS and iOS keep a random key in Keychain and protect each file with XChaCha20-Poly1305. Android uses AES-GCM with a separate Android Keystore key per service. No biometric enrollment, StrongBox or Google services are required. A loaded translation session uses memory for each request.
 
-On first access, Hitode verifies that it can decrypt the new copy before atomically replacing an older plaintext file. If device protection is unavailable, existing plaintext remains readable and new saves can use private plaintext files (mode `0600` on Unix). Settings shows a notice when credentials are stored this way. The next load or save tries device protection again.
+Windows rejects unprotected credential files. If DPAPI is unavailable, the
+launcher reports a storage error and does not write new credentials in plaintext.
+
+On platforms with a legacy plaintext store, Hitode verifies that it can decrypt the new copy before atomically replacing an older plaintext file. If device protection is unavailable, existing plaintext remains readable and new saves can use private plaintext files (mode `0600` on Unix). Settings shows a notice when credentials are stored this way. The next load or save tries device protection again.
 
 An encrypted file that cannot be unlocked is preserved. Unlock the device or keychain and reopen the settings. Copying a protected file alone to a different device cannot restore the credentials. Keep a separate copy of your cloud save passphrase.
 
@@ -160,7 +270,50 @@ Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry
 A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
-Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`) and listens only while paired peers exist or pairing is active. Devices find each other's saves by the linked work: its VNDB, Bangumi or NextMoe ID, or the executable's fingerprint when no work is linked. A game takes the ID another device already uses, and devices in sync by fingerprint stay so after one of them links a work. The save page shows the key and accepts a manual one. Cloud credentials use [local credential protection](#local-credentials). Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
+
+Under **Save sync**, keep your existing WebDAV or S3 repository as the
+primary and add up to seven more destinations. Cloudflare R2 uses the S3
+settings. The primary controls sync on launch and exit. Each destination
+has its own credentials, passphrase and pinned repository ID. The original
+configuration stays in place. Extra settings live in
+`saves-sync/repositories/`. Remove additional destinations before changing
+or clearing the primary. Removing a destination leaves remote objects intact.
+
+Paired LAN sync works by itself and alongside repositories. A device with the
+game can carry progress between its configured repositories and paired peers.
+A sync considers already received LAN saves and reachable repositories together.
+If a repository is offline, the others continue and the game stays pending for
+retry. A pull also queues other paired peers, including those offline at the
+time. If a later repository supplies a new save during publication, the group
+stays pending so earlier destinations receive it too. Concurrent saves need a choice when neither descends from the other.
+A disconnected device can introduce another choice when it reconnects.
+
+A save repository can also use an existing dedicated directory or SMB share.
+Choose an empty folder for a new repository. Keep it separate from game files
+and live saves. The operating system must allow the app to reopen that path.
+For SMB use the signed-in Windows account on port 445, or enter the server,
+share and credentials on the other platforms. All writers need file locking
+and atomic replacement on the same filesystem. A folder in a replication
+tool that gives each device its own local copy does not provide these guarantees.
+
+A Windows companion can host an encrypted save repository while the manager
+is closed. Grant access separately to each paired device. Members share the
+repository passphrase and can read and write the whole repository. Ordinary
+pairing and game sharing grant no repository access. Revocation stops future
+requests but cannot remove data already copied. The host needs neither a local
+copy of the game nor elevated privileges. Device A and device B can connect at
+different times as long as the host is reachable at each handoff.
+
+On a NAS, use a dedicated folder over SMB, an existing WebDAV or S3 service,
+or [deploy the S3 gateway](building.md#nas-save-repository). The gateway
+serves one private bucket. Choose an S3-compatible repository in Hitode,
+use HTTPS on port `7443`, region `us-east-1`, path-style addressing,
+bucket `hitode-saves` and access key ID `hitode-player`. The secret access
+key is the content of the player secret file. Use a separate repository
+passphrase for end-to-end encryption. Keep a recovery copy of it off the NAS.
+All devices using the same bucket and prefix need the same passphrase.
+
+Cross-device save sync stores device identity, paired LAN peers, cloud settings and credentials under `<app_data_dir>/saves-sync/` (excluded from Android Auto Backup). LAN sync defaults to on (`lan.json`). While active it listens and advertises this device even before pairing, including while the Windows companion runs in the tray. Turning off LAN sync stops both. Pairing permits save sync. Sharing a game needs a separate grant. A tray sync request during play waits until the game exits. Devices find each other's saves by the linked work: its VNDB, Bangumi or NextMoe ID, or the executable's fingerprint when no work is linked. A game takes the ID another device already uses, and devices in sync by fingerprint stay so after one of them links a work. The save page shows the key and accepts a manual one. Cloud credentials use [local credential protection](#local-credentials). Cloud sync supports WebDAV and S3-compatible stores (`cloud.json`, `cloud-secrets.json`) with HTTPS required by default, automatic launch and exit sync on by default, and end-to-end encryption on by default (Argon2id key wrapping, opaque blob paths and XChaCha20-Poly1305 with path-scoped AAD).
 
 Automatic update checks default to on (`autoCheckUpdates`). The launcher checks the latest GitHub release in the foreground library at most once every 24 hours. Settings shows the installed version and offers manual checks even when automatic checks are off. A newer release is offered as a download link, and on macOS from a writable `.app` bundle it can also download, verify its hybrid Ed25519 + ML-DSA-87 signature, replace the bundle and relaunch in place.
 
@@ -201,7 +354,7 @@ Settings → Storage → Manage covers opens the same list. Cover files count se
 
 Open **Settings → Metadata sources & accounts**. The lookup switches and account connections are independent. Sign in to NextMoe in the system browser using Hitode’s public OAuth client and a one-time loopback callback with PKCE. For Bangumi, enter a personal token with collection write access. VNDB requires both listread and listwrite. Each device connects directly. Disconnect removes the local credential. Revoke access on the service itself to invalidate the token.
 
-The host stores personal tokens and the NextMoe refresh token under `<app_data_dir>/play-accounts/` using device protection. Without it, including the Windows library preview, connections last for the session. Neither LAN nor cloud saves contain these credentials.
+The host stores personal tokens and the NextMoe refresh token under `<app_data_dir>/play-accounts/` using device protection. Windows uses DPAPI for the signed-in user. Without device protection, connections last for the session. Neither LAN nor cloud saves contain these credentials.
 
 Open **Play history & reviews** below the play button in game details or from the game menu. In Immersive, use the pencil button next to Saved data. Compact windows show the actions in one row above the cover strip. The draft is saved locally. Select a source and read its linked entry before importing or submitting. Import copies the available fields and leaves local play statistics intact. Submitting a rating keeps the online review unless you explicitly replace it. A changed online record requires a refresh. NextMoe and Bangumi use whole points and VNDB accepts tenths. NextMoe ratings are public and require a recommendation. Create a Bangumi collection by syncing a status first. Its privacy setting defaults to private here. VNDB votes, dates and potentially visible list notes are separate actions. Hitode cannot publish a VNDB review through the list API.
 
@@ -271,6 +424,10 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_WINE_PROBES` | Fixture | Set by device runners to probes the host built; elsewhere tests build them |
 | `HITODE_ANDROID_ASSET_DIR` | Build | Set by Gradle to the variant's generated assets directory. Unset outside Android packaging |
 | `HITODE_ANDROID_ID_SUFFIX` | Build | Base ID `org.hitode.launcher`. Set by `package_launcher.py --side-by-side`. Debug builds append `.dev` |
+| `HITODE_NAS_BIND` | Build | `127.0.0.1`. Address on the NAS for the TLS listener |
+| `HITODE_NAS_CERT` | Build | Required absolute path to the PEM certificate chain |
+| `HITODE_NAS_KEY` | Build | Required absolute path to the PEM private key |
+| `HITODE_NAS_SECRET` | Build | Required absolute path to the player secret file (64 hexadecimal digits) |
 | `VK_DRIVER_FILES` | Fixture | Unset: Vulkan loader discovers drivers. The lavapipe CI job selects its software ICD explicitly |
 
 The `adv-dx/d3d9-counters` Cargo feature adds a D3D9 work report: retained

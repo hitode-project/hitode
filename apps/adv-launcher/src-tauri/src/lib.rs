@@ -7,9 +7,10 @@ pub mod android;
 mod anki;
 #[cfg(any(target_os = "macos", test))]
 mod close;
+#[cfg(windows)]
+mod companion_sync;
 mod cover_upscale;
 mod covers;
-#[cfg(not(windows))]
 mod credentials;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod ctrl_lock;
@@ -24,6 +25,8 @@ mod drive;
 #[cfg_attr(target_os = "ios", path = "game_ios.rs")]
 mod game;
 mod game_storage;
+#[cfg(windows)]
+mod game_windows;
 #[cfg(not(windows))]
 mod gamepad;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -51,22 +54,17 @@ mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
 mod report;
-#[cfg(not(windows))]
 mod save_archive;
-#[cfg(not(windows))]
 mod save_sets;
-#[cfg(not(windows))]
 mod save_sync;
-#[cfg(not(windows))]
 mod saves;
 mod screenshot;
 #[cfg(any(desktop, mobile))]
 mod settings;
+mod sharing;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod subtitle_menu;
-#[cfg(not(windows))]
 mod sync_cloud;
-#[cfg(not(windows))]
 mod sync_lan;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod translation;
@@ -85,6 +83,10 @@ struct HostInfo {
     version: &'static str,
     /// A native game view is attached under the webview.
     game_view: bool,
+    windows_native: bool,
+    native_launch: bool,
+    save_sets: bool,
+    save_sync: bool,
     /// A Samsung device with an S Pen, which may send air actions.
     pen_air_actions: bool,
     /// An iPad, where Apple Pencil can double tap and squeeze.
@@ -97,6 +99,10 @@ fn host_info() -> HostInfo {
     HostInfo {
         platform: std::env::consts::OS,
         version: env!("CARGO_PKG_VERSION"),
+        windows_native: cfg!(windows),
+        native_launch: cfg!(windows),
+        save_sets: true,
+        save_sync: true,
         game_view: cfg!(any(
             target_os = "macos",
             target_os = "android",
@@ -127,6 +133,10 @@ fn post_text(text: String) -> Result<usize, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if saves::windows::journal::service::enter() {
+        return;
+    }
     #[cfg(mobile)]
     adv_shell::init_system_log();
     #[cfg(target_os = "ios")]
@@ -141,8 +151,16 @@ pub fn run() {
         }
         game::prepare_jit();
     }
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.manage(game_windows::Sessions::default()).plugin(
+        tauri_plugin_single_instance::init(|app, argv, _| {
+            game_windows::shortcut::reopen(app, argv)
+        }),
+    );
+    let builder = builder
         .manage(game_storage::Activity::default())
+        .manage(sync_lan::LanRuntime::default())
         .manage(metadata::accounts::Accounts::default())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("cover", |ctx, request, responder| {
@@ -176,9 +194,7 @@ pub fn run() {
             });
         });
     #[cfg(not(windows))]
-    let builder = builder
-        .manage(overlay::OverlayState::default())
-        .manage(sync_lan::LanRuntime::default());
+    let builder = builder.manage(overlay::OverlayState::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());
     let builder = builder.setup(|app| {
@@ -195,11 +211,15 @@ pub fn run() {
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(dictionary::Dictionaries::new(&data_dir));
         let library = library::Library::load(data_dir.clone())?;
-        #[cfg(not(windows))]
         save_sync::history::set_tracking(library.track_play_time);
         app.manage(std::sync::Mutex::new(library));
-        #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
+        #[cfg(windows)]
+        {
+            game_windows::shortcut::setup(app.handle());
+            companion_sync::setup(app.handle());
+            game_windows::tray::setup(app.handle())?;
+        }
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(adv_shell::Execution::new(distribution::path(
             &app.path().app_data_dir()?,
@@ -320,6 +340,10 @@ pub fn run() {
                 game::game_lock_ctrl,
                 game::game_mouse_button,
                 game::game_wheel,
+                sharing::library_catalog,
+                network::hitode::network_add_shared,
+                network::hitode::network_accept_shared,
+                network::hitode::network_update_shared,
                 network::network_servers,
                 network::network_save_server,
                 network::network_remove_server,
@@ -416,6 +440,11 @@ pub fn run() {
                 sync_lan::save_sync_game_lan,
                 sync_lan::save_sync_resolve_conflict,
                 sync_lan::save_sync_resolve_compat,
+                sync_lan::save_sync_set_hub_access,
+                sync_cloud::profiles::save_sync_repositories,
+                sync_cloud::profiles::save_sync_repository_configure,
+                sync_cloud::profiles::save_sync_repository_remove,
+                sync_cloud::profiles::save_sync_repository_test,
                 sync_cloud::save_sync_cloud_status,
                 sync_cloud::save_sync_cloud_configure,
                 sync_cloud::save_sync_cloud_clear,
@@ -434,6 +463,86 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
+        game_windows::start_game,
+        game_windows::running_game,
+        game_windows::shortcut::windows_take_launch,
+        game_windows::shortcut::windows_launch_command,
+        game_windows::tray::windows_companion,
+        saves::windows::journal::check::windows_check_observer,
+        game_windows::tray::windows_take_sync_target,
+        saves::game_save_profile,
+        saves::save_profile_ignore,
+        saves::save_profile_unignore,
+        saves::save_profile_adopt_candidate,
+        saves::save_profile_add_manual,
+        saves::save_profile_remove_location,
+        saves::save_profile_toggle_registry,
+        saves::reveal_save_location,
+        save_sets::save_sets_list,
+        save_sets::save_sets_brief,
+        saves::save_profile_add_registry,
+        settings::export_vocabulary,
+        sharing::host::library_readiness,
+        sharing::host::library_grants,
+        sharing::host::library_share,
+        sync_lan::save_sync_lan_status,
+        sync_lan::save_sync_rename_device,
+        sync_lan::save_sync_lan_set_enabled,
+        sync_lan::save_sync_lan_start_pairing,
+        sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_lan_pair_peer,
+        sync_lan::save_sync_lan_remove_peer,
+        sync_lan::save_sync_lan_discover,
+        save_sync::set_subtitle_sync,
+        save_sync::history::play_history,
+        sync_lan::save_sync_lan_probe,
+        sync_lan::save_sync_game_info,
+        sync_lan::save_sync_set_work_key,
+        sync_lan::save_sync_game_lan,
+        sync_lan::save_sync_resolve_conflict,
+        sync_lan::save_sync_resolve_compat,
+        sync_lan::save_sync_set_hub_access,
+        sync_cloud::profiles::save_sync_repositories,
+        sync_cloud::profiles::save_sync_repository_configure,
+        sync_cloud::profiles::save_sync_repository_remove,
+        sync_cloud::profiles::save_sync_repository_test,
+        sync_cloud::save_sync_cloud_status,
+        sync_cloud::save_sync_cloud_configure,
+        sync_cloud::save_sync_cloud_clear,
+        sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_cloud_probe,
+        sync_cloud::save_sync_cloud_pending,
+        sync_cloud::save_sync_cloud_retry_pending,
+        sync_cloud::save_sync_cloud_generate_passphrase,
+        sync_cloud::save_sync_cloud_export_passphrase,
+        sync_cloud::save_sync_cloud_export_bundle,
+        sync_cloud::save_sync_cloud_import_bundle,
+        sync_cloud::save_sync_game_cloud,
+        sync_cloud::save_sync_resolve_conflict_cloud,
+        sync_cloud::save_sync_resolve_compat_cloud,
+        save_sets::save_set_create,
+        save_sets::save_set_rename,
+        save_sets::save_set_delete,
+        save_sets::save_set_switch,
+        save_sets::save_set_bind_launch_key,
+        save_sets::game_launch_save_check,
+        save_sets::save_backup_create,
+        save_sets::save_backup_list,
+        save_sets::save_backup_pin,
+        save_sets::save_backup_restore,
+        save_sets::save_backup_delete,
+        save_sets::save_backup_prune,
+        save_sets::save_sets_overview,
+        save_sets::save_orphan_delete,
+        save_sets::save_export_interactive,
+        save_sets::save_export_batch,
+        save_sets::save_pick_import_sources,
+        save_sets::save_export_package,
+        save_sets::save_import_preview,
+        save_sets::save_import_execute,
+        save_sets::save_tx_status,
+        save_sets::save_tx_recover,
+        save_sets::save_pick_location,
         post_text,
         settings::glossary_file,
         settings::pick_game_file,
@@ -563,6 +672,10 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        sharing::library_catalog,
+        network::hitode::network_add_shared,
+        network::hitode::network_accept_shared,
+        network::hitode::network_update_shared,
         network::network_servers,
         network::network_save_server,
         network::network_remove_server,
@@ -649,6 +762,11 @@ pub fn run() {
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
         sync_lan::save_sync_resolve_compat,
+        sync_lan::save_sync_set_hub_access,
+        sync_cloud::profiles::save_sync_repositories,
+        sync_cloud::profiles::save_sync_repository_configure,
+        sync_cloud::profiles::save_sync_repository_remove,
+        sync_cloud::profiles::save_sync_repository_test,
         sync_cloud::save_sync_cloud_status,
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
@@ -767,6 +885,10 @@ pub fn run() {
         library::library_delete_record,
         haptics::haptic_tick,
         library::library_reorder,
+        sharing::library_catalog,
+        network::hitode::network_add_shared,
+        network::hitode::network_accept_shared,
+        network::hitode::network_update_shared,
         network::network_servers,
         network::network_save_server,
         network::network_remove_server,
@@ -862,6 +984,11 @@ pub fn run() {
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
         sync_lan::save_sync_resolve_compat,
+        sync_lan::save_sync_set_hub_access,
+        sync_cloud::profiles::save_sync_repositories,
+        sync_cloud::profiles::save_sync_repository_configure,
+        sync_cloud::profiles::save_sync_repository_remove,
+        sync_cloud::profiles::save_sync_repository_test,
         sync_cloud::save_sync_cloud_status,
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
@@ -982,6 +1109,10 @@ pub fn run() {
         library::library_reimport,
         library::library_delete_record,
         library::library_reorder,
+        sharing::library_catalog,
+        network::hitode::network_add_shared,
+        network::hitode::network_accept_shared,
+        network::hitode::network_update_shared,
         network::network_servers,
         network::network_save_server,
         network::network_remove_server,
@@ -1077,6 +1208,11 @@ pub fn run() {
         sync_lan::save_sync_game_lan,
         sync_lan::save_sync_resolve_conflict,
         sync_lan::save_sync_resolve_compat,
+        sync_lan::save_sync_set_hub_access,
+        sync_cloud::profiles::save_sync_repositories,
+        sync_cloud::profiles::save_sync_repository_configure,
+        sync_cloud::profiles::save_sync_repository_remove,
+        sync_cloud::profiles::save_sync_repository_test,
         sync_cloud::save_sync_cloud_status,
         sync_cloud::save_sync_cloud_configure,
         sync_cloud::save_sync_cloud_clear,
@@ -1092,11 +1228,36 @@ pub fn run() {
         sync_cloud::save_sync_resolve_conflict_cloud,
         sync_cloud::save_sync_resolve_compat_cloud
     ]);
+    let context = tauri::generate_context!();
+    #[cfg(windows)]
+    let context = {
+        let mut context = context;
+        #[cfg(debug_assertions)]
+        {
+            use tauri::utils::config::AppDirectoriesOverride;
+            context.config_mut().identifier.push_str(".dev");
+            context.config_mut().app.app_directories_override =
+                Some(AppDirectoriesOverride::Root("./hitode-dev".into()));
+        }
+        if game_windows::tray::background_start()
+            && let Some(main) = context
+                .config_mut()
+                .app
+                .windows
+                .iter_mut()
+                .find(|w| w.label == "main")
+        {
+            main.create = false;
+        }
+        context
+    };
     let app = builder
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("the launcher failed to start");
     #[cfg(target_os = "macos")]
     app.run(game::run_event);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    app.run(game_windows::tray::run_event);
+    #[cfg(not(any(windows, target_os = "macos")))]
     app.run(|_, _| {});
 }

@@ -341,7 +341,23 @@ Removing a game with play history or saves archives it under `records`, keeping 
 **Applies to**: Launcher, desktop and Android
 **Verification**: Test
 
+The Windows native library MUST also allow selecting x64 programs in single imports, scans and game settings. Other hosts MUST keep x64 unavailable.
+
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
+
+### HOST-LIB-14 Windows native sessions
+
+**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. A selected Locale Emulator profile MUST apply only to x86 games through the chosen local LEProc executable.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first.
+
+### HOST-LIB-15 Windows companion
+
+**Rule**: External sessions MUST match a registered executable by canonical path, and exiting Hitode MUST leave native games running. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Tray sync requests received during play MAY be combined and MUST run when the activity lease becomes available.
+**Applies to**: Launcher, Windows
+**Verification**: Test
 
 ### HOST-LIB-3 Launch and play sessions
 
@@ -536,11 +552,11 @@ A WebDAV server can redirect a read to a cloud drive's own servers. A request th
 
 ### HOST-NET-6 Adding and starting
 
-**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
+**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. SMB and WebDAV MAY fall back to the last listing when the server does not answer and the host-read files are here.
 **Applies to**: Launcher
 **Verification**: Test
 
-A listing without files or without the started program counts as no answer: the server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
+Starts MUST use a current listing unless the fallback above or HOST-NET-17 permits offline play. A listing without files or without the started program counts as no answer. The server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
 
 ### HOST-NET-7 Shared limit
 
@@ -577,6 +593,52 @@ This is for a PC that plays the original game in the same folder. Each side is c
 **Verification**: Test
 
 The player can turn this off for each game, when adding it and later. Each upload has a name that no other device uses. When one file of a save cannot take its place, those before it go back. A leftover of a lost connection is deleted by the next exchange of the device that made it. Two names that Windows does not tell apart stop the exchange. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
+
+### HOST-NET-12 Paired library sessions
+
+**Rule**: Library clients MUST negotiate support over an authenticated LAN connection before sending library requests. Peers without that capability retain save sync. A read MUST name an opaque file version and request at most 128 ranges totalling at most 1 MiB, with no incoming binary body.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-NET-13 Paired Windows game catalog
+
+**Rule**: Pairing MUST grant no game access. A Windows catalog MUST list only the games shared with that peer, without host paths, and reject a replaced game directory. A revoked grant or unpaired device MUST lose access on subsequent requests, including requests on open connections.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+### HOST-NET-14 Cross-device program checks
+
+**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 programs qualify for translated play. Checks MUST NOT prevent native play.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+Play and download grants, including invitations, MUST check for x86 and code page 932, 936 or 950. Other games remain browsable. Static OpenGL, disc and registry hints are advisory.
+
+### HOST-NET-15 Paired game files
+
+**Rule**: Each request MUST recheck its grant, edition and selected file versions. Servers MUST exclude reparse points, shared links, tracked saves and private application data. Downloads require permission, and changed or missing files MUST fail the read.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+### HOST-NET-16 Receiving paired games
+
+**Rule**: Receivers MUST validate catalog pages, relative paths, versions and byte counts before trusting a paired source. The existing sparse store MUST keep local edits and never write saves to the published folder. Only a supported program may enter the library.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
+### HOST-NET-17 Offline paired copies
+
+**Rule**: Offline transfers MUST batch bounded missing ranges, preserve completed blocks across cancellation and reject truncated replies. Only complete, retained copies may play offline or acknowledge an offer. Releasing a download MUST preserve local edits and saves.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
+### HOST-NET-18 Paired editions and identity
+
+**Rule**: Receivers MUST bind copies by peer and share, and import only validated artwork and work identifiers. Switching editions MUST be explicit and preserve local identity, save history and settings. An interrupted upgrade MUST block play until repaired.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
+Edition identifiers MUST reflect changes to shared resources as well as the program. A receipt for an earlier edition MUST NOT acknowledge an updated invitation.
 
 ## Menus and dialogs
 
@@ -685,10 +747,16 @@ When a game moves below its drive root, the host MUST update the generated drive
 **Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
 **Verification**: Test
 
+Manual deletion and retention MUST preserve both snapshots and their sets while a transaction is pending. An unreadable transaction MUST block launch, replacement and deletion for that game. A temporary selection MUST retain its return set.
+
 ### HOST-SAVE-8 Cross-device save synchronization model
 
 **Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
 **Verification**: Test
+
+A manifest MUST match its advertised identity, kind, work, save set and digest before caching or applying it. Conflicting destinations and self-references MUST be rejected.
+
+Automatic returns, manual returns and transaction recovery MUST exclude temporary progress from device heads and uploads. Permanently selecting or advancing the set ends this exclusion.
 
 Optional subtitle settings travel in protected device heads under the portable work key. Publication and local import require per-game opt-in. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
 
@@ -697,10 +765,42 @@ Optional subtitle settings travel in protected device heads under the portable w
 **Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
 **Verification**: Test
 
+An older LAN sequence or a different save under the same sequence MUST NOT receive a successful delivery receipt. Retries can supplement missing sets.
+
+A partial transfer advances only the sets received. A direct push carries only the selected work. The inbox retains pending handoffs until the outbox accepts them, including across a restart without the sender.
+
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
+
+### HOST-SAVE-20 Hosted save repositories
+
+**Rule**: A paired device MUST have a separate grant before accessing the host's encrypted save repository. Hosting MUST work independently of the installed library, local gameplay and live save paths. Revocation MUST deny further operations on open sessions without disabling ordinary paired save sync.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-SAVE-21 Filesystem save repositories
+
+**Rule**: Directory and SMB repositories MUST use the object storage format and confine operations to the chosen repository folder. Concurrent writers MUST compare and replace a head under an exclusive lock. A read-only connection test MUST NOT create a repository.
+**Applies to**: Launcher
+**Verification**: Test
+
+### HOST-SAVE-22 Concurrent save repositories and LAN
+
+**Rule**: Multi-repository sync MUST consider reachable repositories and received LAN heads together before applying changes. Each repository MUST retain an independent identity, credentials and conditional writes. Partial delivery MUST remain pending while reachable repositories continue to sync.
+**Applies to**: Launcher
+**Verification**: Test
+
+An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.
+
+Confirming a choice does not confirm delivery. A failed sign-in at one repository cannot stop retries to another.
+
+A broken device index excludes its repository from that pass, including reads of its content and writes to it. Its partial receipts stay out of the cache. New LAN progress reactivates delivery to healthy destinations without clearing a pending choice.
+
+A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
+
+A confirmed repository needs its own device index, revision manifests and content. Losing a repository index invalidates the cached receipt. Repairs preserve any different intact manifest.
 
 ### HOST-SAVE-11 Save synchronization among many devices
 
@@ -709,15 +809,63 @@ Optional subtitle settings travel in protected device heads under the portable w
 
 Lineage in a manifest is bounded to 64 revisions, and a device remembers 512. Revisions that a device still names as its head come before older ones. A manifest names at most 16 parents, and the lineage names the others. One choice therefore covers 63 other saves, and further ones are asked about next.
 
-A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. Clocks decide only about unrelated saves.
+Copying files into a tracked live save location counts as local progress when the content changes, even with an older file time. Restoring earlier bytes creates a new revision. Its digest alone cannot prove that an independently played branch supersedes it.
 
-Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. On cloud servers they are replaced only if they are still the ones that were compared.
+Each newly captured head records its lineage before offline cleanup. Only an initial save without prior progress may fast-forward by digest alone.
+
+A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. A relay never widens a deletion to later or unrelated saves. A remote deletion requires an exact match with the inactive local revision and a recovery backup in a remaining set.
+
+A relay checks this device’s previous publication for the same work, set, revision and digest. Before unlinking the set, it verifies that the recovery copy has every file. An unsuccessful index write leaves the original data intact.
+
+Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. A conflict choice requires the same set of observed heads, including copies under the local identity. On cloud servers they are replaced only if they are still the ones that were compared.
+
+Before applying a download, the launcher MUST recheck the live save and the local set identity. Keeping all branches MUST persist the forks before committing their merge. Retrying after interruption reuses complete forks.
 
 Devices are looked for at the same time, so that absent ones cost no more than one. A conflict on the LAN first collects the saves of every reachable peer in the inbox. Cached manifests that no device names are deleted after an hour, and their blobs follow.
 
 ### HOST-SAVE-12 Work identity across devices
 
 **Rule**: Save sync MUST match works by a manual key, by identifiers of the linked work or by the executable's fingerprint, never by title. It MUST prefer the identifier that another device already publishes. Linking a work or finding its VNDB entry MUST NOT part devices in sync, and a changed key MUST keep the lineage of its revisions.
+**Verification**: Test
+
+After a work key changes, each returning destination retires the same device's unchanged former heads with the replacement publication. The original local backup IDs stay usable.
+
+A locked manual backup has its own portable ID even when it first supplied the playable head. A legacy reference to the head as a backup uses that same verified snapshot. New locks travel between equal heads without rewriting live files. Failed transfers remain pending.
+
+A receiving device can serve a converted backup to a later LAN peer after the original author disconnects.
+
+Unlocking a backup locally keeps it unlocked. After the local original is removed, a separate copy with its portable ID remains usable and is imported only once.
+
+### HOST-SAVE-13 Native save locations
+
+**Rule**: Windows MUST map user folders to their local locations. Registry access MUST stay within approved game-specific user keys. Remote hints MUST NOT authorize new Windows save destinations.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+### HOST-SAVE-17 Windows observer consent
+
+**Rule**: Only an explicit player action may request temporary observer elevation. The helper MUST accept only the requesting launcher, exit with it and never launch games. Verification MUST require both disposable writes in the real process trace without reported loss.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+### HOST-SAVE-16 Process attribution for native saves
+
+**Rule**: The machine observer MUST accept only local connections from its installed launcher image for a target in the same user account and session. Process evidence MUST exclude unrelated writers and other users' registry paths, including across PID reuse. Unapproved journal hints MUST stay local and distinguish known game writes from unattributed changes.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+### HOST-SAVE-15 Native write journal
+
+**Rule**: Windows MUST arm available observers before native launch, report late attachment and retain only bounded save candidates. New destinations outside the game and registry trees MUST require local approval, even with process attribution. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
+A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
+
+### HOST-SAVE-14 Native save revisions
+
+**Rule**: Windows MUST preserve progress before switching save sets, block replacement while the game runs, and back up tracked progress after exit. A changed executable MUST require a compatible binding before the launcher publishes its saves.
+**Applies to**: Launcher, Windows
 **Verification**: Test
 
 ## macOS packaging

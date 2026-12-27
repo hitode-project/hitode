@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import { permissionBlocked } from "../lib/android-access.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -14,11 +14,11 @@
 </script>
 
 <div class="quick-links" class:phone>
-  <button class="quick-link" class:span-all={libraryOnly} onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
+  <button class="quick-link" class:span-all={!device.canLaunch} onclick={() => { library.focus = game.id; nav.go({ name: "game-files", gameId: game.id }); }}>
     <Icon name="folder" size={iconSize} />
     <span>{t("游戏文件")}</span>
   </button>
-  {#if !libraryOnly}
+  {#if device.canLaunch}
     <button class="quick-link" onclick={() => { library.focus = game.id; nav.go({ name: "game-run", gameId: game.id }); }}>
       <svg width={iconSize} height={iconSize} viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 3.2L12.5 8l-8 4.8z"></path></svg>
       <span>{t("运行其他文件")}</span>

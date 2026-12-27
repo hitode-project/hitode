@@ -1,5 +1,4 @@
 //! Shared launcher game library and executable discovery.
-#[cfg(any(not(windows), test))]
 pub(crate) mod play_history;
 
 use crate::metadata::Work;
@@ -13,7 +12,6 @@ use std::{
     sync::Mutex,
     time::UNIX_EPOCH,
 };
-#[cfg(not(windows))]
 use tauri::Manager;
 use tauri::{AppHandle, State};
 #[cfg(desktop)]
@@ -780,7 +778,13 @@ impl Library {
         let game = &self.games[self.game(id)?];
         Ok((game.setup.clone(), game.program_files.clone()))
     }
-    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
+    #[cfg(any(
+        test,
+        windows,
+        target_os = "macos",
+        target_os = "android",
+        target_os = "ios"
+    ))]
     pub fn finished(&mut self, id: &str, seconds: u32, run: LastRun) -> io::Result<()> {
         let ended = run.ended;
         let i = self.game(id)?;
@@ -1269,7 +1273,7 @@ fn packaged(path: &Path) -> bool {
     };
     read().unwrap_or(false)
 }
-fn machine(path: &Path) -> &'static str {
+pub(crate) fn machine(path: &Path) -> &'static str {
     let read = || {
         let mut file = fs::File::open(path).ok()?;
         let mut dos = [0; 64];
@@ -1390,7 +1394,6 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
         library.games.iter().cloned().map(present_game).collect()
     };
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(not(windows))]
         if let Ok(dir) = _app.path().app_data_dir() {
             crate::save_sync::history::present(&dir, &mut games);
         }
@@ -1434,8 +1437,17 @@ pub fn library_add(
     Ok(present_game(game))
 }
 #[tauri::command]
-pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<LibraryGame> {
+pub fn library_update(
+    _activity: tauri::State<'_, crate::game_storage::Activity>,
+    state: Store<'_>,
+    id: String,
+    patch: GamePatch,
+) -> Reply<LibraryGame> {
     let mut library = state.lock().unwrap();
+    #[cfg(windows)]
+    let _lease = (patch.exe.is_some() || patch.folder.is_some())
+        .then(|| _activity.acquire())
+        .transpose()?;
     let folder = reply(patch.folder.map(fs::canonicalize).transpose())?;
     let i = library.game(&id).map_err(|e| e.to_string())?;
     let old_folder = library.games[i].folder.clone();
@@ -1533,16 +1545,12 @@ pub fn library_add_install(
 #[tauri::command]
 pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
     #[cfg(windows)]
-    let removed = reply(state.lock().unwrap().remove(&id))?;
-    #[cfg(not(windows))]
+    let _lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let (removed, remaining) = {
         let mut lib = state.lock().unwrap();
         let removed = reply(lib.remove(&id))?;
         (removed, lib.games.clone())
     };
-    #[cfg(windows)]
-    let _ = app;
-    #[cfg(not(windows))]
     if let Ok(data_dir) = app.path().app_data_dir() {
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = crate::saves::lock_profiles();
@@ -2525,11 +2533,8 @@ impl Library {
             self.track_play_time = previous;
             return Err(error);
         }
-        #[cfg(not(windows))]
-        {
-            crate::save_sync::history::set_tracking(enabled);
-            crate::save_sync::bump_local_head_seq(self.data_dir());
-        }
+        crate::save_sync::history::set_tracking(enabled);
+        crate::save_sync::bump_local_head_seq(self.data_dir());
         Ok(())
     }
 }

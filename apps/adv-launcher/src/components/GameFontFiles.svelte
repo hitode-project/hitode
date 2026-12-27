@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import type { GameForm } from "../lib/settings-form.svelte";
   import { t } from "../lib/i18n.svelte";
 
@@ -14,7 +14,7 @@
 
 <div class="row">
   <span class="t">{t("字体文件")}</span>
-  {#if !libraryOnly}<span class="val">{t("启动游戏时安装")}</span>{/if}
+  {#if device.embedded}<span class="val">{t("启动游戏时安装")}</span>{/if}
 </div>
 {#each setup.fontFiles as file (file.path)}
   {@const gone = form.unavailableFonts.includes(file.path)}

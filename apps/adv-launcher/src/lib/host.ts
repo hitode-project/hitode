@@ -85,6 +85,11 @@ export interface RunSummary {
   /** Missing in summaries saved before API gaps were recorded. */
   api_gaps?: import("./report").ReportApiGaps | null;
 }
+export interface NativeFinished {
+  gameId: string;
+  exitCode: number;
+  summary: null;
+}
 export type GameFinished =
   | { gameId: string; exitCode: number; summary: RunSummary; registry?: RegistryImportResult; missingFonts?: string[] }
   | { gameId: string; error: string; summary: RunSummary };
@@ -147,6 +152,19 @@ export function libraryDeleteRecord(id: string): Promise<void> {
 export function scriptInput(line: string): Promise<void> {
   return call("script_input", { line }, undefined);
 }
+export function startNativeGame(id: string, main: string, exe?: string): Promise<void> {
+  const setup = loadGameSetup(id, 932);
+  const file = exe ?? main;
+  const options = setup.nativeLaunch?.[file];
+  return call("start_game", {
+    id, exe,
+    launchArguments: setup.launchArguments?.[file],
+    workingDirectory: options?.workingDirectory || undefined,
+    localeEmulator: options?.localeEmulator || undefined,
+    localeProfile: options?.localeProfile || undefined,
+  }, undefined);
+}
+
 export function startGame(id: string, exe?: string): Promise<void> {
   const launchArguments = exe ? undefined : loadGameSetup(id, 932).launchArguments;
   return call("start_game", { id, filter: gameFilter(id), playback: { ...playback(id, exe), launchArguments } }, undefined);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import { codepageLabel, lastPlayedLabel, playTimeLabel } from "../lib/format";
   import type { Codepage } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
@@ -17,7 +17,7 @@
 <dl class="meta" class:phone>
   <dt>{t("上次游玩")}</dt><dd>{lastPlayedLabel(game.lastPlayed, library.now)}</dd>
   <dt>{t("累计时长")}</dt><dd>{playTimeLabel(game.playMinutes)}</dd>
-  {#if !libraryOnly}<DetailSaveRow gameId={game.id} />{/if}
+  {#if device.saveSets}<DetailSaveRow gameId={game.id} />{/if}
   <dt>{source}</dt><dd><VndbLink {game} /></dd>
   <dt>{t("编码")}</dt>
   <dd>

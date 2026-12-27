@@ -76,6 +76,8 @@ export interface GameSetup {
   exes: string[];
   exe: string;
   launchArguments?: Record<string, string>;
+  /** Per-program paths on this PC. Never included in sharedSettings. */
+  nativeLaunch?: Record<string, { workingDirectory?: string; localeEmulator?: string; localeProfile?: string }>;
   discs: string[];
   fontFiles: FontFile[];
   /** The player's own font replacements, by requested family. */

@@ -1,0 +1,31 @@
+name: hitode-nas
+services:
+  repository:
+    build: .
+    ports:
+      - "${HITODE_NAS_BIND:-127.0.0.1}:7443:7070"
+    volumes:
+      - saves:/state
+    secrets:
+      - certificate
+      - key
+      - player
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE]
+
+volumes:
+  saves:
+
+secrets:
+  certificate:
+    file: ${HITODE_NAS_CERT:?set the path to the TLS certificate chain}
+  key:
+    file: ${HITODE_NAS_KEY:?set the path to the TLS private key}
+  player:
+    file: ${HITODE_NAS_SECRET:?set the path to the player secret file}

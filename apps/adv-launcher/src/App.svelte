@@ -18,13 +18,14 @@
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
+  import { runs } from "./lib/launch.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
   import { playtimeTracking } from "./lib/play-sync.svelte";
-  import { cloudSync, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { cloudSync, lanSync, saveSetupProblem, startSyncCoordinator } from "./lib/save-sync.svelte";
   import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
@@ -69,8 +70,36 @@
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
 
+  $effect(() => {
+    if (!device.windowsNative) return;
+    const openSync = async () => {
+      if (await call("windows_take_sync_target", {}, false)) nav.go({ name: "save-sync" });
+    };
+    const stop = onHostEvent("windows_open_sync", openSync);
+    const checked = onHostEvent("windows_sync_checked", () => {
+      void Promise.allSettled([cloudSync.refresh(), lanSync.refresh()]);
+    });
+    void openSync();
+    return () => { stop(); checked(); };
+  });
+
+  // A shortcut only selects a library entry. Use the regular launch page
+  // so local settings, transaction recovery and sync conflicts still apply.
+  $effect(() => {
+    if (!device.windowsNative || library.loading) return;
+    const launch = async () => {
+      const gameId = await call<string | null>("windows_take_launch", {}, null);
+      if (gameId && library.get(gameId) && !runs.running && nav.route.name !== "launch") {
+        nav.go({ name: "launch", gameId });
+      }
+    };
+    const stop = onHostEvent("windows_launch_requested", launch);
+    void launch();
+    return stop;
+  });
+
   let backupError = $state("");
-  $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
+  $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = saveSetupProblem(error) ?? error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
   }));
@@ -198,7 +227,7 @@
       {#if toast.kind === "uploading"}
         {t("正在上传存档…")}
       {:else if toast.kind === "succeeded"}
-        {t("已同步到云端")}
+        {t("已同步到存档仓库")}
       {:else if toast.kind === "conflict"}
         {t("检测到存档同步冲突")}
       {:else}

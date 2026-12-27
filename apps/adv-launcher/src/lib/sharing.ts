@@ -1,0 +1,66 @@
+export type Access = "browse" | "play" | "download";
+export interface Grant {
+  gameId: string;
+  access: Access;
+  offered: boolean;
+}
+
+export interface Readiness {
+  machine: string;
+  codepage: number;
+  opengl: boolean;
+  disc: boolean;
+  registry: boolean;
+}
+
+/** Keep static warnings separate from the program and code-page requirements. */
+export function supported(check: Readiness): boolean {
+  return check.machine === "x86" && [932, 936, 950].includes(check.codepage);
+}
+
+export function assessment(check: Readiness): string {
+  if (check.machine === "x64" || check.opengl) return "建议在 Windows 游玩";
+  if (!supported(check)) return "兼容性未知";
+  if (check.disc || check.registry) return "可能需要额外设置";
+  return "可尝试跨端游玩";
+}
+
+export interface SharedGame {
+  share: string;
+  title: string;
+  exe: string;
+  edition: string;
+  available: boolean;
+  access: Access;
+  offered: boolean;
+  readiness: Readiness;
+}
+
+export interface Catalog {
+  games: SharedGame[];
+  next: number | null;
+}
+
+interface Copy {
+  edition?: string;
+  updating?: boolean;
+  kept: boolean;
+  offline: boolean;
+}
+
+/** Match the server's permissions without treating a newer edition as an update request. */
+export function sharedActions(item: SharedGame, copy?: Copy, localExe?: string) {
+  const allowed = item.available && item.access !== "browse" && supported(item.readiness);
+  const outdated = !!copy && item.available && (copy.edition !== item.edition || !!copy.updating);
+  const renamed = outdated && !!localExe && item.exe !== localExe;
+  const ready = !!copy && !copy.updating && (copy.offline || (allowed && !outdated));
+  return {
+    ready,
+    add: allowed && !copy,
+    renamed,
+    update: allowed && outdated && !renamed && !copy?.kept,
+    release: allowed && outdated && !renamed && !!copy?.kept,
+    download: allowed && !outdated && item.access === "download" && !copy?.offline,
+    confirm: allowed && !outdated && item.offered && item.access === "download" && !!copy?.offline,
+  };
+}

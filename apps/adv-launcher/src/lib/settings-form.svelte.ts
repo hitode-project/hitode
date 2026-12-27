@@ -1,3 +1,5 @@
+import { device } from "./device.svelte";
+import { acceptsProgram } from "./bridge";
 import { t } from "./i18n.svelte";
 import {
   GAME_DEFAULTS,
@@ -12,7 +14,7 @@ import {
   type LibraryRoot,
   type OverrideKey,
 } from "./fake-settings";
-import { call, inTauri, libraryOnly } from "./bridge";
+import { call, inTauri } from "./bridge";
 import { missingFonts, type FontFile, type FontSlot, type MissingFont } from "./font-setup";
 import { libraryInspect, type Codepage, type ExeCandidate } from "./host";
 import { library } from "./library.svelte";
@@ -82,7 +84,7 @@ interface GameFonts {
 export class GameForm {
   readonly #initial: Game;
   setup: GameSetup;
-  /** The folder's x86 programs in Tauri; read once when the form opens. */
+  /** The folder's selectable programs in Tauri; read once when the form opens. */
   #candidates = $state<ExeCandidate[]>([]);
   /** Top-level `.bat`/`.cmd`/`.reg` files discovered in the game folder. */
   #scripts = $state<string[]>([]);
@@ -176,7 +178,7 @@ export class GameForm {
     if (inTauri) {
       void this.#inspect();
       void Promise.all([
-        libraryOnly ? [] : call<FontFile[]>("drive_fonts", {}, []),
+        !device.embedded ? [] : call<FontFile[]>("drive_fonts", {}, []),
         call<string[]>("font_families", { path: null }, []),
       ]).then(([drive, host]) => this.systemFonts = [...drive.flatMap((f) => f.families), ...host].sort())
         .catch((e) => this.error = String(e));
@@ -194,7 +196,7 @@ export class GameForm {
   async #inspect(): Promise<void> {
     try {
       const found = await libraryInspect(this.game.path);
-      this.#candidates = found?.exes.filter((e) => e.arch === "x86") ?? [];
+      this.#candidates = found?.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)) ?? [];
       this.#scripts = found?.registryFiles ?? [];
     } catch (error) {
       console.error("library_inspect failed", error);
@@ -205,7 +207,7 @@ export class GameForm {
   async #readFonts(): Promise<void> {
     try {
       const paths = this.setup.fontFiles.map((f) => f.path);
-      const found = libraryOnly
+      const found = !device.embedded
         ? { imported: await Promise.all(paths.map((path) =>
             call<FontFile>("read_font_file", { path }, { path, families: [], aliases: [] }))), shipped: [] }
         : await call<GameFonts>("game_fonts", { id: this.game.id, imported: paths }, { imported: [], shipped: [] });
@@ -228,6 +230,22 @@ export class GameForm {
     }
     const codepage = this.#candidates.find((e) => e.path === exe)?.codepage;
     void library.setRun(this.game.id, codepage ? { exe, codepage } : { exe });
+  }
+
+  get nativeOptions() {
+    return this.setup.nativeLaunch?.[this.exe];
+  }
+
+  get supportsLocale(): boolean {
+    return this.#candidates.some(e => e.path.toLowerCase() === this.exe.toLowerCase() && e.arch === "x86");
+  }
+
+  nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string) {
+    const table = (this.setup.nativeLaunch ??= {});
+    const options = (table[this.exe] ??= {});
+    if (value) options[key] = value;
+    else delete options[key];
+    if (key === "localeEmulator") delete options.localeProfile;
   }
 
   get launchArguments(): string {

@@ -28,6 +28,14 @@
 //!      cross-origin/downgrade redirects are blocked; HTTP response bodies are
 //!      strictly size-bounded; connection testing is strictly read-only.
 
+pub(crate) mod directory;
+mod group;
+pub(crate) mod hub;
+pub(crate) mod profiles;
+mod repository;
+mod smb;
+use repository::*;
+
 use crate::credentials::transfer::{
     self, DEFAULT_ARGON2_ITERATIONS, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_PARALLELISM,
     argon2id_derive,
@@ -114,6 +122,20 @@ fn lock_cloud_state() -> std::sync::MutexGuard<'static, ()> {
 )]
 pub enum CloudBackendConfig {
     None,
+    Directory {
+        path: String,
+    },
+    Smb {
+        server: String,
+        share: String,
+        #[serde(default)]
+        folder: String,
+        #[serde(default)]
+        username: String,
+    },
+    Hub {
+        peer: String,
+    },
     WebDav {
         url: String,
         username: String,
@@ -141,6 +163,8 @@ fn default_true() -> bool {
 fn backend_identity_matches(a: &CloudBackendConfig, b: &CloudBackendConfig) -> bool {
     match (a, b) {
         (CloudBackendConfig::None, CloudBackendConfig::None) => true,
+        (CloudBackendConfig::Directory { .. } | CloudBackendConfig::Smb { .. }, _) => a == b,
+        (CloudBackendConfig::Hub { peer: a }, CloudBackendConfig::Hub { peer: b }) => a == b,
         (
             CloudBackendConfig::WebDav {
                 url: u1,
@@ -229,6 +253,11 @@ struct CloudSecrets {
 fn backend_identity_tag(backend: &CloudBackendConfig) -> Option<String> {
     match backend {
         CloudBackendConfig::None => None,
+        CloudBackendConfig::Directory { path } => Some(short_hash_id("directory", path)),
+        CloudBackendConfig::Smb { .. } => {
+            Some(short_hash_id("smb", &serde_json::to_string(backend).ok()?))
+        }
+        CloudBackendConfig::Hub { peer } => Some(short_hash_id("hub", peer)),
         CloudBackendConfig::WebDav { url, username, .. } => {
             Some(short_hash_id("dav", &format!("{url}\n{username}")))
         }
@@ -420,7 +449,26 @@ pub fn mark_pending_cloud(
     reason: &str,
     last_error: Option<String>,
 ) -> Result<Option<(String, u64)>, String> {
+    enqueue_cloud(data_dir, game_id, reason, last_error, false)
+}
+
+/// A received save uses the same automatic publication preference as a local
+/// save. Check it under the queue lock, without clearing a pending choice.
+pub(crate) fn enqueue_from_inbox(data_dir: &Path, game_id: &str) -> Result<(), String> {
+    enqueue_cloud(data_dir, game_id, "offline", None, true).map(|_| ())
+}
+
+fn enqueue_cloud(
+    data_dir: &Path,
+    game_id: &str,
+    reason: &str,
+    last_error: Option<String>,
+    from_inbox: bool,
+) -> Result<Option<(String, u64)>, String> {
     let _guard = lock_cloud_state();
+    if from_inbox && !load_cloud_config_unlocked(data_dir).auto_sync_on_exit {
+        return Ok(None);
+    }
     let Some(dest) = active_destination_id_unlocked(data_dir) else {
         return Ok(None);
     };
@@ -430,23 +478,34 @@ pub fn mark_pending_cloud(
         .iter_mut()
         .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
     {
-        let next_gen = existing.generation.saturating_add(1).max(1);
+        let next_gen = save_sync::next_delivery_generation(existing.generation);
         existing.destination_id = dest.clone();
         existing.generation = next_gen;
         existing.updated_at = now;
-        existing.reason = reason.to_owned();
-        existing.last_error = last_error;
+        // A new LAN revision can still reach the other repositories. Leave
+        // a single blocked destination and all pending choices asleep.
+        let wait_for_user = from_inbox
+            && match existing.reason.as_str() {
+                "conflict" => true,
+                "auth" => profiles::directories(data_dir)?.is_empty(),
+                _ => false,
+            };
+        if !wait_for_user {
+            existing.reason = reason.to_owned();
+            existing.last_error = last_error;
+        }
         next_gen
     } else {
+        let generation = save_sync::next_delivery_generation(0);
         list.push(PendingCloudEntry {
             game_id: game_id.to_owned(),
             destination_id: dest.clone(),
-            generation: 1,
+            generation,
             updated_at: now,
             reason: reason.to_owned(),
             last_error,
         });
-        1
+        generation
     };
     save_pending_cloud_unlocked(data_dir, &list)?;
     Ok(Some((dest, generation)))
@@ -473,7 +532,7 @@ fn update_pending_cloud_for_gen(
         .find(|e| e.game_id == game_id && (e.destination_id.is_empty() || e.destination_id == dest))
     {
         if let Some(g) = expected_gen
-            && existing.generation > g
+            && existing.generation != g
         {
             return;
         }
@@ -485,7 +544,7 @@ fn update_pending_cloud_for_gen(
         list.push(PendingCloudEntry {
             game_id: game_id.to_owned(),
             destination_id: dest.to_owned(),
-            generation: expected_gen.unwrap_or(1).max(1),
+            generation: save_sync::next_delivery_generation(expected_gen.unwrap_or_default()),
             updated_at: now,
             reason: reason.to_owned(),
             last_error,
@@ -497,7 +556,7 @@ fn update_pending_cloud_for_gen(
 }
 
 /// Conditionally removes a pending cloud entry ONLY if it matches `dest` and
-/// has not been superseded by a newer generation (`entry.generation > expected_gen`).
+/// has not been superseded by a newer generation (`entry.generation != expected_gen`).
 pub fn confirm_pending_cloud(
     data_dir: &Path,
     game_id: &str,
@@ -518,7 +577,7 @@ pub fn confirm_pending_cloud(
             return true;
         }
         if let Some(g) = expected_gen
-            && e.generation > g
+            && e.generation != g
         {
             return true;
         }
@@ -577,25 +636,32 @@ fn record_known_repo_id(
     data_dir: &Path,
     expected_backend: Option<&CloudBackendConfig>,
     repo_id: &str,
-) {
+) -> Result<(), String> {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
-    if let Some(expected) = expected_backend
-        && !backend_identity_matches(&cfg.backend, expected)
-    {
-        // Cloud settings changed to a different endpoint while this request was
-        // in flight; never pin the new endpoint to the old repository ID.
-        return;
+    if let Some(expected) = expected_backend {
+        if !cfg.enabled || !backend_identity_matches(&cfg.backend, expected) {
+            return Err("repository settings changed during sync".into());
+        }
+        if cfg.known_repo_id.as_deref().is_some_and(|id| id != repo_id) {
+            return Err("repository ID mismatch during sync".into());
+        }
     }
     if cfg.known_repo_id.as_deref() != Some(repo_id) {
         cfg.known_repo_id = Some(repo_id.to_owned());
-        let _ = write_json_atomic(&cloud_config_path(data_dir), &cfg);
+        write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|err| err.to_string())?;
     }
+    Ok(())
 }
 
-fn touch_cloud_synced(data_dir: &Path) {
+fn touch_cloud_synced(data_dir: &Path, destination: Option<&str>) {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
+    if !cfg.enabled
+        || destination.is_some_and(|id| backend_identity_tag(&cfg.backend).as_deref() != Some(id))
+    {
+        return;
+    }
     cfg.last_synced_at = Some(library::now());
     let _ = write_json_atomic(&cloud_config_path(data_dir), &cfg);
 }
@@ -712,6 +778,22 @@ pub fn configure_cloud(
 ) -> Result<CloudStatusView, String> {
     let normalized_backend = validate_and_normalize_backend(input.backend.clone())?;
     let _guard = lock_cloud_state();
+    if !input.enabled
+        || !backend_identity_matches(
+            &load_cloud_config_unlocked(data_dir).backend,
+            &normalized_backend,
+        )
+    {
+        profiles::require_empty(data_dir)?;
+    }
+    configure_unlocked(data_dir, input, normalized_backend)
+}
+
+fn configure_unlocked(
+    data_dir: &Path,
+    input: CloudConfigureInput,
+    normalized_backend: CloudBackendConfig,
+) -> Result<CloudStatusView, String> {
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let prev_secrets = load_cloud_secrets_unlocked(data_dir)?.0;
     let same_backend = backend_identity_matches(&prev_cfg.backend, &normalized_backend);
@@ -723,6 +805,9 @@ pub fn configure_cloud(
     );
 
     let enabled = input.enabled && !matches!(normalized_backend, CloudBackendConfig::None);
+    if enabled && matches!(normalized_backend, CloudBackendConfig::Hub { .. }) && !input.encrypt {
+        return Err("Hitode repositories require encryption".into());
+    }
     if enabled && input.encrypt && secrets.passphrase.as_deref().is_none_or(str::is_empty) {
         return Err("encryption requires a non-empty passphrase".into());
     }
@@ -772,6 +857,7 @@ pub fn configure_cloud(
 
 pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
     let _guard = lock_cloud_state();
+    profiles::require_empty(data_dir)?;
     let cfg = CloudConfig::default();
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(cloud_secrets_path(data_dir));
@@ -860,6 +946,9 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
         return Err("cloud sync is not configured".into());
     }
+    if !portable_backend(&cfg.backend) {
+        return Err("Choose this device or folder on the receiving device".into());
+    }
     let bundle = CloudConfigBundle {
         v: CLOUD_BUNDLE_VERSION,
         backend: cfg.backend,
@@ -926,7 +1015,7 @@ pub fn import_cloud_bundle(
         ));
     }
     let normalized_backend = validate_and_normalize_backend(bundle.backend.clone())?;
-    if matches!(normalized_backend, CloudBackendConfig::None) {
+    if !portable_backend(&normalized_backend) {
         return Err("cloud config bundle has no backend configured".into());
     }
     let secrets = CloudSecrets {
@@ -969,6 +1058,9 @@ pub fn import_cloud_bundle(
     let _guard = lock_cloud_state();
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
+    if !same_backend {
+        profiles::require_empty(data_dir)?;
+    }
     let protection = CLOUD_SECRETS
         .write(&cloud_secrets_path(data_dir), &secrets)
         .map_err(|e| e.to_string())?;
@@ -981,11 +1073,78 @@ pub fn import_cloud_bundle(
     Ok(cloud_status(cfg, &secrets, protection))
 }
 
+fn portable_backend(backend: &CloudBackendConfig) -> bool {
+    matches!(
+        backend,
+        CloudBackendConfig::WebDav { .. } | CloudBackendConfig::S3 { .. }
+    )
+}
+
 fn validate_and_normalize_backend(
     backend: CloudBackendConfig,
 ) -> Result<CloudBackendConfig, String> {
     match backend {
         CloudBackendConfig::None => Ok(CloudBackendConfig::None),
+        CloudBackendConfig::Directory { path } => {
+            let root = Path::new(&path);
+            if !root.is_absolute()
+                || root.parent().is_none()
+                || root
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir))
+                || path.chars().any(char::is_control)
+                || (cfg!(windows) && (path.starts_with(r"\\") || path.starts_with("//")))
+            {
+                return Err("Choose an absolute local repository folder".into());
+            }
+            Ok(CloudBackendConfig::Directory {
+                path: root
+                    .components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+        }
+        CloudBackendConfig::Smb {
+            server,
+            share,
+            folder,
+            username,
+        } => {
+            let server = server.trim().to_ascii_lowercase();
+            let share = share.trim().to_owned();
+            let folder = folder.trim().trim_matches('/').to_owned();
+            let username = username.trim().to_owned();
+            let invalid_part = |part: &str| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || part.contains(['/', '\\', ':'])
+                    || part.chars().any(char::is_control)
+            };
+            if server.is_empty()
+                || server.contains(['/', '\\', '@'])
+                || server.chars().any(char::is_whitespace)
+                || server.chars().any(char::is_control)
+                || invalid_part(&share)
+                || (!folder.is_empty() && folder.split('/').any(invalid_part))
+                || username.chars().any(char::is_control)
+                || (cfg!(windows) && (!username.is_empty() || server.contains(':')))
+            {
+                return Err("Invalid SMB repository address or account".into());
+            }
+            Ok(CloudBackendConfig::Smb {
+                server,
+                share,
+                folder,
+                username,
+            })
+        }
+        CloudBackendConfig::Hub { peer } => {
+            if !valid_id(&peer) && !(cfg!(windows) && peer.is_empty()) {
+                return Err("Select a paired Hitode device".into());
+            }
+            Ok(CloudBackendConfig::Hub { peer })
+        }
         CloudBackendConfig::WebDav {
             url,
             username,
@@ -1332,455 +1491,9 @@ fn unlock_cache_fingerprint(meta: &RepoEncryptionMeta, passphrase: &str) -> [u8;
     h.finalize().into()
 }
 
-// ---------------------------------------------------------------------------
-// Unified CloudObjectStore + CloudSyncTransport<S>
-// ---------------------------------------------------------------------------
-
-enum ObjectGet {
-    NotFound,
-    NotModified,
-    Found {
-        bytes: Vec<u8>,
-        etag: Option<String>,
-    },
-}
-
-enum ConditionalPut {
-    Written(Option<String>),
-    PreconditionFailed,
-    /// The server knows no such condition.
-    Unsupported,
-}
-
-#[derive(Clone, Copy)]
-enum Condition<'a> {
-    Absent,
-    Tag(&'a str),
-}
-
-impl<'a> Condition<'a> {
-    fn header(self) -> (&'static str, &'a str) {
-        match self {
-            Self::Absent => ("if-none-match", "*"),
-            Self::Tag(etag) => ("if-match", etag),
-        }
-    }
-}
-
 fn etag_of(response: &reqwest::blocking::Response) -> Option<String> {
     let etag = response.headers().get(ETAG)?.to_str().ok()?;
     Some(etag.to_owned())
-}
-
-trait CloudObjectStore: Sync {
-    fn transport_id(&self) -> &str;
-    fn get(
-        &self,
-        key: &str,
-        if_none_match: Option<&str>,
-        max_bytes: usize,
-    ) -> Result<ObjectGet, String>;
-    fn put(&self, key: &str, bytes: &[u8], content_type: &str) -> Result<Option<String>, String>;
-    fn put_if(
-        &self,
-        key: &str,
-        bytes: &[u8],
-        content_type: &str,
-        condition: Condition<'_>,
-    ) -> Result<ConditionalPut, String>;
-    fn exists(&self, key: &str) -> Result<bool, String>;
-    fn list_child_dirs(&self, dir_prefix: &str) -> Result<Vec<String>, String>;
-    /// Read-only reachability and authentication probe (used by Test Connection).
-    fn probe_auth_readonly(&self) -> Result<(), String>;
-}
-
-struct CloudSyncTransport<S: CloudObjectStore> {
-    store: S,
-    data_dir: Option<PathBuf>,
-    expected_backend: Option<CloudBackendConfig>,
-    known_repo_id: Option<String>,
-    want_encrypt: bool,
-    passphrase: Option<String>,
-    kdf_memory_kib: u32,
-    kdf_iterations: u32,
-    kdf_parallelism: u32,
-    cipher: Mutex<Option<RepoCipher>>,
-    effective_transport_id: String,
-}
-
-impl<S: CloudObjectStore> Drop for CloudSyncTransport<S> {
-    fn drop(&mut self) {
-        if let Some(p) = self.passphrase.as_mut() {
-            p.zeroize();
-        }
-    }
-}
-
-impl<S: CloudObjectStore> CloudSyncTransport<S> {
-    fn new(
-        store: S,
-        data_dir: Option<PathBuf>,
-        known_repo_id: Option<String>,
-        want_encrypt: bool,
-        passphrase: Option<String>,
-    ) -> Self {
-        let effective_transport_id = match known_repo_id.as_deref() {
-            Some(rid) => format!("{}:{rid}", store.transport_id()),
-            None => store.transport_id().to_owned(),
-        };
-        Self {
-            store,
-            data_dir,
-            expected_backend: None,
-            known_repo_id,
-            want_encrypt,
-            passphrase,
-            kdf_memory_kib: DEFAULT_ARGON2_MEM_KIB,
-            kdf_iterations: DEFAULT_ARGON2_ITERATIONS,
-            kdf_parallelism: DEFAULT_ARGON2_PARALLELISM,
-            cipher: Mutex::new(None),
-            effective_transport_id,
-        }
-    }
-
-    fn with_expected_backend(mut self, backend: CloudBackendConfig) -> Self {
-        self.expected_backend = Some(backend);
-        self
-    }
-
-    #[cfg(test)]
-    fn with_test_kdf_iterations(mut self, iterations: u32) -> Self {
-        self.kdf_memory_kib = MIN_ARGON2_MEM_KIB;
-        self.kdf_iterations = iterations;
-        self
-    }
-
-    fn current_cipher(&self) -> Option<RepoCipher> {
-        self.cipher
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    fn set_cipher(&self, cipher: Option<RepoCipher>) {
-        *self.cipher.lock().unwrap_or_else(|p| p.into_inner()) = cipher;
-    }
-
-    fn adopt_existing_repo(&self, bytes: &[u8]) -> Result<RemoteRepoMeta, String> {
-        let meta = serde_json::from_slice::<RemoteRepoMeta>(bytes)
-            .map_err(|e| format!("invalid remote repo.json: {e}"))?;
-        if meta.version != SYNC_SCHEMA_VERSION {
-            return Err(format!("unsupported remote repo version {}", meta.version));
-        }
-        if !valid_id(&meta.repo_id) {
-            return Err("invalid remote repo_id in repo.json".into());
-        }
-        if let Some(expected) = self.known_repo_id.as_deref()
-            && meta.repo_id != expected
-        {
-            return Err(
-                "remote repository ID changed unexpectedly; clear cloud settings to reconnect"
-                    .into(),
-            );
-        }
-        match &meta.encryption {
-            Some(enc) => {
-                let pp = self.passphrase.as_deref().unwrap_or("");
-                let cipher = RepoCipher::unlock_repo_encryption(&meta.repo_id, enc, pp)?;
-                self.set_cipher(Some(cipher));
-            }
-            None => {
-                if self.want_encrypt {
-                    return Err(
-                        "remote folder already holds an unencrypted sync repo; disable encryption or choose a new folder"
-                            .into(),
-                    );
-                }
-                self.set_cipher(None);
-            }
-        }
-        if let Some(ref dir) = self.data_dir {
-            record_known_repo_id(dir, self.expected_backend.as_ref(), &meta.repo_id);
-        }
-        Ok(meta)
-    }
-
-    fn blob_key(&self, sha256: &str) -> Result<String, String> {
-        if !save_sync::valid_sha256(sha256) {
-            return Err(format!("invalid blob sha256: {sha256}"));
-        }
-        if let Some(c) = self.current_cipher() {
-            let opaque = c.opaque_blob_name(sha256);
-            Ok(format!("blobs/{}/{opaque}", &opaque[..2]))
-        } else {
-            Ok(format!("blobs/{}/{sha256}", &sha256[..2]))
-        }
-    }
-
-    fn rev_key(rev_id: &str) -> Result<String, String> {
-        if !valid_id(rev_id) {
-            return Err(format!("invalid revision id: {rev_id}"));
-        }
-        Ok(format!("revs/{rev_id}.json"))
-    }
-
-    /// Whether an object is still the one that was `seen`. Some servers refuse
-    /// every write with a condition.
-    fn still(&self, key: &str, seen: Seen<'_>) -> Result<bool, String> {
-        let tag = match seen {
-            Seen::Tag(tag) => Some(tag),
-            _ => None,
-        };
-        Ok(match self.store.get(key, tag, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::NotFound => seen == Seen::Absent,
-            ObjectGet::NotModified => true,
-            ObjectGet::Found { etag, .. } => tag.is_some() && etag.as_deref() == tag,
-        })
-    }
-
-    fn heads_key(device_id: &str) -> Result<String, String> {
-        if !valid_id(device_id) {
-            return Err(format!("invalid device id: {device_id}"));
-        }
-        Ok(format!("devices/{device_id}/heads.json"))
-    }
-}
-
-impl<S: CloudObjectStore> SyncTransport for CloudSyncTransport<S> {
-    fn protected(&self) -> bool {
-        self.current_cipher().is_some()
-    }
-
-    fn transport_id(&self) -> &str {
-        &self.effective_transport_id
-    }
-
-    fn ensure_existing_repo(&self) -> Result<RemoteRepoMeta, String> {
-        match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
-            ObjectGet::NotFound | ObjectGet::NotModified => Err(
-                "remote repo.json is missing; refusing to initialize a new repository during conflict resolution"
-                    .into(),
-            ),
-        }
-    }
-
-    fn ensure_repo(&self) -> Result<RemoteRepoMeta, String> {
-        match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
-            ObjectGet::NotFound | ObjectGet::NotModified => {
-                // CRITICAL: NEVER silently recreate repo.json if we already know a repo_id!
-                if self.known_repo_id.is_some() {
-                    return Err(
-                        "remote repo.json is missing for a known cloud repository; refusing to recreate to avoid key mismatch"
-                            .into(),
-                    );
-                }
-                let repo_id = new_random_id("repo");
-                let (encryption, cipher) = if self.want_encrypt {
-                    let pp = self
-                        .passphrase
-                        .as_deref()
-                        .filter(|s| !s.is_empty())
-                        .ok_or("encryption requires a non-empty passphrase")?;
-                    let (enc, c) = RepoCipher::create_repo_encryption(
-                        &repo_id,
-                        pp,
-                        self.kdf_memory_kib,
-                        self.kdf_iterations,
-                        self.kdf_parallelism,
-                    )?;
-                    (Some(enc), Some(c))
-                } else {
-                    (None, None)
-                };
-                let meta = RemoteRepoMeta {
-                    version: SYNC_SCHEMA_VERSION,
-                    repo_id: repo_id.clone(),
-                    created_at: library::now(),
-                    encryption,
-                };
-                let bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
-                let absent = Condition::Absent;
-                match self
-                    .store
-                    .put_if("repo.json", &bytes, "application/json", absent)?
-                {
-                    ConditionalPut::Unsupported => {
-                        Err("this server cannot create a repository safely (HTTP 501)".into())
-                    }
-                    ConditionalPut::Written(_) => {
-                        self.set_cipher(cipher);
-                        if let Some(ref dir) = self.data_dir {
-                            record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id);
-                        }
-                        Ok(meta)
-                    }
-                    ConditionalPut::PreconditionFailed => {
-                        // Another device created repo.json concurrently; fetch & adopt it!
-                        match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
-                            ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),
-                            _ => Err("concurrent repo.json creation failed; retry sync".into()),
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn list_devices(&self) -> Result<Vec<String>, String> {
-        let mut ids = self.store.list_child_dirs("devices/")?;
-        ids.retain(|id| valid_id(id));
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
-    }
-
-    fn get_device_heads(
-        &self,
-        device_id: &str,
-        if_none_match: Option<&str>,
-    ) -> Result<HeadFetchResult, String> {
-        let key = Self::heads_key(device_id)?;
-        match self
-            .store
-            .get(&key, if_none_match, MAX_META_RESPONSE_BYTES)?
-        {
-            ObjectGet::NotFound => Ok(HeadFetchResult::NotFound),
-            ObjectGet::NotModified => Ok(HeadFetchResult::NotModified),
-            ObjectGet::Found { bytes, etag } => {
-                let plain = match self.current_cipher() {
-                    Some(c) => {
-                        c.decrypt_object(&c.heads_key, &format!("heads:{device_id}"), &bytes)?
-                    }
-                    None => bytes,
-                };
-                let doc = serde_json::from_slice::<DeviceHeadsDoc>(&plain)
-                    .map_err(|e| format!("decode remote heads for {device_id}: {e}"))?;
-                Ok(HeadFetchResult::Fetched {
-                    doc: Box::new(doc),
-                    etag,
-                })
-            }
-        }
-    }
-
-    fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String> {
-        let key = Self::heads_key(&doc.device_id)?;
-        let json = serde_json::to_vec(doc).map_err(|e| e.to_string())?;
-        let (payload, ct) = match self.current_cipher() {
-            Some(c) => (
-                c.encrypt_object(&c.heads_key, &format!("heads:{}", doc.device_id), &json)?,
-                "application/octet-stream",
-            ),
-            None => (json, "application/json"),
-        };
-        let condition = match seen {
-            Seen::Absent => Some(Condition::Absent),
-            // A weak tag never matches.
-            Seen::Tag(etag) if !etag.starts_with("W/") => Some(Condition::Tag(etag)),
-            Seen::Tag(_) | Seen::Untagged => None,
-        };
-        if let Some(condition) = condition {
-            match self.store.put_if(&key, &payload, ct, condition)? {
-                ConditionalPut::Written(etag) => return Ok(HeadPut::Written(etag)),
-                ConditionalPut::PreconditionFailed if self.still(&key, seen)? => {}
-                ConditionalPut::PreconditionFailed => return Ok(HeadPut::Changed),
-                ConditionalPut::Unsupported => {}
-            }
-        }
-        self.store.put(&key, &payload, ct).map(HeadPut::Written)
-    }
-
-    fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
-        let key = Self::rev_key(rev_id)?;
-        match self.store.get(&key, None, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::NotFound | ObjectGet::NotModified => Ok(None),
-            ObjectGet::Found { bytes, .. } => {
-                let plain = match self.current_cipher() {
-                    Some(c) => c.decrypt_object(&c.rev_key, &format!("rev:{rev_id}"), &bytes)?,
-                    None => bytes,
-                };
-                let rev = serde_json::from_slice::<RemoteRevision>(&plain)
-                    .map_err(|e| format!("decode remote revision {rev_id}: {e}"))?;
-                Ok(Some(rev))
-            }
-        }
-    }
-
-    fn put_revision(&self, rev: &RemoteRevision) -> Result<(), String> {
-        let key = Self::rev_key(&rev.rev_id)?;
-        let json = serde_json::to_vec(rev).map_err(|e| e.to_string())?;
-        let (payload, ct) = match self.current_cipher() {
-            Some(c) => (
-                c.encrypt_object(&c.rev_key, &format!("rev:{}", rev.rev_id), &json)?,
-                "application/octet-stream",
-            ),
-            None => (json, "application/json"),
-        };
-        match self.store.put_if(&key, &payload, ct, Condition::Absent)? {
-            ConditionalPut::Written(_) => Ok(()),
-            ConditionalPut::Unsupported => {
-                let _ = self.store.put(&key, &payload, ct)?;
-                Ok(())
-            }
-            ConditionalPut::PreconditionFailed => {
-                // Immutable manifest already exists remotely; verify identity & content
-                // match before idempotently reusing it (`HOST-SAVE-8` / RFC 9110).
-                let existing = self.get_revision(&rev.rev_id)?.ok_or_else(|| {
-                    format!(
-                        "remote revision {} disappeared after precondition failure",
-                        rev.rev_id
-                    )
-                })?;
-                if existing.work_key == rev.work_key
-                    && existing.sync_set_id == rev.sync_set_id
-                    && existing.content_digest == rev.content_digest
-                {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "immutable remote revision {} conflicts with existing manifest scope or digest",
-                        rev.rev_id
-                    ))
-                }
-            }
-        }
-    }
-
-    fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {
-        let mut present = BTreeSet::new();
-        for sha in shas {
-            let key = self.blob_key(sha)?;
-            if self.store.exists(&key)? {
-                present.insert(sha.clone());
-            }
-        }
-        Ok(present)
-    }
-
-    fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        let key = self.blob_key(sha256)?;
-        match self.store.get(&key, None, MAX_BLOB_RESPONSE_BYTES)? {
-            ObjectGet::Found { bytes, .. } => match self.current_cipher() {
-                Some(c) => c.decrypt_object(&c.blob_key, &format!("blob:{sha256}"), &bytes),
-                None => Ok(bytes),
-            },
-            ObjectGet::NotFound | ObjectGet::NotModified => {
-                Err(format!("missing remote blob {sha256}"))
-            }
-        }
-    }
-
-    fn put_blob(&self, sha256: &str, encoded: &[u8]) -> Result<(), String> {
-        let key = self.blob_key(sha256)?;
-        let payload = match self.current_cipher() {
-            Some(c) => c.encrypt_object(&c.blob_key, &format!("blob:{sha256}"), encoded)?,
-            None => encoded.to_vec(),
-        };
-        let _ = self.store.put(&key, &payload, "application/octet-stream")?;
-        Ok(())
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1962,7 +1675,11 @@ impl WebDavStore {
     }
 }
 
-impl CloudObjectStore for WebDavStore {
+impl RepositoryStore for WebDavStore {
+    fn allows_head_recheck(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
@@ -2423,7 +2140,7 @@ impl S3Store {
     }
 }
 
-impl CloudObjectStore for S3Store {
+impl RepositoryStore for S3Store {
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
@@ -2715,61 +2432,48 @@ fn sign_aws_v4(
 // High-level Cloud Transport Factory & Sync Entrypoints
 // ---------------------------------------------------------------------------
 
-enum ActiveCloudTransport {
-    WebDav(CloudSyncTransport<WebDavStore>),
-    S3(CloudSyncTransport<S3Store>),
-}
-
-impl ActiveCloudTransport {
-    fn as_transport(&self) -> &dyn SyncTransport {
-        match self {
-            Self::WebDav(t) => t,
-            Self::S3(t) => t,
-        }
-    }
-
-    fn as_object_store(&self) -> &dyn CloudObjectStore {
-        match self {
-            Self::WebDav(t) => &t.store,
-            Self::S3(t) => &t.store,
-        }
-    }
-}
-
 fn build_active_cloud_transport(
     data_dir: &Path,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<ActiveCloudTransport, String> {
-    let (cfg, secrets) = {
-        let _guard = lock_cloud_state();
-        (
-            load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir)?.0,
-        )
-    };
-    if !cfg.enabled {
-        return Err("cloud sync is not enabled".into());
-    }
-    build_transport_from(
-        &cfg,
-        &secrets,
-        Some(data_dir.to_path_buf()),
-        connect_timeout,
-        read_timeout,
-    )
+) -> Result<group::Group, String> {
+    group::Group::open(data_dir, connect_timeout, read_timeout)
 }
 
 fn build_transport_from(
+    local_data: &Path,
     cfg: &CloudConfig,
     secrets: &CloudSecrets,
     data_dir: Option<PathBuf>,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<ActiveCloudTransport, String> {
+) -> Result<RepositoryTransport, String> {
     let secrets = secrets_for_backend(&cfg.backend, secrets);
-    match &cfg.backend {
-        CloudBackendConfig::None => Err("no cloud backend configured".into()),
+    let store: Box<dyn RepositoryStore> = match &cfg.backend {
+        CloudBackendConfig::None => return Err("no cloud backend configured".into()),
+        CloudBackendConfig::Directory { path } => Box::new(directory::DirectoryStore::new(
+            Path::new(path),
+            &backend_identity_tag(&cfg.backend).ok_or("missing destination")?,
+        )?),
+        CloudBackendConfig::Smb {
+            server,
+            share,
+            folder,
+            username,
+        } => Box::new(smb::SmbStore::new(
+            server,
+            share,
+            folder,
+            username,
+            secrets.webdav_password.as_deref().unwrap_or_default(),
+            &backend_identity_tag(&cfg.backend).ok_or("missing destination")?,
+        )?),
+        CloudBackendConfig::Hub { peer } => {
+            if !cfg.encrypt {
+                return Err("Hitode repositories require encryption".into());
+            }
+            Box::new(hub::HubStore::new(local_data, peer)?)
+        }
         CloudBackendConfig::WebDav {
             url,
             username,
@@ -2783,16 +2487,7 @@ fn build_transport_from(
                 connect_timeout,
                 read_timeout,
             )?;
-            Ok(ActiveCloudTransport::WebDav(
-                CloudSyncTransport::new(
-                    store,
-                    data_dir,
-                    cfg.known_repo_id.clone(),
-                    cfg.encrypt,
-                    secrets.passphrase.clone(),
-                )
-                .with_expected_backend(cfg.backend.clone()),
-            ))
+            Box::new(store)
         }
         CloudBackendConfig::S3 {
             endpoint,
@@ -2820,18 +2515,17 @@ fn build_transport_from(
                 connect_timeout,
                 read_timeout,
             )?;
-            Ok(ActiveCloudTransport::S3(
-                CloudSyncTransport::new(
-                    store,
-                    data_dir,
-                    cfg.known_repo_id.clone(),
-                    cfg.encrypt,
-                    secrets.passphrase.clone(),
-                )
-                .with_expected_backend(cfg.backend.clone()),
-            ))
+            Box::new(store)
         }
-    }
+    };
+    Ok(RepositoryTransport::new(
+        store,
+        data_dir,
+        cfg.known_repo_id.clone(),
+        cfg.encrypt,
+        secrets.passphrase.clone(),
+    )
+    .with_expected_backend(cfg.backend.clone()))
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2846,6 +2540,14 @@ pub struct CloudTestResult {
 /// Strictly READ-ONLY connectivity, authentication, and passphrase verification.
 /// NEVER creates or modifies `repo.json` on the remote server.
 pub fn test_cloud_connection(
+    data_dir: &Path,
+    override_input: Option<CloudConfigureInput>,
+) -> Result<CloudTestResult, String> {
+    test_repository_connection(data_dir, data_dir, override_input)
+}
+
+fn test_repository_connection(
+    local_data: &Path,
     data_dir: &Path,
     override_input: Option<CloudConfigureInput>,
 ) -> Result<CloudTestResult, String> {
@@ -2874,13 +2576,14 @@ pub fn test_cloud_connection(
         }
     };
     let active = build_transport_from(
+        local_data,
         &cfg,
         &secrets,
         None,
         Duration::from_secs(5),
         Duration::from_secs(15),
     )?;
-    let store = active.as_object_store();
+    let store = active.store.as_ref();
     match store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
         ObjectGet::Found { bytes, .. } => {
             let meta = serde_json::from_slice::<RemoteRepoMeta>(&bytes)
@@ -2910,7 +2613,7 @@ pub fn test_cloud_connection(
                     }
                 }
             }
-            let devices = active.as_transport().list_devices()?;
+            let devices = active.list_devices()?;
             Ok(CloudTestResult {
                 ok: true,
                 repo_existed: true,
@@ -2941,39 +2644,16 @@ pub fn test_cloud_connection(
 /// Argon2id or enumerating remote devices.
 pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
     let checked_at = library::now();
-    let (cfg, secrets) = {
-        let _guard = lock_cloud_state();
-        (
-            load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir),
-        )
-    };
-    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+    if !load_cloud_config(data_dir).enabled {
         return CloudProbeView {
             status: "disabled".into(),
             checked_at,
             error: None,
         };
     }
-    let active = match secrets.and_then(|(secrets, _)| {
-        build_transport_from(
-            &cfg,
-            &secrets,
-            None,
-            Duration::from_secs(3),
-            Duration::from_secs(6),
-        )
-    }) {
-        Ok(t) => t,
-        Err(err) => {
-            return CloudProbeView {
-                status: classify_cloud_error(&err).into(),
-                checked_at,
-                error: Some(err),
-            };
-        }
-    };
-    match active.as_object_store().probe_auth_readonly() {
+    match build_active_cloud_transport(data_dir, Duration::from_secs(3), Duration::from_secs(6))
+        .and_then(|active| active.probe())
+    {
         Ok(()) => CloudProbeView {
             status: "connected".into(),
             checked_at,
@@ -2996,17 +2676,16 @@ fn settle_cloud_report(
     report: &GameSyncReport,
 ) -> save_sync::ReportDisposition {
     let disposition = report.disposition();
+    // A successful pull must reach LAN peers even if another store is down.
+    if report.has_adopted_remote()
+        && let Some(handle) = app
+    {
+        crate::sync_lan::mark_all_peers_pending_for_game(handle, game_id);
+    }
     match disposition {
         save_sync::ReportDisposition::Confirmed => {
-            touch_cloud_synced(data_dir);
+            touch_cloud_synced(data_dir, Some(dest));
             confirm_pending_cloud(data_dir, game_id, Some(dest), expected_gen);
-            if report.has_adopted_remote()
-                && let Some(handle) = app
-            {
-                // Cross-transport propagation: when Cloud adopts a newer save,
-                // mark paired LAN peers pending so LAN-only devices converge too.
-                crate::sync_lan::mark_all_peers_pending_for_game(handle, game_id);
-            }
         }
         save_sync::ReportDisposition::NeedsResolution => {
             update_pending_cloud_for_gen(data_dir, game_id, dest, expected_gen, "conflict", None);
@@ -3037,7 +2716,7 @@ fn settle_cloud_report(
 #[allow(clippy::too_many_arguments)]
 fn sync_game_over_cloud_with_transport(
     app: Option<&tauri::AppHandle>,
-    active: &ActiveCloudTransport,
+    active: &group::Group,
     dest: &str,
     expected_gen: Option<u64>,
     game: &LibraryGame,
@@ -3046,14 +2725,14 @@ fn sync_game_over_cloud_with_transport(
     is_game_running: &dyn Fn() -> bool,
     activity: Option<&crate::game_storage::Activity>,
 ) -> Result<(GameSyncReport, save_sync::ReportDisposition), String> {
-    let report = save_sync::sync_game_core_with_activity(
-        game,
-        roots,
-        reg_io,
-        active.as_transport(),
-        is_game_running,
-        activity,
-    )?;
+    active.check_routes(roots.data_dir, dest)?;
+    let mut report = active.sync(game, roots, reg_io, is_game_running, activity)?;
+    if let Err(reason) = active.check_routes(roots.data_dir, dest) {
+        report.outcomes.push(SetSyncOutcome::Skipped {
+            sync_set_id: "repository".into(),
+            reason,
+        });
+    }
     let disposition =
         settle_cloud_report(app, roots.data_dir, &game.id, dest, expected_gen, &report);
     Ok((report, disposition))
@@ -3074,22 +2753,39 @@ fn sync_game_over_cloud_with_timeouts(
         let _guard = lock_cloud_state();
         let dest = active_destination_id_unlocked(roots.data_dir)
             .ok_or_else(|| "cloud sync is not configured or enabled".to_owned())?;
-        let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest);
+        let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest).or(Some(0));
         (dest, generation)
     };
-    let active = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)?;
-    let (report, _) = sync_game_over_cloud_with_transport(
-        app,
-        &active,
-        &dest,
-        expected_gen,
-        game,
-        roots,
-        reg_io,
-        is_game_running,
-        activity,
-    )?;
-    Ok(report)
+    let result = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)
+        .and_then(|active| {
+            sync_game_over_cloud_with_transport(
+                app,
+                &active,
+                &dest,
+                expected_gen,
+                game,
+                roots,
+                reg_io,
+                is_game_running,
+                activity,
+            )
+        });
+    if let Err(err) = &result {
+        let reason = if classify_cloud_error(err) == "auth_error" {
+            "auth"
+        } else {
+            "offline"
+        };
+        update_pending_cloud_for_gen(
+            roots.data_dir,
+            &game.id,
+            &dest,
+            expected_gen,
+            reason,
+            Some(err.clone()),
+        );
+    }
+    result.map(|(report, _)| report)
 }
 
 fn sync_game_over_cloud_with_app(
@@ -3134,6 +2830,8 @@ fn sync_game_over_cloud_with_activity(
 
 fn emit_cloud_sync_event(app: &tauri::AppHandle, event: CloudSyncEvent) {
     use tauri::Emitter;
+    #[cfg(windows)]
+    crate::companion_sync::cloud_event(app, &event);
     let _ = app.emit("cloud_sync_status", event);
 }
 
@@ -3368,6 +3066,7 @@ pub fn retry_pending_cloud_uploads(
             },
         });
     };
+    let multiple = profiles::directories(&data_dir).is_ok_and(|dirs| !dirs.is_empty());
     let actionable: Vec<PendingCloudEntry> = pending
         .into_iter()
         .filter(|entry| {
@@ -3376,7 +3075,7 @@ pub fn retry_pending_cloud_uploads(
             {
                 return false;
             }
-            entry.reason != "conflict" && (include_auth || entry.reason != "auth")
+            entry.reason != "conflict" && (multiple || include_auth || entry.reason != "auth")
         })
         .collect();
     if actionable.is_empty() {
@@ -3410,7 +3109,7 @@ pub fn retry_pending_cloud_uploads(
             });
         }
     };
-    if let Err(err) = active.as_object_store().probe_auth_readonly() {
+    if let Err(err) = active.probe() {
         let kind = classify_cloud_error(&err);
         return Ok(CloudRetrySummary {
             attempted: 0,
@@ -3476,7 +3175,9 @@ pub fn retry_pending_cloud_uploads(
                             checked_at: library::now(),
                             error: Some(err.to_owned()),
                         };
-                        break;
+                        if !multiple {
+                            break;
+                        }
                     }
                 }
             }
@@ -3671,13 +3372,23 @@ pub async fn save_sync_game_cloud(
     .map_err(|e| e.to_string())?
 }
 
+/// Keep the original command fields while reporting delivery separately
+/// from the locally committed decision.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudChoice<T> {
+    #[serde(flatten)]
+    decision: T,
+    follow_up: GameSyncReport,
+}
+
 #[tauri::command]
 pub async fn save_sync_resolve_conflict_cloud(
     app: tauri::AppHandle,
     game_id: String,
     conflict: SyncConflict,
     resolution: ConflictResolution,
-) -> Result<ConflictResolutionResult, String> {
+) -> Result<CloudChoice<ConflictResolutionResult>, String> {
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -3698,20 +3409,38 @@ pub async fn save_sync_resolve_conflict_cloud(
             Duration::from_secs(20),
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        active.check_routes(&data_dir, &dest)?;
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            save_sync::resolve_conflict_core(
+            let resolution = active.resolve(|transport| {
+                save_sync::resolve_conflict_core(
+                    &game,
+                    &conflict,
+                    &resolution,
+                    &roots,
+                    reg_io,
+                    transport,
+                    &|| false,
+                )
+            })?;
+            // Keep the decision durable if the second phase loses a peer.
+            crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
+            update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
+            let (follow_up, _) = sync_game_over_cloud_with_transport(
+                Some(&app_clone),
+                &active,
+                &dest,
+                expected_gen,
                 &game,
-                &conflict,
-                &resolution,
                 &roots,
                 reg_io,
-                active.as_transport(),
                 &|| false,
-            )
+                None,
+            )?;
+            Ok::<_, String>(CloudChoice {
+                decision: resolution,
+                follow_up,
+            })
         })?;
-        touch_cloud_synced(&data_dir);
-        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
-        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3724,7 +3453,7 @@ pub async fn save_sync_resolve_compat_cloud(
     game_id: String,
     mismatch: CompatMismatch,
     resolution: CompatResolution,
-) -> Result<SetSyncOutcome, String> {
+) -> Result<CloudChoice<SetSyncOutcome>, String> {
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -3745,20 +3474,38 @@ pub async fn save_sync_resolve_compat_cloud(
             Duration::from_secs(20),
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
+        active.check_routes(&data_dir, &dest)?;
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            save_sync::resolve_compat_mismatch_core(
+            let resolution = active.resolve(|transport| {
+                save_sync::resolve_compat_mismatch_core(
+                    &game,
+                    &mismatch,
+                    &resolution,
+                    &roots,
+                    reg_io,
+                    transport,
+                    &|| false,
+                )
+            })?;
+            // Keep the decision durable if the second phase loses a peer.
+            crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
+            update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
+            let (follow_up, _) = sync_game_over_cloud_with_transport(
+                Some(&app_clone),
+                &active,
+                &dest,
+                expected_gen,
                 &game,
-                &mismatch,
-                &resolution,
                 &roots,
                 reg_io,
-                active.as_transport(),
                 &|| false,
-            )
+                None,
+            )?;
+            Ok::<_, String>(CloudChoice {
+                decision: resolution,
+                follow_up,
+            })
         })?;
-        touch_cloud_synced(&data_dir);
-        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
-        crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
     .await
@@ -3771,6 +3518,15 @@ pub async fn save_sync_resolve_compat_cloud(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    mod federation;
+    mod files;
+    #[cfg(windows)]
+    mod hub;
+    #[cfg(windows)]
+    mod live_nas;
+    #[cfg(windows)]
+    mod live_smb;
     use super::*;
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
@@ -3893,7 +3649,15 @@ mod tests {
         S3,
     }
 
+    #[derive(Default)]
+    struct BlobTraffic {
+        reads: usize,
+        bytes: usize,
+        writes: usize,
+    }
+
     struct MockHttpServer {
+        blobs: Arc<Mutex<BlobTraffic>>,
         port: u16,
         stop: Arc<AtomicBool>,
         objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
@@ -3915,6 +3679,8 @@ mod tests {
             let stop_l = stop.clone();
             let obj_l = objects.clone();
             let auth_l = saw_auth_header.clone();
+            let blobs = Arc::new(Mutex::new(BlobTraffic::default()));
+            let traffic = blobs.clone();
             let if_match = Arc::new(AtomicU16::new(0));
             let if_match_l = if_match.clone();
             thread::spawn(move || {
@@ -4099,6 +3865,17 @@ mod tests {
                                     }
                                 };
 
+                            if path_only.contains("/blobs/") {
+                                let mut count = traffic.lock().unwrap();
+                                match method {
+                                    "GET" => {
+                                        count.reads += 1;
+                                        count.bytes += resp_body.len();
+                                    }
+                                    "PUT" => count.writes += 1,
+                                    _ => {}
+                                }
+                            }
                             let mut resp = format!(
                                 "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
                                 resp_body.len()
@@ -4125,6 +3902,7 @@ mod tests {
                 stop,
                 objects,
                 saw_auth_header,
+                blobs,
                 if_match,
             }
         }
@@ -4318,16 +4096,18 @@ mod tests {
         // 3. E2EE sync on server A hides BOTH content and blob SHA-256 names.
         dev_c.write_save("slot1.sav", b"TOP_SECRET_SAVE_PAYLOAD_999");
         let raw_sha = sha256_hex(b"TOP_SECRET_SAVE_PAYLOAD_999");
-        let tc = CloudSyncTransport::new(
-            WebDavStore::new(
-                &url_a,
-                "alice",
-                "secret-pw-A",
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-            )
-            .unwrap(),
+        let tc = RepositoryTransport::new(
+            Box::new(
+                WebDavStore::new(
+                    &url_a,
+                    "alice",
+                    "secret-pw-A",
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
             Some(dev_c.data_dir.clone()),
             None,
             true,
@@ -4355,16 +4135,18 @@ mod tests {
         let pinned_id = load_cloud_config(&dev_c.data_dir).known_repo_id;
         assert!(pinned_id.is_some());
         srv_a.objects.lock().unwrap().remove("vault/repo.json");
-        let tc_after_del = CloudSyncTransport::new(
-            WebDavStore::new(
-                &url_a,
-                "alice",
-                "secret-pw-A",
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-            )
-            .unwrap(),
+        let tc_after_del = RepositoryTransport::new(
+            Box::new(
+                WebDavStore::new(
+                    &url_a,
+                    "alice",
+                    "secret-pw-A",
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
             Some(dev_c.data_dir.clone()),
             pinned_id.clone(),
             true,
@@ -4396,59 +4178,65 @@ mod tests {
         let dev_b = TestCloudDevice::new("s3_b", "iOS", "v600");
 
         dev_a.write_save("slot1.sav", b"s3-chapter-9-save");
-        let ta = CloudSyncTransport::new(
-            S3Store::new(
-                &ep,
-                "auto",
-                "my-saves",
-                "hitode",
-                "AKIAEXAMPLE",
-                "secret-key-123",
-                true,
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-            )
-            .unwrap(),
+        let ta = RepositoryTransport::new(
+            Box::new(
+                S3Store::new(
+                    &ep,
+                    "auto",
+                    "my-saves",
+                    "hitode",
+                    "AKIAEXAMPLE",
+                    "secret-key-123",
+                    true,
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
             Some(dev_a.data_dir.clone()),
             None,
             true,
             Some("s3-passphrase".into()),
         )
         .with_test_kdf_iterations(MIN_ARGON2_ITERATIONS);
-        let tb_wrong = CloudSyncTransport::new(
-            S3Store::new(
-                &ep,
-                "auto",
-                "my-saves",
-                "hitode",
-                "AKIAEXAMPLE",
-                "secret-key-123",
-                true,
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-            )
-            .unwrap(),
+        let tb_wrong = RepositoryTransport::new(
+            Box::new(
+                S3Store::new(
+                    &ep,
+                    "auto",
+                    "my-saves",
+                    "hitode",
+                    "AKIAEXAMPLE",
+                    "secret-key-123",
+                    true,
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
             Some(dev_b.data_dir.clone()),
             None,
             true,
             Some("wrong-pass".into()),
         );
-        let tb_ok = CloudSyncTransport::new(
-            S3Store::new(
-                &ep,
-                "auto",
-                "my-saves",
-                "hitode",
-                "AKIAEXAMPLE",
-                "secret-key-123",
-                true,
-                false,
-                Duration::from_secs(2),
-                Duration::from_secs(5),
-            )
-            .unwrap(),
+        let tb_ok = RepositoryTransport::new(
+            Box::new(
+                S3Store::new(
+                    &ep,
+                    "auto",
+                    "my-saves",
+                    "hitode",
+                    "AKIAEXAMPLE",
+                    "secret-key-123",
+                    true,
+                    false,
+                    Duration::from_secs(2),
+                    Duration::from_secs(5),
+                )
+                .unwrap(),
+            ),
             Some(dev_b.data_dir.clone()),
             None,
             true,
@@ -4664,7 +4452,7 @@ mod tests {
             Duration::from_secs(2),
             Duration::from_secs(5),
         );
-        let cloud = CloudSyncTransport::new(store.unwrap(), None, None, false, None);
+        let cloud = RepositoryTransport::new(Box::new(store.unwrap()), None, None, false, None);
         let doc = |seq| DeviceHeadsDoc {
             play_history: BTreeMap::new(),
             subtitles: Default::default(),
@@ -4867,7 +4655,7 @@ mod tests {
             })
             .expect("expected conflict on dev_b");
 
-        // Fresh ActiveCloudTransport (cipher starts as None!) MUST call ensure_existing_repo()
+        // Fresh RepositoryTransport (cipher starts as None!) MUST call ensure_existing_repo()
         // inside resolve_conflict_core, decrypt remote objects, and write ONLY ciphertext!
         let fresh_transport = build_active_cloud_transport(
             &dev_b.data_dir,
@@ -4885,7 +4673,7 @@ mod tests {
             },
             &roots_b,
             &NoopRegistryIo,
-            fresh_transport.as_transport(),
+            fresh_transport.primary(),
             &|| false,
         )
         .unwrap();

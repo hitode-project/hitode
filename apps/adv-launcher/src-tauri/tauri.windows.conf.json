@@ -1,8 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "identifier": "org.hitode.launcher.dev",
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "installerHooks": "build/observer.nsh"
+      }
+    }
+  },
   "app": {
-    "appDirectoriesOverride": "./hitode-dev",
     "windows": [
       {
         "label": "main",

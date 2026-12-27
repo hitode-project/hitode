@@ -1,11 +1,13 @@
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
+import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig } from "./repository";
 import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 import {
   classifyCloudErrorText,
   cloudAttentionTone,
+  choiceDelivered,
   hasRetryablePending,
   isCloudReportConfirmed,
   LAN_HEARTBEAT_INTERVAL_MS,
@@ -25,7 +27,7 @@ import {
   type PendingCloudReason,
 } from "./save-sync-health";
 
-export { hasRetryablePending, isCloudReportConfirmed };
+export { hasRetryablePending, isCloudReportConfirmed, sameCloudBackendIdentity, type CloudBackendConfig };
 
 async function call<T>(command: string, args: Record<string, unknown>, fallback: T): Promise<T> {
   try {
@@ -80,6 +82,7 @@ export type LanStatusView = {
   port: number | null;
   addresses: string[];
   peers: TrustedPeer[];
+  hubPeers: string[];
   pairing: PairingSessionView | null;
 };
 
@@ -100,28 +103,9 @@ export type GameSyncInfoView = {
   pairedPeerCount: number;
   hasPendingInbox: boolean;
   cloudEnabled: boolean;
-  cloudBackendKind: "none" | "webdav" | "s3";
+  cloudBackendKind: "none" | "webdav" | "s3" | "hub" | "directory" | "smb";
   cloudAutoSyncOnLaunch: boolean;
 };
-
-export type CloudBackendConfig =
-  | { kind: "none" }
-  | {
-      kind: "webDav";
-      url: string;
-      username: string;
-      allowInsecureHttp?: boolean;
-    }
-  | {
-      kind: "s3";
-      endpoint: string;
-      region: string;
-      bucket: string;
-      prefix?: string;
-      accessKeyId: string;
-      forcePathStyle?: boolean;
-      allowInsecureHttp?: boolean;
-    };
 
 export type CloudStatusView = {
   enabled: boolean;
@@ -186,6 +170,7 @@ export type SyncConflict = {
   local?: ConflictLocalBranch | null;
   expectedLocalHeadRev?: string | null;
   remoteBranches: ConflictRemoteBranch[];
+  observedHeads?: string;
   commonAncestorRev?: string | null;
 };
 
@@ -216,6 +201,7 @@ export type CompatMismatch = {
   localSetId: string;
   syncSetId: string;
   remoteRevId: string;
+  remoteDigest?: string;
   remoteDeviceName: string;
   remoteDeviceId?: string;
   localCompat?: LaunchFingerprint | null;
@@ -266,6 +252,7 @@ export type LanSyncSummary = {
   syncedPeers: string[];
   unreachablePeers: string[];
   appliedFromInbox: boolean;
+  incompleteConflict?: boolean;
 };
 
 /** Extracts the first conflict from a sync report, if any. */
@@ -320,6 +307,7 @@ let mockStatus: LanStatusView = {
   listening: true,
   port: 54821,
   addresses: ["192.168.1.12:54821"],
+  hubPeers: [],
   peers: [
     {
       deviceId: "dev_preview_ios",
@@ -406,6 +394,7 @@ function cloneStatus(): LanStatusView {
   return {
     ...mockStatus,
     addresses: [...mockStatus.addresses],
+    hubPeers: [...mockStatus.hubPeers],
     peers: mockStatus.peers.map((p) => ({ ...p })),
     pairing: mockStatus.pairing
       ? { ...mockStatus.pairing, addresses: [...mockStatus.pairing.addresses] }
@@ -497,10 +486,20 @@ export async function pairLanPeer(address: string, code: string): Promise<Truste
 export async function removeLanPeer(deviceId: string): Promise<void> {
   if (!inTauri) {
     mockStatus.peers = mockStatus.peers.filter((p) => p.deviceId !== deviceId);
+    mockStatus.hubPeers = mockStatus.hubPeers.filter((id) => id !== deviceId);
     mockStatus.listening = mockStatus.enabled;
     return;
   }
   await call<void>("save_sync_lan_remove_peer", { deviceId }, undefined);
+}
+
+export async function setHubAccess(deviceId: string, enabled: boolean): Promise<void> {
+  if (!inTauri) {
+    mockStatus.hubPeers = mockStatus.hubPeers.filter((id) => id !== deviceId);
+    if (enabled) mockStatus.hubPeers.push(deviceId);
+    return;
+  }
+  await call<void>("save_sync_set_hub_access", { deviceId, enabled }, undefined);
 }
 
 export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer[]> {
@@ -527,15 +526,23 @@ export async function discoverLanPeers(timeoutMs = 1200): Promise<DiscoveredPeer
   return call<DiscoveredPeer[]>("save_sync_lan_discover", { timeoutMs }, []);
 }
 
+/** Approval belongs to the Windows installation, never to the remote profile. */
+export function saveSetupProblem(error: unknown): string | null {
+  const code = String(error);
+  if (code.includes("save_location_confirmation_required")) {
+    return t("其他设备提供的位置需要本机确认。只追踪本作专用的目录和注册表项，确认后请重试同步。");
+  }
+  if (code.includes("save_variant_mismatch")) {
+    return t("程序版本已更改。请新建并切换存档集，或确认兼容后绑定当前启动项。");
+  }
+  return null;
+}
+
 export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView> {
   if (!inTauri) {
     const override = mockWorkKeyOverrides[gameId] ?? null;
-    const cloudBackendKind =
-      mockCloudStatus.backend.kind === "webDav"
-        ? "webdav"
-        : mockCloudStatus.backend.kind === "s3"
-          ? "s3"
-          : "none";
+    const kind = mockCloudStatus.backend.kind;
+    const cloudBackendKind = kind === "webDav" ? "webdav" : kind;
     return {
       gameId,
       workKey: previewWorkKey(gameId),
@@ -698,32 +705,55 @@ export async function resolveSyncCompat(
 }
 
 // ---------------------------------------------------------------------------
-// Cloud Sync API wrappers (WebDAV / S3 + default-on E2EE)
+// Repository configuration and connection checks
 // ---------------------------------------------------------------------------
 
-export function sameCloudBackendIdentity(
-  a: CloudBackendConfig | undefined,
-  b: CloudBackendConfig | undefined,
-): boolean {
-  if (!a || !b || a.kind !== b.kind) return false;
-  if (a.kind === "none" && b.kind === "none") return true;
-  if (a.kind === "webDav" && b.kind === "webDav") {
-    return (
-      a.url.trim().replace(/\/+$/, "") === b.url.trim().replace(/\/+$/, "") &&
-      a.username.trim() === b.username.trim()
-    );
+export type AdditionalRepository = { id: string; status: CloudStatusView; error?: string | null };
+
+let mockRepositories: AdditionalRepository[] = [];
+
+export async function listRepositories(): Promise<AdditionalRepository[]> {
+  return call("save_sync_repositories", {}, mockRepositories);
+}
+
+export async function configureRepository(
+  id: string | null,
+  input: CloudConfigureInput,
+): Promise<AdditionalRepository[]> {
+  if (!inTauri) {
+    const previous = mockRepositories.find((entry) => entry.id === id)?.status;
+    if (!mockCloudStatus.enabled || (id !== null && !previous) ||
+        (previous && !sameCloudBackendIdentity(previous.backend, input.backend)) ||
+        sameCloudBackendIdentity(mockCloudStatus.backend, input.backend) ||
+        mockRepositories.some((entry) => entry.id !== id && sameCloudBackendIdentity(entry.status.backend, input.backend))) {
+      throw new Error(t("请选择其他存档仓库。"));
+    }
+    const status: CloudStatusView = {
+      ...mockCloudStatus, backend: { ...input.backend }, encrypt: input.encrypt,
+      hasPassword: !!(input.webdavPassword || previous?.hasPassword),
+      hasSecretKey: !!(input.s3SecretAccessKey || previous?.hasSecretKey),
+      hasPassphrase: input.encrypt && !!(input.passphrase || previous?.hasPassphrase),
+      knownRepoId: previous?.knownRepoId ?? null,
+      lastSyncedAt: previous?.lastSyncedAt ?? null,
+    };
+    mockRepositories = id === null
+      ? [...mockRepositories, { id: crypto.randomUUID(), status }]
+      : mockRepositories.map((entry) => entry.id === id ? { id, status } : entry);
+    return mockRepositories;
   }
-  if (a.kind === "s3" && b.kind === "s3") {
-    return (
-      a.endpoint.trim().replace(/\/+$/, "") === b.endpoint.trim().replace(/\/+$/, "") &&
-      (a.region.trim() || "auto") === (b.region.trim() || "auto") &&
-      a.bucket.trim() === b.bucket.trim() &&
-      (a.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") ===
-        (b.prefix ?? "").trim().replace(/^\/+|\/+$/g, "") &&
-      a.accessKeyId.trim() === b.accessKeyId.trim()
-    );
-  }
-  return false;
+  return call("save_sync_repository_configure", { id, input }, []);
+}
+
+export async function removeRepository(id: string): Promise<AdditionalRepository[]> {
+  if (!inTauri) mockRepositories = mockRepositories.filter((entry) => entry.id !== id);
+  return call("save_sync_repository_remove", { id }, mockRepositories);
+}
+
+export async function testRepository(id: string | null, input: CloudConfigureInput): Promise<CloudTestResult> {
+  if (!inTauri) return testCloudConnection(input);
+  return call("save_sync_repository_test", { id, input }, {
+    ok: false, repoExisted: false, repoEncrypted: false, deviceCount: 0,
+  });
 }
 
 export async function getCloudStatus(): Promise<CloudStatusView> {
@@ -735,7 +765,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
   if (!inTauri) {
     const same = sameCloudBackendIdentity(mockCloudStatus.backend, config.backend);
     const nextPw =
-      config.backend.kind === "webDav"
+      config.backend.kind === "webDav" || config.backend.kind === "smb"
         ? (config.webdavPassword?.trim() || (same ? mockCloudSecrets.webdavPassword : ""))
         : "";
     const nextSk =
@@ -744,7 +774,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
         : "";
     const nextPp = config.clearPassphrase
       ? ""
-      : (config.passphrase?.trim() || mockCloudSecrets.passphrase);
+      : (config.passphrase?.trim() || (same ? mockCloudSecrets.passphrase : ""));
     if (config.enabled && config.backend.kind !== "none" && config.encrypt && !nextPp) {
       throw new Error("encryption requires a non-empty passphrase");
     }
@@ -1021,11 +1051,13 @@ export async function probeLanPresence(full = false): Promise<LanProbeResult> {
   });
 }
 
+type CloudDelivery = { followUp?: GameSyncReport };
+
 export async function resolveSyncConflictCloud(
   gameId: string,
   conflict: SyncConflict,
   resolution: ConflictResolution,
-): Promise<ConflictResolutionResult> {
+): Promise<ConflictResolutionResult & CloudDelivery> {
   if (!inTauri) {
     return {
       mergedRevId: "rev_merged_cloud",
@@ -1033,7 +1065,7 @@ export async function resolveSyncConflictCloud(
       forkSetIds: [],
     };
   }
-  return call<ConflictResolutionResult>(
+  return call<ConflictResolutionResult & CloudDelivery>(
     "save_sync_resolve_conflict_cloud",
     { gameId, conflict, resolution },
     { mergedRevId: "", activeSetId: "" },
@@ -1044,11 +1076,11 @@ export async function resolveSyncCompatCloud(
   gameId: string,
   mismatch: CompatMismatch,
   resolution: CompatResolution,
-): Promise<SetSyncOutcome> {
+): Promise<SetSyncOutcome & CloudDelivery> {
   if (!inTauri) {
     return { action: "upToDate", syncSetId: mismatch.syncSetId, revId: mismatch.remoteRevId };
   }
-  return call<SetSyncOutcome>(
+  return call<SetSyncOutcome & CloudDelivery>(
     "save_sync_resolve_compat_cloud",
     { gameId, mismatch, resolution },
     { action: "upToDate", syncSetId: mismatch.syncSetId, revId: null },
@@ -1438,6 +1470,15 @@ class CloudSyncStore {
   }
 
   /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
+  async afterChoice(gameId: string, { followUp }: CloudDelivery): Promise<void> {
+    // The backend also compares generations. Never clear a newer task on
+    // the strength of an earlier choice, even for the same game.
+    const pending = await this.refreshPending();
+    if (choiceDelivered(gameId, followUp, pending)) {
+      this.markSynced(gameId);
+    }
+  }
+
   markSynced(gameId?: string): void {
     if (!this.enabled) return;
     const now = Date.now();
@@ -1478,10 +1519,16 @@ class CloudSyncStore {
   }
 
   get backendLabel(): string {
-    const kind = this.status?.backend.kind;
-    if (kind === "webDav") return "WebDAV";
-    if (kind === "s3") return "S3";
-    return "";
+    if (!this.status) return "";
+    switch (repositoryDraft(this.status.backend).kind) {
+      case "webDav": return "WebDAV";
+      case "r2": return "R2";
+      case "s3": return "S3";
+      case "hub": return "Hitode";
+      case "smb": return "SMB";
+      case "directory": return t("本地文件夹");
+      case "none": return "";
+    }
   }
 
   get attentionTone(): AttentionDotTone {

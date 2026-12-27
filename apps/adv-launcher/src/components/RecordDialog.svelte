@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { libraryOnly } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
   import { onMount } from "svelte";
   import Cover from "./Cover.svelte";
   import Icon from "./Icon.svelte";
@@ -27,7 +27,7 @@
   const reimporting = $derived(library.relocating === record.id);
 
   onMount(() => {
-    if (!libraryOnly) void saveOverview.refresh().catch(() => {});
+    if (device.saveSets) void saveOverview.refresh().catch(() => {});
   });
 
   function dismiss() {

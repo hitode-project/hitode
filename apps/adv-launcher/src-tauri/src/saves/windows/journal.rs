@@ -1,0 +1,431 @@
+//! A game session owns its watches. Directory events have no writer identity,
+//! so even a convincing save name outside the game stays a local suggestion.
+pub(crate) mod check;
+mod directories;
+mod etw;
+mod native;
+pub(crate) mod service;
+use super::*;
+use crate::saves::is_known_save_dir_name;
+use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Coverage {
+    #[default]
+    Limited,
+    Process,
+    Incomplete,
+}
+
+impl Coverage {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Process => "process",
+            Self::Limited => "limited",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Evidence {
+    keys: BTreeSet<String>,
+    files: BTreeSet<(Anchor, String)>,
+    writes: BTreeSet<(Anchor, String)>,
+    coverage: Coverage,
+}
+
+const LIMIT: usize = 512;
+
+fn interesting(name: &str, attributed: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.split('/').any(|part| {
+        matches!(
+            part,
+            "windows"
+                | "microsoft"
+                | "temp"
+                | "tmp"
+                | "cache"
+                | "code cache"
+                | "cache_storage"
+                | "logs"
+                | "crashes"
+                | "crashdumps"
+                | "gpucache"
+                | "webview2"
+                | "ebwebview"
+                | "packages"
+                | "history"
+                | "cookies"
+                | "mozilla"
+                | "google"
+                | "node_modules"
+                | "credentials"
+                | "passwords"
+        )
+    }) {
+        return false;
+    }
+    let Some((parent, file)) = lower
+        .rsplit_once('/')
+        .or_else(|| attributed.then_some(("", lower.as_str())))
+    else {
+        return false;
+    };
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    if matches!(
+        ext,
+        "log"
+            | "tmp"
+            | "dmp"
+            | "etl"
+            | "lock"
+            | "part"
+            | "db"
+            | "sqlite"
+            | "js"
+            | "html"
+            | "txt"
+            | "xml"
+            | "reg"
+            | "lnk"
+            | "url"
+    ) || file.starts_with('.')
+    {
+        return false;
+    }
+    matches!(
+        ext,
+        "sav" | "save" | "rpgsave" | "rmmzsave" | "rvdata2" | "lsd" | "ksd" | "asd"
+    ) || ((matches!(ext, "dat" | "bin" | "json" | "ini" | "cfg" | "")
+        || ext.chars().all(|c| c.is_ascii_digit()))
+        && (attributed
+            || is_known_save_dir_name(parent)
+            || stem.starts_with("save")
+            || stem.starts_with("slot")
+            || matches!(stem, "global" | "systemsave" | "persistent" | "gamedata")))
+}
+
+impl Evidence {
+    fn add(&mut self, anchor: Anchor, path: String, attributed: bool) {
+        if !interesting(&path, attributed)
+            || is_unsafe_import_target(anchor, &path)
+            || sanitize_rel_path(&path).as_deref() != Ok(path.as_str())
+        {
+            return;
+        }
+        let files = if attributed {
+            &mut self.writes
+        } else {
+            &mut self.files
+        };
+        if files.len() >= LIMIT {
+            self.coverage = Coverage::Incomplete;
+            return;
+        }
+        files.insert((anchor, path));
+    }
+
+    pub(crate) fn merge(
+        self,
+        roots: &save_sets::HostRoots<'_>,
+        profile: &SaveProfile,
+        local: &mut Permissions,
+    ) {
+        local.discovery = Some(self.coverage);
+        for key in self.keys {
+            if local.registry_hints.len() < 64
+                && !local.registry_hints.contains(&key)
+                && !local.registry.iter().any(|k| ci_eq(k, &key))
+                && !profile.registry_keys.iter().any(|k| ci_eq(&k.path, &key))
+            {
+                local.registry_hints.push(key);
+            }
+        }
+        let mut pending = BTreeSet::new();
+        let written = self
+            .writes
+            .into_iter()
+            .map(|entry| (entry, CandidateReason::GameWrite));
+        let observed = self
+            .files
+            .into_iter()
+            .map(|entry| (entry, CandidateReason::SessionChange));
+        let now = crate::library::now();
+        for ((anchor, path), reason) in written.chain(observed) {
+            if is_ignored(profile, anchor, &path) || local.allows(anchor, &path, LocationKind::File)
+            {
+                continue;
+            }
+            let Some(host) = resolve(anchor, &path, roots.game_folder) else {
+                continue;
+            };
+            if !fs::symlink_metadata(host).is_ok_and(|m| {
+                m.is_file() && !reparse(&m) && m.len() <= save_sets::MAX_BLOB_BYTES as u64
+            }) {
+                continue;
+            }
+            // Only offer a directory for a distinct save subfolder. Never
+            // expand to an entire vendor or Documents root.
+            let (path, kind) = match path.rsplit_once('/') {
+                Some((parent, _))
+                    if is_known_save_dir_name(parent)
+                        && parent.matches('/').count()
+                            >= if anchor == Anchor::UserProfile { 3 } else { 1 }
+                        && !profile
+                            .ignored
+                            .iter()
+                            .any(|r| r.anchor == anchor && ci_is_under(&r.path, parent)) =>
+                {
+                    (parent.to_string(), LocationKind::Directory)
+                }
+                _ => (path, LocationKind::File),
+            };
+            if !pending.insert((anchor, path.to_lowercase()))
+                || save_sets::validate_save_location(anchor, &path, kind, roots).is_err()
+            {
+                continue;
+            }
+            if let Some(previous) = local
+                .journal
+                .iter_mut()
+                .find(|candidate| candidate.anchor == anchor && ci_eq(&candidate.path, &path))
+            {
+                if reason == CandidateReason::GameWrite {
+                    previous.reason = reason;
+                }
+                previous.last_seen_at = now;
+                continue;
+            }
+            if local.journal.len() >= 64 {
+                local.discovery = Some(Coverage::Incomplete);
+                if reason != CandidateReason::GameWrite {
+                    break;
+                }
+                let Some(index) = local
+                    .journal
+                    .iter()
+                    .position(|candidate| candidate.reason == CandidateReason::SessionChange)
+                else {
+                    break;
+                };
+                local.journal.remove(index);
+            }
+            local.journal.push(TrackedCandidate {
+                anchor,
+                path,
+                kind,
+                reason,
+                last_seen_at: now,
+            });
+        }
+    }
+}
+
+enum Observer {
+    Direct(etw::Trace),
+    Installed(service::Broker),
+    Temporary(service::Broker),
+}
+
+impl Observer {
+    fn prepare() -> Option<Self> {
+        service::Broker::temporary()
+            .map(Self::Temporary)
+            .or_else(|| etw::Trace::prepare().ok().map(Self::Direct))
+            .or_else(|| service::Broker::prepare().map(Self::Installed))
+    }
+
+    fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> Option<()> {
+        match self {
+            Self::Direct(trace) => trace.attach(pid, handle, None),
+            Self::Installed(pipe) | Self::Temporary(pipe) => pipe.attach(pid),
+        }
+    }
+
+    fn finish(self) -> Option<etw::Changes> {
+        match self {
+            Self::Direct(trace) => Some(trace.finish()),
+            Self::Installed(pipe) | Self::Temporary(pipe) => pipe.finish(),
+        }
+    }
+}
+
+pub(crate) struct WriteJournal {
+    trace: Option<(Observer, PathBuf)>,
+    incomplete: bool,
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<Evidence>>,
+}
+
+impl WriteJournal {
+    /// Use the broker's account and session boundary for lifetime tracking too.
+    pub(crate) fn same_player(pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        let Some(session) = service::session(pid) else {
+            return false;
+        };
+        // SAFETY: the launcher owns this pseudo-handle throughout the query.
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        service::session(std::process::id()) == Some(session)
+            && native::owner(current)
+                .is_some_and(|sid| native::owner(handle).as_ref() == Some(&sid))
+    }
+
+    pub(crate) fn begin(folder: &Path) -> Self {
+        let mut roots = vec![(Anchor::GameDir, String::new(), folder.to_path_buf())];
+        roots.extend(FOLDERS.iter().filter_map(|(a, p, id)| {
+            let root = known_folder(id)?;
+            (root.is_dir() && root.parent().is_some()).then_some((*a, p.to_string(), root))
+        }));
+        let mut journal = Self::start(roots);
+        journal.trace = Observer::prepare().map(|observer| (observer, folder.to_owned()));
+        journal
+    }
+
+    pub(crate) fn external(folder: &Path) -> Self {
+        let mut result = Self::begin(folder);
+        result.incomplete = true;
+        result
+    }
+
+    fn start(roots: Vec<(Anchor, String, PathBuf)>) -> Self {
+        let (ready, started) = mpsc::sync_channel(1);
+        let (stop, stopped) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("save-journal".into())
+            .spawn(move || directories::observe(roots, ready, stopped))
+            .ok();
+        let incomplete = started
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err();
+        Self {
+            trace: None,
+            incomplete,
+            stop: Some(stop),
+            thread,
+        }
+    }
+
+    pub(crate) fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) {
+        if let Some((observer, _)) = self.trace.as_mut()
+            && observer.attach(pid, handle).is_none()
+        {
+            self.trace = None;
+            self.incomplete = true;
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Evidence {
+        self.stop.take();
+        let mut evidence = self
+            .thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_else(|| Evidence {
+                coverage: Coverage::Incomplete,
+                ..Default::default()
+            });
+        if let Some((trace, folder)) = self.trace.take() {
+            match trace.finish() {
+                Some(changes) => evidence.include(changes, &folder),
+                None => evidence.coverage = Coverage::Incomplete,
+            }
+        }
+        if self.incomplete {
+            evidence.coverage = Coverage::Incomplete;
+        }
+        evidence
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // spec: HOST-SAVE-15
+    #[test]
+    fn normal_user_watches_observe_renames_without_granting_permissions() {
+        let root = std::env::temp_dir().join(save_sets::new_random_id("journal"));
+        let slot = root.join("studio").join("title").join("slot1.sav");
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        let journal = WriteJournal::start(vec![(
+            Anchor::UserProfile,
+            "AppData/Roaming".into(),
+            root.clone(),
+        )]);
+        fs::write(root.join("temp.tmp"), b"save").unwrap();
+        fs::rename(root.join("temp.tmp"), &slot).unwrap();
+        fs::write(root.join("unrelated.log"), b"noise").unwrap();
+        let evidence = journal.finish();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(evidence.coverage, Coverage::Limited);
+        assert_eq!(
+            evidence.files,
+            BTreeSet::from([(
+                Anchor::UserProfile,
+                "AppData/Roaming/studio/title/slot1.sav".into()
+            )])
+        );
+    }
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn game_writes_keep_priority_over_unattributed_changes_and_stay_local() {
+        let dir = std::env::temp_dir().join(save_sets::new_random_id("journal"));
+        fs::create_dir(&dir).unwrap();
+        let roots = save_sets::HostRoots {
+            data_dir: &dir,
+            game_folder: &dir,
+            drive_c: Path::new(""),
+            exe: "app.exe",
+            program_files: None,
+            codepage: 932,
+        };
+        let mut profile = SaveProfile::default();
+        let mut local = Permissions::default();
+        let mut noise = Evidence::default();
+        let folder = dir.join("studio");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..65 {
+            let name = format!("studio/{i}.sav");
+            fs::write(dir.join(&name), b"data").unwrap();
+            noise.add(Anchor::GameDir, name, false);
+        }
+        noise.merge(&roots, &profile, &mut local);
+        let mut traced = Evidence::default();
+        fs::write(folder.join("last.sav"), b"data").unwrap();
+        traced.add(Anchor::GameDir, "studio/last.sav".into(), true);
+        traced.merge(&roots, &profile, &mut local);
+        assert_eq!(local.discovery, Some(Coverage::Incomplete));
+        assert!(profile.candidates.is_empty() && local.files.is_empty());
+        local.show_hints(&mut profile);
+        assert_eq!(profile.candidates.len(), 64);
+        assert_eq!(profile.candidates[0].reason, CandidateReason::GameWrite);
+        assert_eq!(profile.candidates[1].reason, CandidateReason::SessionChange);
+        assert_eq!(profile.candidates[0].path, "studio/last.sav");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-SAVE-15
+    #[test]
+    fn overflow_and_bystanders_never_grant_access() {
+        let mut log = Evidence::default();
+        for path in [
+            "x/cache/save.sav",
+            "x/../slot.dat",
+            "x/file.dat",
+            "x/credentials/slot.bin",
+            "x/savedata/run.exe",
+        ] {
+            log.add(Anchor::UserProfile, path.into(), false);
+        }
+        assert!(log.files.is_empty());
+        for n in 0..=LIMIT {
+            log.add(Anchor::UserProfile, format!("Studio/save{n}.dat"), false)
+        }
+        assert_eq!(log.coverage, Coverage::Incomplete);
+        assert_eq!(log.files.len(), LIMIT);
+    }
+}

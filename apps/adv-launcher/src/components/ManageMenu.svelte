@@ -1,6 +1,6 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { popStar } from "../lib/star";
-  import { libraryOnly } from "../lib/bridge";
   import { fly } from "svelte/transition";
   import { t } from "../lib/i18n.svelte";
   import Icon from "./Icon.svelte";
@@ -152,7 +152,7 @@
 >
   {#if !confirming}
     {#if onlaunch}
-      {#if !libraryOnly}
+      {#if device.canLaunch}
         <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(onlaunch)}>
           <span class="ic"><Icon name="play" size={14} /></span>
           <span>{game.lastPlayed === null ? t("开始游戏") : t("继续游戏")}</span>

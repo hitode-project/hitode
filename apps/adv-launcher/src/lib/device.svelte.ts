@@ -37,6 +37,12 @@ class Device {
   version = $state("browser preview");
   /** A native game view is attached under the webview. */
   gameView = $state(false);
+  windowsNative = $state(false);
+  nativeLaunch = $state(false);
+  saveSets = $state(!inTauri);
+  saveSync = $state(!inTauri);
+  readonly canLaunch = $derived(!inTauri || this.nativeLaunch || this.gameView);
+  readonly embedded = $derived(!inTauri || this.gameView);
   /** A Samsung device with an S Pen; a Bluetooth one can send air actions. */
   penAirActions = $state(false);
   /** An iPad, where Apple Pencil can double tap and squeeze. */
@@ -63,6 +69,10 @@ class Device {
             this.platform = info.platform;
             this.version = info.version;
             this.gameView = info.gameView;
+            this.windowsNative = !!info.windowsNative;
+            this.nativeLaunch = !!info.nativeLaunch;
+            this.saveSets = info.saveSets ?? info.gameView;
+            this.saveSync = info.saveSync ?? info.gameView;
             this.penAirActions = info.penAirActions ?? false;
             this.pencilShortcuts = info.pencilShortcuts ?? false;
           },

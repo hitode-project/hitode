@@ -1,5 +1,6 @@
 <script lang="ts">
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
+  import WindowsObserver from "../components/WindowsObserver.svelte";
   import { tick } from "svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
@@ -9,10 +10,11 @@
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
-  import { inTauri } from "../lib/bridge";
+  import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
+    saveSetupProblem,
     firstCompatMismatch,
     firstSyncConflict,
     getGameSyncInfo,
@@ -105,6 +107,8 @@
   let addingManualLoc = $state(false);
   let manualAnchor = $state<Anchor>("gameDir");
   let manualPath = $state("");
+  let registryPath = $state("");
+  let addingRegistry = $state(false);
   let manualKind = $state<LocationKind>("directory");
 
   let syncInfo = $state<GameSyncInfoView | null>(null);
@@ -166,14 +170,14 @@
         listSaveSets(id),
         listBackups(id, null),
         getSaveProfile(id),
-        getGameSyncInfo(id).catch(() => null),
+        device.saveSync ? getGameSyncInfo(id).catch(() => null) : null,
       ]);
       if (id !== gameId) return;
       setsView = sets;
       backups = revs;
       profile = prof;
       syncInfo = sinfo;
-      syncInfoFailed = !sinfo;
+      syncInfoFailed = device.saveSync && !sinfo;
     } catch (e) {
       error = String(e);
     } finally {
@@ -204,7 +208,7 @@
       await refresh();
       if (okMessage) status = okMessage;
     } catch (e) {
-      error = String(e);
+      await showSyncError(e);
     } finally {
       busy = false;
     }
@@ -243,6 +247,15 @@
     return t("{0} 等 {1} 台设备", names.slice(0, 2).join("、"), String(names.length));
   }
 
+  async function showSyncError(e: unknown) {
+    const setup = saveSetupProblem(e);
+    if (setup) {
+      locationsOpen = true;
+      await refresh();
+    }
+    error = setup ?? String(e);
+  }
+
   async function doLanSync() {
     if (busy || syncing) return;
     syncing = true;
@@ -267,7 +280,7 @@
       await refresh();
       const skipped = summary.report.outcomes.find((o) => o.action === "skipped");
       if (skipped && skipped.action === "skipped") {
-        error = skipped.reason;
+        await showSyncError(skipped.reason);
       } else if (summary.syncedPeers.length > 0) {
         status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
       } else if (summary.appliedFromInbox) {
@@ -278,7 +291,7 @@
         status = t("存档已是最新");
       }
     } catch (e) {
-      error = String(e);
+      await showSyncError(e);
     } finally {
       syncing = false;
     }
@@ -319,18 +332,18 @@
       );
       const pushed = report.outcomes.some((o) => o.action === "pushed");
       if (skipped && skipped.action === "skipped") {
-        error = skipped.reason;
+        await showSyncError(skipped.reason);
       } else if (pulled) {
-        status = t("已从云端拉取最新存档");
+        status = t("已从仓库拉取最新存档");
       } else if (pushed || report.headPublished) {
-        status = t("已与云端同步存档");
+        status = t("已同步到存档仓库");
       } else {
-        status = t("云端存档已是最新");
+        status = t("仓库中的存档已是最新");
       }
     } catch (e) {
       const msg = String(e);
-      cloudSync.markError(msg);
-      error = msg;
+      if (!saveSetupProblem(e)) cloudSync.markError(msg);
+      await showSyncError(e);
     } finally {
       syncing = false;
     }
@@ -342,8 +355,8 @@
     const source = conflictSource;
     await run(async () => {
       if (source === "cloud") {
-        await resolveSyncConflictCloud(gameId, target, resolution);
-        cloudSync.markSynced(gameId);
+        const result = await resolveSyncConflictCloud(gameId, target, resolution);
+        await cloudSync.afterChoice(gameId, result);
       } else {
         await resolveSyncConflict(gameId, target, resolution);
       }
@@ -357,8 +370,8 @@
     const source = conflictSource;
     await run(async () => {
       if (source === "cloud") {
-        await resolveSyncCompatCloud(gameId, target, resolution);
-        cloudSync.markSynced(gameId);
+        const result = await resolveSyncCompatCloud(gameId, target, resolution);
+        await cloudSync.afterChoice(gameId, result);
       } else {
         await resolveSyncCompat(gameId, target, resolution);
       }
@@ -515,6 +528,7 @@
       <SaveImportSheet
         {gameId}
         activeSetId={setsView.activeSetId}
+        onsetup={showSyncError}
         onclose={() => (importing = false)}
         onimported={async () => {
           status = t("已导入");
@@ -693,7 +707,7 @@
                         {t("导出 ZIP")}
                       </button>
                       {#if !set.active && setsView.sets.length > 1}
-                        <button class="chip danger" disabled={busy} onclick={() => doDeleteSet(set.setId)}>
+                        <button class="chip danger" disabled={busy || !!setsView.pendingTx || setsView.temporaryRevertTo === set.setId} onclick={() => doDeleteSet(set.setId)}>
                           {t("删除")}
                         </button>
                       {/if}
@@ -754,6 +768,9 @@
             {:else}
               <div class="rows">
                 {#each visibleBackups as rev (rev.revId)}
+                  {@const tx = setsView.pendingTx}
+                  {@const needed = tx && ((tx.rollbackSetId === rev.setId && tx.rollbackRevId === rev.revId)
+                    || (tx.targetSetId === rev.setId && tx.targetRevId === rev.revId))}
                   <div class="row-block" transition:unfold>
                     <div class="row">
                       <div class="row-text">
@@ -785,7 +802,7 @@
                         </button>
                         <button
                           class="chip danger"
-                          disabled={busy || rev.pinned}
+                          disabled={busy || rev.pinned || !!needed}
                           onclick={() => doDeleteBackup(rev)}
                         >
                           {rev.pinned ? t("解锁后可删除") : t("删除")}
@@ -836,7 +853,7 @@
                       disabled={busy || syncing || !syncInfo.workKey}
                       onclick={() => void doCloudSync()}
                     >
-                      {syncing ? t("正在同步…") : t("同步云端")}
+                      {syncing ? t("正在同步…") : t("同步仓库")}
                     </button>
                   {/if}
                   {#if !hasLan && !hasCloud}
@@ -936,6 +953,19 @@
                 </span>
               </button>
 
+              {#if profile.discovery === "incomplete"}
+                <p class="meta" role="status">{t("上次存档探测不完整，请检查追踪位置。")}</p>
+              {:else if profile.discovery === "limited"}
+                <p class="meta">{t("上次仅观察到文件变化，新增位置需确认。")}</p>
+              {:else if profile.discovery === "process"}
+                <p class="meta">{t("已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。")}</p>
+              {/if}
+              {#if device.windowsNative && (profile.discovery === "limited" || profile.discovery === "incomplete")}
+                <WindowsObserver disabled={busy || syncing} />
+              {/if}
+              {#if device.windowsNative && (profile.candidates.length || profile.registryKeys.some(key => !key.enabled))}
+                <p class="meta">{saveSetupProblem("save_location_confirmation_required")}</p>
+              {/if}
               {#if locationsOpen}
                 <div class="loc-body">
                   <div class="loc-toolbar">
@@ -945,8 +975,27 @@
                     <button class="chip" disabled={busy} onclick={() => (addingManualLoc = !addingManualLoc)}>
                       {t("手动输入路径")}
                     </button>
+                    {#if device.windowsNative}
+                      <button class="chip" disabled={busy} onclick={() => (addingRegistry = !addingRegistry)}>{t("添加注册表项")}</button>
+                    {/if}
                   </div>
 
+                  {#if device.windowsNative && addingRegistry}
+                    <div class="inline-form">
+                      <div class="inline-row">
+                        <div class="field inline-field">
+                          <input type="text" bind:value={registryPath} aria-label={t("游戏专用注册表项")}
+                            placeholder="HKCU\Software\Vendor\Game" spellcheck="false" />
+                        </div>
+                        <button class="primary sm" disabled={busy || !registryPath.trim()} onclick={() => void run(async () => {
+                          await call("save_profile_add_registry", { gameId, path: registryPath.trim() }, null);
+                          registryPath = "";
+                          addingRegistry = false;
+                        })}>{t("添加")}</button>
+                      </div>
+                      <p class="meta">{t("仅选择本作专用项。备份和恢复会包含其子项。")}</p>
+                    </div>
+                  {/if}
                   {#if addingManualLoc}
                     <div class="inline-form">
                       <div class="inline-row">
@@ -954,11 +1003,17 @@
                           <span>{formatAnchor(manualAnchor)}</span>
                           <Icon name="chevron-down" size={12} stroke={1.6} />
                           <select bind:value={manualAnchor} aria-label={t("追踪位置")}>
-                            {#each ANCHORS as a (a)}
+                            {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
                               <option value={a}>{formatAnchor(a)}</option>
                             {/each}
                           </select>
                         </label>
+                        {#if device.windowsNative}
+                          <select bind:value={manualKind} aria-label={t("类型")}>
+                            <option value="directory">{t("文件夹")}</option>
+                            <option value="file">{t("文件")}</option>
+                          </select>
+                        {/if}
                         <div class="field inline-field">
                           <input
                             type="text"

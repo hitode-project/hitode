@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { saveSetupProblem } from "../lib/save-sync.svelte";
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import Icon from "./Icon.svelte";
@@ -22,10 +24,11 @@
     gameId: string;
     activeSetId: string;
     onclose: () => void;
+    onsetup?: (reason: unknown) => Promise<void>;
     onimported: () => Promise<void> | void;
   }
 
-  let { gameId, activeSetId, onclose, onimported }: Props = $props();
+  let { gameId, activeSetId, onclose, onimported, onsetup }: Props = $props();
 
   let paths = $state<string[]>([]);
   let plan = $state<ImportPlan | null>(null);
@@ -65,7 +68,7 @@
     if (needsTarget && !overridePath.trim()) return false;
     const anyFile = plan.entries.some((f) => selectedFiles[f.sourceRel]);
     const anyReg = plan.regFiles.some((r) => selectedRegs[r.sourceRel]);
-    return anyFile || anyReg;
+    return anyFile || anyReg || (device.windowsNative && plan.packageRegistryKeys.length > 0);
   });
 
   async function loadPreview(nextPaths: string[], useOverride: boolean) {
@@ -93,7 +96,7 @@
       selectedFiles = fileMap;
 
       const regMap: Record<string, boolean> = {};
-      for (const r of nextPlan.regFiles) regMap[r.sourceRel] = r.selected;
+      for (const r of nextPlan.regFiles) regMap[r.sourceRel] = !device.windowsNative && r.selected;
       selectedRegs = regMap;
     } catch (e) {
       error = String(e);
@@ -165,7 +168,12 @@
       await onimported();
       onclose();
     } catch (e) {
-      error = String(e);
+      if (device.windowsNative && onsetup && saveSetupProblem(e)) {
+        onclose();
+        await onsetup(e);
+      } else {
+        error = String(e);
+      }
     } finally {
       running = false;
     }
@@ -220,7 +228,7 @@
                 <span>{formatAnchor(overrideAnchor)}</span>
                 <Icon name="chevron-down" size={12} stroke={1.6} />
                 <select bind:value={overrideAnchor} aria-label={t("目标目录")}>
-                  {#each ANCHORS as a (a)}
+                  {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
                     <option value={a}>{formatAnchor(a)}</option>
                   {/each}
                 </select>
@@ -244,7 +252,7 @@
         {/if}
       </div>
 
-      {#if plan.entries.length || plan.regFiles.length}
+      {#if plan.entries.length || plan.regFiles.length || (device.windowsNative && plan.packageRegistryKeys.length)}
         <div class="list">
           {#each plan.entries as f (f.sourceRel)}
             {@const blocked = f.skipReason === "blocked_path" || f.skipReason === "target_required"}
@@ -269,12 +277,20 @@
             </label>
           {/each}
 
+          {#if device.windowsNative}
+            {#each plan.packageRegistryKeys as key (key)}
+              <div class="item"><span class="mono ellipsis name" title={key}>{key}</span><span class="size">{t("注册表")}</span></div>
+            {/each}
+            {#if plan.regFiles.length}
+              <p class="warn small">{t("Windows 只恢复存档包中已获准的游戏注册表项，不执行 .reg 文件。")}</p>
+            {/if}
+          {/if}
           {#each plan.regFiles as r (r.sourceRel)}
             <label class="item">
               <input
                 type="checkbox"
                 checked={!!selectedRegs[r.sourceRel]}
-                disabled={r.keys.length === 0}
+                disabled={device.windowsNative || r.keys.length === 0}
                 onchange={(e) => {
                   selectedRegs = { ...selectedRegs, [r.sourceRel]: e.currentTarget.checked };
                 }}

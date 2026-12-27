@@ -13,9 +13,11 @@ pub(crate) mod access;
 #[cfg(all(target_vendor = "apple", not(test)))]
 mod apple;
 pub(crate) mod transfer;
+#[cfg(windows)]
+mod windows;
 
 // Everything after the version is platform-local nonce + ciphertext + tag.
-// Plain JSON remains readable on devices without a working system keystore.
+// Older hosts may migrate legacy JSON. Windows never had a plaintext store.
 const HEADER: &[u8] = b"HitodeSecret\x01";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,7 +35,7 @@ impl CredentialStore {
         self,
         path: &Path,
     ) -> io::Result<(T, Protection)> {
-        self.read_file(path, true)
+        self.read_file(path, !cfg!(windows))
     }
 
     /// Accounts have never had a plaintext format. In particular, a file
@@ -86,6 +88,9 @@ impl CredentialStore {
             replace(path, &sealed)?;
             Ok(Protection::Device)
         } else {
+            if cfg!(windows) {
+                return Err(io::Error::other("Device storage unavailable"));
+            }
             replace(path, &json)?;
             Ok(Protection::Plaintext)
         }
@@ -138,7 +143,12 @@ impl CredentialStore {
         crate::android::crypt_credentials(self.0, data, encrypt)
     }
 
-    #[cfg(not(any(target_vendor = "apple", target_os = "android", test)))]
+    #[cfg(all(windows, not(test)))]
+    fn crypt(self, data: &[u8], encrypt: bool) -> Option<Vec<u8>> {
+        windows::protect(self.0, data, encrypt)
+    }
+
+    #[cfg(not(any(windows, target_vendor = "apple", target_os = "android", test)))]
     fn crypt(self, _: &[u8], _: bool) -> Option<Vec<u8>> {
         None
     }
@@ -171,6 +181,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.write_all(bytes)?;
         f.sync_all()?;
         fs::rename(&tmp, path)?;
+        #[cfg(unix)]
         crate::save_sets::sync_parent_dir(path);
         Ok(())
     })();

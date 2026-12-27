@@ -8,7 +8,7 @@
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import Icon from "./Icon.svelte";
-  import { libraryOnly, preview } from "../lib/bridge";
+  import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import SettingsDisclosure from "./SettingsDisclosure.svelte";
   import { pictureSummary } from "../lib/upscaling.svelte";
@@ -103,7 +103,15 @@
               ]}
             />
           </div>
-          {#if !libraryOnly}
+          {#if device.windowsNative && !game.setup}
+            <div class="row">
+              <span class="t">{t("跨设备游玩")}</span>
+              <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { shareGame: game.id })}>
+                {t("发送到已配对设备")}
+              </button>
+            </div>
+          {/if}
+          {#if device.saveSets}
             <div class="row">
               <span class="t">{t("存档")}</span>
               <button class="quiet" style="margin-right: var(--outdent, -10px)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
@@ -150,6 +158,7 @@
 
         {#if !game.setup}<GameSubtitles {form} />{/if}
 
+        {#if !device.windowsNative}
         <section class="sec" aria-labelledby="gs-view">
           <h2 id="gs-view">{t("画面")}</h2>
           {#if device.gameView || preview}
@@ -235,9 +244,10 @@
             {/if}
           </SettingsDisclosure>
         </section>
+        {/if}
       </div>
 
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || preview}
         <div class="section-stack">
           <section class="sec" aria-labelledby="gs-font">
             <h2 id="gs-font">{t("字体")}</h2>
@@ -328,7 +338,7 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || libraryOnly || preview}
+      {#if device.gameView || preview}
         <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>

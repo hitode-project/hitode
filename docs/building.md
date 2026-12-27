@@ -230,13 +230,94 @@ and `python tools/dev.py ui` starts Vite. For the native desktop window run
 `python tools/dev.py doctor desktop` and `python tools/dev.py ui desktop`.
 
 On Windows x64 install the Rust MSVC toolchain, Visual Studio C++ build tools,
-CMake, LLVM and WebView2. The Windows development window uses the native title
-bar and keeps its library, WebView2 profile and caches under `hitode-dev` beside
-the executable. Cleaning that target directory also removes this development
-profile. Test folder import, PE code page detection, library edits, VNDB,
-font selection and reports without Wine or FFmpeg. The Windows shell has no
-game execution, disc installation, save sets or sync. Use the browser preview
-for the simulated overlay and Android for a live game.
+CMake, LLVM and WebView2. Windows release builds use the regular per-user
+application data directory. The debug build keeps its library, WebView2 profile
+and caches under `hitode-dev` beside the executable. Cleaning that directory also
+removes this development profile. To migrate a preview library, exit both builds
+from the tray. Copy `library.json` and `covers` from the preview data folder to
+the empty release folder before adding games. Keep the original until verified.
+
+Windows runs registered x86 and x64 programs natively. The build excludes
+Wine, the guest runtime and FFmpeg. From the checkout root, run
+`pnpm --dir apps/adv-launcher build` followed by
+`cargo build --locked -p adv-launcher --bin adv-launcher --release --features tauri/custom-protocol`
+to embed the frontend in the executable. Omit `--release` for an isolated
+desktop smoke test. Use the browser preview for the simulated overlay.
+
+The NSIS installer offers current-user and all-users installations. In the
+default Program Files directory the all-users install registers Hitode Save
+Observer under LocalService. It runs the same image in service mode without a
+webview and opens an ETW session only while a local player requests observation.
+The launcher, game and Locale Emulator continue to run as the player. Per-user
+and portable installs can still collect file candidates without elevation.
+When ETW providers are unavailable, registry hints from paired saves and local
+approvals remain usable. The installer checks the service state and reports
+registration or startup failures. An unconfirmed stop blocks replacement
+or removal. The uninstaller checks service removal and clears the current
+user's login entry only if it still targets this installation and the
+operation is not an update.
+
+To check the live Windows event providers, run
+`cargo test -p adv-launcher --lib live_etw_observes -- --ignored` from a
+test account allowed to start ETW sessions. This writes a disposable file
+and registry value. Also test a normal launch through the installed observer
+and one without it. Check the coverage shown under tracked locations.
+Run the built-in check as a standard user before and after temporary consent.
+Cancel consent once and confirm the game still launches with directory
+observation. Verify that exiting from the tray ends the temporary helper.
+For a machine install, cancel removal at the running-app prompt and check
+the service registration. Repeat to completion and verify it is removed.
+A late attach or lost events must show incomplete coverage. Known backups
+must remain available even after stopping the service mid-session.
+
+For a Windows smoke test, use a disposable program that writes a slot under
+`savedata`. Add it, copy the launch command and run it. Check the play session
+and automatic backup. Close the library and verify its WebView2 processes exit.
+Run the program directly, let it finish and reopen the library from the tray.
+Check for one additional session, then test a second launch command with
+Hitode already running. Confirm that switching saves is blocked while playing.
+Use a test peer to check offline retries, location approval and conflict handling.
+
+For paired play, register a disposable x86 program in its own folder. Pair a
+second device and check that its catalog starts empty. On Windows open the
+game settings, choose the paired device and send the program. At the receiver
+open the PC library in sync settings. Check on-demand launch, pause a full
+download, restart and resume. Disconnect the PC and launch the retained copy.
+A new edition requires an explicit update. Revoke the grant during a read
+and verify that subsequent requests fail while existing local saves remain.
+Run the large file-count check with
+`cargo test -p adv-launcher --lib twenty_thousand_small_files -- --ignored`.
+
+To test a writable local SMB share on Windows, enter the share name alone.
+The test creates and removes a fresh subdirectory, runs an encrypted round
+trip, then races eight conditional updates against the same head.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Read-Host 'Local test share name' | cargo test --locked -p adv-launcher --lib windows_share_round_trip_and_concurrent_replacement -- --ignored --nocapture
+```
+
+For the Windows to Android regression, connect one authorized arm64 test device
+and use the Android build environment below. Build the Android test executable
+with `python tools/env.py android -- cargo ndk -t arm64-v8a --platform 29 test --locked -p adv-launcher --lib --no-run --message-format=json`.
+Use the launcher test artifact's `executable` path for `<test-binary>`.
+Start with an unused device directory and stop if creating it fails.
+
+```sh
+adb shell mkdir /data/local/tmp/hitode-lan
+adb push <test-binary> /data/local/tmp/hitode-lan/receiver-tests
+adb shell chmod 700 /data/local/tmp/hitode-lan/receiver-tests
+cargo test --locked -p adv-launcher --lib windows_to_android_over_usb -- --ignored --nocapture
+adb shell rm /data/local/tmp/hitode-lan/receiver-tests
+adb shell rmdir /data/local/tmp/hitode-lan
+```
+
+The test uses temporary libraries, a loopback listener and a temporary ADB
+reverse mapping. It pairs, interrupts and resumes a synthetic download, revokes
+access, checks the retained copy and exchanges a save in both directions.
+It also writes a separate encrypted save to the Windows repository and
+checks that a third device can retrieve it without changing the desktop save.
+Test Wi-Fi discovery and platform credential storage separately.
 
 To keep builds on the checkout drive, set these in PowerShell before installing
 dependencies. The paths apply to child processes of this shell.
@@ -308,6 +389,38 @@ python3 tools/macos/package_launcher.py android --install   # build and install 
 - `-- COMMAND` with one platform prepares the same environment and runs `COMMAND` in `apps/adv-launcher` instead of the standard build.
 
 For a macOS release, run `python3 tools/macos/build.py --ffmpeg-only`, then put its printed wrapper folder first on `PATH` and run `pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg`. The wrapper selects the static FFmpeg, remaps build paths and strips release debug records. Preserve a separate dSYM when needed, and run `strip -x` on the bundled executable before its final signature to remove local symbols. The bundle is signed ad hoc with Hardened Runtime and only the `allow-jit` entitlement. The version comes from `package.json`, and must match the Cargo workspace version.
+
+## NAS save repository
+
+Use the [Compose project](../tools/nas/compose.yaml) on a Linux NAS with
+Docker Compose, an amd64 or arm64 CPU and a persistent local filesystem
+supporting file locks and extended attributes. It runs VersityGW on a
+single volume. Run one writer service per volume.
+
+1. Prepare a PEM certificate chain and its private key outside the checkout.
+   Use a hostname covered by the certificate and trusted by each client.
+   Set `HITODE_NAS_CERT` and `HITODE_NAS_KEY` to their absolute file paths.
+2. Generate a separate secret outside the checkout with
+   `(umask 077 && openssl rand -hex 32 > player.secret)` in a new private
+   directory. Set `HITODE_NAS_SECRET` to the absolute path of this file.
+3. Set `HITODE_NAS_BIND` to the NAS's private IPv4 address for LAN access.
+   The default exposes the service only on the NAS loopback interface.
+   Run `docker compose -f tools/nas/compose.yaml up -d --build` from the
+   checkout. Use [the S3 settings](configuration.md#launcher-runtime-and-library-settings)
+   on the clients.
+
+The player account can list the bucket and read and write objects. It cannot
+delete objects or change bucket policy. Protect the account like a write key.
+Back up the entire `saves` volume while the service is stopped. Keep the
+secrets separately. `docker compose down -v` removes the volume.
+
+For a disposable gateway test, use a certificate covering `127.0.0.1` and
+listen on loopback port 7443. On Windows, pipe the test secret on the first
+line followed by the test CA in PEM to
+`cargo test --locked -p adv-launcher --lib nas_conditional_writes_and_encrypted_relay -- --ignored --nocapture`.
+The test scopes trust to that client, creates a random prefix, exercises
+conditional writes and exchanges encrypted saves. It leaves test objects in
+the disposable volume.
 
 ## Native GPU tests
 

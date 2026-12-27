@@ -84,7 +84,7 @@ function sharedCover(from: Route, to: Route): string | null {
 }
 
 /** View state belongs to one visit, never to a URL or a future visit. */
-type Visit = { libraryQuery?: string; reviewSource?: Source; focusSync?: boolean };
+type Visit = { libraryQuery?: string; reviewSource?: Source; focusSync?: boolean; shareGame?: string };
 
 type HistoryEntry = {
   route: Route;

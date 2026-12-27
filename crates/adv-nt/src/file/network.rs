@@ -86,6 +86,15 @@ pub struct Entry {
     pub version: Version,
 }
 
+/// A missing range in a download. The owner of the server connection can
+/// request several such ranges in one round trip.
+pub struct DownloadRange<'a> {
+    pub path: &'a str,
+    pub version: &'a Version,
+    pub offset: u64,
+    pub length: u32,
+}
+
 /// Where a store's bytes come from. Calls block and come from worker threads.
 pub trait Source: Send + Sync {
     /// Fills `bytes` from `offset` of `path`. [`io::ErrorKind::InvalidData`]
@@ -923,6 +932,17 @@ impl Shared {
                 io::ErrorKind::InvalidData => Trouble::Changed(file.remote.clone()),
                 _ => Trouble::Offline(error.to_string()),
             })?;
+        self.write_run(file, run, &bytes)
+    }
+
+    /// Both single requests and batches publish blocks through the same gate.
+    fn write_run(
+        &self,
+        file: &RemoteFile,
+        run: &std::ops::Range<u64>,
+        bytes: &[u8],
+    ) -> Result<(), Trouble> {
+        let offset = run.start * BLOCK;
         let _storing = self.storing.read().unwrap();
         let _gate = file.gate.read().unwrap();
         if file.released.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire) {
@@ -930,7 +950,7 @@ impl Shared {
         }
         self.open(file)
             .and_then(|host| {
-                host.write_all_at(&bytes, offset)?;
+                host.write_all_at(bytes, offset)?;
                 file.stamp(&host)
             })
             .map_err(|error| Trouble::Storage(error.to_string()))?;
@@ -2054,6 +2074,88 @@ impl Store {
         self.fetch_all(self.select(|_| true), progress)
     }
 
+    /// As in [`Store::download`], but for a server that can concatenate
+    /// versioned ranges in request order. Only absent blocks are requested.
+    /// The caller owns the store for the duration, before a guest starts.
+    pub fn download_batches(
+        &self,
+        max_ranges: usize,
+        mut read: impl FnMut(&[DownloadRange<'_>]) -> io::Result<Vec<u8>>,
+        mut progress: impl FnMut(u64) -> bool,
+    ) -> io::Result<()> {
+        if max_ranges == 0 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.shared.keep.store(true, Ordering::Release);
+        let files = self.select(|_| true);
+        self.begin_transfer()?;
+        let mut done = files.iter().map(|file| file.cached()).sum::<u64>();
+        let (mut index, mut block) = (0, 0);
+        let mut unsaved = 0;
+        while index < files.len() {
+            if self.shared.closed.load(Ordering::Acquire) || !progress(done) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let mut ranges = Vec::new();
+            let mut runs = Vec::new();
+            let mut size = 0;
+            while index < files.len() && ranges.len() < max_ranges {
+                let file = &files[index];
+                if block == file.blocks() {
+                    index += 1;
+                    block = 0;
+                    continue;
+                }
+                if file.has(block) {
+                    block += 1;
+                    continue;
+                }
+                let first = block;
+                let start = size;
+                while block < file.blocks()
+                    && !file.has(block)
+                    && size + file.block_len(block) <= RUN * BLOCK
+                {
+                    size += file.block_len(block);
+                    block += 1;
+                }
+                if first == block {
+                    break;
+                }
+                ranges.push(DownloadRange {
+                    path: &file.remote,
+                    version: &file.version,
+                    offset: first * BLOCK,
+                    length: (size - start) as u32,
+                });
+                runs.push((file, first..block, start as usize..size as usize));
+            }
+            if ranges.is_empty() {
+                break;
+            }
+            let bytes = read(&ranges)?;
+            if bytes.len() != size as usize {
+                return Err(invalid("incomplete download batch"));
+            }
+            for (file, run, part) in runs {
+                self.shared
+                    .write_run(file, &run, &bytes[part])
+                    .map_err(io::Error::other)?;
+            }
+            done += size;
+            // Checkpoint by batch. Charging a manifest rewrite every sixteen
+            // individual voice files would make a directory quadratic.
+            unsaved += size.max(SAVE_STEP);
+            if unsaved >= SAVE_EVERY {
+                self.shared.save()?;
+                unsaved = 0;
+            }
+        }
+        self.shared.save()?;
+        progress(done);
+        Ok(())
+    }
+
     /// Whether the player wants the whole game here.
     pub fn kept(&self) -> bool {
         self.shared.keep.load(Ordering::Acquire)
@@ -2069,16 +2171,18 @@ impl Store {
             .collect()
     }
 
+    fn begin_transfer(&self) -> io::Result<()> {
+        let _saving = lock(&self.shared.saving);
+        self.shared.recount();
+        self.shared.write_manifest()
+    }
+
     fn fetch_all(
         &self,
         files: Vec<Arc<RemoteFile>>,
         mut progress: impl FnMut(u64) -> bool,
     ) -> io::Result<()> {
-        {
-            let _saving = lock(&self.shared.saving);
-            self.shared.recount();
-            self.shared.write_manifest()?;
-        }
+        self.begin_transfer()?;
         let mut done = 0;
         for file in files {
             let mut offset = 0;

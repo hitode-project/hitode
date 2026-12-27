@@ -1,7 +1,7 @@
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
-import { inTauri, libraryOnly, onHostEvent } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
 import { exitProblem, exitStatus, problemRoute, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
 import { failureLabel } from "./report-form.svelte";
@@ -10,6 +10,8 @@ import { playback } from "./playback";
 import {
   pauseGame,
   startGame,
+  startNativeGame,
+  type NativeFinished,
   stopGame,
   type GameFinished,
   type RunSummary,
@@ -37,6 +39,7 @@ import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./
 import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
+  saveSetupProblem,
   firstCompatMismatch,
   firstSyncConflict,
   getGameSyncInfo,
@@ -137,7 +140,18 @@ class Runs {
   script = $state<ScriptRun | null>(null);
 
   constructor() {
-    onHostEvent<GameFinished>("game_finished", (event) => this.#finished(event));
+    onHostEvent<GameFinished | NativeFinished>("game_finished", (event) => this.#finished(event));
+    if (inTauri && device.platform === "windows") {
+      let changed = false;
+      onHostEvent<string>("game_started", (id) => {
+        changed = true;
+        this.running = id;
+      });
+      onHostEvent("game_finished", () => { changed = true; });
+      void call<string | null>("running_game", {}, null).then((id) => {
+        if (!changed) this.running = id;
+      });
+    }
     onHostEvent<[string, string]>("script_output", ([id, text]) => {
       if (this.script?.gameId === id) this.script.output = text;
     });
@@ -163,7 +177,10 @@ class Runs {
 
   /** Starts `gameId` through the host. */
   start(gameId: string, exe?: string): Promise<void> {
-    const started = startGame(gameId, exe).then(() => {
+    const request = device.nativeLaunch
+      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
+      : startGame(gameId, exe);
+    const started = request.then(() => {
       if (this.#starting[gameId] !== started) return;
       this.running = gameId;
       pauser.reset();
@@ -214,7 +231,7 @@ class Runs {
     return library.get(gameId)?.lastSummary ?? null;
   }
 
-  #finished(event: GameFinished): void {
+  #finished(event: GameFinished | NativeFinished): void {
     const id = event.gameId;
     delete this.#starting[id];
     if ("missingFonts" in event) saveMissingFonts(id, event.missingFonts ?? []);
@@ -226,6 +243,10 @@ class Runs {
     if (this.running === id) this.running = null;
     pauser.reset();
     this.summaries[id] = event.summary;
+    if (event.summary === null) {
+      if (showing) nav.home();
+      return;
+    }
     const script = this.script?.gameId === id && !this.script.result ? this.script : null;
     if (script) {
       script.result = "error" in event
@@ -387,7 +408,7 @@ export class LaunchFlow {
       else this.#blocked(t("找不到文件夹"), "missing");
       return;
     }
-    if (libraryOnly) {
+    if (!device.canLaunch) {
       this.#unsupported();
       return;
     }
@@ -402,7 +423,7 @@ export class LaunchFlow {
       this.#unsupported();
       return;
     }
-    try {
+    if (device.saveSets) try {
       const check = await checkLaunchSaves(id);
       if (!this.#alive || this.view !== "prepare") return;
       if (check.kind === "pendingTxBlocked") {
@@ -412,7 +433,7 @@ export class LaunchFlow {
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
-    if (!this.#skipSync()) {
+    if (device.saveSync && !this.#skipSync()) {
       let info = null;
       try {
         info = await getGameSyncInfo(id);
@@ -420,25 +441,26 @@ export class LaunchFlow {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
+      // A repository pass also sees the paired inbox. Let it present all
+      // known branches together, keeping LAN available if the stores fail.
+      let pendingLan: SyncConflict | null = null;
+      let incompleteLan = false;
       if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
         try {
           const summary = await syncGameLan(id, true);
           if (!this.#alive || this.view !== "prepare") return;
-          const conflict = firstSyncConflict(summary.report);
-          if (conflict) {
-            this.#syncSource = "lan";
-            this.syncConflict = conflict;
-            this.view = "conflict";
-            return;
-          }
-          const compat = firstCompatMismatch(summary.report);
+          if (summary.report.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
+          pendingLan = firstSyncConflict(summary.report);
+          incompleteLan = summary.incompleteConflict === true;
+          const compat = !pendingLan && firstCompatMismatch(summary.report);
           if (compat) {
             this.#syncSource = "lan";
             this.syncCompat = compat;
             this.view = "conflict";
             return;
           }
-        } catch {
+        } catch (error) {
+          if (!this.#alive || this.view !== "prepare" || this.#needsSaveSetup(error)) return;
           // Offline or unreachable LAN peers degrade cleanly and MUST NOT skip cloud sync.
         }
       }
@@ -446,6 +468,7 @@ export class LaunchFlow {
         try {
           const cloudReport = await syncGameCloud(id, true);
           if (!this.#alive || this.view !== "prepare") return;
+          if (cloudReport.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
           const conflict = firstSyncConflict(cloudReport);
           if (conflict) {
             this.#syncSource = "cloud";
@@ -461,20 +484,29 @@ export class LaunchFlow {
             return;
           }
           if (isCloudReportConfirmed(cloudReport)) {
-            cloudSync.markSynced(id);
+            // A peer may have published a merge since the LAN pass.
+            if (!incompleteLan && pendingLan?.workKey === cloudReport.workKey) pendingLan = null;
+            if (!pendingLan) cloudSync.markSynced(id);
           } else {
             void cloudSync.refreshPending();
           }
         } catch (err) {
           if (!this.#alive || this.view !== "prepare") return;
           const msg = String(err);
+          if (this.#needsSaveSetup(msg)) return;
           cloudSync.markError(msg);
-          if (isPersistentCloudSyncError(msg)) {
-            this.#blocked(t("云端存档同步失败"), "sync-error");
+          if (!pendingLan && isPersistentCloudSyncError(msg)) {
+            this.#blocked(t("存档仓库同步失败"), "sync-error");
             return;
           }
           // Transient offline/timeout cloud error degrades cleanly to local launch.
         }
+      }
+      if (pendingLan) {
+        this.#syncSource = "lan";
+        this.syncConflict = pendingLan;
+        this.view = "conflict";
+        return;
       }
     }
     if (!this.#alive || this.view !== "prepare") return;
@@ -483,7 +515,10 @@ export class LaunchFlow {
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
-        if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) nav.replace({ name: "game", gameId: id });
+        if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) {
+          if (device.nativeLaunch) nav.home();
+          else nav.replace({ name: "game", gameId: id });
+        }
       },
       (error: unknown) => {
         this.#submitted = false;
@@ -496,6 +531,7 @@ export class LaunchFlow {
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#unsupported();
+        else if (this.#needsSaveSetup(message)) return;
         else if (message === "save_tx_pending") {
           this.#blocked(t("上次存档切换未完成"), "save-tx");
         } else if (message === SAVES_CONFLICT) {
@@ -507,7 +543,8 @@ export class LaunchFlow {
             const missing = message === "launch_missing_file";
             this.#blocked(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
           }
-        } else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
+        } else if (device.nativeLaunch) this.#blocked(message, "native");
+        else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
       },
     );
   }
@@ -535,6 +572,14 @@ export class LaunchFlow {
       local: { revId: "", updatedAt: sides.here, contentDigest: "" },
       remoteBranches: [{ revId: sides.id, deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
     };
+  }
+
+  #needsSaveSetup(error: unknown): boolean {
+    if (!device.windowsNative) return false;
+    const reason = saveSetupProblem(error);
+    if (!reason) return false;
+    this.#blocked(reason, "save-conflict");
+    return true;
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {
@@ -576,8 +621,8 @@ export class LaunchFlow {
         const shown = this.syncConflict.remoteBranches[0]?.revId ?? "";
         await network.resolveSaves(this.#gameId(), shown, resolution.choice === "keepLocal");
       } else if (this.#syncSource === "cloud") {
-        await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
-        cloudSync.markSynced(this.#gameId());
+        const result = await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
+        await cloudSync.afterChoice(this.#gameId(), result);
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
       }
@@ -610,8 +655,8 @@ export class LaunchFlow {
     this.syncError = "";
     try {
       if (this.#syncSource === "cloud") {
-        await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
-        cloudSync.markSynced(this.#gameId());
+        const result = await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
+        await cloudSync.afterChoice(this.#gameId(), result);
       } else {
         await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
       }
