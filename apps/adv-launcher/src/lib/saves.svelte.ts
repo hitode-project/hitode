@@ -55,6 +55,7 @@ export interface IgnoredRule {
 }
 
 export interface SaveProfileView {
+  discovery?: "limited" | "incomplete" | "process";
   gameId: string;
   locations: ResolvedLocationView[];
   registryKeys: TrackedRegistryKey[];

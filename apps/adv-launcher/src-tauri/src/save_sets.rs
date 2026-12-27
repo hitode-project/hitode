@@ -8061,6 +8061,7 @@ mod tests {
             can_reveal: true,
         };
         let profile = SaveProfileView {
+            discovery: Some("limited"),
             game_id: "g".into(),
             locations: Vec::new(),
             registry_keys: Vec::new(),

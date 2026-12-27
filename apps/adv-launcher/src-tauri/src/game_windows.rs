@@ -9,6 +9,7 @@ pub(crate) use tray::open_window;
 use crate::game_storage::{self, Activity, Lease};
 use crate::library::{self, LastRun, Library};
 use crate::save_sets;
+use crate::saves::windows::journal::{Evidence, WriteJournal};
 use process::Process;
 pub(crate) use process::{exe_running, game_running};
 use serde::Serialize;
@@ -95,6 +96,7 @@ pub(crate) async fn start_game(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
     let (_, revert) = save_sets::prepare_for_launch(&app, &id, exe.clone()).await?;
+    let journal = WriteJournal::begin(&game_folder);
     let process = game_storage::worker(move || {
         let args = launch_arguments.as_deref().unwrap_or_default();
         if let Some(le) = locale_emulator {
@@ -109,7 +111,15 @@ pub(crate) async fn start_game(
     })
     .await;
     match process {
-        Ok(process) => watch(app, id, game_folder, process, lease, revert, Instant::now()),
+        Ok(process) => watch(
+            app,
+            id,
+            game_folder,
+            process,
+            lease,
+            revert,
+            (Instant::now(), journal),
+        ),
         Err(error) => {
             if let Some(set_id) = revert {
                 tauri::async_runtime::spawn_blocking(move || {
@@ -132,14 +142,14 @@ fn watch(
     process: Process,
     lease: Lease,
     revert: Option<String>,
-    started: Instant,
+    (started, journal): (Instant, WriteJournal),
 ) {
     *app.state::<Sessions>().0.lock().unwrap() = Some(id.clone());
     tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
         let result = process.wait(&folder);
-        finish(&app, &id, started, result, lease, revert);
+        finish(&app, &id, started, result, lease, revert, journal.finish());
     });
 }
 
@@ -150,6 +160,7 @@ fn finish(
     result: io::Result<u32>,
     lease: Lease,
     revert: Option<String>,
+    evidence: Evidence,
 ) {
     let seconds = started.elapsed().as_secs().min(u64::from(u32::MAX)) as u32;
     let run = LastRun {
@@ -173,7 +184,7 @@ fn finish(
     let pending = if let Some(set_id) = revert {
         save_sets::revert_temporary_set_after_run(app, id, &set_id);
         None
-    } else if let Err(error) = crate::saves::observe_windows(app, id, began)
+    } else if let Err(error) = crate::saves::observe_windows(app, id, began, evidence)
         .and_then(|()| save_sets::backup_after_run(app, id))
     {
         let _ = app.emit("backup_failed", error);

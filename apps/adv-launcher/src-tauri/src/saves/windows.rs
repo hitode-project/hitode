@@ -2,6 +2,7 @@
 //! A synchronized profile describes a layout. Only local observations or
 //! player choices grant access to a location (HOST-SAVE-13).
 
+pub(crate) mod journal;
 mod registry;
 
 use super::{
@@ -189,6 +190,8 @@ pub(crate) struct Permissions {
     registry: Vec<String>,
     hints: Vec<GroupHint>,
     registry_hints: Vec<String>,
+    #[serde(default)]
+    pub(super) discovery: Option<journal::Coverage>,
 }
 
 impl Permissions {

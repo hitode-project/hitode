@@ -230,6 +230,7 @@
     ],
     "SaveProfileView": [
       "candidates",
+      "discovery",
       "gameId",
       "ignored",
       "locations",

@@ -94,11 +94,11 @@ fn observe(app: &AppHandle, since: Instant) {
     watch(
         app.clone(),
         program.id,
-        program.folder,
+        program.folder.clone(),
         process,
         lease,
         revert,
-        started,
+        (started, super::WriteJournal::begin(&program.folder)),
     );
 }
 

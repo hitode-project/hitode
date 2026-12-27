@@ -1892,6 +1892,8 @@ fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) ->
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SaveProfileView {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) discovery: Option<&'static str>,
     pub game_id: String,
     pub locations: Vec<ResolvedLocationView>,
     pub registry_keys: Vec<TrackedRegistryKey>,
@@ -1904,7 +1906,12 @@ pub struct SaveProfileView {
 /// save directory written during this session can be adopted automatically.
 /// Existing rules, other candidates and shared user folders need a choice.
 #[cfg(windows)]
-pub(crate) fn observe_windows(app: &AppHandle, game_id: &str, started_at: u64) -> Reply<()> {
+pub(crate) fn observe_windows(
+    app: &AppHandle,
+    game_id: &str,
+    started_at: u64,
+    evidence: windows::journal::Evidence,
+) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let game = crate::save_sets::lookup_game(app, game_id)?;
     let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
@@ -1919,11 +1926,12 @@ pub(crate) fn observe_windows(app: &AppHandle, game_id: &str, started_at: u64) -
     let shared = games
         .iter()
         .any(|g| g.id != game_id && g.folder == game.folder);
-    let obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
+    let mut obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
+    evidence.merge(&roots, &profile, &mut local, &mut obs);
+    local.write(&data_dir, game_id)?;
     if obs.entries.is_empty() && obs.candidates.is_empty() {
         return Ok(());
     }
-    local.write(&data_dir, game_id)?;
     crate::save_sets::update_set_profile(
         &data_dir,
         game_id,
@@ -2049,7 +2057,12 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
             }
         }
         #[cfg(windows)]
-        windows::Permissions::read(&data_dir, &game_id)?.show_hints(&mut profile);
+        let discovery = {
+            let permissions = windows::Permissions::read(&data_dir, &game_id)?;
+            let status = permissions.discovery;
+            permissions.show_hints(&mut profile);
+            status
+        };
         let imports_root = data_dir.join("imports");
         let locations: Vec<ResolvedLocationView> = profile
             .locations
@@ -2094,6 +2107,10 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
         }
 
         Ok(SaveProfileView {
+            #[cfg(windows)]
+            discovery: discovery.map(|state| state.label()),
+            #[cfg(not(windows))]
+            discovery: None,
             game_id,
             locations,
             registry_keys: profile.registry_keys,

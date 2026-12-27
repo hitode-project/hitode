@@ -1,0 +1,270 @@
+//! A game session owns its watches. Directory events have no writer identity,
+//! so even a convincing save name outside the game stays a local suggestion.
+mod directories;
+use super::*;
+use crate::saves::{Observation, ObservationCandidate, is_known_save_dir_name};
+use std::collections::BTreeSet;
+use std::sync::mpsc::{self, Sender};
+use std::thread::{self, JoinHandle};
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Coverage {
+    #[default]
+    Limited,
+    Incomplete,
+}
+
+impl Coverage {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Limited => "limited",
+            Self::Incomplete => "incomplete",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Evidence {
+    files: BTreeSet<(Anchor, String)>,
+    coverage: Coverage,
+}
+
+const LIMIT: usize = 512;
+
+fn interesting(name: &str, attributed: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.split('/').any(|part| {
+        matches!(
+            part,
+            "windows"
+                | "microsoft"
+                | "temp"
+                | "tmp"
+                | "cache"
+                | "code cache"
+                | "cache_storage"
+                | "logs"
+                | "crashes"
+                | "crashdumps"
+                | "gpucache"
+                | "webview2"
+                | "ebwebview"
+                | "packages"
+                | "history"
+                | "cookies"
+                | "mozilla"
+                | "google"
+                | "node_modules"
+                | "credentials"
+                | "passwords"
+        )
+    }) {
+        return false;
+    }
+    let Some((parent, file)) = lower
+        .rsplit_once('/')
+        .or_else(|| attributed.then_some(("", lower.as_str())))
+    else {
+        return false;
+    };
+    let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
+    if matches!(
+        ext,
+        "log"
+            | "tmp"
+            | "dmp"
+            | "etl"
+            | "lock"
+            | "part"
+            | "db"
+            | "sqlite"
+            | "js"
+            | "html"
+            | "txt"
+            | "xml"
+            | "reg"
+            | "lnk"
+            | "url"
+    ) || file.starts_with('.')
+    {
+        return false;
+    }
+    matches!(
+        ext,
+        "sav" | "save" | "rpgsave" | "rmmzsave" | "rvdata2" | "lsd" | "ksd" | "asd"
+    ) || ((matches!(ext, "dat" | "bin" | "json" | "ini" | "cfg" | "")
+        || ext.chars().all(|c| c.is_ascii_digit()))
+        && (attributed
+            || is_known_save_dir_name(parent)
+            || stem.starts_with("save")
+            || stem.starts_with("slot")
+            || matches!(stem, "global" | "systemsave" | "persistent" | "gamedata")))
+}
+
+impl Evidence {
+    fn add(&mut self, anchor: Anchor, path: String, attributed: bool) {
+        if !interesting(&path, attributed)
+            || is_unsafe_import_target(anchor, &path)
+            || sanitize_rel_path(&path).as_deref() != Ok(path.as_str())
+        {
+            return;
+        }
+        if self.files.len() >= LIMIT {
+            self.coverage = Coverage::Incomplete;
+            return;
+        }
+        self.files.insert((anchor, path));
+    }
+
+    pub(crate) fn merge(
+        self,
+        roots: &save_sets::HostRoots<'_>,
+        profile: &SaveProfile,
+        local: &mut Permissions,
+        obs: &mut Observation,
+    ) {
+        local.discovery = Some(self.coverage);
+        let mut pending = BTreeSet::new();
+        for (anchor, path) in self.files {
+            if is_ignored(profile, anchor, &path) || local.allows(anchor, &path, LocationKind::File)
+            {
+                continue;
+            }
+            let Some(host) = resolve(anchor, &path, roots.game_folder) else {
+                continue;
+            };
+            if !fs::symlink_metadata(host).is_ok_and(|m| {
+                m.is_file() && !reparse(&m) && m.len() <= save_sets::MAX_BLOB_BYTES as u64
+            }) {
+                continue;
+            }
+            // Only offer a directory for a distinct save subfolder. Never
+            // expand to an entire vendor or Documents root.
+            let (path, kind) = match path.rsplit_once('/') {
+                Some((parent, _))
+                    if is_known_save_dir_name(parent)
+                        && parent.matches('/').count()
+                            >= if anchor == Anchor::UserProfile { 3 } else { 1 }
+                        && !profile
+                            .ignored
+                            .iter()
+                            .any(|r| r.anchor == anchor && ci_is_under(&r.path, parent)) =>
+                {
+                    (parent.to_string(), LocationKind::Directory)
+                }
+                _ => (path, LocationKind::File),
+            };
+            if pending.len() >= 64 {
+                local.discovery = Some(Coverage::Incomplete);
+                break;
+            }
+            if !pending.insert((anchor, path.to_lowercase()))
+                || obs
+                    .candidates
+                    .iter()
+                    .any(|c| c.anchor == anchor && ci_is_under(&path, &c.path))
+                || save_sets::validate_save_location(anchor, &path, kind, roots).is_err()
+            {
+                continue;
+            }
+            obs.candidates.push(ObservationCandidate {
+                anchor,
+                path,
+                kind,
+                reason: CandidateReason::StaticProbe,
+            });
+        }
+    }
+}
+
+pub(crate) struct WriteJournal {
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<Evidence>>,
+}
+
+impl WriteJournal {
+    pub(crate) fn begin(folder: &Path) -> Self {
+        let mut roots = vec![(Anchor::GameDir, String::new(), folder.to_path_buf())];
+        roots.extend(FOLDERS.iter().filter_map(|(a, p, id)| {
+            let root = known_folder(id)?;
+            (root.is_dir() && root.parent().is_some()).then_some((*a, p.to_string(), root))
+        }));
+        Self::start(roots)
+    }
+
+    fn start(roots: Vec<(Anchor, String, PathBuf)>) -> Self {
+        let (ready, started) = mpsc::sync_channel(1);
+        let (stop, stopped) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("save-journal".into())
+            .spawn(move || directories::observe(roots, ready, stopped))
+            .ok();
+        let _ = started.recv_timeout(std::time::Duration::from_secs(2));
+        Self {
+            stop: Some(stop),
+            thread,
+        }
+    }
+
+    pub(crate) fn finish(mut self) -> Evidence {
+        self.stop.take();
+        self.thread
+            .take()
+            .and_then(|t| t.join().ok())
+            .unwrap_or_else(|| Evidence {
+                coverage: Coverage::Incomplete,
+                ..Default::default()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // spec: HOST-SAVE-15
+    #[test]
+    fn normal_user_watches_observe_renames_without_granting_permissions() {
+        let root = std::env::temp_dir().join(save_sets::new_random_id("journal"));
+        let slot = root.join("studio").join("title").join("slot1.sav");
+        fs::create_dir_all(slot.parent().unwrap()).unwrap();
+        let journal = WriteJournal::start(vec![(
+            Anchor::UserProfile,
+            "AppData/Roaming".into(),
+            root.clone(),
+        )]);
+        fs::write(root.join("temp.tmp"), b"save").unwrap();
+        fs::rename(root.join("temp.tmp"), &slot).unwrap();
+        fs::write(root.join("unrelated.log"), b"noise").unwrap();
+        let evidence = journal.finish();
+        fs::remove_dir_all(root).unwrap();
+        assert_eq!(evidence.coverage, Coverage::Limited);
+        assert_eq!(
+            evidence.files,
+            BTreeSet::from([(
+                Anchor::UserProfile,
+                "AppData/Roaming/studio/title/slot1.sav".into()
+            )])
+        );
+    }
+    // spec: HOST-SAVE-15
+    #[test]
+    fn overflow_and_bystanders_never_grant_access() {
+        let mut log = Evidence::default();
+        for path in [
+            "x/cache/save.sav",
+            "x/../slot.dat",
+            "x/file.dat",
+            "x/credentials/slot.bin",
+            "x/savedata/run.exe",
+        ] {
+            log.add(Anchor::UserProfile, path.into(), false);
+        }
+        assert!(log.files.is_empty());
+        for n in 0..=LIMIT {
+            log.add(Anchor::UserProfile, format!("Studio/save{n}.dat"), false)
+        }
+        assert_eq!(log.coverage, Coverage::Incomplete);
+        assert_eq!(log.files.len(), LIMIT);
+    }
+}

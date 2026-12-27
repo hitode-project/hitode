@@ -177,6 +177,7 @@ export const saveContract = {
     ResolvedPickedLocation: fields<ResolvedPickedLocation>()(["anchor", "kind", "path"]),
     SaveProfileView: fields<SaveProfileView>()([
       "candidates",
+      "discovery",
       "gameId",
       "ignored",
       "locations",

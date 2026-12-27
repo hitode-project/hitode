@@ -711,6 +711,12 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-SAVE-15 Native write journal
+
+**Rule**: Windows MUST confine automatic observation to the game session and retain only bounded save candidates. Directory notifications alone MUST NOT authorize new destinations or registry keys. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ### HOST-SAVE-14 Native save revisions
 
 **Rule**: Windows MUST preserve progress before switching save sets, block replacement while the game runs, and back up tracked progress after exit. A changed executable MUST require a compatible binding before the launcher publishes its saves.

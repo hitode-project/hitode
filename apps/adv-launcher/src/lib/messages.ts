@@ -1,5 +1,7 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "本次存档探测不完整，请检查追踪位置。": ["Save discovery was incomplete. Check tracked locations.", "セーブの検出が不完全です。追跡中の場所を確認してください。"],
+  "仅观察了文件变化，新增位置需确认。": ["Only file changes were observed. Confirm new locations.", "ファイルの変更のみを検出しました。新しい場所を確認してください。"],
   "添加注册表项": ["Add registry key", "レジストリキーを追加"],
   "程序版本已更改。请新建并切换存档集，或确认兼容后绑定当前启动项。": ["The executable changed. Create and switch to a new save set or confirm compatibility and bind the current executable.", "プログラムが変更されました。新規セーブセットを作成して切り替えるか、互換性を確認して現在の起動項目を関連付けてください。"],
   "局域网配对二维码": ["LAN pairing QR code", "LAN ペアリング用 QR コード"],

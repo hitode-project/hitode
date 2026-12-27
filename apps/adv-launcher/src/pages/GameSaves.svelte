@@ -949,6 +949,11 @@
                 </span>
               </button>
 
+              {#if profile.discovery === "incomplete"}
+                <p class="meta" role="status">{t("本次存档探测不完整，请检查追踪位置。")}</p>
+              {:else if profile.discovery === "limited"}
+                <p class="meta">{t("仅观察了文件变化，新增位置需确认。")}</p>
+              {/if}
               {#if device.windowsNative && (profile.candidates.length || profile.registryKeys.some(key => !key.enabled))}
                 <p class="meta">{saveSetupProblem("save_location_confirmation_required")}</p>
               {/if}
