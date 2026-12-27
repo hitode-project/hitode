@@ -7,8 +7,12 @@
   import { revealC } from "../lib/reveal";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
+  import { preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import PhoneSettingsHeader from "./PhoneSettingsHeader.svelte";
+  import SettingsDisclosure from "./SettingsDisclosure.svelte";
+  import { pictureSummary } from "../lib/upscaling.svelte";
+  import DisplaySelect from "./DisplaySelect.svelte";
   import UpscalingSelect from "./UpscalingSelect.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import {
@@ -23,7 +27,7 @@
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
   import Cover from "./Cover.svelte";
   import GamePlaces from "./GamePlaces.svelte";
-  import { appearance } from "../lib/prefs.svelte";
+  import { appearance, displayEffects } from "../lib/prefs.svelte";
   import { nav } from "../lib/nav.svelte";
   import { GameForm } from "../lib/settings-form.svelte";
   import type { Codepage } from "../lib/host";
@@ -202,12 +206,23 @@
           </div>
         {/if}
       {/if}
-      <div class="row" class:ov={form.overridden("filter")}>
-        {@render head("filter", t("超分辨率"))}
-        <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
-          inherit={form.global.filter}
-          onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
-      </div>
+      <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(form.value("filter"), setup.overrides)}>
+        <div class="row" class:ov={form.overridden("filter")}>
+          {@render head("filter", t("超分辨率"))}
+          <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
+            inherit={form.global.filter}
+            onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
+        </div>
+        {#if device.gameView || preview}
+          {#each displayEffects as { key, label, options } (key)}
+            <div class="row" class:ov={form.overridden(key)}>
+              {@render head(key, t(label))}
+              <DisplaySelect label={t(label)} {options} value={setup.overrides[key] ?? "inherit"}
+                inherit={form.global[key]} onpick={(v) => v === "inherit" ? form.reset(key) : form.pick(key, v)} />
+            </div>
+          {/each}
+        {/if}
+      </SettingsDisclosure>
     </section>
 
     {#if device.gameView || device.simulated}
@@ -366,6 +381,26 @@
     font-size: 15px;
   }
   .row > .quiet:last-child:not(:first-child) { margin-left: auto; }
+  :global(.settings-disclosure) .row {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  :global(.settings-disclosure) .t {
+    flex-shrink: 0;
+    max-width: 38%;
+  }
+  :global(.settings-disclosure) .row.ov {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+  }
+  :global(.settings-disclosure) .row.ov .t {
+    grid-column: 1 / -1;
+    max-width: none;
+  }
+  :global(.settings-disclosure) .row.ov .rst {
+    grid-area: 2 / 2;
+  }
   .row.sm {
     min-height: 52px;
   }

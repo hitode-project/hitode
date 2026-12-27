@@ -51,6 +51,11 @@ pub const VIDEO: [Binding; 5] = [
     },
 ];
 
+pub const OUTPUT_SAMPLER: Binding = Binding {
+    slot: 0,
+    kind: BindingKind::Sampler { comparison: false },
+    stages: Stages::FRAGMENT,
+};
 pub const OUTPUT: [Binding; 3] = [
     Binding {
         slot: 0,

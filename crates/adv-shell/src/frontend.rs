@@ -305,9 +305,9 @@ impl Ui {
             .map(crate::display::Ui::report_settings)
     }
     #[cfg(host_view)]
-    pub(crate) fn set_scaling(&mut self, value: crate::Scaling) {
+    pub(crate) fn set_view_settings(&mut self, value: crate::ViewSettings) {
         if let Some(native) = &mut self.native {
-            native.set_scaling(value);
+            native.set_view_settings(value);
         }
         self.repaint = true;
         self.wake.signal();

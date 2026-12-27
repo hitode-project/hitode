@@ -40,7 +40,7 @@ pub use logging::init_system_log;
 mod display;
 
 #[cfg(any(host_view, feature = "gpu"))]
-pub use display::Upscaler;
+pub use display::{DisplayProfile, Upscaler, ViewSettings};
 
 #[cfg(not(any(host_view, feature = "gpu")))]
 mod scaling;

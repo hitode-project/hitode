@@ -11,6 +11,21 @@ export type Language = "auto" | "zh" | "ja" | "en";
 /** How the game frame fills the window; per-game settings may also stretch. */
 export type Scale = "fit" | "int";
 export type Filter = "off" | "anime4k" | "cunny" | "artcnn" | "k7";
+export const displayEffects = [
+  { key: "dedither", label: "去抖动", options: [
+    { value: "off", label: "关" },
+    { value: "auto", label: "自适应" },
+  ] },
+  { key: "displayProfile", label: "显示风格", options: [
+    { value: "Original", label: "原色" },
+    { value: "Trinitron", label: "特丽珑 CRT" },
+    { value: "Ccfl", label: "复古 CCFL LCD" },
+    { value: "WarmPaper", label: "深夜暖纸" },
+  ] },
+] as const;
+export type DisplayEffects = {
+  [E in typeof displayEffects[number] as E["key"]]: E["options"][number]["value"];
+};
 export type CoverFilter = Filter | "fdat-denoise" | "fdat-detail";
 export type CoverThreshold = "720p" | "1080p" | "1440p" | "all";
 /** Whether the fast-forward key works while held or toggles. */
@@ -51,7 +66,7 @@ export const defaultSubtitleStyle: SubtitleStyle = {
   source: { "1": "#9cf1cc" },
 };
 
-export interface Prefs {
+export interface Prefs extends DisplayEffects {
   skin: SkinId;
   backdrop: Backdrop;
   immersiveBackground: ImmersiveBackground;
@@ -137,6 +152,8 @@ const defaults: Prefs = {
   language: "auto",
   scale: "fit",
   filter: "off",
+  dedither: "off",
+  displayProfile: "Original",
   fastForward: "hold",
   pauseInBackground: true,
   showFps: false,

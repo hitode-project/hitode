@@ -536,6 +536,8 @@ mod tests {
             rotation,
             upscaler: Upscaler::Off,
             background: [0.; 3],
+            dedither: false,
+            profile: Default::default(),
             damage_overlay: true,
         };
         let frame = FrameInfo {
@@ -813,7 +815,7 @@ mod tests {
                         in_use: false,
                     }],
                 }],
-                history: Default::default(),
+                ..Default::default()
             },
         );
         #[cfg(target_os = "macos")]

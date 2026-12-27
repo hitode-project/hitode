@@ -98,7 +98,7 @@ struct AndroidDisplayInit {
     latest_window: Arc<std::sync::Mutex<Option<OwnedNativeWindow>>>,
     ready: std::sync::mpsc::Receiver<(crate::display::Ui, Option<usize>)>,
     upscaler: Option<crate::Upscaler>,
-    scaling: Option<crate::Scaling>,
+    view_settings: Option<crate::ViewSettings>,
     trim: bool,
 }
 
@@ -286,7 +286,7 @@ impl Session {
                         latest_window: latest_window.clone(),
                         ready: display_rx,
                         upscaler: None,
-                        scaling: None,
+                        view_settings: None,
                         trim: false,
                     }),
                     Some((latest_window, view_size, display_tx, display_wake)),
@@ -589,14 +589,14 @@ impl Session {
         }
     }
     /// Set the presentation and input coordinate scaling together.
-    pub fn set_scaling(&self, value: crate::Scaling) {
-        self.driver.view.hub().scaling.set(value);
+    pub fn set_view_settings(&self, value: crate::ViewSettings) {
+        self.driver.view.hub().scaling.set(value.scaling);
         #[cfg(target_os = "android")]
         if let Some(init) = self.driver.display_init.borrow_mut().as_mut() {
-            init.scaling = Some(value);
+            init.view_settings = Some(value);
         }
         if let Some(ui) = self.driver.ui.borrow_mut().as_mut() {
-            ui.set_scaling(value);
+            ui.set_view_settings(value);
         }
     }
     pub fn set_fast_forward_toggle(&self, toggle: bool) {
@@ -843,8 +843,8 @@ impl Driver {
         if let Some(upscaler) = state.upscaler {
             display_ui.set_upscaler(upscaler);
         }
-        if let Some(scaling) = state.scaling {
-            display_ui.set_scaling(scaling);
+        if let Some(settings) = state.view_settings {
+            display_ui.set_view_settings(settings);
         }
         if state.trim {
             display_ui.trim();

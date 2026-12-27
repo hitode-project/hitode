@@ -94,7 +94,7 @@ The native launcher keeps API keys out of settings responses and scopes each key
 
 ### HOST-VIEW-1 Drawable size and letterbox
 
-**Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler. Pointer positions MUST map back through the same letterbox.
+**Rule**: The native frame size MUST use physical pixels: content points multiplied by `backingScaleFactor` on macOS. Native GPU presentation MUST default to preserving aspect ratio and black bars, using sharp-bilinear sampling unless the host selects an upscaler or display style. Pointer positions MUST map back through the same letterbox.
 **Verification**: Test
 
 The planner MUST choose fit, integer, stretch or custom placement. The compositor MUST own the black letterbox. Pointer mapping MUST use the exact rectangle returned by presentation feedback.
@@ -145,7 +145,7 @@ Optimized kernels MUST retain the selected model, weights and arithmetic precisi
 
 ### HOST-VIEW-9 Compositor scaling
 
-**Rule**: Compositor capabilities MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling MUST preserve sharp-bilinear sampling over the compositor's black base.
+**Rule**: Compositor capabilities and display settings MUST select direct scaling or a damage-limited output pass on every platform. Scaling without upscaling or display styles MUST preserve sharp-bilinear sampling over the compositor's black base.
 **Verification**: Test
 
 Output rectangles MUST stay disjoint and aligned to the output tile grid when coarsened to the rectangle limit. The outermost tiles stop at the image edges.
@@ -167,7 +167,7 @@ Linear samples load texels and weigh them by phases snapped to 1/256, so equal p
 
 | Frame source | Damage since the last upscaled frame |
 |---|---|
-| Software | The snapshot's damage, when the previous consumed frame was upscaled |
+| Software | The snapshot's damage, when the previous consumed frame was upscaled and de-dithering is off |
 | D3D9 rotating Present | Union of the recorded changes of each publication since the last upscaled one |
 | D3D9 copy Present, a switch between publication sources, more than eight publications, or a skipped frame | Unknown |
 
@@ -197,6 +197,13 @@ A transparent host layer places the tints above the normal picture and video lay
 Only changes covering an eighth of the canvas's cells or more seek offsets. Each such encode holds at most eight offset hypotheses. They are zero, the offsets that copied a cell in the last encode, and up to four offsets with two votes or more. Votes come from anchors. An 8×8 cell's anchor is its unique least hash of 4×4 pixel windows; flat areas, lines and periodic texture have none. Cells whose windows meet S recompute their anchors and look them up in an index of the previous input's anchors. Encodes seeking no offsets instead drop the anchors of cells whose windows meet Δ. Without exact damage, the same pass finds the changed cells of S, and a cell whose window pixels all match keeps its anchor. An index entry counts only while the cell holding it still anchors there, so collisions and overwrites lose votes but never cast wrong ones. An anchor whose lookup validates votes for its offset and records the vote on its cell. Bookkeeping commits new anchors after every lookup. One workgroup chooses each encode's hypotheses.
 
 Compare verifies each hypothesis pixel by pixel over its domain. A nonzero hypothesis's domain is the cells sharing an output field with both S and a cell voting for it. Outside its domain a hypothesis does not match, so domains bound work without changing which copies are exact. An affected output cell copies under the first hypothesis that matched every source cell its field meets. Along an axis the offset does not move, clamped samples move with the content, so the field may meet that border. Gather reads copied cells from the previous output into scratch before any pass writes the output, and scatter writes them back. Copied cells leave their tensors invalid. Work per hypothesis grows with its votes, so scattered votes in fades cost little.
+
+### HOST-VIEW-14 Game picture filters
+
+**Rule**: Adaptive de-dithering MUST blend low-contrast checkerboards before scaling and preserve isolated one-pixel strokes. Display styles MUST affect only the final picture, preserving the unfiltered canvas for redraws and captures. Partial updates MUST match whole-frame rendering.
+**Verification**: Test
+
+De-dithering expands source damage by two pixels before model and output damage propagation. The model compares the filtered inputs. CRT and LCD grids use physical viewport pixels, with CRT scanlines following the original canvas rows. Warm paper changes color without a grid. Video that bypasses super-resolution due to its resolution bypasses both filters.
 
 ### HOST-SES-1 Embedding
 

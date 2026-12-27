@@ -22,6 +22,8 @@ pub enum BaseKind {
     /// A D3D9 or DirectDraw swap buffer. A private allocation needs a copy
     /// until the executor adopts the requested `SwapRole`.
     Gpu { presentable: bool },
+    /// A redraw of the current model input. Its doubled output is still valid.
+    UpscaleInput,
     /// A GDI publication slot in GPU-visible memory.
     Software { indexed: bool },
 }
@@ -78,6 +80,17 @@ pub enum Upscaler {
     Cunny,
     Artcnn,
     K7,
+}
+
+/// Screen treatment after resampling. The shader uses the same indices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u32)]
+pub enum DisplayProfile {
+    #[default]
+    Original,
+    Trinitron,
+    Ccfl,
+    WarmPaper,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -153,6 +166,10 @@ pub struct Settings {
     /// Panel orientation relative to the view.
     pub rotation: Rotation,
     pub upscaler: Upscaler,
+    #[serde(default)]
+    pub dedither: bool,
+    #[serde(default)]
+    pub profile: DisplayProfile,
     pub background: [f32; 3],
     /// Live debugger damage visualization.
     #[serde(default)]
@@ -230,6 +247,9 @@ mod arc_region_deque {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PoolState {
     pub pools: Vec<Pool>,
+    /// A video can bypass the picture filters without a settings change.
+    #[serde(default)]
+    pub filtered: bool,
     /// Canvas damage, oldest first; bounded by `HISTORY`.
     #[serde(with = "arc_region_deque")]
     pub history: VecDeque<Arc<Region>>,
@@ -269,7 +289,7 @@ pub enum Source {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Stage {
-    /// Decode a software slot into a presentable buffer with a draw.
+    /// Decode a software slot or retain the unfiltered GPU canvas.
     Ingest { into: PoolId, tiles: Tiles },
     /// Compose video and the base into the canvas, decoding software inline.
     Video {
@@ -277,17 +297,27 @@ pub enum Stage {
         into: PoolId,
         tiles: Tiles,
     },
-    /// Compose the base, and the video when `video`, into the model's private
+    /// Filter the composed canvas at its original resolution without a model.
+    Dedither {
+        from: PoolId,
+        into: PoolId,
+        tiles: Tiles,
+    },
+    /// Compose the base and video or de-dither a canvas into the model's private
     /// input, then recompute the doubled image the damage reaches. `into`
     /// ledgers the persistent input and output; tiles are canvas pixels.
     Upscale {
         video: bool,
+        #[serde(default)]
+        dedither: Option<PoolId>,
         into: PoolId,
         tiles: Tiles,
     },
     /// The single output pass: scale, rotate, cover damage only.
     Output {
         from: Source,
+        #[serde(default)]
+        profile: DisplayProfile,
         into: PoolId,
         transform: Transform,
         scale: Scale,
@@ -341,6 +371,10 @@ pub enum SwapRole {
 pub struct Plan {
     pub stages: Vec<Stage>,
     pub targets: Vec<Target>,
+    /// Unfiltered composition for redraws and captures, including the model's
+    /// input when it is the first stage.
+    #[serde(default)]
+    pub original: Option<Target>,
     /// Canvas damage including video changes.
     pub damage: Region,
     pub layers: Layers,
@@ -350,7 +384,7 @@ pub struct Plan {
 /// Number of past presents retained for buffer-age reconstruction.
 pub const HISTORY: usize = 32;
 const CANVAS: PoolId = PoolId(0);
-const VIDEO: PoolId = PoolId(1);
+const COMPOSED: PoolId = PoolId(1);
 const OUTPUT: PoolId = PoolId(2);
 /// The upscaler's private input and doubled output: one persistent buffer.
 pub const UPSCALE: PoolId = PoolId(3);
@@ -359,6 +393,7 @@ impl PoolState {
     /// Commit all writes once, after the atomic present succeeds. Intermediate
     /// targets age too.
     pub fn after_present(&mut self, plan: &Plan) {
+        self.filtered = plan.original.is_some();
         for pool in &mut self.pools {
             for buffer in &mut pool.buffers {
                 buffer.age = buffer.age.map(|age| age.saturating_add(1));
@@ -712,20 +747,36 @@ pub fn plan(
         .chain(frame.base_video.filter(|&size| size == canvas))
         .any(|(w, h)| u64::from(w) * u64::from(h) >= 1280 * 720);
     let upscale = canvas_upscale && !hd_video;
+    let dedither = settings.dedither && !hd_video;
+    let profile = if hd_video {
+        DisplayProfile::Original
+    } else {
+        settings.profile
+    };
+    let styled = profile != DisplayProfile::Original;
+    let grid = matches!(profile, DisplayProfile::Trinitron | DisplayProfile::Ccfl);
+    let radius = if dedither { 2 } else { 0 };
     let needs_output = |upscaled: bool| {
         !upscaled
             && ((!integer && prescale != (1, 1))
                 || (!caps.rotates && settings.rotation != Rotation::None)
                 || ((!caps.scales || (integer && !caps.nearest)) && viewport_size != canvas))
     };
-    let output_needed = needs_output(upscale);
+    let output_needed = styled || needs_output(upscale);
     // This decision deliberately excludes frame damage, videos and pool state.
-    let swap_role = if caps.presentable_compressed || (!canvas_upscale && !needs_output(false)) {
+    let swap_role = if caps.presentable_compressed
+        || (!canvas_upscale
+            && !needs_output(false)
+            && !settings.dedither
+            && settings.profile == DisplayProfile::Original)
+    {
         SwapRole::Presentable { canvas }
     } else {
         SwapRole::Private
     };
     let separate_video = !upscale
+        && !dedither
+        && !styled
         && (caps.rotates || settings.rotation == Rotation::None)
         && caps.yuv_layers
         && (caps.fractional_crops
@@ -745,7 +796,10 @@ pub fn plan(
                 .all(|&c| intersection(c, v.rect).is_none())
         });
     let compose_video = !frame.video.is_empty() && !separate_video;
-    let mut damage = if frame.damage.size() == canvas {
+    // Entering or leaving HD playback changes the whole output, even if
+    // the guest only changed a separate video layer.
+    let filtered = dedither || styled;
+    let mut damage = if frame.damage.size() == canvas && filtered == pools.filtered {
         frame.damage.clone()
     } else {
         Region::whole(canvas)
@@ -759,6 +813,7 @@ pub fn plan(
     let mut result = Plan {
         stages: vec![],
         targets: vec![],
+        original: None,
         damage: damage.clone(),
         swap_role,
         layers: Layers {
@@ -818,32 +873,64 @@ pub fn plan(
     }
     let warm = usize::from(caps.warm_buffers);
     let mut source = Source::Base;
-    if compose_video && !upscale {
-        let video_warm = if output_needed { 0 } else { warm };
-        let (target, age) = pools.target(VIDEO, canvas, video_warm);
+    // The original canvas remains available for neighbours, captures and
+    // static redraws. With a model its unfiltered input already serves that role.
+    if dedither || (!upscale && (compose_video || styled)) {
+        let canvas_warm = if output_needed || dedither { 0 } else { warm };
+        let (target, age) = pools.target(COMPOSED, canvas, canvas_warm);
         let work = pools.damage(&damage, age);
-        result.stages.push(Stage::Video {
-            from: source,
-            into: VIDEO,
-            tiles: tiles(&work, canvas, canvas, Rotation::None, 0, size),
+        let tiles = tiles(&work, canvas, canvas, Rotation::None, 0, size);
+        result.stages.push(if compose_video {
+            Stage::Video {
+                from: source,
+                into: COMPOSED,
+                tiles,
+            }
+        } else {
+            Stage::Ingest {
+                into: COMPOSED,
+                tiles,
+            }
         });
         result.targets.push(target);
-        source = Source::Pool(VIDEO);
+        source = Source::Pool(COMPOSED);
     }
     if upscale {
         let (target, age) = pools.target(UPSCALE, canvas, 0);
-        let work = pools.damage(&damage, age);
+        let work = if frame.base == BaseKind::UpscaleInput {
+            Region::empty(canvas)
+        } else {
+            pools.damage(&damage, age)
+        };
         result.stages.push(Stage::Upscale {
-            video: compose_video,
+            video: compose_video && !dedither,
+            dedither: dedither.then_some(COMPOSED),
             into: UPSCALE,
-            tiles: tiles(&work, canvas, canvas, Rotation::None, 0, size),
+            tiles: tiles(&work, canvas, canvas, Rotation::None, radius, size),
         });
         result.targets.push(target);
         source = Source::Pool(UPSCALE);
+    } else if dedither {
+        let (target, age) = pools.target(CANVAS, canvas, if output_needed { 0 } else { warm });
+        let work = pools.damage(&damage, age);
+        result.stages.push(Stage::Dedither {
+            from: COMPOSED,
+            into: CANVAS,
+            tiles: tiles(&work, canvas, canvas, Rotation::None, radius, size),
+        });
+        result.targets.push(target);
+        source = Source::Pool(CANVAS);
+    }
+    if filtered {
+        result.original = result.targets.first().copied();
     }
     if upscale
         || output_needed
-        || (source == Source::Base && matches!(frame.base, BaseKind::Gpu { presentable: false }))
+        || (source == Source::Base
+            && matches!(
+                frame.base,
+                BaseKind::Gpu { presentable: false } | BaseKind::UpscaleInput
+            ))
     {
         let rotation = if caps.rotates {
             Rotation::None
@@ -853,7 +940,9 @@ pub fn plan(
         // The layer magnifies the upscaler's doubled image when the viewport
         // holds it; otherwise this pass resamples it to the viewport.
         let doubled = (canvas.0 * 2, canvas.1 * 2);
-        let output = if upscale {
+        let output = if grid {
+            viewport_size
+        } else if upscale {
             if caps.scales && viewport.w >= doubled.0 && viewport.h >= doubled.1 {
                 doubled
             } else {
@@ -877,7 +966,7 @@ pub fn plan(
             } else {
                 Scale::SharpBilinear { prescale: (1, 1) }
             }
-        } else if caps.scales {
+        } else if caps.scales && !grid {
             Scale::Integer {
                 x: output.0 / canvas.0,
                 y: output.1 / canvas.1,
@@ -890,15 +979,19 @@ pub fn plan(
         } else {
             Scale::SharpBilinear { prescale }
         };
-        let reach = if upscale {
-            crate::stages::upscale::reach(settings.upscaler) + u32::from(output != doubled)
+        let model_reach = if upscale {
+            crate::stages::upscale::reach(settings.upscaler)
         } else {
-            u32::from(!caps.scales && !integer)
+            0
         };
+        let samples_neighbours =
+            matches!(scale, Scale::SharpBilinear { .. }) || profile == DisplayProfile::Trinitron;
+        let reach = radius + model_reach + u32::from(samples_neighbours);
         let tile = tiles(&work, canvas, output, rotation, reach, size);
         result.layers.base.damage = covering(target.size, &tile.rects);
         result.stages.push(Stage::Output {
             from: source,
+            profile,
             into: OUTPUT,
             transform: Transform {
                 rotation,
@@ -918,7 +1011,9 @@ pub fn plan(
         result.targets.push(target);
     } else if source != Source::Base {
         result.layers.base.source = source;
-        if let Stage::Video { tiles, .. } = &result.stages[0] {
+        if let Some(Stage::Video { tiles, .. } | Stage::Dedither { tiles, .. }) =
+            result.stages.last()
+        {
             result.layers.base.damage = covering(canvas, &tiles.rects);
         }
     } else if matches!(frame.base, BaseKind::Software { .. }) {

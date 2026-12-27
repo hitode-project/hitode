@@ -299,6 +299,8 @@ pub struct Playback {
     #[serde(default)]
     system: System,
     scale: String,
+    dedither: bool,
+    display_profile: adv_shell::DisplayProfile,
     #[serde(default)]
     custom_aspect: Option<u16>,
     #[serde(default)]
@@ -482,7 +484,11 @@ impl Playback {
             },
             _ => return Err("unknown scaling mode".into()),
         };
-        session.set_scaling(scale);
+        session.set_view_settings(adv_shell::ViewSettings {
+            scaling: scale,
+            dedither: self.dedither,
+            profile: self.display_profile,
+        });
         session.set_volume(if self.muted { 0 } else { self.volume });
         session.set_fast_forward_toggle(self.toggle);
         Ok(())

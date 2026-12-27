@@ -710,6 +710,14 @@ impl Upscaling {
         &self.inputs[1 - self.newest.get()]
     }
 
+    /// Leave the older image with its reader and compose a full replacement.
+    pub(crate) fn replace_input(&mut self, device: &Device) -> adv_gpu::Result<()> {
+        let next = &mut self.inputs[1 - self.newest.get()];
+        *next = device.create_image(next.desc())?;
+        *self.stale.get_mut() = None;
+        Ok(())
+    }
+
     /// The complete canvas-resolution input that the last encode read.
     pub fn newest_input(&self) -> &Image {
         &self.inputs[self.newest.get()]

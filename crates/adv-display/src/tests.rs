@@ -38,6 +38,8 @@ fn settings() -> Settings {
         rotation: Rotation::None,
         upscaler: Upscaler::Off,
         background: [0.0; 3],
+        dedither: false,
+        profile: Default::default(),
         damage_overlay: false,
     }
 }
@@ -77,6 +79,7 @@ fn warmed(s: &Settings, c: &CompositorCaps) -> PoolState {
 fn stage_tiles(stage: &Stage) -> Vec<&Tiles> {
     match stage {
         Stage::Ingest { tiles, .. }
+        | Stage::Dedither { tiles, .. }
         | Stage::Video { tiles, .. }
         | Stage::Upscale { tiles, .. }
         | Stage::Output { tiles, .. } => vec![tiles],
@@ -409,12 +412,14 @@ fn video_layers_or_canvas_composition() {
     assert!(matches!(p.stages[0], Stage::Video { .. }));
 }
 
-// spec: HOST-VIEW-7
+// spec: HOST-VIEW-7, HOST-VIEW-14
 #[test]
 fn hd_video_drawn_into_the_swap_image_bypasses_only_its_own_frames() {
     let settings = Settings {
         view: (2560, 1440),
         upscaler: Upscaler::Cunny,
+        dedither: true,
+        profile: DisplayProfile::Trinitron,
         ..settings()
     };
     let mut pools = PoolState::default();
@@ -422,11 +427,14 @@ fn hd_video_drawn_into_the_swap_image_bypasses_only_its_own_frames() {
         let f = FrameInfo {
             canvas: (1280, 720),
             base_video,
-            damage: Region::whole((1280, 720)),
+            damage: Region::empty((1280, 720)),
             ..frame()
         };
         let p = run(&f, &settings, &caps(), &pools);
         assert!(p.layers.video.is_empty());
+        assert_eq!(p.original.is_some(), upscale);
+        assert_eq!(p.stages.is_empty(), !upscale);
+        assert_eq!(p.damage.is_whole(), upscale);
         assert_eq!(
             p.stages.iter().any(|s| matches!(s, Stage::Upscale { .. })),
             upscale

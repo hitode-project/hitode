@@ -10,6 +10,9 @@
   import Icon from "./Icon.svelte";
   import { libraryOnly, preview } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
+  import SettingsDisclosure from "./SettingsDisclosure.svelte";
+  import { pictureSummary } from "../lib/upscaling.svelte";
+  import DisplaySelect from "./DisplaySelect.svelte";
   import UpscalingSelect from "./UpscalingSelect.svelte";
   import SettingsSeg from "./SettingsSeg.svelte";
   import {
@@ -22,7 +25,7 @@
     formatZoom,
   } from "../lib/custom-frame";
   import { revealFolder, type OverrideKey } from "../lib/fake-settings";
-  import { appearance } from "../lib/prefs.svelte";
+  import { appearance, displayEffects } from "../lib/prefs.svelte";
   import GamePlaces from "./GamePlaces.svelte";
   import { canReveal, reveal, revealC, revealLabel } from "../lib/reveal";
   import { nav } from "../lib/nav.svelte";
@@ -214,12 +217,23 @@
               </div>
             {/if}
           {/if}
-          <div class="row" class:ov={form.overridden("filter")}>
-            {@render head("filter", t("超分辨率"))}
-            <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
-              inherit={form.global.filter}
-              onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
-          </div>
+          <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(form.value("filter"), setup.overrides)}>
+            <div class="row" class:ov={form.overridden("filter")}>
+              {@render head("filter", t("超分辨率"))}
+              <UpscalingSelect value={form.overridden("filter") ? form.value("filter") : "inherit"}
+                inherit={form.global.filter}
+                onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
+            </div>
+            {#if device.gameView || preview}
+              {#each displayEffects as { key, label, options } (key)}
+                <div class="row" class:ov={form.overridden(key)}>
+                  {@render head(key, t(label))}
+                  <DisplaySelect label={t(label)} {options} value={setup.overrides[key] ?? "inherit"}
+                    inherit={form.global[key]} onpick={(v) => v === "inherit" ? form.reset(key) : form.pick(key, v)} />
+                </div>
+              {/each}
+            {/if}
+          </SettingsDisclosure>
         </section>
       </div>
 
