@@ -725,6 +725,8 @@ Manual deletion and retention MUST preserve both snapshots and their sets while 
 **Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
 **Verification**: Test
 
+A manifest MUST match its advertised identity, kind, work, save set and digest before caching or applying it. Conflicting destinations and self-references MUST be rejected.
+
 Automatic returns, manual returns and transaction recovery MUST exclude temporary progress from device heads and uploads. Permanently selecting or advancing the set ends this exclusion.
 
 Optional subtitle settings travel in protected device heads under the portable work key. Publication and local import require per-game opt-in. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
@@ -759,6 +761,8 @@ An older LAN sequence or a different save under the same sequence MUST NOT recei
 **Applies to**: Launcher
 **Verification**: Test
 
+An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.
+
 A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
 
 ### HOST-SAVE-11 Save synchronization among many devices
@@ -767,6 +771,8 @@ A replica counts as delivered only with verified content or a matching strong va
 **Verification**: Test
 
 Lineage in a manifest is bounded to 64 revisions, and a device remembers 512. Revisions that a device still names as its head come before older ones. A manifest names at most 16 parents, and the lineage names the others. One choice therefore covers 63 other saves, and further ones are asked about next.
+
+Copying files into a tracked live save location counts as local progress when the content changes, even with an older file time. Restoring earlier bytes creates a new revision. Its digest alone cannot prove that an independently played branch supersedes it.
 
 A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. A relay never widens a deletion to later or unrelated saves. A remote deletion requires an exact match with the inactive local revision and a recovery backup in a remaining set.
 

@@ -418,3 +418,5 @@ fn audit_live(d: &TestCloudDevice) -> Option<Vec<u8>> {
 }
 
 mod cas;
+mod integrity;
+mod manual;

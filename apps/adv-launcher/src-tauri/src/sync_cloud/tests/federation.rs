@@ -279,3 +279,127 @@ fn audit_pollution_host_heals_damaged_inbox_from_separate_encrypted_copy() {
     assert_eq!(fs::read(&file).unwrap(), original);
     assert!(list_pending_cloud(&pc.data_dir).is_empty());
 }
+
+// spec: HOST-SAVE-9, HOST-SAVE-20, HOST-SAVE-22
+#[test]
+fn audit_synthetic_passive_bridge_does_not_wake() {
+    let pc = TestCloudDevice::new("passive_pc", "Windows", "v4407");
+    let phone = TestCloudDevice::new("passive_phone", "Phone", "v4407");
+    let tablet = TestCloudDevice::new("passive_tablet", "Tablet", "v4407");
+    let game = pc.game.clone();
+    let server = LanServerHandle::start(
+        pc.data_dir.clone(),
+        Arc::new(move |_| vec![game.clone()]),
+        Ipv4Addr::LOCALHOST.into(),
+        false,
+    )
+    .unwrap();
+    let _ = hub::pair(&pc.data_dir, &server, &phone);
+    let (host, client) = hub::pair(&pc.data_dir, &server, &tablet);
+    sync_lan::set_hub_access(&pc.data_dir, &client, true).unwrap();
+    let cfg = |peer| CloudConfigureInput {
+        backend: CloudBackendConfig::Hub { peer },
+        ..files::input(&pc.root)
+    };
+    configure_cloud(&pc.data_dir, cfg(String::new())).unwrap();
+    configure_cloud(&tablet.data_dir, cfg(host)).unwrap();
+    pc.write_save(SLOT, b"base");
+    synced(&pc);
+    direct(&phone, &pc, &server);
+    phone.write_save(SLOT, b"phone progress");
+    direct(&phone, &pc, &server);
+    assert!(sync_lan::has_inbox_heads(&pc.data_dir));
+    let queued = list_pending_cloud(&pc.data_dir);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].game_id, pc.game.id);
+    assert_eq!(queued[0].reason, "offline");
+    // Receiving a save neither runs a game nor edits the hosted repository.
+    assert_eq!(pc.read_save(SLOT), b"base");
+    synced(&tablet);
+    assert_eq!(tablet.read_save(SLOT), b"base");
+    direct(&phone, &pc, &server);
+    assert_eq!(list_pending_cloud(&pc.data_dir), queued);
+    // The regular worker takes its turn after the phone goes offline.
+    synced(&pc);
+    assert!(list_pending_cloud(&pc.data_dir).is_empty());
+    synced(&tablet);
+    assert_eq!(pc.read_save(SLOT), b"phone progress");
+    assert_eq!(tablet.read_save(SLOT), b"phone progress");
+
+    let mut manual = cfg(String::new());
+    manual.auto_sync_on_exit = false;
+    configure_cloud(&pc.data_dir, manual).unwrap();
+    phone.write_save(SLOT, b"manual only");
+    direct(&phone, &pc, &server);
+    assert!(list_pending_cloud(&pc.data_dir).is_empty());
+    assert_eq!(pc.read_save(SLOT), b"phone progress");
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn audit_synthetic_lan_conflict_when_inbox_copy_is_incomplete() {
+    let pc = TestCloudDevice::new("audit_launch_pc", "PC", "v4403");
+    let phone = TestCloudDevice::new("audit_launch_phone", "Phone", "v4403");
+    let game = phone.game.clone();
+    let server = LanServerHandle::start(
+        phone.data_dir.clone(),
+        Arc::new(move |_| vec![game.clone()]),
+        Ipv4Addr::LOCALHOST.into(),
+        false,
+    )
+    .unwrap();
+    hub::pair(&phone.data_dir, &server, &pc);
+    let a = pc.root.join("repo");
+    fs::create_dir(&a).unwrap();
+    configure_cloud(&pc.data_dir, files::input(&a)).unwrap();
+    pc.write_save(SLOT, b"pc local chapter");
+    synced(&pc);
+    phone.write_save(SLOT, b"phone latest chapter");
+    save_sync::capture_active_head_after_run(
+        &phone.data_dir,
+        &phone.drive_c,
+        &phone.game,
+        &NoopRegistryIo,
+    );
+    let root = phone.data_dir.join("save-store").join("blobs");
+    let folder = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let blob = fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let off = phone.root.join("unavailable");
+    fs::rename(&blob, &off).unwrap();
+    let check = || {
+        sync_lan::sync_game_over_lan(
+            &pc.game,
+            &pc.roots(),
+            &NoopRegistryIo,
+            &|| false,
+            Duration::from_secs(3),
+            Duration::ZERO,
+        )
+        .unwrap()
+        .report
+    };
+    let lan = check();
+    let peer = save_sync::load_or_create_device_identity(&phone.data_dir).unwrap();
+    let inbox = pc
+        .data_dir
+        .join("saves-sync/lan-inbox")
+        .join(peer.device_id);
+    assert!(!inbox.join("heads.json").exists());
+    assert!(inbox.join("observed.json").is_file());
+    let repo = files::run(&pc).unwrap();
+    fs::rename(&off, &blob).unwrap();
+    let retry = check();
+    let retry_repo = files::run(&pc).unwrap();
+    assert!(inbox.join("heads.json").is_file());
+    assert!(!inbox.join("observed.json").exists());
+    assert_eq!(retry.disposition(), ReportDisposition::NeedsResolution);
+    assert_eq!(retry_repo.disposition(), ReportDisposition::NeedsResolution);
+    assert_eq!(pc.read_save(SLOT), b"pc local chapter");
+    assert_eq!(lan.disposition(), ReportDisposition::NeedsResolution);
+    assert_eq!(repo.disposition(), ReportDisposition::NeedsResolution);
+}

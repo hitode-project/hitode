@@ -503,6 +503,18 @@ pub(crate) fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn portable_target(path: &str) -> Result<String, String> {
+    if path.starts_with(['/', '\\'])
+        || path.contains(':')
+        || path
+            .split(['/', '\\'])
+            .any(|p| p.is_empty() || p.ends_with(['.', ' ']) || p.chars().any(char::is_control))
+    {
+        return Err("ambiguous remote save path".into());
+    }
+    saves::sanitize_rel_path(path)
+}
+
 fn has_parent_segment(path: &str) -> bool {
     path.split(['/', '\\']).any(|seg| seg == "..")
 }
@@ -717,6 +729,26 @@ pub struct RemoteRevision {
     pub registry_groups: Vec<SnapshotRegistryGroup>,
     pub total_bytes: u64,
     pub content_digest: String,
+}
+
+impl RemoteRevision {
+    /// Active heads advertise a digest. A locked manual backup is referenced
+    /// only by its revision ID and must still match the work, set and kind.
+    pub(crate) fn matches_head(
+        &self,
+        id: &str,
+        work: &str,
+        set: &str,
+        digest: Option<&str>,
+    ) -> bool {
+        self.rev_id == id
+            && self.work_key == work
+            && self.sync_set_id == set
+            && match digest {
+                Some(d) => self.kind == SyncRevisionKind::Head && self.content_digest == d,
+                None => self.kind == SyncRevisionKind::ManualPinned,
+            }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -953,7 +985,11 @@ pub(crate) fn validate_device_heads(
                     "invalid pinned_revs list in device heads for {ssid}"
                 ));
             }
-            if head.deleted_at.is_none() && !valid_id(&head.head_rev) {
+            // Early tombstones did not identify a head. They carry no deletion authority.
+            let unnamed = head.deleted_at.is_some()
+                && head.head_rev.is_empty()
+                && head.content_digest.is_empty();
+            if !unnamed && (!valid_id(&head.head_rev) || !valid_sha256(&head.content_digest)) {
                 return Err(format!("invalid head_rev in device heads for {ssid}"));
             }
         }
@@ -998,18 +1034,24 @@ pub fn validate_remote_revision(rev: &RemoteRevision) -> Result<(), String> {
     {
         return Err("invalid remote recent_ancestors".into());
     }
+    let mut parents = HashSet::new();
+    let mut ancestors = HashSet::new();
+    if rev
+        .parent_revs
+        .iter()
+        .any(|p| p == &rev.rev_id || !parents.insert(p))
+        || rev
+            .recent_ancestors
+            .iter()
+            .any(|a| a.rev_id == rev.rev_id || !ancestors.insert(&a.rev_id))
+    {
+        return Err("invalid repeated or self-referential remote lineage".into());
+    }
     let mut total_files = 0usize;
+    let mut targets = HashMap::new();
     for group in &rev.groups {
-        if group.hint.path.is_empty()
-            || has_parent_segment(&group.hint.path)
-            || group.hint.path.starts_with('/')
-            || group.hint.path.starts_with('\\')
-        {
-            return Err(format!(
-                "invalid remote group hint path: {}",
-                group.hint.path
-            ));
-        }
+        let path = portable_target(&group.hint.path)?;
+        save_sets::validate_portable_location(group.hint.anchor, &path)?;
         for file in &group.files {
             total_files += 1;
             if total_files > MAX_SNAPSHOT_FILES {
@@ -1026,10 +1068,15 @@ pub fn validate_remote_revision(rev: &RemoteRevision) -> Result<(), String> {
                     file.rel
                 ));
             }
-            let dest_rel = group_file_rel(group, file);
-            if has_parent_segment(&dest_rel)
-                || is_unsafe_import_target(group.hint.anchor, &dest_rel)
+            let dest_rel = portable_target(&group_file_rel(group, file))?;
+            let key = (group.hint.anchor, dest_rel.to_lowercase());
+            if targets
+                .insert(key, (&file.sha256, file.size))
+                .is_some_and(|prev| prev != (&file.sha256, file.size))
             {
+                return Err("conflicting remote save targets".into());
+            }
+            if is_unsafe_import_target(group.hint.anchor, &dest_rel) {
                 return Err(format!(
                     "refusing unsafe remote save path {:?}/{dest_rel}",
                     group.hint.anchor
@@ -1040,19 +1087,37 @@ pub fn validate_remote_revision(rev: &RemoteRevision) -> Result<(), String> {
     if rev.registry_groups.len() > MAX_REG_GROUPS {
         return Err("remote revision exceeds max registry group count".into());
     }
+    let mut registry_slots = HashMap::new();
     let mut total_reg_values = 0usize;
     for reg in &rev.registry_groups {
-        if !is_safe_save_registry_key(&reg.hint_key) {
+        if reg.hint_key.contains('\0') || !is_safe_save_registry_key(&reg.hint_key) {
             return Err(format!(
                 "refusing unsafe remote registry root {}",
                 reg.hint_key
             ));
         }
         for (sub_path, vals) in &reg.tree {
+            if sub_path.contains('\0') || has_parent_segment(sub_path) {
+                return Err("invalid registry subtree".into());
+            }
             if !sub_path.is_empty()
                 && !is_safe_save_registry_key(&format!("{}\\{sub_path}", reg.hint_key))
             {
                 return Err(format!("refusing unsafe remote registry key {sub_path}"));
+            }
+            for value in vals {
+                let key = (
+                    reg.hint_key.to_lowercase(),
+                    sub_path.to_lowercase(),
+                    value.name.to_lowercase(),
+                );
+                if value.name.contains('\0')
+                    || registry_slots
+                        .insert(key, (value.kind, &value.data_b64))
+                        .is_some_and(|prior| prior != (value.kind, &value.data_b64))
+                {
+                    return Err("conflicting remote registry targets".into());
+                }
             }
             total_reg_values = total_reg_values.saturating_add(vals.len());
             if total_reg_values > MAX_REG_VALUES_PER_REV {
@@ -1100,36 +1165,57 @@ fn cached_rev_path(data_dir: &Path, rev_id: &str) -> Result<PathBuf, String> {
     Ok(rev_cache_dir(data_dir).join(format!("{rev_id}.json")))
 }
 
-/// Fetches an immutable `RemoteRevision` from local disk cache or `transport`,
-/// strictly validating scope & integrity before caching.
+/// Bind a manifest to the advertising head before admitting it to the cache.
+/// A restored older cache entry is never authoritative over this observation.
 fn fetch_remote_revision_cached(
     data_dir: &Path,
     transport: &dyn SyncTransport,
     rev_id: &str,
     expected_work_key: &str,
     expected_sync_set_id: &str,
+    expected_digest: Option<&str>,
 ) -> Result<Option<RemoteRevision>, String> {
     let cache_path = cached_rev_path(data_dir, rev_id)?;
+    let check = |rev: &RemoteRevision| {
+        if !rev.matches_head(
+            rev_id,
+            expected_work_key,
+            expected_sync_set_id,
+            expected_digest,
+        ) {
+            return Err("remote revision identity or digest mismatch against peer head".to_owned());
+        }
+        validate_remote_revision_for_scope(rev, expected_work_key, expected_sync_set_id)
+    };
     if let Ok(bytes) = fs::read(&cache_path)
         && let Ok(cached) = serde_json::from_slice::<RemoteRevision>(&bytes)
-        && cached.rev_id == rev_id
-        && validate_remote_revision_for_scope(&cached, expected_work_key, expected_sync_set_id)
-            .is_ok()
+        && check(&cached).is_ok()
     {
         return Ok(Some(cached));
     }
-    let Some(remote_rev) = transport.get_revision(rev_id)? else {
-        return Ok(None);
-    };
-    if remote_rev.rev_id != rev_id {
-        return Err(format!(
-            "remote revision id mismatch: requested {rev_id}, got {}",
-            remote_rev.rev_id
-        ));
+    let mut failure = None;
+    let sources = transport.sources();
+    let single = [transport];
+    for source in if sources.is_empty() {
+        &single[..]
+    } else {
+        sources
+    } {
+        match source.get_revision(rev_id) {
+            Ok(Some(rev)) => match check(&rev) {
+                Ok(()) => {
+                    // If another scope already owns the immutable cache key,
+                    // use the verified response without replacing that entry.
+                    let _ = store_cached_remote_revision(data_dir, &rev);
+                    return Ok(Some(rev));
+                }
+                Err(err) => failure = Some(err),
+            },
+            Ok(None) => (),
+            Err(err) => failure = Some(err),
+        }
     }
-    validate_remote_revision_for_scope(&remote_rev, expected_work_key, expected_sync_set_id)?;
-    let _ = store_cached_remote_revision(data_dir, &remote_rev);
-    Ok(Some(remote_rev))
+    failure.map_or(Ok(None), Err)
 }
 
 fn revision_blob_shas(groups: &[SnapshotGroup]) -> Vec<String> {
@@ -1324,6 +1410,12 @@ impl LineageGraph {
             return true;
         }
         if cand_a.content_digest == cand_b.content_digest {
+            return false;
+        }
+        // A player can copy an old slot back into a tracked directory. Its
+        // new revision intentionally repeats an older digest. Only ancestry
+        // by ID can supersede that choice, including on a third device.
+        if self.has_strict_ancestor_digest(&cand_a.rev_id, &cand_a.content_digest) {
             return false;
         }
         self.has_strict_ancestor_digest(&cand_b.rev_id, &cand_a.content_digest)
@@ -1562,6 +1654,8 @@ pub struct CompatMismatch {
     pub local_set_id: String,
     pub sync_set_id: String,
     pub remote_rev_id: String,
+    #[serde(default)]
+    pub remote_digest: Option<String>,
     pub remote_device_name: String,
     #[serde(default)]
     pub remote_device_id: String,
@@ -1957,17 +2051,18 @@ fn fetch_all_device_heads(
     for (id, answer) in device_ids.iter().zip(answers) {
         let key = cache_key(tid, id);
         let newest = head_cache.get(&key).map_or(0, |cached| cached.doc.seq);
-        // A device that cannot be read, or whose document is damaged or older than
-        // the one seen before, never blocks the others. Its last document counts.
-        if let Ok(HeadFetchResult::Fetched { doc, etag }) = answer
-            && validate_device_heads(&doc, id).is_ok()
-            && doc.seq >= newest
-        {
-            head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc: *doc });
+        match answer? {
+            HeadFetchResult::Fetched { doc, etag } => {
+                validate_device_heads(&doc, id)?;
+                if doc.seq < newest {
+                    return Err("remote device sequence regressed".into());
+                }
+                head_cache.insert(key.clone(), CachedDeviceHeads { etag, doc: *doc });
+            }
+            HeadFetchResult::NotModified if head_cache.contains_key(&key) => (),
+            _ => return Err("listed device head is unavailable".into()),
         }
-        if let Some(cached) = head_cache.get(&key) {
-            docs.push(cached.doc.clone());
-        }
+        docs.push(head_cache[&key].doc.clone());
     }
     Ok(docs)
 }
@@ -2017,17 +2112,15 @@ fn fetch_self_device_heads(
                 }
             }
         }
-        // On 404 or rollback, preserve local cached self_doc so other games' entries are not wiped.
-        other => {
-            let etag = match other {
-                HeadFetchResult::Fetched { etag, .. } => etag,
-                _ => None,
-            };
+        HeadFetchResult::NotFound => {
+            // Direct LAN peers serve only their own heads. This entry is the
+            // local record of what we have delivered to that peer.
             if let Some(cached) = head_cache.get_mut(&ckey) {
-                cached.etag = etag;
+                cached.etag = None;
             }
             Ok(cached_doc.unwrap_or_else(|| empty_device_heads(identity)))
         }
+        HeadFetchResult::Fetched { .. } => Err("invalid or regressed self head".into()),
     }
 }
 
@@ -2126,6 +2219,7 @@ pub(crate) fn download_revision_and_blobs(
     rev_id: &str,
     expected_work_key: &str,
     expected_sync_set_id: &str,
+    expected_digest: Option<&str>,
 ) -> Result<(RemoteRevision, usize), String> {
     let remote_rev = fetch_remote_revision_cached(
         data_dir,
@@ -2133,6 +2227,7 @@ pub(crate) fn download_revision_and_blobs(
         rev_id,
         expected_work_key,
         expected_sync_set_id,
+        expected_digest,
     )?
     .ok_or_else(|| format!("remote revision not found: {rev_id}"))?;
 
@@ -2335,6 +2430,7 @@ fn download_pinned_backups(
             rev_id,
             expected_work_key,
             expected_sync_set_id,
+            None,
         )?;
         if remote_rev.kind != SyncRevisionKind::ManualPinned {
             continue;
@@ -2877,21 +2973,30 @@ fn phase2_process_one_set(
     });
     let mut valid_remote_cands: Vec<HeadCandidate> = Vec::new();
     let mut invalid_reasons: Vec<String> = Vec::new();
+    let mut observed = HashMap::new();
+    if let Some(local) = &local_cand {
+        observed.insert(local.rev_id.clone(), local.content_digest.clone());
+    }
     for rc in active_remote_cands {
+        if observed
+            .insert(rc.rev_id.clone(), rc.content_digest.clone())
+            .is_some_and(|old| old != rc.content_digest)
+        {
+            return Err("different content under the same revision ID".into());
+        }
         if all_behind || local_cand.as_ref().is_some_and(|l| l.rev_id == rc.rev_id) {
             valid_remote_cands.push(rc);
             continue;
         }
-        match fetch_remote_revision_cached(data_dir, transport, &rc.rev_id, work_key, ssid) {
+        match fetch_remote_revision_cached(
+            data_dir,
+            transport,
+            &rc.rev_id,
+            work_key,
+            ssid,
+            Some(&rc.content_digest),
+        ) {
             Ok(Some(rrev)) => {
-                // Prevent rev-cache poisoning: manifest digest MUST match what the peer's head advertised.
-                if !rc.content_digest.is_empty() && rrev.content_digest != rc.content_digest {
-                    invalid_reasons.push(format!(
-                        "remote revision {} digest mismatch against peer head",
-                        rc.rev_id
-                    ));
-                    continue;
-                }
                 graph.add_remote_rev(&rrev);
                 valid_remote_cands.push(rc);
             }
@@ -2903,7 +3008,7 @@ fn phase2_process_one_set(
             }
         }
     }
-    if valid_remote_cands.is_empty() && !invalid_reasons.is_empty() {
+    if !invalid_reasons.is_empty() {
         return Ok(StagedSetCommit::AlreadyDone(SetSyncOutcome::Skipped {
             sync_set_id: ssid.to_owned(),
             reason: invalid_reasons.join("; "),
@@ -2925,8 +3030,14 @@ fn phase2_process_one_set(
         && (transport.is_local_only() || is_published(self_doc, work_key, ssid, snap))
         && let Some(head) = &snap.head_rev
     {
-        transport
-            .verify_published_blobs(&CasStore::new(data_dir), &revision_blob_shas(&head.groups))?;
+        let shas: BTreeSet<_> = std::iter::once(head)
+            .chain(listed_backups(&snap.pinned_revs))
+            .flat_map(|rev| revision_blob_shas(&rev.groups))
+            .collect();
+        transport.verify_published_blobs(
+            &CasStore::new(data_dir),
+            &shas.into_iter().collect::<Vec<_>>(),
+        )?;
     }
     match decision {
         SetDecision::UpToDate => {
@@ -2944,7 +3055,12 @@ fn phase2_process_one_set(
                     .cloned();
                 if let Some(rc) = matching_remote
                     && let Some(rrev) = fetch_remote_revision_cached(
-                        data_dir, transport, &rc.rev_id, work_key, ssid,
+                        data_dir,
+                        transport,
+                        &rc.rev_id,
+                        work_key,
+                        ssid,
+                        Some(&rc.content_digest),
                     )?
                 {
                     return Ok(StagedSetCommit::AdoptEqualDigest {
@@ -3106,6 +3222,7 @@ fn phase2_process_one_set(
                 &remote_cand.rev_id,
                 work_key,
                 ssid,
+                Some(&remote_cand.content_digest),
             )?;
 
             let local_non_empty = snap
@@ -3151,12 +3268,13 @@ fn phase2_process_one_set(
                 &remote_cand.rev_id,
                 work_key,
                 ssid,
+                Some(&remote_cand.content_digest),
             )?;
             let mut pinned_local_revs = Vec::new();
             for pid in &remote_cand.pinned_revs {
                 if valid_id(pid)
                     && let Ok((prev, _)) =
-                        download_revision_and_blobs(data_dir, transport, pid, work_key, ssid)
+                        download_revision_and_blobs(data_dir, transport, pid, work_key, ssid, None)
                     && prev.kind == SyncRevisionKind::ManualPinned
                 {
                     pinned_local_revs.push(remote_to_local_revision(&prev, ""));
@@ -3183,6 +3301,7 @@ fn phase2_process_one_set(
                     local_set_id: snap.meta.set_id.clone(),
                     sync_set_id: ssid.to_owned(),
                     remote_rev_id: remote_cand.rev_id,
+                    remote_digest: Some(remote_cand.content_digest),
                     remote_device_name: remote_cand.device_name,
                     remote_device_id: remote_cand.device_id,
                     local_compat: snap.meta.compat.clone(),
@@ -3706,20 +3825,34 @@ fn sync_game_once(
     // Phase 2 (unlocked): repo check, head docs, manifest/blob transfers.
     transport.ensure_repo()?;
     let mut working_state = snap.state_snapshot;
-    let mut remote_docs = fetch_all_device_heads(
-        transport,
-        &snap.identity.device_id,
-        &mut working_state.remote_head_cache,
-    )?;
-    for source in transport.sources() {
-        // Another replica of this device may have advanced independently.
-        // Keep every branch until the revision graph can order them.
-        remote_docs.extend(fetch_all_device_heads(
-            *source,
-            "",
-            &mut working_state.remote_head_cache,
-        )?);
-    }
+    let received = (|| -> Result<Vec<DeviceHeadsDoc>, String> {
+        let cache = &mut working_state.remote_head_cache;
+        let mut docs = fetch_all_device_heads(transport, &snap.identity.device_id, cache)?;
+        for source in transport.sources() {
+            docs.extend(fetch_all_device_heads(*source, "", cache)?);
+        }
+        Ok(docs)
+    })();
+    let mut remote_docs = match received {
+        Ok(docs) => docs,
+        // No complete frontier: don't let partial observations authorize
+        // publication, a destructive change or a successful delivery receipt.
+        Err(reason) => {
+            return Ok((
+                GameSyncReport {
+                    subtitles: Vec::new(),
+                    game_id: game.id.clone(),
+                    work_key: Some(snap.work_key),
+                    outcomes: vec![SetSyncOutcome::Skipped {
+                        sync_set_id: "repository".into(),
+                        reason,
+                    }],
+                    head_published: false,
+                },
+                true,
+            ));
+        }
+    };
     let self_ckey = cache_key(transport.transport_id(), &snap.identity.device_id);
     // The documents may show another device that knows this work by another of
     // its identifiers. Meet it there before anything is published.
@@ -3955,8 +4088,14 @@ fn sync_game_once(
                 }
             }
         }
-        for (k, v) in working_state.remote_head_cache {
-            state.remote_head_cache.insert(k, v);
+        // A failed manifest must not pin that device's sequence above a
+        // later recovery from a known good repository snapshot.
+        if !outcomes.iter().any(
+            |o| matches!(o, SetSyncOutcome::Skipped {reason,..} if !is_benign_skip_reason(reason)),
+        ) {
+            state
+                .remote_head_cache
+                .extend(working_state.remote_head_cache);
         }
         for (t, set) in working_state.published_pinned_revs {
             state
@@ -4231,6 +4370,7 @@ pub fn resolve_conflict_core(
             &branch.rev_id,
             &conflict.work_key,
             &conflict.sync_set_id,
+            Some(&branch.content_digest),
         )?;
         if rrev.content_digest != branch.content_digest {
             return Err("sync conflict is stale; remote revision digest changed".into());
@@ -4664,6 +4804,12 @@ pub fn resolve_compat_mismatch_core(
         &mismatch.remote_rev_id,
         &mismatch.work_key,
         &mismatch.sync_set_id,
+        Some(
+            mismatch
+                .remote_digest
+                .as_deref()
+                .ok_or("compatibility choice is stale; re-sync before resolving")?,
+        ),
     )?;
 
     let now = library::now();

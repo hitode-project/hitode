@@ -429,3 +429,116 @@ fn inbox_retries_fill_gaps_but_cannot_change_a_known_head_at_the_same_sequence()
         assert_eq!(save().works, retry.works);
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-22
+#[test]
+fn incomplete_or_misplaced_heads_cannot_replace_an_acknowledged_save() {
+    let desktop = TestPeerEnv::new("receipt", "Desktop", "v4491");
+    let phone = TestPeerEnv::new("sender", "Phone", "v4491");
+    let server = listen(&desktop);
+    pair(&phone, &desktop, &server);
+    play(&phone, "known");
+    assert_eq!(sync(&phone).synced_peers.len(), 1);
+    let peer = snapshot(&phone).device_id;
+    let received = || load_inbox_heads(&desktop.data_dir, &peer).unwrap();
+    let original = received();
+    let transport = LanPeerTransport::connect(
+        &phone.data_dir,
+        &format!("127.0.0.1:{}", server.port()),
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let send = |doc: &DeviceHeadsDoc| transport.put_device_heads(doc, Seen::Untagged);
+    for case in 0..4 {
+        let mut changed = original.clone();
+        changed.seq += 1;
+        let sets = changed.works.get_mut("vndb:v4491").unwrap();
+        let head = sets.get_mut("default").unwrap();
+        match case {
+            0 => head.head_rev = "rev_missing".into(),
+            1 => head.content_digest = "0".repeat(64),
+            2 => head.pinned_revs.push("rev_missing".into()),
+            _ => {
+                let wrong = sets.clone();
+                changed.works.insert("vndb:v4492".into(), wrong);
+            }
+        }
+        assert!(send(&changed).is_err());
+        assert_eq!(received(), original);
+    }
+    play(&phone, "verified replacement");
+    assert_eq!(sync(&phone).synced_peers.len(), 1);
+    assert!(received().seq > original.seq);
+    assert!(sync(&desktop).applied_from_inbox);
+    assert_eq!(desktop.read_save(SLOT), b"verified replacement");
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-22
+#[test]
+fn prefetch_requeues_only_new_heads_and_keeps_a_pending_choice() {
+    use crate::sync_cloud::{self, CloudBackendConfig, CloudConfigureInput};
+
+    let pc = TestPeerEnv::new("prefetch", "Desktop", "v4492");
+    let phone = TestPeerEnv::new("player", "Phone", "v4492");
+    let server = listen(&phone);
+    pair(&pc, &phone, &server);
+    let dir = pc.root.join("folder");
+    fs::create_dir(&dir).unwrap();
+    sync_cloud::configure_cloud(
+        &pc.data_dir,
+        CloudConfigureInput {
+            enabled: true,
+            backend: CloudBackendConfig::Directory {
+                path: dir.to_string_lossy().into_owned(),
+            },
+            auto_sync_on_launch: true,
+            auto_sync_on_exit: true,
+            encrypt: true,
+            passphrase: Some("synthetic prefetch fixture".into()),
+            webdav_password: None,
+            s3_secret_access_key: None,
+            clear_passphrase: false,
+        },
+    )
+    .unwrap();
+    let peer = snapshot(&phone).device_id;
+    let t = LanPeerTransport::connect(
+        &pc.data_dir,
+        &format!("127.0.0.1:{}", server.port()),
+        Some(&peer),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let pull = || {
+        prefetch_peer_to_inbox(
+            &pc.data_dir,
+            &t,
+            &peer,
+            None,
+            &BTreeSet::from(["vndb:v4492".to_owned()]),
+            &pc.games_provider(),
+        )
+        .unwrap()
+        .1
+    };
+    let queued = || sync_cloud::list_pending_cloud(&pc.data_dir);
+    play(&phone, "first");
+    assert_eq!(pull(), 1);
+    let initial = queued();
+    assert_eq!(initial.len(), 1);
+    assert_eq!(pull(), 0);
+    assert_eq!(queued(), initial);
+    let (dest, old) = sync_cloud::mark_pending_cloud(&pc.data_dir, &pc.game.id, "conflict", None)
+        .unwrap()
+        .unwrap();
+    play(&phone, "second");
+    assert_eq!(pull(), 1);
+    sync_cloud::confirm_pending_cloud(&pc.data_dir, &pc.game.id, Some(&dest), Some(old));
+    let latest = queued();
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].reason, "conflict");
+    assert!(latest[0].generation > old);
+    assert!(!pc.game_dir.join("savedata").join(SLOT).exists());
+    assert!(!dir.join("repo.json").exists());
+}

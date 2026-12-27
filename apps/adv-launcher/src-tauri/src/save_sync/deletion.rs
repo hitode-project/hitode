@@ -21,9 +21,14 @@ pub(super) fn covers(
         if remaining.is_empty() {
             break;
         }
-        if let Ok(Some(rev)) =
-            fetch_remote_revision_cached(data, transport, &head.rev_id, work, set)
-            && rev.content_digest == head.content_digest
+        if let Ok(Some(rev)) = fetch_remote_revision_cached(
+            data,
+            transport,
+            &head.rev_id,
+            work,
+            set,
+            Some(&head.content_digest),
+        ) && rev.content_digest == head.content_digest
         {
             for ancestor in &rev.recent_ancestors {
                 remaining.remove(&(ancestor.rev_id.clone(), ancestor.content_digest.clone()));

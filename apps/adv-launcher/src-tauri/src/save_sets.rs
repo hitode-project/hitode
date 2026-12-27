@@ -1933,6 +1933,31 @@ fn min_location_depth(anchor: Anchor, path: &str) -> usize {
     offset + base
 }
 
+/// Shared by manual locations and incoming manifests before any host access.
+pub(crate) fn validate_portable_location(anchor: Anchor, path: &str) -> Result<(), String> {
+    if is_unsafe_import_target(anchor, path) {
+        return Err(format!(
+            "{path} is a system, program or game asset path, not a save location"
+        ));
+    }
+    let depth = path.split('/').filter(|s| !s.is_empty()).count();
+    if depth < min_location_depth(anchor, path) {
+        return Err(format!(
+            "{path} is a shared folder; choose the game's own folder inside it"
+        ));
+    }
+    if anchor == Anchor::DriveCRoot
+        && path.split('/').next().is_some_and(|p| {
+            p.eq_ignore_ascii_case("users") || p.eq_ignore_ascii_case("programdata")
+        })
+    {
+        return Err(format!(
+            "{path} belongs to the user profile or ProgramData; choose the folder through the picker"
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects a save location the player adds by hand that would make save-set
 /// switches delete files other than saves: system and asset paths, shared
 /// parents, and folders holding programs or game assets.
@@ -1955,26 +1980,7 @@ pub fn validate_save_location(
             return Err("Save location type does not match".into());
         }
     }
-    if is_unsafe_import_target(anchor, path) {
-        return Err(format!(
-            "{path} is a system, program or game asset path, not a save location"
-        ));
-    }
-    let depth = path.split('/').filter(|s| !s.is_empty()).count();
-    if depth < min_location_depth(anchor, path) {
-        return Err(format!(
-            "{path} is a shared folder; choose the game's own folder inside it"
-        ));
-    }
-    if anchor == Anchor::DriveCRoot
-        && path.split('/').next().is_some_and(|p| {
-            p.eq_ignore_ascii_case("users") || p.eq_ignore_ascii_case("programdata")
-        })
-    {
-        return Err(format!(
-            "{path} belongs to the user profile or ProgramData; choose the folder through the picker"
-        ));
-    }
+    validate_portable_location(anchor, path)?;
     if kind == LocationKind::Directory
         && let Some(host) = resolve_host_path(
             anchor,

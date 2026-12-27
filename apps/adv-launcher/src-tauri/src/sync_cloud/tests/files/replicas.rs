@@ -272,3 +272,94 @@ fn audit_synthetic_same_device_conditional_fallback() {
     assert_eq!(late, HeadPut::Changed);
     assert_eq!(doc.seq, 3);
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-10, HOST-SAVE-22
+#[test]
+fn unchanged_cloud_replicas_transfer_no_blob_bodies_and_failed_repairs_stay_pending() {
+    use save_sync::ReportDisposition::{Confirmed, IncompleteRetryable};
+    let dav = MockHttpServer::start(MockKind::WebDav);
+    let phone = TestCloudDevice::new("traffic", "Phone", "v4514");
+    configure_cloud(
+        &phone.data_dir,
+        CloudConfigureInput {
+            backend: CloudBackendConfig::WebDav {
+                url: format!("http://127.0.0.1:{}/dav/traffic", dav.port),
+                username: "fixture".into(),
+                allow_insecure_http: true,
+            },
+            webdav_password: Some("fixture".into()),
+            ..input(&phone.root)
+        },
+    )
+    .unwrap();
+    for n in 0..8 {
+        phone.write_save(&format!("slot{n}.sav"), &[n + 1; 1024]);
+    }
+    assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
+    assert_eq!(dav.blobs.lock().unwrap().writes, 8);
+    *dav.blobs.lock().unwrap() = BlobTraffic::default();
+    for _ in 0..2 {
+        assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
+    }
+    {
+        let count = dav.blobs.lock().unwrap();
+        assert!(count.reads <= 16);
+        assert_eq!(count.bytes, 0);
+        assert_eq!(count.writes, 0);
+    }
+
+    // Simulate a backup that restored one complete envelope at the wrong path.
+    let (key, wrong) = {
+        let mut objects = dav.objects.lock().unwrap();
+        let keys = objects
+            .keys()
+            .filter(|key| key.contains("/blobs/"))
+            .cloned()
+            .collect::<Vec<_>>();
+        let wrong = objects[&keys[1]].clone();
+        objects.insert(keys[0].clone(), wrong.clone());
+        (keys[0].clone(), wrong)
+    };
+    dav.if_match.store(501, Ordering::Release);
+    let pending = run(&phone).unwrap();
+    assert_eq!(pending.disposition(), IncompleteRetryable, "{pending:?}");
+    assert_eq!(dav.objects.lock().unwrap()[&key], wrong);
+    assert!(!list_pending_cloud(&phone.data_dir).is_empty());
+
+    dav.if_match.store(0, Ordering::Release);
+    assert_eq!(run(&phone).unwrap().disposition(), Confirmed);
+    assert_ne!(dav.objects.lock().unwrap()[&key], wrong);
+    assert!(list_pending_cloud(&phone.data_dir).is_empty());
+    for n in 0..8 {
+        assert_eq!(phone.read_save(&format!("slot{n}.sav")), [n + 1; 1024]);
+    }
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-21, HOST-SAVE-22
+#[test]
+fn wrong_local_payload_never_creates_or_repairs_a_repository_blob() {
+    use crate::save_sets::CasStore;
+    let owner = TestCloudDevice::new("bad_local", "Desktop", "v4515");
+    let dir = owner.root.join("repo");
+    fs::create_dir(&dir).unwrap();
+    configure_cloud(&owner.data_dir, input(&dir)).unwrap();
+    let group = audit_open(&owner);
+    let t = group.primary();
+    t.ensure_repo().unwrap();
+    let cas = CasStore::new(&owner.data_dir);
+    let (sha, _) = cas.put_blob("slot.sav", AUDIT_VALUE).unwrap();
+    let (other, _) = cas.put_blob("other.sav", b"unrelated data").unwrap();
+    let wrong = cas.get_raw_blob(&other).unwrap();
+    let good = cas.get_raw_blob(&sha).unwrap();
+    assert!(t.put_blob(&sha, &wrong).is_err());
+    assert!(!dir.join("blobs").exists());
+    t.put_blob(&sha, &good).unwrap();
+    let object = audit_data_file(&dir);
+    fs::write(&object, b"short").unwrap();
+    for bytes in [&wrong[..], b"", b"invalid"] {
+        assert!(t.put_blob(&sha, bytes).is_err());
+        assert_eq!(fs::read(&object).unwrap(), b"short");
+    }
+    t.put_blob(&sha, &good).unwrap();
+    assert_eq!(t.get_blob(&sha).unwrap(), good);
+}

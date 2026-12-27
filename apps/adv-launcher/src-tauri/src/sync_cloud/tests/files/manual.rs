@@ -1,0 +1,124 @@
+//! Files copied by the player have no sync metadata. Their contents count as
+//! local progress under the tracked save directory, independent of file time.
+use super::*;
+use save_sync::ReportDisposition::{Confirmed, NeedsResolution};
+
+fn copy_slot(device: &TestCloudDevice, slot: &str, contents: &[u8]) {
+    let source = device.root.join("manual.sav");
+    fs::write(&source, contents).unwrap();
+    let target = device.game_dir.join("savedata").join(slot);
+    fs::copy(source, &target).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(target)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(946684800))
+        .unwrap();
+}
+
+fn devices() -> (TestCloudDevice, TestCloudDevice, TestCloudDevice) {
+    let player = TestCloudDevice::new("manual_player", "PC", "v6082");
+    let tablet = TestCloudDevice::new("manual_tablet", "Tablet", "v6082");
+    let phone = TestCloudDevice::new("manual_phone", "Phone", "v6082");
+    let one = player.root.join("one");
+    let two = player.root.join("two");
+    for path in [&one, &two] {
+        fs::create_dir(path).unwrap();
+    }
+    configure_cloud(&player.data_dir, input(&one)).unwrap();
+    profiles::configure(&player.data_dir, None, input(&two)).unwrap();
+    configure_cloud(&tablet.data_dir, input(&one)).unwrap();
+    configure_cloud(&phone.data_dir, input(&two)).unwrap();
+    (player, tablet, phone)
+}
+
+fn sync(devices: &[&TestCloudDevice], expected: &[u8]) {
+    for d in devices {
+        let report = run(d).unwrap();
+        assert_eq!(report.disposition(), Confirmed, "{report:?}");
+        assert_eq!(d.read_save(AUDIT_SLOT), expected);
+    }
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn manual_older_files_and_new_slots_relay_through_both_repositories() {
+    let (player, tablet, phone) = devices();
+    let all = [&player, &tablet, &phone];
+    copy_slot(&player, AUDIT_SLOT, b"chapter1");
+    sync(&all, b"chapter1");
+    player.write_save(AUDIT_SLOT, b"chapter2");
+    sync(&all, b"chapter2");
+    // Copy the exact bytes of a superseded revision. This is a new decision.
+    copy_slot(&player, AUDIT_SLOT, b"chapter1");
+    sync(&all, b"chapter1");
+    copy_slot(&player, "second.sav", b"bonus");
+    sync(&all, b"chapter1");
+    let before = audit_heads(&player).works["vndb:v6082"]["default"]
+        .head_rev
+        .clone();
+    copy_slot(&player, AUDIT_SLOT, b"chapter1");
+    sync(&all, b"chapter1");
+    for d in all {
+        assert_eq!(d.read_save("second.sav"), b"bonus");
+    }
+    assert_eq!(
+        audit_heads(&player).works["vndb:v6082"]["default"].head_rev,
+        before
+    );
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn manual_rollback_and_independent_play_remain_two_branches() {
+    let (pc, tablet, phone) = devices();
+    pc.write_save(AUDIT_SLOT, b"old");
+    sync(&[&pc, &tablet, &phone], b"old");
+    pc.write_save(AUDIT_SLOT, b"new");
+    sync(&[&pc, &tablet, &phone], b"new");
+    copy_slot(&pc, AUDIT_SLOT, b"old");
+    tablet.write_save(AUDIT_SLOT, b"another");
+    sync(&[&tablet], b"another");
+    let report = run(&pc).unwrap();
+    assert_eq!(report.disposition(), NeedsResolution, "{report:?}");
+    assert_eq!(pc.read_save(AUDIT_SLOT), b"old");
+    assert_eq!(tablet.read_save(AUDIT_SLOT), b"another");
+    let [SetSyncOutcome::Conflict(conflict)] = report.outcomes.as_slice() else {
+        panic!("missing choice")
+    };
+    let decision = ConflictResolution::KeepBoth {
+        launch_side: save_sync::ConflictSide::Local,
+        remote_rev_id: None,
+        fork_set_name: None,
+    };
+    let result = audit_open(&pc)
+        .resolve(|t| {
+            save_sync::resolve_conflict_core(
+                &pc.game,
+                conflict,
+                &decision,
+                &pc.roots(),
+                &NoopRegistryIo,
+                t,
+                &|| false,
+            )
+        })
+        .unwrap();
+    assert_eq!(result.fork_set_ids.len(), 1);
+    sync(&[&pc, &tablet, &phone], b"old");
+    for d in [&pc, &tablet, &phone] {
+        let index = ensure_game_sets(&d.data_dir, &d.game.id, None).unwrap();
+        assert_eq!(index.set_ids.len(), 2);
+        let fork = index
+            .set_ids
+            .iter()
+            .find(|s| **s != index.active_set_id)
+            .unwrap();
+        let head = load_set_meta(&d.data_dir, fork).unwrap().head_rev.unwrap();
+        let other = crate::save_sets::load_revision(&d.data_dir, fork, &head).unwrap();
+        let data = crate::save_sets::CasStore::new(&d.data_dir)
+            .get_blob(&other.groups[0].files[0].sha256)
+            .unwrap();
+        assert_eq!(data, b"another");
+    }
+}

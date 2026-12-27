@@ -449,7 +449,26 @@ pub fn mark_pending_cloud(
     reason: &str,
     last_error: Option<String>,
 ) -> Result<Option<(String, u64)>, String> {
+    enqueue_cloud(data_dir, game_id, reason, last_error, false)
+}
+
+/// A received save uses the same automatic publication preference as a local
+/// save. Check it under the queue lock, without clearing a pending choice.
+pub(crate) fn enqueue_from_inbox(data_dir: &Path, game_id: &str) -> Result<(), String> {
+    enqueue_cloud(data_dir, game_id, "offline", None, true).map(|_| ())
+}
+
+fn enqueue_cloud(
+    data_dir: &Path,
+    game_id: &str,
+    reason: &str,
+    last_error: Option<String>,
+    from_inbox: bool,
+) -> Result<Option<(String, u64)>, String> {
     let _guard = lock_cloud_state();
+    if from_inbox && !load_cloud_config_unlocked(data_dir).auto_sync_on_exit {
+        return Ok(None);
+    }
     let Some(dest) = active_destination_id_unlocked(data_dir) else {
         return Ok(None);
     };
@@ -463,8 +482,10 @@ pub fn mark_pending_cloud(
         existing.destination_id = dest.clone();
         existing.generation = next_gen;
         existing.updated_at = now;
-        existing.reason = reason.to_owned();
-        existing.last_error = last_error;
+        if !from_inbox || !matches!(existing.reason.as_str(), "auth" | "conflict") {
+            existing.reason = reason.to_owned();
+            existing.last_error = last_error;
+        }
         next_gen
     } else {
         let generation = save_sync::next_delivery_generation(0);
@@ -3604,7 +3625,15 @@ mod tests {
         S3,
     }
 
+    #[derive(Default)]
+    struct BlobTraffic {
+        reads: usize,
+        bytes: usize,
+        writes: usize,
+    }
+
     struct MockHttpServer {
+        blobs: Arc<Mutex<BlobTraffic>>,
         port: u16,
         stop: Arc<AtomicBool>,
         objects: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
@@ -3626,6 +3655,8 @@ mod tests {
             let stop_l = stop.clone();
             let obj_l = objects.clone();
             let auth_l = saw_auth_header.clone();
+            let blobs = Arc::new(Mutex::new(BlobTraffic::default()));
+            let traffic = blobs.clone();
             let if_match = Arc::new(AtomicU16::new(0));
             let if_match_l = if_match.clone();
             thread::spawn(move || {
@@ -3810,6 +3841,17 @@ mod tests {
                                     }
                                 };
 
+                            if path_only.contains("/blobs/") {
+                                let mut count = traffic.lock().unwrap();
+                                match method {
+                                    "GET" => {
+                                        count.reads += 1;
+                                        count.bytes += resp_body.len();
+                                    }
+                                    "PUT" => count.writes += 1,
+                                    _ => {}
+                                }
+                            }
                             let mut resp = format!(
                                 "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n",
                                 resp_body.len()
@@ -3836,6 +3878,7 @@ mod tests {
                 stop,
                 objects,
                 saw_auth_header,
+                blobs,
                 if_match,
             }
         }
