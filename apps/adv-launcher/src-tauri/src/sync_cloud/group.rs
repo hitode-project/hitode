@@ -155,9 +155,16 @@ impl Group {
         running: &dyn Fn() -> bool,
         activity: Option<&crate::game_storage::Activity>,
     ) -> Result<GameSyncReport, String> {
-        let run = |t: &dyn SyncTransport| {
+        self.sync_with(roots.data_dir, |t| {
             save_sync::sync_game_core_with_activity(game, roots, reg, t, running, activity)
-        };
+        })
+    }
+
+    pub(super) fn sync_with(
+        &self,
+        data: &Path,
+        mut run: impl FnMut(&dyn SyncTransport) -> Result<GameSyncReport, String>,
+    ) -> Result<GameSyncReport, String> {
         if let [single] = &self.members[..]
             && self.inbox.is_none()
         {
@@ -169,11 +176,17 @@ impl Group {
             return Ok(report);
         }
         let mut failures = ready.failures;
-        for (dir, t) in ready.members {
+        for (i, (dir, t)) in ready.members.into_iter().enumerate() {
             match run(t) {
                 Ok(result) => {
                     let disposition = result.disposition();
-                    if disposition == ReportDisposition::Confirmed && dir != roots.data_dir {
+                    // This destination advanced between collection and publication.
+                    // Earlier stores did not see the new revision. Leave a retry
+                    // instead of acknowledging the whole group or looping forever.
+                    if i > 0 && result.has_adopted_remote() {
+                        failures.push("a repository advanced during publication".into());
+                    }
+                    if disposition == ReportDisposition::Confirmed && dir != data {
                         touch_cloud_synced(dir, None);
                     }
                     if disposition == ReportDisposition::IncompleteRetryable {

@@ -288,3 +288,66 @@ fn eight_stores_rejoin_after_partitioned_play_without_reviving_rejected_branches
         assert!(list_pending_cloud(&host.data_dir).is_empty());
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-22
+#[test]
+fn a_pull_during_publication_requeues_destinations_already_visited() {
+    use save_sync::ReportDisposition::{Confirmed, IncompleteRetryable};
+    let host = TestCloudDevice::new("race", "Bridge", "v963");
+    let early = TestCloudDevice::new("early", "Phone", "v963");
+    let late = TestCloudDevice::new("late", "Tablet", "v963");
+    let a = host.root.join("a");
+    let b = host.root.join("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    configure_cloud(&host.data_dir, input(&a)).unwrap();
+    profiles::configure(&host.data_dir, None, input(&b)).unwrap();
+    configure_cloud(&early.data_dir, input(&a)).unwrap();
+    configure_cloud(&late.data_dir, input(&b)).unwrap();
+    host.write_save("slot.sav", b"base");
+    assert_eq!(run(&host).unwrap().disposition(), Confirmed);
+    run(&late).unwrap();
+    let group = build_active_cloud_transport(
+        &host.data_dir,
+        Duration::from_secs(2),
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let (dest, generation) = mark_pending_cloud(&host.data_dir, &host.game.id, "offline", None)
+        .unwrap()
+        .unwrap();
+    let mut published = 0;
+    let report = group
+        .sync_with(&host.data_dir, |transport| {
+            if !transport.is_local_only() {
+                if published == 1 {
+                    late.write_save("slot.sav", b"late");
+                    run(&late).unwrap();
+                }
+                published += 1;
+            }
+            save_sync::sync_game_core(
+                &host.game,
+                &host.roots(),
+                &NoopRegistryIo,
+                transport,
+                &|| false,
+            )
+        })
+        .unwrap();
+    let disposition = settle_cloud_report(
+        None,
+        &host.data_dir,
+        &host.game.id,
+        &dest,
+        Some(generation),
+        &report,
+    );
+    assert_eq!(disposition, IncompleteRetryable);
+    assert_eq!(list_pending_cloud(&host.data_dir).len(), 1);
+    assert_eq!(host.read_save("slot.sav"), b"late");
+    assert_eq!(run(&host).unwrap().disposition(), Confirmed);
+    assert!(list_pending_cloud(&host.data_dir).is_empty());
+    run(&early).unwrap();
+    assert_eq!(early.read_save("slot.sav"), b"late");
+}

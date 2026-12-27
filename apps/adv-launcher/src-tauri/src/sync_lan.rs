@@ -196,6 +196,18 @@ pub fn list_pending_lan(data_dir: &Path) -> Vec<PendingLanEntry> {
     load_pending_lan_unlocked(data_dir)
 }
 
+/// A later peer can advance a save after an earlier one was acknowledged.
+/// Queue the other destinations immediately, including peers currently offline.
+fn relay_lan_pull(data: &Path, game: &str, cfg: &LanConfig, source: Option<&str>) {
+    let targets: Vec<_> = cfg
+        .peers
+        .iter()
+        .filter(|peer| Some(peer.device_id.as_str()) != source)
+        .map(|peer| peer.device_id.clone())
+        .collect();
+    mark_pending_lan(data, game, &targets);
+}
+
 pub fn mark_pending_lan(data_dir: &Path, game_id: &str, peer_ids: &[String]) {
     if peer_ids.is_empty() {
         return;
@@ -4863,6 +4875,9 @@ fn sync_game_over_lan_with_app(
         ) {
             applied_from_inbox = inbox_report.has_adopted_remote();
             adopted_any_remote |= applied_from_inbox;
+            if applied_from_inbox {
+                relay_lan_pull(data_dir, &game.id, &cfg, None);
+            }
             final_report = inbox_report;
         }
     }
@@ -4914,7 +4929,10 @@ fn sync_game_over_lan_with_app(
                 unreachable_peers.push(peer.device_name);
                 continue;
             };
-            adopted_any_remote |= report.has_adopted_remote();
+            if report.has_adopted_remote() {
+                adopted_any_remote = true;
+                relay_lan_pull(data_dir, &game.id, &cfg, Some(&peer.device_id));
+            }
             match report.disposition() {
                 save_sync::ReportDisposition::Confirmed => {
                     synced_peers.push(transport.peer_device_name().to_owned());
@@ -4948,7 +4966,10 @@ fn sync_game_over_lan_with_app(
         if collected {
             final_report.outcomes.retain(|outcome| !is_blocker(outcome));
         }
-        adopted_any_remote |= everyone.has_adopted_remote();
+        if everyone.has_adopted_remote() {
+            adopted_any_remote = true;
+            relay_lan_pull(data_dir, &game.id, &cfg, None);
+        }
         final_report.add_later(everyone);
     }
 
@@ -5810,6 +5831,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                         expected_gen,
                     );
                     if report.has_adopted_remote() {
+                        relay_lan_pull(&data_dir, &game.id, &cfg, Some(&peer.device_id));
                         let _ = crate::sync_cloud::enqueue_after_game_exit(app, &game.id);
                     }
                     pushed_games += 1;

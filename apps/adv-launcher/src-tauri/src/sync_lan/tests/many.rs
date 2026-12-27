@@ -322,3 +322,30 @@ fn lan_concurrent_retries_preserve_all_branches_for_one_offline_choice() {
         }
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn lan_bridge_keeps_an_offline_recipient_pending_after_a_pull() {
+    let bridge = TestPeerEnv::new("relay", "Desktop", "v918");
+    let phone = TestPeerEnv::new("source", "Phone", "v918");
+    let tablet = TestPeerEnv::new("absent", "Phone", "v918");
+    let offline = listen(&tablet);
+    let source = listen(&phone);
+    pair(&bridge, &tablet, &offline);
+    pair(&bridge, &phone, &source);
+    drop(offline);
+    play(&phone, "new progress");
+    let pulled = sync(&bridge);
+    assert!(pulled.report.has_adopted_remote());
+    let recipient = snapshot(&tablet).device_id;
+    let pending = || list_pending_lan(&bridge.data_dir);
+    assert_eq!(pending()[0].peer_ids, std::slice::from_ref(&recipient));
+    drop(source);
+    let back = listen(&tablet);
+    let address = format!("127.0.0.1:{}", back.port());
+    touch_peer_seen(&bridge.data_dir, &recipient, "Phone", Some(&address));
+    assert_eq!(sync(&bridge).synced_peers.len(), 1);
+    assert!(pending().is_empty());
+    sync(&tablet);
+    assert_eq!(tablet.read_save(SLOT), b"new progress");
+}

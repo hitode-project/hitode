@@ -269,7 +269,9 @@ Paired LAN sync works by itself and alongside repositories. A device with the
 game can carry progress between its configured repositories and paired peers.
 A sync considers already received LAN saves and reachable repositories together.
 If a repository is offline, the others continue and the game stays pending for
-retry. Concurrent saves need a choice when neither descends from the other.
+retry. A pull also queues other paired peers, including those offline at the
+time. If a later repository supplies a new save during publication, the group
+stays pending so earlier destinations receive it too. Concurrent saves need a choice when neither descends from the other.
 A disconnected device can introduce another choice when it reconnects.
 
 A save repository can also use an existing dedicated directory or SMB share.
