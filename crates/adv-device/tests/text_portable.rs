@@ -2924,6 +2924,17 @@ fn thin_requests_for_missing_windows_families_select_the_regular_substitute() {
     // Families the host has, and families Windows lacks, keep the request.
     assert_eq!(selected("ADV Resource Fixture", 100), 100);
     assert_eq!(selected("Absent Family", 100), 100);
+
+    let (bytes, _, _) = encoding_rs::SHIFT_JIS.encode("ＭＳ ゴシック");
+    let (name, _, _) = encoding_rs::GBK.decode(&bytes);
+    let request = FontRequest {
+        weight: 100,
+        encoding: Encoding::SimplifiedChinese,
+        ..font(&name)
+    };
+    text.set_ansi_encoding(Encoding::SimplifiedChinese);
+    assert_eq!(text.metrics(&request).unwrap().weight, 400);
+    assert_eq!(text.logical_font(&request).unwrap().face, name);
 }
 
 // spec: DEV-FONT-4

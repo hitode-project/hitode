@@ -273,6 +273,7 @@ Outline metrics MUST name the family as enumeration does, except for the aliases
 A catalog substitute missing the requested CJK charset’s sample glyph MUST lose its catalog priority in both selection and enumeration.
 When generic fallbacks tie for that request, a face mapping the sample glyph MUST take precedence over one that lacks it.
 An automatic substitute for a standard Windows family MUST use regular weight for lighter requests.
+This weight rule MUST also cover Shift JIS family names decoded under ANSI code page 936 without changing the requested name or charset.
 **Verification**: Test
 
 ### DEV-FONT-5 Full family enumeration

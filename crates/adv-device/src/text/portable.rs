@@ -829,9 +829,7 @@ impl Backend {
         let request = if request.default.is_none()
             && normalized_weight(request) < 400
             && exact.is_empty()
-            && WINDOWS_FAMILIES
-                .iter()
-                .any(|family| family.names().any(|known| normalized_name(known) == name))
+            && is_windows_family(&name, self.ansi)
         {
             // The standard families have no face lighter than regular: GDI
             // lists the light ones as families of their own. A thin LOGFONT
@@ -1299,6 +1297,28 @@ const WINDOWS_FAMILIES: &[WindowsFamily] = &[
     WindowsFamily("Gulim", Some(("ko-KR", "굴림"))),
     WindowsFamily("Batang", Some(("ko-KR", "바탕"))),
 ];
+
+fn is_windows_family(name: &str, ansi: Option<Encoding>) -> bool {
+    let known = |name: &str| {
+        WINDOWS_FAMILIES
+            .iter()
+            .any(|family| family.names().any(|alias| normalized_name(alias) == name))
+    };
+    if known(name) {
+        return true;
+    }
+    // A translation can switch the ANSI code page to GBK but leave the
+    // Japanese LOGFONTA name in Shift JIS. Recover only its weight policy:
+    // the requested name and Chinese repertoire still govern selection.
+    if ansi != Some(Encoding::SimplifiedChinese) || name.is_ascii() {
+        return false;
+    }
+    let (bytes, _, errors) = encoding_rs::GBK.encode(name);
+    !errors
+        && encoding_rs::SHIFT_JIS
+            .decode_without_bom_handling_and_without_replacement(&bytes)
+            .is_some_and(|original| known(&normalized_name(&original)))
+}
 
 /// Whether a full enumeration lists a family. A leading period marks a
 /// host-private family that host font menus also leave out.

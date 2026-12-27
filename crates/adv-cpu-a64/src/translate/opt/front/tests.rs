@@ -4629,7 +4629,7 @@ fn wave2c_hoisted_fp_neg_abs_masks_unroll2_ldp_stp_ld1r_fmul_elem_and_fcmp_zero(
         },
         &at,
     );
-    let batches = loops::plan(&built.func, &[&loops::vector::Vector]);
+    let batches = loops::plan(&built.func, &[&loops::vector::Vector], false);
     assert_eq!(batches.len(), 1, "expected FP vector strip plan");
     assert!(
         batches[0].plan.body.has_unroll2(),
@@ -4810,7 +4810,7 @@ fn wave2c_pow2_div_to_mul_loop_reduction_and_a64_mem1_guard_band_vs_compact() {
         &at_red,
     );
     assert_eq!(
-        loops::plan(&built_int_red.func, &[&loops::vector::Vector]).len(),
+        loops::plan(&built_int_red.func, &[&loops::vector::Vector], false).len(),
         1,
         "exact-integer i32->f64 loop reduction must vectorize"
     );
@@ -4830,7 +4830,7 @@ fn wave2c_pow2_div_to_mul_loop_reduction_and_a64_mem1_guard_band_vs_compact() {
         &at_red,
     );
     assert!(
-        loops::plan(&built_float_red.func, &[&loops::vector::Vector]).is_empty(),
+        loops::plan(&built_float_red.func, &[&loops::vector::Vector], false).is_empty(),
         "general float loop reduction MUST NOT be vectorized/reassociated"
     );
 
