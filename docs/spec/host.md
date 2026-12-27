@@ -805,6 +805,8 @@ A locked manual backup has its own portable ID even when it first supplied the p
 
 A receiving device can serve a converted backup to a later LAN peer after the original author disconnects.
 
+Unlocking a backup locally keeps it unlocked. After the local original is removed, a separate copy with its portable ID remains usable and is imported only once.
+
 ### HOST-SAVE-13 Native save locations
 
 **Rule**: Windows MUST map user folders to their local locations. Registry access MUST stay within approved game-specific user keys. Remote hints MUST NOT authorize new Windows save destinations.

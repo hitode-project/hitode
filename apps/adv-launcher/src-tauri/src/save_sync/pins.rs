@@ -58,6 +58,17 @@ pub(super) fn passive_id(
     }
 }
 
+/// An unlocked source remains authoritative while it exists. If the
+/// player later deletes it, a peer can supply a copy under the wire ID.
+fn by_alias<T>(local: &str, wire: &str, find: impl Fn(&str) -> Option<T>) -> Option<T> {
+    if local != wire
+        && let Some(original) = find(local)
+    {
+        return Some(original);
+    }
+    find(wire)
+}
+
 pub(super) fn resolve(
     data: &Path,
     state: &SyncLocalState,
@@ -68,7 +79,7 @@ pub(super) fn resolve(
     let local = migration::local_id(state, &meta.set_id, id);
     // A peer that received a legacy head already has a separate local
     // backup at the derived ID. Only the original author needs a fallback.
-    let Some(rev) = load_revision(data, &meta.set_id, local) else {
+    let Some(rev) = by_alias(local, id, |key| load_revision(data, &meta.set_id, key)) else {
         let head = meta.head_rev.as_ref()?;
         if !id.starts_with("pin_") || id != migration::pin_id(work, head) {
             return None;
@@ -251,7 +262,9 @@ fn existing<'a>(
 ) -> Option<&'a SaveRevision> {
     let snap = local?;
     let id = migration::local_id(state, &snap.meta.set_id, wire);
-    snap.all_revs.iter().find(|r| r.rev_id == id)
+    by_alias(id, wire, |key| {
+        snap.all_revs.iter().find(|r| r.rev_id == key)
+    })
 }
 
 impl Incoming {

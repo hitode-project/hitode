@@ -251,3 +251,52 @@ fn unchanged_progress_does_not_authorize_an_unrelated_pin() {
         assert_eq!(locks(&b)[0].rev_id, id);
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn a_removed_alias_source_does_not_hide_a_new_replica() {
+    let net = MemorySyncTransport::new();
+    let [a, b] = ["A", "B"].map(device);
+    a.write_save(SLOT, b"first");
+    let mut original = backup(&a);
+    sync(&a, &net);
+    sync(&b, &net);
+    a.write_save(SLOT, b"next");
+    sync(&a, &net);
+    sync(&b, &net);
+    let wire = passive(&b).pinned_revs[0].clone();
+    assert_ne!(wire, original.rev_id);
+
+    // An unlocked copy is an explicit local choice, even while B keeps it.
+    original.pinned = false;
+    save_revision(&a.data_dir, &original).unwrap();
+    let reads = || net.inner.lock().unwrap().get_rev_calls;
+    let before = reads();
+    sync(&a, &net);
+    sync(&a, &net);
+    assert_eq!(reads(), before);
+    assert!(locks(&a).is_empty());
+
+    // Once the old file is gone B's independent lock can travel back.
+    let old = a
+        .data_dir
+        .join("save-store/sets")
+        .join(&original.set_id)
+        .join("revs")
+        .join(format!("{}.json", original.rev_id));
+    fs::remove_file(&old).unwrap();
+    sync(&a, &net);
+    let received = reads();
+    sync(&a, &net);
+    assert_eq!(reads(), received);
+    assert_eq!(locks(&a).len(), 1);
+    assert_eq!(locks(&a)[0].rev_id, wire);
+    assert_eq!(a.read_save(SLOT).unwrap(), b"next");
+    assert!(!old.exists());
+    let state = load_sync_state(&a.data_dir).unwrap();
+    let (pin, kind) =
+        crate::save_sync::pins::resolve(&a.data_dir, &state, &active(&a), WORK, &wire)
+            .expect("passive LAN must serve the newly received replica");
+    assert_eq!(kind, SyncRevisionKind::ManualPinned);
+    assert_eq!(pin.rev_id, wire);
+}
