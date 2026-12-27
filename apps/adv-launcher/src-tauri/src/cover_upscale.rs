@@ -216,9 +216,12 @@ fn ensure_fdat_model(app_data_dir: &Path, spec: FdatModelSpec) -> Result<Vec<u8>
         return Ok(existing);
     }
 
-    let client = reqwest::blocking::Client::builder()
+    let builder = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(120))
-        .user_agent("hitode-launcher")
+        .user_agent("hitode-launcher");
+    #[cfg(target_os = "android")]
+    let builder = builder.tls_certs_only(crate::metadata::system_certificates()?);
+    let client = builder
         .build()
         .map_err(|e| format!("failed to build model download client: {e}"))?;
     let range = format!("bytes={}-{}", spec.deflate_start, spec.deflate_end);
