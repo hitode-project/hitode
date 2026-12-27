@@ -1,5 +1,7 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "游戏进程写入": ["Written by the game process", "ゲームプロセスが書き込みました"],
+  "游玩期间发生变化，写入来源未知": ["Changed during play, writer unknown", "プレイ中に変更されました。書き込み元は不明です"],
   "如需进程追踪，请在默认目录为所有用户安装 Hitode，并确认 Hitode Save Observer 服务正在运行。": ["For process tracing, install Hitode for all users in the default folder and check that Hitode Save Observer is running.", "プロセス追跡には、既定の場所に全ユーザー向けにインストールし、Hitode Save Observer が動作していることを確認してください。"],
   "已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。": ["ETW tracked the game process. Review new locations before including them in backups.", "ETW でゲームプロセスを追跡しました。新しい場所は確認後にバックアップに含まれます。"],
   "跨设备游玩": ["Play across devices", "ほかの端末でプレイ"],

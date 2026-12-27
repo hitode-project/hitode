@@ -78,6 +78,9 @@ pub enum CandidateReason {
     OverflowedDirectory,
     AuxProgram,
     StaticProbe,
+    /// Windows UI only. Never written to a portable profile.
+    GameWrite,
+    SessionChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1926,8 +1929,8 @@ pub(crate) fn observe_windows(
     let shared = games
         .iter()
         .any(|g| g.id != game_id && g.folder == game.folder);
-    let mut obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
-    evidence.merge(&roots, &profile, &mut local, &mut obs);
+    let obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
+    evidence.merge(&roots, &profile, &mut local);
     local.write(&data_dir, game_id)?;
     if obs.entries.is_empty() && obs.candidates.is_empty() {
         return Ok(());

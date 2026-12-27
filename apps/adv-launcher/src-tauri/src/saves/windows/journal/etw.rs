@@ -312,15 +312,17 @@ impl Trace {
         &mut self,
         pid: u32,
         handle: windows_sys::Win32::Foundation::HANDLE,
-        owner: Option<String>,
+        verified: Option<(String, u32)>,
     ) -> Option<()> {
         let folder = native::folder(handle)?;
         let created = native::creation_time(handle)?;
         let mut context = self.context.take()?;
         context.root = pid;
         context.created = created;
-        context.session = service::session(pid)?;
-        context.owner = owner.or_else(|| native::owner(handle))?;
+        (context.owner, context.session) = match verified {
+            Some(verified) => verified,
+            None => (native::owner(handle)?, service::session(pid)?),
+        };
         context.pids.insert(pid);
         context.folder = folder;
         let reader = self.consumer;

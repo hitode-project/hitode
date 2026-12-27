@@ -15,10 +15,12 @@
     ],
     "CandidateReason": [
       "auxProgram",
+      "gameWrite",
       "largeDirectory",
       "largeFile",
       "nonSaveDirectory",
       "overflowedDirectory",
+      "sessionChange",
       "staticProbe"
     ],
     "ImportMode": [

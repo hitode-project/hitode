@@ -98,26 +98,29 @@ fn ready(file: &File, n: u32, timeout: Duration) -> bool {
     false
 }
 
+fn connect(name: PCWSTR) -> Option<File> {
+    // SAFETY: local pipe with explicit access. No write or identification
+    // before verifying the running SCM service, even on a name collision.
+    unsafe {
+        let handle = CreateFileW(
+            name,
+            FILE_GENERIC_READ | FILE_WRITE_DATA,
+            0,
+            null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
+            null_mut(),
+        );
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        Some(File::from_raw_handle(handle))
+    }
+}
 pub(super) struct Broker(File);
 impl Broker {
     pub(super) fn prepare() -> Option<Self> {
-        // SAFETY: local pipe with explicit access. No write or identification
-        // before verifying the running SCM service, even on a name collision.
-        let mut file = unsafe {
-            let handle = CreateFileW(
-                PIPE,
-                FILE_GENERIC_READ | FILE_WRITE_DATA,
-                0,
-                null(),
-                OPEN_EXISTING,
-                SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION,
-                null_mut(),
-            );
-            if handle == INVALID_HANDLE_VALUE {
-                return None;
-            }
-            File::from_raw_handle(handle)
-        };
+        let mut file = connect(PIPE)?;
         if !verified_server(file.as_raw_handle()) {
             return None;
         }
@@ -149,9 +152,14 @@ impl Broker {
         if size > MAX_BYTES {
             return None;
         }
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut data = vec![0; size];
         for chunk in data.chunks_mut(8192) {
-            if !ready(&self.0, chunk.len() as u32, Duration::from_secs(2)) {
+            if !ready(
+                &self.0,
+                chunk.len() as u32,
+                deadline.checked_duration_since(Instant::now())?,
+            ) {
                 return None;
             }
             self.0.read_exact(chunk).ok()?;
@@ -223,14 +231,18 @@ fn serve(mut pipe: &File) -> Option<()> {
     let mut data = [0; 4];
     pipe.read_exact(&mut data).ok()?;
     let pid = u32::from_le_bytes(data);
-    if session(client)? != session(pid)? || client == pid {
-        return None;
-    }
-    let target = as_caller(pipe, || {
+    let (target, session_id) = as_caller(pipe, || {
         let game = process(pid)?;
-        (owner == native::owner(game.as_raw_handle())?).then_some(game)
+        let session_id = session(pid)?;
+        if client == pid
+            || session(client)? != session_id
+            || owner != native::owner(game.as_raw_handle())?
+        {
+            return None;
+        }
+        Some((game, session_id))
     })?;
-    trace.attach(pid, target.as_raw_handle(), Some(owner))?;
+    trace.attach(pid, target.as_raw_handle(), Some((owner, session_id)))?;
     pipe.write_all(&[1]).ok()?;
     let _retain = (caller, target);
     if !ready(pipe, 1, Duration::from_secs(24 * 3600)) {
@@ -241,7 +253,11 @@ fn serve(mut pipe: &File) -> Option<()> {
     if done != [0] {
         return None;
     }
-    let bytes = serde_json::to_vec(&trace.finish()).ok()?;
+    reply(pipe, &trace.finish())
+}
+
+fn reply(mut pipe: &File, changes: &Changes) -> Option<()> {
+    let bytes = serde_json::to_vec(changes).ok()?;
     if bytes.len() > MAX_BYTES {
         return None;
     }
@@ -265,7 +281,7 @@ fn serve(mut pipe: &File) -> Option<()> {
     Some(())
 }
 
-fn listen() -> Option<File> {
+fn listen(name: PCWSTR) -> Option<File> {
     let mut sd = null_mut();
     // SAFETY: local authenticated clients get data access only, without
     // FILE_CREATE_PIPE_INSTANCE. The descriptor is copied on creation.
@@ -285,7 +301,7 @@ fn listen() -> Option<File> {
             bInheritHandle: 0,
         };
         let pipe = CreateNamedPipeW(
-            PIPE,
+            name,
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
             1,
@@ -324,7 +340,7 @@ unsafe extern "system" fn main_service(_: u32, _: *mut *mut u16) {
         dwControlsAccepted: SERVICE_ACCEPT_STOP,
         ..Default::default()
     };
-    if let Some(pipe) = listen() {
+    if let Some(pipe) = listen(PIPE) {
         // SAFETY: valid status handle and initialized status record.
         unsafe {
             SetServiceStatus(status, &state);
@@ -372,5 +388,76 @@ pub(crate) fn run() {
     // SAFETY: terminated table lives until dispatch returns.
     unsafe {
         StartServiceCtrlDispatcherW(table.as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair() -> (File, Broker) {
+        let name: Vec<u16> = format!(
+            r"\\.\pipe\{}",
+            crate::save_sets::new_random_id("observer-test")
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect();
+        let server = listen(name.as_ptr()).expect("local test pipe");
+        let file = connect(name.as_ptr()).expect("interactive data rights");
+        assert!(!verified_server(file.as_raw_handle()));
+        (server, Broker(file))
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn pipe_ends_on_loss_and_never_decodes_part_of_a_reply() {
+        let (server, broker) = pair();
+        drop(server);
+        assert!(broker.finish().is_none());
+        for size in [80, MAX_BYTES as u32 + 1] {
+            let (mut server, broker) = pair();
+            server.write_all(&size.to_le_bytes()).unwrap();
+            server.write_all(b"{}").unwrap();
+            let thread = thread::spawn(move || {
+                assert!(ready(&server, 1, Duration::from_secs(2)));
+                // SAFETY: this test owns the connected named pipe.
+                unsafe { DisconnectNamedPipe(server.as_raw_handle()) };
+            });
+            assert!(broker.finish().is_none());
+            thread.join().unwrap();
+        }
+    }
+
+    // spec: HOST-SAVE-16
+    #[test]
+    fn local_pipe_transfers_changes_larger_than_one_buffer() {
+        let (mut server, mut broker) = pair();
+        let worker = thread::spawn(move || {
+            assert!(ready(&server, 4, Duration::from_secs(2)));
+            let mut pid = [0; 4];
+            server.read_exact(&mut pid).unwrap();
+            let pid = u32::from_le_bytes(pid);
+            assert_eq!(pid, std::process::id());
+            assert!(as_caller(&server, || native::owner(process(pid)?.as_raw_handle())).is_some());
+            server.write_all(&[1]).unwrap();
+            assert!(ready(&server, 1, Duration::from_secs(2)));
+            let mut end = [9];
+            server.read_exact(&mut end).unwrap();
+            assert_eq!(end, [0]);
+            let changes = Changes {
+                files: (0..400)
+                    .map(|i| format!("{i}/{}.sav", "音".repeat(90)))
+                    .collect(),
+                incomplete: true,
+                ..Default::default()
+            };
+            reply(&server, &changes).unwrap();
+        });
+        broker.attach(std::process::id()).unwrap();
+        let changes = broker.finish().unwrap();
+        assert_eq!(changes.files.len(), 400);
+        assert!(changes.incomplete);
+        worker.join().unwrap();
     }
 }

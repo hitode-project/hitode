@@ -5,7 +5,7 @@ mod etw;
 mod native;
 pub(crate) mod service;
 use super::*;
-use crate::saves::{Observation, ObservationCandidate, is_known_save_dir_name};
+use crate::saves::is_known_save_dir_name;
 use std::collections::BTreeSet;
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
@@ -33,6 +33,7 @@ impl Coverage {
 pub(crate) struct Evidence {
     keys: BTreeSet<String>,
     files: BTreeSet<(Anchor, String)>,
+    writes: BTreeSet<(Anchor, String)>,
     coverage: Coverage,
 }
 
@@ -116,11 +117,16 @@ impl Evidence {
         {
             return;
         }
-        if self.files.len() >= LIMIT {
+        let files = if attributed {
+            &mut self.writes
+        } else {
+            &mut self.files
+        };
+        if files.len() >= LIMIT {
             self.coverage = Coverage::Incomplete;
             return;
         }
-        self.files.insert((anchor, path));
+        files.insert((anchor, path));
     }
 
     pub(crate) fn merge(
@@ -128,7 +134,6 @@ impl Evidence {
         roots: &save_sets::HostRoots<'_>,
         profile: &SaveProfile,
         local: &mut Permissions,
-        obs: &mut Observation,
     ) {
         local.discovery = Some(self.coverage);
         for key in self.keys {
@@ -141,7 +146,16 @@ impl Evidence {
             }
         }
         let mut pending = BTreeSet::new();
-        for (anchor, path) in self.files {
+        let written = self
+            .writes
+            .into_iter()
+            .map(|entry| (entry, CandidateReason::GameWrite));
+        let observed = self
+            .files
+            .into_iter()
+            .map(|entry| (entry, CandidateReason::SessionChange));
+        let now = crate::library::now();
+        for ((anchor, path), reason) in written.chain(observed) {
             if is_ignored(profile, anchor, &path) || local.allows(anchor, &path, LocationKind::File)
             {
                 continue;
@@ -170,24 +184,42 @@ impl Evidence {
                 }
                 _ => (path, LocationKind::File),
             };
-            if pending.len() >= 64 {
-                local.discovery = Some(Coverage::Incomplete);
-                break;
-            }
             if !pending.insert((anchor, path.to_lowercase()))
-                || obs
-                    .candidates
-                    .iter()
-                    .any(|c| c.anchor == anchor && ci_is_under(&path, &c.path))
                 || save_sets::validate_save_location(anchor, &path, kind, roots).is_err()
             {
                 continue;
             }
-            obs.candidates.push(ObservationCandidate {
+            if let Some(previous) = local
+                .journal
+                .iter_mut()
+                .find(|candidate| candidate.anchor == anchor && ci_eq(&candidate.path, &path))
+            {
+                if reason == CandidateReason::GameWrite {
+                    previous.reason = reason;
+                }
+                previous.last_seen_at = now;
+                continue;
+            }
+            if local.journal.len() >= 64 {
+                local.discovery = Some(Coverage::Incomplete);
+                if reason != CandidateReason::GameWrite {
+                    break;
+                }
+                let Some(index) = local
+                    .journal
+                    .iter()
+                    .position(|candidate| candidate.reason == CandidateReason::SessionChange)
+                else {
+                    break;
+                };
+                local.journal.remove(index);
+            }
+            local.journal.push(TrackedCandidate {
                 anchor,
                 path,
                 kind,
-                reason: CandidateReason::StaticProbe,
+                reason,
+                last_seen_at: now,
             });
         }
     }
@@ -312,6 +344,44 @@ mod tests {
             )])
         );
     }
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn game_writes_keep_priority_over_unattributed_changes_and_stay_local() {
+        let dir = std::env::temp_dir().join(save_sets::new_random_id("journal"));
+        fs::create_dir(&dir).unwrap();
+        let roots = save_sets::HostRoots {
+            data_dir: &dir,
+            game_folder: &dir,
+            drive_c: Path::new(""),
+            exe: "app.exe",
+            program_files: None,
+            codepage: 932,
+        };
+        let mut profile = SaveProfile::default();
+        let mut local = Permissions::default();
+        let mut noise = Evidence::default();
+        let folder = dir.join("studio");
+        fs::create_dir(&folder).unwrap();
+        for i in 0..65 {
+            let name = format!("studio/{i}.sav");
+            fs::write(dir.join(&name), b"data").unwrap();
+            noise.add(Anchor::GameDir, name, false);
+        }
+        noise.merge(&roots, &profile, &mut local);
+        let mut traced = Evidence::default();
+        fs::write(folder.join("last.sav"), b"data").unwrap();
+        traced.add(Anchor::GameDir, "studio/last.sav".into(), true);
+        traced.merge(&roots, &profile, &mut local);
+        assert_eq!(local.discovery, Some(Coverage::Incomplete));
+        assert!(profile.candidates.is_empty() && local.files.is_empty());
+        local.show_hints(&mut profile);
+        assert_eq!(profile.candidates.len(), 64);
+        assert_eq!(profile.candidates[0].reason, CandidateReason::GameWrite);
+        assert_eq!(profile.candidates[1].reason, CandidateReason::SessionChange);
+        assert_eq!(profile.candidates[0].path, "studio/last.sav");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // spec: HOST-SAVE-15
     #[test]
     fn overflow_and_bystanders_never_grant_access() {

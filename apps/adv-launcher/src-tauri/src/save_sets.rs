@@ -8217,6 +8217,8 @@ mod tests {
                     CandidateReason::NonSaveDirectory,
                     CandidateReason::OverflowedDirectory,
                     CandidateReason::AuxProgram,
+                    CandidateReason::GameWrite,
+                    CandidateReason::SessionChange,
                     CandidateReason::StaticProbe,
                 ]),
                 "RevisionKind": values(&[

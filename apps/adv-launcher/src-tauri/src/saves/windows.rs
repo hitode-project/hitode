@@ -191,6 +191,8 @@ pub(crate) struct Permissions {
     hints: Vec<GroupHint>,
     registry_hints: Vec<String>,
     #[serde(default)]
+    journal: Vec<TrackedCandidate>,
+    #[serde(default)]
     pub(super) discovery: Option<journal::Coverage>,
 }
 
@@ -223,6 +225,8 @@ impl Permissions {
 
     pub(crate) fn set_file(&mut self, anchor: Anchor, path: &str, kind: Option<LocationKind>) {
         self.files
+            .retain(|f| f.anchor != anchor || !ci_is_under(&f.path, path));
+        self.journal
             .retain(|f| f.anchor != anchor || !ci_is_under(&f.path, path));
         self.hints
             .retain(|f| f.anchor != anchor || !ci_is_under(&f.path, path));
@@ -321,6 +325,26 @@ impl Permissions {
                 });
             }
         }
+        // This projection is returned to the local UI, never to a peer.
+        for hint in self.journal {
+            if is_ignored(profile, hint.anchor, &hint.path) {
+                continue;
+            }
+            if let Some(existing) = profile
+                .candidates
+                .iter_mut()
+                .find(|entry| entry.anchor == hint.anchor && ci_eq(&entry.path, &hint.path))
+            {
+                if hint.reason == CandidateReason::GameWrite && existing.kind == hint.kind {
+                    existing.reason = hint.reason;
+                }
+            } else {
+                profile.candidates.push(hint);
+            }
+        }
+        profile
+            .candidates
+            .sort_by_key(|hint| hint.reason != CandidateReason::GameWrite);
         for path in self.registry_hints {
             if !profile.registry_keys.iter().any(|r| ci_eq(&r.path, &path)) {
                 profile.registry_keys.push(TrackedRegistryKey {

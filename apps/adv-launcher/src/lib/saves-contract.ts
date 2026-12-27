@@ -223,10 +223,12 @@ export const saveContract = {
     Anchor: values<Anchor>()(["driveCRoot", "gameDir", "programData", "programFiles", "userProfile"]),
     CandidateReason: values<CandidateReason>()([
       "auxProgram",
+      "gameWrite",
       "largeDirectory",
       "largeFile",
       "nonSaveDirectory",
       "overflowedDirectory",
+      "sessionChange",
       "staticProbe",
     ]),
     ImportMode: values<ImportMode>()(["merge", "replace"]),

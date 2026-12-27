@@ -11,6 +11,8 @@ export type CandidateReason =
   | "nonSaveDirectory"
   | "overflowedDirectory"
   | "auxProgram"
+  | "gameWrite"
+  | "sessionChange"
   | "staticProbe";
 
 export interface TrackedLocation {
@@ -336,6 +338,10 @@ export function formatCandidateReason(reason: CandidateReason): string {
       return t("较大目录");
     case "overflowedDirectory":
       return t("写入频繁的目录");
+    case "gameWrite":
+      return t("游戏进程写入");
+    case "sessionChange":
+      return t("游玩期间发生变化，写入来源未知");
     case "staticProbe":
       return t("扫描发现");
   }
