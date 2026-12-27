@@ -390,6 +390,17 @@ pub fn refresh(ext: &mut Ext) -> bool {
     queued
 }
 
+/// A native dialog takes input without presenting a frame (WINE-UI-7).
+pub fn has_activatable_dialog(ext: &Ext) -> bool {
+    let children = |parent| windows(ext).filter(|w| w.parent == parent).collect();
+    windows(ext).any(|info| {
+        info.ex_style & WS_EX_NOACTIVATE == 0
+            && super::window(ext, info.hwnd)
+                .is_some_and(|w| w.visible && !w.minimized() && w.style & WS_DISABLED == 0)
+            && is_dialog(info, &children)
+    })
+}
+
 /// The dialogs on screen, as the host shows them natively.
 pub fn dialogs(ext: &Ext) -> DialogSet {
     let all: Vec<&Info> = windows(ext).collect();
@@ -2236,6 +2247,56 @@ mod tests {
         assert!(!active.load(Ordering::Acquire));
         assert!(!projected(&ext, 1));
         assert!(menu_bar(&ext).popup.is_none());
+    }
+
+    // spec: WINE-UI-7
+    #[test]
+    fn dialog_activation_tracks_live_window_state_between_reads() {
+        use crate::user::{Window, Windows};
+        let mut ext = Ext::default();
+        projection(&mut ext).parts.insert(
+            1,
+            Part {
+                windows: vec![
+                    Info {
+                        hwnd: 1,
+                        class: "#32770".into(),
+                        style: WS_VISIBLE,
+                        ..Default::default()
+                    },
+                    Info {
+                        hwnd: 2,
+                        parent: 1,
+                        class: "Button".into(),
+                        style: WS_VISIBLE,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        for (visible, style, active) in [
+            (true, 0, true),
+            (true, WS_DISABLED, false),
+            (true, WS_MINIMIZE, false),
+            (false, 0, false),
+            (true, 0, true),
+        ] {
+            ext.get_or_default::<Windows>().0.insert(
+                1,
+                Window {
+                    visible,
+                    style,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(has_activatable_dialog(&ext), active);
+        }
+        projection(&mut ext).parts.get_mut(&1).unwrap().windows[0].ex_style = WS_EX_NOACTIVATE;
+        assert!(!has_activatable_dialog(&ext));
+        projection(&mut ext).parts.get_mut(&1).unwrap().windows[0].ex_style = 0;
+        forget(&mut ext, 1);
+        assert!(!has_activatable_dialog(&ext));
     }
 
     #[test]

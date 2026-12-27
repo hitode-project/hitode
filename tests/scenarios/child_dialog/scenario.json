@@ -1,0 +1,6 @@
+{
+  "spec": ["WINE-UI-7", "WINE-SES-12"],
+  "exe": "child_dialog.exe",
+  "args": ["--auto-dialog-ms", "50"],
+  "seconds": 10
+}

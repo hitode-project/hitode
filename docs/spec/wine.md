@@ -467,6 +467,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 **Rule**: A shown top-level window MUST be read before its first flush. A dialog the host projects, such as a message box, MUST NOT present frames. Its icon MUST NOT show as an unavailable control.
 **Verification**: Test
 
+While a child process shows an activatable native dialog, it MUST receive input even when another process continues to present frames. When the last such dialog closes or hides, input MUST return to the last presenter without waiting for a new frame or process exit.
+
 ### WINE-UI-10 Native dialog controls
 
 **Rule**: A top-level dialog MUST show natively only while every shown control in it has a native kind from the list below. Otherwise the whole dialog MUST stay its own painting as a plane (WINE-GFX-10). A control MUST show only while its parents show.
