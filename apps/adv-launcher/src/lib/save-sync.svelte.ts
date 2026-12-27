@@ -7,6 +7,7 @@ import type { LaunchFingerprint } from "./saves.svelte";
 import {
   classifyCloudErrorText,
   cloudAttentionTone,
+  choiceDelivered,
   hasRetryablePending,
   isCloudReportConfirmed,
   LAN_HEARTBEAT_INTERVAL_MS,
@@ -200,6 +201,7 @@ export type CompatMismatch = {
   localSetId: string;
   syncSetId: string;
   remoteRevId: string;
+  remoteDigest?: string;
   remoteDeviceName: string;
   remoteDeviceId?: string;
   localCompat?: LaunchFingerprint | null;
@@ -250,6 +252,7 @@ export type LanSyncSummary = {
   syncedPeers: string[];
   unreachablePeers: string[];
   appliedFromInbox: boolean;
+  incompleteConflict?: boolean;
 };
 
 /** Extracts the first conflict from a sync report, if any. */
@@ -1048,11 +1051,13 @@ export async function probeLanPresence(full = false): Promise<LanProbeResult> {
   });
 }
 
+type CloudDelivery = { followUp?: GameSyncReport };
+
 export async function resolveSyncConflictCloud(
   gameId: string,
   conflict: SyncConflict,
   resolution: ConflictResolution,
-): Promise<ConflictResolutionResult> {
+): Promise<ConflictResolutionResult & CloudDelivery> {
   if (!inTauri) {
     return {
       mergedRevId: "rev_merged_cloud",
@@ -1060,7 +1065,7 @@ export async function resolveSyncConflictCloud(
       forkSetIds: [],
     };
   }
-  return call<ConflictResolutionResult>(
+  return call<ConflictResolutionResult & CloudDelivery>(
     "save_sync_resolve_conflict_cloud",
     { gameId, conflict, resolution },
     { mergedRevId: "", activeSetId: "" },
@@ -1071,11 +1076,11 @@ export async function resolveSyncCompatCloud(
   gameId: string,
   mismatch: CompatMismatch,
   resolution: CompatResolution,
-): Promise<SetSyncOutcome> {
+): Promise<SetSyncOutcome & CloudDelivery> {
   if (!inTauri) {
     return { action: "upToDate", syncSetId: mismatch.syncSetId, revId: mismatch.remoteRevId };
   }
-  return call<SetSyncOutcome>(
+  return call<SetSyncOutcome & CloudDelivery>(
     "save_sync_resolve_compat_cloud",
     { gameId, mismatch, resolution },
     { action: "upToDate", syncSetId: mismatch.syncSetId, revId: null },
@@ -1465,6 +1470,15 @@ class CloudSyncStore {
   }
 
   /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
+  async afterChoice(gameId: string, { followUp }: CloudDelivery): Promise<void> {
+    // The backend also compares generations. Never clear a newer task on
+    // the strength of an earlier choice, even for the same game.
+    const pending = await this.refreshPending();
+    if (choiceDelivered(gameId, followUp, pending)) {
+      this.markSynced(gameId);
+    }
+  }
+
   markSynced(gameId?: string): void {
     if (!this.enabled) return;
     const now = Date.now();

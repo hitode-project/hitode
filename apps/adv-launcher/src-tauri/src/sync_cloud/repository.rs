@@ -250,6 +250,10 @@ impl SyncTransport for RepositoryTransport {
         &self.effective_transport_id
     }
 
+    fn initial_transport_id(&self) -> &str {
+        self.store.transport_id()
+    }
+
     fn ensure_existing_repo(&self) -> Result<RemoteRepoMeta, String> {
         match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
             ObjectGet::Found { bytes, .. } => self.adopt_existing_repo(&bytes),

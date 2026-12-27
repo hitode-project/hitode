@@ -122,3 +122,47 @@ fn manual_rollback_and_independent_play_remain_two_branches() {
         assert_eq!(data, b"another");
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn repeated_manual_restores_are_not_stale_devices_or_concurrent_progress() {
+    let (pc, tablet, phone) = devices();
+    pc.write_save(AUDIT_SLOT, b"start");
+    sync(&[&pc, &tablet, &phone], b"start");
+    let mut previous = audit_heads(&pc).works["vndb:v6082"]["default"]
+        .head_rev
+        .clone();
+    for n in 0..6 {
+        let chapter = format!("progress {n}");
+        // The phone sleeps while the tablet and PC advance.
+        tablet.write_save(AUDIT_SLOT, chapter.as_bytes());
+        sync(&[&tablet, &pc], chapter.as_bytes());
+        // A stale phone must catch up without prompting, even with a changed mtime.
+        copy_slot(&phone, AUDIT_SLOT, b"start");
+        sync(&[&phone], chapter.as_bytes());
+        let advanced = audit_heads(&pc).works["vndb:v6082"]["default"]
+            .head_rev
+            .clone();
+        assert_ne!(advanced, previous);
+        // Identical old bytes copied over the new slot are an intentional rollback.
+        copy_slot(&pc, AUDIT_SLOT, b"start");
+        sync(&[&pc, &phone, &tablet], b"start");
+        let restored = audit_heads(&pc).works["vndb:v6082"]["default"]
+            .head_rev
+            .clone();
+        assert_ne!(restored, previous);
+        assert_ne!(restored, advanced);
+        let group = audit_open(&pc);
+        group.primary().ensure_repo().unwrap();
+        assert!(
+            group
+                .primary()
+                .get_revision(&restored)
+                .unwrap()
+                .unwrap()
+                .parent_revs
+                .contains(&advanced)
+        );
+        previous = restored;
+    }
+}

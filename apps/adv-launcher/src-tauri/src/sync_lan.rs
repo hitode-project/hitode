@@ -4758,6 +4758,8 @@ pub struct LanSyncSummary {
     pub synced_peers: Vec<String>,
     pub unreachable_peers: Vec<String>,
     pub applied_from_inbox: bool,
+    #[serde(default)]
+    pub incomplete_conflict: bool,
 }
 
 /// Whether the player has to choose before the set can go on.
@@ -4917,6 +4919,7 @@ fn sync_game_over_lan_with_app(
             synced_peers: Vec::new(),
             unreachable_peers: Vec::new(),
             applied_from_inbox: false,
+            incomplete_conflict: false,
         });
     }
 
@@ -4950,6 +4953,7 @@ fn sync_game_over_lan_with_app(
             synced_peers: Vec::new(),
             unreachable_peers: Vec::new(),
             applied_from_inbox,
+            incomplete_conflict: false,
         });
     }
 
@@ -5043,6 +5047,7 @@ fn sync_game_over_lan_with_app(
         synced_peers,
         unreachable_peers,
         applied_from_inbox,
+        incomplete_conflict: blocked && !collected,
     })
 }
 

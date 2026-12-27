@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  choiceDelivered,
   classifyCloudErrorText,
   CLOUD_PROBE_COOLDOWN_MS,
   CLOUD_RETRY_BACKOFF_MS,
@@ -131,4 +132,15 @@ test("retry backoff stays bounded and applies jitter cleanly", () => {
   assert.equal(nextRetryBackoffMs(99, 0.5), CLOUD_RETRY_BACKOFF_MS[CLOUD_RETRY_BACKOFF_MS.length - 1]);
   assert.ok(nextRetryBackoffMs(1, 0) < CLOUD_RETRY_BACKOFF_MS[1]!);
   assert.ok(nextRetryBackoffMs(1, 1) > CLOUD_RETRY_BACKOFF_MS[1]!);
+});
+
+// spec: HOST-SAVE-22
+test("a local choice cannot acknowledge a later edit, partial publication or new conflict", () => {
+  const done = { workKey: "custom:work", outcomes: [{ action: "upToDate" }] };
+  assert.equal(choiceDelivered("one", undefined, []), false);
+  assert.equal(choiceDelivered("one", done, [{ gameId: "two" }]), true);
+  assert.equal(choiceDelivered("one", done, [{ gameId: "one" }]), false);
+  for (const action of ["conflict", "skipped", "compatForkRequired"]) {
+    assert.equal(choiceDelivered("one", { ...done, outcomes: [{ action }] }, []), false);
+  }
 });

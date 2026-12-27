@@ -41,6 +41,7 @@
 
 mod collection;
 mod deletion;
+mod migration;
 pub(crate) use collection::Collection;
 pub(crate) mod history;
 
@@ -163,6 +164,10 @@ pub struct SyncLocalState {
     history: BTreeMap<String, history::Sharing>,
     #[serde(default)]
     history_preferences: library::play_history::Preferences,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retirements: Vec<migration::Retirement>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pin_aliases: BTreeMap<String, BTreeMap<String, String>>,
     /// Explicit manual cross-device work-key overrides (`local_game_id -> work_key`).
     #[serde(default)]
     pub work_key_overrides: BTreeMap<String, String>,
@@ -914,6 +919,10 @@ pub trait SyncTransport: Sync {
         false
     }
     fn transport_id(&self) -> &str;
+    /// The first publication can predate pinning the repository ID.
+    fn initial_transport_id(&self) -> &str {
+        self.transport_id()
+    }
     /// True for read-only local inbox transports that must never record
     /// external publish confirmations or mutate remote head caches for self.
     fn is_local_only(&self) -> bool {
@@ -2420,8 +2429,13 @@ fn download_pinned_backups(
     expected_sync_set_id: &str,
 ) -> Result<Vec<SaveRevision>, String> {
     let mut fetched = Vec::new();
+    if pinned_revs.is_empty() {
+        return Ok(fetched);
+    }
+    let state = load_sync_state(data_dir)?;
     for rev_id in pinned_revs {
-        if !valid_id(rev_id) || load_revision(data_dir, local_set_id, rev_id).is_some() {
+        let local_id = migration::local_id(&state, local_set_id, rev_id);
+        if !valid_id(rev_id) || load_revision(data_dir, local_set_id, local_id).is_some() {
             continue;
         }
         let (remote_rev, _) = download_revision_and_blobs(
@@ -2589,7 +2603,6 @@ struct Phase1Snapshot {
     identity: DeviceIdentity,
     work_key: String,
     /// Keys this game used until now.
-    former_keys: BTreeSet<String>,
     has_pending_tx: bool,
     is_temporary_active: bool,
     local_sets: BTreeMap<String, LocalSetSnapshot>,
@@ -2618,7 +2631,6 @@ fn phase1_collect_local(
     ) else {
         return Ok(None);
     };
-    let mut former_keys = BTreeSet::new();
     let index =
         ensure_game_sets(data_dir, &game.id, Some(work_key.clone())).map_err(|e| e.to_string())?;
     refresh_active_local_head(game, &index, roots, reg_io, &identity)?;
@@ -2636,11 +2648,15 @@ fn phase1_collect_local(
         if meta.work_key.as_deref() != Some(work_key.as_str()) {
             if let Some(former) = meta.work_key.replace(work_key.clone()) {
                 let ssid = ensure_sync_set_id(data_dir, &index, &mut meta)?;
+                migration::rebind(data_dir, &mut meta)?;
+                let previous = list_set_revisions(data_dir, &meta.set_id);
                 with_sync_state_mut(data_dir, |state| {
+                    migration::begin(state, &game.id, &identity.device_id, &former, &work_key);
+                    migration::rebind_pins(state, &meta.set_id, &work_key, &previous);
+                    state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
                     carry_set_state(state, &former, &work_key, &ssid);
                     state_snapshot = state.clone();
                 })?;
-                former_keys.insert(former);
             }
             save_set_meta(data_dir, &meta).map_err(|e| e.to_string())?;
         }
@@ -2665,6 +2681,7 @@ fn phase1_collect_local(
             .iter()
             .filter(|r| r.kind == RevisionKind::Manual && r.pinned)
             .cloned()
+            .map(|rev| migration::portable_pin(&state_snapshot, rev))
             .collect();
         local_sets.insert(
             ssid,
@@ -2682,7 +2699,6 @@ fn phase1_collect_local(
     Ok(Some(Phase1Snapshot {
         identity,
         work_key,
-        former_keys,
         has_pending_tx,
         is_temporary_active,
         local_sets,
@@ -3861,12 +3877,8 @@ fn sync_game_once(
     if met.as_ref() != Some(&snap.work_key) {
         let seen = std::mem::take(&mut working_state.remote_head_cache);
         with_sync_state_mut(data_dir, |state| state.remote_head_cache.extend(seen))?;
-        let mut former = std::mem::take(&mut snap.former_keys);
         snap = phase1_collect_local(game, roots, reg_io, is_game_running)?
             .ok_or("the game is no longer identified")?;
-        former.append(&mut snap.former_keys);
-        former.remove(&snap.work_key);
-        snap.former_keys = former;
         working_state = snap.state_snapshot;
     }
     let mut self_doc = fetch_self_device_heads(
@@ -3874,12 +3886,8 @@ fn sync_game_once(
         &snap.identity,
         &mut working_state.remote_head_cache,
     )?;
-    // Heads left under a former key would hold other devices there.
+    let initial_key = cache_key(transport.initial_transport_id(), &snap.identity.device_id);
     let mut dirty_self_doc = false;
-    for former in &snap.former_keys {
-        dirty_self_doc |= self_doc.works.remove(former).is_some();
-        dirty_self_doc |= self_doc.play_history.remove(former).is_some();
-    }
     // Moving to a new device copies the identity, and the old device may stay in
     // use, so the heads under this device's own name can be the other one's.
     remote_docs.push(self_doc.clone());
@@ -4041,6 +4049,24 @@ fn sync_game_once(
     // Publish updated self head document (unlocked network), then merge state updates under lock.
     // Local-only inbox transports NEVER publish externally or fabricate self-head
     // publication records (otherwise offline tombstones could misclassify unpublished progress).
+    if !transport.is_local_only()
+        && !outcomes.iter().any(|outcome| {
+            matches!(
+                outcome,
+                SetSyncOutcome::Conflict(_)
+                    | SetSyncOutcome::CompatForkRequired(_)
+                    | SetSyncOutcome::Skipped { .. }
+            )
+        })
+    {
+        dirty_self_doc |= migration::retire(
+            &working_state,
+            [&self_ckey, &initial_key],
+            &game.id,
+            &snap.work_key,
+            &mut self_doc,
+        );
+    }
     let mut put = None;
     if dirty_self_doc && !transport.is_local_only() {
         prepare_publication(data_dir, &mut self_doc, transport, &game.id, &snap.work_key)?;
@@ -4107,6 +4133,9 @@ fn sync_game_once(
         if let Some(put) = put
             && !transport.is_local_only()
         {
+            if matches!(put, HeadPut::Written(_)) {
+                migration::acknowledge(state, &initial_key, &self_doc);
+            }
             remember_put(state, self_ckey, put, self_doc);
         }
     })?;
@@ -4125,6 +4154,7 @@ fn sync_game_once(
 /// device's part missing there and publishes it.
 fn remember_put(state: &mut SyncLocalState, key: String, put: HeadPut, doc: DeviceHeadsDoc) {
     if let HeadPut::Written(etag) = put {
+        migration::acknowledge(state, &key, &doc);
         let cached = CachedDeviceHeads { etag, doc };
         state.remote_head_cache.insert(key, cached);
     }
@@ -5240,7 +5270,7 @@ pub(crate) fn build_local_device_heads_doc(
                 .into_iter()
                 .filter(|r| r.kind == RevisionKind::Manual && r.pinned)
                 .take(MAX_PINNED_REVS)
-                .map(|r| r.rev_id)
+                .map(|r| migration::portable_pin(&state, r).rev_id)
                 .collect();
             latest_updated = latest_updated.max(meta.updated_at);
             works.entry(work_key.clone()).or_default().insert(
@@ -5309,7 +5339,8 @@ pub(crate) fn load_local_remote_revision(
             continue;
         };
         for set_id in &index.set_ids {
-            let Some(rev) = load_revision(data_dir, set_id, rev_id) else {
+            let local_id = migration::local_id(&state, set_id, rev_id);
+            let Some(mut rev) = load_revision(data_dir, set_id, local_id) else {
                 continue;
             };
             let Some(mut meta) = load_set_meta(data_dir, set_id) else {
@@ -5318,6 +5349,7 @@ pub(crate) fn load_local_remote_revision(
             let Ok(ssid) = ensure_sync_set_id(data_dir, &index, &mut meta) else {
                 continue;
             };
+            rev.rev_id = rev_id.to_owned();
             let kind = if rev.kind == RevisionKind::Manual && rev.pinned {
                 SyncRevisionKind::ManualPinned
             } else {

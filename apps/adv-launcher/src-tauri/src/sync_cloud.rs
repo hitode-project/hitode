@@ -3364,13 +3364,23 @@ pub async fn save_sync_game_cloud(
     .map_err(|e| e.to_string())?
 }
 
+/// Keep the original command fields while reporting delivery separately
+/// from the locally committed decision.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudChoice<T> {
+    #[serde(flatten)]
+    decision: T,
+    follow_up: GameSyncReport,
+}
+
 #[tauri::command]
 pub async fn save_sync_resolve_conflict_cloud(
     app: tauri::AppHandle,
     game_id: String,
     conflict: SyncConflict,
     resolution: ConflictResolution,
-) -> Result<ConflictResolutionResult, String> {
+) -> Result<CloudChoice<ConflictResolutionResult>, String> {
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -3407,7 +3417,7 @@ pub async fn save_sync_resolve_conflict_cloud(
             // Keep the decision durable if the second phase loses a peer.
             crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
             update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
-            sync_game_over_cloud_with_transport(
+            let (follow_up, _) = sync_game_over_cloud_with_transport(
                 Some(&app_clone),
                 &active,
                 &dest,
@@ -3418,7 +3428,10 @@ pub async fn save_sync_resolve_conflict_cloud(
                 &|| false,
                 None,
             )?;
-            Ok::<_, String>(resolution)
+            Ok::<_, String>(CloudChoice {
+                decision: resolution,
+                follow_up,
+            })
         })?;
         Ok(res)
     })
@@ -3432,7 +3445,7 @@ pub async fn save_sync_resolve_compat_cloud(
     game_id: String,
     mismatch: CompatMismatch,
     resolution: CompatResolution,
-) -> Result<SetSyncOutcome, String> {
+) -> Result<CloudChoice<SetSyncOutcome>, String> {
     use tauri::Manager;
     let _activity_lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
@@ -3469,7 +3482,7 @@ pub async fn save_sync_resolve_compat_cloud(
             // Keep the decision durable if the second phase loses a peer.
             crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
             update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
-            sync_game_over_cloud_with_transport(
+            let (follow_up, _) = sync_game_over_cloud_with_transport(
                 Some(&app_clone),
                 &active,
                 &dest,
@@ -3480,7 +3493,10 @@ pub async fn save_sync_resolve_compat_cloud(
                 &|| false,
                 None,
             )?;
-            Ok::<_, String>(resolution)
+            Ok::<_, String>(CloudChoice {
+                decision: resolution,
+                follow_up,
+            })
         })?;
         Ok(res)
     })

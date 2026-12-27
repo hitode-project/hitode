@@ -763,6 +763,8 @@ An older LAN sequence or a different save under the same sequence MUST NOT recei
 
 An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.
 
+Confirming a choice does not confirm delivery. A failed sign-in at one repository cannot stop retries to another.
+
 A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
 
 ### HOST-SAVE-11 Save synchronization among many devices
@@ -784,6 +786,8 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 
 **Rule**: Save sync MUST match works by a manual key, by identifiers of the linked work or by the executable's fingerprint, never by title. It MUST prefer the identifier that another device already publishes. Linking a work or finding its VNDB entry MUST NOT part devices in sync, and a changed key MUST keep the lineage of its revisions.
 **Verification**: Test
+
+After a work key changes, each returning destination retires the same device's unchanged former heads with the replacement publication. The original local backup IDs stay usable.
 
 ### HOST-SAVE-13 Native save locations
 

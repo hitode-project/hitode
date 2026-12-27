@@ -19,6 +19,15 @@ struct Ready<'a> {
     failures: Vec<String>,
 }
 
+// The existing outbox stores one retry reason per game. An authentication
+// error is terminal only if every outstanding destination requires user input.
+fn retry_failure(failures: &[String]) -> Option<&String> {
+    failures
+        .iter()
+        .find(|e| classify_cloud_error(e) != "auth_error")
+        .or_else(|| failures.first())
+}
+
 impl Group {
     pub(super) fn open(data: &Path, connect: Duration, read: Duration) -> Result<Self, String> {
         let snapshots = {
@@ -112,8 +121,8 @@ impl Group {
             }
         }
         if members.is_empty() {
-            return Err(failures
-                .pop()
+            return Err(retry_failure(&failures)
+                .cloned()
                 .unwrap_or_else(|| "no connected repositories".into()));
         }
         Ok(Ready { members, failures })
@@ -207,13 +216,13 @@ impl Group {
         }
         // A pull can outrank a skipped outcome for the same save set in the
         // UI report. Preserve partial delivery separately until all are done.
-        if !failures.is_empty() {
+        if let Some(reason) = retry_failure(&failures) {
             report.outcomes.push(SetSyncOutcome::Skipped {
                 sync_set_id: "repository".into(),
                 reason: format!(
                     "{} repository operations pending: {}",
                     failures.len(),
-                    failures[0]
+                    reason
                 ),
             });
         }

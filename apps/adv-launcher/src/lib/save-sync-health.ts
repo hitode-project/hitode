@@ -187,6 +187,15 @@ export function isCloudReportConfirmed(report: {
   return true;
 }
 
+// spec: HOST-SAVE-22
+export function choiceDelivered(
+  gameId: string,
+  report: Parameters<typeof isCloudReportConfirmed>[0] | undefined,
+  pending: readonly Pick<PendingCloudEntry, "gameId">[],
+): boolean {
+  return !!report && isCloudReportConfirmed(report) && !pending.some(e => e.gameId === gameId);
+}
+
 /**
  * Computes bounded exponential backoff with ±15% jitter for foreground pending retries.
  */

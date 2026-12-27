@@ -355,8 +355,8 @@
     const source = conflictSource;
     await run(async () => {
       if (source === "cloud") {
-        await resolveSyncConflictCloud(gameId, target, resolution);
-        cloudSync.markSynced(gameId);
+        const result = await resolveSyncConflictCloud(gameId, target, resolution);
+        await cloudSync.afterChoice(gameId, result);
       } else {
         await resolveSyncConflict(gameId, target, resolution);
       }
@@ -370,8 +370,8 @@
     const source = conflictSource;
     await run(async () => {
       if (source === "cloud") {
-        await resolveSyncCompatCloud(gameId, target, resolution);
-        cloudSync.markSynced(gameId);
+        const result = await resolveSyncCompatCloud(gameId, target, resolution);
+        await cloudSync.afterChoice(gameId, result);
       } else {
         await resolveSyncCompat(gameId, target, resolution);
       }

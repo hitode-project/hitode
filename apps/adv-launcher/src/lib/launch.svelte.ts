@@ -444,12 +444,14 @@ export class LaunchFlow {
       // A repository pass also sees the paired inbox. Let it present all
       // known branches together, keeping LAN available if the stores fail.
       let pendingLan: SyncConflict | null = null;
+      let incompleteLan = false;
       if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
         try {
           const summary = await syncGameLan(id, true);
           if (!this.#alive || this.view !== "prepare") return;
           if (summary.report.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
           pendingLan = firstSyncConflict(summary.report);
+          incompleteLan = summary.incompleteConflict === true;
           const compat = !pendingLan && firstCompatMismatch(summary.report);
           if (compat) {
             this.#syncSource = "lan";
@@ -483,8 +485,8 @@ export class LaunchFlow {
           }
           if (isCloudReportConfirmed(cloudReport)) {
             // A peer may have published a merge since the LAN pass.
-            pendingLan = null;
-            cloudSync.markSynced(id);
+            if (!incompleteLan && pendingLan?.workKey === cloudReport.workKey) pendingLan = null;
+            if (!pendingLan) cloudSync.markSynced(id);
           } else {
             void cloudSync.refreshPending();
           }
@@ -619,8 +621,8 @@ export class LaunchFlow {
         const shown = this.syncConflict.remoteBranches[0]?.revId ?? "";
         await network.resolveSaves(this.#gameId(), shown, resolution.choice === "keepLocal");
       } else if (this.#syncSource === "cloud") {
-        await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
-        cloudSync.markSynced(this.#gameId());
+        const result = await resolveSyncConflictCloudApi(this.#gameId(), this.syncConflict, resolution);
+        await cloudSync.afterChoice(this.#gameId(), result);
       } else {
         await resolveSyncConflictApi(this.#gameId(), this.syncConflict, resolution);
       }
@@ -653,8 +655,8 @@ export class LaunchFlow {
     this.syncError = "";
     try {
       if (this.#syncSource === "cloud") {
-        await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
-        cloudSync.markSynced(this.#gameId());
+        const result = await resolveSyncCompatCloudApi(this.#gameId(), this.syncCompat, resolution);
+        await cloudSync.afterChoice(this.#gameId(), result);
       } else {
         await resolveSyncCompatApi(this.#gameId(), this.syncCompat, resolution);
       }
