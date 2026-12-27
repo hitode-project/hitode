@@ -47,7 +47,7 @@ impl Report {
     }
 }
 
-fn write_probe(dir: &Path, id: &str) -> io::Result<()> {
+pub(super) fn write_probe(dir: &Path, id: &str) -> io::Result<()> {
     let mut file = fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -55,8 +55,17 @@ fn write_probe(dir: &Path, id: &str) -> io::Result<()> {
         .open(dir.join(format!("{id}.sav")))?;
     file.write_all(b"Hitode")?;
     drop(file);
-    let software =
-        RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags("Software", KEY_WRITE)?;
+    // The launcher's predefined HKCU may have been cached before ETW started.
+    // Open the root afresh, as a newly launched game would.
+    let mut root = std::ptr::null_mut();
+    // SAFETY: RegOpenCurrentUser returns a new handle and does not retain the pointer.
+    let status =
+        unsafe { windows_sys::Win32::System::Registry::RegOpenCurrentUser(KEY_WRITE, &mut root) };
+    if status != 0 {
+        return Err(io::Error::from_raw_os_error(status as i32));
+    }
+    let user = RegKey::predef(root);
+    let software = user.open_subkey_with_flags("Software", KEY_WRITE)?;
     let (parent, disposition) =
         software.create_subkey_with_options_flags(id, REG_OPTION_VOLATILE, KEY_WRITE)?;
     if disposition != REG_CREATED_NEW_KEY {

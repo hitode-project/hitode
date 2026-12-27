@@ -30,6 +30,7 @@ struct Context {
     children: HashMap<u32, std::os::windows::io::OwnedHandle>,
     folder: String,
     opened: HashMap<(u32, u64), String>,
+    registry: HashMap<(u32, u64), String>,
     changes: Changes,
 }
 
@@ -48,6 +49,7 @@ impl Context {
         self.pids.remove(&pid);
         self.children.remove(&pid);
         self.opened.retain(|(p, _), _| *p != pid);
+        self.registry.retain(|(p, _), _| *p != pid);
         if self.pids.contains(&parent)
             && session == self.session
             && !self.folder.is_empty()
@@ -60,6 +62,73 @@ impl Context {
             }
         }
     }
+    /// SetValue can carry only a KeyObject. Resolve the path from successful
+    /// opens and creates in the same process. Never read names or bytes of values.
+    fn registry_event(&mut self, event: &EVENT_RECORD, pid: u32, id: u16) {
+        if !matches!(id, 1 | 2 | 5 | 13) {
+            return;
+        }
+        let Some(object) = number(event, w!("KeyObject")) else {
+            self.changes.incomplete = true;
+            return;
+        };
+        if id == 13 {
+            self.registry.remove(&(pid, object));
+            return;
+        }
+        match number(event, w!("Status")) {
+            Some(0) => {}
+            Some(_) => return,
+            None => {
+                self.changes.incomplete = true;
+                return;
+            }
+        }
+        if matches!(id, 1 | 2) {
+            let relative = string(event, w!("RelativeName")).unwrap_or_default();
+            let path = if relative.starts_with('\\') {
+                Some(relative)
+            } else {
+                let base = string(event, w!("BaseName"))
+                    .filter(|name| name.starts_with('\\'))
+                    .or_else(|| {
+                        let base = number(event, w!("BaseObject"))?;
+                        self.registry.get(&(pid, base)).cloned()
+                    });
+                base.map(|name| {
+                    if relative.is_empty() {
+                        name
+                    } else {
+                        format!("{}\\{relative}", name.trim_end_matches('\\'))
+                    }
+                })
+            };
+            self.registry.remove(&(pid, object));
+            if object != 0
+                && let Some(path) = path.filter(|p| p.len() <= 1024)
+            {
+                if self.registry.len() >= 4096 {
+                    self.changes.incomplete = true;
+                    self.registry.clear();
+                }
+                self.registry.insert((pid, object), path);
+            }
+            return;
+        }
+        let key = string(event, w!("KeyName"))
+            .filter(|name| name.starts_with('\\'))
+            .or_else(|| self.registry.get(&(pid, object)).cloned());
+        let Some(key) = key else {
+            self.changes.incomplete = true;
+            return;
+        };
+        if key.len() > 1024 || self.changes.keys.len() >= 64 {
+            self.changes.incomplete = true;
+        } else if native::user_key(&key, &self.owner).is_some() {
+            self.changes.keys.insert(key);
+        }
+    }
+
     fn record(&mut self, event: &EVENT_RECORD) {
         let header = &event.EventHeader;
         // ProcessTrace converts QPC to Windows file time in the default mode.
@@ -85,6 +154,7 @@ impl Context {
                 if self.pids.remove(&child) {
                     self.children.remove(&child);
                     self.opened.retain(|(p, _), _| *p != child);
+                    self.registry.retain(|(p, _), _| *p != child);
                 }
             } else if child != self.root {
                 let Some(parent) = number(event, w!("ParentProcessID")).map(|v| v as u32) else {
@@ -126,24 +196,8 @@ impl Context {
         if !self.pids.contains(&pid) {
             return;
         }
-        if provider(REG) && id == 5 {
-            match number(event, w!("Status")) {
-                Some(0) => {}
-                Some(_) => return,
-                None => {
-                    self.changes.incomplete = true;
-                    return;
-                }
-            }
-            let Some(key) = string(event, w!("KeyName")) else {
-                self.changes.incomplete = true;
-                return;
-            };
-            if !key.starts_with('\\') || key.len() > 1024 || self.changes.keys.len() >= 64 {
-                self.changes.incomplete = true;
-            } else if native::user_key(&key, &self.owner).is_some() {
-                self.changes.keys.insert(key);
-            }
+        if provider(REG) {
+            self.registry_event(event, pid, id);
         } else if provider(FILE) {
             if id == 27 {
                 if let Some(path) = string(event, w!("FilePath")).filter(|p| !p.is_empty()) {
@@ -377,7 +431,7 @@ impl Trace {
             0x20 | 0x80 | 0x200 | 0x800 | 0x1000,
             &[12, 13, 14, 16, 27, 30],
         )?;
-        enable(handle, REG, 0x100, &[5])?;
+        enable(handle, REG, 0x1000 | 0x2000 | 0x100 | 1, &[1, 2, 5, 13])?;
         enable(handle, PROCESS, 0x10, &[1, 2])?;
         Ok(trace)
     }
@@ -475,7 +529,6 @@ mod tests {
     #[ignore = "requires permission to start a Windows kernel provider session"]
     fn live_etw_observes_early_writes_and_registry() {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
-        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
         let mut trace = Trace::prepare().expect("ETW providers unavailable");
         let id = save_sets::new_random_id("observer");
         let dir = std::env::current_dir().unwrap();
@@ -487,14 +540,9 @@ mod tests {
             .attach(std::process::id(), unsafe { GetCurrentProcess() }, None)
             .unwrap();
         fs::rename(&file, &renamed).unwrap();
-        let user = RegKey::predef(HKEY_CURRENT_USER);
-        let path = format!("Software\\{id}");
-        let (key, _) = user.create_subkey(format!("{path}\\Title")).unwrap();
-        key.set_value("slot", &1u32).unwrap();
-        drop(key);
+        check::write_probe(&dir, &id).unwrap();
         let result = trace.finish();
         fs::remove_file(renamed).unwrap();
-        user.delete_subkey_all(&path).unwrap();
         assert!(
             result
                 .files
@@ -606,6 +654,45 @@ mod tests {
         ctx.created = 0;
         send(&mut ctx, FILE, 16, 1, 42, vec![0; 48]);
         assert!(ctx.changes.incomplete);
+    }
+
+    // spec: HOST-SAVE-16
+    #[test]
+    fn relative_registry_handles_resolve_only_until_close_in_the_same_process() {
+        let mut ctx = Context {
+            owner: "owner".into(),
+            pids: BTreeSet::from([42, 43]),
+            ..Default::default()
+        };
+        let open = |parent, object, name| {
+            let mut data = vec![0; 24];
+            data[0] = parent;
+            data[8] = object;
+            with_name(with_name(data, ""), name)
+        };
+        send(
+            &mut ctx,
+            REG,
+            2,
+            0,
+            42,
+            open(0, 1, r"\REGISTRY\USER\owner\Software"),
+        );
+        send(&mut ctx, REG, 1, 0, 42, open(1, 2, r"Studio\Title"));
+        let mut set = vec![0; 36];
+        set[0] = 2;
+        send(&mut ctx, REG, 5, 0, 42, set.clone());
+        assert_eq!(
+            ctx.changes.keys.pop_first().as_deref(),
+            Some(r"\REGISTRY\USER\owner\Software\Studio\Title")
+        );
+        assert!(!ctx.changes.incomplete);
+        send(&mut ctx, REG, 5, 0, 43, set.clone());
+        assert!(ctx.changes.incomplete && ctx.changes.keys.is_empty());
+        ctx.changes.incomplete = false;
+        send(&mut ctx, REG, 13, 0, 42, set.clone());
+        send(&mut ctx, REG, 5, 0, 42, set);
+        assert!(ctx.changes.incomplete && ctx.changes.keys.is_empty());
     }
 
     // spec: HOST-SAVE-15, HOST-SAVE-16
