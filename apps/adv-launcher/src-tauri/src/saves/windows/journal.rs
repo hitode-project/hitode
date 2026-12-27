@@ -8,6 +8,7 @@ pub(crate) mod service;
 use super::*;
 use crate::saves::is_known_save_dir_name;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::thread::{self, JoinHandle};
 
@@ -230,12 +231,39 @@ enum Observer {
     Temporary(service::Broker),
 }
 
+// One automatic consent attempt per launcher process, including across
+// webview recreation. Manual retry remains available after cancellation.
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn should_request(interactive: bool, error: &io::Error, requested: &AtomicBool) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD};
+    interactive
+        && matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_ACCESS_DENIED | ERROR_PRIVILEGE_NOT_HELD)
+        )
+        && !requested.swap(true, Ordering::Relaxed)
+}
+
 impl Observer {
-    fn prepare() -> Option<Self> {
-        service::Broker::temporary()
-            .map(Self::Temporary)
-            .or_else(|| etw::Trace::prepare().ok().map(Self::Direct))
-            .or_else(|| service::Broker::prepare().map(Self::Installed))
+    fn prepare() -> io::Result<Self> {
+        if let Some(pipe) = service::Broker::temporary() {
+            return Ok(Self::Temporary(pipe));
+        }
+        match etw::Trace::prepare() {
+            Ok(trace) => Ok(Self::Direct(trace)),
+            Err(error) => service::Broker::prepare().map(Self::Installed).ok_or(error),
+        }
+    }
+
+    fn for_game(interactive: bool) -> Option<Self> {
+        match Self::prepare() {
+            Ok(observer) => Some(observer),
+            Err(error) if should_request(interactive, &error, &REQUESTED) => {
+                service::authorize().ok().map(Self::Temporary)
+            }
+            Err(_) => None,
+        }
     }
 
     fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> Option<()> {
@@ -273,19 +301,22 @@ impl WriteJournal {
                 .is_some_and(|sid| native::owner(handle).as_ref() == Some(&sid))
     }
 
-    pub(crate) fn begin(folder: &Path) -> Self {
+    pub(crate) fn begin(folder: &Path, interactive: bool) -> Self {
+        // Ask before arming directory watches so time spent in the system
+        // dialog cannot contribute unrelated file changes to the game.
+        let observer = Observer::for_game(interactive);
         let mut roots = vec![(Anchor::GameDir, String::new(), folder.to_path_buf())];
         roots.extend(FOLDERS.iter().filter_map(|(a, p, id)| {
             let root = known_folder(id)?;
             (root.is_dir() && root.parent().is_some()).then_some((*a, p.to_string(), root))
         }));
         let mut journal = Self::start(roots);
-        journal.trace = Observer::prepare().map(|observer| (observer, folder.to_owned()));
+        journal.trace = observer.map(|observer| (observer, folder.to_owned()));
         journal
     }
 
     pub(crate) fn external(folder: &Path) -> Self {
-        let mut result = Self::begin(folder);
+        let mut result = Self::begin(folder, false);
         result.incomplete = true;
         result
     }
@@ -343,6 +374,22 @@ impl WriteJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-SAVE-17
+    #[test]
+    fn only_the_first_interactive_permission_failure_requests_consent() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD};
+        let attempted = AtomicBool::new(false);
+        let denied = io::Error::from_raw_os_error(ERROR_ACCESS_DENIED as i32);
+        let privilege = io::Error::from_raw_os_error(ERROR_PRIVILEGE_NOT_HELD as i32);
+        assert!(!should_request(false, &denied, &attempted));
+        assert!(!should_request(true, &io::Error::other("busy"), &attempted));
+        assert!(should_request(true, &denied, &attempted));
+        assert!(!should_request(true, &denied, &attempted));
+        assert!(!should_request(true, &privilege, &attempted));
+        assert!(should_request(true, &privilege, &AtomicBool::new(false)));
+    }
+
     // spec: HOST-SAVE-15
     #[test]
     fn normal_user_watches_observe_renames_without_granting_permissions() {

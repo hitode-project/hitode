@@ -78,9 +78,13 @@ a volatile registry value under the current account. It uses the same event
 reader as a game. Both events must arrive without reported loss. The check
 does not start a game or add a location to the save profile.
 
-For a current-user or portable install, choose the authorization button to
-request Windows consent for this session. Hitode first tries existing access
-and the installed service. Only the observer may request elevation. The
+No check is required before play. Hitode first tries an active observer,
+existing access and the installed service. If Windows denies access, the
+first main game you start through Hitode can trigger a Windows consent
+prompt for the temporary observer. Hitode does this at most once per run.
+Cancel to play with directory observation. You can retry from the tracking
+settings. Detecting a game started elsewhere never triggers a prompt.
+Only the observer may request elevation. The
 launcher and all games keep their usual rights. Consent lasts while Hitode
 is running, including time in the tray. Exit from the tray to end it. For
 persistent access choose the all-users installer and its default Program

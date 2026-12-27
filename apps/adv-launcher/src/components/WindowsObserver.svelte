@@ -55,14 +55,14 @@
       <button type="button" class="secondary" disabled={busy || disabled} onclick={() => check(false)}>
         {t("运行自检")}
       </button>
-      {#if !verified}
+      {#if report && !verified}
         <button type="button" class="quiet" disabled={busy || disabled} onclick={() => check(true)}>
           {t("本次授权并自检")}
         </button>
       {/if}
     </div>
   </div>
-  <p>{t("识别游戏写入的存档位置。自检会创建临时文件和注册表项，完成后自动清理。")}</p>
+  <p>{t("启动游戏时自动追踪存档，无需先自检。自检使用的临时文件和注册表项会自动清理。")}</p>
   <div class="status" class:verified class:pending={busy} class:failed={!!report && !verified} role="status" aria-atomic="true">
     {#if busy}
       {t(pending === "request" ? "正在请求本次授权并检查追踪…" : "正在检查文件和注册表追踪…")}
@@ -80,7 +80,7 @@
     {/if}
   </div>
   {#if !verified}
-    <p>{t("本次授权可能需要 Windows 管理员确认，完全退出 Hitode 后失效。")}</p>
+    <p>{t("若 Windows 需要授权，每次打开 Hitode 后最多自动询问一次。关闭到托盘可继续使用本次授权。")}</p>
   {/if}
   {#if !verified || report?.mode === "session"}
     <p>{t("如需长期启用，请在默认目录为所有用户安装 Hitode。")}</p>

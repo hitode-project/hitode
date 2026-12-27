@@ -266,8 +266,11 @@ Run the built-in check as a standard user before and after temporary consent.
 The check reports progress and the result in Hitode. Only the Windows consent
 prompt should appear, including in a debug build. Write a loose slot beside
 the test program and confirm it appears for local review even without ETW.
-Cancel consent once and confirm the game still launches with directory
-observation. Verify that exiting from the tray ends the temporary helper.
+Start a main game without running the check. Cancel consent and confirm
+directory observation works without another prompt on the next launch.
+Repeat with consent, close and reopen the manager via the tray, and verify
+the temporary helper is reused until exiting from the tray. Verify that
+external detection and a working installed observer never trigger a prompt.
 For a machine install, cancel removal at the running-app prompt and check
 the service registration. Repeat to completion and verify it is removed.
 A late attach or lost events must show incomplete coverage. Known backups

@@ -852,9 +852,11 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 
 ### HOST-SAVE-17 Windows observer consent
 
-**Rule**: Only an explicit player action may request temporary observer elevation. The helper MUST accept only the requesting launcher, exit with it and never launch games. Verification MUST require both disposable writes in the real process trace without reported loss.
+**Rule**: Only a main game launch or explicit retry may request temporary observer elevation. The helper MUST accept only the requesting launcher, exit with it and never launch games. Verification MUST require both disposable writes in the real process trace without reported loss.
 **Applies to**: Launcher, Windows
 **Verification**: Test
+
+Try existing permissions and observers first. After access denial, request Windows consent automatically at most once per launcher process. Cancellation MUST leave the game playable with directory observation. Only a manual retry may prompt again. External detection, background activity and ordinary diagnostics MUST NOT prompt.
 
 ### HOST-SAVE-16 Process attribution for native saves
 

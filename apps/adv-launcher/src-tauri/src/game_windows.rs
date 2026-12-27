@@ -119,7 +119,7 @@ pub(crate) async fn start_game(
     let (_, revert) = save_sets::prepare_for_launch(&app, &id, program).await?;
     let observed_folder = game_folder.clone();
     let process = game_storage::worker(move || {
-        let journal = WriteJournal::begin(&observed_folder);
+        let journal = WriteJournal::begin(&observed_folder, main_program);
         let since = Instant::now();
         let args = launch_arguments.as_deref().unwrap_or_default();
         let process = if let Some(le) = locale_emulator {

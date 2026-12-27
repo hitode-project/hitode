@@ -88,7 +88,7 @@ fn request() -> Result<OwnedHandle, u32> {
     }
 }
 
-/// Only called by the explicit authorization button, never by a launch.
+/// Called on the first interactive permission failure or an explicit retry.
 pub(in crate::saves::windows::journal) fn authorize() -> Result<Broker, u32> {
     let mut active = ACTIVE.lock().map_err(|_| ERROR_BUSY)?;
     if active.as_ref().is_some_and(alive) {

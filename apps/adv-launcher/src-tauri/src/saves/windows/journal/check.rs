@@ -81,7 +81,7 @@ pub(super) fn write_probe(dir: &Path, id: &str) -> io::Result<()> {
 }
 
 fn check(dir: &Path, authorize: bool) -> Report {
-    if let Some(observer) = Observer::prepare() {
+    if let Ok(observer) = Observer::prepare() {
         let temporary = matches!(observer, Observer::Temporary(_));
         let report = probe(dir, observer);
         if !authorize || temporary || (report.file && report.registry && !report.incomplete) {
@@ -90,6 +90,7 @@ fn check(dir: &Path, authorize: bool) -> Report {
     } else if !authorize {
         return Report::unavailable("unavailable");
     }
+    super::REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
     match service::authorize() {
         Ok(pipe) => probe(dir, Observer::Temporary(pipe)),
         Err(ERROR_CANCELLED) => Report::unavailable("cancelled"),
