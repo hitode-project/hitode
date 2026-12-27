@@ -350,7 +350,7 @@ A suspended thread MUST NOT acquire objects through a pending in-process wait. O
 **Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. Bound base flushes MUST present without copying, and binding a drawn replacement MUST present the whole base. When redraw is enabled, replacing a bound surface MUST invalidate the window and its children.
 **Verification**: Test
 
-Other windows follow WINE-GFX-10.
+A replacement surface for a non-layered window other than the desktop MUST start black. This keeps unpainted regions black during partial redraws. Other windows follow WINE-GFX-10.
 
 ### WINE-GFX-5 In-process desktop
 
@@ -397,6 +397,8 @@ Owners and show order do not choose the base. Toolkits own every window by one h
 **Rule**: A fresh base-window GDI flush overlapping window content MUST replace a shared DirectDraw frame. Geometry-only recomposition, empty dirt, noncontent dirt and other windows MUST NOT transfer that ownership. A subsequent DirectDraw frame MUST reclaim shared content without changing Direct3D 9 ownership rules.
 **Verification**: Test
 **Basis**: DirectDraw and GDI interoperability on the display surface.
+
+In exclusive fullscreen mode, a successful DirectDraw `SetDisplayMode` MUST place the device window at the monitor origin with the requested dimensions. This applies even without a primary surface. With `DDSCL_NOWINDOWCHANGES`, the window MUST keep its position and size. If a mode change publishes a pending software frame, its completion MUST be reported before window placement.
 
 Exclusive-mode DirectDraw frames retain non-shared base ownership and display mode geometry across window surface flushes until the device leaves exclusive mode.
 

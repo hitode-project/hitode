@@ -733,6 +733,7 @@ struct ComState {
     was_exclusive: bool,
     changed_exclusive_mode: bool,
     focus_window: u32,
+    mode_window: Option<u32>,
     windowed: bool,
     /// SetCooperativeLevel has set a normal or exclusive level.
     cooperative: bool,
@@ -1005,6 +1006,7 @@ impl DirectDraw {
             was_exclusive: false,
             changed_exclusive_mode: false,
             focus_window: 0,
+            mode_window: None,
             windowed: false,
             cooperative: false,
             old,
@@ -1544,6 +1546,9 @@ impl DirectDraw {
                     let exclusive = a[2] & 0x11 == 0x11;
                     let device_state = com.get_mut::<ComState>(objects, a[0]).unwrap();
                     device_state.focus_window = a[1];
+                    // DDSCL_NOWINDOWCHANGES leaves placement to the application.
+                    device_state.mode_window =
+                        (exclusive && a[1] != 0 && a[2] & 4 == 0).then_some(a[1]);
                     device_state.windowed = !exclusive;
                     device_state.cooperative = true;
                     let device_id = device_state.device_id;

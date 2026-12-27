@@ -1547,6 +1547,47 @@ fn inaccessible_argument_pointers_answer_invalid_params() {
 
 mod blt;
 
+// spec: WINE-GFX-11 DEV-FRAME-8
+#[test]
+fn exclusive_mode_completes_pending_frame_before_placing_window() {
+    let (mut m, device) = setup(false, false, Registry::default());
+    assert!(matches!(
+        front::call(&mut env(&mut m), api::COOPERATIVE, &[device, 7, 0x11]),
+        Outcome::Return(0)
+    ));
+    let (producer, _consumer) = surface::frame_mailbox();
+    let store = m.ext.get_mut::<SurfaceStore>();
+    store.set_frame_mailbox(producer, adv_sync::WakeEvent::new().unwrap());
+    let mut mem = memory(&mut m.cpu);
+    let source = store
+        .create(4, 2, false, PixelFormat::Bgra32, &mut mem)
+        .unwrap();
+    store
+        .present_from(0, source, &mem, store[source].rect())
+        .unwrap();
+    assert_eq!(store.stats.presentations, 0);
+    let state = m.ext.get_mut::<front::State>();
+    state.provider.completed = |env, serial| {
+        env.sys.frame = serial as u32;
+        None
+    };
+    state.set_window_rect_provider(|env, hwnd, rect, _| {
+        assert_eq!((hwnd, rect), (7, [0, 0, 32, 24]));
+        assert_eq!(env.sys.frame, 1);
+        Outcome::Return(0)
+    });
+    assert!(matches!(
+        front::call(
+            &mut env(&mut m),
+            api::DISPLAY_MODE,
+            &[device, 32, 24, 16, 60, 0]
+        ),
+        Outcome::Return(0)
+    ));
+    assert_eq!(m.ext.get::<SurfaceStore>().stats.presentations, 1);
+    assert_eq!(m.sys.frame, 1);
+}
+
 #[test]
 // spec: WINE-GFX-11 GFX-DDRAW-6 GFX-DDRAW-16
 fn exclusive_mode_submits_non_shared_and_preserves_flip_chain_geometry() {

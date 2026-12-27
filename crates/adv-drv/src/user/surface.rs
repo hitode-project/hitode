@@ -226,6 +226,14 @@ fn surface(
             let _ = env.sys.vm.free(env.cpu, pixels);
             return Outcome::Return(1);
         }
+        // win32u fills new bitmaps with white. A partial repaint after a
+        // mode switch would expose that fill in the replacement surface.
+        if !layered
+            && !is_desktop(env, hwnd)
+            && window(env.ext, hwnd).is_some_and(|w| w.surface != 0)
+        {
+            check!(env.cpu.fill_memory(pixels, 0, (pitch * height) as usize));
+        }
         let surface = Surface {
             hwnd,
             pixels,

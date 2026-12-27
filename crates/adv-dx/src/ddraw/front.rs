@@ -34,15 +34,22 @@ pub struct Provider {
     pub released: fn(&Ext, u32),
     pub vsync: fn(&Ext) -> Option<(std::time::Duration, std::time::Duration)>,
 }
+type SetWindowRect = fn(&mut Env<'_>, u32, [i32; 4], adv_machine::Continuation) -> Outcome;
 pub struct State {
     pub(super) draw: DirectDraw,
     pub(super) provider: Provider,
     binding: Option<(u32, u32)>,
     presented: Option<(u32, u32)>,
     activation: Option<fn(&Ext, u32) -> Option<bool>>,
+    set_window_rect: Option<SetWindowRect>,
     application_active: bool,
 }
 impl State {
+    /// Place the exclusive device window when a display mode takes effect.
+    pub fn set_window_rect_provider(&mut self, provider: SetWindowRect) {
+        self.set_window_rect = Some(provider);
+    }
+
     /// Supplies the active state of the window owning the display mode.
     pub fn set_activation_provider(&mut self, provider: fn(&Ext, u32) -> Option<bool>) {
         self.activation = Some(provider);
@@ -195,6 +202,7 @@ pub fn install<B: Backend>(
         binding: None,
         presented: None,
         activation: None,
+        set_window_rect: None,
         application_active: true,
     });
     Ok(entries)
@@ -408,11 +416,24 @@ fn call(env: &mut Env<'_>, id: u32, words: &[u32]) -> Outcome {
         State::submitted(env.ext, surface);
     }
     publish_counters(env);
-    let outcome = if changed
+    if changed
         && result.is_ok()
         && let Some(outcome) = (provider.completed)(env, presented)
     {
-        outcome
+        return finish_private_releases(env, outcome);
+    }
+    // WINE-GFX-11. SetWindowPos can reenter DirectDraw, so publish the mode first.
+    let state = env.ext.get::<State>();
+    let outcome = if matches!(id, api::DISPLAY_MODE | api::DISPLAY_MODE_OLD)
+        && matches!(result, Ok(0))
+        && let Some(place) = state.set_window_rect
+        && let Some(com) = state.draw.com
+        && let Some(device) = com.get::<ComState>(&env.sys.objects, words[0])
+        && state.draw.exclusive_owner == Some(device.device_id)
+        && let Some(hwnd) = device.mode_window
+    {
+        let rect = [0, 0, words[1] as i32, words[2] as i32];
+        place(env, hwnd, rect, Box::new(|_, _| Outcome::Return(0)))
     } else {
         match result {
             Ok(value) => Outcome::Return(value),
