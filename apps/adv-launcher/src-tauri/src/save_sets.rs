@@ -49,6 +49,9 @@ use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
+#[cfg(windows)]
+use crate::saves::windows;
+
 type Reply<T> = Result<T, String>;
 
 const SETS_INDEX_FILE: &str = "save-sets.json";
@@ -403,13 +406,13 @@ pub trait RegistryIo {
 
 #[cfg(any(
     test,
-    not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    not(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))
 ))]
 pub struct NoopRegistryIo;
 
 #[cfg(any(
     test,
-    not(any(target_os = "macos", target_os = "android", target_os = "ios"))
+    not(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))
 ))]
 impl RegistryIo for NoopRegistryIo {
     fn export_trees(
@@ -1386,16 +1389,28 @@ fn collect_files_for_location(
         roots.drive_c,
         roots.program_files,
     ) else {
+        #[cfg(windows)]
+        if windows::native(roots.drive_c) {
+            return Err(format!("Unsafe or unavailable save location: {}", loc.path));
+        }
         return Ok(Vec::new());
     };
-    let Ok(meta) = fs::symlink_metadata(&host) else {
-        return Ok(Vec::new());
+    let meta = match fs::symlink_metadata(&host) {
+        Ok(meta) => meta,
+        #[cfg(windows)]
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.to_string()),
+        Err(_) => return Ok(Vec::new()),
     };
     if meta.file_type().is_symlink() {
         return Ok(Vec::new());
     }
 
+    #[cfg(not(windows))]
     let mut source = crate::network::Reader::new(roots.data_dir);
+    #[cfg(not(windows))]
+    let mut read = |path: &Path| source.read(path);
+    #[cfg(windows)]
+    let read = |path: &Path| fs::read(path);
     let mut out = Vec::new();
     match loc.kind {
         LocationKind::File => {
@@ -1418,9 +1433,7 @@ fn collect_files_for_location(
                     "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                 ));
             }
-            let data = source
-                .read(&host)
-                .map_err(|e| format!("read {}: {e}", host.display()))?;
+            let data = read(&host).map_err(|e| format!("read {}: {e}", host.display()))?;
             let (sha, _) = cas.put_blob(&loc.path, &data)?;
             let size = data.len() as u64;
             *total_bytes = total_bytes.saturating_add(size);
@@ -1443,6 +1456,10 @@ fn collect_files_for_location(
                 for entry in entries {
                     let entry = entry.map_err(|e| e.to_string())?;
                     let kind = entry.file_type().map_err(|e| e.to_string())?;
+                    #[cfg(windows)]
+                    if windows::reparse(&entry.metadata().map_err(|e| e.to_string())?) {
+                        return Err("Cannot back up a reparse point".into());
+                    }
                     if kind.is_symlink() {
                         continue;
                     }
@@ -1475,9 +1492,7 @@ fn collect_files_for_location(
                                 "snapshot exceeds max file count ({MAX_SNAPSHOT_FILES})"
                             ));
                         }
-                        let data = source
-                            .read(&entry.path())
-                            .map_err(|e| format!("read {rel}: {e}"))?;
+                        let data = read(&entry.path()).map_err(|e| format!("read {rel}: {e}"))?;
                         let (sha, _) = cas.put_blob(&rel, &data)?;
                         let size = data.len() as u64;
                         *total_bytes = total_bytes.saturating_add(size);
@@ -1557,6 +1572,21 @@ pub fn capture_live_snapshot(
         .chain(extra_locations)
         .cloned()
         .collect();
+
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let mut permissions = windows::Permissions::read(roots.data_dir, &meta.game_id)?;
+        for loc in &enabled_locs {
+            permissions.require(
+                roots.data_dir,
+                &meta.game_id,
+                loc.anchor,
+                &loc.path,
+                loc.kind,
+            )?;
+            validate_save_location(loc.anchor, &loc.path, loc.kind, roots)?;
+        }
+    }
 
     for (idx, loc) in enabled_locs.iter().enumerate() {
         let is_extra = idx >= primary_count;
@@ -1718,6 +1748,13 @@ fn is_safe_dir_for_clean(dir: &Path) -> bool {
             let Ok(kind) = entry.file_type() else {
                 return false;
             };
+            #[cfg(windows)]
+            if entry
+                .metadata()
+                .map_or(true, |meta| windows::reparse(&meta))
+            {
+                return false;
+            }
             if kind.is_symlink() {
                 return false;
             }
@@ -1771,6 +1808,19 @@ pub fn validate_save_location(
     kind: LocationKind,
     roots: &HostRoots<'_>,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        let host = windows::resolve(anchor, path, roots.game_folder)
+            .ok_or("Unsupported or unsafe Windows save location")?;
+        if anchor == Anchor::ProgramData && !path.contains('/') {
+            return Err("Select a game-specific folder under ProgramData".into());
+        }
+        if let Ok(meta) = fs::symlink_metadata(host)
+            && meta.is_dir() != (kind == LocationKind::Directory)
+        {
+            return Err("Save location type does not match".into());
+        }
+    }
     if is_unsafe_import_target(anchor, path) {
         return Err(format!(
             "{path} is a system, program or game asset path, not a save location"
@@ -2026,6 +2076,25 @@ where
             "a previous save operation for this game did not finish; recover it before continuing"
                 .into(),
         );
+    }
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        if !opts.extra_reg_imports.is_empty() {
+            return Err("Use a portable Hitode registry snapshot on Windows".into());
+        }
+        for group in &target_rev.groups {
+            if group.files.iter().any(|f| {
+                is_ignored_in(
+                    &occupant_meta.profile.ignored,
+                    group.hint.anchor,
+                    &group_file_rel(group, f),
+                )
+            }) {
+                return Err("This save would replace an ignored Windows location".into());
+            }
+        }
+        windows::authorize_revision(roots, game_id, target_rev)?;
+        windows::authorize_removals(roots, game_id, opts.removed)?;
     }
 
     // Pre-check disk space on app_data_dir and target volumes.
@@ -2724,6 +2793,14 @@ pub fn recover_pending_tx_core(
     let mut apply_meta = load_set_meta(roots.data_dir, apply_set_id)
         .ok_or_else(|| format!("recovery save set missing: {apply_set_id}"))?;
 
+    #[cfg(windows)]
+    if windows::native(roots.drive_c) {
+        windows::authorize_revision(roots, game_id, &rollback_rev)?;
+        if let Some(revision) = &target_rev {
+            windows::authorize_revision(roots, game_id, revision)?;
+        }
+        windows::authorize_removals(roots, game_id, &tx.removed)?;
+    }
     let mut destinations = Vec::new();
     for (g_idx, group) in apply_rev.groups.iter().enumerate() {
         for (f_idx, file) in group.files.iter().enumerate() {
@@ -4143,6 +4220,13 @@ pub(crate) fn lookup_game(app: &AppHandle, game_id: &str) -> Result<LibraryGame,
         .ok_or_else(|| format!("game not found: {game_id}"))
 }
 
+#[cfg(windows)]
+pub(crate) fn drive_c_for(_app: &AppHandle) -> PathBuf {
+    // Native locations use known folders, never a Wine prefix.
+    PathBuf::new()
+}
+
+#[cfg(not(windows))]
 pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     if let Ok(drive) = crate::drive::drive(app) {
@@ -4184,7 +4268,20 @@ pub(crate) fn with_registry_io<R>(
     f(&reg)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+#[cfg(windows)]
+pub(crate) fn with_registry_io<R>(
+    _app: &AppHandle,
+    data_dir: &Path,
+    game: &LibraryGame,
+    f: impl FnOnce(&dyn RegistryIo) -> R,
+) -> R {
+    f(&windows::NativeRegistry {
+        data: data_dir,
+        game: &game.id,
+    })
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
 pub(crate) fn with_registry_io<R>(
     _app: &AppHandle,
     _data_dir: &Path,
@@ -4948,7 +5045,7 @@ pub fn delete_orphans_core(
     prune_and_gc(data_dir, None, Duration::from_secs(0))
 }
 
-fn rel_under_root(target: &Path, root: &Path) -> Option<String> {
+pub(crate) fn rel_under_root(target: &Path, root: &Path) -> Option<String> {
     let canon_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let rel = target.strip_prefix(&canon_root).ok()?;
     let mut parts = Vec::new();
@@ -4975,6 +5072,10 @@ pub fn resolve_picked_host_path(
 ) -> Result<ResolvedPickedLocation, String> {
     let meta =
         fs::symlink_metadata(host_path).map_err(|_| "selected path does not exist".to_owned())?;
+    #[cfg(windows)]
+    if windows::reparse(&meta) {
+        return Err("Reparse points cannot be tracked as saves".to_owned());
+    }
     if meta.file_type().is_symlink() {
         return Err("symbolic links cannot be tracked as save locations".into());
     }
@@ -4997,6 +5098,10 @@ pub fn resolve_picked_host_path(
     }
 
     // 2. UserProfile (`drive_c/users/<user>/...` or `drive_c/users/Public/...`).
+    #[cfg(windows)]
+    if windows::native(drive_c) {
+        return windows::picked(&canon, kind);
+    }
     if let Some(drive_rel) = rel_under_root(&canon, drive_c) {
         let parts: Vec<&str> = drive_rel.split('/').collect();
         if parts.len() >= 3 && parts[0].eq_ignore_ascii_case("users") {

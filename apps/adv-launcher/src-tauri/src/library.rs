@@ -1,5 +1,4 @@
 //! Shared launcher game library and executable discovery.
-#[cfg(any(not(windows), test))]
 pub(crate) mod play_history;
 
 use crate::metadata::Work;
@@ -1547,19 +1546,12 @@ pub fn library_add_install(
 #[tauri::command]
 pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
     #[cfg(windows)]
-    let removed = {
-        let _lease = app.state::<crate::game_storage::Activity>().acquire()?;
-        reply(state.lock().unwrap().remove(&id))?
-    };
-    #[cfg(not(windows))]
+    let _lease = app.state::<crate::game_storage::Activity>().acquire()?;
     let (removed, remaining) = {
         let mut lib = state.lock().unwrap();
         let removed = reply(lib.remove(&id))?;
         (removed, lib.games.clone())
     };
-    #[cfg(windows)]
-    let _ = app;
-    #[cfg(not(windows))]
     if let Ok(data_dir) = app.path().app_data_dir() {
         tauri::async_runtime::spawn_blocking(move || {
             let _guard = crate::saves::lock_profiles();

@@ -48,22 +48,16 @@ mod redist;
 #[cfg(target_os = "ios")]
 mod remote_pairing;
 mod report;
-#[cfg(not(windows))]
 mod save_archive;
-#[cfg(not(windows))]
 mod save_sets;
-#[cfg(not(windows))]
 mod save_sync;
-#[cfg(not(windows))]
 mod saves;
 mod screenshot;
 #[cfg(any(desktop, mobile))]
 mod settings;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod subtitle_menu;
-#[cfg(not(windows))]
 mod sync_cloud;
-#[cfg(not(windows))]
 mod sync_lan;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod translation;
@@ -445,6 +439,18 @@ pub fn run() {
         host_info,
         game_windows::start_game,
         game_windows::running_game,
+        saves::game_save_profile,
+        saves::save_profile_ignore,
+        saves::save_profile_unignore,
+        saves::save_profile_adopt_candidate,
+        saves::save_profile_add_manual,
+        saves::save_profile_remove_location,
+        saves::save_profile_toggle_registry,
+        saves::reveal_save_location,
+        save_sets::save_sets_list,
+        save_sets::save_sets_brief,
+        saves::save_profile_add_registry,
+        save_sets::save_pick_location,
         post_text,
         settings::glossary_file,
         settings::pick_game_file,

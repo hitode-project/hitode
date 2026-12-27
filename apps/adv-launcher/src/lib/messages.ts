@@ -1,5 +1,9 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "添加注册表项": ["Add registry key", "レジストリキーを追加"],
+  "游戏专用注册表项": ["Game registry key", "ゲーム専用レジストリキー"],
+  "仅选择本作专用项。备份和恢复会包含其子项。": ["Choose a key used only by this game. Backups and restores include its subkeys.", "このゲーム専用のキーを選択してください。サブキーもバックアップ・復元されます。"],
+  "文件夹": ["Folder", "フォルダー"],
   "正在运行": ["Running", "実行中"],
   "工作目录": ["Working directory", "作業ディレクトリ"],
   "转区工具": ["Locale Emulator", "ロケール変換"],

@@ -28,7 +28,46 @@ pub fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
     adv_shell::decode_codepage_text(bytes, codepage)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "android", target_os = "ios")))]
+/// Match the Wine reader's BOM and UTF-8 precedence before falling back to
+/// Windows' own legacy filename and REGEDIT4 codecs.
+#[cfg(windows)]
+pub fn decode_codepage(bytes: &[u8], codepage: u32) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    if let [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] = bytes {
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let units: Vec<_> = rest
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(decode)
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return String::from_utf8_lossy(rest).into_owned();
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    if let Ok(len) = i32::try_from(bytes.len()) {
+        let mut units = vec![0u16; bytes.len()];
+        // SAFETY: both buffers are live for len input bytes and len output units.
+        let written = unsafe {
+            MultiByteToWideChar(codepage, 0, bytes.as_ptr(), len, units.as_mut_ptr(), len)
+        };
+        if written > 0 {
+            return String::from_utf16_lossy(&units[..written as usize]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "android", target_os = "ios")))]
 pub fn decode_codepage(bytes: &[u8], _codepage: u32) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -1963,7 +2002,7 @@ mod tests {
 
         let entries = read_zip(&zip, 932).unwrap();
         assert_eq!(entries.len(), 1);
-        #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "android", target_os = "ios"))]
         assert_eq!(entries[0].path, "セーブ/slot01.dat");
 
         // Traversal entry MUST be rejected.

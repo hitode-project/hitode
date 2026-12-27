@@ -134,6 +134,10 @@ fn finish(app: &AppHandle, id: &str, started: Instant, result: io::Result<u32>, 
     {
         eprintln!("could not save play session: {error}");
     }
+    let began = library::now().saturating_sub(started.elapsed().as_millis() as u64);
+    if let Err(error) = crate::saves::observe_windows(app, id, began) {
+        let _ = app.emit("save_failed", (id, error));
+    }
     *app.state::<Sessions>().0.lock().unwrap() = None;
     let _ = app.emit(
         "game_finished",

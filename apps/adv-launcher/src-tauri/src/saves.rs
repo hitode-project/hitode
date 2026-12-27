@@ -1,7 +1,11 @@
 //! Per-game automatic save-path profiles, cross-session merging and
 //! cross-game shared-prefix arbitration (HOST-SAVE-6).
 
+#[cfg(windows)]
+pub(crate) mod windows;
+
 use crate::library::{self, Library, LibraryGame};
+use crate::save_sets::drive_c_for;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -21,6 +25,7 @@ const PROFILE_VERSION: u32 = 1;
 static PROFILE_LOCK: Mutex<()> = Mutex::new(());
 /// Highest session generation that has already finished; checkpoints from that
 /// session or older are discarded so they can never overwrite final state.
+#[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 static FINISHED_GEN: AtomicU64 = AtomicU64::new(0);
 /// Per-process monotonic counter for unique atomic-write temporary filenames.
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1101,6 +1106,10 @@ pub fn resolve_host_path(
     program_files: Option<&Path>,
 ) -> Option<PathBuf> {
     let clean = sanitize_rel_path(rel_path).ok()?;
+    #[cfg(windows)]
+    if windows::native(drive_c) {
+        return windows::resolve(anchor, &clean, game_folder);
+    }
     let parts: Vec<&str> = clean.split('/').collect();
     match anchor {
         Anchor::GameDir => resolve_ci_path(game_folder, &parts),
@@ -1579,6 +1588,10 @@ fn inspect_probe_dir(dir: &Path) -> (bool, std::time::SystemTime) {
             if visited > 512 {
                 break;
             }
+            #[cfg(windows)]
+            if entry.metadata().is_ok_and(|meta| windows::reparse(&meta)) {
+                continue;
+            }
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
@@ -1624,6 +1637,10 @@ pub fn static_candidates(
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            #[cfg(windows)]
+            if windows::reparse(&meta) {
                 continue;
             }
             let Some(actual) = entry.file_name().to_str().map(normalize_nfc) else {
@@ -1883,15 +1900,92 @@ pub struct SaveProfileView {
     pub updated_at: u64,
 }
 
-fn drive_c_for(app: &AppHandle) -> PathBuf {
-    #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
-    if let Ok(drive) = crate::drive::drive(app) {
-        return drive;
+/// Native programs do not publish a Wine journal. Only a known, game-local
+/// save directory written during this session can be adopted automatically.
+/// Existing rules, other candidates and shared user folders need a choice.
+#[cfg(windows)]
+pub(crate) fn observe_windows(app: &AppHandle, game_id: &str, started_at: u64) -> Reply<()> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let game = crate::save_sets::lookup_game(app, game_id)?;
+    let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
+    let _guard = lock_profiles();
+    if crate::save_sets::load_pending_tx(&data_dir, game_id).is_some() {
+        return Err("An interrupted save operation needs recovery".into());
     }
-    app.path()
-        .app_data_dir()
-        .map(|d| d.join("wine/drive_c"))
-        .unwrap_or_default()
+    let drive = drive_c_for(app);
+    let roots = crate::save_sets::build_roots(&data_dir, &drive, &game);
+    let mut local = windows::Permissions::read(&data_dir, game_id)?;
+    let profile = crate::save_sets::load_active_profile(&data_dir, game_id);
+    let shared = games
+        .iter()
+        .any(|g| g.id != game_id && g.folder == game.folder);
+    let obs = windows_observation(&roots, &profile, &mut local, started_at, shared);
+    if obs.entries.is_empty() && obs.candidates.is_empty() {
+        return Ok(());
+    }
+    local.write(&data_dir, game_id)?;
+    crate::save_sets::update_set_profile(
+        &data_dir,
+        game_id,
+        None,
+        None,
+        Some(&roots),
+        |profile| merge_observation(profile, &obs, MergeMode::MainGame, library::now(), false),
+    )?;
+    arbitrate_cross_game(&data_dir, game_id, &games);
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_observation(
+    roots: &crate::save_sets::HostRoots<'_>,
+    profile: &SaveProfile,
+    local: &mut windows::Permissions,
+    started_at: u64,
+    shared: bool,
+) -> Observation {
+    let mut obs = Observation::default();
+    for candidate in static_candidates(roots.game_folder, roots.exe, roots.drive_c, library::now())
+    {
+        let TrackedCandidate {
+            anchor,
+            path,
+            kind,
+            reason,
+            ..
+        } = candidate;
+        if is_ignored(profile, anchor, &path)
+            || profile.locations.iter().any(|l| {
+                l.anchor == anchor && (ci_eq(&l.path, &path) || ci_is_under(&l.path, &path))
+            })
+        {
+            continue;
+        }
+        let changed = anchor == Anchor::GameDir
+            && !shared
+            && crate::save_sets::validate_save_location(anchor, &path, kind, roots).is_ok()
+            && inspect_probe_dir(&roots.game_folder.join(&path))
+                .1
+                .duration_since(std::time::UNIX_EPOCH)
+                .is_ok_and(|time| time.as_millis() >= u128::from(started_at) && !time.is_zero());
+        if changed {
+            local.set_file(anchor, &path, Some(kind));
+            obs.entries.push(ObservationEntry {
+                anchor,
+                path,
+                kind,
+                observed_files: vec![],
+            });
+        } else {
+            obs.candidates.push(ObservationCandidate {
+                anchor,
+                path,
+                kind,
+                reason,
+            });
+        }
+    }
+    obs
 }
 
 #[tauri::command]
@@ -1954,6 +2048,8 @@ pub async fn game_save_profile(app: AppHandle, game_id: String) -> Reply<SavePro
                 }
             }
         }
+        #[cfg(windows)]
+        windows::Permissions::read(&data_dir, &game_id)?.show_hints(&mut profile);
         let imports_root = data_dir.join("imports");
         let locations: Vec<ResolvedLocationView> = profile
             .locations
@@ -2021,6 +2117,12 @@ pub async fn save_profile_ignore(
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, None);
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
             if !profile
                 .ignored
@@ -2111,6 +2213,8 @@ async fn add_manual_location_impl(
         .find(|g| g.id == game_id)
         .cloned();
     let clean = sanitize_rel_path(&path)?;
+    #[cfg(windows)]
+    let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
         let roots = game
@@ -2118,6 +2222,13 @@ async fn add_manual_location_impl(
             .map(|g| crate::save_sets::build_roots(&data_dir, &drive_c, g))
             .ok_or_else(|| format!("game not found: {game_id}"))?;
         crate::save_sets::validate_save_location(anchor, &clean, kind, &roots)?;
+        #[cfg(windows)]
+        {
+            windows::check_ownership(&roots, &game_id, &games, anchor, &clean)?;
+            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, Some(kind));
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(
             &data_dir,
             &game_id,
@@ -2207,6 +2318,12 @@ pub async fn save_profile_remove_location(
     let clean = sanitize_rel_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            local.set_file(anchor, &clean, None);
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
             profile
                 .locations
@@ -2220,6 +2337,12 @@ pub async fn save_profile_remove_location(
     .map_err(|e| e.to_string())?
 }
 
+#[cfg(windows)]
+#[tauri::command]
+pub async fn save_profile_add_registry(app: AppHandle, game_id: String, path: String) -> Reply<()> {
+    save_profile_toggle_registry(app, game_id, path, true).await
+}
+
 #[tauri::command]
 pub async fn save_profile_toggle_registry(
     app: AppHandle,
@@ -2228,9 +2351,42 @@ pub async fn save_profile_toggle_registry(
     enabled: bool,
 ) -> Reply<()> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    let (path, games) = {
+        crate::save_sets::lookup_game(&app, &game_id)?;
+        let games = app.state::<Mutex<Library>>().lock().unwrap().games.clone();
+        (windows::logical_key(&path)?, games)
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = lock_profiles();
+        #[cfg(windows)]
+        {
+            if enabled
+                && games.iter().any(|g| {
+                    g.id != game_id
+                        && crate::save_sets::load_active_profile(&data_dir, &g.id)
+                            .registry_keys
+                            .iter()
+                            .any(|other| other.enabled && reg_keys_overlap(&path, &other.path))
+                })
+            {
+                return Err("Another game already uses this registry location".into());
+            }
+            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            local.set_registry(&path, enabled)?;
+            local.write(&data_dir, &game_id)?;
+        }
         crate::save_sets::update_set_profile(&data_dir, &game_id, None, None, None, |profile| {
+            #[cfg(windows)]
+            if enabled && !profile.registry_keys.iter().any(|k| ci_eq(&k.path, &path)) {
+                profile.registry_keys.push(TrackedRegistryKey {
+                    path: path.clone(),
+                    source: TrackSource::Manual,
+                    enabled,
+                    last_seen_at: library::now(),
+                    shared_conflict: false,
+                });
+            }
             if let Some(key) = profile
                 .registry_keys
                 .iter_mut()

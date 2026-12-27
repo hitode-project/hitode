@@ -32,6 +32,12 @@ local Locale Emulator LEProc executable and optionally a global profile GUID.
 Locale Emulator chooses the working directory and may supply its own arguments.
 The launcher keeps these choices on this computer.
 
+Use the game's Saves page to review detected save folders and add a location
+manually. Windows resolves relocated user folders on this PC. Only approve
+specific game folders and game keys under HKCU Software. The launcher keeps
+these permissions on this computer. A save profile from another device can
+suggest locations, but cannot grant access to them.
+
 ## Launcher upscaling
 
 The global filter offers Off, Anime4K, CuNNy, ArtCNN and k7_modernAnime; Off is the default.

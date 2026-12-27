@@ -9,7 +9,7 @@
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
-  import { inTauri } from "../lib/bridge";
+  import { call, inTauri } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
@@ -105,6 +105,8 @@
   let addingManualLoc = $state(false);
   let manualAnchor = $state<Anchor>("gameDir");
   let manualPath = $state("");
+  let registryPath = $state("");
+  let addingRegistry = $state(false);
   let manualKind = $state<LocationKind>("directory");
 
   let syncInfo = $state<GameSyncInfoView | null>(null);
@@ -945,8 +947,27 @@
                     <button class="chip" disabled={busy} onclick={() => (addingManualLoc = !addingManualLoc)}>
                       {t("手动输入路径")}
                     </button>
+                    {#if device.windowsNative}
+                      <button class="chip" disabled={busy} onclick={() => (addingRegistry = !addingRegistry)}>{t("添加注册表项")}</button>
+                    {/if}
                   </div>
 
+                  {#if device.windowsNative && addingRegistry}
+                    <div class="inline-form">
+                      <div class="inline-row">
+                        <div class="field inline-field">
+                          <input type="text" bind:value={registryPath} aria-label={t("游戏专用注册表项")}
+                            placeholder="HKCU\Software\Vendor\Game" spellcheck="false" />
+                        </div>
+                        <button class="primary sm" disabled={busy || !registryPath.trim()} onclick={() => void run(async () => {
+                          await call("save_profile_add_registry", { gameId, path: registryPath.trim() }, null);
+                          registryPath = "";
+                          addingRegistry = false;
+                        })}>{t("添加")}</button>
+                      </div>
+                      <p class="meta">{t("仅选择本作专用项。备份和恢复会包含其子项。")}</p>
+                    </div>
+                  {/if}
                   {#if addingManualLoc}
                     <div class="inline-form">
                       <div class="inline-row">
@@ -954,11 +975,17 @@
                           <span>{formatAnchor(manualAnchor)}</span>
                           <Icon name="chevron-down" size={12} stroke={1.6} />
                           <select bind:value={manualAnchor} aria-label={t("追踪位置")}>
-                            {#each ANCHORS as a (a)}
+                            {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
                               <option value={a}>{formatAnchor(a)}</option>
                             {/each}
                           </select>
                         </label>
+                        {#if device.windowsNative}
+                          <select bind:value={manualKind} aria-label={t("类型")}>
+                            <option value="directory">{t("文件夹")}</option>
+                            <option value="file">{t("文件")}</option>
+                          </select>
+                        {/if}
                         <div class="field inline-field">
                           <input
                             type="text"
