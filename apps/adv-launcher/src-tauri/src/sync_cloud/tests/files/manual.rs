@@ -153,3 +153,21 @@ fn repeated_manual_restores_are_not_stale_devices_or_concurrent_progress() {
         previous = restored;
     }
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-22
+#[test]
+fn copying_another_devices_old_slot_is_new_local_progress() {
+    let (pc, tablet, _phone) = devices();
+    pc.write_save(AUDIT_SLOT, b"base");
+    sync(&[&pc, &tablet], b"base");
+    for slot in [b"chapter 1", b"chapter 2"] {
+        tablet.write_save(AUDIT_SLOT, slot);
+        sync(&[&tablet], slot);
+    }
+    // Only the tablet has ever played chapter 1.
+    copy_slot(&pc, AUDIT_SLOT, b"chapter 1");
+    let report = run(&pc).unwrap();
+    assert_eq!(report.disposition(), NeedsResolution, "{report:?}");
+    assert_eq!(pc.read_save(AUDIT_SLOT), b"chapter 1");
+    assert_eq!(tablet.read_save(AUDIT_SLOT), b"chapter 2");
+}

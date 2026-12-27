@@ -401,3 +401,24 @@ fn recovery_rechecks_external_process_and_rollback_preserves_original() {
     assert_eq!(fs::read(f.slot()).unwrap(), b"later");
     assert!(load_pending_tx(&f.dir, &f.game.id).is_none());
 }
+
+// spec: HOST-SAVE-11, HOST-SAVE-14
+#[test]
+fn offline_exits_keep_the_lineage_served_to_a_returning_lan_peer() {
+    let f = Fixture::new();
+    f.backup().unwrap();
+    let start = f.active().head_rev.unwrap();
+    for n in 0..4 {
+        fs::write(f.slot(), format!("progress {n}")).unwrap();
+        f.backup().unwrap();
+    }
+    let active = f.active();
+    assert!(load_revision(&f.dir, &active.set_id, &start).is_none());
+    let manifest = save_sync::load_local_remote_revision(
+        &f.dir,
+        std::slice::from_ref(&f.game),
+        active.head_rev.as_deref().unwrap(),
+    )
+    .unwrap();
+    assert!(manifest.recent_ancestors.iter().any(|a| a.rev_id == start));
+}

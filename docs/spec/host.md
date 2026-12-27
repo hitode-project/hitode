@@ -776,6 +776,8 @@ Lineage in a manifest is bounded to 64 revisions, and a device remembers 512. Re
 
 Copying files into a tracked live save location counts as local progress when the content changes, even with an older file time. Restoring earlier bytes creates a new revision. Its digest alone cannot prove that an independently played branch supersedes it.
 
+Each newly captured head records its lineage before offline cleanup. Only an initial save without prior progress may fast-forward by digest alone.
+
 A deletion names the last save that it covers. That save and those it came from stay deleted, whatever the clocks say, and a save made from it brings the set back. A relay never widens a deletion to later or unrelated saves. A remote deletion requires an exact match with the inactive local revision and a recovery backup in a remaining set.
 
 Moving to a new device copies the sync identity. The heads under a device's own name are therefore compared like those of any other device. A conflict choice requires the same set of observed heads, including copies under the local identity. On cloud servers they are replaced only if they are still the ones that were compared.
