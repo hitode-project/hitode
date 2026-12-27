@@ -57,6 +57,15 @@ pub(super) fn image(handle: HANDLE, native: bool) -> Option<String> {
     String::from_utf16(&buf[..n as usize]).ok()
 }
 
+pub(super) fn creation_time(handle: HANDLE) -> Option<i64> {
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the caller retains the process handle and all outputs are writable.
+    if unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    Some((i64::from(created.dwHighDateTime) << 32) | i64::from(created.dwLowDateTime))
+}
+
 pub(super) fn folder(handle: HANDLE) -> Option<String> {
     let image = image(handle, true)?;
     Some(format!("{}\\", image.rsplit_once('\\')?.0.to_lowercase()))
@@ -79,7 +88,7 @@ fn drives() -> Vec<(String, String)> {
     drives
 }
 
-fn user_key(key: &str, sid: &str) -> Option<String> {
+pub(super) fn user_key(key: &str, sid: &str) -> Option<String> {
     let prefix = format!("\\REGISTRY\\USER\\{sid}\\");
     if !key.get(..prefix.len())?.eq_ignore_ascii_case(&prefix) {
         return None;
@@ -89,22 +98,20 @@ fn user_key(key: &str, sid: &str) -> Option<String> {
 
 impl Evidence {
     pub(super) fn include(&mut self, changes: etw::Changes, folder: &Path) {
-        self.coverage = if changes.incomplete {
+        // Observing a single write is no proof that earlier writes, mapped
+        // updates or final renames all reached the process trace.
+        self.coverage = if changes.incomplete || self.coverage == Coverage::Incomplete {
             Coverage::Incomplete
         } else {
             Coverage::Process
         };
-        // The first write can precede PID attachment for an external launch.
-        // Keep unprivileged candidates as hints when ETW has no file evidence.
-        if !changes.incomplete && !changes.files.is_empty() {
-            self.files.clear()
-        }
         let drives = drives();
         for name in changes.files {
             let Some(path) = drives
                 .iter()
                 .find_map(|(nt, dos)| name.strip_prefix(nt).map(|rel| Path::new(dos).join(rel)))
             else {
+                self.coverage = Coverage::Incomplete;
                 continue;
             };
             let Ok(picked) =
@@ -127,6 +134,28 @@ impl Evidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn partial_results_preserve_directory_hints_and_coverage() {
+        let mut log = Evidence::default();
+        log.add(
+            Anchor::UserProfile,
+            "Documents/Studio/Title/slot.sav".into(),
+            false,
+        );
+        log.include(
+            etw::Changes {
+                incomplete: true,
+                ..Default::default()
+            },
+            Path::new(""),
+        );
+        log.include(etw::Changes::default(), Path::new(""));
+        assert_eq!(log.files.len(), 1);
+        assert_eq!(log.coverage, Coverage::Incomplete);
+        assert!(log.keys.is_empty());
+    }
+
     // spec: HOST-SAVE-13, HOST-SAVE-15, HOST-SAVE-16
     #[test]
     fn registry_never_crosses_user_boundaries() {

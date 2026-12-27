@@ -200,6 +200,7 @@ enum Observer {
 
 pub(crate) struct WriteJournal {
     trace: Option<(Observer, PathBuf)>,
+    incomplete: bool,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<Evidence>>,
 }
@@ -211,7 +212,19 @@ impl WriteJournal {
             let root = known_folder(id)?;
             (root.is_dir() && root.parent().is_some()).then_some((*a, p.to_string(), root))
         }));
-        Self::start(roots)
+        let mut journal = Self::start(roots);
+        journal.trace = etw::Trace::prepare()
+            .ok()
+            .map(Observer::Direct)
+            .or_else(|| service::Broker::prepare().map(Observer::Installed))
+            .map(|observer| (observer, folder.to_owned()));
+        journal
+    }
+
+    pub(crate) fn external(folder: &Path) -> Self {
+        let mut result = Self::begin(folder);
+        result.incomplete = true;
+        result
     }
 
     fn start(roots: Vec<(Anchor, String, PathBuf)>) -> Self {
@@ -221,25 +234,28 @@ impl WriteJournal {
             .name("save-journal".into())
             .spawn(move || directories::observe(roots, ready, stopped))
             .ok();
-        let _ = started.recv_timeout(std::time::Duration::from_secs(2));
+        let incomplete = started
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .is_err();
         Self {
             trace: None,
+            incomplete,
             stop: Some(stop),
             thread,
         }
     }
 
-    pub(crate) fn attach(
-        &mut self,
-        pid: u32,
-        handle: windows_sys::Win32::Foundation::HANDLE,
-        folder: &Path,
-    ) {
-        self.trace = native::folder(handle)
-            .and_then(|parent| etw::Trace::start(pid, parent))
-            .map(Observer::Direct)
-            .or_else(|| service::Broker::connect(pid).map(Observer::Installed))
-            .map(|trace| (trace, folder.to_path_buf()));
+    pub(crate) fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) {
+        if let Some((observer, _)) = self.trace.as_mut() {
+            let ok = match observer {
+                Observer::Direct(trace) => trace.attach(pid, handle, None),
+                Observer::Installed(pipe) => pipe.attach(pid),
+            };
+            if ok.is_none() {
+                self.trace = None;
+                self.incomplete = true;
+            }
+        }
     }
 
     pub(crate) fn finish(mut self) -> Evidence {
@@ -260,6 +276,9 @@ impl WriteJournal {
                     None => evidence.coverage = Coverage::Incomplete,
                 },
             }
+        }
+        if self.incomplete {
+            evidence.coverage = Coverage::Incomplete;
         }
         evidence
     }

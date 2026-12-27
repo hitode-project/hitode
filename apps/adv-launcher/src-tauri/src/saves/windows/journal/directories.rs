@@ -86,11 +86,13 @@ impl Watch {
             if matches!(
                 word(4),
                 FILE_ACTION_ADDED | FILE_ACTION_MODIFIED | FILE_ACTION_RENAMED_NEW_NAME
-            ) && len % 2 == 0
+            ) && len.is_multiple_of(2)
             {
                 let name: Vec<_> = name
-                    .chunks_exact(2)
-                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
                     .collect();
                 if let Ok(name) = String::from_utf16(&name) {
                     let name = name.replace('\\', "/");

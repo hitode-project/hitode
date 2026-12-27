@@ -98,7 +98,7 @@ fn observe(app: &AppHandle, since: Instant) {
         process,
         lease,
         revert,
-        (started, super::WriteJournal::begin(&program.folder)),
+        (started, super::WriteJournal::external(&program.folder)),
     );
 }
 

@@ -100,13 +100,13 @@ fn ready(file: &File, n: u32, timeout: Duration) -> bool {
 
 pub(super) struct Broker(File);
 impl Broker {
-    pub(super) fn connect(pid: u32) -> Option<Self> {
+    pub(super) fn prepare() -> Option<Self> {
         // SAFETY: local pipe with explicit access. No write or identification
         // before verifying the running SCM service, even on a name collision.
         let mut file = unsafe {
             let handle = CreateFileW(
                 PIPE,
-                FILE_READ_DATA | FILE_WRITE_DATA | SYNCHRONIZE,
+                FILE_GENERIC_READ | FILE_WRITE_DATA,
                 0,
                 null(),
                 OPEN_EXISTING,
@@ -121,13 +121,22 @@ impl Broker {
         if !verified_server(file.as_raw_handle()) {
             return None;
         }
-        file.write_all(&pid.to_le_bytes()).ok()?;
-        if !ready(&file, 1, Duration::from_secs(4)) {
+        file.write_all(&[1]).ok()?;
+        if !ready(&file, 1, Duration::from_secs(8)) {
             return None;
         }
         let mut status = [0];
         file.read_exact(&mut status).ok()?;
         (status == [1]).then_some(Self(file))
+    }
+    pub(super) fn attach(&mut self, pid: u32) -> Option<()> {
+        self.0.write_all(&pid.to_le_bytes()).ok()?;
+        if !ready(&self.0, 1, Duration::from_secs(2)) {
+            return None;
+        }
+        let mut status = [0];
+        self.0.read_exact(&mut status).ok()?;
+        (status == [1]).then_some(())
     }
     pub(super) fn finish(mut self) -> Option<Changes> {
         self.0.write_all(&[0]).ok()?;
@@ -151,7 +160,7 @@ impl Broker {
     }
 }
 
-fn session(pid: u32) -> Option<u32> {
+pub(super) fn session(pid: u32) -> Option<u32> {
     let mut id = 0;
     // SAFETY: output parameter is writable.
     (unsafe { ProcessIdToSessionId(pid, &mut id) } != 0 && id != 0).then_some(id)
@@ -168,48 +177,62 @@ fn process(pid: u32) -> Option<OwnedHandle> {
     }
 }
 
-fn allowed(client: u32, pid: u32) -> Option<(OwnedHandle, OwnedHandle, String)> {
-    if session(client)? != session(pid)? || client == pid {
-        return None;
+fn as_caller<T>(pipe: &File, inspect: impl FnOnce() -> Option<T>) -> Option<T> {
+    // SAFETY: the caller's rights are only used for query-only process
+    // handles. Never enable providers while impersonating the client.
+    unsafe {
+        if ImpersonateNamedPipeClient(pipe.as_raw_handle()) == 0 {
+            return None;
+        }
+        let result = inspect();
+        if RevertToSelf() == 0 {
+            std::process::abort()
+        }
+        result
     }
-    let launcher = process(client)?;
-    let game = process(pid)?;
-    // SAFETY: the pseudo-handle is live throughout the service.
-    let installed = native::image(unsafe { GetCurrentProcess() }, false)?;
-    if !native::image(launcher.as_raw_handle(), false)?.eq_ignore_ascii_case(&installed)
-        || native::owner(launcher.as_raw_handle())? != native::owner(game.as_raw_handle())?
-    {
-        return None;
-    }
-    let folder = native::folder(game.as_raw_handle())?;
-    Some((launcher, game, folder))
 }
 
 fn serve(mut pipe: &File) -> Option<()> {
-    if !ready(pipe, 4, Duration::from_secs(2)) {
+    let mut client = 0;
+    if !ready(pipe, 1, Duration::from_secs(2)) {
+        return None;
+    }
+    let mut hello = [0];
+    pipe.read_exact(&mut hello).ok()?;
+    // SAFETY: client is a writable process id on the connected local pipe.
+    if hello != [1]
+        || unsafe { GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) } == 0
+    {
+        return None;
+    }
+    // SAFETY: current process is the SCM-started binary.
+    let installed = native::image(unsafe { GetCurrentProcess() }, false)?;
+    let (caller, owner) = as_caller(pipe, || {
+        let launcher = process(client)?;
+        if !native::image(launcher.as_raw_handle(), false)?.eq_ignore_ascii_case(&installed) {
+            return None;
+        }
+        let owner = native::owner(launcher.as_raw_handle())?;
+        Some((launcher, owner))
+    })?;
+    let mut trace = Trace::prepare().ok()?;
+    pipe.write_all(&[1]).ok()?;
+    if !ready(pipe, 4, Duration::from_secs(35)) {
         return None;
     }
     let mut data = [0; 4];
     pipe.read_exact(&mut data).ok()?;
     let pid = u32::from_le_bytes(data);
-    let mut client = 0;
-    // SAFETY: use the caller's rights only for validating process ownership.
-    // Never start an ETW session while impersonating a client.
-    let verified = unsafe {
-        if GetNamedPipeClientProcessId(pipe.as_raw_handle(), &mut client) == 0
-            || ImpersonateNamedPipeClient(pipe.as_raw_handle()) == 0
-        {
-            return None;
-        }
-        let result = allowed(client, pid);
-        if RevertToSelf() == 0 {
-            std::process::abort()
-        }
-        result
-    };
-    let (_caller, _target, folder) = verified?;
-    let trace = Trace::start(pid, folder)?;
+    if session(client)? != session(pid)? || client == pid {
+        return None;
+    }
+    let target = as_caller(pipe, || {
+        let game = process(pid)?;
+        (owner == native::owner(game.as_raw_handle())?).then_some(game)
+    })?;
+    trace.attach(pid, target.as_raw_handle(), Some(owner))?;
     pipe.write_all(&[1]).ok()?;
+    let _retain = (caller, target);
     if !ready(pipe, 1, Duration::from_secs(24 * 3600)) {
         return None;
     }
@@ -248,7 +271,7 @@ fn listen() -> Option<File> {
     // FILE_CREATE_PIPE_INSTANCE. The descriptor is copied on creation.
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            w!("D:P(A;;GA;;;LS)(A;;GA;;;SY)(A;;0x100003;;;IU)"),
+            w!("D:P(A;;GA;;;LS)(A;;GA;;;SY)(A;;0x12008B;;;IU)"),
             SDDL_REVISION_1,
             &mut sd,
             null_mut(),

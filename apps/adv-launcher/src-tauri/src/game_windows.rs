@@ -148,7 +148,7 @@ fn watch(
     tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
-        process.observe(&mut journal, &folder);
+        process.observe(&mut journal);
         let result = process.wait(&folder);
         finish(&app, &id, started, result, lease, revert, journal.finish());
     });

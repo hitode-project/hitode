@@ -19,7 +19,12 @@ pub(super) struct Changes {
     pub incomplete: bool,
 }
 
+#[derive(Default)]
 struct Context {
+    root: u32,
+    session: u32,
+    owner: String,
+    created: i64,
     pids: BTreeSet<u32>,
     folder: String,
     opened: HashMap<(u32, u64), String>,
@@ -34,19 +39,31 @@ impl Context {
             self.changes.files.insert(path);
         }
     }
-    fn process(&mut self, pid: u32, parent: u32, image: &str) {
+    fn process(&mut self, pid: u32, parent: u32, session: u32, image: &str) {
+        if pid == self.root {
+            return;
+        }
         self.pids.remove(&pid);
         self.opened.retain(|(p, _), _| *p != pid);
         if self.pids.contains(&parent)
-            && self.pids.len() < 64
+            && session == self.session
             && !self.folder.is_empty()
             && image.to_lowercase().starts_with(&self.folder)
         {
-            self.pids.insert(pid);
+            if self.pids.len() < 64 {
+                self.pids.insert(pid);
+            } else {
+                self.changes.incomplete = true;
+            }
         }
     }
     fn record(&mut self, event: &EVENT_RECORD) {
         let header = &event.EventHeader;
+        // ProcessTrace converts QPC to Windows file time in the default mode.
+        // Ignore queued activity from a prior occupant of this PID.
+        if header.TimeStamp < self.created {
+            return;
+        }
         let id = header.EventDescriptor.Id;
         let pid = header.ProcessId;
         let provider = |expected: GUID| {
@@ -57,37 +74,62 @@ impl Context {
                 && id.data4 == expected.data4
         };
         if provider(PROCESS) && matches!(id, 1 | 2) {
-            let Some(child) = number(event, w!("ProcessID")) else {
+            let Some(child) = number(event, w!("ProcessID")).map(|v| v as u32) else {
+                self.changes.incomplete = true;
                 return;
             };
             if id == 2 {
-                self.pids.remove(&(child as u32));
-            } else if let Some(parent) = number(event, w!("ParentProcessID")) {
-                let image = if self.pids.contains(&(parent as u32)) {
-                    string(event, w!("ImageName")).unwrap_or_default()
-                } else {
-                    String::new()
+                if self.pids.remove(&child) {
+                    self.opened.retain(|(p, _), _| *p != child);
+                }
+            } else if child != self.root {
+                let Some(parent) = number(event, w!("ParentProcessID")).map(|v| v as u32) else {
+                    self.changes.incomplete = true;
+                    return;
                 };
-                self.process(child as u32, parent as u32, &image);
+                if self.pids.contains(&parent) {
+                    match (
+                        number(event, w!("SessionID")),
+                        string(event, w!("ImageName")),
+                    ) {
+                        (Some(session), Some(image)) if !image.is_empty() => {
+                            self.process(child, parent, session as u32, &image)
+                        }
+                        _ => self.changes.incomplete = true,
+                    }
+                } else if self.pids.contains(&child) {
+                    self.process(child, parent, 0, "");
+                }
             }
             return;
         }
         if !self.pids.contains(&pid) {
             return;
         }
-        if provider(REG) && id == 5 && number(event, w!("Status")) == Some(0) {
-            if let Some(key) = string(event, w!("KeyName"))
-                && key.len() <= 1024
-                && self.changes.keys.len() < 64
-            {
+        if provider(REG) && id == 5 {
+            match number(event, w!("Status")) {
+                Some(0) => {}
+                Some(_) => return,
+                None => {
+                    self.changes.incomplete = true;
+                    return;
+                }
+            }
+            let Some(key) = string(event, w!("KeyName")) else {
+                self.changes.incomplete = true;
+                return;
+            };
+            if !key.starts_with('\\') || key.len() > 1024 || self.changes.keys.len() >= 64 {
+                self.changes.incomplete = true;
+            } else if native::user_key(&key, &self.owner).is_some() {
                 self.changes.keys.insert(key);
-            } else {
-                self.changes.incomplete = true
             }
         } else if provider(FILE) {
             if id == 27 {
-                if let Some(path) = string(event, w!("FilePath")) {
+                if let Some(path) = string(event, w!("FilePath")).filter(|p| !p.is_empty()) {
                     self.note(path)
+                } else {
+                    self.changes.incomplete = true;
                 }
                 return;
             }
@@ -95,12 +137,14 @@ impl Context {
                 return;
             }
             let Some(object) = number(event, w!("FileObject")) else {
+                self.changes.incomplete = true;
                 return;
             };
             match id {
                 12 | 30 => {
                     self.opened.remove(&(pid, object));
                     if let Some(path) = string(event, w!("FileName"))
+                        && !path.is_empty()
                         && path.len() < 2048
                     {
                         if self.opened.len() >= 4096 {
@@ -108,6 +152,8 @@ impl Context {
                             return;
                         }
                         self.opened.insert((pid, object), path);
+                    } else {
+                        self.changes.incomplete = true;
                     }
                 }
                 14 => {
@@ -116,6 +162,8 @@ impl Context {
                 16 => {
                     if let Some(path) = self.opened.get(&(pid, object)) {
                         self.note(path.clone())
+                    } else {
+                        self.changes.incomplete = true;
                     }
                 }
                 _ => {}
@@ -152,8 +200,10 @@ fn string(event: &EVENT_RECORD, name: *const u16) -> Option<String> {
     let mut bytes = [0; 4096];
     let len = property(event, name, &mut bytes)?;
     let units: Vec<_> = bytes[..len]
-        .chunks_exact(2)
-        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
         .take_while(|u| *u != 0)
         .collect();
     String::from_utf16(&units).ok()
@@ -188,13 +238,14 @@ fn properties() -> Properties {
 }
 
 pub(super) struct Trace {
+    context: Option<std::pin::Pin<Box<Context>>>,
     handle: CONTROLTRACE_HANDLE,
     consumer: PROCESSTRACE_HANDLE,
     worker: Option<JoinHandle<Changes>>,
 }
 impl Trace {
-    pub(super) fn start(pid: u32, folder: String) -> Option<Self> {
-        let mut name: Vec<_> = format!("Hitode-Saves-{}-{}", std::process::id(), pid)
+    pub(super) fn prepare() -> std::io::Result<Self> {
+        let name: Vec<_> = format!("Hitode-Saves-{}", std::process::id())
             .encode_utf16()
             .chain([0])
             .collect();
@@ -202,23 +253,41 @@ impl Trace {
         let mut handle = CONTROLTRACE_HANDLE::default();
         // SAFETY: Properties includes the declared name storage. The OS
         // assigns a fresh session GUID and the name is NUL terminated.
-        if unsafe { StartTraceW(&mut handle, name.as_ptr(), &mut props.base) } != 0 {
-            return None;
+        let status = unsafe { StartTraceW(&mut handle, name.as_ptr(), &mut props.base) };
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
         }
         let mut trace = Self {
+            context: Some(Box::pin(Context::default())),
             handle,
             consumer: PROCESSTRACE_HANDLE { Value: u64::MAX },
             worker: None,
         };
+        let context = trace.context.as_deref_mut().expect("new reader");
+        let mut log = EVENT_TRACE_LOGFILEW {
+            LoggerName: name.as_ptr().cast_mut(),
+            Context: (context as *mut Context).cast(),
+            ..Default::default()
+        };
+        log.Anonymous1.ProcessTraceMode =
+            PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_REAL_TIME;
+        log.Anonymous2.EventRecordCallback = Some(receive);
+        // SAFETY: callback mode matches the union arm, context has a stable
+        // address. The worker takes ownership before invoking ProcessTrace.
+        let reader = unsafe { OpenTraceW(&mut log) };
+        if reader.Value == u64::MAX {
+            return Err(std::io::Error::last_os_error());
+        }
+        trace.consumer = reader;
         // Create/write/rename, SetValue, process start/stop. Never request
         // registry query values, command lines or file contents.
         for (provider, mask) in [
-            (FILE, 0x80 | 0x200 | 0x800 | 0x1000),
+            (FILE, 0x20 | 0x80 | 0x200 | 0x800 | 0x1000),
             (REG, 0x100),
             (PROCESS, 0x10),
         ] {
             // SAFETY: only OS manifest providers on this owned session.
-            if unsafe {
+            let status = unsafe {
                 EnableTraceEx2(
                     handle,
                     &provider,
@@ -229,44 +298,44 @@ impl Trace {
                     2000,
                     null(),
                 )
-            } != 0
-            {
-                return None;
+            };
+            if status != 0 {
+                return Err(std::io::Error::from_raw_os_error(status as i32));
             }
         }
-        let mut context = Box::new(Context {
-            pids: BTreeSet::from([pid]),
-            opened: HashMap::new(),
-            folder,
-            changes: Changes::default(),
-        });
-        let mut log = EVENT_TRACE_LOGFILEW {
-            LoggerName: name.as_mut_ptr(),
-            Context: (&mut *context as *mut Context).cast(),
-            ..Default::default()
-        };
-        log.Anonymous1.ProcessTraceMode =
-            PROCESS_TRACE_MODE_EVENT_RECORD | PROCESS_TRACE_MODE_REAL_TIME;
-        log.Anonymous2.EventRecordCallback = Some(receive);
-        // SAFETY: callback mode matches the union arm, context has a stable
-        // address. The worker takes ownership before invoking ProcessTrace.
-        let reader = unsafe { OpenTraceW(&mut log) };
-        if reader.Value == u64::MAX {
-            return None;
-        }
-        trace.consumer = reader;
-        trace.worker = Some(
+        Ok(trace)
+    }
+
+    /// Arm providers before launch, but start consuming only once the target
+    /// handle and its creation time have been verified.
+    pub(super) fn attach(
+        &mut self,
+        pid: u32,
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        owner: Option<String>,
+    ) -> Option<()> {
+        let folder = native::folder(handle)?;
+        let created = native::creation_time(handle)?;
+        let mut context = self.context.take()?;
+        context.root = pid;
+        context.created = created;
+        context.session = service::session(pid)?;
+        context.owner = owner.or_else(|| native::owner(handle))?;
+        context.pids.insert(pid);
+        context.folder = folder;
+        let reader = self.consumer;
+        self.worker = Some(
             thread::Builder::new()
                 .name("save-events".into())
                 .spawn(move || {
                     // SAFETY: this thread owns the callback context until processing ends.
                     let result = unsafe { ProcessTrace(&reader, 1, null(), null()) };
                     context.changes.incomplete |= result != 0;
-                    context.changes
+                    std::mem::take(&mut context.changes)
                 })
                 .ok()?,
         );
-        Some(trace)
+        Some(())
     }
 
     pub(super) fn finish(mut self) -> Changes {
@@ -320,20 +389,154 @@ impl Drop for Trace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // spec: HOST-SAVE-16
+    #[test]
+    #[ignore = "requires permission to start a Windows kernel provider session"]
+    fn live_etw_observes_early_writes_and_registry() {
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+        let mut trace = Trace::prepare().expect("ETW providers unavailable");
+        let id = save_sets::new_random_id("observer");
+        let dir = std::env::current_dir().unwrap();
+        let file = dir.join(format!("{id}.sav"));
+        let renamed = dir.join(format!("{id}-new.sav"));
+        fs::write(&file, b"synthetic").unwrap();
+        // SAFETY: the current process pseudo handle outlives this test.
+        trace
+            .attach(std::process::id(), unsafe { GetCurrentProcess() }, None)
+            .unwrap();
+        fs::rename(&file, &renamed).unwrap();
+        let user = RegKey::predef(HKEY_CURRENT_USER);
+        let path = format!("Software\\{id}");
+        let (key, _) = user.create_subkey(format!("{path}\\Title")).unwrap();
+        key.set_value("slot", &1u32).unwrap();
+        drop(key);
+        let result = trace.finish();
+        fs::remove_file(renamed).unwrap();
+        user.delete_subkey_all(&path).unwrap();
+        assert!(
+            result
+                .files
+                .iter()
+                .any(|p| p.ends_with(&format!("{id}.sav")))
+        );
+        assert!(
+            result
+                .files
+                .iter()
+                .any(|p| p.ends_with(&format!("{id}-new.sav")))
+        );
+        assert!(result.keys.iter().any(|p| {
+            p.to_lowercase()
+                .ends_with(&format!("{}\\title", id.to_lowercase()))
+        }));
+    }
+
+    // Feed synthetic events through the installed Windows manifests and TDH.
+    fn send(
+        ctx: &mut Context,
+        provider: GUID,
+        id: u16,
+        version: u8,
+        pid: u32,
+        mut payload: Vec<u8>,
+    ) {
+        let mut event = EVENT_RECORD::default();
+        let header = &mut event.EventHeader;
+        header.ProviderId = provider;
+        header.EventDescriptor.Id = id;
+        header.EventDescriptor.Version = version;
+        header.Flags = EVENT_HEADER_FLAG_64_BIT_HEADER as u16;
+        header.ProcessId = pid;
+        header.TimeStamp = 100;
+        event.UserData = payload.as_mut_ptr().cast();
+        event.UserDataLength = payload.len() as u16;
+        ctx.record(&event);
+    }
+
+    fn with_name(mut data: Vec<u8>, name: &str) -> Vec<u8> {
+        data.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        data
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn windows_manifests_attribute_real_field_layouts() {
+        let mut ctx = Context {
+            root: 42,
+            owner: "owner".into(),
+            session: 3,
+            folder: "studio\\".into(),
+            pids: BTreeSet::from([42]),
+            ..Default::default()
+        };
+        let mut child = vec![0; 20];
+        child[0] = 43;
+        child[12] = 42;
+        child[16] = 3;
+        send(
+            &mut ctx,
+            PROCESS,
+            1,
+            0,
+            1,
+            with_name(child, r"Studio\child.exe"),
+        );
+        assert!(ctx.pids.contains(&43));
+        for (v, create, write) in [(0, 36, 24), (1, 32, 16)] {
+            let mut data = vec![0; create];
+            data[write - 8] = 7;
+            let name = format!("Studio\\slot{v}.sav");
+            send(&mut ctx, FILE, 12, v, 43, with_name(data, &name));
+            assert!(!ctx.changes.files.contains(&name));
+            let mut data = vec![0; 48];
+            data[write] = 7;
+            send(&mut ctx, FILE, 16, v, 43, data);
+            assert!(ctx.changes.files.contains(&name));
+        }
+        let moved = with_name(vec![0; 40], r"Studio\日本語.sav");
+        send(&mut ctx, FILE, 27, 1, 5, moved.clone());
+        assert_eq!(ctx.changes.files.len(), 2);
+        send(&mut ctx, FILE, 27, 1, 42, moved);
+        assert!(ctx.changes.files.contains(r"Studio\日本語.sav"));
+
+        let key = r"\REGISTRY\USER\owner\Software\Studio\Title";
+        let mut data = with_name(with_name(vec![0; 20], key), "Slot");
+        data.extend([0; 12]);
+        data[8] = 5;
+        send(&mut ctx, REG, 5, 0, 42, data.clone());
+        assert!(ctx.changes.keys.is_empty());
+        data[8] = 0;
+        send(&mut ctx, REG, 5, 0, 42, data);
+        assert_eq!(ctx.changes.keys, BTreeSet::from([key.to_owned()]));
+        assert!(!ctx.changes.incomplete);
+        ctx.created = 101;
+        send(&mut ctx, FILE, 16, 1, 42, vec![0; 48]);
+        assert!(!ctx.changes.incomplete);
+        ctx.created = 0;
+        send(&mut ctx, FILE, 16, 1, 42, vec![0; 48]);
+        assert!(ctx.changes.incomplete);
+    }
+
     // spec: HOST-SAVE-15, HOST-SAVE-16
     #[test]
     fn process_family_is_scoped_and_pid_reuse_forgets_handles() {
         let mut context = Context {
+            root: 42,
+            session: 1,
+            owner: "owner".into(),
+            created: 0,
             pids: BTreeSet::from([42]),
             folder: "studio\\".into(),
             opened: HashMap::new(),
             changes: Changes::default(),
         };
-        context.process(43, 42, "Studio\\child.exe");
-        context.process(44, 42, "elsewhere\\helper.exe");
+        context.process(43, 42, 1, "Studio\\child.exe");
+        context.process(44, 42, 1, "elsewhere\\helper.exe");
+        context.process(45, 42, 2, "Studio\\other.exe");
         assert_eq!(context.pids, BTreeSet::from([42, 43]));
         context.opened.insert((43, 9), "slot.sav".into());
-        context.process(43, 1, "Studio\\child.exe");
+        context.process(43, 1, 1, "Studio\\child.exe");
         assert!(!context.pids.contains(&43));
         assert!(context.opened.is_empty());
     }
