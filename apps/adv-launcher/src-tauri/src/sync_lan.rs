@@ -576,6 +576,8 @@ fn add_trusted_peer_inner(
             existing.last_seen_at = peer.last_seen_at;
             return Ok(existing.clone());
         }
+        #[cfg(windows)]
+        crate::sharing::host::forget(data_dir, &peer.device_id)?;
         cfg.peers.push(peer.clone());
         Ok(peer)
     })
@@ -599,6 +601,8 @@ pub fn remove_trusted_peer(data_dir: &Path, device_id: &str) -> Result<bool, Str
             save_sync::forget_device_heads(data_dir, transport, device_id)?;
         }
     }
+    #[cfg(windows)]
+    crate::sharing::host::forget(data_dir, device_id)?;
     clear_pending_lan_for_removed_peer(data_dir, device_id);
     Ok(removed)
 }
@@ -3375,6 +3379,16 @@ fn handle_rpc_request(
             },
             Vec::new(),
         ),
+        #[cfg(windows)]
+        LanRequest::Library { request } => {
+            let publisher = crate::sharing::host::publisher(data_dir);
+            let games = games_provider();
+            match publisher.handle(authenticated_peer_id, &games, request) {
+                Ok((response, bytes)) => (LanResponse::Library { response }, bytes),
+                Err(message) => (LanResponse::Err { message }, Vec::new()),
+            }
+        }
+        #[cfg(not(windows))]
         LanRequest::Library { .. } => (
             LanResponse::Err {
                 message: "network_unsupported".into(),
@@ -3384,7 +3398,7 @@ fn handle_rpc_request(
         // Serve only this device's own heads.
         LanRequest::ListDevices => (
             LanResponse::Devices {
-                library: None,
+                library: cfg!(windows).then_some(1),
                 ids: vec![self_device_id.to_owned()],
             },
             Vec::new(),

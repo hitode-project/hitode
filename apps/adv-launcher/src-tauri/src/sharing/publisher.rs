@@ -1,0 +1,273 @@
+//! Windows publishes explicit, per-peer directory grants. A paired device has no
+//! access until the owner shares a title. All requests carry opaque share IDs.
+mod local;
+#[cfg(test)]
+mod tests;
+
+use super::protocol::{Access, Game, Readiness, Request, Response};
+use crate::library::LibraryGame;
+use crate::{library, metadata, save_sets, save_sync};
+use local::Root;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+type Reply<T> = Result<T, String>;
+const MISSING: &str = "network_missing";
+const BUSY: &str = "network_busy";
+const DENIED: &str = "network_denied";
+const CHANGED: &str = "network_changed";
+const PAGE: usize = 32;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Grant {
+    pub game_id: String,
+    pub access: Access,
+    pub offered: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Rule {
+    peer: String,
+    share: String,
+    binding: String,
+    grant: Grant,
+}
+
+impl Rule {
+    fn root(&self, game: &LibraryGame, data: &Path) -> Reply<Root> {
+        let root = Root::new(&game.folder, data)?;
+        if root.binding() != self.binding {
+            return Err(DENIED.into());
+        }
+        Ok(root)
+    }
+}
+
+fn edition(game: &LibraryGame, root: &Root) -> Reply<String> {
+    Ok(root
+        .program(&game.exe)?
+        .stamp
+        .tag(&format!("{}#{}", game.exe, game.codepage)))
+}
+
+pub(crate) struct Publisher {
+    data: PathBuf,
+    rules: Mutex<Reply<Vec<Rule>>>,
+}
+
+impl Publisher {
+    pub(crate) fn new(data: &Path) -> Self {
+        let rules = match fs::read(data.join("library-shares.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| DENIED.to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(_) => Err(DENIED.into()),
+        };
+        Self {
+            data: data.to_owned(),
+            rules: Mutex::new(rules),
+        }
+    }
+
+    fn edit(&self, apply: impl FnOnce(&mut Vec<Rule>) -> Reply<()>) -> Reply<()> {
+        let mut locked = self.rules.lock().map_err(|_| BUSY)?;
+        let mut next = locked.clone()?;
+        apply(&mut next)?;
+        save_sets::write_json_atomic(&self.data.join("library-shares.json"), &next)
+            .map_err(|_| BUSY)?;
+        *locked = Ok(next);
+        Ok(())
+    }
+
+    fn rules(&self, peer: &str) -> Reply<Vec<Rule>> {
+        let locked = self.rules.lock().map_err(|_| BUSY)?;
+        Ok(locked
+            .as_ref()
+            .map_err(|_| DENIED)?
+            .iter()
+            .filter(|r| r.peer == peer)
+            .cloned()
+            .collect())
+    }
+
+    pub(crate) fn grants(&self, peer: &str) -> Reply<Vec<Grant>> {
+        Ok(self.rules(peer)?.into_iter().map(|r| r.grant).collect())
+    }
+
+    pub(crate) fn grant(
+        &self,
+        peer: &str,
+        game: &LibraryGame,
+        access: Option<Access>,
+        offer: bool,
+    ) -> Reply<()> {
+        if !save_sets::valid_id(peer)
+            || !save_sets::valid_id(&game.id)
+            || (offer && access != Some(Access::Download))
+        {
+            return Err(DENIED.into());
+        }
+        let binding = if access.is_some() {
+            let root = Root::new(&game.folder, &self.data)?;
+            root.program(&game.exe)?;
+            root.binding()
+        } else {
+            String::new()
+        };
+        self.edit(|rules| {
+            let same = |r: &Rule| r.peer == peer && r.grant.game_id == game.id;
+            if let Some(access) = access {
+                let grant = Grant {
+                    game_id: game.id.clone(),
+                    access,
+                    offered: offer,
+                };
+                if let Some(rule) = rules.iter_mut().find(|r| same(r)) {
+                    if rule.binding != binding {
+                        rule.share = save_sets::new_random_id("share");
+                    }
+                    rule.binding = binding;
+                    rule.grant = grant;
+                } else {
+                    rules.push(Rule {
+                        peer: peer.to_owned(),
+                        share: save_sets::new_random_id("share"),
+                        binding,
+                        grant,
+                    });
+                }
+            } else {
+                rules.retain(|r| !same(r));
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn revoke_peer(&self, peer: &str) -> Reply<()> {
+        self.edit(|rules| {
+            rules.retain(|r| r.peer != peer);
+            Ok(())
+        })
+    }
+
+    fn catalog(&self, peer: &str, library: &[LibraryGame], cursor: u32) -> Reply<Response> {
+        let rules = self.rules(peer)?;
+        let entries: Vec<_> = rules
+            .iter()
+            .filter_map(|r| {
+                let g = library.iter().find(|g| g.id == r.grant.game_id)?;
+                local::component(&g.exe).then_some((r, g))
+            })
+            .collect();
+        let start = cursor as usize;
+        let end = entries.len().min(start + PAGE);
+        let mut games = Vec::new();
+        if end > start {
+            let sync = save_sync::load_sync_state(&self.data).map_err(|_| BUSY)?;
+            let identity =
+                save_sync::load_or_create_device_identity(&self.data).map_err(|_| BUSY)?;
+            for &(rule, game) in &entries[start..end] {
+                let opened = rule
+                    .root(game, &self.data)
+                    .and_then(|root| {
+                        let id = edition(game, &root)?;
+                        Ok((root, id))
+                    })
+                    .ok();
+                let mut entry = Game {
+                    share: rule.share.clone(),
+                    title: if game.title.contains(['/', '\\']) {
+                        game.exe.clone()
+                    } else {
+                        game.title.chars().take(512).collect()
+                    },
+                    exe: game.exe.clone(),
+                    codepage: game.codepage,
+                    work_key: None,
+                    edition: String::new(),
+                    access: rule.grant.access,
+                    available: opened.is_some(),
+                    offered: rule.grant.offered,
+                    cover: game.has_cover(),
+                    readiness: Readiness::default(),
+                    nsfw: game.nsfw,
+                    works: metadata::work_keys(game)
+                        .into_iter()
+                        .filter(|key| save_sync::valid_work_key(key))
+                        .take(8)
+                        .collect(),
+                };
+                if let Some((root, id)) = opened {
+                    entry.edition = id;
+                    entry.readiness.machine =
+                        library::machine(&root.path.join(&game.exe)).to_owned();
+                    entry.readiness.codepage = game.codepage;
+                    entry.work_key = save_sync::resolve_work_key(
+                        game,
+                        &sync,
+                        &identity.device_id,
+                        Some(&root.path),
+                    );
+                }
+                games.push(entry);
+            }
+        }
+        Ok(Response::Catalog {
+            games,
+            next: (end < entries.len()).then_some(end as u32),
+        })
+    }
+
+    fn lookup<'a>(
+        &self,
+        peer: &str,
+        library: &'a [LibraryGame],
+        share: &str,
+    ) -> Reply<(Rule, &'a LibraryGame, Root)> {
+        let rule = self
+            .rules(peer)?
+            .into_iter()
+            .find(|r| r.share == share)
+            .ok_or(DENIED)?;
+        let game = library
+            .iter()
+            .find(|g| g.id == rule.grant.game_id)
+            .ok_or(MISSING)?;
+        Ok((rule.clone(), game, rule.root(game, &self.data)?))
+    }
+
+    pub(crate) fn handle(
+        &self,
+        peer: &str,
+        games: &[LibraryGame],
+        request: Request,
+    ) -> Reply<(Response, Vec<u8>)> {
+        let response = match request {
+            Request::Catalog { cursor } => self.catalog(peer, games, cursor)?,
+            Request::Accept {
+                share,
+                edition: expected,
+            } => {
+                let (_, game, root) = self.lookup(peer, games, &share)?;
+                if edition(game, &root)? != expected {
+                    return Err(CHANGED.into());
+                }
+                self.edit(|rules| {
+                    let rule = rules
+                        .iter_mut()
+                        .find(|r| {
+                            r.peer == peer && r.share == share && r.grant.access == Access::Download
+                        })
+                        .ok_or(DENIED)?;
+                    rule.grant.offered = false;
+                    Ok(())
+                })?;
+                Response::Accepted
+            }
+            _ => return Err(DENIED.into()),
+        };
+        Ok((response, Vec::new()))
+    }
+}

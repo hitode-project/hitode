@@ -5,3 +5,8 @@ mod client;
 pub(crate) mod protocol;
 #[cfg(any(not(windows), test))]
 pub(crate) use client::Client;
+
+#[cfg(windows)]
+pub(crate) mod host;
+#[cfg(windows)]
+mod publisher;

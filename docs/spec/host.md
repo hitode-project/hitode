@@ -569,6 +569,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-NET-13 Paired Windows game catalog
+
+**Rule**: Pairing MUST grant no game access. A Windows catalog MUST list only the games shared with that peer, without host paths, and reject a replaced game directory. A revoked grant or unpaired device MUST lose access on subsequent requests, including requests on open connections.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection
