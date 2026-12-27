@@ -81,6 +81,21 @@ class PlaySessionTests(unittest.TestCase):
                 runner.stop()
             self.assertEqual(runner.process.returncode, 0)
 
+    def test_guest_output_in_another_code_page_keeps_the_control_channel(self):
+        stand_in = ("import sys\n"
+                    "for line in sys.stdin:\n"
+                    "    sys.stdout.buffer.write(b'\\x82\\xa0\\n')\n"
+                    "    print('control ok ' + line.strip(), flush=True)\n"
+                    "    if line.startswith('close'): break\n")
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            with (output / "stdout.log").open("w") as stdout, (output / "stderr.log").open("w") as stderr:
+                runner = play_session.Runner([sys.executable, "-c", stand_in], dict(os.environ),
+                                             output, stdout, stderr)
+                self.assertEqual(runner.send("key 13", timeout=10, echo=False), "control ok key 13")
+                runner.stop()
+            self.assertIn("\\x82\\xa0", (output / "stdout.log").read_text())
+
     def test_failure_preserves_the_frozen_scene_before_final_close(self):
         commands = []
         play_session.preserve_failure(commands.append, Path("fixture"))

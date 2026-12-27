@@ -264,9 +264,10 @@ class Runner:
         self.lock = threading.Lock()
         self.acknowledgement: queue.Queue[str | None] = queue.Queue()
         self.start = time.monotonic()
+        # Guest output on this stream is in the guest's code page.
         self.process = subprocess.Popen(command, env=environment, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=stderr, text=True,
-                                        encoding="utf-8", errors="strict",
+                                        encoding="utf-8", errors="backslashreplace",
                                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         self.reader = threading.Thread(target=self._receive, args=(stdout,), daemon=True)
         self.reader.start()
