@@ -4,9 +4,10 @@ mod local;
 #[cfg(test)]
 mod tests;
 
+use super::compatibility::Checks;
 use super::protocol::{Access, Game, Readiness, Request, Response};
 use crate::library::LibraryGame;
-use crate::{library, metadata, save_sets, save_sync};
+use crate::{metadata, save_sets, save_sync};
 use local::Root;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -56,6 +57,7 @@ fn edition(game: &LibraryGame, root: &Root) -> Reply<String> {
 pub(crate) struct Publisher {
     data: PathBuf,
     rules: Mutex<Reply<Vec<Rule>>>,
+    checks: Checks,
 }
 
 impl Publisher {
@@ -68,6 +70,7 @@ impl Publisher {
         Self {
             data: data.to_owned(),
             rules: Mutex::new(rules),
+            checks: Checks::default(),
         }
     }
 
@@ -152,6 +155,22 @@ impl Publisher {
         })
     }
 
+    pub(crate) fn readiness(&self, game: &LibraryGame) -> Reply<Readiness> {
+        let root = Root::new(&game.folder, &self.data)?;
+        let edition = edition(game, &root)?;
+        self.assess(game, &root, &edition)
+    }
+
+    fn assess(&self, game: &LibraryGame, root: &Root, edition: &str) -> Reply<Readiness> {
+        let program = root.program(&game.exe)?;
+        Ok(self.checks.assess(
+            &root.path.join(&game.exe),
+            &program.file,
+            edition,
+            game.codepage,
+        ))
+    }
+
     fn catalog(&self, peer: &str, library: &[LibraryGame], cursor: u32) -> Reply<Response> {
         let rules = self.rules(peer)?;
         let entries: Vec<_> = rules
@@ -181,7 +200,11 @@ impl Publisher {
                     title: if game.title.contains(['/', '\\']) {
                         game.exe.clone()
                     } else {
-                        game.title.chars().take(512).collect()
+                        game.title
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .take(256)
+                            .collect()
                     },
                     exe: game.exe.clone(),
                     codepage: game.codepage,
@@ -201,9 +224,7 @@ impl Publisher {
                 };
                 if let Some((root, id)) = opened {
                     entry.edition = id;
-                    entry.readiness.machine =
-                        library::machine(&root.path.join(&game.exe)).to_owned();
-                    entry.readiness.codepage = game.codepage;
+                    entry.readiness = self.assess(game, &root, &entry.edition)?;
                     entry.work_key = save_sync::resolve_work_key(
                         game,
                         &sync,

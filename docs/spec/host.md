@@ -575,6 +575,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-NET-14 Cross-device program checks
+
+**Rule**: Windows MUST report architecture, code page and static OpenGL, disc and registry hints without executing files. Only supported x86 programs qualify for translated play. Checks MUST NOT prevent native play.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import LibraryGrants from "../components/LibraryGrants.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
@@ -854,6 +855,9 @@
               {t("移除")}
             </button>
           </div>
+          {#if device.windowsNative && peer.platform !== "windows"}
+            <LibraryGrants peer={peer.deviceId} name={peer.deviceName} />
+          {/if}
         {/each}
       {/if}
     </section>

@@ -70,3 +70,15 @@ pub(crate) async fn library_share(
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[tauri::command]
+pub(crate) async fn library_readiness(
+    app: AppHandle,
+    game_id: String,
+) -> Result<super::protocol::Readiness, String> {
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let game = crate::save_sets::lookup_game(&app, &game_id)?;
+    tauri::async_runtime::spawn_blocking(move || publisher(&data).readiness(&game))
+        .await
+        .map_err(|e| e.to_string())?
+}

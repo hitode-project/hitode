@@ -464,6 +464,7 @@ pub fn run() {
         save_sets::save_sets_brief,
         saves::save_profile_add_registry,
         settings::export_vocabulary,
+        sharing::host::library_readiness,
         sharing::host::library_grants,
         sharing::host::library_share,
         sync_lan::save_sync_lan_status,

@@ -220,6 +220,7 @@ dependencies = [
  "adv-codepage",
  "adv-display",
  "adv-gpu",
+ "adv-pe",
  "adv-report",
  "adv-shell",
  "argon2",

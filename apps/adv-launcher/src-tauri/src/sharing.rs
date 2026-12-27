@@ -10,3 +10,6 @@ pub(crate) use client::Client;
 pub(crate) mod host;
 #[cfg(windows)]
 mod publisher;
+
+#[cfg(windows)]
+mod compatibility;
