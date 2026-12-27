@@ -31,6 +31,7 @@
 pub(crate) mod directory;
 pub(crate) mod hub;
 mod repository;
+mod smb;
 use repository::*;
 
 use crate::credentials::transfer::{
@@ -119,6 +120,17 @@ fn lock_cloud_state() -> std::sync::MutexGuard<'static, ()> {
 )]
 pub enum CloudBackendConfig {
     None,
+    Directory {
+        path: String,
+    },
+    Smb {
+        server: String,
+        share: String,
+        #[serde(default)]
+        folder: String,
+        #[serde(default)]
+        username: String,
+    },
     Hub {
         peer: String,
     },
@@ -149,6 +161,7 @@ fn default_true() -> bool {
 fn backend_identity_matches(a: &CloudBackendConfig, b: &CloudBackendConfig) -> bool {
     match (a, b) {
         (CloudBackendConfig::None, CloudBackendConfig::None) => true,
+        (CloudBackendConfig::Directory { .. } | CloudBackendConfig::Smb { .. }, _) => a == b,
         (CloudBackendConfig::Hub { peer: a }, CloudBackendConfig::Hub { peer: b }) => a == b,
         (
             CloudBackendConfig::WebDav {
@@ -238,6 +251,10 @@ struct CloudSecrets {
 fn backend_identity_tag(backend: &CloudBackendConfig) -> Option<String> {
     match backend {
         CloudBackendConfig::None => None,
+        CloudBackendConfig::Directory { path } => Some(short_hash_id("directory", path)),
+        CloudBackendConfig::Smb { .. } => {
+            Some(short_hash_id("smb", &serde_json::to_string(backend).ok()?))
+        }
         CloudBackendConfig::Hub { peer } => Some(short_hash_id("hub", peer)),
         CloudBackendConfig::WebDav { url, username, .. } => {
             Some(short_hash_id("dav", &format!("{url}\n{username}")))
@@ -1009,6 +1026,60 @@ fn validate_and_normalize_backend(
 ) -> Result<CloudBackendConfig, String> {
     match backend {
         CloudBackendConfig::None => Ok(CloudBackendConfig::None),
+        CloudBackendConfig::Directory { path } => {
+            let root = Path::new(&path);
+            if !root.is_absolute()
+                || root.parent().is_none()
+                || root
+                    .components()
+                    .any(|p| matches!(p, std::path::Component::ParentDir))
+                || path.chars().any(char::is_control)
+                || (cfg!(windows) && (path.starts_with(r"\\") || path.starts_with("//")))
+            {
+                return Err("Choose an absolute local repository folder".into());
+            }
+            Ok(CloudBackendConfig::Directory {
+                path: root
+                    .components()
+                    .collect::<PathBuf>()
+                    .to_string_lossy()
+                    .into_owned(),
+            })
+        }
+        CloudBackendConfig::Smb {
+            server,
+            share,
+            folder,
+            username,
+        } => {
+            let server = server.trim().to_ascii_lowercase();
+            let share = share.trim().to_owned();
+            let folder = folder.trim().trim_matches('/').to_owned();
+            let username = username.trim().to_owned();
+            let invalid_part = |part: &str| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || part.contains(['/', '\\', ':'])
+                    || part.chars().any(char::is_control)
+            };
+            if server.is_empty()
+                || server.contains(['/', '\\', '@'])
+                || server.chars().any(char::is_whitespace)
+                || server.chars().any(char::is_control)
+                || invalid_part(&share)
+                || (!folder.is_empty() && folder.split('/').any(invalid_part))
+                || username.chars().any(char::is_control)
+                || (cfg!(windows) && (!username.is_empty() || server.contains(':')))
+            {
+                return Err("Invalid SMB repository address or account".into());
+            }
+            Ok(CloudBackendConfig::Smb {
+                server,
+                share,
+                folder,
+                username,
+            })
+        }
         CloudBackendConfig::Hub { peer } => {
             if !valid_id(&peer) && !(cfg!(windows) && peer.is_empty()) {
                 return Err("Select a paired Hitode device".into());
@@ -2334,6 +2405,23 @@ fn build_transport_from(
     let secrets = secrets_for_backend(&cfg.backend, secrets);
     let store: Box<dyn RepositoryStore> = match &cfg.backend {
         CloudBackendConfig::None => return Err("no cloud backend configured".into()),
+        CloudBackendConfig::Directory { path } => Box::new(directory::DirectoryStore::new(
+            Path::new(path),
+            &backend_identity_tag(&cfg.backend).ok_or("missing destination")?,
+        )?),
+        CloudBackendConfig::Smb {
+            server,
+            share,
+            folder,
+            username,
+        } => Box::new(smb::SmbStore::new(
+            server,
+            share,
+            folder,
+            username,
+            secrets.webdav_password.as_deref().unwrap_or_default(),
+            &backend_identity_tag(&cfg.backend).ok_or("missing destination")?,
+        )?),
         CloudBackendConfig::Hub { peer } => {
             if !cfg.encrypt {
                 return Err("Hitode repositories require encryption".into());
@@ -3335,6 +3423,7 @@ pub async fn save_sync_resolve_compat_cloud(
 
 #[cfg(test)]
 mod tests {
+    mod files;
     #[cfg(windows)]
     mod hub;
     use super::*;

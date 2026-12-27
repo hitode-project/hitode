@@ -745,6 +745,12 @@ Optional subtitle settings travel in protected device heads under the portable w
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-SAVE-21 Filesystem save repositories
+
+**Rule**: Directory and SMB repositories MUST use the object storage format and confine operations to the chosen repository folder. Concurrent writers MUST compare and replace a head under an exclusive lock. A read-only connection test MUST NOT create a repository.
+**Applies to**: Launcher
+**Verification**: Test
+
 ### HOST-SAVE-11 Save synchronization among many devices
 
 **Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.

@@ -6,7 +6,7 @@
 //! files are sparse.
 pub(crate) mod hitode;
 pub(crate) mod saves;
-mod smb;
+pub(crate) mod smb;
 mod webdav;
 
 use crate::game_storage::Activity;

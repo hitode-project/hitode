@@ -5847,6 +5847,8 @@ fn cloud_backend_kind_str(cfg: &crate::sync_cloud::CloudConfig) -> &'static str 
     match cfg.backend {
         crate::sync_cloud::CloudBackendConfig::None => "none",
         crate::sync_cloud::CloudBackendConfig::Hub { .. } => "hub",
+        crate::sync_cloud::CloudBackendConfig::Directory { .. } => "directory",
+        crate::sync_cloud::CloudBackendConfig::Smb { .. } => "smb",
         crate::sync_cloud::CloudBackendConfig::WebDav { .. } => "webdav",
         crate::sync_cloud::CloudBackendConfig::S3 { .. } => "s3",
     }

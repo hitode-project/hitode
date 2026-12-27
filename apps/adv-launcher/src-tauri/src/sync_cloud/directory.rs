@@ -25,7 +25,7 @@ pub(crate) struct DirectoryStore {
     id: String,
 }
 
-const LOCK: &str = ".hitode-write.lock";
+pub(super) const LOCK: &str = ".hitode-write.lock";
 const DEVICES: &str = "devices/";
 
 pub(super) fn portable_id(id: &str) -> bool {

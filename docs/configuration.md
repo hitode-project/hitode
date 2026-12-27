@@ -256,6 +256,14 @@ Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry
 A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
+A save repository can also use an existing dedicated directory or SMB share.
+Choose an empty folder for a new repository. Keep it separate from game files
+and live saves. The operating system must allow the app to reopen that path.
+For SMB use the signed-in Windows account on port 445, or enter the server,
+share and credentials on the other platforms. All writers need file locking
+and atomic replacement on the same filesystem. A folder in a replication
+tool that gives each device its own local copy does not provide these guarantees.
+
 A Windows companion can host an encrypted save repository while the manager
 is closed. Grant access separately to each paired device. Members share the
 repository passphrase and can read and write the whole repository. Ordinary
