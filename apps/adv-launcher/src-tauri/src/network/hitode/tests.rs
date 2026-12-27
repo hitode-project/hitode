@@ -1,6 +1,101 @@
 use super::*;
 use crate::sharing::protocol::File;
 
+/// The real Android store, talking to a disposable Windows publisher over USB.
+#[cfg(target_os = "android")]
+pub(crate) fn receive_from_windows(data: &Path, peer: String) -> PathBuf {
+    let home = Home(data.to_owned());
+    let client = Client::new(data, &peer);
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let item = loop {
+        if let Some(item) = client.catalog(0).unwrap().0.pop() {
+            break item;
+        }
+        assert!(std::time::Instant::now() < deadline, "no download grant");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert!(item.offered);
+    let pair = Paired {
+        peer,
+        share: item.share.clone(),
+        edition: item.edition.clone(),
+        updating: false,
+    };
+    pair.validate(&item).unwrap();
+    let source = pair.source(&home);
+    let listing = source.listing(false, |_| true).unwrap();
+    assert_eq!(listing.len(), 2);
+    let origin = Origin {
+        paired: Some(pair.clone()),
+        server: String::new(),
+        path: item.title,
+        folder: "game".into(),
+        last_used: library::now(),
+        unfinished: Some(false),
+    };
+    let (id, folder) = stage_copy(
+        &home,
+        origin.clone(),
+        listing,
+        Box::new(source),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let game = LibraryGame {
+        id: new_id().unwrap(),
+        folder: folder.clone(),
+        exe: item.exe,
+        codepage: item.codepage,
+        ..LibraryGame::default()
+    };
+    let network = Network::default();
+    let store = network.open(&home, &id, &origin, u64::MAX).unwrap();
+    assert!(!offline(&store));
+    let library = [game];
+    let initial = store.status().cached;
+    assert_eq!(
+        pair.download(&home, &id, &store, &library, |p| p.bytes <= initial)
+            .unwrap_err(),
+        "cancelled"
+    );
+    let partial = store.status();
+    assert!(partial.cached > initial && partial.cached < partial.total);
+    assert!(!offline(&store));
+    drop(store);
+    let store = network.open(&home, &id, &origin, u64::MAX).unwrap();
+    assert_eq!(store.status().cached, partial.cached);
+    pair.download(&home, &id, &store, &library, |_| true)
+        .unwrap();
+    assert!(offline(&store));
+    let read = pair.source(&home);
+    assert_eq!(read.listing(true, |_| true).unwrap().len(), 2);
+    let (response, _) = client
+        .request(Request::Accept {
+            share: item.share,
+            edition: item.edition,
+        })
+        .unwrap();
+    assert!(matches!(response, Response::Accepted));
+    while !client.catalog(0).unwrap().0.is_empty() {
+        assert!(std::time::Instant::now() < deadline, "grant not revoked");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(matches!(read.listing(true, |_| true), Err(e) if e == "network_denied"));
+    drop(store);
+    let executable = folder.join("game.exe");
+    let ready = network
+        .refresh(&home, &executable, &[], &[], || true)
+        .unwrap()
+        .unwrap();
+    assert!(offline(&ready.store) && !ready.online);
+    assert_eq!(
+        fs::read(folder.join("data.pack")).unwrap(),
+        vec![37; 3 * MAX_READ + 17]
+    );
+    executable
+}
+
 fn listing(path: &str, tag: &str, size: u64, next: Option<u32>) -> Reply<(Response, Vec<u8>)> {
     let files = vec![File {
         path: path.into(),

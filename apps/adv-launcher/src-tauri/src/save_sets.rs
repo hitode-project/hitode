@@ -8365,12 +8365,14 @@ mod tests {
     // spec: HOST-SAVE-7
     #[test]
     fn frontend_contract_matches_checked_in_fixture() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/saves-contract.json");
         let expected = serde_json::to_string_pretty(&frontend_contract()).unwrap() + "\n";
         if std::env::var_os("UPDATE_SAVE_CONTRACT").is_some() {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/lib/saves-contract.json");
             fs::write(&path, &expected).unwrap();
+            return;
         }
-        let actual = fs::read_to_string(&path).unwrap_or_default();
+        // Cross-compiled tests cannot read the build machine's source tree.
+        let actual = include_str!("../../src/lib/saves-contract.json");
         assert!(
             actual == expected,
             "save types changed; rerun with UPDATE_SAVE_CONTRACT=1, then update src/lib/saves.svelte.ts and saves-contract.ts"

@@ -288,6 +288,26 @@ and verify that subsequent requests fail while existing local saves remain.
 Run the large file-count check with
 `cargo test -p adv-launcher --lib twenty_thousand_small_files -- --ignored`.
 
+For the Windows to Android regression, connect one authorized arm64 test device
+and use the Android build environment below. Build the Android test executable
+with `python tools/env.py android -- cargo ndk -t arm64-v8a --platform 29 test --locked -p adv-launcher --lib --no-run --message-format=json`.
+Use the launcher test artifact's `executable` path for `<test-binary>`.
+Start with an unused device directory and stop if creating it fails.
+
+```sh
+adb shell mkdir /data/local/tmp/hitode-lan
+adb push <test-binary> /data/local/tmp/hitode-lan/receiver-tests
+adb shell chmod 700 /data/local/tmp/hitode-lan/receiver-tests
+cargo test --locked -p adv-launcher --lib windows_to_android_over_usb -- --ignored --nocapture
+adb shell rm /data/local/tmp/hitode-lan/receiver-tests
+adb shell rmdir /data/local/tmp/hitode-lan
+```
+
+The test uses temporary libraries, a loopback listener and a temporary ADB
+reverse mapping. It pairs, interrupts and resumes a synthetic download, revokes
+access, checks the retained copy and exchanges a save in both directions.
+Test Wi-Fi discovery and platform credential storage separately.
+
 To keep builds on the checkout drive, set these in PowerShell before installing
 dependencies. The paths apply to child processes of this shell.
 

@@ -6033,6 +6033,8 @@ pub async fn save_sync_resolve_compat(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(windows, target_os = "android"))]
+    mod device;
     mod many;
 
     use super::*;
@@ -6057,13 +6059,40 @@ mod tests {
     }
 
     #[cfg(windows)]
-    // spec: HOST-NET-12, HOST-NET-13, HOST-NET-15
+    // spec: HOST-NET-12, HOST-NET-13, HOST-NET-15, HOST-NET-17, HOST-NET-18
     #[test]
     fn paired_games_use_separate_read_only_grants_over_tcp() {
         use crate::sharing::{
             Client,
             host::publisher,
-            protocol::{Access, Range, Request, Response},
+            protocol::{Access, File, Game, Range, Request, Response},
+        };
+
+        fn manifest(client: &Client, game: &Game, offline: bool) -> Vec<File> {
+            let (Response::Manifest { files, next: None }, bytes) = client
+                .request(Request::Manifest {
+                    share: game.share.clone(),
+                    edition: game.edition.clone(),
+                    cursor: 0,
+                    offline,
+                })
+                .unwrap()
+            else {
+                panic!("expected a single manifest page")
+            };
+            assert!(bytes.is_empty());
+            files
+        }
+
+        let read = |game: &Game, file: &File, offset, length, offline| Request::Read {
+            share: game.share.clone(),
+            edition: game.edition.clone(),
+            ranges: vec![Range {
+                tag: file.tag.clone(),
+                offset,
+                length,
+            }],
+            offline,
         };
         let host = TestPeerEnv::new("library_host", "desktop", "v123");
         fs::write(
@@ -6071,8 +6100,9 @@ mod tests {
             crate::sharing::test_program(),
         )
         .unwrap();
-        let client = TestPeerEnv::new("library_guest", "tablet", "v123");
+        let tablet = TestPeerEnv::new("library_guest", "tablet", "v123");
         host.write_save("one.sav", b"private");
+        fs::write(host.game_dir.join("progress.bin"), b"state").unwrap();
         let server = LanServerHandle::start(
             host.data_dir.clone(),
             host.games_provider(),
@@ -6085,7 +6115,7 @@ mod tests {
             .start_pairing(&host.data_dir, Duration::from_secs(60))
             .unwrap();
         pair_with_peer(
-            &client.data_dir,
+            &tablet.data_dir,
             &address,
             &session.code,
             Duration::from_secs(2),
@@ -6096,53 +6126,95 @@ mod tests {
                 .unwrap()
                 .device_id
         };
-        let guest = identity(&client.data_dir);
+        let guest = identity(&tablet.data_dir);
         let desktop = identity(&host.data_dir);
-        let client = Client::new(&client.data_dir, &desktop);
-        let catalog = || {
-            let (Response::Catalog { games, .. }, _) =
-                client.request(Request::Catalog { cursor: 0 }).unwrap()
-            else {
-                panic!()
-            };
-            games
-        };
-        assert!(catalog().is_empty());
+        let connect = || Client::new(&tablet.data_dir, &desktop);
+        let client = connect();
+        assert!(client.catalog(0).unwrap().0.is_empty());
         let publisher = publisher(&host.data_dir);
         publisher
             .grant(&guest, &host.game, Some(Access::Play), false)
             .unwrap();
-        let game = catalog().pop().unwrap();
+        let game = client.catalog(0).unwrap().0.pop().unwrap();
         assert_eq!(client.game(&game.share).unwrap().edition, game.edition);
-        let (Response::Manifest { files, .. }, _) = client
-            .request(Request::Manifest {
-                share: game.share.clone(),
-                edition: game.edition.clone(),
-                cursor: 0,
-                offline: false,
-            })
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(files.len(), 1);
-        let read = Request::Read {
-            share: game.share,
-            edition: game.edition,
-            ranges: vec![Range {
-                tag: files[0].tag.clone(),
-                offset: 0,
-                length: 2,
-            }],
-            offline: false,
-        };
-        assert_eq!(client.request(read.clone()).unwrap().1, b"MZ");
-        publisher.grant(&guest, &host.game, None, false).unwrap();
-        assert_eq!(client.request(read).unwrap_err(), "network_denied");
+        let files = manifest(&client, &game, false);
+        assert_eq!(files.len(), 2);
+        let program = files.iter().find(|f| f.path == "game.exe").unwrap();
+        let progress = files.iter().find(|f| f.path == "progress.bin").unwrap();
         assert_eq!(
-            fs::read(host.game_dir.join("savedata/one.sav")).unwrap(),
-            b"private"
+            client.request(read(&game, program, 0, 2, false)).unwrap().1,
+            b"MZ"
         );
+        assert_eq!(
+            client
+                .request(read(&game, program, 0, 2, true))
+                .unwrap_err(),
+            "network_denied"
+        );
+
+        // Discovering a save invalidates its tag on the open connection.
+        let mut local = crate::saves::windows::Permissions::default();
+        local.set_file(Anchor::GameDir, &progress.path, Some(LocationKind::File));
+        local.write(&host.data_dir, &host.game.id).unwrap();
+        assert_eq!(
+            client
+                .request(read(&game, progress, 0, 2, false))
+                .unwrap_err(),
+            "network_changed"
+        );
+
+        let voice = host.game_dir.join("voice.bin");
+        fs::write(&voice, b"old").unwrap();
+        publisher
+            .grant(&guest, &host.game, Some(Access::Download), true)
+            .unwrap();
+        let offered = client.game(&game.share).unwrap();
+        assert!(offered.offered);
+        // Only the asset changes. A stale acknowledgement must leave the offer pending.
+        const BLOCK: usize = 64 * 1024;
+        let data: Vec<_> = (0..2 * BLOCK + 37).map(|i| (i % 251) as u8).collect();
+        fs::write(&voice, &data).unwrap();
+        assert_eq!(
+            client
+                .request(Request::Accept {
+                    share: offered.share,
+                    edition: offered.edition.clone(),
+                })
+                .unwrap_err(),
+            "network_changed"
+        );
+        let updated = client.game(&game.share).unwrap();
+        assert!(updated.offered);
+        assert_ne!(updated.edition, offered.edition);
+        let files = manifest(&client, &updated, true);
+        assert_eq!(files.len(), 2);
+        assert!(files.iter().any(|f| f.path == "game.exe"));
+        let asset = files.iter().find(|f| f.path == "voice.bin").unwrap();
+        assert_eq!(
+            client
+                .request(read(&updated, progress, 0, 2, true))
+                .unwrap_err(),
+            "network_changed"
+        );
+
+        // Reconnect mid-copy and resume across the first block boundary.
+        let chunk = |start: usize, end: usize| {
+            read(&updated, asset, start as u64, (end - start) as u32, true)
+        };
+        let split = BLOCK - 17;
+        let mut copy = client.request(chunk(0, split)).unwrap().1;
+        assert_eq!(copy, data[..split]);
+        drop(client);
+        let client = connect();
+        copy.extend(client.request(chunk(split, 2 * BLOCK)).unwrap().1);
+        assert_eq!(copy, data[..2 * BLOCK]);
+        publisher.grant(&guest, &host.game, None, false).unwrap();
+        assert_eq!(
+            client.request(chunk(copy.len(), data.len())).unwrap_err(),
+            "network_denied"
+        );
+        assert!(client.catalog(0).unwrap().0.is_empty());
+        assert_eq!(host.read_save("one.sav"), b"private");
     }
 
     struct TestPeerEnv {

@@ -563,4 +563,4 @@ pub async fn network_update_shared(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
