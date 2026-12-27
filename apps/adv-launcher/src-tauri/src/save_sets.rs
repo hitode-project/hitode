@@ -604,7 +604,7 @@ fn rev_path(data_dir: &Path, set_id: &str, rev_id: &str) -> io::Result<PathBuf> 
     Ok(set_revs_dir(data_dir, set_id)?.join(format!("{rev_id}.json")))
 }
 
-fn game_sets_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
+pub(crate) fn game_sets_path(data_dir: &Path, game_id: &str) -> io::Result<PathBuf> {
     if !valid_id(game_id) {
         return Err(io::Error::other("invalid game identifier"));
     }

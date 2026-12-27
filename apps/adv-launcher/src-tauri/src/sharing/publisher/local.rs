@@ -8,10 +8,11 @@ use std::fs::{self, File};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx,
 };
 
 pub(super) fn component(name: &str) -> bool {
@@ -34,6 +35,7 @@ pub(super) struct Stamp {
     changed: i64,
     volume: u32,
     index: u64,
+    directory: bool,
 }
 
 impl Stamp {
@@ -66,10 +68,11 @@ pub(super) fn stamp(file: &File) -> Reply<Stamp> {
         return Err(BUSY.into());
     }
     let pair = |high: u32, low: u32| (u64::from(high) << 32) | u64::from(low);
+    let directory = times.FileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     if times.FileAttributes
         & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT)
         != 0
-        || (!file.metadata().is_ok_and(|m| m.is_dir()) && info.nNumberOfLinks != 1)
+        || (!directory && info.nNumberOfLinks != 1)
     {
         return Err(DENIED.into());
     }
@@ -77,6 +80,7 @@ pub(super) fn stamp(file: &File) -> Reply<Stamp> {
         size: pair(info.nFileSizeHigh, info.nFileSizeLow),
         modified: times.LastWriteTime,
         changed: times.ChangeTime,
+        directory,
         volume: info.dwVolumeSerialNumber,
         index: pair(info.nFileIndexHigh, info.nFileIndexLow),
     })
@@ -87,7 +91,7 @@ pub(super) fn open(path: &Path, directory: bool) -> Reply<Open> {
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     if directory {
         options
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     } else {
@@ -98,10 +102,7 @@ pub(super) fn open(path: &Path, directory: bool) -> Reply<Open> {
         _ => BUSY,
     })?;
     let stamp = stamp(&file)?;
-    if !file
-        .metadata()
-        .is_ok_and(|m| if directory { m.is_dir() } else { m.is_file() })
-    {
+    if stamp.directory != directory {
         return Err(DENIED.into());
     }
     Ok(Open { file, stamp })

@@ -581,6 +581,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-NET-15 Paired game files
+
+**Rule**: Each request MUST recheck its grant, edition and selected file versions. Servers MUST exclude reparse points, shared links, tracked saves and private application data. Downloads require permission, and changed or missing files MUST fail the read.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

@@ -2508,7 +2508,9 @@ impl Drop for PairAttemptGuard<'_> {
     }
 }
 
-pub type GamesProvider = Arc<dyn Fn() -> Vec<LibraryGame> + Send + Sync>;
+/// A scoped projection avoids cloning the whole play history on every
+/// resource read. The full library is still used for heads and catalogs.
+pub type GamesProvider = Arc<dyn Fn(Option<&str>) -> Vec<LibraryGame> + Send + Sync>;
 
 pub struct LanServerHandle {
     port: u16,
@@ -3382,7 +3384,24 @@ fn handle_rpc_request(
         #[cfg(windows)]
         LanRequest::Library { request } => {
             let publisher = crate::sharing::host::publisher(data_dir);
-            let games = games_provider();
+            use crate::sharing::protocol::Request;
+            let target = match &request {
+                Request::Catalog { .. } | Request::Cover { .. } => None,
+                Request::Read { share, .. }
+                | Request::Manifest { share, .. }
+                | Request::Accept { share, .. } => {
+                    let Ok(id) = publisher.share_game_id(authenticated_peer_id, share) else {
+                        return (
+                            LanResponse::Err {
+                                message: "network_denied".into(),
+                            },
+                            Vec::new(),
+                        );
+                    };
+                    Some(id)
+                }
+            };
+            let games = games_provider(target.as_deref());
             match publisher.handle(authenticated_peer_id, &games, request) {
                 Ok((response, bytes)) => (LanResponse::Library { response }, bytes),
                 Err(message) => (LanResponse::Err { message }, Vec::new()),
@@ -3410,7 +3429,7 @@ fn handle_rpc_request(
             if device_id != self_device_id {
                 return (LanResponse::HeadsNotFound, Vec::new());
             }
-            let games = games_provider();
+            let games = games_provider(None);
             match save_sync::build_local_device_heads_doc(data_dir, &games) {
                 Ok(doc) => match doc_etag(&doc) {
                     Ok(etag) => {
@@ -3447,7 +3466,7 @@ fn handle_rpc_request(
                     Vec::new(),
                 );
             }
-            let games = games_provider();
+            let games = games_provider(None);
             match save_sync::load_local_remote_revision(data_dir, &games, &rev_id) {
                 Some(rev) => (LanResponse::RevFound { rev: Box::new(rev) }, Vec::new()),
                 None => (LanResponse::RevNotFound, Vec::new()),
@@ -5172,10 +5191,27 @@ impl LanRuntime {
 
 fn app_games_provider(app: &tauri::AppHandle) -> GamesProvider {
     let app = app.clone();
-    Arc::new(move || {
+    Arc::new(move |target| {
         use tauri::Manager;
         let state = app.state::<Mutex<library::Library>>();
         let lib = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(id) = target {
+            let Some(game) = lib.games.iter().find(|g| g.id == id) else {
+                return Vec::new();
+            };
+            return lib
+                .games
+                .iter()
+                .filter(|g| g.folder.starts_with(&game.folder))
+                .map(|g| LibraryGame {
+                    id: g.id.clone(),
+                    folder: g.folder.clone(),
+                    exe: g.exe.clone(),
+                    codepage: g.codepage,
+                    ..Default::default()
+                })
+                .collect();
+        }
         lib.games.clone()
     })
 }
@@ -5577,7 +5613,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
         let own_device = save_sync::load_or_create_device_identity(&data_dir)
             .map(|d| d.device_id)
             .unwrap_or_default();
-        let installed_work_keys: BTreeSet<String> = app_games_provider(app)()
+        let installed_work_keys: BTreeSet<String> = app_games_provider(app)(None)
             .into_iter()
             .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, &own_device, None))
             .collect();
@@ -6020,6 +6056,90 @@ mod tests {
         assert_eq!(serde_json::to_value(req).unwrap()["op"], "library");
     }
 
+    #[cfg(windows)]
+    // spec: HOST-NET-12, HOST-NET-13, HOST-NET-15
+    #[test]
+    fn paired_games_use_separate_read_only_grants_over_tcp() {
+        use crate::sharing::{
+            Client,
+            host::publisher,
+            protocol::{Access, Range, Request, Response},
+        };
+        let host = TestPeerEnv::new("library_host", "desktop", "v123");
+        let client = TestPeerEnv::new("library_guest", "tablet", "v123");
+        host.write_save("one.sav", b"private");
+        let server = LanServerHandle::start(
+            host.data_dir.clone(),
+            host.games_provider(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            false,
+        )
+        .unwrap();
+        let address = format!("127.0.0.1:{}", server.port());
+        let session = server
+            .start_pairing(&host.data_dir, Duration::from_secs(60))
+            .unwrap();
+        pair_with_peer(
+            &client.data_dir,
+            &address,
+            &session.code,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let identity = |data: &Path| {
+            save_sync::load_or_create_device_identity(data)
+                .unwrap()
+                .device_id
+        };
+        let guest = identity(&client.data_dir);
+        let desktop = identity(&host.data_dir);
+        let client = Client::new(&client.data_dir, &desktop);
+        let catalog = || {
+            let (Response::Catalog { games, .. }, _) =
+                client.request(Request::Catalog { cursor: 0 }).unwrap()
+            else {
+                panic!()
+            };
+            games
+        };
+        assert!(catalog().is_empty());
+        let publisher = publisher(&host.data_dir);
+        publisher
+            .grant(&guest, &host.game, Some(Access::Play), false)
+            .unwrap();
+        let game = catalog().pop().unwrap();
+        assert_eq!(client.game(&game.share).unwrap().edition, game.edition);
+        let (Response::Manifest { files, .. }, _) = client
+            .request(Request::Manifest {
+                share: game.share.clone(),
+                edition: game.edition.clone(),
+                cursor: 0,
+                offline: false,
+            })
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(files.len(), 1);
+        let read = Request::Read {
+            share: game.share,
+            edition: game.edition,
+            ranges: vec![Range {
+                tag: files[0].tag.clone(),
+                offset: 0,
+                length: 2,
+            }],
+            offline: false,
+        };
+        assert_eq!(client.request(read.clone()).unwrap().1, b"MZ");
+        publisher.grant(&guest, &host.game, None, false).unwrap();
+        assert_eq!(client.request(read).unwrap_err(), "network_denied");
+        assert_eq!(
+            fs::read(host.game_dir.join("savedata/one.sav")).unwrap(),
+            b"private"
+        );
+    }
+
     struct TestPeerEnv {
         root: PathBuf,
         data_dir: PathBuf,
@@ -6124,7 +6244,7 @@ mod tests {
 
         fn games_provider(&self) -> GamesProvider {
             let g = self.game.clone();
-            Arc::new(move || vec![g.clone()])
+            Arc::new(move |_| vec![g.clone()])
         }
     }
 

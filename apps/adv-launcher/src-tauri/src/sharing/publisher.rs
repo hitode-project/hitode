@@ -1,6 +1,8 @@
 //! Windows publishes explicit, per-peer directory grants. A paired device has no
 //! access until the owner shares a title. All requests carry opaque share IDs.
+mod files;
 mod local;
+mod private;
 #[cfg(test)]
 mod tests;
 
@@ -47,17 +49,17 @@ impl Rule {
     }
 }
 
-fn edition(game: &LibraryGame, root: &Root) -> Reply<String> {
-    Ok(root
-        .program(&game.exe)?
+fn edition(game: &LibraryGame, program: &local::Open) -> String {
+    program
         .stamp
-        .tag(&format!("{}#{}", game.exe, game.codepage)))
+        .tag(&format!("{}#{}", game.exe, game.codepage))
 }
 
 pub(crate) struct Publisher {
     data: PathBuf,
     rules: Mutex<Reply<Vec<Rule>>>,
     checks: Checks,
+    cache: files::Cache,
 }
 
 impl Publisher {
@@ -71,6 +73,7 @@ impl Publisher {
             data: data.to_owned(),
             rules: Mutex::new(rules),
             checks: Checks::default(),
+            cache: files::Cache::default(),
         }
     }
 
@@ -157,18 +160,23 @@ impl Publisher {
 
     pub(crate) fn readiness(&self, game: &LibraryGame) -> Reply<Readiness> {
         let root = Root::new(&game.folder, &self.data)?;
-        let edition = edition(game, &root)?;
-        self.assess(game, &root, &edition)
+        let program = root.program(&game.exe)?;
+        Ok(self.assess(game, &root, &program, &edition(game, &program)))
     }
 
-    fn assess(&self, game: &LibraryGame, root: &Root, edition: &str) -> Reply<Readiness> {
-        let program = root.program(&game.exe)?;
-        Ok(self.checks.assess(
+    fn assess(
+        &self,
+        game: &LibraryGame,
+        root: &Root,
+        program: &local::Open,
+        edition: &str,
+    ) -> Readiness {
+        self.checks.assess(
             &root.path.join(&game.exe),
             &program.file,
             edition,
             game.codepage,
-        ))
+        )
     }
 
     fn catalog(&self, peer: &str, library: &[LibraryGame], cursor: u32) -> Reply<Response> {
@@ -191,8 +199,8 @@ impl Publisher {
                 let opened = rule
                     .root(game, &self.data)
                     .and_then(|root| {
-                        let id = edition(game, &root)?;
-                        Ok((root, id))
+                        let program = root.program(&game.exe)?;
+                        Ok((root, program))
                     })
                     .ok();
                 let mut entry = Game {
@@ -222,9 +230,9 @@ impl Publisher {
                         .take(8)
                         .collect(),
                 };
-                if let Some((root, id)) = opened {
-                    entry.edition = id;
-                    entry.readiness = self.assess(game, &root, &entry.edition)?;
+                if let Some((root, program)) = opened {
+                    entry.edition = edition(game, &program);
+                    entry.readiness = self.assess(game, &root, &program, &entry.edition);
                     entry.work_key = save_sync::resolve_work_key(
                         game,
                         &sync,
@@ -241,22 +249,37 @@ impl Publisher {
         })
     }
 
+    fn rule(&self, peer: &str, share: &str) -> Reply<Rule> {
+        self.rules
+            .lock()
+            .map_err(|_| BUSY)?
+            .as_ref()
+            .map_err(|_| DENIED)?
+            .iter()
+            .find(|r| r.peer == peer && r.share == share)
+            .cloned()
+            .ok_or_else(|| DENIED.into())
+    }
+
+    /// A routing hint for the library projection only. The handler checks
+    /// authorization again after it receives the projected game list.
+    pub(crate) fn share_game_id(&self, peer: &str, share: &str) -> Reply<String> {
+        Ok(self.rule(peer, share)?.grant.game_id)
+    }
+
     fn lookup<'a>(
         &self,
         peer: &str,
         library: &'a [LibraryGame],
         share: &str,
     ) -> Reply<(Rule, &'a LibraryGame, Root)> {
-        let rule = self
-            .rules(peer)?
-            .into_iter()
-            .find(|r| r.share == share)
-            .ok_or(DENIED)?;
+        let rule = self.rule(peer, share)?;
         let game = library
             .iter()
             .find(|g| g.id == rule.grant.game_id)
             .ok_or(MISSING)?;
-        Ok((rule.clone(), game, rule.root(game, &self.data)?))
+        let root = rule.root(game, &self.data)?;
+        Ok((rule, game, root))
     }
 
     pub(crate) fn handle(
@@ -272,7 +295,7 @@ impl Publisher {
                 edition: expected,
             } => {
                 let (_, game, root) = self.lookup(peer, games, &share)?;
-                if edition(game, &root)? != expected {
+                if edition(game, &root.program(&game.exe)?) != expected {
                     return Err(CHANGED.into());
                 }
                 self.edit(|rules| {
@@ -287,7 +310,7 @@ impl Publisher {
                 })?;
                 Response::Accepted
             }
-            _ => return Err(DENIED.into()),
+            request => return self.resource(peer, games, request),
         };
         Ok((response, Vec::new()))
     }

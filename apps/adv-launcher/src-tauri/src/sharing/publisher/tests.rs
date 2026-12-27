@@ -1,4 +1,5 @@
 use super::*;
+mod files;
 
 struct Fixture {
     path: PathBuf,
