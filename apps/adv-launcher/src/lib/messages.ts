@@ -769,6 +769,8 @@ export const messages: Record<string, [string, string]> = {
   "下载开发者镜像（约 16 MB，启用时也会自动下载）": ["Download the developer disk image (about 16 MB; enabling also downloads it)", "開発者ディスクイメージをダウンロード（約 16 MB、有効化時にも自動でダウンロード）"],
   "打开 LocalDevVPN 并确认已连接": ["Turn on LocalDevVPN and check it is connected", "LocalDevVPN をオンにして接続済みか確認する"],
   "打开启动器时自动启用 JIT": ["Enable JIT when the launcher opens", "ランチャーを開いたときに JIT を自動で有効にする"],
+  "JIT 提示": ["JIT reminders", "JIT の案内"],
+  "未启用时在游戏库和启动前提醒": ["Remind in the library and before launching when JIT is off", "無効のときにライブラリと起動前で案内する"],
   "正在启用 JIT": ["Enabling JIT", "JIT を有効にしています"],
   "强烈建议启用 JIT": ["JIT strongly recommended", "JIT の有効化を強くおすすめします"],
   "未启用时游戏以解释模式运行，速度会慢很多。": ["Without it, games run interpreted and much slower.", "無効だとゲームはインタプリタで動作し、かなり遅くなります。"],
