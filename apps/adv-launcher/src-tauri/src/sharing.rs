@@ -13,3 +13,20 @@ mod publisher;
 
 #[cfg(windows)]
 mod compatibility;
+
+#[cfg(not(windows))]
+#[tauri::command]
+pub(crate) async fn library_catalog(
+    app: tauri::AppHandle,
+    peer: String,
+    cursor: u32,
+) -> Result<protocol::Response, String> {
+    use tauri::Manager;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (games, next) = Client::new(&data, &peer).catalog(cursor)?;
+        Ok(protocol::Response::Catalog { games, next })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

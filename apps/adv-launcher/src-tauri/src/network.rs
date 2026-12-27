@@ -4,6 +4,7 @@
 //! `network/secrets.json` their passwords, and `network/<id>/` what
 //! `imports/<id>` takes from which server. Such a copy is a managed copy whose
 //! files are sparse.
+pub(crate) mod hitode;
 pub(crate) mod saves;
 mod smb;
 mod webdav;
@@ -322,6 +323,9 @@ impl Default for Config {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Origin {
+    /// Paired origins never have a server account or share their folder's saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired: Option<hitode::Paired>,
     server: String,
     path: String,
     /// The folder's name below `imports/<id>`.
@@ -439,7 +443,7 @@ pub struct Network {
 struct Playing {
     id: String,
     store: Weak<Store>,
-    /// The server answered when the game started.
+    /// The server can exchange saves in its folder and answered at startup.
     online: bool,
 }
 
@@ -456,17 +460,19 @@ impl Network {
         if let Some(store) = stores.get(id).and_then(Weak::upgrade) {
             return Ok(store);
         }
-        let source = Folder {
-            home: home.clone(),
-            server: origin.server.clone(),
-            path: origin.path.clone(),
-            remote: OnceLock::new(),
+        let source: Box<dyn Source> = match &origin.paired {
+            Some(paired) => Box::new(paired.source(home)),
+            None => Box::new(Folder {
+                home: home.clone(),
+                server: origin.server.clone(),
+                path: origin.path.clone(),
+                remote: OnceLock::new(),
+            }),
         };
         let root = home.imports().join(id).join(&origin.folder);
         let manifest = home.dir().join(id).join("manifest");
-        let store = Arc::new(
-            Store::open(root, manifest, limit, Box::new(source)).map_err(|e| e.to_string())?,
-        );
+        let store =
+            Arc::new(Store::open(root, manifest, limit, source).map_err(|e| e.to_string())?);
         stores.insert(id.into(), Arc::downgrade(&store));
         Ok(store)
     }
@@ -523,13 +529,27 @@ impl Network {
         let holds_game = |listing: &[Entry]| {
             program.is_none_or(|exe| listing.iter().any(|e| Path::new(&e.path) == exe))
         };
-        let listing = home.connect(&origin.server).and_then(|remote| {
-            let listing = walk(&*remote, &origin.path, |_| running())?;
+        let listing = match &origin.paired {
+            Some(paired) => paired.source(home).listing(false, |_| running()),
+            None => home
+                .connect(&origin.server)
+                .and_then(|remote| Ok(walk(&*remote, &origin.path, |_| running())?)),
+        }
+        .and_then(|listing| {
             holds_game(&listing)
                 .then_some(listing)
                 .ok_or_else(|| Failure::Missing.into())
         });
-        let online = listing.is_ok();
+        if origin.paired.is_some()
+            && let Err(error) = &listing
+            && !matches!(
+                error.as_str(),
+                "network_unreachable" | "network_missing" | "network_busy"
+            )
+        {
+            return Err(error.clone());
+        }
+        let online = listing.is_ok() && origin.paired.is_none();
         if let Ok(listing) = &listing {
             let held = saves::held(home, &id, library, &store)?;
             store
@@ -743,7 +763,7 @@ pub(crate) fn joined(data_dir: &Path, game: &LibraryGame) -> Reply<()> {
     let Some(sync) = origin.unfinished.take() else {
         return Ok(());
     };
-    if sync {
+    if sync && origin.paired.is_none() {
         saves::share(&home, &copy, &game.id)?;
     }
     home.save_origin(&copy, &origin).map_err(text)
@@ -979,7 +999,35 @@ fn create(
     if !running() {
         return Err("cancelled".into());
     }
-    let listing = listing?;
+    let origin = Origin {
+        server: server.into(),
+        path: path.into(),
+        folder,
+        paired: None,
+        last_used: crate::library::now(),
+        unfinished: Some(sync_saves),
+    };
+    let source = Folder {
+        home: home.clone(),
+        server: server.into(),
+        path: path.into(),
+        remote: OnceLock::from(remote),
+    };
+    stage_copy(home, origin, listing?, Box::new(source), cancelled, report).map(|(_, path)| path)
+}
+
+/// Both sorts of network game use the same sparse store and crash recovery.
+fn stage_copy(
+    home: &Home,
+    origin: Origin,
+    listing: Vec<Entry>,
+    source: Box<dyn Source>,
+    cancelled: &AtomicBool,
+    report: impl Fn(Progress),
+) -> Reply<(String, PathBuf)> {
+    let text = |error: io::Error| error.to_string();
+    let running = || !cancelled.load(Ordering::Acquire);
+    let folder = &origin.folder;
     let id = new_id().map_err(text)?;
     // Startup removes a dot folder that a crash leaves here.
     let staging = home.imports().join(format!(".{id}"));
@@ -987,15 +1035,10 @@ fn create(
     let build = || -> Reply<()> {
         fs::create_dir_all(&state).map_err(text)?;
         let store = Store::open(
-            staging.join(&folder),
+            staging.join(folder),
             state.join("manifest"),
             u64::MAX,
-            Box::new(Folder {
-                home: home.clone(),
-                server: server.into(),
-                path: path.into(),
-                remote: OnceLock::from(remote),
-            }),
+            source,
         )
         .map_err(text)?;
         store.update(&listing).map_err(text)?;
@@ -1016,13 +1059,9 @@ fn create(
             })
             .map_err(code)?;
         drop(store);
-        let origin = Origin {
-            server: server.into(),
-            path: path.into(),
-            folder: folder.clone(),
-            last_used: crate::library::now(),
-            unfinished: Some(sync_saves),
-        };
+        if !running() {
+            return Err("cancelled".into());
+        }
         home.save_origin(&id, &origin).map_err(text)?;
         fs::rename(&staging, home.imports().join(&id)).map_err(text)
     };
@@ -1031,11 +1070,13 @@ fn create(
         let _ = fs::remove_dir_all(&state);
         return Err(if running() { error } else { "cancelled".into() });
     }
-    home.imports()
+    let folder = home
+        .imports()
         .join(&id)
-        .join(&folder)
+        .join(folder)
         .canonicalize()
-        .map_err(text)
+        .map_err(text)?;
+    Ok((id, folder))
 }
 
 /// Adds a server folder and returns the local one that the import page reads.
@@ -1088,6 +1129,8 @@ pub struct NetworkGame {
     kept: bool,
     /// The whole game is here to stay and plays without the server.
     offline: bool,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    paired: Option<hitode::Paired>,
     /// Of each game that runs from this copy.
     saves: Vec<saves::View>,
 }
@@ -1110,14 +1153,23 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
             };
             let status = store.status();
             Some(NetworkGame {
-                saves: saves::games_in(&home, &id, &library)
-                    .map(|game| saves::View::of(&home, &id, game))
-                    .collect(),
-                server: config
-                    .servers
-                    .iter()
-                    .find(|server| server.id == origin.server)
-                    .map(|server| server.name.clone()),
+                saves: if origin.paired.is_some() {
+                    Vec::new()
+                } else {
+                    saves::games_in(&home, &id, &library)
+                        .map(|game| saves::View::of(&home, &id, game))
+                        .collect()
+                },
+                server: if origin.paired.is_some() {
+                    Some("Hitode".into())
+                } else {
+                    config
+                        .servers
+                        .iter()
+                        .find(|server| server.id == origin.server)
+                        .map(|server| server.name.clone())
+                },
+                paired: origin.paired,
                 path: origin.path,
                 cached: status.cached,
                 total: status.total,
@@ -1169,6 +1221,9 @@ pub async fn network_download(
         let _files = files;
         let origin = game(&home, &id)?;
         let store = network().open(&home, &id, &origin, u64::MAX)?;
+        if origin.paired.is_some() {
+            return Err("network_denied".into());
+        }
         let total = store.status().total;
         store
             .download(|bytes| {

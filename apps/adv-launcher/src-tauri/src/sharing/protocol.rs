@@ -53,6 +53,7 @@ pub(crate) struct Range {
     pub offset: u64,
     pub length: u32,
 }
+pub(crate) const PAGE: usize = 32;
 pub(crate) const MAX_READ: usize = 1024 * 1024;
 pub(crate) const MAX_RANGES: usize = 128;
 

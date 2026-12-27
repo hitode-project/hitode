@@ -1071,8 +1071,12 @@ pub(super) fn held(
     store: &Store,
 ) -> Reply<impl Fn(&Entry) -> bool + use<>> {
     let mut scopes = Vec::new();
+    let paired = home
+        .origin(copy)
+        .map_err(text)?
+        .is_some_and(|o| o.paired.is_some());
     for game in games_in(home, copy, library) {
-        if state(home, copy, &game.id)?.sync
+        if (paired || state(home, copy, &game.id)?.sync)
             && let Some(meta) = save_sets::load_existing_active_set_meta(&home.0, &game.id)
         {
             let folder = game.folder.canonicalize().map_err(text)?;
@@ -1097,6 +1101,9 @@ fn exchange(
     }
     let result = (|| {
         let origin = super::game(&home, copy)?;
+        if origin.paired.is_some() {
+            return Err("network_saves_read_only".into());
+        }
         let game = save_sets::lookup_game(app, game)?;
         let drive_c = save_sets::drive_c_for(app);
         let store = network().open_within(&home, copy, &origin)?;
@@ -1215,7 +1222,10 @@ pub(crate) fn resume(app: &AppHandle, lease: Lease) {
     let mut lease = Some(lease);
     let Ok(home) = Home::of(app) else { return };
     let copies = home.games().unwrap_or_default();
-    for (copy, _) in copies {
+    for (copy, origin) in copies {
+        if origin.paired.is_some() {
+            continue;
+        }
         for game in games_in(&home, &copy, &library) {
             let trouble = match state(&home, &copy, &game.id) {
                 Ok(state) => state.trouble.filter(|_| state.sync),
@@ -1364,7 +1374,11 @@ fn copy_with(app: &AppHandle, home: &Home, game: &str) -> Reply<(String, Origin)
     let folder = save_sets::lookup_game(app, game)?.folder;
     let folder = folder.canonicalize().map_err(text)?;
     let copy = copy_of(home, &folder).map_err(text)?;
-    copy.ok_or_else(|| "network_missing".into())
+    match copy {
+        Some((_, origin)) if origin.paired.is_some() => Err("network_saves_read_only".into()),
+        Some(copy) => Ok(copy),
+        None => Err("network_missing".into()),
+    }
 }
 
 #[tauri::command]

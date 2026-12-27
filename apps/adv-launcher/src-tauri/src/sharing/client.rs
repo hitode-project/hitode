@@ -39,14 +39,41 @@ impl Client {
         result
     }
 
+    pub(crate) fn catalog(&self, cursor: u32) -> Result<(Vec<Game>, Option<u32>), String> {
+        let (Response::Catalog { games, next }, bytes) =
+            self.request(Request::Catalog { cursor })?
+        else {
+            return Err("network_unsupported".into());
+        };
+        let mut shares = std::collections::HashSet::new();
+        if !bytes.is_empty()
+            || games.len() > super::protocol::PAGE
+            || next.is_some_and(|n| n <= cursor || n > 200_000 || n - cursor != games.len() as u32)
+            || games.iter().any(|game| {
+                !shares.insert(&game.share)
+                    || !(Request::Cover {
+                        share: game.share.clone(),
+                    })
+                    .valid()
+                    || game.title.len() > 2048
+                    || game.title.chars().any(char::is_control)
+                    || (game.available
+                        && !(Request::Accept {
+                            share: game.share.clone(),
+                            edition: game.edition.clone(),
+                        })
+                        .valid())
+            })
+        {
+            return Err("network_unsupported".into());
+        }
+        Ok((games, next))
+    }
+
     pub(crate) fn game(&self, share: &str) -> Result<Game, String> {
         let mut cursor = 0;
         loop {
-            let (Response::Catalog { games, next }, _) =
-                self.request(Request::Catalog { cursor })?
-            else {
-                return Err("network_unsupported".into());
-            };
+            let (games, next) = self.catalog(cursor)?;
             if let Some(game) = games.into_iter().find(|game| game.share == share) {
                 return Ok(game);
             }

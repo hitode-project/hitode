@@ -7,7 +7,7 @@ mod private;
 mod tests;
 
 use super::compatibility::Checks;
-use super::protocol::{Access, Game, Readiness, Request, Response};
+use super::protocol::{Access, Game, PAGE, Readiness, Request, Response};
 use crate::library::LibraryGame;
 use crate::{metadata, save_sets, save_sync};
 use local::Root;
@@ -21,7 +21,6 @@ const MISSING: &str = "network_missing";
 const BUSY: &str = "network_busy";
 const DENIED: &str = "network_denied";
 const CHANGED: &str = "network_changed";
-const PAGE: usize = 32;
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

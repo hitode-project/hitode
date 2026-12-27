@@ -587,6 +587,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-NET-16 Receiving paired games
+
+**Rule**: Receivers MUST validate catalog pages, relative paths, versions and byte counts before trusting a paired source. The existing sparse store MUST keep local edits and never write saves to the published folder. Only a supported program may enter the library.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection
