@@ -1,7 +1,8 @@
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
 import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig } from "./repository";
-import { mergeSubtitleSync, prepareSubtitleSync, type SharedSubtitles } from "./fake-settings";
+import { mergeSubtitleSync, prepareSubtitleSync } from "./fake-settings";
+import type { SharedSubtitles } from "./subtitle-sync";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 import {

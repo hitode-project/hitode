@@ -64,7 +64,7 @@
 
 <div class="row">
   <span class="t">
-    <span>{t("存档同步")}</span>
+    <span>{t("存档与同步")}</span>
   </span>
   {#if summary}
     <span class="meta">
@@ -74,7 +74,7 @@
       <span>{summary}</span>
     </span>
   {/if}
-  <button class="quiet" aria-label={t("存档同步")} onclick={() => nav.go({ name: "save-sync" })}>
+  <button class="quiet" aria-label={t("存档与同步")} onclick={() => nav.go({ name: "save-sync" })}>
     {t("打开")}
   </button>
 </div>

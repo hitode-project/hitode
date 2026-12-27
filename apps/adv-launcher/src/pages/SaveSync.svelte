@@ -1,6 +1,7 @@
 <script lang="ts">
   import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
+  import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
   import { unfold } from "../lib/transitions";
@@ -612,7 +613,7 @@
   }
 </script>
 
-<Subpage title={t("存档同步")} grouped>
+<Subpage title={t("存档与同步")} grouped>
   {#if error}
     <p class="alert" role="alert">{error}</p>
   {/if}
@@ -662,6 +663,7 @@
         {/if}
       </div>
       <PlaytimeSync />
+      <SubtitleSyncSetting />
       <p class="meta">{t("只与已配对的设备和配置的存档仓库同步。不会自动上传到 NextMoe。")}</p>
     </section>
 

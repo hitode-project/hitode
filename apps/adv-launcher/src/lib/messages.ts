@@ -685,9 +685,18 @@ export const messages: Record<string, [string, string]> = {
   "保存并重译本句": ["Save & retranslate", "保存して再翻訳"],
   "字幕同步设置未更新，请检查设备存储和词表大小。": ["Subtitle sync settings weren’t updated. Check available storage and glossary size.", "字幕同期設定を更新できません。空き容量と用語集のサイズを確認してください。"],
   "随存档同步字幕设置": ["Sync subtitles with saves", "セーブと字幕設定を同期"],
-  "两端开启后，通过局域网或加密存档仓库合并全局与本游戏词表、H-Code 和来源偏好。词条以较新的修改为准，其他设置以本机为准。": [
-    "Enable on both devices to merge global and game glossaries, H-Code and source preferences over LAN or through encrypted save repositories. The newer change to a glossary entry wins. This device keeps its other choices.",
-    "両端末で有効にすると、LAN または暗号化されたセーブリポジトリ経由で共通・ゲーム別用語、H-Code、取得元設定を統合します。用語は新しい変更を、その他はこの端末の設定を優先します。",
+  "同步词表与字幕设置": ["Sync glossaries and subtitle settings", "用語集と字幕設定を同期"],
+  "默认随存档通过已配对的局域网设备或加密仓库同步全局和游戏词表、H-Code、来源与清洗规则。密钥、台词和自动翻译授权留在本机。": [
+    "Save sync includes global and game glossaries, H-Code, sources and cleanup rules by default on paired LAN devices and encrypted repositories. Keys, dialogue and auto-translation permission stay on this device.",
+    "ペアリング済みの LAN 端末と暗号化リポジトリでは、共通・ゲーム別用語集、H-Code、取得元、整形設定も標準でセーブと同期します。キー、台詞、自動翻訳の許可はこの端末だけに保存されます。",
+  ],
+  "已在总设置中关闭词表与字幕同步。重新开启后会保留本游戏的选择。": [
+    "Glossary and subtitle sync is off in Settings. Turning it back on restores this game’s choice.",
+    "設定で用語集と字幕の同期がオフです。再度オンにすると、このゲームの設定が復元されます。",
+  ],
+  "词条采用较新的修改或删除记录，其他设置仅补全本机未设置的项目。": [
+    "The latest edit or deletion wins for each entry. Sync fills in other settings only where this device has no preference.",
+    "用語ごとに新しい編集・削除を優先し、その他はこの端末の未設定項目だけを補います。",
   ],
   "本游戏位置": ["Position for this game", "このゲームの位置"],
   "字幕对齐": ["Text alignment", "字幕の配置"],
@@ -1860,7 +1869,7 @@ export const messages: Record<string, [string, string]> = {
   "选择": ["Choose", "選択"],
   "同步覆盖前": ["Before sync", "同期の上書き前"],
   "确认操作": ["Confirm action", "操作の確認"],
-  "存档同步": ["Save sync", "セーブ同期"],
+  "存档与同步": ["Saves & sync", "セーブと同期"],
   "{0} 台设备": ["{0} device(s)", "{0} 台のデバイス"],
   "未配对": ["Not paired", "未ペアリング"],
   "已关闭": ["Off", "オフ"],
@@ -2103,7 +2112,7 @@ export const messages: Record<string, [string, string]> = {
     "Sync credentials, passphrase, or repository state failed verification. You can still launch using local saves.",
     "同期の認証情報、パスフレーズ、またはリポジトリに問題があります。このままローカルセーブで起動することもできます。",
   ],
-  "存档同步设置…": ["Save sync settings…", "セーブ同期設定…"],
+  "存档与同步设置…": ["Saves & sync settings…", "セーブと同期の設定…"],
   "清除本机的云端同步配置与凭据？云端已上传的存档不会被删除。": [
     "Clear local cloud sync settings and credentials? Uploaded saves in the cloud will not be deleted.",
     "この端末のクラウド同期設定と認証情報を消去しますか？クラウド上のセーブは削除されません。",

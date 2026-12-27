@@ -7,6 +7,7 @@
   import Dictionaries from "../components/Dictionaries.svelte";
   import Icon from "../components/Icon.svelte";
   import Subpage from "../components/Subpage.svelte";
+  import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
   import SubtitleAppearance from "../components/SubtitleAppearance.svelte";
   import SubtitleGlossary from "../components/SubtitleGlossary.svelte";
   import TranslationService from "../components/TranslationService.svelte";
@@ -26,6 +27,9 @@
     </div>
   {/if}
   <div class="section-stack">
+    {#if device.saveSync}
+      <section class="sec"><SubtitleSyncSetting /></section>
+    {/if}
     {#if !windows}
       <section class="sec" aria-labelledby="subtitle-style">
         <h2 id="subtitle-style">{t("字幕外观")}</h2>

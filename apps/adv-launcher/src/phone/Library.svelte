@@ -219,7 +219,7 @@
     </button>
     <button
       class="icon-btn settings-btn"
-      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档与同步")})` : t("设置")}
       onclick={() => nav.go({ name: "settings" })}
     >
       <Icon name="sliders" size={20} stroke={1.5} />
@@ -267,7 +267,7 @@
       <AddGameButton compact />
       <button
       class="icon-btn settings-btn"
-      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档同步")})` : t("设置")}
+      aria-label={cloudSync.attentionTone !== "none" ? `${t("设置")} (${t("存档与同步")})` : t("设置")}
       onclick={() => nav.go({ name: "settings" })}
     >
         <Icon name="sliders" size={20} stroke={1.5} />

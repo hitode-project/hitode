@@ -15,6 +15,7 @@
   import SelectSheet from "./components/SelectSheet.svelte";
   import Sidebar from "./components/Sidebar.svelte";
   import { androidStorage } from "./lib/android-access.svelte";
+  import { registerSubtitleGames } from "./lib/fake-settings";
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
@@ -81,6 +82,10 @@
     });
     void openSync();
     return () => { stop(); checked(); };
+  });
+
+  $effect(() => {
+    if (device.saveSync && !library.loading) registerSubtitleGames(library.games);
   });
 
   // A shortcut only selects a library entry. Use the regular launch page

@@ -12,6 +12,10 @@ export function globalVocabulary(target: string): Vocabulary {
 export function saveGlobal(target: string, value: Vocabulary) {
   const tables = globalTables();
   tables[targetKey(target)] = value;
+  saveGlobalTables(tables);
+}
+
+export function saveGlobalTables(tables: Record<string, Vocabulary>) {
   localStorage.setItem(storageKey, JSON.stringify(tables));
 }
 

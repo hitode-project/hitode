@@ -108,8 +108,10 @@ fn share_metadata(
 ) -> (bool, Vec<SharedSubtitles>) {
     let mut subtitles = Vec::new();
     let local = &working_state.subtitles;
-    let mut dirty_self_doc = false;
-    let shared = &mut self_doc.subtitles;
+    let mut dirty_self_doc =
+        self_doc
+            .subtitles
+            .refresh(local, &game.id, &snap.work_key, transport.protected());
     if transport.protected() {
         dirty_self_doc |= history::publish(
             working_state,
@@ -117,16 +119,7 @@ fn share_metadata(
             &snap.work_key,
             &mut self_doc.play_history,
         );
-        if let Some(game_settings) = local.games.get(&game.id) {
-            if shared.games.get(&snap.work_key) != Some(game_settings)
-                || shared.global != local.global
-            {
-                shared
-                    .games
-                    .insert(snap.work_key.clone(), game_settings.clone());
-                shared.global.clone_from(&local.global);
-                dirty_self_doc = true;
-            }
+        if local.games.contains_key(&game.id) {
             for doc in remote_docs {
                 if let Some(game) = doc.subtitles.games.get(&snap.work_key) {
                     subtitles.push(SharedSubtitles {
@@ -135,8 +128,6 @@ fn share_metadata(
                     });
                 }
             }
-        } else if shared.games.remove(&snap.work_key).is_some() {
-            dirty_self_doc = true;
         }
     }
 

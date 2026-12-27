@@ -84,7 +84,7 @@
       </div>
     {:else if game && !preference.global}
       <div>{t("游玩时长同步已在本机关闭。")}
-        <button class="link" onclick={() => nav.go({ name: "save-sync" })}>{t("存档同步设置…")}</button>
+        <button class="link" onclick={() => nav.go({ name: "save-sync" })}>{t("存档与同步设置…")}</button>
       </div>
     {:else if game}
       {#if active && !preference.linked}

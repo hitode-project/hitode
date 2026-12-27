@@ -737,3 +737,55 @@ fn legacy_pins_never_replace_the_primary_digest_check() {
         ]
     );
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-OVL-11
+#[test]
+fn subtitle_only_prefetch_is_available_before_the_first_save_and_after_disconnect() {
+    let pc = TestPeerEnv::new("glossary_pc", "Desktop", "v4433");
+    let phone = TestPeerEnv::new("glossary_phone", "Phone", "v4433");
+    pc.glossary("");
+    phone.glossary("花 = flower");
+    let server = listen(&phone);
+    pair(&pc, &phone, &server);
+    let peer = snapshot(&phone).device_id;
+    let transport = LanPeerTransport::connect(
+        &pc.data_dir,
+        &format!("127.0.0.1:{}", server.port()),
+        Some(&peer),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let fetch = |work: &str| {
+        prefetch::Transfer::new(&pc.data_dir, &transport)
+            .pull(
+                &peer,
+                None,
+                &BTreeSet::from([work.to_owned()]),
+                &pc.games_provider(),
+            )
+            .unwrap()
+    };
+    fetch("vndb:v9999");
+    assert!(load_inbox_heads(&pc.data_dir, &peer).is_none());
+    fetch("vndb:v4433");
+    assert!(
+        load_inbox_heads(&pc.data_dir, &peer)
+            .unwrap()
+            .subtitles
+            .has_work("vndb:v4433")
+    );
+    phone.glossary("花 = bloom");
+    fetch("vndb:v4433");
+    drop(transport);
+    drop(server);
+    let inbox = LocalInboxTransport::new(pc.data_dir.clone());
+    let read = || {
+        save_sync::sync_game_core(&pc.game, &pc.roots(), &NoopRegistryIo, &inbox, &|| false)
+            .unwrap()
+    };
+    let report = read();
+    let shared = serde_json::to_value(&report.subtitles).unwrap();
+    assert_eq!(shared[0]["vocabulary"]["en"]["terms"], "花 = bloom");
+    save_sync::subtitles::store(&pc.data_dir, Default::default()).unwrap();
+    assert!(read().subtitles.is_empty());
+}

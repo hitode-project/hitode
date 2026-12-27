@@ -4744,6 +4744,9 @@ fn collect_into_inbox(
     let doc = *doc;
     save_sync::validate_device_heads(&doc, peer)?;
     let Some(sets) = doc.works.get(work_key) else {
+        if doc.subtitles.has_work(work_key) {
+            store_inbox_heads(data_dir, peer, &doc.for_work(work_key), false)?;
+        }
         return Ok(());
     };
     for head in sets.values().filter(|head| head.deleted_at.is_none()) {
@@ -6216,6 +6219,18 @@ mod tests {
     }
 
     impl TestPeerEnv {
+        fn glossary(&self, term: &str) {
+            let preferences = serde_json::from_value(serde_json::json!({
+                "games": { (&self.game.id): {
+                    "code": "", "sources": [], "clean": [],
+                    "vocabulary": { "en": { "terms": term, "names": "" } }
+                } },
+                "global": { "lang:en": { "terms": "", "names": "月 = Moon" } }
+            }))
+            .unwrap();
+            save_sync::subtitles::store(&self.data_dir, preferences).unwrap();
+        }
+
         fn new(tag: &str, device_name: &str, vndb_id: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "hitode_lan_test_{tag}_{}_{}",

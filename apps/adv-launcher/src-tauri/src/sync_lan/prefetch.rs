@@ -66,7 +66,10 @@ impl<'a> Transfer<'a> {
         }
 
         outcome.retry = self.deferred;
-        if !doc.works.is_empty() {
+        // A glossary can arrive before the first save. Keep the same
+        // installed-work boundary for both kinds of metadata.
+        doc.subtitles.retain_installed(installed);
+        if !doc.works.is_empty() || !doc.subtitles.is_empty() {
             let full = complete && count == doc.works.len();
             let receipt = store_inbox_heads(self.data, peer, &doc, full)?;
             receipt.relay(self.data, peer, games);

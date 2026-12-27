@@ -760,7 +760,7 @@ A manifest MUST match its advertised identity, kind, work, save set and digest b
 
 Automatic returns, manual returns and transaction recovery MUST exclude temporary progress from device heads and uploads. Permanently selecting or advancing the set ends this exclusion.
 
-Optional subtitle settings travel in protected device heads under the portable work key. Publication and local import require per-game opt-in. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
+Subtitle settings travel in protected device heads under the portable work key, including before the first save. Sharing starts on for the device and each game. Either switch being off prevents both publication and local import. The device switch preserves per-game exclusions. Publication checks the switches again after transfers. A settings change advances the passive LAN sequence without creating a save revision. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
 
 ### HOST-SAVE-9 Authenticated LAN peer synchronization
 

@@ -93,12 +93,12 @@ manually or retry it after an interruption. Selecting that set permanently
 allows it to sync again. During recovery, Hitode keeps both required backups
 and their sets until the transaction finishes.
 
-To pair over LAN, display the temporary QR code in Save sync. Scan it on the
+To pair over LAN, display the temporary QR code in **Saves & sync**. Scan it on the
 other device and paste the link in Add device, or use the short code. Keep it
 private until it expires. The QR code is generated locally. Windows protects
 the LAN identity and cloud credentials with DPAPI for the signed-in user.
 
-Sharing games is separate from pairing. In **Save sync**, expand a paired
+Sharing games is separate from pairing. In **Saves & sync**, expand a paired
 device to allow browsing, on-demand play or offline download for a specific
 game. The send action grants download access and leaves an invitation on the
 PC. The receiver must accept the invitation to download it. Only share a
@@ -187,7 +187,7 @@ Open **Transfer providers** with the **…** button in the provider heading. Cho
 
 Showing, copying and exporting saved keys each require device authentication. Set up a device passcode or account password if authentication is unavailable. Normal translation and profile switching do not ask for authentication.
 
-Open **Subtitles & translation** in a game's library settings to set an H-Code and prepare its glossary before playing. The code is checked on attachment. **Sync subtitles with saves** shares global and game glossaries, H-Code, source hints and cleanup preferences over paired LAN or end-to-end encrypted cloud sync. Enable it for the same work on both devices. For each glossary entry the newer change wins, including a removal. Sync also fills missing preferences without replacing the ones on this device. The combined settings limit is 1 MiB. Keys, original dialogue, history, layout and activation state stay out of these transfers.
+Open **Subtitles & translation** in a game's library settings to set an H-Code and prepare its glossary before playing. The code is checked on attachment. **Sync subtitles with saves** shares global and game glossaries, H-Code, source hints and cleanup preferences over paired LAN or end-to-end encrypted cloud sync. Both **Settings** → **Saves & sync** → **Sync glossaries and subtitle settings** and the per-game switch start on. Turning off the main switch stops sending and applying these settings on this device, without changing individual game choices. Games you previously excluded stay excluded. Turning off a switch leaves previously received entries in place. No save file is needed for a matched work to share its glossary. For each glossary entry the newer change wins, including a removal. Sync also fills missing preferences without replacing the ones on this device. The combined settings limit is 1 MiB. Keys, original dialogue, history, layout and activation state stay out of these transfers.
 
 Open **Glossary** in the game subtitle panel to enter terms and character names, one original = translation pair per line. Add a role or gender in parentheses after a name to guide the translator. **Save** stores the entries on the device in `adv-launcher.game-settings`, separately for each game and target language. Select original text on the bar or in the panel, including history. Choose **Add term** or **Add name** to edit a draft. On touch screens you can save a new pair and retranslate the line in one action. Returning from the panel or resuming play saves changes. Complete any missing translation after the equals sign or choose **Discard changes** before leaving. **Translate with Hitode** sends the selected text and the line it came from with the glossary and prompt, in a separate request that leaves the live conversation unchanged. If a line is still translating, the selection waits for it to finish. Returning to the current line cancels the wait. Some actions may be on the next page of the system menu. The overlay offers the same actions when the system menu cannot be extended. **Global glossary** in Settings supplies shared entries per target language in `adv-launcher.glossary`. Games inherit them by default. A game entry takes priority, including when the original appears in a different table. You can disable inheritance per game and language.
 
@@ -273,7 +273,7 @@ A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
 
-Under **Save sync**, keep your existing WebDAV or S3 repository as the
+Under **Saves & sync**, keep your existing WebDAV or S3 repository as the
 primary and add up to seven more destinations. Cloudflare R2 uses the S3
 settings. The primary controls sync on launch and exit. Each destination
 has its own credentials, passphrase and pinned repository ID. The original

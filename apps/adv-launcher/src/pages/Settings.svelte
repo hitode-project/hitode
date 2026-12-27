@@ -1,5 +1,6 @@
 <script lang="ts">
   import WindowsCompanion from "../components/WindowsCompanion.svelte";
+  import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import { unfold } from "../lib/transitions";
   import { slide } from "svelte/transition";
@@ -204,11 +205,12 @@
     {#if device.windowsNative}<WindowsCompanion />{/if}
     {#if device.saveSets}
       <section class="sec" aria-labelledby="g-saves">
-        <h2 id="g-saves">{t("存档")}</h2>
+        <h2 id="g-saves">{t("存档与同步")}</h2>
         <SaveStorageSetting />
         {#if device.saveSync}
           <SaveSyncSetting />
           <PlaytimeSync />
+          <SubtitleSyncSetting />
         {/if}
       </section>
     {/if}

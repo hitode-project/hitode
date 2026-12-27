@@ -2,7 +2,15 @@
 //! Only the test binary runs on the device. Neither installed app participates.
 use super::*;
 
-fn sync(env: &TestPeerEnv) {
+fn received(report: &GameSyncReport, term: &str) {
+    assert!(report.subtitles.iter().any(|item| {
+        let value = serde_json::to_value(item).unwrap();
+        value["vocabulary"]["en"]["terms"] == term
+            && value["global"]["lang:en"]["names"] == "月 = Moon"
+    }));
+}
+
+fn sync(env: &TestPeerEnv) -> GameSyncReport {
     sync_game_over_lan(
         &env.game,
         &env.roots(),
@@ -11,10 +19,11 @@ fn sync(env: &TestPeerEnv) {
         Duration::from_secs(3),
         Duration::ZERO,
     )
-    .unwrap();
+    .unwrap()
+    .report
 }
 
-fn sync_repository(env: &TestPeerEnv, peer: &str) {
+fn sync_repository(env: &TestPeerEnv, peer: &str) -> GameSyncReport {
     let transport = crate::sync_cloud::hub::device_test_transport(&env.data_dir, peer);
     save_sync::sync_game_core(
         &env.game,
@@ -23,11 +32,11 @@ fn sync_repository(env: &TestPeerEnv, peer: &str) {
         &transport,
         &|| false,
     )
-    .unwrap();
+    .unwrap()
 }
 
 #[cfg(target_os = "android")]
-// spec: HOST-NET-17, HOST-SAVE-9, HOST-SAVE-20
+// spec: HOST-NET-17, HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-20
 #[test]
 #[ignore = "started by windows_to_android_over_usb"]
 fn android_receiver() {
@@ -40,19 +49,22 @@ fn android_receiver() {
         peer.device_id.clone(),
     );
     fs::copy(program, guest.game_dir.join(&guest.game.exe)).unwrap();
-    sync(&guest);
+    guest.glossary("");
+    received(&sync(&guest), "花 = flower");
     assert_eq!(guest.read_save("slot.sav"), b"desktop");
     guest.write_save("slot.sav", b"tablet");
+    guest.glossary("花 = blossom");
     sync(&guest);
 
     // A distinct revision goes only to the repository after game sharing was
     // revoked. This uses the same pairing and USB port as direct LAN sync.
     guest.write_save("slot.sav", b"repository only");
+    guest.glossary("花 = bloom");
     sync_repository(&guest, &peer.device_id);
 }
 
 #[cfg(windows)]
-// spec: HOST-NET-13, HOST-NET-17, HOST-SAVE-9, HOST-SAVE-20
+// spec: HOST-NET-13, HOST-NET-17, HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-20
 #[test]
 #[ignore = "needs the matching Android test binary and one authorized USB device"]
 fn windows_to_android_over_usb() {
@@ -79,6 +91,7 @@ fn windows_to_android_over_usb() {
     .unwrap();
     fs::write(host.game_dir.join("data.pack"), vec![37; 3 * MAX_READ + 17]).unwrap();
     host.write_save("slot.sav", b"desktop");
+    host.glossary("花 = flower");
     let server = LanServerHandle::start(
         host.data_dir.clone(),
         host.games_provider(),
@@ -143,7 +156,7 @@ fn windows_to_android_over_usb() {
     }
 
     assert_eq!(host.read_save("slot.sav"), b"desktop");
-    sync(&host);
+    received(&sync(&host), "花 = blossom");
     assert_eq!(host.read_save("slot.sav"), b"tablet");
 
     // Android has exited. A newly paired device can still pick up the later
@@ -166,7 +179,8 @@ fn windows_to_android_over_usb() {
     .unwrap();
     let id = save_sync::load_or_create_device_identity(&next.data_dir).unwrap();
     set_hub_access(&host.data_dir, &id.device_id, true).unwrap();
-    sync_repository(&next, &peer.device_id);
+    next.glossary("");
+    received(&sync_repository(&next, &peer.device_id), "花 = bloom");
     assert_eq!(next.read_save("slot.sav"), b"repository only");
     assert_eq!(host.read_save("slot.sav"), b"tablet");
 }

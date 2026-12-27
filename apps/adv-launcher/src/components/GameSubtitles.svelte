@@ -1,6 +1,8 @@
 <script lang="ts">
   import { device } from "../lib/device.svelte";
   import { subtitleSyncFailed } from "../lib/fake-settings";
+  import { prefs } from "../lib/prefs.svelte";
+  import { sharesSubtitles } from "../lib/subtitle-sync";
   import { nav } from "../lib/nav.svelte";
   import { t } from "../lib/i18n.svelte";
   import type { GameForm } from "../lib/settings-form.svelte";
@@ -42,12 +44,12 @@
   </h2>
   {#if open}
     <div class="editor">
-      <div class="sharing">
+      <fieldset class="sharing" disabled={!prefs.syncSubtitles}>
         {t("随存档同步字幕设置")}
-        <SettingsSwitch touch label={t("随存档同步字幕设置")} checked={!!setup.subtitles?.sync}
+        <SettingsSwitch touch label={t("随存档同步字幕设置")} checked={sharesSubtitles(prefs.syncSubtitles, setup.subtitles)}
           onchange={sync => setup.subtitles = { ...setup.subtitles, sync }} />
-      </div>
-      <p>{t("两端开启后，通过局域网或加密存档仓库合并全局与本游戏词表、H-Code 和来源偏好。词条以较新的修改为准，其他设置以本机为准。")}</p>
+      </fieldset>
+      <p>{prefs.syncSubtitles ? t("词条采用较新的修改或删除记录，其他设置仅补全本机未设置的项目。") : t("已在总设置中关闭词表与字幕同步。重新开启后会保留本游戏的选择。")}</p>
       {#if $subtitleSyncFailed}<p role="alert">{t("字幕同步设置未更新，请检查设备存储和词表大小。")}</p>{/if}
       <label class="field input-wrap">
         H-Code
@@ -92,6 +94,8 @@
 </section>
 
 <style>
+  fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+  fieldset:disabled { opacity: .6; }
   /* As the headings of the other sections. */
   h2 { margin: 0; font-size: 12px; font-weight: 500; color: var(--fg3); letter-spacing: 0.06em; }
   .toggle { all: unset; display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; border-radius: 8px; cursor: pointer; }

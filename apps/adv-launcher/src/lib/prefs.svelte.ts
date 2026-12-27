@@ -91,6 +91,7 @@ export interface Prefs extends DisplayEffects {
   system: GuestSystem;
   subtitleStyle: SubtitleStyle;
   /** Offer Anki cards for looked-up words. */
+  syncSubtitles: boolean;
   ankiCards: boolean;
   ankiDeck: string;
   /** Fetch titles and covers from VNDB. */
@@ -165,6 +166,7 @@ const defaults: Prefs = {
   system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
   // Anki is a separate app that the player has to set up first.
+  syncSubtitles: true,
   ankiCards: false,
   ankiDeck: "Hitode",
   fetchVndb: false,

@@ -114,7 +114,7 @@
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("存档…")}</button>
     {:else if recovery === "sync-error"}
       <button class="secondary" disabled={busy} onclick={() => retry(true)}>{t("使用本机存档启动")}</button>
-      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档同步设置…")}</button>
+      <button class="quiet" disabled={busy} onclick={() => nav.replace({ name: "save-sync" })}>{t("存档与同步设置…")}</button>
     {:else if registryFile}
       <button class="secondary" disabled={busy} onclick={() => nav.replace({ name: "game-run", gameId })}>{t("脚本与注册表…")}</button>
     {/if}

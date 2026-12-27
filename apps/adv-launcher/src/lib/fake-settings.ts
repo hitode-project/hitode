@@ -1,12 +1,13 @@
 import { writable } from "svelte/store";
 import { call, commandQueue } from "./bridge";
-import { globalTables, saveGlobal, syncTables } from "./glossary";
+import { globalTables, saveGlobalTables } from "./glossary";
 import { fontFileList, type FontFile } from "./font-setup";
 import { prefs, savePrefs, type DisplayEffects, type FastForward, type Filter } from "./prefs.svelte";
 import { resolveSystem } from "./advanced";
 import type { GuestSystem, Tuning } from "./report";
 import type { Vocabulary } from "./translation";
-import type { Cleanup, SubtitleOptions } from "./subtitles";
+import { mergeSubtitles, sharedSettings, sharesSubtitles, subtitlePreferences, type SharedSubtitles } from "./subtitle-sync";
+import type { SubtitleOptions } from "./subtitles";
 
 // Persisted per-game settings and browser-only library maintenance fixtures.
 
@@ -144,38 +145,39 @@ export function saveGameSetup(gameId: string, setup: GameSetup): void {
   localStorage.setItem(SETUP_KEY, JSON.stringify(saved));
   const previous = setups.get(gameId);
   setups.set(gameId, value);
-  if (previous?.subtitles?.sync || value.subtitles?.sync) {
-    const before = sharedSettings(previous);
-    const after = sharedSettings(value);
-    if (JSON.stringify(before) !== JSON.stringify(after)) publishSubtitles();
-  }
+  if (prefs.syncSubtitles && changed(previous, value)) publishSubtitles();
 }
 
-export interface SharedSubtitles {
-  code: string;
-  sources: string[];
-  clean: Cleanup[];
-  vocabulary: Record<string, Vocabulary>;
-  global: Record<string, Vocabulary>;
-}
-
-function sharedSettings(setup?: GameSetup) {
-  if (!setup?.subtitles?.sync) return null;
-  const { code = "", sources = [], clean = [] } = setup.subtitles;
-  return { code, sources, clean, vocabulary: setup.vocabulary ?? {} };
+function changed(previous: GameSetup | undefined, next: GameSetup) {
+  return JSON.stringify(sharedSettings(previous)) !== JSON.stringify(sharedSettings(next));
 }
 
 // Keep the native mirror current for LAN peers and after-exit cloud pushes.
 const enqueue = commandQueue();
 export const subtitleSyncFailed = writable(false);
 let publishing = Promise.resolve();
+let installed: Map<string, number> | undefined;
+
+/** Register even games without a saved setup, without writing synthetic setups to disk. */
+export function registerSubtitleGames(games: readonly { id: string; codepage: number }[]) {
+  const next = new Map(games.map(game => [game.id, game.codepage]));
+  const previous = installed;
+  installed = next;
+  if (!previous || previous.size !== next.size || games.some(game => !previous.has(game.id))) publishSubtitles();
+}
 
 export function publishSubtitles() {
-  const games = Object.fromEntries([...setups].filter(([, game]) => game.subtitles?.sync)
-    .map(([id, game]) => [id, sharedSettings(game)]));
-  const settings = { games, global: Object.keys(games).length ? globalTables() : {} };
-  publishing = enqueue(() => call("set_subtitle_sync", { settings }, null))
-    .then(() => subtitleSyncFailed.set(false), () => subtitleSyncFailed.set(true));
+  const ids = (installed ?? setups).keys();
+  let settings;
+  try {
+    settings = subtitlePreferences(prefs.syncSubtitles, ids, setups, globalTables);
+  } catch {
+    // A damaged local glossary must not leave an outdated selection in the companion.
+    settings = undefined;
+  }
+  const mirror = settings ?? { games: {}, global: {} };
+  publishing = enqueue(() => call("set_subtitle_sync", { settings: mirror }, null))
+    .then(() => subtitleSyncFailed.set(!settings), () => subtitleSyncFailed.set(true));
 }
 
 export function prepareSubtitleSync() {
@@ -184,31 +186,24 @@ export function prepareSubtitleSync() {
 
 export function mergeSubtitleSync(gameId: string, incoming?: SharedSubtitles[]) {
   const saved = setups.get(gameId);
-  if (!incoming?.length || !saved?.subtitles?.sync) return;
-  const setup = structuredClone(saved);
-  const options = setup.subtitles!;
-  const global = globalTables();
-  let globalChanged = false;
-  for (const other of incoming) {
-    // Preserve local choices. A different manual hook cannot share source hints.
-    if (options.code === undefined && !options.sources?.length && other.code) options.code = other.code;
-    if ((options.code ?? "") === other.code && !options.sources && other.sources.length) options.sources = other.sources;
-    if (!options.clean && other.clean.length) options.clean = other.clean;
-    for (const [id, table] of Object.entries(other.vocabulary)) {
-      const local = setup.vocabulary && Object.hasOwn(setup.vocabulary, id) ? setup.vocabulary[id] : undefined;
-      setup.vocabulary = { ...setup.vocabulary, [id]: local ? syncTables(local, table) : table };
-    }
-    for (const [key, table] of Object.entries(other.global)) {
-      if (!key.startsWith("lang:")) continue;
-      const local = global[key];
-      const value = local ? syncTables(local, table) : table;
-      if (value === local) continue;
-      global[key] = value;
-      saveGlobal(key.slice(5), value);
-      globalChanged = true;
-    }
+  // The player can turn sharing off while a sync is in flight.
+  if (!incoming?.length || !sharesSubtitles(prefs.syncSubtitles, saved?.subtitles)) return;
+  try {
+    applySubtitles(gameId, saved, incoming);
+  } catch {
+    // A full webview storage area cannot invalidate an already completed save transfer.
+    subtitleSyncFailed.set(true);
   }
-  if (JSON.stringify(sharedSettings(saved)) !== JSON.stringify(sharedSettings(setup))) saveGameSetup(gameId, setup);
+}
+
+function applySubtitles(gameId: string, saved: GameSetup | undefined, incoming: SharedSubtitles[]) {
+  const setup = loadGameSetup(gameId, installed?.get(gameId) ?? 932);
+  const global = globalTables();
+  const before = JSON.stringify(global);
+  mergeSubtitles(setup, global, incoming);
+  const globalChanged = before !== JSON.stringify(global);
+  if (globalChanged) saveGlobalTables(global);
+  if (changed(saved, setup)) saveGameSetup(gameId, setup);
   else if (globalChanged) publishSubtitles();
 }
 
