@@ -5,6 +5,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
+  import { runs } from "../lib/launch.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import { popStar } from "../lib/star";
   import type { Game } from "../lib/types";
@@ -47,6 +48,8 @@
       <Icon name="folder" size={phone ? 16 : 15} stroke={1.5} />
       <span>{library.relocating === game.id && library.relocateStatus ? library.relocateStatus : t("重新定位…")}</span>
     </button>
+  {:else if device.nativeLaunch && runs.running === game.id}
+    <button class="primary" disabled>{t("正在运行")}</button>
   {:else if device.canLaunch}
     <button
       class="primary"

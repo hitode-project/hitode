@@ -230,6 +230,22 @@ export class GameForm {
     void library.setRun(this.game.id, codepage ? { exe, codepage } : { exe });
   }
 
+  get nativeOptions() {
+    return this.setup.nativeLaunch?.[this.exe];
+  }
+
+  get supportsLocale(): boolean {
+    return this.#candidates.some(e => e.path === this.exe && e.arch === "x86");
+  }
+
+  nativeOption(key: "workingDirectory" | "localeEmulator" | "localeProfile", value: string) {
+    const table = (this.setup.nativeLaunch ??= {});
+    const options = (table[this.exe] ??= {});
+    if (value) options[key] = value;
+    else delete options[key];
+    if (key === "localeEmulator") delete options.localeProfile;
+  }
+
   get launchArguments(): string {
     return this.setup.launchArguments?.[this.exe] ?? "";
   }

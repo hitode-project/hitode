@@ -238,9 +238,8 @@ profile. To migrate the preview library, close both builds and copy
 release app data folder before adding games. Keep the preview copy until
 the library and covers have been verified. Test folder import, PE code
 page detection, library edits, VNDB,
-font selection and reports without Wine or FFmpeg. The Windows shell has no
-game execution, disc installation, save sets or sync. Use the browser preview
-for the simulated overlay and Android for a live game.
+font selection and reports without Wine or FFmpeg. Windows starts x86 and x64 games in their own windows. Use the browser
+preview for the simulated overlay and Android for a translated game.
 
 To keep builds on the checkout drive, set these in PowerShell before installing
 dependencies. The paths apply to child processes of this shell.

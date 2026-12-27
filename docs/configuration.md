@@ -24,6 +24,14 @@ The launcher builds reqwest with SOCKS support so that report submission and wit
 The report Worker reads the verified destination address from the Cloudflare secret `DIGEST_TO`.
 There is no default address. The scheduled trigger runs at 01:00 UTC and skips days without active reports.
 
+## Native Windows launch
+
+The main program runs in its folder by default. Game settings remember a working
+directory and launch arguments for each program. For x86 programs, select a
+local Locale Emulator LEProc executable and optionally a global profile GUID.
+Locale Emulator chooses the working directory and may supply its own arguments.
+The launcher keeps these choices on this computer.
+
 ## Launcher upscaling
 
 The global filter offers Off, Anime4K, CuNNy, ArtCNN and k7_modernAnime; Off is the default.

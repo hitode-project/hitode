@@ -1,7 +1,7 @@
 import { t } from "./i18n.svelte";
 import { uploadMinutes } from "./play-sync.svelte";
 import { androidStorage } from "./android-access.svelte";
-import { inTauri, onHostEvent } from "./bridge";
+import { call, inTauri, onHostEvent } from "./bridge";
 import { captureFailure } from "./failures.svelte";
 import { exitProblem, exitStatus, problemRoute, startProblem, type LaunchProblem, type LaunchRecovery } from "./launch-problem";
 import { failureLabel } from "./report-form.svelte";
@@ -10,6 +10,8 @@ import { playback } from "./playback";
 import {
   pauseGame,
   startGame,
+  startNativeGame,
+  type NativeFinished,
   stopGame,
   type GameFinished,
   type RunSummary,
@@ -137,7 +139,18 @@ class Runs {
   script = $state<ScriptRun | null>(null);
 
   constructor() {
-    onHostEvent<GameFinished>("game_finished", (event) => this.#finished(event));
+    onHostEvent<GameFinished | NativeFinished>("game_finished", (event) => this.#finished(event));
+    if (inTauri && device.platform === "windows") {
+      let changed = false;
+      onHostEvent<string>("game_started", (id) => {
+        changed = true;
+        this.running = id;
+      });
+      onHostEvent("game_finished", () => { changed = true; });
+      void call<string | null>("running_game", {}, null).then((id) => {
+        if (!changed) this.running = id;
+      });
+    }
     onHostEvent<[string, string]>("script_output", ([id, text]) => {
       if (this.script?.gameId === id) this.script.output = text;
     });
@@ -163,7 +176,10 @@ class Runs {
 
   /** Starts `gameId` through the host. */
   start(gameId: string, exe?: string): Promise<void> {
-    const started = startGame(gameId, exe).then(() => {
+    const request = device.nativeLaunch
+      ? startNativeGame(gameId, library.get(gameId)?.exe ?? "", exe)
+      : startGame(gameId, exe);
+    const started = request.then(() => {
       if (this.#starting[gameId] !== started) return;
       this.running = gameId;
       pauser.reset();
@@ -214,7 +230,7 @@ class Runs {
     return library.get(gameId)?.lastSummary ?? null;
   }
 
-  #finished(event: GameFinished): void {
+  #finished(event: GameFinished | NativeFinished): void {
     const id = event.gameId;
     delete this.#starting[id];
     if ("missingFonts" in event) saveMissingFonts(id, event.missingFonts ?? []);
@@ -226,6 +242,10 @@ class Runs {
     if (this.running === id) this.running = null;
     pauser.reset();
     this.summaries[id] = event.summary;
+    if (event.summary === null) {
+      if (showing) nav.home();
+      return;
+    }
     const script = this.script?.gameId === id && !this.script.result ? this.script : null;
     if (script) {
       script.result = "error" in event
@@ -402,7 +422,7 @@ export class LaunchFlow {
       this.#unsupported();
       return;
     }
-    try {
+    if (device.saveSets) try {
       const check = await checkLaunchSaves(id);
       if (!this.#alive || this.view !== "prepare") return;
       if (check.kind === "pendingTxBlocked") {
@@ -412,7 +432,7 @@ export class LaunchFlow {
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
-    if (!this.#skipSync()) {
+    if (device.saveSync && !this.#skipSync()) {
       let info = null;
       try {
         info = await getGameSyncInfo(id);
@@ -483,7 +503,10 @@ export class LaunchFlow {
       () => {
         // The game may already have ended or been cancelled, which leaves
         // this screen or fails it.
-        if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) nav.replace({ name: "game", gameId: id });
+        if (this.#alive && this.view === "prepare" && runs.running === id && !runs.stopping[id]) {
+          if (device.nativeLaunch) nav.home();
+          else nav.replace({ name: "game", gameId: id });
+        }
       },
       (error: unknown) => {
         this.#submitted = false;
@@ -507,7 +530,8 @@ export class LaunchFlow {
             const missing = message === "launch_missing_file";
             this.#blocked(t(missing ? "找不到游戏文件" : "无法访问游戏文件夹"), missing ? "missing" : "access");
           }
-        } else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
+        } else if (device.nativeLaunch) this.#blocked(message, "native");
+        else this.#blocked(launchError(message), missingRuntimeComponent(message) ?? "registry");
       },
     );
   }

@@ -1,5 +1,12 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "正在运行": ["Running", "実行中"],
+  "工作目录": ["Working directory", "作業ディレクトリ"],
+  "转区工具": ["Locale Emulator", "ロケール変換"],
+  "选择 LEProc.exe": ["Select LEProc.exe", "LEProc.exe を選択"],
+  "请选择 LEProc.exe": ["Choose LEProc.exe.", "LEProc.exe を選んでください。"],
+  "转区配置 GUID": ["Locale profile GUID", "プロファイル GUID"],
+  "工作目录和附加参数由 Locale Emulator 配置决定。": ["Locale Emulator controls the working folder and can override the arguments.", "作業フォルダーと追加引数は Locale Emulator の設定に従います。"],
   "想玩": ["Want to play", "プレイ予定"],
   "在玩": ["Playing", "プレイ中"],
   "玩过": ["Finished", "クリア済み"],

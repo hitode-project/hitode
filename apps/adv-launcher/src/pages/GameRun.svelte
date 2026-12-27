@@ -88,7 +88,7 @@
         if (!alive) return;
         const candidates: ExeCandidate[] = found?.exes.filter((e) => acceptsProgram(e.arch, device.windowsNative)) ?? [];
         exes = candidates.map((e) => e.path);
-        scripts = found?.registryFiles ?? [];
+        scripts = device.nativeLaunch ? [] : found?.registryFiles ?? [];
       })
       .catch((e) => {
         if (alive) error = String(e);
@@ -259,6 +259,7 @@
       </div>
     {/if}
 
+    {#if device.embedded}
     <section class="sec" aria-labelledby="gr-other">
       <h2 id="gr-other">{t("其他文件")}</h2>
       <div class="row">
@@ -274,6 +275,7 @@
         <span class="hint">.exe / .bat / .reg</span>
       </div>
     </section>
+    {/if}
   {/if}
 {/snippet}
 

@@ -316,6 +316,12 @@ The Windows native library MUST also allow selecting x64 programs in single impo
 
 A scan MUST visit visible subdirectories up to the selected depth, even if an ancestor has executable candidates.
 
+### HOST-LIB-14 Windows native sessions
+
+**Rule**: Native launches MUST resolve a regular top-level executable in its registered folder. Only one session MAY own game tracking at once. A selected Locale Emulator profile MUST apply only to x86 games through the chosen local LEProc executable.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ### HOST-LIB-3 Launch and play sessions
 
 **Rule**: `start_game` MUST resolve the id's executable, code page and independent `<app_data_dir>/games/<id>` directory. Completion MUST update `lastPlayed` and persist nullable `lastRun` with end time, summary and any error. The library MUST be saved before emitting `game_finished`, whose exit and error payloads MUST include `gameId`.

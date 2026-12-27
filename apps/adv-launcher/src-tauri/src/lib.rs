@@ -19,6 +19,8 @@ mod drive;
 #[cfg_attr(target_os = "ios", path = "game_ios.rs")]
 mod game;
 mod game_storage;
+#[cfg(windows)]
+mod game_windows;
 #[cfg(not(windows))]
 mod gamepad;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -81,6 +83,7 @@ struct HostInfo {
     /// A native game view is attached under the webview.
     game_view: bool,
     windows_native: bool,
+    native_launch: bool,
     save_sets: bool,
     save_sync: bool,
     /// A Samsung device with an S Pen, which may send air actions.
@@ -96,6 +99,7 @@ fn host_info() -> HostInfo {
         platform: std::env::consts::OS,
         version: env!("CARGO_PKG_VERSION"),
         windows_native: cfg!(windows),
+        native_launch: cfg!(windows),
         save_sets: !cfg!(windows),
         save_sync: !cfg!(windows),
         game_view: cfg!(any(
@@ -144,14 +148,16 @@ pub fn run() {
     }
     let builder = tauri::Builder::default();
     #[cfg(windows)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
-        use tauri::Manager;
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }));
+    let builder = builder.manage(game_windows::Sessions::default()).plugin(
+        tauri_plugin_single_instance::init(|app, _, _| {
+            use tauri::Manager;
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }),
+    );
     let builder = builder
         .manage(game_storage::Activity::default())
         .manage(metadata::accounts::Accounts::default())
@@ -437,6 +443,8 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         host_info,
+        game_windows::start_game,
+        game_windows::running_game,
         post_text,
         settings::glossary_file,
         settings::pick_game_file,
