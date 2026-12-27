@@ -691,6 +691,7 @@ mod active_tests {
             yield_after_call: false,
             released_waits: 0,
             quantum_armed: true,
+            starting: Default::default(),
             rr_last: None,
             scheduler_work: sched::SchedulerWork::default(),
         }

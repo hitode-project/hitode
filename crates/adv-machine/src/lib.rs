@@ -253,6 +253,8 @@ pub struct Sys {
     released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
+    /// New threads whose creators still hold their head start (PROC-MACH-14).
+    starting: scheduling::Starting,
     #[cfg(test)]
     scheduler_work: sched::SchedulerWork,
 }
@@ -565,6 +567,14 @@ impl Sys {
         }
         Some(old)
     }
+    /// Keeps a thread that is about to start from its next turn until the
+    /// current context blocks, yields or runs one quantum longer (PROC-MACH-14).
+    pub fn start_after_current(&mut self, id: CtxId) {
+        if id != self.current {
+            self.starting.hold(id, self.current);
+        }
+    }
+
     /// Whether another context fits in the concurrent context limit.
     pub fn has_context_slot(&self) -> bool {
         self.wakes.entries().len() < MAX_CONTEXTS as usize && self.objects.can_insert()
@@ -827,6 +837,7 @@ impl Sys {
     }
 
     fn retire_context(&mut self, id: CtxId) {
+        self.starting.retire(id);
         self.objects.context_finished(id);
         if self.wakes.retire(id) {
             self.finished_contexts.push(id);
@@ -2724,6 +2735,7 @@ impl<B: Backend> Machine<B> {
             yield_after_call: false,
             released_waits: 0,
             quantum_armed: true,
+            starting: Default::default(),
             rr_last: None,
             #[cfg(test)]
             scheduler_work: sched::SchedulerWork::default(),
@@ -3039,6 +3051,9 @@ impl<B: Backend> Machine<B> {
             p => p,
         };
         let id = self.sys.current;
+        if matches!(p, Parked::Block { .. } | Parked::ServiceYield { .. }) {
+            self.sys.starting.release(id);
+        }
         let ctx = &mut self.sys.contexts[id as usize];
         match p {
             Parked::Raise(_) => unreachable!("made a failure above"),
@@ -3375,13 +3390,16 @@ impl<B: Backend> Machine<B> {
             }
             let contexts = &self.sys.contexts;
             let computation = &self.computation;
+            let starting = &self.sys.starting;
             let ready = |id: CtxId| {
                 #[cfg(test)]
                 self.sys
                     .scheduler_work
                     .selections
                     .set(self.sys.scheduler_work.selections.get() + 1);
-                contexts[id as usize].is_ready() && !computation.holds(id)
+                contexts[id as usize].is_ready()
+                    && !computation.holds(id)
+                    && !starting.holds(id, |creator| contexts[creator as usize].is_ready())
             };
             // Installing the first competitive budget continues the current turn.
             // Leave the normal cursor and the waiter's wake preference intact.
@@ -3671,6 +3689,7 @@ impl<B: Backend> Machine<B> {
             self.sys.yield_after_call = false;
             let run_elapsed = run_started.elapsed();
             let retired = self.cpu.retired_instructions() - retired_before;
+            self.sys.starting.ran(id, run_started, run_elapsed, retired);
             if let Some(c) = self.sys.contexts.get_mut(id as usize) {
                 c.spin.ran(run_elapsed);
                 if c.services.new_work.replace(false) {
@@ -3709,6 +3728,7 @@ impl<B: Backend> Machine<B> {
             self.note_frame();
             match exit {
                 Exit::Computation => {
+                    self.sys.starting.release(id);
                     let ctx = &mut self.sys.contexts[id as usize];
                     ctx.progress.new_work();
                     self.sys.set_yielded(id, false);
@@ -3725,6 +3745,7 @@ impl<B: Backend> Machine<B> {
                     self.save_loaded();
                 }
                 Exit::Reschedule => {
+                    self.sys.starting.release(id);
                     let ctx = &mut self.sys.contexts[id as usize];
                     ctx.progress.new_work();
                     self.sys.set_yielded(id, false);

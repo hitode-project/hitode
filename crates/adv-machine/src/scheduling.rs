@@ -1,5 +1,6 @@
 //! Host-side scheduling allowances, independent of guest time and instruction fuel.
-use std::time::Duration;
+use crate::CtxId;
+use std::time::{Duration, Instant};
 
 /// The default *guest context* quantum inside a real-time host slice.
 /// This is not a Sleep duration and does not advance the guest clock.
@@ -33,6 +34,78 @@ impl Allowance {
         .into_iter()
         .filter_map(|(duration, limit)| duration.map(|duration| Self { duration, limit }))
         .min_by_key(|a| a.duration)
+    }
+}
+
+/// Guest instructions a creator also completes in its head start, about what a
+/// 3 GHz processor retires in the 17 µs before Windows starts a thread at the
+/// earliest. Translating the creator's code can take the whole quantum.
+const HEAD_START_WORK: u64 = 50_000;
+/// The head start ends after quanta that add up to this, whatever the creator
+/// completed.
+const HEAD_START_LIMIT: Duration = Duration::from_millis(10);
+
+/// Threads about to start, each behind its creator (PROC-MACH-14).
+/// Empty except just after a thread is created or resumed.
+#[derive(Default)]
+pub(crate) struct Starting(Vec<Start>);
+
+struct Start {
+    id: CtxId,
+    creator: CtxId,
+    /// When the thread was released, until its creator's run ends.
+    created: Option<Instant>,
+    ran: Duration,
+    retired: u64,
+}
+
+impl Starting {
+    pub fn hold(&mut self, id: CtxId, creator: CtxId) {
+        self.0.push(Start {
+            id,
+            creator,
+            created: Some(Instant::now()),
+            ran: Duration::ZERO,
+            retired: 0,
+        });
+    }
+
+    /// Whether `id` waits behind a creator that can still run.
+    pub fn holds(&self, id: CtxId, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.0.iter().any(|s| s.id == id && ready(s.creator))
+    }
+
+    /// Spends the head start with the creator's own execution only, so a
+    /// quantum or deadline that ends its turn early does not end the head start.
+    pub fn ran(&mut self, creator: CtxId, started: Instant, elapsed: Duration, retired: u64) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.0.retain_mut(|s| {
+            if s.creator != creator {
+                return true;
+            }
+            // The run that released the thread counts from there. How much of
+            // its work came after is unknown.
+            let time = if let Some(at) = s.created.take() {
+                elapsed.saturating_sub(at.saturating_duration_since(started))
+            } else {
+                s.retired += retired;
+                elapsed
+            };
+            // One long translation spends one quantum of the limit.
+            s.ran += time.min(DEFAULT_QUANTUM);
+            s.ran < DEFAULT_QUANTUM || s.retired < HEAD_START_WORK && s.ran < HEAD_START_LIMIT
+        });
+    }
+
+    /// The creator blocked, yielded or waits for its peers.
+    pub fn release(&mut self, creator: CtxId) {
+        self.0.retain(|s| s.creator != creator);
+    }
+
+    pub fn retire(&mut self, id: CtxId) {
+        self.0.retain(|s| s.id != id && s.creator != id);
     }
 }
 
@@ -152,6 +225,54 @@ mod tests {
     use super::*;
     fn us(n: u64) -> Option<Duration> {
         Some(Duration::from_micros(n))
+    }
+    // spec: PROC-MACH-14
+    #[test]
+    fn a_head_start_counts_only_the_creators_time_after_creation() {
+        let mut starting = Starting::default();
+        let begun = Instant::now();
+        starting.hold(2, 1);
+        assert!(starting.holds(2, |_| true));
+        assert!(
+            !starting.holds(2, |_| false),
+            "a blocked creator holds nobody"
+        );
+        assert!(!starting.holds(3, |_| true));
+        // The run began a whole quantum before it created the thread.
+        let created = starting.0[0].created.unwrap();
+        let early = begun.checked_sub(DEFAULT_QUANTUM).unwrap();
+        let before = created.duration_since(early);
+        let work = HEAD_START_WORK;
+        starting.ran(1, early, before + DEFAULT_QUANTUM / 4, work);
+        assert!(starting.holds(2, |_| true));
+        // Another context's run spends nothing.
+        starting.ran(3, begun, DEFAULT_QUANTUM * 4, work);
+        assert!(starting.holds(2, |_| true));
+        starting.ran(1, begun, DEFAULT_QUANTUM / 2, work);
+        assert!(starting.holds(2, |_| true));
+        starting.ran(1, begun, DEFAULT_QUANTUM / 4, 0);
+        assert!(!starting.holds(2, |_| true));
+        // A quantum spent on translation leaves the creator its work, within
+        // the limit.
+        starting.hold(2, 1);
+        starting.ran(1, begun, Duration::ZERO, 0);
+        starting.ran(1, begun, HEAD_START_LIMIT * 2, work / 2);
+        assert!(starting.holds(2, |_| true));
+        starting.ran(1, begun, Duration::ZERO, work / 2);
+        assert!(!starting.holds(2, |_| true));
+        starting.hold(2, 1);
+        starting.ran(1, begun, Duration::ZERO, 0);
+        for _ in 0..10 {
+            assert!(starting.holds(2, |_| true));
+            starting.ran(1, begun, DEFAULT_QUANTUM, 0);
+        }
+        assert!(!starting.holds(2, |_| true));
+        starting.hold(4, 1);
+        starting.release(1);
+        assert!(!starting.holds(4, |_| true));
+        starting.hold(5, 1);
+        starting.retire(5);
+        assert!(starting.0.is_empty());
     }
     #[test]
     fn no_quantum_poll_when_only_timed_sleepers_remain() {

@@ -89,6 +89,21 @@ a null wait address wakes the first competitor, the notifier may finish
 one more host call before returning to normal selection. An earlier
 deadline, block or explicit handoff still ends the turn (`NT-PROC-2`).
 
+### PROC-MACH-14 First turn of a new thread
+
+**Rule**: A thread that guest code creates or resumes MUST become ready before the call returns, without waiting for the host slice to end. It MUST NOT run before its creator blocks, yields or has run one more scheduling quantum. Other wakes MUST keep their handoff (PROC-MACH-5).
+**Verification**: Test
+
+On Windows a new thread starts on another processor, about 50 µs after `CreateThread` returned to its creator.
+Games depend on both sides of that delay.
+After the call they store the handle and the thread's arguments.
+A few milliseconds later they reuse or free what the thread reads at its start.
+Kernelbase creates every thread suspended, so its first turn follows `NtResumeThread`.
+
+The creator's quantum counts only its own execution, so a deadline that ends its turn early does not shorten it.
+Translating the creator's code can take the whole quantum.
+The creator therefore also completes the instructions Windows would leave it, within ten quanta.
+
 ### PROC-MACH-6 Audio callbacks
 
 **Rule**: The host audio callback MUST NOT run guest code, take blocking locks, allocate or perform I/O. UI and execution MUST exchange data only through bounded channels and the frame mailbox.
