@@ -84,14 +84,21 @@ internal object AnkiDroid {
         return id
     }
 
+    /** The picture's field, empty if AnkiDroid can't take it. The card goes without then. */
     private fun addPicture(context: Context, file: File): String {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         context.grantUriPermission(PACKAGE, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        val added = context.contentResolver.insert(Uri.withAppendedPath(root, "media"), ContentValues().apply {
-            put("file_uri", "$uri")
-            put("preferred_name", file.nameWithoutExtension)
-        })
-        context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        val added = try {
+            context.contentResolver.insert(Uri.withAppendedPath(root, "media"), ContentValues().apply {
+                put("file_uri", "$uri")
+                put("preferred_name", file.nameWithoutExtension)
+            })
+        } catch (error: RuntimeException) {
+            Log.w("hitode", "AnkiDroid picture: ${error.javaClass.name}")
+            null
+        } finally {
+            context.revokeUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
         return added?.lastPathSegment?.let { "<img src=\"$it\">" } ?: ""
     }
 
