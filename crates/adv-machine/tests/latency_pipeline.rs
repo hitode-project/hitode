@@ -766,6 +766,56 @@ fn a_creator_finishes_its_stores_before_the_new_thread_runs() {
 
 // spec: PROC-MACH-14
 #[test]
+fn a_new_thread_starts_before_threads_that_were_already_ready() {
+    let mut r = Registry::default();
+    r.add("test", "create", Conv::Stdcall { argc: 0 }, |e| {
+        let id = e.sys.spawn(e.cpu, "worker", PROC, &[], 65536).unwrap();
+        e.sys.start_after_current(id);
+        // The creator loses the execution lease, but not its turn.
+        Outcome::host_request(|_| Outcome::Return(0))
+    });
+    r.add("test", "exit", Conv::Stdcall { argc: 0 }, |e| {
+        Outcome::ExitProcess(e.cpu.read_u32(DATA).unwrap())
+    });
+    r.add("test", "peer", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitProcess(7)
+    });
+    let mut m = fixture(r, Clock::real());
+    let create = m.resolve_import("test", "create").unwrap();
+    let exit = m.resolve_import("test", "exit").unwrap();
+    let peer = m.resolve_import("test", "peer").unwrap();
+    emit(&mut m, CODE, |a| {
+        a.call(create);
+        a.bytes.extend_from_slice(&[0xb8, 42, 0, 0, 0]);
+        a.mov_mem_eax(DATA);
+        let spin = a.here();
+        a.jmp(spin);
+    });
+    emit(&mut m, PROC, |a| {
+        a.call(exit).ret();
+    });
+    emit(&mut m, PROC + 64, |a| {
+        a.call(peer).ret();
+    });
+    m.spawn("creator", CODE, &[], 65536).unwrap();
+    for _ in 0..3 {
+        m.spawn("peer", PROC + 64, &[], 65536).unwrap();
+    }
+    prepare(&mut m);
+    let result = loop {
+        match step(&mut m) {
+            SliceResult::Complete(RunResult::HostRequest) => {}
+            result => break result,
+        }
+    };
+    assert!(
+        matches!(result, SliceResult::Complete(RunResult::Exited(42))),
+        "{result:?}"
+    );
+}
+
+// spec: PROC-MACH-14
+#[test]
 fn a_new_thread_runs_when_its_creator_blocks() {
     let mut m = creator(|a, sleep| {
         a.call(sleep);

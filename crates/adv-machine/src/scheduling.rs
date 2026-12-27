@@ -37,18 +37,28 @@ impl Allowance {
     }
 }
 
+/// How long a creator runs on before the thread it starts, about the median
+/// start delay on Windows.
+const HEAD_START: Duration = Duration::from_micros(100);
 /// Guest instructions a creator also completes in its head start, about what a
 /// 3 GHz processor retires in the 17 µs before Windows starts a thread at the
-/// earliest. Translating the creator's code can take the whole quantum.
+/// earliest. Translating the creator's code can take the whole time.
 const HEAD_START_WORK: u64 = 50_000;
-/// The head start ends after quanta that add up to this, whatever the creator
+/// The head start ends after runs that add up to this, whatever the creator
 /// completed.
-const HEAD_START_LIMIT: Duration = Duration::from_millis(10);
+const HEAD_START_LIMIT: Duration = Duration::from_millis(1);
+/// What creators and their new threads run ahead of the normal order before it
+/// has a turn, so that creating threads cannot starve the others.
+const AHEAD_LIMIT: Duration = Duration::from_millis(2);
 
-/// Threads about to start, each behind its creator (PROC-MACH-14).
+/// Threads that have not started, each behind its creator (PROC-MACH-14).
 /// Empty except just after a thread is created or resumed.
 #[derive(Default)]
-pub(crate) struct Starting(Vec<Start>);
+pub(crate) struct Starting {
+    threads: Vec<Start>,
+    /// What these ran since the last turn of the normal order.
+    ahead: Duration,
+}
 
 struct Start {
     id: CtxId,
@@ -57,34 +67,71 @@ struct Start {
     created: Option<Instant>,
     ran: Duration,
     retired: u64,
+    /// The head start is over and the thread takes its first turn.
+    due: bool,
 }
 
 impl Starting {
     pub fn hold(&mut self, id: CtxId, creator: CtxId) {
-        self.0.push(Start {
+        self.threads.push(Start {
             id,
             creator,
             created: Some(Instant::now()),
             ran: Duration::ZERO,
             retired: 0,
+            due: false,
         });
     }
 
     /// Whether `id` waits behind a creator that can still run.
     pub fn holds(&self, id: CtxId, ready: impl Fn(CtxId) -> bool) -> bool {
-        self.0.iter().any(|s| s.id == id && ready(s.creator))
+        self.threads
+            .iter()
+            .any(|s| s.id == id && !s.due && ready(s.creator))
+    }
+
+    /// The context that runs ahead of the normal order: a thread that is due,
+    /// or a creator in its head start.
+    pub fn next(&self, ready: impl Fn(CtxId) -> bool) -> Option<CtxId> {
+        if self.ahead >= AHEAD_LIMIT {
+            return None;
+        }
+        let due = self.threads.iter().filter(|s| s.due).map(|s| s.id);
+        let creators = self.threads.iter().filter(|s| !s.due).map(|s| s.creator);
+        due.chain(creators).find(|&id| ready(id))
+    }
+
+    /// The normal order had a turn.
+    pub fn took_turn(&mut self) {
+        self.ahead = Duration::ZERO;
+    }
+
+    /// The rest of `creator`'s head start, or another part of it for its work.
+    pub fn remaining(&self, creator: CtxId) -> Option<Duration> {
+        self.threads
+            .iter()
+            .filter(|s| !s.due && s.creator == creator)
+            .map(|s| HEAD_START.saturating_sub(s.ran))
+            .map(|left| if left.is_zero() { HEAD_START } else { left })
+            .min()
     }
 
     /// Spends the head start with the creator's own execution only, so a
     /// quantum or deadline that ends its turn early does not end the head start.
-    pub fn ran(&mut self, creator: CtxId, started: Instant, elapsed: Duration, retired: u64) {
-        if self.0.is_empty() {
+    pub fn ran(&mut self, id: CtxId, started: Instant, elapsed: Duration, retired: u64) {
+        if self.threads.is_empty() {
             return;
         }
-        self.0.retain_mut(|s| {
-            if s.creator != creator {
+        let mut ahead = false;
+        self.threads.retain_mut(|s| {
+            if s.id == id {
+                ahead = true;
+                return false;
+            }
+            if s.due || s.creator != id {
                 return true;
             }
+            ahead = true;
             // The run that released the thread counts from there. How much of
             // its work came after is unknown.
             let time = if let Some(at) = s.created.take() {
@@ -93,19 +140,27 @@ impl Starting {
                 s.retired += retired;
                 elapsed
             };
-            // One long translation spends one quantum of the limit.
-            s.ran += time.min(DEFAULT_QUANTUM);
-            s.ran < DEFAULT_QUANTUM || s.retired < HEAD_START_WORK && s.ran < HEAD_START_LIMIT
+            // One long translation spends only one part of the limit.
+            s.ran += time.min(HEAD_START);
+            s.due =
+                s.ran >= HEAD_START_LIMIT || s.ran >= HEAD_START && s.retired >= HEAD_START_WORK;
+            true
         });
+        if ahead {
+            self.ahead += elapsed;
+        }
     }
 
     /// The creator blocked, yielded or waits for its peers.
     pub fn release(&mut self, creator: CtxId) {
-        self.0.retain(|s| s.creator != creator);
+        for s in self.threads.iter_mut().filter(|s| s.creator == creator) {
+            s.due = true;
+        }
     }
 
     pub fn retire(&mut self, id: CtxId) {
-        self.0.retain(|s| s.id != id && s.creator != id);
+        self.threads.retain(|s| s.id != id);
+        self.release(id);
     }
 }
 
@@ -238,41 +293,57 @@ mod tests {
             "a blocked creator holds nobody"
         );
         assert!(!starting.holds(3, |_| true));
-        // The run began a whole quantum before it created the thread.
-        let created = starting.0[0].created.unwrap();
-        let early = begun.checked_sub(DEFAULT_QUANTUM).unwrap();
+        // The run began long before it created the thread.
+        let created = starting.threads[0].created.unwrap();
+        let early = begun.checked_sub(HEAD_START * 4).unwrap();
         let before = created.duration_since(early);
         let work = HEAD_START_WORK;
-        starting.ran(1, early, before + DEFAULT_QUANTUM / 4, work);
+        starting.ran(1, early, before + HEAD_START / 4, work);
         assert!(starting.holds(2, |_| true));
+        assert_eq!(starting.remaining(1), Some(HEAD_START * 3 / 4));
+        assert_eq!(starting.remaining(3), None);
         // Another context's run spends nothing.
-        starting.ran(3, begun, DEFAULT_QUANTUM * 4, work);
+        starting.ran(3, begun, HEAD_START * 4, work);
         assert!(starting.holds(2, |_| true));
-        starting.ran(1, begun, DEFAULT_QUANTUM / 2, work);
+        starting.ran(1, begun, HEAD_START / 2, work);
         assert!(starting.holds(2, |_| true));
-        starting.ran(1, begun, DEFAULT_QUANTUM / 4, 0);
+        starting.ran(1, begun, HEAD_START / 4, 0);
         assert!(!starting.holds(2, |_| true));
-        // A quantum spent on translation leaves the creator its work, within
-        // the limit.
+        // Time spent on translation leaves the creator its work, within the
+        // limit.
+        starting.retire(2);
         starting.hold(2, 1);
         starting.ran(1, begun, Duration::ZERO, 0);
         starting.ran(1, begun, HEAD_START_LIMIT * 2, work / 2);
         assert!(starting.holds(2, |_| true));
+        assert_eq!(starting.remaining(1), Some(HEAD_START));
         starting.ran(1, begun, Duration::ZERO, work / 2);
         assert!(!starting.holds(2, |_| true));
+        starting.retire(2);
         starting.hold(2, 1);
         starting.ran(1, begun, Duration::ZERO, 0);
         for _ in 0..10 {
             assert!(starting.holds(2, |_| true));
-            starting.ran(1, begun, DEFAULT_QUANTUM, 0);
+            starting.ran(1, begun, HEAD_START, 0);
         }
         assert!(!starting.holds(2, |_| true));
+        // Then the thread takes its turn, unless these had enough of them.
+        assert_eq!(starting.next(|_| true), None);
+        starting.took_turn();
+        assert_eq!(starting.next(|_| true), Some(2));
+        starting.ran(2, begun, DEFAULT_QUANTUM, 0);
+        assert!(starting.threads.is_empty());
+        starting.hold(2, 1);
+        assert_eq!(starting.next(|_| true), Some(1));
+        assert_eq!(starting.next(|_| false), None);
+        starting.retire(2);
         starting.hold(4, 1);
         starting.release(1);
         assert!(!starting.holds(4, |_| true));
+        starting.retire(4);
         starting.hold(5, 1);
         starting.retire(5);
-        assert!(starting.0.is_empty());
+        assert!(starting.threads.is_empty());
     }
     #[test]
     fn no_quantum_poll_when_only_timed_sleepers_remain() {

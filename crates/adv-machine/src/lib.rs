@@ -567,8 +567,9 @@ impl Sys {
         }
         Some(old)
     }
-    /// Keeps a thread that is about to start from its next turn until the
-    /// current context blocks, yields or runs one quantum longer (PROC-MACH-14).
+    /// Starts a thread when the current context blocks, yields or has run on
+    /// for its head start, before contexts that were already ready
+    /// (PROC-MACH-14).
     pub fn start_after_current(&mut self, id: CtxId) {
         if id != self.current {
             self.starting.hold(id, self.current);
@@ -3404,16 +3405,21 @@ impl<B: Backend> Machine<B> {
             // Installing the first competitive budget continues the current turn.
             // Leave the normal cursor and the waiter's wake preference intact.
             let rearmed = rearm.take().filter(|&(id, _)| ready(id));
-            let selection = if let Some((id, _)) = rearmed {
+            // So does a creator in its head start, then the thread it started.
+            let continued = rearmed.map(|(id, _)| id).or_else(|| starting.next(ready));
+            let selection = if let Some(id) = continued {
                 Some(wake_queue::Selection {
                     id,
                     wake: None,
                     promoted: false,
                 })
             } else {
-                self.sys
-                    .wakes
-                    .pick(&mut last, MAX_CONTEXTS as usize, ready, latency_mode)
+                let selection =
+                    self.sys
+                        .wakes
+                        .pick(&mut last, MAX_CONTEXTS as usize, ready, latency_mode);
+                self.sys.starting.took_turn();
+                selection
             };
             let Some(selection) = selection else {
                 if slice.is_some() && self.cpu.host_interrupt_pending() {
@@ -3579,6 +3585,11 @@ impl<B: Backend> Machine<B> {
                         && self.sys.active_contexts().any(|c| c.id != id)
                 })
                 .and_then(|quantum| {
+                    let quantum = self
+                        .sys
+                        .starting
+                        .remaining(id)
+                        .map_or(quantum, |left| quantum.min(left));
                     let wake = self.sys.next_deadline().map(|deadline| {
                         Duration::from_micros(deadline.saturating_sub(self.sys.clock.now_us()))
                     });

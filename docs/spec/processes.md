@@ -91,7 +91,7 @@ deadline, block or explicit handoff still ends the turn (`NT-PROC-2`).
 
 ### PROC-MACH-14 First turn of a new thread
 
-**Rule**: A thread that guest code creates or resumes MUST become ready before the call returns, without waiting for the host slice to end. It MUST NOT run before its creator blocks, yields or has run one more scheduling quantum. Other wakes MUST keep their handoff (PROC-MACH-5).
+**Rule**: A thread that guest code creates or resumes MUST become ready before the call returns, without waiting for the host slice to end. It MUST NOT run before its creator blocks, yields or has run on for 100 µs. It MUST then start before threads that were already ready, while those keep their turns.
 **Verification**: Test
 
 On Windows a new thread starts on another processor, about 50 µs after `CreateThread` returned to its creator.
@@ -100,9 +100,10 @@ After the call they store the handle and the thread's arguments.
 A few milliseconds later they reuse or free what the thread reads at its start.
 Kernelbase creates every thread suspended, so its first turn follows `NtResumeThread`.
 
-The creator's quantum counts only its own execution, so a deadline that ends its turn early does not shorten it.
-Translating the creator's code can take the whole quantum.
-The creator therefore also completes the instructions Windows would leave it, within ten quanta.
+The head start counts only the creator's own execution, so a deadline that ends its turn early does not shorten it.
+Translating the creator's code can take all of it.
+The creator therefore also completes the instructions Windows would leave it, within ten such parts.
+Other wakes keep their handoff (PROC-MACH-5).
 
 ### PROC-MACH-6 Audio callbacks
 
