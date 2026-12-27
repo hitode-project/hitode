@@ -49,10 +49,10 @@ these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them.
 
 In **Windows companion**, closing the window keeps the tray icon by default.
-Click the icon to recreate the library window. Use the tray menu to sync,
-pause external detection, review pending transfers or exit Hitode. Signing in
-starts Hitode in the background only if you enable that option. Turn off
-the tray option to exit when the window closes.
+Click the icon to recreate the library window. Hover to see activity and pending
+transfers. Right-click for **Saves & sync**, immediate sync, external detection
+or exit. Signing in starts Hitode in the background only if you enable that
+option. Turn off the tray option to exit when the window closes.
 
 In **Windows companion** or the tracked locations on a game's Saves page,
 use **Run check** to test ETW. The check briefly writes a disposable file and

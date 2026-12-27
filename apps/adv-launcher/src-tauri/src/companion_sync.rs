@@ -42,7 +42,7 @@ pub(crate) fn cloud_event(app: &AppHandle, event: &sync_cloud::CloudSyncEvent) {
             [
                 "云端存档需要重新验证，请检查同步设置。",
                 "クラウドの認証情報を確認してください。",
-                "Check your cloud credentials in Save sync.",
+                "Check your cloud credentials in Saves & sync.",
             ],
         ),
         _ => {}

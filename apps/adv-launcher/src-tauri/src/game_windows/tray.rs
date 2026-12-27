@@ -23,11 +23,9 @@ const SYNC: &str = "windows-sync";
 const STATUS: &str = "windows-status";
 const OBSERVE: &str = "windows-observe";
 const QUIT: &str = "windows-quit";
-const SYNC_SETTINGS: [&str; 3] = [
-    "同步与游戏共享",
-    "同期とゲーム共有",
-    "Sync and game sharing",
-];
+const TRAY_ID: &str = "companion";
+// Win32 uses a single ampersand as a menu mnemonic.
+const SYNC_SETTINGS: [&str; 3] = ["存档与同步", "セーブと同期", "Saves && sync"];
 const LABELS: [[&str; 3]; 5] = [
     ["打开游戏库", "ライブラリを開く", "Open library"],
     ["立即同步", "今すぐ同期", "Sync now"],
@@ -141,6 +139,7 @@ impl Companion {
         }
         drop(state);
         let _ = self.open.set_text(LABELS[0][index]);
+        let _ = self.status.set_text(SYNC_SETTINGS[index]);
         let _ = self.sync.set_text(LABELS[1][index]);
         let _ = self.quit.set_text(LABELS[4][index]);
         self.update_track(self.prefs().observe);
@@ -212,6 +211,7 @@ fn configure(app: &AppHandle, preferences: Option<Preferences>) -> Result<Prefer
     *current = updated;
     drop(current);
     state.update_track(next.observe);
+    refresh(app);
     let _ = app.emit("windows_companion_changed", next);
     Ok(next)
 }
@@ -292,6 +292,28 @@ pub(crate) fn set_language<R: Runtime>(app: &AppHandle<R>, index: usize) {
     }
 }
 
+// Keep the navigation label stable. The tooltip can show activity and
+// pending transfers together without disclosing game titles or paths.
+fn tooltip(language: usize, playing: bool, observe: bool, pending: usize) -> String {
+    let mut text = String::from("Hitode");
+    if playing {
+        text.push_str([" · 游戏运行中", " · プレイ中", " · Playing"][language]);
+    } else if !observe {
+        text.push_str(
+            [
+                " · 已暂停识别外部启动",
+                " · 外部起動の検出を一時停止中",
+                " · External detection paused",
+            ][language],
+        );
+    }
+    if pending > 0 {
+        let label = ["待同步", "同期待ち", "Pending sync"][language];
+        text.push_str(&format!(" · {label} ({pending})"));
+    }
+    text
+}
+
 pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -303,16 +325,11 @@ pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
         };
         let pending = crate::sync_lan::list_pending_lan(&dir).len()
             + crate::sync_cloud::list_pending_cloud(&dir).len();
-        let language = state.language();
-        let label = if app.state::<super::Sessions>().active().is_some() {
-            ["游戏运行中", "プレイ中", "Playing"][language].to_owned()
-        } else if pending > 0 {
-            let text = ["待同步", "同期待ち", "Pending sync"][language];
-            format!("{text} ({pending})")
-        } else {
-            SYNC_SETTINGS[language].to_owned()
-        };
-        let _ = state.status.set_text(label);
+        if let Some(icon) = app.tray_by_id(TRAY_ID) {
+            let playing = app.state::<super::Sessions>().active().is_some();
+            let text = tooltip(state.language(), playing, state.prefs().observe, pending);
+            let _ = icon.set_tooltip(Some(text));
+        }
     });
 }
 
@@ -408,7 +425,7 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
             &state.quit,
         ],
     )?;
-    let mut icon = TrayIconBuilder::with_id("companion")
+    let mut icon = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Hitode")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -454,6 +471,21 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn tray_activity_keeps_pending_transfers_visible_during_play() {
+        assert_eq!(tooltip(0, false, true, 0), "Hitode");
+        assert_eq!(
+            tooltip(0, true, true, 2),
+            "Hitode · 游戏运行中 · 待同步 (2)"
+        );
+        assert_eq!(tooltip(1, false, true, 1), "Hitode · 同期待ち (1)");
+        assert_eq!(
+            tooltip(2, false, false, 0),
+            "Hitode · External detection paused"
+        );
+    }
 
     // spec: HOST-LIB-15
     #[test]

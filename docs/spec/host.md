@@ -361,6 +361,8 @@ An auxiliary program MUST retain the registered main program's save identity. A 
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path.
+
 ### HOST-LIB-3 Launch and play sessions
 
 **Rule**: `start_game` MUST resolve the id's executable, code page and independent `<app_data_dir>/games/<id>` directory. Completion MUST update `lastPlayed` and persist nullable `lastRun` with end time, summary and any error. The library MUST be saved before emitting `game_finished`, whose exit and error payloads MUST include `gameId`.
