@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { device } from "../lib/device.svelte";
-  import { deleteDictionary, dictionaries, dictionaryError, importDictionary, loadDictionaries } from "../lib/dictionaries.svelte";
+  import { ankiError, ankiSupported, connectAnki, deleteDictionary, dictionaries, dictionaryError, importDictionary, loadDictionaries } from "../lib/dictionaries.svelte";
   import type { Dictionary } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
   import { prefs } from "../lib/prefs.svelte";
@@ -10,7 +10,7 @@
   import ActionConfirmation, { type Confirmation } from "./ActionConfirmation.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
 
-  let busy = $state<"import" | "delete">();
+  let busy = $state<"import" | "delete" | "anki">();
   let error = $state("");
   let confirming = $state.raw<Confirmation>();
 
@@ -24,6 +24,23 @@
     } finally {
       busy = undefined;
     }
+  }
+
+  async function setCards(ankiCards: boolean) {
+    if (busy) return;
+    error = "";
+    if (ankiCards) {
+      busy = "anki";
+      try {
+        await connectAnki();
+      } catch (reason) {
+        error = ankiError(reason);
+        return;
+      } finally {
+        busy = undefined;
+      }
+    }
+    setPref("ankiCards", ankiCards);
   }
 
   function confirmDelete({ id, title }: Dictionary) {
@@ -45,6 +62,21 @@
         onchange={lookup => setPref("subtitleStyle", { ...prefs.subtitleStyle, lookup })} />
     </div>
     <p class="hint">{t("开启后始终显示原文，锁定的字幕框也会接收点击。")}</p>
+    {#if ankiSupported()}
+      <div class="row">
+        {t("制作 Anki 卡片")}
+        <SettingsSwitch touch={device.touch || device.phone} label={t("制作 Anki 卡片")} checked={prefs.ankiCards || busy === "anki"}
+          onchange={setCards} />
+      </div>
+      <p class="hint">{t("查词时可把单词、台词、译文和游戏截图加到 Anki。")}</p>
+      {#if prefs.ankiCards}
+        <label class="row">
+          {t("牌组")}
+          <span class="field input-wrap"><input value={prefs.ankiDeck} autocapitalize="none" autocomplete="off" spellcheck="false"
+            onchange={event => setPref("ankiDeck", event.currentTarget.value = event.currentTarget.value.trim() || "Hitode")} /></span>
+        </label>
+      {/if}
+    {/if}
   {/if}
   {#each dictionaries.items as item (item.id)}
     <div class="row item">
@@ -71,6 +103,7 @@
 <style>
   .dictionaries { font-size: 13px; }
   .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 44px; }
+  .field { flex: 0 1 240px; min-width: 0; }
   .item { padding: 8px 0; border-top: 1px solid var(--line); }
   .item > div { min-width: 0; overflow-wrap: anywhere; }
   strong { font-weight: 550; }

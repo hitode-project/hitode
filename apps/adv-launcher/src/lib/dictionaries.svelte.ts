@@ -1,4 +1,6 @@
+import type { Card } from "./anki";
 import { call, invokeHost } from "./bridge";
+import { device } from "./device.svelte";
 import type { Dictionary, Lookup } from "./dictionary";
 import { t } from "./i18n.svelte";
 
@@ -20,7 +22,31 @@ export async function deleteDictionary(id: string): Promise<void> {
 }
 
 export function lookUp(text: string): Promise<Lookup> {
-  return call<Lookup>("dictionary_lookup", { text }, { length: 0, words: [] });
+  return call<Lookup>("dictionary_lookup", { text }, { words: [] });
+}
+
+/** Whether this platform's Anki can take cards while a game runs. */
+export function ankiSupported(): boolean {
+  return device.platform === "macos" || device.platform === "android";
+}
+
+/** Check that Anki can take cards. Android asks for AnkiDroid's permission. */
+export function connectAnki(): Promise<void> {
+  return invokeHost("anki_connect");
+}
+
+/** Returns false if Anki already has the word. */
+export function addCard(card: Card, deck: string): Promise<boolean> {
+  return invokeHost<boolean>("anki_add", { card, deck });
+}
+
+export function ankiError(error: unknown): string {
+  switch (error) {
+    case "unreachable": return t("连不上 Anki。请打开 Anki，并安装 AnkiConnect 插件（代码 {0}）。", "2055492159");
+    case "missing": return t("没有找到 AnkiDroid。请先安装它，并在它的高级设置中启用 API。");
+    case "permission": return t("请允许 Hitode 访问 AnkiDroid。");
+    default: return t("无法添加到 Anki，请打开它检查后重试。");
+  }
 }
 
 export function dictionaryError(error: unknown): string {

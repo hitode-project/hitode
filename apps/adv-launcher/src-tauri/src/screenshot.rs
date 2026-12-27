@@ -218,7 +218,7 @@ fn list_for_game(folder: &Path) -> io::Result<Vec<GameScreenshot>> {
     Ok(out)
 }
 
-fn png_thumbnail_jpeg(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>, String> {
+pub(crate) fn png_thumbnail_jpeg(bytes: &[u8], max_edge: u32) -> Result<Vec<u8>, String> {
     let mut decoder = png::Decoder::new_with_limits(
         Cursor::new(bytes),
         png::Limits {

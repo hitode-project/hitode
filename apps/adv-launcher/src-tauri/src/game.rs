@@ -638,6 +638,14 @@ pub async fn game_screenshot(
     title: String,
 ) -> Result<(), String> {
     let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
+    capture(&window, path).await
+}
+
+/// Writes the game's frame to `path` as a PNG.
+pub(crate) async fn capture(
+    window: &WebviewWindow,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window
         .run_on_main_thread(move || {

@@ -9,15 +9,15 @@ export interface Word {
   text: string;
   reading: string;
   spellings: string[];
-  surface: string;
+  /** How much of the text the word covers. */
+  length: number;
   pitches: number[];
   frequencies: { dictionary: string; text: string }[];
   definitions: { dictionary: string; tags: string; content: DefinitionNode[][] }[];
 }
 
 export interface Lookup {
-  /** How much of the text the longest match covers. */
-  length: number;
+  /** Longest first. */
   words: Word[];
 }
 

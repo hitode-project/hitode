@@ -7,12 +7,15 @@
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- Rumble on game controllers (InputDevice vibrators). -->
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- AnkiDroid's own permission, asked for when the player turns on Anki cards. -->
+    <uses-permission android:name="com.ichi2.anki.permission.READ_WRITE_DATABASE" />
 
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
-    <!-- The system Files app, for revealing a game folder. -->
+    <!-- The system Files app, for revealing a game folder, and AnkiDroid. -->
     <queries>
+        <package android:name="com.ichi2.anki" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:mimeType="vnd.android.document/directory" />

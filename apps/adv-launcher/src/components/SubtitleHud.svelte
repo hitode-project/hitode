@@ -1,12 +1,13 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { card } from "../lib/anki";
   import { call, commandQueue, inTauri, onHostEvent, subscribeHost } from "../lib/bridge";
   import { loadGameSetup, saveGameSetup } from "../lib/fake-settings";
   import { dateEdits, globalVocabulary, mergeTables, original as entryKey } from "../lib/glossary";
   import type { Linked } from "../lib/metadata";
   import { device } from "../lib/device.svelte";
-  import { dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
-  import { characterAt, highlight, wordStart, type Lookup } from "../lib/dictionary";
+  import { addCard, ankiSupported, dictionaries, loadDictionaries, lookUp } from "../lib/dictionaries.svelte";
+  import { characterAt, highlight, wordStart, type Lookup, type Word } from "../lib/dictionary";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleAction } from "../lib/key-layouts";
   import { modal, region } from "../lib/overlay";
@@ -32,7 +33,7 @@
 
   interface Props {
     gameId: string;
-    game?: Linked | null | undefined;
+    game?: (Linked & { title: string }) | null | undefined;
     codepage: number;
     panel: boolean;
     playing: boolean;
@@ -316,7 +317,7 @@
   const canLookUp = $derived(prefs.subtitleStyle.lookup && dictionaries.items.length > 0);
   type Place = { top?: string; bottom?: string; height: string };
   let word = $state.raw<{ element: HTMLElement; text: string; offset: number; result: Lookup | undefined; place: Place }>();
-  const nextWord = $derived(word && wordStart(word.text, word.offset + Math.max(1, word.result?.length ?? 0)));
+  const nextWord = $derived(word && wordStart(word.text, word.offset + Math.max(1, word.result?.words[0]?.length ?? 0)));
   let lookups = 0;
   function closeLookup() {
     lookups++;
@@ -337,6 +338,13 @@
         : { bottom: `${innerHeight - box.top + 8}px`, height: `${box.top - 8}px` },
     };
   }
+  function addWord(found: Word) {
+    const entry = pinned?.entry;
+    return addCard(card(found, word!.text, word!.offset, {
+      translation: entry?.translation ?? "", source: game?.title ?? "", current: entry === live,
+    }), prefs.ankiDeck);
+  }
+  const onadd = $derived(prefs.ankiCards && ankiSupported() ? addWord : undefined);
   function lookUpNext() {
     if (word && nextWord !== undefined) void lookUpAt(word.element, pinned, nextWord);
   }
@@ -345,7 +353,8 @@
     void loadDictionaries().catch(() => {});
   });
   $effect(() => {
-    if (word?.result?.length) return highlight(word.element, word.offset, word.result.length);
+    const length = word?.result?.words[0]?.length;
+    if (word && length) return highlight(word.element, word.offset, length);
   });
   /** Close the open lookup, if there is one. */
   export function dismissLookup() {
@@ -805,7 +814,7 @@
         </section>
         <section class="controls scroll">
           {#if word}
-            <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} />
+            <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} {onadd} />
           {:else if tab === "streams"}
             <SubtitleSources {reader} ontrial={tryReading} selected={previewSources} onselect={selectSources} {needsConfirmation} />
           {:else if reviewing}
@@ -917,7 +926,7 @@
     translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
   {#if word}
     <div class="lookup" role="dialog" aria-label={t("查词")} style:top={word.place.top} style:bottom={word.place.bottom} style:--space={word.place.height}>
-      <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} />
+      <WordLookup result={word.result} onnext={nextWord === undefined ? undefined : lookUpNext} onclose={dismiss} {onadd} />
     </div>
   {/if}
   {#if choice && !integrated && (menuItems.length || !inTauri)}

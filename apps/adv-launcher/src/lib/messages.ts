@@ -2087,4 +2087,13 @@ export const messages: Record<string, [string, string]> = {
   "词典里没有词条。": ["The dictionary has no entries.", "辞書に項目がありません。"],
   "无法保存词典，请检查剩余空间。": ["Could not save the dictionary. Check the free space.", "辞書を保存できませんでした。空き容量をご確認ください。"],
   "词典操作失败：{0}": ["The dictionary operation failed: {0}", "辞書の操作に失敗しました：{0}"],
+  "加到 Anki": ["Add to Anki", "Anki に追加"],
+  "Anki 里已有": ["Already in Anki", "Anki に登録済み"],
+  "制作 Anki 卡片": ["Make Anki cards", "Anki カードを作成"],
+  "牌组": ["Deck", "デッキ"],
+  "查词时可把单词、台词、译文和游戏截图加到 Anki。": ["A lookup can add the word, its line, the translation and a screenshot to Anki.", "引いた単語をセリフ、訳文、スクリーンショットと一緒に Anki へ追加できます。"],
+  "连不上 Anki。请打开 Anki，并安装 AnkiConnect 插件（代码 {0}）。": ["Could not reach Anki. Open Anki and install the AnkiConnect add-on (code {0}).", "Anki に接続できません。Anki を起動し、AnkiConnect アドオン（コード {0}）をインストールしてください。"],
+  "没有找到 AnkiDroid。请先安装它，并在它的高级设置中启用 API。": ["AnkiDroid was not found. Install it and enable its API in its advanced settings.", "AnkiDroid が見つかりません。インストールし、詳細設定で API を有効にしてください。"],
+  "请允许 Hitode 访问 AnkiDroid。": ["Allow Hitode to access AnkiDroid.", "Hitode に AnkiDroid へのアクセスを許可してください。"],
+  "无法添加到 Anki，请打开它检查后重试。": ["Could not add to Anki. Open it to check, then try again.", "Anki に追加できませんでした。Anki を開いて確認してから、もう一度お試しください。"],
 };

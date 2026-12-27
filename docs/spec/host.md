@@ -102,6 +102,16 @@ A lookup covers up to 24 characters and stops at punctuation, but continues over
 
 The displayed line stays in place while a lookup is open. The overlay is modal then, so a tap outside closes the lookup without reaching the game. A tap that clears a selection looks nothing up. The lookup switch is on by default and takes effect once a dictionary is installed. It then shows the original text even with only the translation enabled, and a locked bar takes taps.
 
+### HOST-OVL-13 Anki cards
+
+**Rule**: Anki cards MUST start off, and a card MUST be added only when the player asks for it. It MUST quote the line with the word marked and carry every text as escaped HTML. A word that Anki already has under the launcher's note type MUST NOT be added again, and the overlay MUST say so.
+**Applies to**: Launcher, macOS and Android
+**Verification**: Test — adding through AnkiDroid also requires device review.
+
+On macOS the launcher uses the AnkiConnect add-on at its default address, `127.0.0.1:8765`, without a proxy. On Android it uses AnkiDroid's content provider, and turning cards on asks for AnkiDroid's permission. Both get the same note type, `Hitode`, which the first card creates along with the deck. The launcher never changes an existing note type, so the player can restyle it.
+
+A card holds the word, reading, pitch accent, definitions of the first dictionary that has the word, line, translation, game name and a screenshot. The screenshot is the game's frame without the overlay, as a JPEG with a longest edge of up to 1280 pixels. Only the current line gets one, because for an older line the frame shows a later scene. A card is still added if the screenshot fails. Errors carry a code without the text of the card.
+
 ## Game view
 
 ### HOST-VIEW-1 Drawable size and letterbox

@@ -40,7 +40,7 @@
 - 游戏库支持文件夹扫描、从光盘安装，关联 [VNDB](https://vndb.org/)、[NextMoe](https://developer.nextmoe.dev/docs) 或 [Bangumi](https://bgm.tv/) 的资料与封面，并记录游玩统计。
 - 自动追踪游戏存档与注册表，支持多存档集与备份，以及局域网和云端（S3 / WebDAV）端到端加密同步。
 - 实时字幕从运行中的游戏读取对白，来源包括适配的 LunaHook 引擎读取器、H-Code 和 GDI 文本；可选翻译使用你自己的 OpenAI、Gemini、Claude 或兼容服务，并支持按游戏设置术语表和人名表。
-- 点击字幕原文中的词，即可在你导入的 Yomitan 词典里离线查词。
+- 点击字幕原文中的词，即可在你导入的 Yomitan 词典里离线查词。在 macOS 和 Android 上，还能连同台词和截图加到 Anki。
 - 内置 Anime4K、CuNNy、ArtCNN、k7_modernAnime 超分滤镜；支持自定义手柄映射，以及移动端触控手势与自定义屏幕按键。
 
 <p>

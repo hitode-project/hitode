@@ -491,6 +491,32 @@ pub(crate) fn crypt_credentials(scope: &str, data: &[u8], encrypt: bool) -> Opti
     result.ok()
 }
 
+/// Adds a note to AnkiDroid, or without one asks for its permission. Returns
+/// the outcome that `AnkiDroid.kt` names. Blocks until the player answers.
+pub(crate) fn anki(note: Option<&str>) -> Option<String> {
+    let (vm, activity) = ACTIVITY.lock().ok()?.clone()?;
+    let mut env = vm.attach_current_thread().ok()?;
+    let result = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
+        let note = match note {
+            Some(note) => env.new_string(note)?.into(),
+            None => JObject::null(),
+        };
+        let status = env
+            .call_method(
+                &activity,
+                "anki",
+                "(Ljava/lang/String;)Ljava/lang/String;",
+                &[JValue::Object(&note)],
+            )?
+            .l()?;
+        Ok(env.get_string(&status.into())?.into())
+    });
+    if result.is_err() {
+        clear_jni_exception(&mut env, "anki");
+    }
+    result.ok()
+}
+
 /// Shows the trackpad cursor at a point of the game surface, in pixels, or
 /// hides it. Runs on the UI thread, which the JVM already attached.
 pub(crate) fn set_cursor(point: Option<(f32, f32)>, style: adv_shell::mobile::CursorStyle) {

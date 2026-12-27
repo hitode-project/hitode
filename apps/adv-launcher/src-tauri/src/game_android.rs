@@ -563,7 +563,15 @@ pub async fn game_screenshot(
     title: String,
 ) -> Result<(), String> {
     let path = crate::screenshot::new_path(window.app_handle(), &game_id, &title)?;
-    let pending = on_ui(&window, move || {
+    capture(&window, path).await
+}
+
+/// Writes the game's frame to `path` as a PNG.
+pub(crate) async fn capture(
+    window: &WebviewWindow,
+    path: std::path::PathBuf,
+) -> Result<(), String> {
+    let pending = on_ui(window, move || {
         with_session(|_, session| session.screenshot(path))
     })
     .await?;

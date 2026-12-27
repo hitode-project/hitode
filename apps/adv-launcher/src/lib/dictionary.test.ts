@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pitchPattern, wordStart } from "./dictionary.ts";
+import { card } from "./anki.ts";
+import { pitchPattern, wordStart, type Word } from "./dictionary.ts";
 
 // spec: HOST-OVL-12
 test("a pitch pattern rises after the first mora and falls once", () => {
@@ -22,4 +23,21 @@ test("the next word starts after punctuation and line breaks", () => {
   assert.equal(wordStart("空は\n青い」", 2), 3);
   assert.equal(wordStart("空。」", 1), undefined);
   assert.equal(wordStart("", 0), undefined);
+});
+
+// spec: HOST-OVL-13
+test("a card quotes the word as written and keeps the first dictionary", () => {
+  const word: Word = {
+    text: "見上げる", reading: "", spellings: [], length: 4, pitches: [0], frequencies: [],
+    definitions: [
+      { dictionary: "A", tags: "v1", content: [["to look up"]] },
+      { dictionary: "B", tags: "", content: [["other"]] },
+      { dictionary: "A", tags: "", content: [["to admire"]] },
+    ],
+  };
+  const made = card(word, "空を見上げた。", 2, { translation: "", source: "Game", current: true });
+  assert.deepEqual(made.sentence, ["空を", "見上げた", "。"]);
+  assert.deepEqual(made.definitions.map(d => d.content), [[["to look up"]], [["to admire"]]]);
+  assert.equal(made.pitches[0]!.map(m => m.text).join(""), "見上げる");
+  assert.equal(made.source, "Game");
 });

@@ -42,11 +42,12 @@ fn entry(text: &str, reading: &str, rules: &str, score: i32, meaning: &str) -> V
     json!([text, reading, "", rules, score, [meaning], 0, ""])
 }
 
-fn found(lookup: &Lookup) -> Vec<(&str, &str)> {
+/// The words with how much of the text each covers.
+fn found(lookup: &Lookup) -> Vec<(&str, usize)> {
     lookup
         .words
         .iter()
-        .map(|w| (w.text.as_str(), w.surface.as_str()))
+        .map(|w| (w.text.as_str(), w.length))
         .collect()
 }
 
@@ -81,34 +82,28 @@ fn the_longest_word_comes_first_with_its_details() {
     assert_eq!(
         found(&result),
         [
-            ("見上げる", "見上げたら"),
-            ("見上げた", "見上げた"),
+            ("見上げる", 5),
+            ("見上げた", 4),
             // The stem of a verb is a word too.
-            ("見る", "見")
+            ("見る", 1)
         ]
     );
-    assert_eq!(result.length, 5);
     // A word wrapped over two lines, and its length in the text on screen.
     let result = dir.lookup("見上\nげない");
-    assert_eq!(found(&result)[0], ("見上げる", "見上げない"));
-    assert_eq!(result.length, 6);
+    assert_eq!(found(&result)[0], ("見上げる", 6));
 
     let result = dir.lookup("かけた。");
     // Both kanji spellings, the more common one first, then the shorter word.
-    assert_eq!(
-        found(&result),
-        [("掛ける", "かけた"), ("駆ける", "かけた"), ("かけ", "かけ")]
-    );
+    assert_eq!(found(&result), [("掛ける", 3), ("駆ける", 3), ("かけ", 2)]);
     assert_eq!(result.words[1].spellings, ["駈ける"]);
     assert_eq!(result.words[0].pitches, [2]);
     assert_eq!(result.words[0].frequencies[0].text, "7位");
     assert_eq!(result.words[0].definitions[0].content, [json!(["to hang"])]);
     assert_eq!(dir.lookup("空").words[0].frequencies[0].text, "42");
     assert_eq!(found(&dir.lookup("カケル"))[0].0, "掛ける");
-    assert_eq!(found(&dir.lookup("コップ")), [("コップ", "コップ")]);
+    assert_eq!(found(&dir.lookup("コップ")), [("コップ", 3)]);
     for text in ["", "。空", "abc", "𠮷"] {
         assert!(dir.lookup(text).words.is_empty());
-        assert_eq!(dir.lookup(text).length, 0);
     }
 }
 
@@ -241,7 +236,7 @@ fn a_rejected_archive_leaves_nothing_behind() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(names.len(), 1);
-    assert_eq!(found(&dir.lookup("海")), [("海", "海")]);
+    assert_eq!(found(&dir.lookup("海")), [("海", 1)]);
     // A damaged file is skipped, and the others still work.
     fs::write(dir.0.join("bad.dict"), b"HTDICT01").unwrap();
     assert_eq!(open_all(&dir.0).unwrap().len(), 1);

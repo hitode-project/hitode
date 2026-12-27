@@ -3,6 +3,8 @@
 //! view that adv-shell presents into.
 #[cfg(target_os = "android")]
 pub mod android;
+#[cfg(any(target_os = "macos", target_os = "android"))]
+mod anki;
 #[cfg(any(target_os = "macos", test))]
 mod close;
 mod cover_upscale;
@@ -251,6 +253,8 @@ pub fn run() {
                 translation::profiles::test_translation_config,
                 translation::clear_translation_context,
                 translation::game_translate,
+                anki::anki_connect,
+                anki::anki_add,
                 dictionary::dictionary_list,
                 dictionary::dictionary_import,
                 dictionary::dictionary_delete,
@@ -685,6 +689,8 @@ pub fn run() {
         translation::profiles::test_translation_config,
         translation::clear_translation_context,
         translation::game_translate,
+        anki::anki_connect,
+        anki::anki_add,
         dictionary::dictionary_list,
         dictionary::dictionary_import,
         dictionary::dictionary_delete,

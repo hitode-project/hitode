@@ -77,6 +77,9 @@ export interface Prefs {
   tuning: Tuning;
   system: GuestSystem;
   subtitleStyle: SubtitleStyle;
+  /** Offer Anki cards for looked-up words. */
+  ankiCards: boolean;
+  ankiDeck: string;
   /** Fetch titles and covers from VNDB. */
   fetchVndb: boolean;
   /** Ask these sources about linked works, and by name when VNDB lists nothing. */
@@ -146,6 +149,9 @@ const defaults: Prefs = {
   tuning: {},
   system: {},
   subtitleStyle: structuredClone(defaultSubtitleStyle),
+  // Anki is a separate app that the player has to set up first.
+  ankiCards: false,
+  ankiDeck: "Hitode",
   fetchVndb: false,
   fetchNextmoe: false,
   fetchBangumi: false,

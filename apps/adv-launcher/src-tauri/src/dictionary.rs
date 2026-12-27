@@ -275,7 +275,7 @@ fn text(value: &Value) -> &str {
 
 /// Reduce a definition to text, arrays and a few plain elements, which the
 /// overlay draws itself. Links, images, styles and attributes are dropped.
-fn simplify(value: &Value, out: &mut Vec<Value>) {
+pub(crate) fn simplify(value: &Value, out: &mut Vec<Value>) {
     let object = match value {
         Value::String(more) => {
             if let Some(Value::String(last)) = out.last_mut() {
@@ -299,7 +299,8 @@ fn simplify(value: &Value, out: &mut Vec<Value>) {
                 .find_map(|name| object.get(*name)?.as_str());
             return simplify(&label.unwrap_or("").into(), out);
         }
-        tag @ ("ruby" | "rt" | "ul" | "ol" | "li" | "div" | "table" | "tr" | "td" | "th") => tag,
+        tag @ ("small" | "ruby" | "rt" | "ul" | "ol" | "li" | "div" | "table" | "tr" | "td"
+        | "th") => tag,
         "details" | "summary" => "div",
         // Labels such as a part of speech, which would run into the text.
         "span" if style("backgroundColor") || value["data"]["class"] == "tag" => "small",
@@ -512,8 +513,8 @@ struct Word {
     reading: String,
     /// Other spellings the dictionaries define in the same way.
     spellings: Vec<String>,
-    /// The part of the looked-up text it stands for.
-    surface: String,
+    /// UTF-16 units of the text it covers, line breaks included.
+    length: usize,
     pitches: Vec<u32>,
     frequencies: Vec<Frequency>,
     definitions: Vec<Definition>,
@@ -521,8 +522,6 @@ struct Word {
 
 #[derive(Default, Serialize)]
 pub(crate) struct Lookup {
-    /// UTF-16 units the longest match covers, line breaks included.
-    length: usize,
     words: Vec<Word>,
 }
 
@@ -600,7 +599,7 @@ fn lookup(dictionaries: &[Dictionary], text: &str) -> io::Result<Lookup> {
                         text,
                         reading,
                         spellings: Vec::new(),
-                        surface: surface.clone(),
+                        length: chars[count - 1].1,
                         pitches: Vec::new(),
                         frequencies: Vec::new(),
                         definitions: Vec::new(),
@@ -612,9 +611,6 @@ fn lookup(dictionaries: &[Dictionary], text: &str) -> io::Result<Lookup> {
                 tags,
                 content: definitions,
             });
-        }
-        if result.length == 0 && !words.is_empty() {
-            result.length = chars[count - 1].1;
         }
         let first = result.words.len();
         for word in words {
