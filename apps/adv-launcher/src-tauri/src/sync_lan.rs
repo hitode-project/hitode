@@ -360,7 +360,15 @@ impl HybridIdentityKey {
 pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdentityKey, String> {
     let _guard = lock_lan_state();
     let path = lan_key_path(data_dir);
-    match fs::read(&path) {
+    #[cfg(windows)]
+    let store = crate::credentials::CredentialStore("lan-identity");
+    #[cfg(windows)]
+    let existing = store
+        .read_protected::<Vec<u8>>(&path)
+        .and_then(|seed| seed.ok_or_else(|| io::Error::from(io::ErrorKind::NotFound)));
+    #[cfg(not(windows))]
+    let existing = fs::read(&path);
+    match existing {
         Ok(bytes) => {
             let bytes = Zeroizing::new(bytes);
             if bytes.len() != 64 {
@@ -381,29 +389,36 @@ pub(crate) fn load_or_create_signing_key(data_dir: &Path) -> Result<HybridIdenti
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("key.tmp");
-    let write_res = (|| -> io::Result<()> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    #[cfg(windows)]
+    store
+        .save_protected(&path, &seeds.as_slice())
+        .map_err(|err| format!("save device key: {err}"))?;
+    #[cfg(not(windows))]
+    {
+        let tmp = path.with_extension("key.tmp");
+        let write_res = (|| -> io::Result<()> {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            f.write_all(&*seeds)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("save device key: {err}"));
         }
-        let mut f = opts.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(&*seeds)?;
-        f.sync_all()?;
-        fs::rename(&tmp, &path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("save device key: {err}"));
     }
     cleanup_legacy_lan_v1_files(data_dir);
     let mut ed_seed = Zeroizing::new([0u8; 32]);
@@ -5132,6 +5147,7 @@ pub fn on_wake(app: &tauri::AppHandle) {
 }
 
 /// Captures the local game's active save revision once after a play session ends.
+#[cfg(not(windows))]
 pub fn capture_head_after_run(app: &tauri::AppHandle, game_id: &str) {
     use tauri::Manager;
     let Ok(data_dir) = app.path().app_data_dir() else {
@@ -6577,7 +6593,14 @@ mod tests {
         )
         .unwrap();
         let migrated_key = load_or_create_signing_key(&legacy_dir).unwrap();
+        #[cfg(not(windows))]
         assert_eq!(fs::read(lan_key_path(&legacy_dir)).unwrap().len(), 64);
+        #[cfg(windows)]
+        assert!(
+            fs::read(lan_key_path(&legacy_dir))
+                .unwrap()
+                .starts_with(b"HitodeSecret")
+        );
         assert!(!legacy_lan_key_path(&legacy_dir).exists());
         assert!(!legacy_lan_peers_path(&legacy_dir).exists());
         let migrated_cfg = load_lan_config(&legacy_dir).unwrap();

@@ -38,6 +38,30 @@ specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them.
 
+The launcher checks for an interrupted save transaction before starting a game.
+After play it makes a local backup of changed tracked progress and queues enabled
+transfers. If the program changes, create a separate save set or review the
+version and bind the program on the Saves page. A temporary set returns to the
+previous set and does not publish its progress.
+
+To pair over LAN, display the temporary QR code in Save sync. Scan it on the
+other device and paste the link in Add device, or use the short code. Keep it
+private until it expires. The QR code is generated locally. Windows protects
+the LAN identity and cloud credentials with DPAPI for the signed-in user.
+
+Windows can edit shared subtitle settings without running a translation service.
+In the game's subtitle settings choose the language and either the game or
+global glossary. **Export for Anki** saves UTF-8 text with tab-separated fields.
+Use a note type with ID first and map Original and Translation to the fields
+shown on the card. Reimport into the same note type to update matching notes.
+The file contains current glossary entries. Removing a word does not delete a
+card. **Export sync data** saves version 1 JSON for other tools. Each entry
+includes an opaque ID, original, translation, kind, language, edit time in Unix
+milliseconds and deletion flag. Compare edit times per ID. Only an explicit
+deletion flag marks a removal. The ID depends on the work key (or local game
+ID), language and original term. Link the work before the first export to
+keep IDs consistent across devices. Both exports are manual file transfers.
+
 ## Launcher upscaling
 
 The global filter offers Off, Anime4K, CuNNy, ArtCNN and k7_modernAnime; Off is the default.

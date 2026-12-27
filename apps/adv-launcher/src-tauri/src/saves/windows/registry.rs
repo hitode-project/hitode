@@ -144,9 +144,7 @@ impl NativeRegistry<'_> {
             local.registry_hints.push(key.clone());
             local.write(self.data, self.game)?;
         }
-        Err(format!(
-            "Confirm the Windows registry key in Saved data: {key}"
-        ))
+        Err(super::NEEDS_CONFIRMATION.into())
     }
 }
 

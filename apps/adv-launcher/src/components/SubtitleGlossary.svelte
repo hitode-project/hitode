@@ -1,5 +1,8 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { device } from "../lib/device.svelte";
+  import { getGameSyncInfo } from "../lib/save-sync.svelte";
+  import { ankiTsv, vocabularyExport } from "../lib/vocabulary-export";
   import { invokeHost } from "../lib/bridge";
   import { publishSubtitles } from "../lib/fake-settings";
   import { dateEdits, globalVocabulary, mergeTables, original, saveGlobal } from "../lib/glossary";
@@ -12,10 +15,11 @@
   interface Props {
     target: TranslationTarget;
     game?: Linked | null | undefined;
+    gameId?: string;
     local?: Vocabulary;
     onsave?: (tables: Vocabulary) => void;
   }
-  let { target, game, local, onsave }: Props = $props();
+  let { target, game, gameId, local, onsave }: Props = $props();
   let saved = $state(untrack(() => local ?? globalVocabulary(target.id)));
   let terms = $state(untrack(() => saved.terms));
   let names = $state(untrack(() => saved.names));
@@ -78,6 +82,25 @@
       }
     } catch {
       note = action === "names" ? t("无法获取人名，请稍后重试。") : t("词表文件读写失败，请检查 JSON 格式。");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function exportWords(anki: boolean) {
+    if (!save()) return;
+    busy = true;
+    note = "";
+    try {
+      const scope = gameId ? (await getGameSyncInfo(gameId)).workKey ?? "local:" + gameId : "global";
+      const words = await vocabularyExport(scope, target.id, saved);
+      const text = anki ? ankiTsv(words) : JSON.stringify(words, null, 2);
+      if (!text) note = t("没有可导出的词条。");
+      else if (await invokeHost<boolean>("export_vocabulary", { text, anki })) {
+        note = anki ? t("在 Anki 中将首字段映射为 ID，重复导入时可更新已有词条。") : t("已保存");
+      }
+    } catch {
+      note = t("无法保存词表。");
     } finally {
       busy = false;
     }
@@ -150,6 +173,10 @@
   {/if}
   <button class="quiet" disabled={busy} onclick={() => transfer("import")}>{t("导入 JSON")}</button>
   <button class="quiet" disabled={busy} onclick={() => transfer("export")}>{t("导出 JSON")}</button>
+  {#if device.windowsNative}
+    <button class="quiet" disabled={busy} onclick={() => exportWords(true)}>{t("导出 Anki")}</button>
+    <button class="quiet" disabled={busy} onclick={() => exportWords(false)}>{t("导出同步数据")}</button>
+  {/if}
   {#if local && dirty}
     <button class="quiet" disabled={busy} onclick={discard}>{t("放弃修改")}</button>
   {/if}

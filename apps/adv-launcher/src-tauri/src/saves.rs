@@ -2119,7 +2119,7 @@ pub async fn save_profile_ignore(
         let _guard = lock_profiles();
         #[cfg(windows)]
         {
-            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
             local.set_file(anchor, &clean, None);
             local.write(&data_dir, &game_id)?;
         }
@@ -2225,7 +2225,7 @@ async fn add_manual_location_impl(
         #[cfg(windows)]
         {
             windows::check_ownership(&roots, &game_id, &games, anchor, &clean)?;
-            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
             local.set_file(anchor, &clean, Some(kind));
             local.write(&data_dir, &game_id)?;
         }
@@ -2320,7 +2320,7 @@ pub async fn save_profile_remove_location(
         let _guard = lock_profiles();
         #[cfg(windows)]
         {
-            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
             local.set_file(anchor, &clean, None);
             local.write(&data_dir, &game_id)?;
         }
@@ -2372,7 +2372,7 @@ pub async fn save_profile_toggle_registry(
             {
                 return Err("Another game already uses this registry location".into());
             }
-            let mut local = windows::Permissions::read(&data_dir, &game_id)?;
+            let mut local = windows::Permissions::editable(&data_dir, &game_id)?;
             local.set_registry(&path, enabled)?;
             local.write(&data_dir, &game_id)?;
         }

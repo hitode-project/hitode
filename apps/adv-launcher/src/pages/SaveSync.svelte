@@ -10,6 +10,7 @@
   import { t } from "../lib/i18n.svelte";
   import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
+  import { pairingQr } from "../lib/pairing-qr";
   import {
     clearCloudConfig,
     cloudSync,
@@ -227,16 +228,39 @@
     if (lanSync.status) statusView = lanSync.status;
   }
 
-  // Refresh automatically when an active pairing session reaches its TTL so
-  // expired pairing codes never stay visible on screen.
+  const qrUri = $derived(device.windowsNative ? statusView?.pairing?.uri : null);
+  const expiresAt = $derived(statusView?.pairing?.expiresAt);
+
+  // A Windows pairing window can close early on a successful handshake or
+  // lockout. Refresh only LAN status while it is open. Keep the original
+  // deadline independent of the connection and of any in-flight refresh.
   $effect(() => {
-    const expiresAt = statusView?.pairing?.expiresAt;
     if (!expiresAt) return;
-    const waitMs = Math.max(250, expiresAt - Date.now() + 250);
+    const windows = device.windowsNative;
+    let active = true;
+    let polling = false;
+    const poll = windows ? setInterval(async () => {
+      if (busy || polling || document.hidden) return;
+      polling = true;
+      try {
+        const lan = await lanSync.refresh();
+        if (active && !busy && !lan.pairing) statusView = lan;
+      } catch {
+        // The local expiry timer still applies when the host is unavailable.
+      } finally {
+        polling = false;
+      }
+    }, 2000) : undefined;
+    const waitMs = windows ? Math.max(0, expiresAt - Date.now()) : Math.max(250, expiresAt - Date.now() + 250);
     const timer = setTimeout(() => {
+      if (windows && statusView) statusView.pairing = null;
       void refresh();
     }, waitMs);
-    return () => clearTimeout(timer);
+    return () => {
+      active = false;
+      clearInterval(poll);
+      clearTimeout(timer);
+    };
   });
 
   onMount(() => {
@@ -288,6 +312,7 @@
   async function toggleEnabled(enabled: boolean) {
     await run(async () => {
       await setLanSyncEnabled(enabled);
+      if (!enabled && device.windowsNative && statusView) statusView.pairing = null;
     });
   }
 
@@ -300,6 +325,7 @@
   async function closePairingCode() {
     await run(async () => {
       await stopLanPairing();
+      if (device.windowsNative && statusView) statusView.pairing = null;
     });
   }
 
@@ -677,6 +703,20 @@
             <span class="pair-title">{t("在另一台设备上输入此配对码")}</span>
             <span class="meta">{t("3 分钟内有效")}</span>
           </div>
+          {#if qrUri}
+            {#key qrUri}
+              {#await pairingQr(qrUri) then image}
+                {#if image}
+                  <figure class="pair-qr">
+                    <img src={image} alt={t("局域网配对二维码")} draggable="false" />
+                    <figcaption class="meta">{t("扫码后，将配对链接粘贴到另一台设备的“添加设备”中。")}</figcaption>
+                  </figure>
+                {/if}
+              {:catch}
+                <!-- The pairing code and copy action remain available. -->
+              {/await}
+            {/key}
+          {/if}
           <div class="pair-code mono">{statusView.pairing.code}</div>
           {#if statusView.pairing.addresses.length > 0}
             <div class="pair-addrs">
@@ -1425,6 +1465,23 @@
     color: var(--fg);
     padding: 8px 0 2px;
     user-select: all;
+  }
+  .pair-qr {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 16px;
+    margin: 0;
+  }
+  .pair-qr img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 8px;
+    image-rendering: pixelated;
+  }
+  .pair-qr figcaption {
+    flex: 1 1 14em;
+    line-height: 1.6;
   }
   .pair-addrs {
     display: flex;

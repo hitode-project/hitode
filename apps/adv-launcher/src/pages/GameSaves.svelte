@@ -13,6 +13,7 @@
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
+    saveSetupProblem,
     firstCompatMismatch,
     firstSyncConflict,
     getGameSyncInfo,
@@ -245,6 +246,15 @@
     return t("{0} 等 {1} 台设备", names.slice(0, 2).join("、"), String(names.length));
   }
 
+  async function showSyncError(e: unknown) {
+    const setup = saveSetupProblem(e);
+    if (setup) {
+      locationsOpen = true;
+      await refresh();
+    }
+    error = setup ?? String(e);
+  }
+
   async function doLanSync() {
     if (busy || syncing) return;
     syncing = true;
@@ -269,7 +279,7 @@
       await refresh();
       const skipped = summary.report.outcomes.find((o) => o.action === "skipped");
       if (skipped && skipped.action === "skipped") {
-        error = skipped.reason;
+        await showSyncError(skipped.reason);
       } else if (summary.syncedPeers.length > 0) {
         status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
       } else if (summary.appliedFromInbox) {
@@ -280,7 +290,7 @@
         status = t("存档已是最新");
       }
     } catch (e) {
-      error = String(e);
+      await showSyncError(e);
     } finally {
       syncing = false;
     }
@@ -321,7 +331,7 @@
       );
       const pushed = report.outcomes.some((o) => o.action === "pushed");
       if (skipped && skipped.action === "skipped") {
-        error = skipped.reason;
+        await showSyncError(skipped.reason);
       } else if (pulled) {
         status = t("已从云端拉取最新存档");
       } else if (pushed || report.headPublished) {
@@ -331,8 +341,8 @@
       }
     } catch (e) {
       const msg = String(e);
-      cloudSync.markError(msg);
-      error = msg;
+      if (!saveSetupProblem(e)) cloudSync.markError(msg);
+      await showSyncError(e);
     } finally {
       syncing = false;
     }
@@ -938,6 +948,9 @@
                 </span>
               </button>
 
+              {#if device.windowsNative && (profile.candidates.length || profile.registryKeys.some(key => !key.enabled))}
+                <p class="meta">{saveSetupProblem("save_location_confirmation_required")}</p>
+              {/if}
               {#if locationsOpen}
                 <div class="loc-body">
                   <div class="loc-toolbar">

@@ -165,13 +165,17 @@ fn finish(
         eprintln!("could not save play session: {error}");
     }
     let began = library::now().saturating_sub(started.elapsed().as_millis() as u64);
-    if let Some(set_id) = revert {
+    let pending = if let Some(set_id) = revert {
         save_sets::revert_temporary_set_after_run(app, id, &set_id);
+        None
     } else if let Err(error) = crate::saves::observe_windows(app, id, began)
         .and_then(|()| save_sets::backup_after_run(app, id))
     {
         let _ = app.emit("backup_failed", error);
-    }
+        None
+    } else {
+        Some(crate::companion_sync::enqueue(app, id))
+    };
     *app.state::<Sessions>().0.lock().unwrap() = None;
     let _ = app.emit(
         "game_finished",
@@ -182,6 +186,9 @@ fn finish(
         },
     );
     drop(lease);
+    if let Some(batch) = pending {
+        batch.push(app, id);
+    }
 }
 
 #[cfg(test)]

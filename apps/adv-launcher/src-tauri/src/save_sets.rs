@@ -27,12 +27,14 @@
 //!    serialized mark-and-sweep GC.
 
 use crate::library::{self, Library, LibraryGame};
+#[cfg(any(not(windows), test))]
+use crate::save_archive::PortableRegValue;
 use crate::save_archive::{
     AlignmentConfidence, ImportMode, ImportPlan, PackageManifest, PlanContext, PortableRegTree,
-    PortableRegValue, SnapshotFile, SnapshotGroup, SnapshotRegistryGroup, build_import_plan,
-    encode_hitode_package, encode_raw_zip, filter_safe_reg_bytes, is_blocked_executable_path,
-    is_protected_asset_path, is_safe_save_registry_key, is_unsafe_import_target,
-    load_import_source, sha256_hex, should_compress_name,
+    SnapshotFile, SnapshotGroup, SnapshotRegistryGroup, build_import_plan, encode_hitode_package,
+    encode_raw_zip, filter_safe_reg_bytes, is_blocked_executable_path, is_protected_asset_path,
+    is_safe_save_registry_key, is_unsafe_import_target, load_import_source, sha256_hex,
+    should_compress_name,
 };
 use crate::saves::{
     self, Anchor, IgnoredRule, LocationKind, SaveProfile, TrackSource, TrackedLocation,
@@ -1176,6 +1178,7 @@ pub fn load_existing_active_set_meta(data_dir: &Path, game_id: &str) -> Option<S
 }
 
 /// Returns the active save set's identifier if a game index exists.
+#[cfg(not(windows))]
 pub fn active_set_id(data_dir: &Path, game_id: &str) -> Option<String> {
     read_existing_game_sets(data_dir, game_id).map(|idx| idx.active_set_id)
 }

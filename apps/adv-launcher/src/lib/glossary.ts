@@ -40,7 +40,7 @@ function append(base: string, extra: string, seen: Set<string>) {
 }
 
 // The first row of an original is the one a merge keeps.
-function entries(tables: Vocabulary) {
+export function entries(tables: Vocabulary) {
   const found = new Map<string, { kind: "names" | "terms"; row: string }>();
   for (const kind of ["names", "terms"] as const) {
     for (const line of tables[kind].split(/\r?\n/)) {

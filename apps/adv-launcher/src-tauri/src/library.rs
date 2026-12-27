@@ -1394,7 +1394,6 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
         library.games.iter().cloned().map(present_game).collect()
     };
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(not(windows))]
         if let Ok(dir) = _app.path().app_data_dir() {
             crate::save_sync::history::present(&dir, &mut games);
         }
@@ -2534,11 +2533,8 @@ impl Library {
             self.track_play_time = previous;
             return Err(error);
         }
-        #[cfg(not(windows))]
-        {
-            crate::save_sync::history::set_tracking(enabled);
-            crate::save_sync::bump_local_head_seq(self.data_dir());
-        }
+        crate::save_sync::history::set_tracking(enabled);
+        crate::save_sync::bump_local_head_seq(self.data_dir());
         Ok(())
     }
 }

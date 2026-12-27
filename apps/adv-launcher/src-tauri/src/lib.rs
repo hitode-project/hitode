@@ -5,6 +5,8 @@
 pub mod android;
 #[cfg(any(target_os = "macos", test))]
 mod close;
+#[cfg(windows)]
+mod companion_sync;
 mod cover_upscale;
 mod covers;
 mod credentials;
@@ -95,7 +97,7 @@ fn host_info() -> HostInfo {
         windows_native: cfg!(windows),
         native_launch: cfg!(windows),
         save_sets: true,
-        save_sync: !cfg!(windows),
+        save_sync: true,
         game_view: cfg!(any(
             target_os = "macos",
             target_os = "android",
@@ -154,6 +156,7 @@ pub fn run() {
     );
     let builder = builder
         .manage(game_storage::Activity::default())
+        .manage(sync_lan::LanRuntime::default())
         .manage(metadata::accounts::Accounts::default())
         .plugin(tauri_plugin_opener::init())
         .register_asynchronous_uri_scheme_protocol("cover", |ctx, request, responder| {
@@ -187,9 +190,7 @@ pub fn run() {
             });
         });
     #[cfg(not(windows))]
-    let builder = builder
-        .manage(overlay::OverlayState::default())
-        .manage(sync_lan::LanRuntime::default());
+    let builder = builder.manage(overlay::OverlayState::default());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_storage::init());
     let builder = builder.setup(|app| {
@@ -204,11 +205,11 @@ pub fn run() {
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(translation::Translations::new(&data_dir));
         let library = library::Library::load(data_dir.clone())?;
-        #[cfg(not(windows))]
         save_sync::history::set_tracking(library.track_play_time);
         app.manage(std::sync::Mutex::new(library));
-        #[cfg(not(windows))]
         sync_lan::init_runtime(app.handle());
+        #[cfg(windows)]
+        companion_sync::setup(app.handle());
         #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
         app.manage(adv_shell::Execution::new(distribution::path(
             &app.path().app_data_dir()?,
@@ -450,6 +451,37 @@ pub fn run() {
         save_sets::save_sets_list,
         save_sets::save_sets_brief,
         saves::save_profile_add_registry,
+        settings::export_vocabulary,
+        sync_lan::save_sync_lan_status,
+        sync_lan::save_sync_rename_device,
+        sync_lan::save_sync_lan_set_enabled,
+        sync_lan::save_sync_lan_start_pairing,
+        sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_lan_pair_peer,
+        sync_lan::save_sync_lan_remove_peer,
+        sync_lan::save_sync_lan_discover,
+        save_sync::set_subtitle_sync,
+        save_sync::history::play_history,
+        sync_lan::save_sync_lan_probe,
+        sync_lan::save_sync_game_info,
+        sync_lan::save_sync_set_work_key,
+        sync_lan::save_sync_game_lan,
+        sync_lan::save_sync_resolve_conflict,
+        sync_lan::save_sync_resolve_compat,
+        sync_cloud::save_sync_cloud_status,
+        sync_cloud::save_sync_cloud_configure,
+        sync_cloud::save_sync_cloud_clear,
+        sync_cloud::save_sync_cloud_test,
+        sync_cloud::save_sync_cloud_probe,
+        sync_cloud::save_sync_cloud_pending,
+        sync_cloud::save_sync_cloud_retry_pending,
+        sync_cloud::save_sync_cloud_generate_passphrase,
+        sync_cloud::save_sync_cloud_export_passphrase,
+        sync_cloud::save_sync_cloud_export_bundle,
+        sync_cloud::save_sync_cloud_import_bundle,
+        sync_cloud::save_sync_game_cloud,
+        sync_cloud::save_sync_resolve_conflict_cloud,
+        sync_cloud::save_sync_resolve_compat_cloud,
         save_sets::save_set_create,
         save_sets::save_set_rename,
         save_sets::save_set_delete,

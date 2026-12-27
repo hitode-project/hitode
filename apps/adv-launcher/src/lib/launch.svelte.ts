@@ -39,6 +39,7 @@ import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./
 import { checkLaunchSaves } from "./saves.svelte";
 import {
   cloudSync,
+  saveSetupProblem,
   firstCompatMismatch,
   firstSyncConflict,
   getGameSyncInfo,
@@ -444,6 +445,7 @@ export class LaunchFlow {
         try {
           const summary = await syncGameLan(id, true);
           if (!this.#alive || this.view !== "prepare") return;
+          if (summary.report.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
           const conflict = firstSyncConflict(summary.report);
           if (conflict) {
             this.#syncSource = "lan";
@@ -458,7 +460,8 @@ export class LaunchFlow {
             this.view = "conflict";
             return;
           }
-        } catch {
+        } catch (error) {
+          if (!this.#alive || this.view !== "prepare" || this.#needsSaveSetup(error)) return;
           // Offline or unreachable LAN peers degrade cleanly and MUST NOT skip cloud sync.
         }
       }
@@ -466,6 +469,7 @@ export class LaunchFlow {
         try {
           const cloudReport = await syncGameCloud(id, true);
           if (!this.#alive || this.view !== "prepare") return;
+          if (cloudReport.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
           const conflict = firstSyncConflict(cloudReport);
           if (conflict) {
             this.#syncSource = "cloud";
@@ -488,6 +492,7 @@ export class LaunchFlow {
         } catch (err) {
           if (!this.#alive || this.view !== "prepare") return;
           const msg = String(err);
+          if (this.#needsSaveSetup(msg)) return;
           cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
             this.#blocked(t("云端存档同步失败"), "sync-error");
@@ -519,9 +524,8 @@ export class LaunchFlow {
         const message = String(error);
         // Builds without the command answer "Command start_game not found".
         if (/start_game.*not found/i.test(message)) this.#unsupported();
-        else if (message === "save_variant_mismatch") {
-          this.#blocked(t("程序版本已更改。请新建存档集，或确认兼容后绑定当前启动项。"), "save-conflict");
-        } else if (message === "save_tx_pending") {
+        else if (this.#needsSaveSetup(message)) return;
+        else if (message === "save_tx_pending") {
           this.#blocked(t("上次存档切换未完成"), "save-tx");
         } else if (message === SAVES_CONFLICT) {
           void this.#chooseSaves(id);
@@ -561,6 +565,14 @@ export class LaunchFlow {
       local: { revId: "", updatedAt: sides.here, contentDigest: "" },
       remoteBranches: [{ revId: sides.id, deviceId: "", deviceName: sides.server, updatedAt: sides.there, contentDigest: "" }],
     };
+  }
+
+  #needsSaveSetup(error: unknown): boolean {
+    if (!device.windowsNative) return false;
+    const reason = saveSetupProblem(error);
+    if (!reason) return false;
+    this.#blocked(reason, "save-conflict");
+    return true;
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {

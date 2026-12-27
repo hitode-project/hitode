@@ -25,6 +25,7 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::core::GUID;
 
 pub(crate) use registry::{NativeRegistry, logical_key};
+const NEEDS_CONFIRMATION: &str = "save_location_confirmation_required";
 
 /// An empty prefix identifies a native host. Explicit Wine roots remain
 /// usable by import tools and the portable save-set tests on Windows.
@@ -205,6 +206,14 @@ impl Permissions {
         }
     }
 
+    /// Keep rollback scopes intact until an interrupted transaction finishes.
+    pub(crate) fn editable(data: &Path, game: &str) -> Reply<Self> {
+        if save_sets::load_pending_tx(data, game).is_some() {
+            return Err("save_tx_pending".into());
+        }
+        Self::read(data, game)
+    }
+
     pub(crate) fn write(&self, data: &Path, game: &str) -> Reply<()> {
         save_sets::write_json_atomic(&Self::path(data, game)?, self).map_err(|e| e.to_string())
     }
@@ -233,6 +242,16 @@ impl Permissions {
         Ok(())
     }
 
+    fn allows(&self, anchor: Anchor, path: &str, kind: LocationKind) -> bool {
+        self.files.iter().any(|f| {
+            f.anchor == anchor
+                && ((ci_eq(path, &f.path) && f.kind == kind)
+                    || (f.kind == LocationKind::Directory
+                        && !ci_eq(path, &f.path)
+                        && ci_is_under(path, &f.path)))
+        })
+    }
+
     pub(crate) fn require(
         &mut self,
         data: &Path,
@@ -247,13 +266,7 @@ impl Permissions {
         {
             return Err("Invalid native save path".to_owned());
         }
-        if self.files.iter().any(|f| {
-            f.anchor == anchor
-                && ((ci_eq(path, &f.path) && f.kind == kind)
-                    || (f.kind == LocationKind::Directory
-                        && !ci_eq(path, &f.path)
-                        && ci_is_under(path, &f.path)))
-        }) {
+        if self.allows(anchor, path, kind) {
             return Ok(());
         }
         let hint = GroupHint {
@@ -265,13 +278,31 @@ impl Permissions {
             self.hints.push(hint);
             self.write(data, game)?;
         }
-        Err(format!(
-            "Confirm the Windows save location in Saved data: {path}"
-        ))
+        Err(NEEDS_CONFIRMATION.into())
     }
 
+    /// Project a portable profile into this device's UI without probing
+    /// unapproved paths or changing the stored cross-device profile.
     pub(crate) fn show_hints(self, profile: &mut SaveProfile) {
-        for hint in self.hints {
+        let mut pending = Vec::new();
+        profile.locations.retain(|loc| {
+            if self.allows(loc.anchor, &loc.path, loc.kind) {
+                return true;
+            }
+            pending.push(GroupHint {
+                anchor: loc.anchor,
+                path: loc.path.clone(),
+                kind: loc.kind,
+            });
+            false
+        });
+        for key in &mut profile.registry_keys {
+            key.enabled &= self
+                .registry
+                .iter()
+                .any(|approved| ci_eq(approved, &key.path));
+        }
+        for hint in pending.into_iter().chain(self.hints) {
             if !is_ignored(profile, hint.anchor, &hint.path)
                 && !profile
                     .candidates
@@ -307,10 +338,40 @@ pub(crate) fn authorize_revision(
     revision: &save_sets::SaveRevision,
 ) -> Reply<()> {
     let mut local = Permissions::read(roots.data_dir, game)?;
+    // Show all missing approvals together. The player should only need to
+    // retry once, even if the save spans several folders and the registry.
+    let mut pending = false;
+    for group in &revision.groups {
+        let hint = &group.hint;
+        match local.require(roots.data_dir, game, hint.anchor, &hint.path, hint.kind) {
+            Ok(()) => {}
+            Err(error) if error == NEEDS_CONFIRMATION => pending = true,
+            Err(error) => return Err(error),
+        }
+    }
+    let reg = NativeRegistry {
+        data: roots.data_dir,
+        game,
+    };
+    let mut keys = std::collections::HashSet::new();
+    for group in &revision.registry_groups {
+        registry::validate_tree(&group.tree)?;
+        match reg.approved(&group.hint_key) {
+            Ok(path) => {
+                if !keys.insert(path.to_lowercase()) {
+                    return Err("Multiple saves have the same Windows registry key".into());
+                }
+            }
+            Err(error) if error == NEEDS_CONFIRMATION => pending = true,
+            Err(error) => return Err(error),
+        }
+    }
+    if pending {
+        return Err(NEEDS_CONFIRMATION.into());
+    }
     let mut destinations = std::collections::HashSet::new();
     for group in &revision.groups {
         let hint = &group.hint;
-        local.require(roots.data_dir, game, hint.anchor, &hint.path, hint.kind)?;
         save_sets::validate_save_location(hint.anchor, &hint.path, hint.kind, roots)?;
         for file in &group.files {
             let path = save_sets::group_file_rel(group, file);
@@ -321,14 +382,6 @@ pub(crate) fn authorize_revision(
                 return Err("Multiple saves have the same Windows destination".into());
             }
         }
-    }
-    let reg = NativeRegistry {
-        data: roots.data_dir,
-        game,
-    };
-    for group in &revision.registry_groups {
-        reg.approved(&group.hint_key)?;
-        registry::validate_tree(&group.tree)?;
     }
     Ok(())
 }

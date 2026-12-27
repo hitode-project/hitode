@@ -5110,6 +5110,7 @@ pub(crate) fn load_local_remote_revision(
 
 /// Captures the active save set's live files into CAS right after a game exits
 /// so passive LAN peers immediately observe the latest progress.
+#[cfg(any(not(windows), test))]
 pub(crate) fn capture_active_head_after_run(
     data_dir: &Path,
     drive_c: &Path,
@@ -5138,6 +5139,8 @@ pub(crate) fn capture_active_head_after_run(
 #[cfg(test)]
 mod tests {
     mod many;
+    #[cfg(windows)]
+    mod windows;
 
     use super::*;
     use crate::save_archive::{GroupHint, PortableRegTree, SnapshotFile};
