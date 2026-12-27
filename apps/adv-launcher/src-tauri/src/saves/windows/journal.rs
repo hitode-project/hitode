@@ -1,5 +1,6 @@
 //! A game session owns its watches. Directory events have no writer identity,
 //! so even a convincing save name outside the game stays a local suggestion.
+pub(crate) mod check;
 mod directories;
 mod etw;
 mod native;
@@ -228,6 +229,30 @@ impl Evidence {
 enum Observer {
     Direct(etw::Trace),
     Installed(service::Broker),
+    Temporary(service::Broker),
+}
+
+impl Observer {
+    fn prepare() -> Option<Self> {
+        service::Broker::temporary()
+            .map(Self::Temporary)
+            .or_else(|| etw::Trace::prepare().ok().map(Self::Direct))
+            .or_else(|| service::Broker::prepare().map(Self::Installed))
+    }
+
+    fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> Option<()> {
+        match self {
+            Self::Direct(trace) => trace.attach(pid, handle, None),
+            Self::Installed(pipe) | Self::Temporary(pipe) => pipe.attach(pid),
+        }
+    }
+
+    fn finish(self) -> Option<etw::Changes> {
+        match self {
+            Self::Direct(trace) => Some(trace.finish()),
+            Self::Installed(pipe) | Self::Temporary(pipe) => pipe.finish(),
+        }
+    }
 }
 
 pub(crate) struct WriteJournal {
@@ -245,11 +270,7 @@ impl WriteJournal {
             (root.is_dir() && root.parent().is_some()).then_some((*a, p.to_string(), root))
         }));
         let mut journal = Self::start(roots);
-        journal.trace = etw::Trace::prepare()
-            .ok()
-            .map(Observer::Direct)
-            .or_else(|| service::Broker::prepare().map(Observer::Installed))
-            .map(|observer| (observer, folder.to_owned()));
+        journal.trace = Observer::prepare().map(|observer| (observer, folder.to_owned()));
         journal
     }
 
@@ -278,15 +299,11 @@ impl WriteJournal {
     }
 
     pub(crate) fn attach(&mut self, pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) {
-        if let Some((observer, _)) = self.trace.as_mut() {
-            let ok = match observer {
-                Observer::Direct(trace) => trace.attach(pid, handle, None),
-                Observer::Installed(pipe) => pipe.attach(pid),
-            };
-            if ok.is_none() {
-                self.trace = None;
-                self.incomplete = true;
-            }
+        if let Some((observer, _)) = self.trace.as_mut()
+            && observer.attach(pid, handle).is_none()
+        {
+            self.trace = None;
+            self.incomplete = true;
         }
     }
 
@@ -301,12 +318,9 @@ impl WriteJournal {
                 ..Default::default()
             });
         if let Some((trace, folder)) = self.trace.take() {
-            match trace {
-                Observer::Direct(trace) => evidence.include(trace.finish(), &folder),
-                Observer::Installed(pipe) => match pipe.finish() {
-                    Some(changes) => evidence.include(changes, &folder),
-                    None => evidence.coverage = Coverage::Incomplete,
-                },
+            match trace.finish() {
+                Some(changes) => evidence.include(changes, &folder),
+                None => evidence.coverage = Coverage::Incomplete,
             }
         }
         if self.incomplete {

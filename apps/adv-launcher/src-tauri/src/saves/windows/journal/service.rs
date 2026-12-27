@@ -1,10 +1,12 @@
 //! Optional machine installation. The same installed image enters the service
 //! dispatcher before Tauri starts. The broker never opens player files or keys.
 //! One local connection can observe one same-user game until disconnection.
+mod session;
 use super::{
     etw::{Changes, Trace},
     native,
 };
+pub(super) use session::authorize;
 use std::{
     fs::File,
     io::{Read, Write},
@@ -99,6 +101,21 @@ fn ready(file: &File, n: u32, timeout: Duration) -> bool {
 }
 
 fn connect(name: PCWSTR) -> Option<File> {
+    // A second game may follow a check while the broker finishes disconnecting.
+    for _ in 0..4 {
+        if let Some(file) = open_local(name) {
+            return Some(file);
+        }
+        // SAFETY: immediately follows the failed CreateFileW on this thread.
+        if unsafe { GetLastError() } != ERROR_PIPE_BUSY {
+            break;
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+    None
+}
+
+fn open_local(name: PCWSTR) -> Option<File> {
     // SAFETY: local pipe with explicit access. No write or identification
     // before verifying the running SCM service, even on a name collision.
     unsafe {
@@ -120,10 +137,18 @@ fn connect(name: PCWSTR) -> Option<File> {
 pub(super) struct Broker(File);
 impl Broker {
     pub(super) fn prepare() -> Option<Self> {
-        let mut file = connect(PIPE)?;
+        let file = connect(PIPE)?;
         if !verified_server(file.as_raw_handle()) {
             return None;
         }
+        Self::handshake(file)
+    }
+
+    pub(super) fn temporary() -> Option<Self> {
+        session::connect_active().and_then(Self::handshake)
+    }
+
+    fn handshake(mut file: File) -> Option<Self> {
         file.write_all(&[1]).ok()?;
         if !ready(&file, 1, Duration::from_secs(8)) {
             return None;
@@ -144,7 +169,7 @@ impl Broker {
     pub(super) fn finish(mut self) -> Option<Changes> {
         self.0.write_all(&[0]).ok()?;
         let mut bytes = [0; 4];
-        if !ready(&self.0, 4, Duration::from_secs(4)) {
+        if !ready(&self.0, 4, Duration::from_secs(12)) {
             return None;
         }
         self.0.read_exact(&mut bytes).ok()?;
@@ -200,7 +225,7 @@ fn as_caller<T>(pipe: &File, inspect: impl FnOnce() -> Option<T>) -> Option<T> {
     }
 }
 
-fn serve(mut pipe: &File) -> Option<()> {
+fn serve(mut pipe: &File, expected: Option<u32>) -> Option<()> {
     let mut client = 0;
     if !ready(pipe, 1, Duration::from_secs(2)) {
         return None;
@@ -213,7 +238,10 @@ fn serve(mut pipe: &File) -> Option<()> {
     {
         return None;
     }
-    // SAFETY: current process is the SCM-started binary.
+    if expected.is_some_and(|pid| client != pid) {
+        return None;
+    }
+    // SAFETY: the current process is the service or consented observer.
     let installed = native::image(unsafe { GetCurrentProcess() }, false)?;
     let (caller, owner) = as_caller(pipe, || {
         let launcher = process(client)?;
@@ -234,10 +262,7 @@ fn serve(mut pipe: &File) -> Option<()> {
     let (target, session_id) = as_caller(pipe, || {
         let game = process(pid)?;
         let session_id = session(pid)?;
-        if client == pid
-            || session(client)? != session_id
-            || owner != native::owner(game.as_raw_handle())?
-        {
+        if session(client)? != session_id || owner != native::owner(game.as_raw_handle())? {
             return None;
         }
         Some((game, session_id))
@@ -315,6 +340,37 @@ fn listen(name: PCWSTR) -> Option<File> {
     }
 }
 
+fn dispatch(pipe: File, expected: Option<u32>, alive: impl Fn() -> bool) {
+    // A temporary observer which never established a session must not
+    // remain elevated for the entire lifetime of its launcher.
+    let start = Instant::now();
+    let mut established = expected.is_none();
+    while !STOP.load(Ordering::Relaxed)
+        && alive()
+        && (established || start.elapsed() < Duration::from_secs(20))
+    {
+        let handle = pipe.as_raw_handle();
+        // SAFETY: a nonblocking local server handle. Only this thread connects and disconnects it.
+        let status = unsafe {
+            if ConnectNamedPipe(handle, null_mut()) == 0 {
+                GetLastError()
+            } else {
+                ERROR_PIPE_LISTENING
+            }
+        };
+        if matches!(status, ERROR_PIPE_CONNECTED | ERROR_NO_DATA) {
+            if status == ERROR_PIPE_CONNECTED {
+                established |= serve(&pipe, expected).is_some();
+            }
+            unsafe {
+                DisconnectNamedPipe(handle);
+            }
+        } else {
+            thread::sleep(Duration::from_millis(150))
+        }
+    }
+}
+
 unsafe extern "system" fn control(
     code: u32,
     _: u32,
@@ -345,27 +401,7 @@ unsafe extern "system" fn main_service(_: u32, _: *mut *mut u16) {
         unsafe {
             SetServiceStatus(status, &state);
         }
-        while !STOP.load(Ordering::Relaxed) {
-            let handle = pipe.as_raw_handle();
-            // SAFETY: a nonblocking local server handle. Only this thread connects and disconnects it.
-            let status = unsafe {
-                if ConnectNamedPipe(handle, null_mut()) == 0 {
-                    GetLastError()
-                } else {
-                    ERROR_PIPE_LISTENING
-                }
-            };
-            if matches!(status, ERROR_PIPE_CONNECTED | ERROR_NO_DATA) {
-                if status == ERROR_PIPE_CONNECTED {
-                    serve(&pipe);
-                }
-                unsafe {
-                    DisconnectNamedPipe(handle);
-                }
-            } else {
-                thread::sleep(Duration::from_millis(150))
-            }
-        }
+        dispatch(pipe, None, || true);
     } else {
         state.dwWin32ExitCode = ERROR_OPEN_FAILED;
     }
@@ -377,7 +413,25 @@ unsafe extern "system" fn main_service(_: u32, _: *mut *mut u16) {
     }
 }
 
-pub(crate) fn run() {
+/// Service and consent modes never initialize the webview, single-instance
+/// plugin, network or any code capable of starting a game.
+pub(crate) fn enter() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    match args.next().as_deref().and_then(|s| s.to_str()) {
+        Some("--save-observer-service") => run(),
+        Some("--save-observer-session") => {
+            if let Some(pid) = args.next().and_then(|s| s.to_str()?.parse::<u32>().ok())
+                && args.next().is_none()
+            {
+                session::run(pid);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+fn run() {
     let table = [
         SERVICE_TABLE_ENTRYW {
             lpServiceName: NAME.cast_mut(),

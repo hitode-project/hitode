@@ -3,6 +3,7 @@
   import { invokeHost, onHostEvent } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
   import SettingsSwitch from "./SettingsSwitch.svelte";
+  import WindowsObserver from "./WindowsObserver.svelte";
 
   type Preferences = {
     background: boolean;
@@ -70,6 +71,7 @@
       <button class="quiet" onclick={() => void update()}>{t("重试")}</button>
     </p>
   {/if}
+  <WindowsObserver />
 </section>
 
 <style>

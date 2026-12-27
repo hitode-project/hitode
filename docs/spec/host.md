@@ -753,6 +753,12 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-SAVE-17 Windows observer consent
+
+**Rule**: Only an explicit player action may request temporary observer elevation. The helper MUST accept only the requesting launcher, exit with it and never launch games. Verification MUST require both disposable writes in the real process trace without reported loss.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ### HOST-SAVE-16 Process attribution for native saves
 
 **Rule**: The machine observer MUST accept only local connections from its installed launcher image for a target in the same user account and session. Process evidence MUST exclude unrelated writers and other users' registry paths, including across PID reuse. Unapproved journal hints MUST stay local and distinguish known game writes from unattributed changes.

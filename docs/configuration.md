@@ -48,6 +48,23 @@ pause external detection, review pending transfers or exit Hitode. Signing in
 starts Hitode in the background only if you enable that option. Turn off
 the tray option to exit when the window closes.
 
+In **Windows companion** or the tracked locations on a game's Saves page,
+use **Run check** to test ETW. The check briefly writes a disposable file and
+a volatile registry value under the current account. It uses the same event
+reader as a game. Both events must arrive without reported loss. The check
+does not start a game or add a location to the save profile.
+
+For a current-user or portable install, choose the authorization button to
+request Windows consent for this session. Hitode first tries existing access
+and the installed service. Only the observer may request elevation. The
+launcher and all games keep their usual rights. Consent lasts while Hitode
+is running, including time in the tray. Exit from the tray to end it. For
+persistent access choose the all-users installer and its default Program
+Files location. A standard account may need an administrator to approve the
+request. Declining it leaves directory observation and known backups usable.
+An attributed write and a file changed by an unknown writer are labeled
+separately. Review new locations before including them in backups.
+
 External detection periodically checks for the registered main executable
 in its library folder. It can follow one game at a time, including launches
 from Explorer or another launcher. An external start skips pre-launch sync

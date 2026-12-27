@@ -130,11 +130,7 @@ fn post_text(text: String) -> Result<usize, String> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(windows)]
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "--save-observer-service")
-    {
-        saves::windows::journal::service::run();
+    if saves::windows::journal::service::enter() {
         return;
     }
     #[cfg(mobile)]
@@ -455,6 +451,7 @@ pub fn run() {
         game_windows::shortcut::windows_take_launch,
         game_windows::shortcut::windows_launch_command,
         game_windows::tray::windows_companion,
+        saves::windows::journal::check::windows_check_observer,
         game_windows::tray::windows_take_sync_target,
         saves::game_save_profile,
         saves::save_profile_ignore,

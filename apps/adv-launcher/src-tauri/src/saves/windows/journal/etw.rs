@@ -133,7 +133,7 @@ impl Context {
                 }
                 return;
             }
-            if !matches!(id, 12 | 14 | 16 | 30) {
+            if !matches!(id, 12 | 13 | 14 | 16 | 30) {
                 return;
             }
             let Some(object) = number(event, w!("FileObject")) else {
@@ -148,15 +148,18 @@ impl Context {
                         && path.len() < 2048
                     {
                         if self.opened.len() >= 4096 {
+                            // Deferred closes can run on a different thread or PID.
+                            // Resume with fresh objects instead of starving every
+                            // later save in a long-running game.
                             self.changes.incomplete = true;
-                            return;
+                            self.opened.clear();
                         }
                         self.opened.insert((pid, object), path);
                     } else {
                         self.changes.incomplete = true;
                     }
                 }
-                14 => {
+                13 | 14 => {
                     self.opened.remove(&(pid, object));
                 }
                 16 => {
@@ -215,6 +218,73 @@ unsafe extern "system" fn receive(event: *mut EVENT_RECORD) {
         let event = &*event;
         let context = &mut *event.UserContext.cast::<Context>();
         context.record(event);
+    }
+}
+
+/// EVENT_FILTER_EVENT_ID has a flexible array. Give it storage for every
+/// requested ID but advertise only the initialized prefix.
+#[repr(C)]
+struct EventIds {
+    include: bool,
+    reserved: u8,
+    count: u16,
+    ids: [u16; 6],
+}
+
+fn enable(
+    handle: CONTROLTRACE_HANDLE,
+    provider: GUID,
+    mask: u64,
+    ids: &[u16],
+) -> std::io::Result<()> {
+    let mut filter = EventIds {
+        include: true,
+        reserved: 0,
+        count: ids.len() as u16,
+        ids: [0; 6],
+    };
+    filter.ids[..ids.len()].copy_from_slice(ids);
+    let mut descriptor = EVENT_FILTER_DESCRIPTOR {
+        Ptr: std::ptr::from_ref(&filter) as u64,
+        Size: (std::mem::offset_of!(EVENT_FILTER_EVENT_ID, Events) + size_of_val(ids)) as u32,
+        Type: EVENT_FILTER_TYPE_EVENT_ID,
+    };
+    let params = ENABLE_TRACE_PARAMETERS {
+        Version: ENABLE_TRACE_PARAMETERS_VERSION_2,
+        EnableFilterDesc: &mut descriptor,
+        FilterDescCount: 1,
+        ..Default::default()
+    };
+    let start = |options| {
+        // SAFETY: the OS copies the descriptor and filter from stack storage
+        // during this synchronous call. Only this controller owns the session.
+        unsafe {
+            EnableTraceEx2(
+                handle,
+                &provider,
+                EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                TRACE_LEVEL_VERBOSE as u8,
+                mask,
+                0,
+                2000,
+                options,
+            )
+        }
+    };
+    let mut status = start(&params);
+    // Older provider implementations can reject event-ID filtering. In that
+    // case retain keyword selection and the same checks in the consumer.
+    if matches!(
+        status,
+        windows_sys::Win32::Foundation::ERROR_INVALID_PARAMETER
+            | windows_sys::Win32::Foundation::ERROR_NOT_SUPPORTED
+    ) {
+        status = start(null());
+    }
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status as i32))
     }
 }
 
@@ -279,30 +349,16 @@ impl Trace {
             return Err(std::io::Error::last_os_error());
         }
         trace.consumer = reader;
-        // Create/write/rename, SetValue, process start/stop. Never request
-        // registry query values, command lines or file contents.
-        for (provider, mask) in [
-            (FILE, 0x20 | 0x80 | 0x200 | 0x800 | 0x1000),
-            (REG, 0x100),
-            (PROCESS, 0x10),
-        ] {
-            // SAFETY: only OS manifest providers on this owned session.
-            let status = unsafe {
-                EnableTraceEx2(
-                    handle,
-                    &provider,
-                    EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                    TRACE_LEVEL_VERBOSE as u8,
-                    mask,
-                    0,
-                    2000,
-                    null(),
-                )
-            };
-            if status != 0 {
-                return Err(std::io::Error::from_raw_os_error(status as i32));
-            }
-        }
+        // The FileIo keyword is needed for Close. Exclude reads, queries
+        // and directory enumeration before they reach the real-time buffers.
+        enable(
+            handle,
+            FILE,
+            0x20 | 0x80 | 0x200 | 0x800 | 0x1000,
+            &[12, 13, 14, 16, 27, 30],
+        )?;
+        enable(handle, REG, 0x100, &[5])?;
+        enable(handle, PROCESS, 0x10, &[1, 2])?;
         Ok(trace)
     }
 
@@ -518,6 +574,23 @@ mod tests {
         ctx.created = 0;
         send(&mut ctx, FILE, 16, 1, 42, vec![0; 48]);
         assert!(ctx.changes.incomplete);
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn lost_closes_do_not_starve_late_writes() {
+        let mut ctx = Context {
+            root: 42,
+            pids: BTreeSet::from([42]),
+            opened: (1..=4096).map(|i| ((42, i), "asset".into())).collect(),
+            ..Default::default()
+        };
+        let name = "studio\\late.sav";
+        send(&mut ctx, FILE, 12, 1, 42, with_name(vec![0; 32], name));
+        send(&mut ctx, FILE, 16, 1, 42, vec![0; 48]);
+        assert!(ctx.changes.incomplete && ctx.changes.files.contains(name));
+        send(&mut ctx, FILE, 13, 1, 42, vec![0; 28]);
+        assert!(ctx.opened.is_empty());
     }
 
     // spec: HOST-SAVE-15, HOST-SAVE-16
