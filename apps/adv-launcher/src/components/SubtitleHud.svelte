@@ -12,7 +12,7 @@
   import type { Area } from "../lib/screen.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
-  import { compose, endsDialogue, originalLang, remember, type Dialogue, type Reading } from "../lib/subtitles";
+  import { compose, endsDialogue, originalLang, remember, surroundings, type Dialogue, type Reading } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
     translationStream, translationTarget, type TranslationConfig, type Usage, type Vocabulary,
@@ -251,6 +251,7 @@
   });
   // Pin only the display. Reading, history and the active stream continue normally.
   const display = $derived(current && {
+    entry: current,
     text: current.text, source: current.source,
     translation: current === pending && (panel || partial) ? partial : current.translation,
     language: current === pending ? target?.lang : current.language,
@@ -408,6 +409,7 @@
       } else {
         pending.translation = value;
         pending.language = target?.lang ?? "";
+        pending.target = target?.id;
       }
       pending = undefined;
       partial = "";
@@ -441,7 +443,9 @@
       stream?.submit(undefined, "normal", finish);
       return;
     }
-    const mode = item !== live ? "history" : manual && item.translation ? "retry" : "normal";
+    const mode = item !== live
+      ? { history: surroundings(history, item, instructions.target, service.contextTurns) }
+      : manual && item.translation ? "retry" : "normal";
     stream?.submit({
       text: item.text, readyAt: manual ? 0 : live?.readyAt ?? 0, revision: service.revision, instructions,
     }, mode, finish);
@@ -452,6 +456,7 @@
   function finishInHistory(entry: Dialogue | undefined) {
     if (!entry || !history.includes(entry)) return;
     const language = target?.lang ?? "";
+    const id = target?.id;
     entry.finishing = true;
     return ({ text, error, usage: totals }: { text: string; error: string | null; usage?: Usage }) => {
       entry.finishing = false;
@@ -459,6 +464,7 @@
       if (error || entry.translation) return;
       entry.translation = text;
       entry.language = language;
+      entry.target = id;
     };
   }
 
@@ -568,9 +574,11 @@
     }
   }
   function translateSelection(word: string) {
+    // The displayed line can be older than the live one.
+    const line = visible?.entry;
     if (!panel) onopen();
     pickTab("text");
-    selected = { text: word, source: t("选中文字"), translation: "" };
+    selected = { text: word, source: t("选中文字"), translation: "", within: line?.within ?? line };
     // The native menu may stay open across a new automatic request. Keep
     // its action usable without discarding the in-flight dialogue.
     if (pending) queuedSelection = selected;

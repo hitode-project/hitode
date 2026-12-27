@@ -405,6 +405,7 @@ async fn test_connection(mut config: Config) -> Result<(bool, bool), Error> {
         &config,
         &instructions,
         &[],
+        None,
         "こんにちは。",
         &mut call,
         |_| {},

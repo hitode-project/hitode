@@ -94,7 +94,7 @@ fn each_protocol_keeps_the_prefix_and_uses_only_its_own_auth() {
             ..Default::default()
         };
         let build = |config: &Config, context: &[Turn], text: &str| {
-            let req = request(&client, config, &instructions, context, text)
+            let req = request(&client, config, &instructions, context, None, text)
                 .unwrap()
                 .build()
                 .unwrap();
@@ -262,10 +262,62 @@ fn prompt_places_each_table_once_without_reinterpreting_entries() {
 
 // spec: HOST-OVL-11
 #[test]
+fn an_excerpt_carries_its_line_apart_from_the_text_to_translate() {
+    let client = client().unwrap();
+    for (protocol, base, system, text) in [
+        (
+            Protocol::OpenAI,
+            "https://api.openai.com/v1",
+            "/messages/0/content",
+            "/messages/1/content",
+        ),
+        (
+            Protocol::Gemini,
+            "https://generativelanguage.googleapis.com/v1beta",
+            "/systemInstruction/parts/0/text",
+            "/contents/0/parts/0/text",
+        ),
+        (
+            Protocol::Claude,
+            "https://api.anthropic.com/v1",
+            "/system",
+            "/messages/0/content",
+        ),
+    ] {
+        let config = Config {
+            protocol,
+            base_url: base.into(),
+            model: "sample".into(),
+            system_prompt: "Translate into {target}.".into(),
+            ..Default::default()
+        };
+        // A line is game text, so a placeholder in it stays as it is.
+        let line = Some("橋を{names}かける。");
+        let req = request(
+            &client,
+            &config,
+            &Instructions::default(),
+            &[],
+            line,
+            "かける",
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+        let body: Value = serde_json::from_slice(req.body().unwrap().as_bytes().unwrap()).unwrap();
+        let system = body.pointer(system).unwrap().as_str().unwrap();
+        assert!(system.starts_with("Translate into ."));
+        assert!(system.ends_with("\n橋を{names}かける。"));
+        assert_eq!(body.pointer(text).unwrap(), "かける");
+    }
+}
+
+// spec: HOST-OVL-11
+#[test]
 fn gateway_settings_follow_each_wire_format() {
     let client = client().unwrap();
     let body = |config: &Config| -> Value {
-        let req = request(&client, config, &Instructions::default(), &[], "test")
+        let req = request(&client, config, &Instructions::default(), &[], None, "test")
             .unwrap()
             .build()
             .unwrap();
@@ -497,6 +549,7 @@ fn gateway_retries_only_explicitly_rejected_options_and_reports_http_failures() 
                 &config,
                 &Instructions::default(),
                 &[],
+                None,
                 "test",
                 &mut call,
                 |_| {}
@@ -522,6 +575,7 @@ fn gateway_retries_only_explicitly_rejected_options_and_reports_http_failures() 
                     &config,
                     &Instructions::default(),
                     &[],
+                    None,
                     "test",
                     &mut call,
                     |_| {}

@@ -235,6 +235,10 @@ export interface Dialogue {
   source: string;
   translation: string;
   language?: string;
+  /** The target the translation was made for. */
+  target?: string | undefined;
+  /** The line a selection was taken from. */
+  within?: Dialogue | undefined;
   /** Its request is still running behind a newer line. */
   finishing?: boolean;
 }
@@ -244,4 +248,26 @@ export interface Dialogue {
 export function remember(history: Dialogue[], item: Dialogue) {
   if (history.length === 64) history.pop();
   history.unshift(item);
+}
+
+export interface Surroundings {
+  /** Translated lines, oldest first. */
+  turns: [string, string][];
+  /** The whole line, if the text is only a part of it. */
+  line?: string;
+}
+
+/** What a history line or a selection needs to be understood. An excerpt gets
+ * its own line, a whole line the ones before it. */
+export function surroundings(history: Dialogue[], item: Dialogue, target: string, limit: number): Surroundings {
+  const line = item.within ?? item;
+  const excerpt = item.text !== line.text;
+  const turns: [string, string][] = [];
+  // The newest line comes first. One that isn't in the history yet follows them all.
+  for (const entry of excerpt ? [line] : history.slice(history.indexOf(line) + 1)) {
+    if (turns.length === limit) break;
+    // A repeated line would only hand its old translation back.
+    if (entry.translation && entry.target === target && entry.text !== item.text) turns.unshift([entry.text, entry.translation]);
+  }
+  return excerpt ? { turns, line: line.text } : { turns };
 }
