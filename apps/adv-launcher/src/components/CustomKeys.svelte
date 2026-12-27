@@ -678,7 +678,7 @@
   {:else if item.binding.kind === "sys" && item.binding.sys === "menu"}
     <Icon name="menu" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else if item.binding.kind === "sys" && item.binding.sys.startsWith("subtitle-")}
-    <Icon name={item.binding.sys === "subtitle-hide" ? "eye" : item.binding.sys === "subtitle-history" ? "clock" : "translate"} size={18} />
+    <Icon name={item.binding.sys === "subtitle-hide" ? "captions" : item.binding.sys === "subtitle-history" ? "clock" : "translate"} size={18} />
   {:else if item.binding.kind === "sys" && item.binding.sys === "kbd"}
     <Icon name="keyboard" size={Math.round(16 * Math.min(1.25, Math.max(0.85, item.scale)))} />
   {:else}

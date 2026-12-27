@@ -9,7 +9,7 @@ function cornerInset(radius: number, depth: number): number {
 export const SUBTITLE_BINDINGS = [
   { kind: "sys", sys: "subtitle-translate", label: "翻译本句" },
   { kind: "sys", sys: "subtitle-history", label: "字幕回看" },
-  { kind: "sys", sys: "subtitle-hide", label: "显示或隐藏字幕" },
+  { kind: "sys", sys: "subtitle-hide", label: "字幕显隐" },
 ] as const;
 export type SubtitleAction = (typeof SUBTITLE_BINDINGS)[number]["sys"];
 
@@ -537,7 +537,8 @@ function validBinding(raw: unknown, extra: SystemKeyKind[] = []): KeyBinding | n
   }
   const sys = b.sys as SystemKeyKind;
   if (b.kind === "sys" && (sys === "menu" || sys === "hide" || sys === "kbd" || extra.includes(sys))) {
-    return { kind: "sys", sys, label: b.label };
+    // Saved layouts keep the label of their time.
+    return { kind: "sys", sys, label: SUBTITLE_BINDINGS.find(key => key.sys === sys)?.label ?? b.label };
   }
   return null;
 }

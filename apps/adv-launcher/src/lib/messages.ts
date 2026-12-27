@@ -645,7 +645,7 @@ export const messages: Record<string, [string, string]> = {
   "选中文字": ["Selected text", "選択したテキスト"],
   "取消选择": ["Clear selection", "選択を解除"],
   "仅显示译文": ["Translation only", "訳文のみ表示"],
-  "显示或隐藏字幕": ["Toggle subtitles", "字幕表示切替"],
+  "字幕显隐": ["Toggle subtitles", "字幕切替"],
   "显示字幕": ["Show subtitles", "字幕を表示"],
   "隐藏字幕时暂停自动翻译，仍可回看原文。": ["Hiding subtitles pauses auto-translation and keeps the original text in history.", "字幕を隠すと自動翻訳は一時停止し、原文は履歴に残ります。"],
   "隐藏字幕": ["Hide subtitles", "字幕を隠す"],

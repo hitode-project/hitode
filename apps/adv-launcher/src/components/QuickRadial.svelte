@@ -521,8 +521,12 @@
     transform: translate(-50%, -50%);
     font-size: calc(12.5px * var(--k));
     font-weight: 500;
-    line-height: 1;
-    white-space: nowrap;
+    /* A wedge is about 60 points wide here: longer labels take a second line. */
+    max-width: calc(70px * var(--k));
+    width: max-content;
+    line-height: 1.15;
+    text-align: center;
+    text-wrap: balance;
     transition:
       transform 60ms ease-out,
       color 60ms ease-out,
