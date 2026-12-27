@@ -1,4 +1,6 @@
 //! Wait on process handles so closing Hitode never terminates a game.
+mod job;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStringExt;
@@ -7,7 +9,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
@@ -19,6 +21,7 @@ use windows_sys::Win32::System::Threading::{
 pub(super) struct Process {
     id: u32,
     handle: OwnedHandle,
+    job: Option<job::Job>,
 }
 
 /// Check again before replacing live saves, even while external session
@@ -110,25 +113,31 @@ impl Process {
         command.current_dir(cwd);
         // The player supplies the argument tail with Windows quoting. The
         // program itself is always an absolute .exe selected by the host.
-        if !args.is_empty() {
-            command.raw_arg(args);
-        }
-        Self::spawn(command)
+        Self::spawn(command, args)
     }
 
-    fn spawn(mut command: Command) -> io::Result<Self> {
+    fn spawn(mut command: Command, tail: &str) -> io::Result<Self> {
+        // A restrictive parent job may disallow nesting. A failed
+        // CreateProcessW has started no game, so ordinary launch is safe.
+        if let Ok(process) = job::Job::launch(&command, tail) {
+            return Ok(process);
+        }
+        if !tail.is_empty() {
+            command.raw_arg(tail);
+        }
         #[cfg(test)]
         command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
         let child = command.spawn()?;
         Ok(Self {
             id: child.id(),
             handle: child.into(),
+            job: None,
         })
     }
 
     pub(super) fn with_locale(exe: &Path, le: &Path, guid: &str, args: &str) -> io::Result<Self> {
         let command = locale_command(le, exe, guid, args)?;
-        let launcher = Self::spawn(command)?;
+        let launcher = Self::spawn(command, "")?;
         launcher.await_target(exe)
     }
 
@@ -138,7 +147,8 @@ impl Process {
         let started = Instant::now();
         let mut exited = None;
         while started.elapsed() < Duration::from_secs(30) {
-            if let Some(game) = Self::running(exe)? {
+            if let Some(mut game) = Self::running(exe)? {
+                game.job = self.job.filter(|job| job.includes(&game));
                 return Ok(game);
             }
             // SAFETY: self retains the launcher's process handle throughout.
@@ -182,6 +192,7 @@ impl Process {
             if candidate(&OsString::from_wide(&name[..end]))
                 && let Some(process) = Self::open(row.th32ProcessID)
                 && let Some(game) = process.image().as_deref().and_then(&identify)
+                && super::WriteJournal::same_player(process.id, process.handle.as_raw_handle())
             {
                 found = Some((process, game));
             }
@@ -205,6 +216,7 @@ impl Process {
         Some(Self {
             id,
             handle: unsafe { OwnedHandle::from_raw_handle(raw) },
+            job: None,
         })
     }
 
@@ -250,15 +262,55 @@ impl Process {
             .ok()
     }
 
-    /// Keep the parent's process handle through the snapshot so Windows
-    /// cannot reuse its PID before we discover its still-running children.
-    pub(super) fn wait(self, folder: &Path) -> io::Result<u32> {
-        let mut pending = vec![self];
+    fn belongs_to(&self, folder: &Path) -> bool {
+        self.image().is_some_and(|image| image.starts_with(folder))
+            && super::WriteJournal::same_player(self.id, self.handle.as_raw_handle())
+    }
+
+    /// Leave games started by another launcher in their original jobs.
+    /// Take snapshots while parents are alive and retain every discovered
+    /// process handle through its final scan, including intermediate launchers.
+    fn discover(active: &mut HashMap<u32, Self>, folder: &Path) -> io::Result<()> {
+        let mut children = HashMap::<_, Vec<_>>::new();
+        visit(|row| {
+            children
+                .entry(row.th32ParentProcessID)
+                .or_default()
+                .push(row.th32ProcessID)
+        })?;
+        let mut pending: Vec<_> = active.keys().copied().collect();
+        let mut seen: HashSet<_> = active.keys().copied().collect();
+        while let Some(parent) = pending.pop() {
+            for id in children.remove(&parent).unwrap_or_default() {
+                if seen.insert(id)
+                    && let Some(child) = Self::open(id)
+                    && child.belongs_to(folder)
+                {
+                    active.insert(id, child);
+                    pending.push(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn wait(mut self, folder: &Path) -> io::Result<u32> {
+        let job = self.job.take();
+        let mut active = HashMap::from([(self.id, self)]);
         let mut status = 0;
-        while let Some(current) = pending.pop() {
+        while let Some(current) = active.values().next() {
+            let id = current.id;
             let process = current.handle.as_raw_handle();
-            // SAFETY: current owns the process handle until after the query.
-            if unsafe { WaitForSingleObject(process, INFINITE) } != WAIT_OBJECT_0 {
+            let timeout = if job.is_some() { INFINITE } else { 250 };
+            // SAFETY: active retains the handle until after the exit query.
+            let result = unsafe { WaitForSingleObject(process, timeout) };
+            if job.is_none() {
+                Self::discover(&mut active, folder)?;
+            }
+            if result == WAIT_TIMEOUT {
+                continue;
+            }
+            if result != WAIT_OBJECT_0 {
                 return Err(io::Error::last_os_error());
             }
             let mut code = 0;
@@ -269,14 +321,12 @@ impl Process {
             if code != 0 {
                 status = code;
             }
-            visit(|row| {
-                if row.th32ParentProcessID == current.id
-                    && let Some(child) = Process::open(row.th32ProcessID)
-                    && child.image().is_some_and(|image| image.starts_with(folder))
-                {
-                    pending.push(child);
-                }
-            })?;
+            active.remove(&id);
+            if let Some(job) = &job
+                && let Some(child) = job.next(folder)?
+            {
+                active.insert(child.id, child);
+            }
         }
         Ok(status)
     }

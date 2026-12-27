@@ -322,6 +322,8 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first.
+
 ### HOST-LIB-15 Windows companion
 
 **Rule**: External sessions MUST match a registered executable by canonical path. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Exiting Hitode MUST leave native games running.
@@ -770,6 +772,8 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 **Rule**: Windows MUST arm available observers before native launch, report late attachment and retain only bounded save candidates. New destinations outside the game and registry trees MUST require local approval, even with process attribution. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
 **Applies to**: Launcher, Windows
 **Verification**: Test
+
+A failure to store new suggestions MUST NOT skip the independent backup of previously authorized locations.
 
 ### HOST-SAVE-14 Native save revisions
 

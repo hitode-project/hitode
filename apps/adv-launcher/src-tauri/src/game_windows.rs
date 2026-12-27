@@ -59,6 +59,23 @@ fn entry(folder: &Path, file: &str) -> io::Result<PathBuf> {
     Ok(target)
 }
 
+/// "Run another file" starts a tool in the registered game's environment.
+/// Only changing the main program can change the save identity. Preflight,
+/// explicit bindings, automatic backups and sync must all use that program.
+fn launch_paths(
+    folder: &Path,
+    main: &str,
+    selected: Option<&str>,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let folder = folder.canonicalize()?;
+    let program = entry(&folder, main)?;
+    let target = match selected {
+        Some(other) => entry(&folder, other)?,
+        None => program.clone(),
+    };
+    Ok((program, target))
+}
+
 #[tauri::command]
 pub(crate) async fn start_game(
     app: AppHandle,
@@ -70,7 +87,7 @@ pub(crate) async fn start_game(
     locale_profile: Option<String>,
 ) -> Result<(), String> {
     let lease = app.state::<Activity>().acquire()?;
-    let (folder, file) = {
+    let (folder, main) = {
         let state = app.state::<Mutex<Library>>();
         let library = state.lock().unwrap();
         let game = library
@@ -78,24 +95,26 @@ pub(crate) async fn start_game(
             .iter()
             .find(|game| game.id == id)
             .ok_or("Game not found")?;
-        (game.folder.clone(), exe.unwrap_or_else(|| game.exe.clone()))
+        (game.folder.clone(), game.exe.clone())
     };
     let locale_emulator = locale_emulator.filter(|path| !path.as_os_str().is_empty());
-    let exe = game_storage::worker(move || {
-        let exe = entry(&folder.canonicalize()?, &file)?;
-        if Process::running(&exe)?.is_some() {
+    let (program, exe) = game_storage::worker(move || {
+        let (program, exe) = launch_paths(&folder, &main, exe.as_deref())?;
+        if Process::running(&exe)?.is_some()
+            || (program != exe && Process::running(&program)?.is_some())
+        {
             return Err(io::Error::other(
                 "A game or file operation is already running.",
             ));
         }
-        Ok(exe)
+        Ok((program, exe))
     })
     .await?;
     let game_folder = exe.parent().unwrap().to_owned();
     let working_directory = working_directory
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
-    let (_, revert) = save_sets::prepare_for_launch(&app, &id, exe.clone()).await?;
+    let (_, revert) = save_sets::prepare_for_launch(&app, &id, program).await?;
     let observed_folder = game_folder.clone();
     let process = game_storage::worker(move || {
         let journal = WriteJournal::begin(&observed_folder);
@@ -158,6 +177,18 @@ fn watch(
     });
 }
 
+fn backup_progress(
+    discovery: Result<(), String>,
+    backup: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    // The existing profile and permission checks are still authoritative if
+    // writing new hints failed. Never skip the known backup for that reason.
+    if let Err(error) = discovery {
+        log::warn!("Could not record native save candidates: {error}");
+    }
+    backup()
+}
+
 fn finish(
     app: &AppHandle,
     id: &str,
@@ -189,12 +220,25 @@ fn finish(
     {
         eprintln!("could not save play session: {error}");
     }
-    let pending = if let Some(set_id) = revert {
+    let pending = if result.is_err() {
+        // The process tree could still be writing. In particular, do not
+        // switch a temporary save set until a clean end has been observed.
+        tray::notify(
+            app,
+            [
+                "游戏进程追踪中断。请在游戏关闭后检查存档。",
+                "ゲームの追跡が中断されました。終了後にセーブデータを確認してください。",
+                "Game tracking stopped. Check saved data after the game closes.",
+            ],
+        );
+        None
+    } else if let Some(set_id) = revert {
         save_sets::revert_temporary_set_after_run(app, id, &set_id);
         None
-    } else if let Err(error) = crate::saves::observe_windows(app, id, began, evidence)
-        .and_then(|()| save_sets::backup_after_run(app, id))
-    {
+    } else if let Err(error) = backup_progress(
+        crate::saves::observe_windows(app, id, began, evidence),
+        || save_sets::backup_after_run(app, id),
+    ) {
         let _ = app.emit("backup_failed", error);
         tray::notify(
             app,
@@ -233,6 +277,23 @@ mod tests {
 
     const PROGRAM: &str = "試験 程序.exe";
     const HELPER: &str = "子程序.exe";
+    const RELAY: &str = "relay.exe";
+
+    // spec: HOST-SAVE-14, HOST-SAVE-15
+    #[test]
+    fn failed_discovery_still_runs_the_authorized_backup() {
+        let mut attempted = false;
+        backup_progress(Err("hints unavailable".into()), || {
+            attempted = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(attempted);
+        assert_eq!(
+            backup_progress(Ok(()), || Err("blocked".into())).unwrap_err(),
+            "blocked"
+        );
+    }
 
     // spec: HOST-LIB-14
     #[test]
@@ -242,6 +303,21 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let args = "--exact \"game_windows::tests::native_launch\"";
         match exe.file_name().and_then(|s| s.to_str()) {
+            Some(RELAY) => {
+                // A waits for B, which exits while its child C is still writing.
+                // A direct-child snapshot at A's exit cannot find C.
+                let middle = exe.with_file_name(PROGRAM);
+                assert!(
+                    Command::new(middle)
+                        .raw_arg(args)
+                        .stdout(Stdio::null())
+                        .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+                return;
+            }
             Some(PROGRAM | "LEProc.exe") => {
                 #[expect(
                     clippy::zombie_processes,
@@ -269,7 +345,12 @@ mod tests {
         let folder = root.canonicalize().unwrap();
         let helper = working.join(HELPER);
         let emulator = folder.join("LEProc.exe");
-        for path in [folder.join(PROGRAM), helper.clone(), emulator.clone()] {
+        for path in [
+            folder.join(PROGRAM),
+            helper.clone(),
+            emulator.clone(),
+            folder.join(RELAY),
+        ] {
             if fs::hard_link(&exe, &path).is_err() {
                 fs::copy(&exe, path).unwrap();
             }
@@ -278,6 +359,14 @@ mod tests {
         assert!(Process::launch(&exe, &working.join("missing"), args).is_err());
         let child = Process::launch(&exe, &working, args).unwrap();
         assert_eq!(child.wait(&folder).unwrap(), 23);
+        assert_eq!(fs::read(working.join("child-finished")).unwrap(), b"ok");
+        fs::remove_file(working.join("child-finished")).unwrap();
+        let (main, alternate) = launch_paths(&folder, PROGRAM, Some(RELAY)).unwrap();
+        assert_eq!(main, exe);
+        assert_eq!(alternate, folder.join(RELAY));
+        assert!(launch_paths(&folder, PROGRAM, Some("../bad.exe")).is_err());
+        let relay = Process::launch(&alternate, &working, args).unwrap();
+        assert_eq!(relay.wait(&folder).unwrap(), 23);
         assert_eq!(fs::read(working.join("child-finished")).unwrap(), b"ok");
         let le = Process::launch(&emulator, &working, args).unwrap();
         let target = helper.canonicalize().unwrap();

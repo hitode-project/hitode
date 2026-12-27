@@ -263,6 +263,18 @@ pub(crate) struct WriteJournal {
 }
 
 impl WriteJournal {
+    /// Use the broker's account and session boundary for lifetime tracking too.
+    pub(crate) fn same_player(pid: u32, handle: windows_sys::Win32::Foundation::HANDLE) -> bool {
+        let Some(session) = service::session(pid) else {
+            return false;
+        };
+        // SAFETY: the launcher owns this pseudo-handle throughout the query.
+        let current = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        service::session(std::process::id()) == Some(session)
+            && native::owner(current)
+                .is_some_and(|sid| native::owner(handle).as_ref() == Some(&sid))
+    }
+
     pub(crate) fn begin(folder: &Path) -> Self {
         let mut roots = vec![(Anchor::GameDir, String::new(), folder.to_path_buf())];
         roots.extend(FOLDERS.iter().filter_map(|(a, p, id)| {

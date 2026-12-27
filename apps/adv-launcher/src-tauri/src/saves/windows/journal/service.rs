@@ -294,7 +294,9 @@ fn serve(mut pipe: &File, expected: Option<u32>) -> Option<()> {
     )?;
     pipe.write_all(&[1]).ok()?;
     let _retain = (caller, target);
-    if !ready(pipe, 1, Duration::from_secs(24 * 3600)) {
+    // A suspended PC can resume days later. A closed client pipe or service
+    // stop ends the wait even if the game never sends its completion byte.
+    if !ready(pipe, 1, Duration::MAX) {
         return None;
     }
     let mut done = [0];

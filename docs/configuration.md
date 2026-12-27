@@ -36,6 +36,12 @@ to make a Windows shortcut or an entry in another launcher. The command uses
 It always uses the current main program. A path or extra arguments on this
 command line cannot override that choice.
 
+**Run another file** uses the selected program's launch options and shares the
+main program's save set. To use a different edition, change the main program
+and check its save binding first. Hitode groups newly launched processes in a
+Windows job when available so a short-lived launcher can hand off to a game
+in the same folder. Leaving Hitode open keeps tracking those processes.
+
 Use the game's Saves page to review detected save folders and add a location
 manually. Windows resolves relocated user folders on this PC. Only approve
 specific game folders and game keys under HKCU Software. The launcher keeps
@@ -72,6 +78,11 @@ because the game may already be writing its saves. Extremely short sessions
 can finish between checks. Exiting Hitode leaves the game open and stops
 tracking it. Keep the companion running until the game closes for automatic
 backup and sync. Windows notification settings control whether alerts appear.
+
+External sessions and launches where Windows disallows grouping use process
+snapshots. They can miss a relay that starts and exits between snapshots.
+If discovering new locations fails, Hitode still attempts the ordinary
+backup of previously approved locations.
 
 The launcher checks for an interrupted save transaction before starting a game.
 After play it makes a local backup of changed tracked progress and queues enabled
