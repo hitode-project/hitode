@@ -36,12 +36,23 @@ struct Context {
 
 impl Context {
     fn note(&mut self, path: String) {
+        if path.len() >= 2048 {
+            return;
+        }
+        // Filter game-local writes relative to the executable, just like
+        // directory notifications. An ancestor may itself be named "Temp".
+        let lower = path.to_lowercase();
+        let relative = lower.strip_prefix(&self.folder).unwrap_or(&lower);
+        if !interesting(&relative.replace('\\', "/"), true) {
+            return;
+        }
         if self.changes.files.len() >= LIMIT {
-            self.changes.incomplete = true
-        } else if path.len() < 2048 && interesting(&path.replace('\\', "/"), true) {
+            self.changes.incomplete = true;
+        } else {
             self.changes.files.insert(path);
         }
     }
+
     fn process(&mut self, pid: u32, parent: u32, session: u32, image: &str) {
         if pid == self.root {
             return;
@@ -586,6 +597,20 @@ mod tests {
     fn with_name(mut data: Vec<u8>, name: &str) -> Vec<u8> {
         data.extend(name.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
         data
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn path_filters_start_at_the_game_boundary() {
+        let mut ctx = Context {
+            folder: r"volume\temp\title\".into(),
+            ..Default::default()
+        };
+        let slot = r"Volume\Temp\Title\save001.dat";
+        ctx.note(slot.into());
+        ctx.note(r"Volume\Temp\Title\cache\slot.sav".into());
+        ctx.note(r"Volume\Temp\TitleOther\slot.sav".into());
+        assert_eq!(ctx.changes.files, BTreeSet::from([slot.into()]));
     }
 
     // spec: HOST-SAVE-15, HOST-SAVE-16

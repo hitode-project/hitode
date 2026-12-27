@@ -118,4 +118,5 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Diagnostics_Etw", "Win32_System_Time", "Win32_Security_Authorization",
     "Win32_System_Services", "Win32_System_Pipes", "Win32_System_RemoteDesktop",
     "Win32_System_IO", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_UI_Shell", "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }

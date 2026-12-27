@@ -70,12 +70,7 @@ fn interesting(name: &str, attributed: bool) -> bool {
     }) {
         return false;
     }
-    let Some((parent, file)) = lower
-        .rsplit_once('/')
-        .or_else(|| attributed.then_some(("", lower.as_str())))
-    else {
-        return false;
-    };
+    let (parent, file) = lower.rsplit_once('/').unwrap_or(("", &lower));
     let (stem, ext) = file.rsplit_once('.').unwrap_or((file, ""));
     if matches!(
         ext,
@@ -112,7 +107,10 @@ fn interesting(name: &str, attributed: bool) -> bool {
 
 impl Evidence {
     fn add(&mut self, anchor: Anchor, path: String, attributed: bool) {
-        if !interesting(&path, attributed)
+        // The game folder is already a narrow scope. Other watches start at
+        // shared roots, where a bare file name cannot identify a game's save.
+        if (!attributed && anchor != Anchor::GameDir && !path.contains('/'))
+            || !interesting(&path, attributed)
             || is_unsafe_import_target(anchor, &path)
             || sanitize_rel_path(&path).as_deref() != Ok(path.as_str())
         {
@@ -406,6 +404,49 @@ mod tests {
         assert_eq!(profile.candidates[1].reason, CandidateReason::SessionChange);
         assert_eq!(profile.candidates[0].path, "studio/last.sav");
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-SAVE-15, HOST-SAVE-16
+    #[test]
+    fn ordinary_watches_keep_loose_slots_beside_the_executable_as_local_hints() {
+        let dir = std::env::temp_dir().join(save_sets::new_random_id("slots"));
+        fs::create_dir(&dir).unwrap();
+        let folder = dir.canonicalize().unwrap();
+        let journal = WriteJournal::start(vec![(Anchor::GameDir, String::new(), folder.clone())]);
+        for name in [
+            "SAVE001.DAT",
+            "slot.sav",
+            "script.dat",
+            "debug.log",
+            "slot.exe",
+        ] {
+            fs::write(folder.join(name), b"test").unwrap();
+        }
+        let evidence = journal.finish();
+        let roots = save_sets::HostRoots {
+            data_dir: &folder,
+            game_folder: &folder,
+            drive_c: Path::new(""),
+            exe: "app.exe",
+            program_files: None,
+            codepage: 932,
+        };
+        let mut local = Permissions::default();
+        let mut profile = SaveProfile::default();
+        evidence.merge(&roots, &profile, &mut local);
+        fs::remove_dir_all(dir).unwrap();
+        assert!(local.files.is_empty() && profile.candidates.is_empty());
+        local.show_hints(&mut profile);
+        assert_eq!(profile.candidates.len(), 2);
+        for hint in profile.candidates {
+            assert_eq!(hint.anchor, Anchor::GameDir);
+            assert_eq!(hint.kind, LocationKind::File);
+            assert_eq!(hint.reason, CandidateReason::SessionChange);
+            assert!(matches!(hint.path.as_str(), "SAVE001.DAT" | "slot.sav"));
+        }
+        let mut shared = Evidence::default();
+        shared.add(Anchor::ProgramData, "slot.sav".into(), false);
+        assert!(shared.files.is_empty());
     }
 
     // spec: HOST-SAVE-15

@@ -7,6 +7,7 @@ use windows_sys::Win32::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     },
     UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+    UI::WindowsAndMessaging::SW_HIDE,
 };
 
 static ACTIVE: Mutex<Option<OwnedHandle>> = Mutex::new(None);
@@ -59,7 +60,9 @@ fn request() -> Result<OwnedHandle, u32> {
         lpVerb: w!("runas"),
         lpFile: exe.as_ptr(),
         lpParameters: args.as_ptr(),
-        nShow: 1,
+        // Only Windows shows the consent prompt. A console-subsystem debug
+        // build must not leave an empty elevated terminal on the desktop.
+        nShow: SW_HIDE,
         ..Default::default()
     };
     // SAFETY: this dedicated thread owns the COM apartment. Only the current

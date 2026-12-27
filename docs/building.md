@@ -263,6 +263,9 @@ test account allowed to start ETW sessions. This writes a disposable file
 and registry value. Also test a normal launch through the installed observer
 and one without it. Check the coverage shown under tracked locations.
 Run the built-in check as a standard user before and after temporary consent.
+The check reports progress and the result in Hitode. Only the Windows consent
+prompt should appear, including in a debug build. Write a loose slot beside
+the test program and confirm it appears for local review even without ETW.
 Cancel consent once and confirm the game still launches with directory
 observation. Verify that exiting from the tray ends the temporary helper.
 For a machine install, cancel removal at the running-app prompt and check
