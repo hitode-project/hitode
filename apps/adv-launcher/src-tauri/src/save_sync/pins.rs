@@ -65,14 +65,18 @@ pub(super) fn resolve(
     work: &str,
     id: &str,
 ) -> Option<(SaveRevision, SyncRevisionKind)> {
-    let mut local = migration::local_id(state, &meta.set_id, id);
-    if id.starts_with("pin_")
-        && let Some(head) = &meta.head_rev
-        && id == migration::pin_id(work, head)
-    {
-        local = head;
-    }
-    let rev = load_revision(data, &meta.set_id, local)?;
+    let local = migration::local_id(state, &meta.set_id, id);
+    // A peer that received a legacy head already has a separate local
+    // backup at the derived ID. Only the original author needs a fallback.
+    let Some(rev) = load_revision(data, &meta.set_id, local) else {
+        let head = meta.head_rev.as_ref()?;
+        if !id.starts_with("pin_") || id != migration::pin_id(work, head) {
+            return None;
+        }
+        let original = load_revision(data, &meta.set_id, head)?;
+        return (original.kind == RevisionKind::Manual && original.pinned)
+            .then_some((original, SyncRevisionKind::ManualPinned));
+    };
     let manual = rev.kind == RevisionKind::Manual && rev.pinned;
     let kind = if local != id {
         if !manual {

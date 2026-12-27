@@ -122,6 +122,13 @@ fn legacy_head_also_listed_as_a_pin_is_split_only_after_verification() {
         assert_eq!(pins.len(), 1);
         assert_ne!(pins[0].rev_id, old);
         assert_eq!(pins[0].label.as_deref(), Some("Checkpoint"));
+        // A converted peer can serve the independent backup over passive LAN
+        // even though no peer sent it a separate alias manifest.
+        let pin = &pins[0].rev_id;
+        let copy = load_local_remote_revision(&b.data_dir, std::slice::from_ref(&b.game), pin)
+            .expect("converted locked backup must remain available");
+        assert_eq!(&copy.rev_id, pin);
+        assert_eq!(copy.kind, SyncRevisionKind::ManualPinned);
         assert_eq!(
             net.inner.lock().unwrap().revs[&old].kind,
             SyncRevisionKind::Head

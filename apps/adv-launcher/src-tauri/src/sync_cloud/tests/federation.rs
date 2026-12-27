@@ -232,12 +232,7 @@ fn rotating_writers_repair_a_returning_store_without_forking_stale_devices() {
         synced(&pc);
         assert_eq!(pc.read_save(SLOT), slot);
 
-        // The returning store loses the newest object after acknowledging it.
-        // Read from that store alone on a fresh installation after repair.
-        let mut new = files::data_files(&directory);
-        new.retain(|path| !before.contains(path));
-        assert_eq!(new.len(), 1);
-        fs::write(&new[0], b"incomplete").unwrap();
+        damage_after_receipt(&pc, &directory, before, round);
         synced(&pc);
         assert!(list_pending_cloud(&pc.data_dir).is_empty());
         let reader = TestCloudDevice::new("isolated_reader", "Tablet", "v944");
@@ -270,6 +265,34 @@ fn rotating_writers_repair_a_returning_store_without_forking_stale_devices() {
         assert_eq!(copies(d).len(), 1);
     }
     assert_eq!(files::data_files(&directory).len(), count);
+}
+
+// A different subset of the acknowledged publication disappears each round.
+// The caller checks recovery from this store alone on a fresh installation.
+fn damage_after_receipt(
+    pc: &TestCloudDevice,
+    directory: &Path,
+    before: Vec<PathBuf>,
+    round: usize,
+) {
+    let mut new = files::data_files(directory);
+    new.retain(|path| !before.contains(path));
+    assert_eq!(new.len(), 1);
+    fs::write(&new[0], b"incomplete").unwrap();
+    let doc = files::audit_heads(pc);
+    if round & 1 != 0 {
+        let rev = &doc.works["vndb:v944"]["default"].head_rev;
+        fs::remove_file(directory.join("revs").join(format!("{rev}.json"))).unwrap();
+    }
+    if round & 2 != 0 {
+        fs::remove_file(
+            directory
+                .join("devices")
+                .join(doc.device_id)
+                .join("heads.json"),
+        )
+        .unwrap();
+    }
 }
 
 // spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22

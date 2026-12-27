@@ -803,6 +803,8 @@ After a work key changes, each returning destination retires the same device's u
 
 A locked manual backup has its own portable ID even when it first supplied the playable head. A legacy reference to the head as a backup uses that same verified snapshot. New locks travel between equal heads without rewriting live files. Failed transfers remain pending.
 
+A receiving device can serve a converted backup to a later LAN peer after the original author disconnects.
+
 ### HOST-SAVE-13 Native save locations
 
 **Rule**: Windows MUST map user folders to their local locations. Registry access MUST stay within approved game-specific user keys. Remote hints MUST NOT authorize new Windows save destinations.
