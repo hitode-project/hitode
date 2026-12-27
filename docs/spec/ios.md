@@ -25,7 +25,7 @@ Inside LiveContainer, StikDebug can also start the player under the debugger on 
 
 The launcher reports progress and failures, and marks JIT ready only after preparing the player's code pool. On eligible TrollStore systems, Open with JIT attaches and detaches, leaving CS_DEBUGGED for the self-mapped path in IOS-JIT-1.
 
-A game started before the pool is ready stays on Tier 0 for its whole run. So by default, when the embedded helper is available, a launcher with debugging permission and an imported pairing file requests JIT when it opens. It asks again on returning to the foreground after a failure. For supported signatures, the library banner strongly recommends JIT until it is on. The launch screen waits for a request in progress and otherwise recommends JIT once per session. The library's "Don't remind me again" action persistently dismisses both the banner and game-launch advice.
+A game started before the pool is ready stays on Tier 0 for its whole run. So by default, when the embedded helper is available, a launcher with debugging permission and an imported pairing file requests JIT when it opens. It asks again on returning to the foreground after a failure. For supported signatures, the library banner strongly recommends JIT until it is on. The launch screen waits for a request in progress and otherwise recommends JIT once per session. The "JIT reminders" setting in Settings defaults to on; turning it off or choosing "Don't remind me again" on the library banner persistently hides both the banner and game-launch advice.
 
 ### IOS-JIT-3 Signing capability
 

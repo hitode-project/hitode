@@ -70,6 +70,13 @@
         <SettingsSwitch touch label={t("打开启动器时自动启用 JIT")} checked={prefs.autoJit} onchange={(v) => setPref("autoJit", v)} />
       </div>
     {/if}
+    <div class="row">
+      <span class="t">
+        <span>{t("JIT 提示")}</span>
+        <span class="note">{t("未启用时在游戏库和启动前提醒")}</span>
+      </span>
+      <SettingsSwitch touch label={t("JIT 提示")} checked={!prefs.hideJitWarnings} onchange={(v) => setPref("hideJitWarnings", !v)} />
+    </div>
   </div>
 {/if}
 
@@ -91,6 +98,7 @@
   }
   .t {
     flex: 1 1 auto;
+    padding: 8px 0;
     display: flex;
     flex-direction: column;
     gap: 3px;
