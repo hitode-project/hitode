@@ -194,6 +194,7 @@
     if (!service) {
       automatic = enabled && !!next.model && !!next.activationId && reader.options.autoService === next.activationId;
     } else if (service.activationId !== next.activationId) {
+      forgetContext();
       if (automatic || interrupted) {
         // Permission for later sessions stays with the address it was given for.
         const moved = service.protocol !== next.protocol || service.baseUrl !== next.baseUrl;
@@ -265,7 +266,7 @@
   let menuShown = $state(false);
   const originalSelected = $derived(!!choice?.original);
   const singleEntry = $derived(!choice || !/[\n=＝]/.test(choice.text));
-  const canTranslate = $derived(tab !== "streams" && !switching);
+  const canTranslate = $derived(enabled && tab !== "streams" && !switching);
   const menuItems = $derived.by(() => {
     if (!originalSelected || !service?.model) return [];
     return [
@@ -506,17 +507,26 @@
     if (!item || item === queuedSelection) queuedSelection = undefined;
     partial = problem = "";
     failed = undefined;
-    pending = item;
+    // Without subtitles nothing would answer.
+    pending = stream && item;
     if (!item || !service || !instructions) {
       stream?.submit(undefined, "normal", finish);
       return;
     }
     const mode = item !== live
       ? { history: surroundings(history, item, instructions.target, service.contextTurns) }
-      : manual && item.translation ? "retry" : "normal";
+      : (manual || retry) && item.translation ? "retry" : "normal";
     stream?.submit({
       text: item.text, readyAt: manual ? 0 : live?.readyAt ?? 0, revision: service.revision, instructions,
     }, mode, finish);
+  }
+
+  function translateLive() {
+    // A lookup or a selection can hold an older line on the bar. Show the new
+    // one before paying for its translation.
+    const held = pinned && pinned.entry !== live;
+    dismiss();
+    if (live && !held && pending !== live) request(live, true);
   }
 
   // The service may charge for a request it already has. Let one for a line
@@ -529,7 +539,7 @@
     return ({ text, error, usage: totals }: { text: string; error: string | null; usage?: Usage }) => {
       entry.finishing = false;
       if (totals) usage = totals;
-      if (error || entry.translation) return;
+      if (error) return;
       entry.translation = text;
       entry.language = language;
       entry.target = id;
@@ -552,8 +562,14 @@
       request(active && !item?.translation ? item : undefined, false, false, open ? finishInHistory(pending) : undefined);
     });
   });
+  /** Keep the past translations on display, but out of later requests. */
+  function forgetContext() {
+    for (const entry of history) entry.target = undefined;
+    if (live) live.target = undefined;
+  }
   async function clearContext() {
     if (!service) return;
+    forgetContext();
     request();
     try {
       await clearTranslationContext(service.revision);
@@ -583,7 +599,8 @@
       hidden = !hidden;
     } else if (action === "subtitle-translate" && live && service?.model) {
       hidden = false;
-      request(live, true);
+      // Showing the bar restarts automatic translation or cancels a request.
+      void tick().then(translateLive);
     } else onopen();
   }
 
@@ -593,7 +610,7 @@
       if (live || selected || history.length) review();
     } else if (action === "subtitle-hide") {
       if (enabled && !browsing) hidden = !hidden;
-    } else if (current && service?.model && !choice && !pending && !current.finishing && !switching) request(current, true);
+    } else if (current && service?.model && enabled && !choice && !pending && !current.finishing && !switching) request(current, true);
   }
 
   let readingSection = $state<HTMLElement>();
@@ -703,7 +720,7 @@
     if (touch && vocabulary && !glossary?.hasChanges() && !choosing &&
       !vocabulary[kind].split("\n").some(row => entryKey(row) === entryKey(word))) {
       quickError = "";
-      quick = { word, kind, value: "", entry: current?.text === visible?.text ? current : undefined };
+      quick = { word, kind, value: "", entry: enabled && current?.text === visible?.text ? current : undefined };
       dismiss();
       await tick();
       quickInput?.focus();
@@ -801,7 +818,7 @@
             <div class="actions" role="group" onpointerdown={e => choice && e.preventDefault()}>
               {#if choice}
                 {#if !integrated || device.platform === "macos"}{@render selectionActions()}{/if}
-              {:else if service?.model && tab !== "streams"}
+              {:else if service?.model && enabled && tab !== "streams"}
                 <button class="secondary" disabled={!!pending || !!current?.finishing || switching} onclick={() => request(current, true)}>
                   {visible.translation || visible.problem ? t("重新翻译") : t("翻译本句")}{@render shortcutKey("subtitle-translate")}
                 </button>
@@ -930,7 +947,7 @@
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
     {reader} onopen={openBar} onfix={blocked ? configure : undefined}
     ontranslate={service?.model && live && !choice && !needsConfirmation
-      ? () => request(live, true) : undefined}
+      ? translateLive : undefined}
     translator={!!service?.model} {automatic} onauto={() => setAutomatic(!automatic)}
     translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
   {#if word}

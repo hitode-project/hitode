@@ -202,6 +202,9 @@ test("an earlier line brings the translated lines before it and an excerpt its o
   live.translation = "Stars shine.";
   assert.deepEqual(surroundings(history, word, "en", 4), { turns: [["星が光る。", "Stars shine."]], line: "星が光る。" });
   assert.deepEqual(surroundings(history, word, "en", 0), { turns: [], line: "星が光る。" });
+  // A cleared context stays out, though the lines are still on display.
+  morning.target = undefined;
+  assert.deepEqual(surroundings(history, noon, "en", 4), { turns: [["春", "spring"]] });
   // Selecting everything is the same as translating the line.
   assert.deepEqual(surroundings(history, { ...live, within: live }, "en", 1), { turns: [["夜", "night"]] });
 });
