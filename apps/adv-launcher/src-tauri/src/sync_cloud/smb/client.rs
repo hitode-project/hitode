@@ -1,9 +1,6 @@
 //! Repository operations run on a single connected share. A server-side
 //! exclusive open serializes conditional writes, also against native UNC.
-use super::super::{
-    MAX_META_RESPONSE_BYTES,
-    directory::{LOCK, portable_id, tag, temporary, validate_key},
-};
+use super::super::directory::{LOCK, object_limit, portable_id, tag, temporary, validate_key};
 use super::*;
 use smb2::client::tree::Tree;
 use smb2::msg::create::{
@@ -153,6 +150,7 @@ async fn publish(
     tree: &mut Tree,
     temp: &str,
     path: &str,
+    key: &str,
     bytes: &[u8],
     condition: Option<Condition<'_>>,
 ) -> Result<ConditionalPut, String> {
@@ -160,8 +158,7 @@ async fn publish(
     match condition {
         Some(Condition::Absent) if exists => return Ok(ConditionalPut::PreconditionFailed),
         Some(Condition::Tag(expected))
-            if !exists
-                || tag(&read(client, tree, path, MAX_META_RESPONSE_BYTES).await?) != expected =>
+            if !exists || tag(&read(client, tree, path, object_limit(key)).await?) != expected =>
         {
             return Ok(ConditionalPut::PreconditionFailed);
         }
@@ -201,7 +198,7 @@ impl SmbStore {
                     return Err("short SMB repository write".into());
                 }
                 let guard = lock(client, tree, &dir).await?;
-                let result = publish(client, tree, &temp, &path, bytes, condition).await;
+                let result = publish(client, tree, &temp, &path, key, bytes, condition).await;
                 tree.close_handle(client.connection_mut(), guard)
                     .await
                     .map_err(error)?;

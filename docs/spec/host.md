@@ -734,6 +734,8 @@ Optional subtitle settings travel in protected device heads under the portable w
 **Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
 **Verification**: Test
 
+An older LAN sequence or a different save under the same sequence MUST NOT receive a successful delivery receipt. Retries can supplement missing sets.
+
 ### HOST-SAVE-10 Cloud WebDAV and S3 synchronization
 
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
@@ -756,6 +758,8 @@ Optional subtitle settings travel in protected device heads under the portable w
 **Rule**: Multi-repository sync MUST consider reachable repositories and received LAN heads together before applying changes. Each repository MUST retain an independent identity, credentials and conditional writes. Partial delivery MUST remain pending while reachable repositories continue to sync.
 **Applies to**: Launcher
 **Verification**: Test
+
+A replica counts as delivered only with verified content or a matching strong validator. Repair requires verified bytes and conditional replacement of the damaged copy. Remote players cannot overwrite hosted blobs.
 
 ### HOST-SAVE-11 Save synchronization among many devices
 

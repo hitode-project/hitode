@@ -1608,12 +1608,30 @@ fn store_inbox_heads(
     let path = lan_inbox_head_path(data_dir, authenticated_peer_id)?;
     let merged = if let Some(mut existing) = load_inbox_heads(data_dir, authenticated_peer_id) {
         if doc.seq < existing.seq {
-            // Reject stale/rolled-back device head snapshots without discarding newer inbox state.
-            return doc_etag(&existing);
+            // PutHeadsOk acknowledges delivery, even to older clients. The
+            // existing document's tag is not a receipt for this transmission.
+            return Err("LAN inbox already has a newer snapshot".into());
         }
-        if is_full_snapshot {
+        if doc.seq == existing.seq {
+            // The same snapshot can arrive in parts, including through
+            // prefetch. A retry may fill gaps but cannot change a saved head.
+            for (work, incoming) in &doc.works {
+                let Some(known) = existing.works.get(work) else {
+                    continue;
+                };
+                for (set, head) in incoming {
+                    if let Some(previous) = known.get(set)
+                        && (previous.head_rev != head.head_rev
+                            || previous.content_digest != head.content_digest
+                            || previous.deleted_at != head.deleted_at)
+                    {
+                        return Err("LAN save changed without advancing its sequence".into());
+                    }
+                }
+            }
+        }
+        if is_full_snapshot && doc.seq > existing.seq {
             let mut next = doc.clone();
-            next.seq = next.seq.max(existing.seq);
             next.updated_at = next.updated_at.max(existing.updated_at);
             next
         } else {
@@ -1629,7 +1647,11 @@ fn store_inbox_heads(
                 .retain(|key, _| !doc.works.contains_key(key));
             existing.play_history.extend(doc.play_history.clone());
             for (wk, sets) in &doc.works {
-                existing.works.insert(wk.clone(), sets.clone());
+                existing
+                    .works
+                    .entry(wk.clone())
+                    .or_default()
+                    .extend(sets.clone());
             }
             existing
         }
@@ -4751,18 +4773,11 @@ fn collect_into_inbox(
             )?;
         }
     }
-    // What the peer sent for other works stays, and so does the number of its last
-    // own document, so that its next one still counts as newer.
-    let mut inbox = load_inbox_heads(data_dir, peer).unwrap_or_else(|| DeviceHeadsDoc {
-        seq: 0,
-        works: BTreeMap::new(),
-        ..doc.clone()
-    });
-    inbox.subtitles = doc.subtitles;
-    inbox.play_history.remove(work_key);
-    inbox.play_history.extend(doc.play_history);
-    inbox.works.insert(work_key.to_owned(), sets.clone());
-    store_inbox_heads(data_dir, peer, &inbox, false).map(|_| ())
+    // Use the sequence that supplied these heads. Merge under the inbox
+    // lock so a concurrent push to another work cannot be rolled back.
+    let mut selected = doc;
+    selected.works.retain(|key, _| key == work_key);
+    store_inbox_heads(data_dir, peer, &selected, false).map(|_| ())
 }
 
 fn candidate_peer_addrs(
@@ -5608,8 +5623,8 @@ fn prefetch_peer_to_inbox(
             if !verified_works.is_empty() {
                 let mut filtered_doc = doc.clone();
                 filtered_doc.works = verified_works;
-                let stored_etag =
-                    store_inbox_heads(data_dir, peer_id, &filtered_doc, all_complete)?;
+                let full = all_complete && filtered_doc.works.len() == doc.works.len();
+                let stored_etag = store_inbox_heads(data_dir, peer_id, &filtered_doc, full)?;
                 let next_etag = if all_complete {
                     etag.or(Some(stored_etag))
                 } else {
@@ -7245,7 +7260,7 @@ mod tests {
         assert_eq!(loaded.works["vndb:v2"]["default"].head_rev, "rev_b1");
 
         // 4. Stale rollback doc (seq = 2 < 3) is ignored and never overwrites seq = 3.
-        store_inbox_heads(&dev.data_dir, peer_id, &full_doc, true).unwrap();
+        assert!(store_inbox_heads(&dev.data_dir, peer_id, &full_doc, true).is_err());
         let after_rollback = load_inbox_heads(&dev.data_dir, peer_id).unwrap();
         assert_eq!(after_rollback.seq, 3);
         assert_eq!(

@@ -261,24 +261,29 @@ fn eight_stores_rejoin_after_partitioned_play_without_reviving_rejected_branches
     fleet[7].write_save("slot.sav", b"late");
     run(&fleet[7]).unwrap();
     let choose = |conflict| {
-        group
-            .resolve(|transport| {
-                save_sync::resolve_conflict_core(
-                    &host.game,
-                    conflict,
-                    &ConflictResolution::KeepLocal,
-                    &host.roots(),
-                    &NoopRegistryIo,
-                    transport,
-                    &|| false,
-                )
-            })
-            .unwrap()
+        group.resolve(|transport| {
+            save_sync::resolve_conflict_core(
+                &host.game,
+                conflict,
+                &ConflictResolution::KeepLocal,
+                &host.roots(),
+                &NoopRegistryIo,
+                transport,
+                &|| false,
+            )
+        })
     };
-    choose(&conflict);
+    // No branch was adjudicated by a dialog that omitted the late write.
+    assert!(choose(&conflict).unwrap_err().contains("stale"));
     let late = current();
-    assert_eq!(late.remote_branches.len(), 1);
-    choose(&late);
+    assert_eq!(late.remote_branches.len(), 8);
+    assert_ne!(late.observed_heads, conflict.observed_heads);
+    assert!(
+        late.remote_branches
+            .iter()
+            .any(|b| !conflict.remote_branches.contains(b))
+    );
+    choose(&late).unwrap();
     for _ in 0..2 {
         assert_eq!(run(&host).unwrap().disposition(), Confirmed);
         for device in fleet.iter().rev() {
@@ -375,4 +380,41 @@ pub(super) fn audit_heads(dev: &TestCloudDevice) -> save_sync::DeviceHeadsDoc {
 }
 
 mod deletion;
+mod replicas;
 mod stale;
+
+const AUDIT_SLOT: &str = "slot.sav";
+const AUDIT_VALUE: &[u8] = b"known valid progress";
+
+fn audit_repository(dir: &Path, encrypted: bool) -> CloudConfigureInput {
+    let mut config = input(dir);
+    config.encrypt = encrypted;
+    if !encrypted {
+        config.passphrase = None;
+    }
+    config
+}
+
+pub(super) fn audit_data_file(dir: &Path) -> PathBuf {
+    let mut files = Vec::new();
+    for shard in fs::read_dir(dir.join("blobs")).unwrap() {
+        let shard = shard.unwrap().path();
+        if !shard.is_dir() {
+            continue;
+        }
+        for f in fs::read_dir(shard).unwrap() {
+            let file = f.unwrap().path();
+            if file.is_file() && file.file_stem().unwrap().to_string_lossy().len() == 64 {
+                files.push(file)
+            }
+        }
+    }
+    assert_eq!(files.len(), 1);
+    files.pop().unwrap()
+}
+
+fn audit_live(d: &TestCloudDevice) -> Option<Vec<u8>> {
+    fs::read(d.game_dir.join("savedata").join(AUDIT_SLOT)).ok()
+}
+
+mod cas;

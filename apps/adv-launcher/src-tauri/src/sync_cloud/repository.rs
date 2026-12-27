@@ -2,6 +2,19 @@
 //! share the same identity pin, encrypted objects and conditional head updates.
 use super::*;
 
+mod blobs;
+
+// A probe may need to decrypt and inflate a full-size object on a phone.
+const BLOB_PROBES: usize = 2;
+
+fn strong_tag(tag: &str) -> bool {
+    tag.len() <= 256
+        && tag
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_graphic() && b != b'"'))
+}
+
 pub(super) enum ObjectGet {
     NotFound,
     NotModified,
@@ -34,6 +47,10 @@ impl<'a> Condition<'a> {
 }
 
 pub(super) trait RepositoryStore: Sync {
+    /// Legacy WebDAV servers can reject every If-Match request.
+    fn allows_head_recheck(&self) -> bool {
+        false
+    }
     fn transport_id(&self) -> &str;
     fn get(
         &self,
@@ -59,7 +76,7 @@ pub(super) struct RepositoryTransport {
     pub(super) store: Box<dyn RepositoryStore>,
     data_dir: Option<PathBuf>,
     expected_backend: Option<CloudBackendConfig>,
-    known_repo_id: Option<String>,
+    known_repo_id: std::sync::OnceLock<String>,
     want_encrypt: bool,
     passphrase: Option<String>,
     kdf_memory_kib: u32,
@@ -93,7 +110,7 @@ impl RepositoryTransport {
             store,
             data_dir,
             expected_backend: None,
-            known_repo_id,
+            known_repo_id: known_repo_id.map(Into::into).unwrap_or_default(),
             want_encrypt,
             passphrase,
             kdf_memory_kib: DEFAULT_ARGON2_MEM_KIB,
@@ -136,9 +153,7 @@ impl RepositoryTransport {
         if !valid_id(&meta.repo_id) {
             return Err("invalid remote repo_id in repo.json".into());
         }
-        if let Some(expected) = self.known_repo_id.as_deref()
-            && meta.repo_id != expected
-        {
+        if self.known_repo_id.get_or_init(|| meta.repo_id.clone()) != &meta.repo_id {
             return Err(
                 "remote repository ID changed unexpectedly; clear cloud settings to reconnect"
                     .into(),
@@ -185,18 +200,37 @@ impl RepositoryTransport {
         Ok(format!("revs/{rev_id}.json"))
     }
 
-    /// Whether an object is still the one that was `seen`. Some servers refuse
-    /// every write with a condition.
-    fn still(&self, key: &str, seen: Seen<'_>) -> Result<bool, String> {
-        let tag = match seen {
-            Seen::Tag(tag) => Some(tag),
-            _ => None,
-        };
-        Ok(match self.store.get(key, tag, MAX_META_RESPONSE_BYTES)? {
-            ObjectGet::NotFound => seen == Seen::Absent,
-            ObjectGet::NotModified => true,
-            ObjectGet::Found { etag, .. } => tag.is_some() && etag.as_deref() == tag,
-        })
+    /// Legacy WebDAV has no atomic compare on some servers. Compare the
+    /// exact document again immediately before writing and confirm the
+    /// resulting document before issuing a receipt. Other stores fail closed.
+    fn recheck_head(
+        &self,
+        key: &str,
+        payload: &[u8],
+        content_type: &str,
+        doc: &DeviceHeadsDoc,
+        seen: Seen<'_>,
+    ) -> Result<HeadPut, String> {
+        if !self.store.allows_head_recheck() {
+            return Ok(HeadPut::Changed);
+        }
+        match self.get_device_heads(&doc.device_id, None)? {
+            HeadFetchResult::Fetched {
+                doc: old,
+                etag: Some(old_tag),
+            } if seen == Seen::Tag(&old_tag) && old.seq < doc.seq => {
+                save_sync::validate_device_heads(&old, &doc.device_id)?;
+            }
+            HeadFetchResult::NotFound if seen == Seen::Absent => {}
+            _ => return Ok(HeadPut::Changed),
+        }
+        self.store.put(key, payload, content_type)?;
+        match self.get_device_heads(&doc.device_id, None)? {
+            HeadFetchResult::Fetched { doc: written, etag } if *written == *doc => {
+                Ok(HeadPut::Written(etag))
+            }
+            _ => Ok(HeadPut::Changed),
+        }
     }
 
     fn heads_key(device_id: &str) -> Result<String, String> {
@@ -244,7 +278,7 @@ impl SyncTransport for RepositoryTransport {
                         );
                     }
                 }
-                if self.known_repo_id.is_some() {
+                if self.known_repo_id.get().is_some() {
                     return Err(
                         "remote repo.json is missing for a known cloud repository; refusing to recreate to avoid key mismatch"
                             .into(),
@@ -284,6 +318,9 @@ impl SyncTransport for RepositoryTransport {
                         Err("this server cannot create a repository safely (HTTP 501)".into())
                     }
                     ConditionalPut::Written(_) => {
+                        if self.known_repo_id.get_or_init(|| repo_id.clone()) != &repo_id {
+                            return Err("repository changed during initialization".into());
+                        }
                         self.set_cipher(cipher);
                         if let Some(ref dir) = self.data_dir {
                             record_known_repo_id(dir, self.expected_backend.as_ref(), &repo_id)?;
@@ -316,13 +353,19 @@ impl SyncTransport for RepositoryTransport {
         if_none_match: Option<&str>,
     ) -> Result<HeadFetchResult, String> {
         let key = Self::heads_key(device_id)?;
-        match self
-            .store
-            .get(&key, if_none_match, MAX_META_RESPONSE_BYTES)?
-        {
+        match self.store.get(
+            &key,
+            if_none_match.filter(|tag| strong_tag(tag)),
+            MAX_META_RESPONSE_BYTES,
+        )? {
             ObjectGet::NotFound => Ok(HeadFetchResult::NotFound),
             ObjectGet::NotModified => Ok(HeadFetchResult::NotModified),
             ObjectGet::Found { bytes, etag } => {
+                // The local validator never leaves the client. Servers with
+                // weak or missing tags cannot compare these bytes themselves.
+                let etag = etag
+                    .filter(|s| strong_tag(s))
+                    .unwrap_or_else(|| format!("local:{}", sha256_hex(&bytes)));
                 let plain = match self.current_cipher() {
                     Some(c) => {
                         c.decrypt_object(&c.heads_key, &format!("heads:{device_id}"), &bytes)?
@@ -333,7 +376,7 @@ impl SyncTransport for RepositoryTransport {
                     .map_err(|e| format!("decode remote heads for {device_id}: {e}"))?;
                 Ok(HeadFetchResult::Fetched {
                     doc: Box::new(doc),
-                    etag,
+                    etag: Some(etag),
                 })
             }
         }
@@ -350,20 +393,17 @@ impl SyncTransport for RepositoryTransport {
             None => (json, "application/json"),
         };
         let condition = match seen {
-            Seen::Absent => Some(Condition::Absent),
-            // A weak tag never matches.
-            Seen::Tag(etag) if !etag.starts_with("W/") => Some(Condition::Tag(etag)),
-            Seen::Tag(_) | Seen::Untagged => None,
+            Seen::Absent | Seen::Untagged => Some(Condition::Absent),
+            Seen::Tag(etag) if strong_tag(etag) => Some(Condition::Tag(etag)),
+            Seen::Tag(_) => None,
         };
         if let Some(condition) = condition {
             match self.store.put_if(&key, &payload, ct, condition)? {
                 ConditionalPut::Written(etag) => return Ok(HeadPut::Written(etag)),
-                ConditionalPut::PreconditionFailed if self.still(&key, seen)? => {}
-                ConditionalPut::PreconditionFailed => return Ok(HeadPut::Changed),
-                ConditionalPut::Unsupported => {}
+                ConditionalPut::PreconditionFailed | ConditionalPut::Unsupported => {}
             }
         }
-        self.store.put(&key, &payload, ct).map(HeadPut::Written)
+        self.recheck_head(&key, &payload, ct, doc, seen)
     }
 
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String> {
@@ -394,11 +434,7 @@ impl SyncTransport for RepositoryTransport {
         };
         match self.store.put_if(&key, &payload, ct, Condition::Absent)? {
             ConditionalPut::Written(_) => Ok(()),
-            ConditionalPut::Unsupported => {
-                let _ = self.store.put(&key, &payload, ct)?;
-                Ok(())
-            }
-            ConditionalPut::PreconditionFailed => {
+            ConditionalPut::Unsupported | ConditionalPut::PreconditionFailed => {
                 // Immutable manifest already exists remotely; verify identity & content
                 // match before idempotently reusing it (`HOST-SAVE-8` / RFC 9110).
                 let existing = self.get_revision(&rev.rev_id)?.ok_or_else(|| {
@@ -407,10 +443,12 @@ impl SyncTransport for RepositoryTransport {
                         rev.rev_id
                     )
                 })?;
-                if existing.work_key == rev.work_key
-                    && existing.sync_set_id == rev.sync_set_id
-                    && existing.content_digest == rev.content_digest
-                {
+                save_sync::validate_remote_revision_for_scope(
+                    &existing,
+                    &rev.work_key,
+                    &rev.sync_set_id,
+                )?;
+                if existing.rev_id == rev.rev_id && existing.content_digest == rev.content_digest {
                     Ok(())
                 } else {
                     Err(format!(
@@ -424,9 +462,9 @@ impl SyncTransport for RepositoryTransport {
 
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {
         let mut present = BTreeSet::new();
-        for sha in shas {
-            let key = self.blob_key(sha)?;
-            if self.store.exists(&key)? {
+        let checks = save_sync::in_parallel(shas, BLOB_PROBES, |sha| self.present(sha));
+        for (sha, check) in shas.iter().zip(checks) {
+            if check? {
                 present.insert(sha.clone());
             }
         }
@@ -434,25 +472,27 @@ impl SyncTransport for RepositoryTransport {
     }
 
     fn get_blob(&self, sha256: &str) -> Result<Vec<u8>, String> {
-        let key = self.blob_key(sha256)?;
-        match self.store.get(&key, None, MAX_BLOB_RESPONSE_BYTES)? {
-            ObjectGet::Found { bytes, .. } => match self.current_cipher() {
-                Some(c) => c.decrypt_object(&c.blob_key, &format!("blob:{sha256}"), &bytes),
-                None => Ok(bytes),
-            },
-            ObjectGet::NotFound | ObjectGet::NotModified => {
-                Err(format!("missing remote blob {sha256}"))
-            }
-        }
+        self.read_blob(sha256)
     }
 
     fn put_blob(&self, sha256: &str, encoded: &[u8]) -> Result<(), String> {
-        let key = self.blob_key(sha256)?;
-        let payload = match self.current_cipher() {
-            Some(c) => c.encrypt_object(&c.blob_key, &format!("blob:{sha256}"), encoded)?,
-            None => encoded.to_vec(),
-        };
-        let _ = self.store.put(&key, &payload, "application/octet-stream")?;
-        Ok(())
+        self.publish_blob(sha256, encoded)
+    }
+
+    fn verify_published_blobs(
+        &self,
+        cas: &crate::save_sets::CasStore<'_>,
+        shas: &[String],
+    ) -> Result<(), String> {
+        save_sync::in_parallel(shas, BLOB_PROBES, |sha| {
+            if !cas.has_valid_blob(sha) {
+                cas.put_raw_blob(sha, &self.read_blob(sha)?)?;
+            } else if !self.present(sha)? {
+                self.publish_blob(sha, &cas.get_raw_blob(sha)?)?;
+            }
+            Ok(())
+        })
+        .into_iter()
+        .collect()
     }
 }

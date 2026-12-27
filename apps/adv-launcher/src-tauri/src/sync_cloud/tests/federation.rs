@@ -234,3 +234,48 @@ fn audit_synthetic_windows_hub_after_migration_and_stale_choice() {
     synced(&pc);
     assert_eq!(pc.read_save(SLOT), b"old phone chapter 2");
 }
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-20, HOST-SAVE-22
+#[test]
+fn audit_pollution_host_heals_damaged_inbox_from_separate_encrypted_copy() {
+    let pc = TestCloudDevice::new("repair_host", "Windows", "v4511");
+    let phone = TestCloudDevice::new("repair_phone", "Phone", "v4511");
+    let tablet = TestCloudDevice::new("repair_tablet", "Tablet", "v4511");
+    let game = pc.game.clone();
+    let server = LanServerHandle::start(
+        pc.data_dir.clone(),
+        Arc::new(move |_| vec![game.clone()]),
+        Ipv4Addr::LOCALHOST.into(),
+        false,
+    )
+    .unwrap();
+    let (host, client) = hub::pair(&pc.data_dir, &server, &phone);
+    let (_, viewer) = hub::pair(&pc.data_dir, &server, &tablet);
+    sync_lan::set_hub_access(&pc.data_dir, &client, true).unwrap();
+    sync_lan::set_hub_access(&pc.data_dir, &viewer, true).unwrap();
+    let cfg = |peer| CloudConfigureInput {
+        backend: CloudBackendConfig::Hub { peer },
+        ..files::input(&pc.root)
+    };
+    configure_cloud(&pc.data_dir, cfg(String::new())).unwrap();
+    configure_cloud(&phone.data_dir, cfg(host.clone())).unwrap();
+    configure_cloud(&tablet.data_dir, cfg(host)).unwrap();
+    phone.write_save(SLOT, b"phone revision");
+    direct(&phone, &pc, &server);
+    let file = files::audit_data_file(&pc.data_dir.join("save-store"));
+    let original = fs::read(&file).unwrap();
+    fs::write(&file, &original[..2]).unwrap();
+    let initial = files::run(&pc).unwrap();
+    assert_ne!(initial.disposition(), ReportDisposition::Confirmed);
+    assert!(!pc.game_dir.join("savedata").join(SLOT).exists());
+    assert!(!list_pending_cloud(&pc.data_dir).is_empty());
+    // Only the undamaged peer publishes. Hosting must leave local saves alone.
+    synced(&phone);
+    synced(&tablet);
+    assert_eq!(tablet.read_save(SLOT), b"phone revision");
+    assert!(!pc.game_dir.join("savedata").join(SLOT).exists());
+    synced(&pc);
+    assert_eq!(pc.read_save(SLOT), b"phone revision");
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert!(list_pending_cloud(&pc.data_dir).is_empty());
+}

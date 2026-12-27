@@ -267,7 +267,8 @@ fn lan_concurrent_retries_preserve_all_branches_for_one_offline_choice() {
                 );
                 retry.put_revision(revision).unwrap();
                 for doc in [new, new, old] {
-                    retry.put_device_heads(doc, Seen::Untagged).unwrap();
+                    let receipt = retry.put_device_heads(doc, Seen::Untagged);
+                    assert_eq!(receipt.is_ok(), doc.seq == new.seq);
                     let after = received();
                     assert_eq!(after.seq, new.seq);
                     assert_eq!(
@@ -348,4 +349,83 @@ fn lan_bridge_keeps_an_offline_recipient_pending_after_a_pull() {
     assert!(pending().is_empty());
     sync(&tablet);
     assert_eq!(tablet.read_save(SLOT), b"new progress");
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn audit_synthetic_sender_restore_gets_false_ack() {
+    let pc = TestPeerEnv::new("audit_pc5", "PC", "v4405");
+    let phone = TestPeerEnv::new("audit_phone5", "Phone", "v4405");
+    let server = listen(&pc);
+    pair(&phone, &pc, &server);
+    let recipient = snapshot(&pc).device_id;
+    play(&phone, "initial");
+    let ident = snapshot(&phone).device_id;
+    let state = save_sync::sync_dir(&phone.data_dir).join("state.json");
+    let previous = std::fs::read(&state).unwrap();
+    for n in 0..4 {
+        play(&phone, &format!("before {n}"));
+        let _ = sync(&phone);
+    }
+    let old_head = load_inbox_heads(&pc.data_dir, &ident).unwrap();
+    std::fs::write(&state, previous).unwrap();
+    play(&phone, "last chapter");
+    mark_pending_lan(&phone.data_dir, &phone.game.id, &[recipient]);
+    let sent = sync(&phone);
+    let remote = load_inbox_heads(&pc.data_dir, &ident).unwrap();
+    let current = snapshot(&phone);
+    assert!(current.seq < old_head.seq);
+    assert_eq!(remote, old_head);
+    assert!(!list_pending_lan(&phone.data_dir).is_empty());
+    assert!(sent.synced_peers.is_empty());
+    assert_eq!(
+        sent.report.disposition(),
+        save_sync::ReportDisposition::IncompleteRetryable
+    );
+    assert_eq!(phone.read_save(SLOT), b"last chapter");
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11
+#[test]
+fn inbox_retries_fill_gaps_but_cannot_change_a_known_head_at_the_same_sequence() {
+    let receiver = TestPeerEnv::new("partial_recv", "Desktop", "v4450");
+    let sender = TestPeerEnv::new("partial_send", "Tablet", "v4450");
+    play(&sender, "chapter");
+    let base = snapshot(&sender);
+    let id = &base.device_id;
+    let save = || load_inbox_heads(&receiver.data_dir, id).unwrap();
+    let write = |doc: &DeviceHeadsDoc, full| store_inbox_heads(&receiver.data_dir, id, doc, full);
+    write(&base, true).unwrap();
+    let mut retry = base.clone();
+    let mut extra = retry.works["vndb:v4450"]["default"].clone();
+    extra.sync_set_id = "side".into();
+    retry
+        .works
+        .get_mut("vndb:v4450")
+        .unwrap()
+        .insert("side".into(), extra);
+    write(&retry, false).unwrap();
+    write(&base, true).unwrap();
+    assert_eq!(save().works, retry.works);
+    for full in [true, false] {
+        let mut changed = retry.clone();
+        let head = changed
+            .works
+            .get_mut("vndb:v4450")
+            .unwrap()
+            .get_mut("side")
+            .unwrap();
+        head.content_digest = "0".repeat(64);
+        assert!(write(&changed, full).is_err());
+        let mut deleted = retry.clone();
+        deleted
+            .works
+            .get_mut("vndb:v4450")
+            .unwrap()
+            .get_mut("side")
+            .unwrap()
+            .deleted_at = Some(1);
+        assert!(write(&deleted, full).is_err());
+        assert_eq!(save().works, retry.works);
+    }
 }

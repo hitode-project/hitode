@@ -902,6 +902,9 @@ pub trait SyncTransport: Sync {
     ) -> Result<HeadFetchResult, String>;
     /// Replaces the document that was read as `seen`, and nothing newer.
     fn put_device_heads(&self, doc: &DeviceHeadsDoc, seen: Seen<'_>) -> Result<HeadPut, String>;
+    fn verify_published_blobs(&self, _cas: &CasStore<'_>, _shas: &[String]) -> Result<(), String> {
+        Ok(())
+    }
     fn get_revision(&self, rev_id: &str) -> Result<Option<RemoteRevision>, String>;
     fn put_revision(&self, rev: &RemoteRevision) -> Result<(), String>;
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String>;
@@ -2917,6 +2920,14 @@ fn phase2_process_one_set(
 
     let tid = transport.transport_id().to_owned();
 
+    if matches!(decision, SetDecision::UpToDate | SetDecision::PushLocal)
+        && let Some(snap) = local_snap
+        && (transport.is_local_only() || is_published(self_doc, work_key, ssid, snap))
+        && let Some(head) = &snap.head_rev
+    {
+        transport
+            .verify_published_blobs(&CasStore::new(data_dir), &revision_blob_shas(&head.groups))?;
+    }
     match decision {
         SetDecision::UpToDate => {
             if let (Some(snap), Some(l_cand)) = (local_snap, local_cand.as_ref()) {
@@ -3907,6 +3918,19 @@ fn sync_game_once(
     let head_published = matches!(put, Some(HeadPut::Written(_)));
 
     with_sync_state_mut(data_dir, |state| {
+        // Passive snapshots are visible to LAN readers even before publication.
+        if transport.is_local_only()
+            && outcomes.iter().any(|o| {
+                matches!(
+                    o,
+                    SetSyncOutcome::Pulled { .. }
+                        | SetSyncOutcome::CreatedLocalSet { .. }
+                        | SetSyncOutcome::DeletedLocalSet { .. }
+                )
+            })
+        {
+            state.local_head_seq = state.local_head_seq.max(1).saturating_add(1);
+        }
         if transport.protected() {
             history::receive(
                 state,

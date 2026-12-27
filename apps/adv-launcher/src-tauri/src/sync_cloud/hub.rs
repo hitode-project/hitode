@@ -93,7 +93,7 @@ impl HubStore {
         let (reply, bytes) = match &self.target {
             Target::Remote(peer) => peer.repository(request, body)?,
             #[cfg(windows)]
-            Target::Local { data, device } => serve(data, device, request, body)?,
+            Target::Local { data, device } => serve_request(data, device, request, body, true)?,
         };
         if !bytes.is_empty() && !matches!(reply, Response::Object { .. }) {
             return Err(INVALID.into());
@@ -215,15 +215,29 @@ pub(crate) fn serve(
     request: Request,
     body: &[u8],
 ) -> Result<(Response, Vec<u8>), String> {
+    serve_request(data, device, request, body, false)
+}
+
+#[cfg(windows)]
+fn serve_request(
+    data: &Path,
+    device: &str,
+    request: Request,
+    body: &[u8],
+    local: bool,
+) -> Result<(Response, Vec<u8>), String> {
     let denied = "invalid repository operation";
     let root = save_sync::sync_dir(data).join("hosted-repository");
     if let Request::Write { key, tag } = &request {
         directory::validate_key(key)?;
-        // The only mutable objects are the authenticated writer's device
-        // heads. Device identifiers are lower case on case-insensitive hosts.
+        // Paired devices can only update their own head. The local player
+        // can also repair a verified damaged blob under its exact old tag.
         let head = key.starts_with(DEVICES);
+        let repair = local && key.starts_with("blobs/");
         if body.len() > limit(key)
-            || tag.as_ref().is_some_and(|t| !head || t.len() > 128)
+            || tag
+                .as_ref()
+                .is_some_and(|t| (!head && !repair) || t.len() > 128)
             || (head
                 && (key != &format!("devices/{device}/heads.json")
                     || device.bytes().any(|b| b.is_ascii_uppercase())))

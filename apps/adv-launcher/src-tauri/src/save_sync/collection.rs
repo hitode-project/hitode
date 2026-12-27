@@ -69,6 +69,15 @@ impl SyncTransport for Collection<'_> {
         Err(last)
     }
 
+    fn verify_published_blobs(&self, cas: &CasStore<'_>, shas: &[String]) -> Result<(), String> {
+        for sha in shas {
+            if !cas.has_valid_blob(sha) {
+                cas.put_raw_blob(sha, &self.get_blob(sha)?)?;
+            }
+        }
+        Ok(())
+    }
+
     // As with the LAN inbox, local planning does not upload or acknowledge
     // anything. Only the following pass on each destination can do that.
     fn existing_blobs(&self, shas: &[String]) -> Result<BTreeSet<String>, String> {

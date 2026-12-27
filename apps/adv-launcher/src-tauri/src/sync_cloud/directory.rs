@@ -2,7 +2,8 @@
 //! One OS-owned lock per directory covers the comparison and replacement.
 //! A crashed writer leaves no live lock and no partially published object.
 use super::{
-    Condition, ConditionalPut, MAX_META_RESPONSE_BYTES, ObjectGet, RepositoryStore, valid_id,
+    Condition, ConditionalPut, MAX_BLOB_RESPONSE_BYTES, MAX_META_RESPONSE_BYTES, ObjectGet,
+    RepositoryStore, valid_id,
 };
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -58,6 +59,14 @@ pub(crate) fn validate_key(key: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err("invalid repository object name".into())
+    }
+}
+
+pub(super) fn object_limit(key: &str) -> usize {
+    if key.starts_with("blobs/") {
+        MAX_BLOB_RESPONSE_BYTES
+    } else {
+        MAX_META_RESPONSE_BYTES
     }
 }
 
@@ -161,7 +170,7 @@ impl DirectoryStore {
                     let Some(file) = current else {
                         return Ok(ConditionalPut::PreconditionFailed);
                     };
-                    if tag(&read(file, MAX_META_RESPONSE_BYTES)?) != expected {
+                    if tag(&read(file, object_limit(key))?) != expected {
                         return Ok(ConditionalPut::PreconditionFailed);
                     }
                 }

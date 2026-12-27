@@ -1647,6 +1647,10 @@ impl WebDavStore {
 }
 
 impl RepositoryStore for WebDavStore {
+    fn allows_head_recheck(&self) -> bool {
+        true
+    }
+
     fn transport_id(&self) -> &str {
         &self.transport_id
     }
