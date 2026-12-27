@@ -235,6 +235,12 @@ fn amstream_plays_mpeg_with_late_stream_headers() {
     probe("amstream", "media amstream ok");
 }
 
+// spec: MEDIA-STREAM-13
+#[test]
+fn amstream_audio_samples_signal_events() {
+    probe("amstream_event", "repeat-filled=ok");
+}
+
 // spec: WINE-MEDIA-8, WINE-MEDIA-10, WINE-MEDIA-11
 #[test]
 fn native_video_at_client_position() {
