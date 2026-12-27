@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import { originalLang, type Cleanup } from "../lib/subtitles";
@@ -47,14 +48,14 @@
     </button>
   </div>
   {#if editing}
-    <div class="filters">
+    <div class="filters" transition:expand>
       {#each filters as filter}
         <button class="quiet" aria-pressed={reader.options.clean?.includes(filter.key) ?? false} onclick={() => reader.toggle(filter.key)}>
           {filter.label}
         </button>
       {/each}
     </div>
-    <form onsubmit={e => { e.preventDefault(); void reader.setCode(code.trim()); }}>
+    <form transition:expand onsubmit={e => { e.preventDefault(); void reader.setCode(code.trim()); }}>
       <label class="field input-wrap">
         <input aria-label="H-Code" placeholder={t("H-Code（可选）")} bind:value={code}
           autocapitalize="none" autocomplete="off" spellcheck="false" disabled={reader.busy} />

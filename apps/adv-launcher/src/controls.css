@@ -68,6 +68,26 @@
 :root[data-panels="cards"][data-screen="scan"] .link { color: var(--accent); font-weight: 500; text-decoration: none; }
 :root[data-panels="cards"] .section-grid .secondary:disabled { background: var(--field); color: var(--fg3); cursor: default; }
 
+/* Standalone inputs share the same surface as a field with a label or icon. */
+.settings-groups :is(input, textarea, select).field {
+  display: block;
+  min-width: 0;
+  min-height: max(36px, var(--control-height));
+  padding-inline: var(--control-padding);
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--input-size);
+}
+:root[data-panels="cards"] .settings-groups :is(input, textarea).field {
+  background: var(--field);
+  border-color: transparent;
+}
+.settings-groups :is(input, textarea, select).field:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
 /* Pickers drawn with the platform's menu but our own face. */
 .select-face { display: contents; }
 .select-face > svg { display: none; }
@@ -129,3 +149,38 @@
 }
 :root[data-panels="cards"] .round-back:hover { background: var(--panel); }
 :root[data-panels="cards"] .round-back:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* These surfaces contain real form controls. Keep the focus outline immediate
+   and never delay removal of a pairing code, passphrase or expired message. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet, dialog)
+    :is(.field, .selw, .select-face > select, textarea, summary) {
+    transition: color var(--motion-fast) var(--ease-enter), background-color var(--motion-fast) var(--ease-enter),
+      border-color var(--motion-fast) var(--ease-enter), box-shadow var(--motion-fast) var(--ease-enter);
+  }
+  :root[data-panels="cards"] :is(.field, .selw, .select-face > select, textarea):focus-within {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  }
+  :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet)
+    :is(.pair-card, .glossary, .inline-form, .form, .status, [role="alert"], [role="status"]) {
+    transition: opacity var(--motion-base) var(--ease-enter);
+    @starting-style { opacity: 0; }
+  }
+  :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet) summary > span[aria-hidden="true"] {
+    transition: transform var(--motion-medium) var(--ease-glide);
+  }
+  @supports (interpolate-size: allow-keywords) and selector(details::details-content) {
+    :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet) details::details-content {
+      interpolate-size: allow-keywords;
+      height: 0;
+      opacity: 0;
+      overflow: clip;
+      transition: height var(--motion-medium) var(--ease-glide), opacity var(--motion-base) var(--ease-enter),
+        content-visibility var(--motion-medium) allow-discrete;
+    }
+    :root[data-panels="cards"] :is(.settings-groups, .subpage, .game-sheet) details[open]::details-content {
+      height: auto;
+      opacity: 1;
+    }
+  }
+}

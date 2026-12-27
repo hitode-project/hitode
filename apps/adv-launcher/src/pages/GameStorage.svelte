@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { unfold } from "../lib/transitions";
+  import { expand, unfold } from "../lib/transitions";
   import Cover from "../components/Cover.svelte";
   import Icon from "../components/Icon.svelte";
   import NetworkGame from "../components/NetworkGame.svelte";
@@ -330,7 +330,7 @@
             <Icon name={open ? "chevron-down" : "chevron-right"} size={15} />
           </button>
           {#if open}
-            <div class="expanded">
+            <div class="expanded" transition:expand>
               <div class="mono path">{displayCopy(folder)}</div>
               {#if linked.length}
                 <div class="sub">{t("关联游戏")}</div>

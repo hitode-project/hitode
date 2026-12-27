@@ -191,18 +191,18 @@
   : t("每行一条。保存后，使用此语言的游戏会随翻译请求发送全局词条。"))}</p>
 
 <style>
-  .tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-  .heading, label span, .actions, .actions label { display: flex; gap: 6px; align-items: center; min-height: 38px; }
+  .tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--form-gap); }
+  .heading, label span, .actions, .actions label { display: flex; gap: var(--label-gap); align-items: center; min-height: 38px; }
   .heading { justify-content: space-between; }
-  .actions { flex-wrap: wrap; margin-top: 8px; }
-  .actions label { margin-right: auto; cursor: pointer; }
-  input { accent-color: var(--accent); width: 17px; height: 17px; }
-  .quiet { color: var(--accent); font-size: 13px; min-height: 38px; box-sizing: border-box; }
-  .primary { margin-left: auto; }
+  .actions { flex-wrap: wrap; justify-content: flex-end; margin-top: var(--inline-gap); }
+  .actions label { cursor: pointer; gap: var(--inline-gap); }
+  .actions label:last-of-type { margin-inline-end: auto; }
+  input { margin: 0; accent-color: var(--accent); width: 17px; height: 17px; }
+  .quiet { color: var(--accent); font-size: var(--text-body); min-height: 38px; box-sizing: border-box; }
   textarea { display: block; box-sizing: border-box; width: 100%; padding: 10px 12px; line-height: 1.5;
     border: 0; border-radius: 10px; background: var(--field); resize: vertical; }
   textarea:focus { outline: 2px solid var(--accent); }
-  p { font-size: 12px; line-height: 1.5; color: var(--fg3); margin: 6px 0 10px; }
-  :global([data-panels="cards"]) textarea { border-radius: 14px; }
+  p { font-size: var(--text-caption); line-height: 1.5; color: var(--fg3); margin: 6px 0 10px; }
+  :global([data-panels="cards"]) textarea { border-radius: var(--radius-control); }
   @container (max-width: 480px) { .tables { grid-template-columns: 1fr; } }
 </style>

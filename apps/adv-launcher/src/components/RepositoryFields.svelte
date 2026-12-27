@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectFace from "./SelectFace.svelte";
   import { call } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -43,19 +44,21 @@
   {#if draft.kind === "hub"}
     <label>
       {t("托管设备")}
-      <select disabled={busy || fixed} bind:value={draft.peer}>
-        {#if device.windowsNative}
-          <option value="">{t("本机")}</option>
-        {:else}
-          <option value="" disabled>{t("选择…")}</option>
-        {/if}
-        {#if draft.peer && !hosts.some((host) => host.deviceId === draft.peer)}
-          <option value={draft.peer} disabled>{t("设备未配对")}</option>
-        {/if}
-        {#each hosts as host (host.deviceId)}
-          <option value={host.deviceId}>{host.deviceName} · {host.fingerprint}</option>
-        {/each}
-      </select>
+      <SelectFace>
+        <select disabled={busy || fixed} bind:value={draft.peer}>
+          {#if device.windowsNative}
+            <option value="">{t("本机")}</option>
+          {:else}
+            <option value="" disabled>{t("选择…")}</option>
+          {/if}
+          {#if draft.peer && !hosts.some((host) => host.deviceId === draft.peer)}
+            <option value={draft.peer} disabled>{t("设备未配对")}</option>
+          {/if}
+          {#each hosts as host (host.deviceId)}
+            <option value={host.deviceId}>{host.deviceName} · {host.fingerprint}</option>
+          {/each}
+        </select>
+      </SelectFace>
     </label>
     {#if !draft.peer && device.windowsNative}
       <p>{t("在已配对设备中授权。其他设备需使用相同的仓库口令。")}</p>
@@ -65,66 +68,66 @@
   {:else if draft.kind === "directory"}
     <label>
       {t("本地文件夹")}
-      <input type="text" spellcheck="false" bind:value={draft.path} placeholder={t("文件夹的绝对路径")} />
+      <input class="field" type="text" spellcheck="false" bind:value={draft.path} placeholder={t("文件夹的绝对路径")} />
     </label>
     {#if device.platform === "android" || device.platform === "ios"}
       <p>{t("请输入应用可持续读写的目录路径。")}</p>
     {:else if !fixed}
-      <button type="button" disabled={choosing} onclick={() => void chooseFolder()}>{t("选择…")}</button>
+      <button class="secondary" type="button" disabled={choosing} onclick={() => void chooseFolder()}>{t("选择…")}</button>
     {/if}
   {:else if draft.kind === "smb"}
     <div class="grid">
       <label>
         {t("服务器地址")}
-        <input type="text" spellcheck="false" placeholder="nas.local" bind:value={draft.server} />
+        <input class="field" type="text" spellcheck="false" placeholder="nas.local" bind:value={draft.server} />
       </label>
       <label>
         {t("共享文件夹名称")}
-        <input type="text" spellcheck="false" bind:value={draft.share} />
+        <input class="field" type="text" spellcheck="false" bind:value={draft.share} />
       </label>
     </div>
     <label>
       {t("共享内的子目录（可选）")}
-      <input type="text" spellcheck="false" placeholder="Hitode/Saves" bind:value={draft.folder} />
+      <input class="field" type="text" spellcheck="false" placeholder="Hitode/Saves" bind:value={draft.folder} />
     </label>
     {#if device.windowsNative}
       <p>{t("使用 Windows 当前登录的账号访问共享文件夹。")}</p>
     {:else}
-      <label>{t("用户名")}<input type="text" autocomplete="username" bind:value={draft.username} /></label>
+      <label>{t("用户名")}<input class="field" type="text" autocomplete="username" bind:value={draft.username} /></label>
     {/if}
   {:else if draft.kind === "webDav"}
     <label>
       {t("WebDAV 地址")}
-      <input type="url" placeholder="https://dav.example.com/hitode/" bind:value={draft.url} />
+      <input class="field" type="url" placeholder="https://dav.example.com/hitode/" bind:value={draft.url} />
     </label>
-    <label>{t("用户名")}<input type="text" autocomplete="username" bind:value={draft.username} /></label>
+    <label>{t("用户名")}<input class="field" type="text" autocomplete="username" bind:value={draft.username} /></label>
   {:else if draft.kind === "s3" || draft.kind === "r2"}
     {#if draft.kind === "r2"}
       <label>
         Cloudflare Account ID
-        <input type="text" spellcheck="false" bind:value={draft.account} />
+        <input class="field" type="text" spellcheck="false" bind:value={draft.account} />
       </label>
       <p>{t("R2 使用自动区域和路径风格地址。自定义地址请选择 S3 兼容。")}</p>
     {:else}
       <label>
         {t("Endpoint 地址")}
-        <input type="url" placeholder="https://s3.example.com" bind:value={draft.endpoint} />
+        <input class="field" type="url" placeholder="https://s3.example.com" bind:value={draft.endpoint} />
       </label>
     {/if}
     <div class="grid">
       <label>
         Bucket
-        <input type="text" spellcheck="false" placeholder="hitode-saves" bind:value={draft.bucket} />
+        <input class="field" type="text" spellcheck="false" placeholder="hitode-saves" bind:value={draft.bucket} />
       </label>
       {#if draft.kind === "s3"}
-        <label>Region<input type="text" placeholder="auto" bind:value={draft.region} /></label>
+        <label>Region<input class="field" type="text" placeholder="auto" bind:value={draft.region} /></label>
       {/if}
     </div>
     <label>
       {t("目录前缀（可选）")}
-      <input type="text" spellcheck="false" placeholder="saves" bind:value={draft.prefix} />
+      <input class="field" type="text" spellcheck="false" placeholder="saves" bind:value={draft.prefix} />
     </label>
-    <label>Access Key ID<input type="text" spellcheck="false" bind:value={draft.accessKeyId} /></label>
+    <label>Access Key ID<input class="field" type="text" spellcheck="false" bind:value={draft.accessKeyId} /></label>
     {#if draft.kind === "s3"}
       <div class="option">
         {t("路径风格地址（Path-Style）")}
@@ -155,13 +158,13 @@
 {#if draft.kind === "webDav" || (draft.kind === "smb" && !device.windowsNative)}
   <label>
     {t("密码或应用专用密码")}
-    <input type="password" disabled={busy} autocomplete="current-password" bind:value={password}
+    <input class="field" type="password" disabled={busy} autocomplete="current-password" bind:value={password}
       placeholder={saved?.hasPassword ? t("已保存（留空保持不变）") : ""} />
   </label>
 {:else if draft.kind === "s3" || draft.kind === "r2"}
   <label>
     Secret Access Key
-    <input type="password" disabled={busy} autocomplete="new-password" bind:value={secret}
+    <input class="field" type="password" disabled={busy} autocomplete="new-password" bind:value={secret}
       placeholder={saved?.hasSecretKey ? t("已保存（留空保持不变）") : ""} />
   </label>
 {/if}
@@ -170,7 +173,7 @@
   .fields, label {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: var(--form-gap);
     min-width: 0;
     padding: 0;
     margin: 0;
@@ -179,30 +182,18 @@
   .grid {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
-    gap: 10px;
+    gap: var(--form-gap);
   }
-  label, p { font-size: 12px; color: var(--fg3); gap: 5px; margin: 0; }
+  label, p { font-size: var(--text-caption); color: var(--fg3); gap: var(--label-gap); margin: 0; }
   p { line-height: 1.5; }
-  select, input {
-    width: 100%;
-    height: 36px;
-    padding: 0 11px;
-    border-radius: 8px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-    color: var(--fg);
-    font-size: 13.5px;
-    box-sizing: border-box;
-    min-width: 0;
-  }
-  select:focus, input:focus { outline: none; border-color: var(--accent); }
-  button { align-self: flex-start; color: var(--accent); background: none; border: none; min-height: 32px; }
+  select, input { width: 100%; min-width: 0; }
+  button { align-self: flex-start; }
   .option {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     min-height: 42px;
-    font-size: 14px;
+    font-size: var(--text-lead);
   }
 </style>

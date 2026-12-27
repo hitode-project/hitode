@@ -1,4 +1,4 @@
-<script lang="ts">
+<script module lang="ts">
   import { invokeHost } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
 
@@ -9,9 +9,14 @@
     incomplete: boolean;
   };
 
-  let { disabled = false }: { disabled?: boolean } = $props();
-  let busy = $state(false);
+  // The check belongs to the launcher, even when the player changes pages.
+  let pending = $state<"request" | "check">();
   let report = $state<Report>();
+</script>
+
+<script lang="ts">
+  let { disabled = false }: { disabled?: boolean } = $props();
+  const busy = $derived(!!pending);
   const verified = $derived(
     report && ["direct", "installed", "session"].includes(report.mode)
       && report.file && report.registry && !report.incomplete,
@@ -19,14 +24,14 @@
 
   async function check(authorize: boolean) {
     if (disabled || busy) return;
-    busy = true;
+    pending = authorize ? "request" : "check";
     report = undefined;
     try {
       report = await invokeHost<Report>("windows_check_observer", { authorize });
     } catch {
       report = { mode: "failed", file: false, registry: false, incomplete: true };
     } finally {
-      busy = false;
+      pending = undefined;
     }
   }
 
@@ -43,10 +48,10 @@
   }
 </script>
 
-<div class="observer" aria-busy={busy}>
+<div class="observer">
   <div class="row">
     <strong>{t("存档进程追踪（ETW）")}</strong>
-    <div class="actions">
+    <div class="actions" aria-busy={busy}>
       <button type="button" class="secondary" disabled={busy || disabled} onclick={() => check(false)}>
         {t("运行自检")}
       </button>
@@ -58,9 +63,9 @@
     </div>
   </div>
   <p>{t("识别游戏写入的存档位置。自检会创建临时文件和注册表项，完成后自动清理。")}</p>
-  <div class="status" role="status">
+  <div class="status" class:verified class:pending={busy} class:failed={!!report && !verified} role="status" aria-atomic="true">
     {#if busy}
-      {t("正在检查文件和注册表追踪…")}
+      {t(pending === "request" ? "正在请求本次授权并检查追踪…" : "正在检查文件和注册表追踪…")}
     {:else if report && verified}
       {t("文件和注册表追踪均已验证。")}
       {#if report.mode === "session"}
@@ -83,14 +88,23 @@
 </div>
 
 <style>
-  .observer { padding: 12px 0; font-size: 12px; line-height: 1.5; color: var(--fg3); }
-  .row, .actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .observer { padding: 12px 0; font-size: var(--text-caption); line-height: 1.5; color: var(--fg3); }
+  .row, .actions { display: flex; align-items: center; gap: var(--label-gap); flex-wrap: wrap; }
   .row { justify-content: space-between; }
-  strong { color: var(--fg); font-size: 14px; font-weight: 500; }
+  strong { color: var(--fg); font-size: var(--text-lead); font-weight: 500; }
   p { margin: 4px 0 0; }
   .status { color: var(--fg); }
-  .status:not(:empty) { margin-top: 6px; }
-  .secondary { height: auto; min-height: 32px; padding: 5px 12px; font-size: 13px; }
+  .status:is(.verified, .pending, .failed) {
+    margin-top: var(--inline-gap);
+    padding: var(--control-padding);
+    background: var(--control-fill);
+    color: var(--accent);
+    border-radius: var(--radius-control);
+    font-size: var(--text-body);
+    font-weight: 500;
+  }
+  .status.failed { color: var(--fg); }
+  .secondary { height: auto; min-height: 32px; padding: 5px 12px; font-size: var(--text-body); }
   .quiet { color: var(--accent); }
   button:disabled { cursor: default; opacity: .6; }
 </style>

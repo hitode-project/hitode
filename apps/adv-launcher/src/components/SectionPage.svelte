@@ -59,10 +59,19 @@
   .cards .head :global(.seg button.on::before) { background: var(--control-fill); }
   .head :global(.seg button) { min-width: 52px; }
   .columns > :global(.stack) { display: contents; }
-  @media (min-width: 1040px) {
-    .cards.columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-    .cards.columns > :global(.stack) { display: flex; flex-direction: column; gap: 24px; }
-    .cards.columns > :global(footer), .head { grid-column: 1 / -1; }
+  .cards.columns { container-type: inline-size; }
+  @container (min-width: 800px) {
+    .cards.columns > :global(.stack) {
+      display: block;
+      column-count: 2;
+      column-gap: var(--section-gap);
+      overflow-anchor: none;
+    }
+    .cards.columns > :global(.stack > .sec) {
+      break-inside: avoid;
+      margin-bottom: var(--section-gap);
+    }
+    .cards.columns > :global(.stack > .column-start) { break-before: column; }
   }
   @media (min-width: 960px) {
     .cards.summary { display: grid; grid-template-columns: minmax(252px, 30%) minmax(0, 1fr); align-items: start; }

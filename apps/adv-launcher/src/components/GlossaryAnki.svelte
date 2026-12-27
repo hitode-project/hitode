@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectFace from "./SelectFace.svelte";
   import { glossaryCard } from "../lib/anki";
   import { addCard, ankiError } from "../lib/dictionaries.svelte";
   import { entries, splitEntry } from "../lib/glossary";
@@ -30,18 +31,21 @@
 
 {#if rows.length}
   <div class="picker">
-    <select aria-label={t("选择词条")} bind:value={selected} disabled={busy} onchange={() => status = ""}>
-      {#each rows as row, index}
-        <option value={index}>{row.original} → {row.translation}</option>
-      {/each}
-    </select>
+    <SelectFace>
+      <select aria-label={t("选择词条")} bind:value={selected} disabled={busy} onchange={() => status = ""}>
+        {#each rows as row, index}
+          <option value={index}>{row.original} → {row.translation}</option>
+        {/each}
+      </select>
+    </SelectFace>
     <button class="secondary" disabled={busy} onclick={add}>{busy ? t("正在添加…") : t("加到 Anki")}</button>
   </div>
   {#if status}<p role="status">{status}</p>{/if}
 {/if}
 
 <style>
-  .picker { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+  .picker { display: flex; align-items: center; gap: var(--inline-gap); margin-top: var(--inline-gap); }
+  .picker :global(.select-face) { flex: 1; }
   select { min-width: 0; flex: 1; background: var(--field); color: inherit; border: 0; padding: 8px; border-radius: 8px; }
-  p { color: var(--fg2); font-size: 13px; }
+  p { color: var(--fg2); font-size: var(--text-body); }
 </style>

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
+  import SelectFace from "./SelectFace.svelte";
   import { onMount } from "svelte";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
@@ -82,15 +84,17 @@
   </button>
   {#if open}
     <p>{t("授权仅适用于这台设备。按需游玩允许读取游戏文件，撤销共享不会删除对方已保存的副本。")}</p>
-    <input type="search" bind:value={query} placeholder={t("搜索游戏")} aria-label={t("搜索游戏")} />
+    <div class="field input-wrap">
+      <input type="search" bind:value={query} placeholder={t("搜索游戏")} aria-label={t("搜索游戏")} />
+    </div>
     {#if error}<p role="alert">{error}</p>{/if}
     {#if !loading}
-      <div class="list">
+      <div class="list" transition:expand>
         {#each matches as game (game.id)}
           {@const rule = byGame.get(game.id)}
           {@const info = checks[game.id]}
           {@const incompatible = !!info && !supported(info)}
-          <div class="entry">
+          <div class="entry row-acts">
             <div class="title">
               <strong>{game.title}</strong>
               {#if info}
@@ -101,13 +105,15 @@
               {#if rule?.offered}<p>{t("等待对方接收")}</p>{/if}
             </div>
             <button class="quiet" disabled={busy} onclick={() => check(game.id)}>{t("预检")}</button>
-            <select aria-label={t("共享权限 · {0}",game.title)} disabled={busy} value={rule?.access ?? ""}
-              onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=rule?.access ?? ""; void set(game.id,v || null);}}>
-              <option value="">{t("不共享")}</option>
-              <option value="browse">{t("仅浏览")}</option>
-              <option value="play" disabled={incompatible}>{t("按需游玩")}</option>
-              <option value="download" disabled={incompatible}>{t("允许离线下载")}</option>
-            </select>
+            <SelectFace>
+              <select aria-label={t("共享权限 · {0}",game.title)} disabled={busy} value={rule?.access ?? ""}
+                onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=rule?.access ?? ""; void set(game.id,v || null);}}>
+                <option value="">{t("不共享")}</option>
+                <option value="browse">{t("仅浏览")}</option>
+                <option value="play" disabled={incompatible}>{t("按需游玩")}</option>
+                <option value="download" disabled={incompatible}>{t("允许离线下载")}</option>
+              </select>
+            </SelectFace>
             <button class="quiet" disabled={busy || !!rule?.offered || incompatible}
               onclick={() => set(game.id, "download", true)}>{t("发送并允许下载")}</button>
           </div>
@@ -120,11 +126,11 @@
 </div>
 <style>
   .grant { padding: 0 0 12px; }
-  .grant p { margin: 5px 0; font-size: 12px; opacity: .78; overflow-wrap: anywhere; }
+  .grant p { margin: 5px 0; font-size: var(--text-caption); color: var(--fg3); overflow-wrap: anywhere; }
   .list { max-height: min(48vh, 480px); overflow: auto; }
-  .entry { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 0; border-bottom: 1px solid var(--line); }
-  .title { flex: 1 1 135px; overflow-wrap: anywhere; font-size: 14px; }
-  select, input { border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; padding: 7px; }
+  .entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--inline-gap); padding: var(--form-gap) 0; border-bottom: 1px solid var(--line); }
+  .title { flex: 1 1 135px; overflow-wrap: anywhere; font-size: var(--text-lead); }
+  select { border: 1px solid var(--line); border-radius: 7px; color: inherit; background: transparent; font: inherit; padding: 7px; }
   option { color: CanvasText; background: Canvas; }
-  input { margin: 10px 0; width: 100%; }
+  .field { margin-block: var(--inline-gap); }
 </style>

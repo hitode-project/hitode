@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
@@ -78,7 +79,7 @@
     {#if loading}<progress></progress>
     {:else if problem}<p role="alert">{problem}</p>
     {:else}
-      <div class="items">
+      <div class="items" transition:expand>
         {#each entries as item (item.share)}
           {@const copy = copies.find(g => g.share === item.share)}
           {@const localExe = copy?.gameId ? library.get(copy.gameId)?.exe : undefined}

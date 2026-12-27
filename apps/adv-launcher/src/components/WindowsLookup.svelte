@@ -40,12 +40,12 @@
   const start = field.selectionStart ?? 0;
   void search(start === text.length ? 0 : start);
 }}>
-  <label class="input-wrap">
+  <label class="field input-wrap">
     <input bind:this={field} bind:value={text} oninput={close} aria-label={t("原文")}
       placeholder={t("粘贴原文，将光标放在要查的词前")} spellcheck="false" />
   </label>
   {#if prefs.ankiCards}
-    <label class="input-wrap">
+    <label class="field input-wrap">
       <input bind:value={translation} aria-label={t("译文")} placeholder={t("译文")} spellcheck="false" />
     </label>
   {/if}
@@ -60,7 +60,7 @@
 {/if}
 
 <style>
-  form { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 12px; }
+  form { display: flex; gap: var(--inline-gap); align-items: center; flex-wrap: wrap; margin-top: var(--form-gap); }
   .input-wrap { min-width: 0; flex: 1 1 160px; }
   .input-wrap:first-child { flex-grow: 2; flex-basis: 260px; }
 </style>

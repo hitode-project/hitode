@@ -1,8 +1,6 @@
-// Android WebView opens a native `<select>` as a system dialog that page CSS
-// cannot style. On Android this intercepts every select before Chromium runs
-// its default handler and shows the app's own bottom sheet instead; picking an
-// option writes the select's value and fires the same `input`/`change` events
-// a native pick would, so callers keep plain `<select>` markup.
+// Share one picker between Android and the Windows launcher. Keep native
+// select values and events so form bindings and platform pickers elsewhere
+// keep working.
 
 import { device } from "./device.svelte";
 
@@ -46,7 +44,7 @@ function titleOf(select: HTMLSelectElement): string {
 function targetSelect(event: Event): HTMLSelectElement | null {
   const target = event.target;
   const select = target instanceof Element ? target.closest("select") : null;
-  return select && !select.disabled && !select.multiple ? select : null;
+  return select && !select.matches(":disabled") && !select.multiple && select.size <= 1 ? select : null;
 }
 
 class SelectSheet {
@@ -54,7 +52,7 @@ class SelectSheet {
 
   /** Starts intercepting selects; returns the cleanup. */
   install(): () => void {
-    const intercepts = () => device.platform === "android" || device.simulated;
+    const intercepts = () => device.windowsNative || device.platform === "android" || device.simulated;
     // Blink's MenuListSelectType::DefaultEventHandler opens the popup on
     // mousedown, which a tap synthesizes too (GestureManager::HandleGestureTap),
     // and EventDispatcher skips default handlers of prevented events.
@@ -95,6 +93,7 @@ class SelectSheet {
   }
 
   show(select: HTMLSelectElement, keyboard: boolean): void {
+    if (select.matches(":disabled") || select.multiple || select.size > 1) return;
     this.open = {
       title: titleOf(select),
       options: [...select.options].map((o) => ({
@@ -111,9 +110,11 @@ class SelectSheet {
   pick(value: string): void {
     const open = this.open;
     this.open = null;
-    if (!open) return;
+    if (!open || !open.select.isConnected || open.select.matches(":disabled")) return;
     open.select.focus({ preventScroll: true });
-    if (open.select.value === value) return;
+    if (open.select.value === value || !Array.from(open.select.options).some(
+      option => option.value === value && !option.matches(":disabled"),
+    )) return;
     open.select.value = value;
     open.select.dispatchEvent(new Event("input", { bubbles: true }));
     open.select.dispatchEvent(new Event("change", { bubbles: true }));

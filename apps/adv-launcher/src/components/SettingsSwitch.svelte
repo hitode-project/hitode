@@ -3,15 +3,16 @@
     id?: string;
     label: string;
     checked: boolean;
+    disabled?: boolean;
     onchange: (checked: boolean) => void;
     /** The phone's larger switch. */
     touch?: boolean;
   }
 
-  let { id, label, checked, onchange, touch = false }: Props = $props();
+  let { id, label, checked, disabled = false, onchange, touch = false }: Props = $props();
 </script>
 
-<button {id} type="button" class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
+<button {id} {disabled} type="button" class="sw" class:touch class:on={checked} role="switch" aria-checked={checked} aria-label={label} onclick={() => onchange(!checked)}></button>
 
 <style>
   .sw {
@@ -29,6 +30,7 @@
     cursor: pointer;
     transition: background var(--motion-fast) ease;
   }
+  .sw:disabled { cursor: default; opacity: .5; }
   .sw.touch {
     --w: 48px;
     --h: 28px;

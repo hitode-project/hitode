@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { expand } from "../lib/transitions";
+  import SelectFace from "./SelectFace.svelte";
   import { device } from "../lib/device.svelte";
   import { subtitleSyncFailed } from "../lib/fake-settings";
   import { prefs } from "../lib/prefs.svelte";
@@ -43,7 +45,7 @@
     </button>
   </h2>
   {#if open}
-    <div class="editor">
+    <div class="editor" transition:expand>
       <fieldset class="sharing" disabled={!prefs.syncSubtitles}>
         {t("随存档同步字幕设置")}
         <SettingsSwitch touch label={t("随存档同步字幕设置")} checked={sharesSubtitles(prefs.syncSubtitles, setup.subtitles)}
@@ -53,22 +55,26 @@
       {#if $subtitleSyncFailed}<p role="alert">{t("字幕同步设置未更新，请检查设备存储和词表大小。")}</p>{/if}
       <label class="field input-wrap">
         H-Code
-        <input value={code} aria-label="H-Code" placeholder={t("H-Code（可选）")} autocapitalize="none" autocomplete="off"
+        <input value={code} aria-label="H-Code" placeholder={t("选填")} autocapitalize="none" autocomplete="off"
           spellcheck="false" onchange={event => changeCode(event.currentTarget.value.trim())} />
       </label>
       {#if device.windowsNative}
-        <div class="sharing">
+        <div class="options">
           <label>{t("目标语言")}
-            <select value={language} onchange={e => {
-              if (!glossary || glossary.save()) language = e.currentTarget.value;
-              else e.currentTarget.value = language;
-            }}>
-              {#each languages as id}<option value={id}>{translationTarget(id).label}</option>{/each}
-            </select>
+            <SelectFace>
+              <select value={language} onchange={e => {
+                if (!glossary || glossary.save()) language = e.currentTarget.value;
+                else e.currentTarget.value = language;
+              }}>
+                {#each languages as id}<option value={id}>{translationTarget(id).label}</option>{/each}
+              </select>
+            </SelectFace>
           </label>
-          <SettingsSwitch touch label={t("编辑全局词表")} checked={globalTable}
-            onchange={value => { if (!glossary || glossary.save()) globalTable = value; }} />
-          {t("编辑全局词表")}
+          <span>
+            {t("编辑全局词表")}
+            <SettingsSwitch touch label={t("编辑全局词表")} checked={globalTable}
+              onchange={value => { if (!glossary || glossary.save()) globalTable = value; }} />
+          </span>
         </div>
         {#key [language, globalTable].join(":")}
           {#if globalTable}
@@ -101,9 +107,15 @@
   .toggle { all: unset; display: flex; align-items: center; justify-content: space-between; width: 100%; min-height: 44px; border-radius: 8px; cursor: pointer; }
   .toggle:hover { color: var(--accent); }
   .toggle:focus-visible { outline: 2px solid var(--accent); }
-  .editor { padding-bottom: 10px; font-size: 13px; container-type: inline-size; }
-  .sharing { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .editor { padding-bottom: 10px; font-size: var(--text-body); container-type: inline-size; }
+  .sharing, .options, .options > * {
+    display: flex;
+    align-items: center;
+    gap: var(--inline-gap);
+  }
+  .sharing, .options { justify-content: space-between; }
+  .options { flex-wrap: wrap; }
   p { color: var(--fg3); line-height: 1.5; }
-  .field { margin-bottom: 8px; }
+  .field { margin-bottom: var(--inline-gap); }
   [role="alert"] { color: var(--danger); }
 </style>

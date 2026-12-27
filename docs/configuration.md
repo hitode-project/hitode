@@ -27,10 +27,22 @@ There is no default address. The scheduled trigger runs at 01:00 UTC and skips d
 ## Native Windows launch
 
 The main program runs in its folder by default. Game settings remember a working
-directory and launch arguments for each program. For x86 programs, select a
-local Locale Emulator LEProc executable and optionally a global profile GUID.
-Locale Emulator chooses the working directory and may supply its own arguments.
-The launcher keeps these choices on this computer. Use **Copy launch command**
+directory and launch arguments for each program.
+
+In **Settings → External tools**, select the installed `LEProc.exe` once.
+For each x86 program that needs Locale Emulator, choose the shared tool or
+select a separate executable in the game's settings. You can also enter a
+profile GUID. Locale Emulator chooses the working directory and may supply
+its own arguments. Removing the shared path leaves games that use it waiting
+for a new selection.
+
+In the same section, choose `LunaTranslator.exe` or `Magpie.exe` to enable its
+**Start** button. Hitode opens the selected tool in its own folder on request.
+Starting a game never starts either tool. Removing a path keeps the installed
+tool intact. The paths stay on this PC and are excluded from save sync.
+The Anki controls here use the same deck and connection as **Dictionaries**.
+
+Use **Copy launch command**
 to make a Windows shortcut or an entry in another launcher. The command uses
 `--launch` with the registered game ID and follows the ordinary save preflight.
 It always uses the current main program. A path or extra arguments on this
@@ -40,7 +52,9 @@ command line cannot override that choice.
 main program's save set. To use a different edition, change the main program
 and check its save binding first. Hitode groups newly launched processes in a
 Windows job when available so a short-lived launcher can hand off to a game
-in the same folder. Leaving Hitode open keeps tracking those processes.
+in the same folder. Launching from Hitode minimizes the visible manager.
+It restores that window when the last tracked game process exits, unless
+you closed it. Games started outside Hitode leave the window as it is.
 
 Use the game's Saves page to review detected save folders and add a location
 manually. Windows resolves relocated user folders on this PC. Only approve
@@ -48,13 +62,13 @@ specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them.
 
-In **Windows companion**, closing the window keeps the tray icon by default.
+In **Background activity and save tracking**, closing the window keeps the tray icon by default.
 Click the icon to recreate the library window. Hover to see activity and pending
 transfers. Right-click for **Saves & sync**, immediate sync, external detection
 or exit. Signing in starts Hitode in the background only if you enable that
 option. Turn off the tray option to exit when the window closes.
 
-In **Windows companion** or the tracked locations on a game's Saves page,
+In **Background activity and save tracking** or the tracked locations on a game's Saves page,
 use **Run check** to test ETW. The check briefly writes a disposable file and
 a volatile registry value under the current account. It uses the same event
 reader as a game. Both events must arrive without reported loss. The check
@@ -163,7 +177,7 @@ To look up words offline, import a dictionary under **Settings** → **Subtitles
 
 **Tap the original to look up words** is on by default once a dictionary is installed. While on, the original always shows, also with **Translation only**, and a locked bar takes taps. Turn it off to restore both. Results list the dictionaries in the order you first imported them. Importing a newer version with the same title replaces the old one in place. If the title contains a date, delete the old version yourself. The launcher stores dictionaries in `<app_data_dir>/dictionaries/`, about 40 MB for a large one. Android Auto Backup and iCloud backup leave them out.
 
-On Windows, macOS and Android, looked-up words can become [Anki](https://apps.ankiweb.net) cards. On Windows and macOS, install Anki and its [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on (code `2055492159`), and keep Anki open. On Android, install [AnkiDroid](https://ankidroid.org) and open it once. Then turn on **Make Anki cards** under **Dictionaries**. Android asks for access to AnkiDroid at this point. If AnkiDroid is not found, check that its API is enabled in its advanced settings.
+On Windows, macOS and Android, looked-up words can become [Anki](https://apps.ankiweb.net) cards. On Windows and macOS, install Anki and its [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on (code `2055492159`), and keep Anki open. On Android, install [AnkiDroid](https://ankidroid.org) and open it once. Then turn on **Make Anki cards** under **Dictionaries** or, on Windows, **External tools**. Android asks for access to AnkiDroid at this point. If AnkiDroid is not found, check that its API is enabled in its advanced settings.
 
 On Windows, paste a sentence under **Dictionaries** and put the cursor before a word. **Look up** starts at that word, or at the start of the sentence if the cursor is at the end. Enter a translation if desired. You can also select a saved glossary entry in the global or game glossary and choose **Add to Anki**, even without a dictionary. This uses the same note type as Android. Windows cards have no screenshot. The separate **Export for Anki** file uses a custom note type with ID first.
 

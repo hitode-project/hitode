@@ -245,7 +245,16 @@ export class GameForm {
     const options = (table[this.exe] ??= {});
     if (value) options[key] = value;
     else delete options[key];
-    if (key === "localeEmulator") delete options.localeProfile;
+    if (key === "localeEmulator") {
+      delete options.localeProfile;
+      delete options.useGlobalLocale;
+    }
+  }
+
+  useGlobalLocale() {
+    this.nativeOption("localeEmulator", "");
+    const options = this.nativeOptions;
+    if (options) options.useGlobalLocale = true;
   }
 
   get launchArguments(): string {

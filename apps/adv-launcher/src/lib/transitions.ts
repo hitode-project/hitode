@@ -64,3 +64,10 @@ export function unfold(node: Element) {
       `margin-bottom: ${t * below - u * gap}px;`,
   }));
 }
+
+/** An inline disclosure in the card presets. Plain forms stay instantaneous. */
+export function expand(node: Element) {
+  return node.ownerDocument.documentElement.dataset.panels === "cards"
+    ? unfold(node)
+    : { duration: 0 };
+}

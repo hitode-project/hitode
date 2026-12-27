@@ -307,6 +307,8 @@ export function formatRevisionKind(kind: RevisionKind): string {
 }
 
 export function formatBackupTitle(rev: SaveRevisionSummary): string {
+  // The Windows exit snapshot uses this fixed label on a pre-sync revision.
+  if (rev.kind === "preSync" && rev.label === "Automatic backup") return t("自动备份");
   const custom = rev.label?.trim();
   return custom ? custom : formatRevisionKind(rev.kind);
 }

@@ -1,4 +1,7 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { windowsTools } from "../lib/windows-tools";
+  import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
   import { t } from "../lib/i18n.svelte";
   import { device } from "../lib/device.svelte";
@@ -8,6 +11,13 @@
   let { form }: { form: GameForm } = $props();
   const id = $props.id();
   let error = $state("");
+
+  let shared = $state<string>();
+  const useShared = $derived(form.nativeOptions?.useGlobalLocale === true);
+  const emulated = $derived(useShared || !!form.nativeOptions?.localeEmulator);
+  onMount(() => {
+    if (device.windowsNative) void windowsTools().then(paths => shared = paths.localeEmulator).catch(() => {});
+  });
 
   let copied = $state("");
   async function copyCommand() {
@@ -58,45 +68,75 @@
 </details>
 {#if device.nativeLaunch}
   <div class="row">
-    <label class="t" for={id + "-cwd"}>{t("工作目录")}</label>
-    <input id={id + "-cwd"} class="mono" dir="ltr" disabled={!!form.nativeOptions?.localeEmulator}
-      value={form.nativeOptions?.workingDirectory ?? ""} placeholder={t("游戏目录")}
-      oninput={e => form.nativeOption("workingDirectory", e.currentTarget.value)} />
+    <label for={id + "-cwd"}>{t("工作目录")}</label>
+    <span class="field input-wrap">
+      <input id={id + "-cwd"} dir="ltr" disabled={emulated}
+        value={form.nativeOptions?.workingDirectory ?? ""} placeholder={t("游戏目录")}
+        autocomplete="off" spellcheck={false}
+        oninput={e => form.nativeOption("workingDirectory", e.currentTarget.value)} />
+    </span>
   </div>
-  <button class="quiet" onclick={copyCommand}>{t(copied === form.exe ? "已复制" : "复制启动命令")}</button>
-  {#if error}<p role="alert">{error}</p>{/if}
-  {#if form.supportsLocale || form.nativeOptions?.localeEmulator}
+  {#if form.supportsLocale || emulated}
     <div class="row">
-      <span class="t">{t("转区工具")}</span>
+      <span>{t("转区工具")}</span>
+      {#if useShared}
+        <span class="shared" title={shared}>{t("跟随全局（{0}）", shared ? "LEProc.exe" : t("未设置"))}</span>
+      {:else if shared}
+        <button class="quiet" title={shared} onclick={() => form.useGlobalLocale()}>{t("使用全局转区工具")}</button>
+      {/if}
       <button class="quiet" onclick={chooseLauncher} title={form.nativeOptions?.localeEmulator}>
         {form.nativeOptions?.localeEmulator ? "LEProc.exe" : t("选择 LEProc.exe")}
       </button>
-      {#if form.nativeOptions?.localeEmulator}
+      {#if emulated}
         <button class="quiet" onclick={() => form.nativeOption("localeEmulator", "")}>{t("移除")}</button>
       {/if}
     </div>
-    {#if form.nativeOptions?.localeEmulator}
-      <div class="arguments">
-        <label for={id + "-profile"}>{t("转区配置 GUID")}</label>
-        <input id={id + "-profile"} dir="ltr" value={form.nativeOptions.localeProfile ?? ""}
-          placeholder={t("留空使用默认方式")}
-          oninput={e => form.nativeOption("localeProfile", e.currentTarget.value.trim())} />
+    {#if emulated}
+      <div class="profile" transition:expand>
+        <div class="row">
+          <label for={id + "-profile"}>{t("转区配置 GUID")}</label>
+          <span class="field input-wrap">
+            <input id={id + "-profile"} dir="ltr" value={form.nativeOptions?.localeProfile ?? ""}
+              placeholder={t("留空使用默认方式")} autocomplete="off" spellcheck={false}
+              oninput={e => form.nativeOption("localeProfile", e.currentTarget.value.trim())} />
+          </span>
+        </div>
         <p>{t("工作目录和附加参数由 Locale Emulator 配置决定。")}</p>
       </div>
     {/if}
   {/if}
+  <div class="row">
+    <span>{t("启动命令")}</span>
+    <button class="quiet" onclick={copyCommand}>{t(copied === form.exe ? "已复制" : "复制启动命令")}</button>
+  </div>
+  {#if error}<p role="alert">{error}</p>{/if}
 {/if}
 
 <style>
+  .row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--form-gap);
+    min-height: var(--setting-row-height);
+    border-bottom: 1px solid var(--line);
+    font-size: var(--text-lead);
+  }
+  .row > :first-child { margin-inline-end: auto; }
+  .row .field { width: min(100%, 24rem); min-width: 0; flex: 0 1 24rem; }
+  .shared { color: var(--fg2); font-size: var(--text-body); }
+  .row input { font-family: var(--font-mono); }
+  .row .field:has(:disabled) { opacity: .6; }
+  [role="alert"] { color: var(--danger); }
   details {
     border-bottom: 1px solid var(--line);
   }
   summary {
-    min-height: 52px;
+    min-height: var(--setting-row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 14px;
+    font-size: var(--text-lead);
     cursor: pointer;
   }
   summary::-webkit-details-marker {
@@ -119,7 +159,7 @@
   p {
     margin: 0;
     color: var(--fg3);
-    font-size: 12px;
+    font-size: var(--text-caption);
     line-height: 1.5;
   }
 </style>

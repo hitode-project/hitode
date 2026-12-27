@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SelectFace from "../components/SelectFace.svelte";
   import { device } from "../lib/device.svelte";
   import { dictionaries } from "../lib/dictionaries.svelte";
   import WindowsLookup from "../components/WindowsLookup.svelte";
@@ -50,15 +51,17 @@
             <Icon name={showGlossary ? "chevron-down" : "chevron-right"} size={16} />
           </button>
         </h2>
-        <div hidden={!showGlossary}>
+        <div class="glossary" hidden={!showGlossary}>
           {#if windows}
             <label>{t("目标语言")}
-              <select value={target} onchange={event => {
-                if (!glossary || glossary.save()) target = event.currentTarget.value;
-                else event.currentTarget.value = target;
-              }}>
-                {#each glossaryTargets(target) as id}<option value={id}>{translationTarget(id).label}</option>{/each}
-              </select>
+              <SelectFace>
+                <select value={target} onchange={event => {
+                  if (!glossary || glossary.save()) target = event.currentTarget.value;
+                  else event.currentTarget.value = target;
+                }}>
+                  {#each glossaryTargets(target) as id}<option value={id}>{translationTarget(id).label}</option>{/each}
+                </select>
+              </SelectFace>
             </label>
           {/if}
           {#key lang.id}<SubtitleGlossary bind:this={glossary} target={lang} />{/key}
@@ -70,6 +73,7 @@
 
 <style>
   .sec { min-width: 0; }
+  label { display: flex; align-items: center; gap: var(--inline-gap); font-size: var(--text-body); }
   h2 { margin: 0; font-size: 12px; font-weight: 500; color: var(--fg3); }
   #subtitle-style, #dictionaries { margin-bottom: 12px; }
   .toggle {

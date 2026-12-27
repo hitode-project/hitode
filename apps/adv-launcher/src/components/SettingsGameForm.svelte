@@ -158,7 +158,7 @@
 
         {#if !game.setup}<GameSubtitles {form} />{/if}
 
-        {#if !device.windowsNative}
+        {#if device.embedded}
         <section class="sec" aria-labelledby="gs-view">
           <h2 id="gs-view">{t("画面")}</h2>
           {#if device.gameView || preview}
@@ -421,10 +421,10 @@
   .row {
     display: flex;
     align-items: center;
-    gap: 12px;
-    min-height: 52px;
+    gap: var(--form-gap);
+    min-height: var(--setting-row-height);
     border-bottom: 1px solid var(--line);
-    font-size: 14px;
+    font-size: var(--text-lead);
   }
   .row.sm {
     min-height: 44px;

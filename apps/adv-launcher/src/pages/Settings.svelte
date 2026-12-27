@@ -1,4 +1,5 @@
 <script lang="ts">
+  import WindowsTools from "../components/WindowsTools.svelte";
   import WindowsCompanion from "../components/WindowsCompanion.svelte";
   import SubtitleSyncSetting from "../components/SubtitleSyncSetting.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
@@ -39,6 +40,23 @@
   import { motionMs } from "../lib/reduced-motion";
   import { updates } from "../lib/updates.svelte";
 
+  // Let CSS balance the cards as asynchronous settings arrive. Once the user
+  // interacts, pin the existing break so expanding a card cannot move a peer.
+  function holdColumns(stack: HTMLElement) {
+    function pin() {
+      if (!appearance.cardPanels || stack.querySelector(".column-start")) return;
+      const cards = Array.from(stack.children);
+      const first = cards[0]?.getBoundingClientRect().left;
+      cards.find(card => card.getBoundingClientRect().left !== first)?.classList.add("column-start");
+    }
+    stack.addEventListener("pointerdown", pin, true);
+    stack.addEventListener("focusin", pin);
+    return () => {
+      stack.removeEventListener("pointerdown", pin, true);
+      stack.removeEventListener("focusin", pin);
+    };
+  }
+
   let contentsOpen = $state(false);
   const phone = $derived(device.phone);
   const enabledSources = $derived(DEFAULT_SOURCE_ORDER.filter((source) => prefs[SOURCE_PREF[source]]).length);
@@ -66,6 +84,12 @@
   </section>
 {/snippet}
 
+{#snippet subtitles()}
+  <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
+    {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+  </button>
+{/snippet}
+
 {#snippet playback()}
   <section class="sec" aria-labelledby="g-play">
     <h2 id="g-play">{t("游戏中")}</h2>
@@ -74,75 +98,67 @@
     {/if}
     <GamepadSettingRow />
     <RadialSettingRow />
-    <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
-      {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
-    </button>
-    {#if device.gameView || preview}
-      <div class="row">
-        <span class="t">{t("缩放")}</span>
-        <SettingsSeg
-          variant={phone ? "phone" : "page"}
-          label={t("缩放")}
-          value={prefs.scale}
-          onpick={(v) => set("scale", v)}
-          options={[
-            { value: "fit", label: t("适应") },
-            { value: "int", label: t("整数倍") },
-          ]}
-        />
-      </div>
-    {/if}
-    <SettingsDisclosure collapsible={device.gameView || preview} label={t("画面效果")} value={pictureSummary(prefs.filter, prefs)}>
+    {@render subtitles()}
+    <div class="row">
+      <span class="t">{t("缩放")}</span>
+      <SettingsSeg
+        variant={phone ? "phone" : "page"}
+        label={t("缩放")}
+        value={prefs.scale}
+        onpick={(v) => set("scale", v)}
+        options={[
+          { value: "fit", label: t("适应") },
+          { value: "int", label: t("整数倍") },
+        ]}
+      />
+    </div>
+    <SettingsDisclosure label={t("画面效果")} value={pictureSummary(prefs.filter, prefs)}>
       <div class="row upscaling">
         <span class="t">{t("超分辨率")}</span>
         <UpscalingSelect value={prefs.filter} onpick={(v) => { if (v !== "inherit") set("filter", v); }} />
       </div>
-      {#if device.gameView || preview}
-        {#each displayEffects as { key, label, options } (key)}
-          <div class="row upscaling">
-            <span class="t">{t(label)}</span>
-            <DisplaySelect label={t(label)} {options} value={prefs[key]} onpick={(v) => { if (v !== "inherit") set(key, v); }} />
-          </div>
-        {/each}
-      {/if}
-    </SettingsDisclosure>
-    {#if device.gameView || preview}
-      <div class="row">
-        <span class="t">{t("快进键")}</span>
-        <SettingsSeg
-          variant={phone ? "phone" : "page"}
-          label={t("快进键")}
-          value={prefs.fastForward}
-          onpick={(v) => set("fastForward", v)}
-          options={[
-            { value: "hold", label: t("按住") },
-            { value: "toggle", label: t("切换") },
-          ]}
-        />
-      </div>
-      <div class="row">
-        <span class="t">{t("切到后台时暂停")}</span>
-        <SettingsSwitch {touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
-      </div>
-      <div class="row">
-        <span class="t">{t("显示帧率")}</span>
-        <SettingsSwitch {touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
-      </div>
-      {#if touch}
-        <div class="row">
-          <span class="t two">
-            <span>{t("隐藏控件")}</span>
-            <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
-          </span>
-          <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
+      {#each displayEffects as { key, label, options } (key)}
+        <div class="row upscaling">
+          <span class="t">{t(label)}</span>
+          <DisplaySelect label={t(label)} {options} value={prefs[key]} onpick={(v) => { if (v !== "inherit") set(key, v); }} />
         </div>
-      {/if}
+      {/each}
+    </SettingsDisclosure>
+    <div class="row">
+      <span class="t">{t("快进键")}</span>
+      <SettingsSeg
+        variant={phone ? "phone" : "page"}
+        label={t("快进键")}
+        value={prefs.fastForward}
+        onpick={(v) => set("fastForward", v)}
+        options={[
+          { value: "hold", label: t("按住") },
+          { value: "toggle", label: t("切换") },
+        ]}
+      />
+    </div>
+    <div class="row">
+      <span class="t">{t("切到后台时暂停")}</span>
+      <SettingsSwitch {touch} label={t("切到后台时暂停")} checked={prefs.pauseInBackground} onchange={(v) => set("pauseInBackground", v)} />
+    </div>
+    <div class="row">
+      <span class="t">{t("显示帧率")}</span>
+      <SettingsSwitch {touch} label={t("显示帧率")} checked={prefs.showFps} onchange={(v) => set("showFps", v)} />
+    </div>
+    {#if touch}
+      <div class="row">
+        <span class="t two">
+          <span>{t("隐藏控件")}</span>
+          <span class="meta">{t(device.platform === "android" ? "使用返回手势或返回键呼出菜单" : "从屏幕左或右边缘向内滑呼出菜单")}</span>
+        </span>
+        <SettingsSwitch touch label={t("隐藏控件")} checked={prefs.hideControls} onchange={(v) => set("hideControls", v)} />
+      </div>
     {/if}
   </section>
 {/snippet}
 
 <SectionPage layout="columns" title={t("设置")}>
-  <div class="stack">
+  <div class="stack" {@attach holdColumns}>
     <section class="sec" aria-labelledby="g-look">
       <h2 id="g-look">{t("外观")}</h2>
       <button class="look" aria-label={t("外观")} onclick={() => nav.go({ name: "appearance" })}>
@@ -151,11 +167,12 @@
       </button>
     </section>
 
-    {@render playback()}
+    {#if device.embedded}{@render playback()}{/if}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
+      {#if !device.embedded}{@render subtitles()}{/if}
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
-        {t("封面刮削")}<Icon name="chevron-right" />
+        {t("封面刮削")}<span class="style-name"><Icon name="chevron-right" /></span>
       </button>
       <SettingsDisclosure label={t("资料源与账号")} value={t("自动获取 {0}/{1}", enabledSources, DEFAULT_SOURCE_ORDER.length)}>
         <SourceSettings {touch} standalone />
@@ -200,9 +217,6 @@
         </div>
       </section>
     {/if}
-  </div>
-  <div class="stack">
-    {#if device.windowsNative}<WindowsCompanion />{/if}
     {#if device.saveSets}
       <section class="sec" aria-labelledby="g-saves">
         <h2 id="g-saves">{t("存档与同步")}</h2>
@@ -220,7 +234,7 @@
       <StorageUsage />
       <AndroidStorageSetting />
       <GameStorageSetting />
-      <ScreenshotStorageSetting />
+      {#if device.embedded}<ScreenshotStorageSetting />{/if}
       <WineEnvironmentSetting />
       <ClearCacheSetting />
       <CopyImportsSetting />
@@ -236,6 +250,11 @@
           <Icon name="file" /><span class="t">{t("调试与诊断")}</span><Icon name="chevron-right" />
         </button>
       </section>
+    {/if}
+
+    {#if device.windowsNative}
+      <WindowsCompanion />
+      <WindowsTools />
     {/if}
 
     <section class="sec" aria-labelledby="g-fb">

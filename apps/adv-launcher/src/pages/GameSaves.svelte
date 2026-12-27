@@ -1,16 +1,17 @@
 <script lang="ts">
+  import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import WindowsObserver from "../components/WindowsObserver.svelte";
   import { tick } from "svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
-  import { unfold } from "../lib/transitions";
+  import { expand, unfold } from "../lib/transitions";
   import { t } from "../lib/i18n.svelte";
   import GameSheetHeader from "../components/GameSheetHeader.svelte";
   import Icon from "../components/Icon.svelte";
   import PhoneSettingsHeader from "../components/PhoneSettingsHeader.svelte";
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
-  import { call, inTauri } from "../lib/bridge";
+  import { call, inTauri, onHostEvent } from "../lib/bridge";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
@@ -162,7 +163,18 @@
     }
   }
 
-  async function refresh() {
+  function pendingLocations(view: SaveProfileView) {
+    return view.candidates.length + view.registryKeys.filter(key => !key.enabled).length;
+  }
+
+  $effect(() => {
+    if (!device.windowsNative) return;
+    return onHostEvent<{ gameId: string }>("game_finished", event => {
+      if (event.gameId === gameId) void refresh(true);
+    });
+  });
+
+  async function refresh(showPending = false) {
     const id = gameId;
     error = "";
     try {
@@ -175,6 +187,9 @@
       if (id !== gameId) return;
       setsView = sets;
       backups = revs;
+      if (device.windowsNative && prof && (showPending || profile?.gameId !== id)) {
+        locationsOpen = pendingLocations(prof) > 0;
+      }
       profile = prof;
       syncInfo = sinfo;
       syncInfoFailed = device.saveSync && !sinfo;
@@ -585,551 +600,557 @@
             </div>
           {/if}
 
-          <!-- Section 1: Save Sets -->
-          <section class="sec">
-            <div class="sec-head">
-              <h2>{t("存档集")}</h2>
-              <div class="head-acts">
-                <button class="quiet sm" disabled={busy} onclick={() => (creatingSet = !creatingSet)}>
-                  {t("新建")}
-                </button>
-                <button class="quiet sm accent-text" disabled={busy} onclick={() => (importing = true)}>
-                  {t("导入…")}
-                </button>
-              </div>
-            </div>
-
-            {#if creatingSet}
-              <div class="inline-form">
-                <div class="inline-row">
-                  <div class="field inline-field">
-                    <input
-                      type="text"
-                      bind:value={newSetName}
-                      placeholder={t("名称，如二周目 / 汉化版")}
-                      onkeydown={(e) => e.key === "Enter" && void doCreateSet()}
-                    />
-                  </div>
-                  <button class="primary sm" disabled={busy || !newSetName.trim()} onclick={() => void doCreateSet()}>
-                    {t("添加")}
+          <div class="section-stack">
+            <!-- Save sets -->
+            <section class="sec">
+              <div class="sec-head">
+                <h2>{t("存档集")}</h2>
+                <div class="head-acts">
+                  <button class="quiet sm" disabled={busy} onclick={() => (creatingSet = !creatingSet)}>
+                    {t("新建")}
                   </button>
-                  <button class="quiet sm" onclick={() => (creatingSet = false)}>{t("取消")}</button>
+                  <button class="quiet sm accent-text" disabled={busy} onclick={() => (importing = true)}>
+                    {t("导入…")}
+                  </button>
                 </div>
               </div>
-            {/if}
 
-            <div class="rows">
-              {#each setsView.sets as set (set.setId)}
-                <div class="row-block" transition:unfold>
-                  <div class="row">
-                    <div class="row-main">
-                      <span class="dot" class:on={set.active} aria-hidden="true"></span>
-                      <div class="row-text">
-                        {#if renamingSetId === set.setId}
-                          <div class="inline-row">
-                            <div class="field inline-field">
-                              <input
-                                type="text"
-                                bind:value={renameValue}
-                                onkeydown={(e) => e.key === "Enter" && void doRename(set.setId)}
-                              />
-                            </div>
-                            <button class="primary sm" disabled={busy || !renameValue.trim()} onclick={() => void doRename(set.setId)}>
-                              {t("确认")}
-                            </button>
-                            <button class="quiet sm" onclick={() => (renamingSetId = null)}>{t("取消")}</button>
-                          </div>
-                        {:else}
-                          <div class="title ellipsis">{formatSetName(set.name)}</div>
-                          <div class="meta ellipsis">
-                            {#if set.compat}{set.compat.exeName} · {/if}{formatSaveTime(set.updatedAt)}
-                          </div>
-                        {/if}
-                      </div>
+              {#if creatingSet}
+                <div class="inline-form" transition:expand>
+                  <div class="inline-row">
+                    <div class="field inline-field">
+                      <input
+                        type="text"
+                        bind:value={newSetName}
+                        placeholder={t("名称，如二周目 / 汉化版")}
+                        onkeydown={(e) => e.key === "Enter" && void doCreateSet()}
+                      />
                     </div>
-
-                    <div class="row-acts">
-                      {#if set.active}
-                        <span class="tag">{t("使用中")}</span>
-                      {:else}
-                        <button class="secondary sm" disabled={busy} onclick={() => void doSwitch(set.setId, false)}>
-                          {t("存档|切换")}
-                        </button>
-                      {/if}
-                      <button
-                        class="icon-btn sm"
-                        aria-label={t("更多操作")}
-                        onclick={() => (openSetMenu = openSetMenu === set.setId ? null : set.setId)}
-                      >
-                        <Icon name="more" size={14} />
-                      </button>
-                    </div>
+                    <button class="primary sm" disabled={busy || !newSetName.trim()} onclick={() => void doCreateSet()}>
+                      {t("添加")}
+                    </button>
+                    <button class="quiet sm" onclick={() => (creatingSet = false)}>{t("取消")}</button>
                   </div>
-
-                  {#if openSetMenu === set.setId}
-                    <div class="sub-acts">
-                      {#if !set.active}
-                        <button class="chip" disabled={busy} onclick={() => void doSwitch(set.setId, true)}>
-                          {t("仅本次游玩")}
-                        </button>
-                      {/if}
-                      {#if set.active && primaryRevealLocation}
-                        <button
-                          class="chip"
-                          onclick={() => {
-                            const target = primaryRevealLocation;
-                            openSetMenu = null;
-                            if (target) void doRevealLocation(target);
-                          }}
-                        >
-                          {t("打开文件夹")}
-                        </button>
-                      {/if}
-                      {#if set.active}
-                        <button class="chip" disabled={busy} onclick={() => void doBindLaunch(set.setId)}>
-                          {t("绑定当前启动项")}
-                        </button>
-                      {/if}
-                      <button
-                        class="chip"
-                        onclick={() => {
-                          renamingSetId = set.setId;
-                          renameValue = set.name === "default" ? "" : set.name;
-                          openSetMenu = null;
-                        }}
-                      >
-                        {t("重命名")}
-                      </button>
-                      <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, false)}>
-                        {t("导出 .htsave")}
-                      </button>
-                      <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, true)}>
-                        {t("导出 ZIP")}
-                      </button>
-                      {#if !set.active && setsView.sets.length > 1}
-                        <button class="chip danger" disabled={busy || !!setsView.pendingTx || setsView.temporaryRevertTo === set.setId} onclick={() => doDeleteSet(set.setId)}>
-                          {t("删除")}
-                        </button>
-                      {/if}
-                    </div>
-                  {/if}
                 </div>
-              {/each}
-            </div>
-          </section>
+              {/if}
 
-          <!-- Section 2: Backups -->
-          <section class="sec">
-            <div class="sec-head">
-              <div class="head-left">
-                <h2>
-                  {showAllBackups
-                    ? t("全部备份")
-                    : t("{0}的备份", activeSet ? formatSetName(activeSet.name) : t("主存档"))}
-                  {#if setsView.backupBytes > 0} · {storageSize(setsView.backupBytes)}{/if}
-                </h2>
-                {#if setsView.sets.length > 1}
-                  <button class="link-btn" onclick={() => (showAllBackups = !showAllBackups)}>
-                    {showAllBackups ? t("仅看当前") : t("查看全部")}
-                  </button>
-                {/if}
-              </div>
-              <div class="head-acts">
-                {#if backups.length > 1}
-                  <button class="quiet sm" disabled={busy} onclick={() => doPrune()}>{t("清理")}</button>
-                {/if}
-                <button class="quiet sm accent-text" disabled={busy} onclick={() => (creatingBackup = !creatingBackup)}>
-                  {t("立即备份")}
-                </button>
-              </div>
-            </div>
-
-            {#if creatingBackup}
-              <div class="inline-form">
-                <div class="inline-row">
-                  <div class="field inline-field">
-                    <input
-                      type="text"
-                      bind:value={backupNote}
-                      placeholder={t("备份备注（可选）")}
-                      onkeydown={(e) => e.key === "Enter" && void doCreateBackup()}
-                    />
-                  </div>
-                  <button class="primary sm" disabled={busy} onclick={() => void doCreateBackup()}>
-                    {t("确认")}
-                  </button>
-                  <button class="quiet sm" onclick={() => (creatingBackup = false)}>{t("取消")}</button>
-                </div>
-              </div>
-            {/if}
-
-            {#if visibleBackups.length === 0}
-              <p class="empty-row">{t("暂无备份")}</p>
-            {:else}
               <div class="rows">
-                {#each visibleBackups as rev (rev.revId)}
-                  {@const tx = setsView.pendingTx}
-                  {@const needed = tx && ((tx.rollbackSetId === rev.setId && tx.rollbackRevId === rev.revId)
-                    || (tx.targetSetId === rev.setId && tx.targetRevId === rev.revId))}
+                {#each setsView.sets as set (set.setId)}
                   <div class="row-block" transition:unfold>
                     <div class="row">
-                      <div class="row-text">
-                        <div class="title ellipsis">
-                          {#if showAllBackups}{setNameById(rev.setId)} · {/if}{formatBackupTitle(rev)}{#if rev.pinned} · {t("已锁定")}{/if}
-                        </div>
-                        <div class="meta tabular">
-                          {formatSaveTime(rev.createdAt)} · {t("{0} 个文件", rev.fileCount)} · {storageSize(rev.totalBytes)}
+                      <div class="row-main">
+                        <span class="dot" class:on={set.active} aria-hidden="true"></span>
+                        <div class="row-text">
+                          {#if renamingSetId === set.setId}
+                            <div class="inline-row">
+                              <div class="field inline-field">
+                                <input
+                                  type="text"
+                                  bind:value={renameValue}
+                                  onkeydown={(e) => e.key === "Enter" && void doRename(set.setId)}
+                                />
+                              </div>
+                              <button class="primary sm" disabled={busy || !renameValue.trim()} onclick={() => void doRename(set.setId)}>
+                                {t("确认")}
+                              </button>
+                              <button class="quiet sm" onclick={() => (renamingSetId = null)}>{t("取消")}</button>
+                            </div>
+                          {:else}
+                            <div class="title ellipsis">{formatSetName(set.name)}</div>
+                            <div class="meta ellipsis">
+                              {#if set.compat}{set.compat.exeName} · {/if}{formatSaveTime(set.updatedAt)}
+                            </div>
+                          {/if}
                         </div>
                       </div>
+
                       <div class="row-acts">
-                        <button class="secondary sm" disabled={busy} onclick={() => void doRestore(rev)}>
-                          {t("还原")}
-                        </button>
+                        {#if set.active}
+                          <span class="tag">{t("使用中")}</span>
+                        {:else}
+                          <button class="secondary sm" disabled={busy} onclick={() => void doSwitch(set.setId, false)}>
+                            {t("存档|切换")}
+                          </button>
+                        {/if}
                         <button
                           class="icon-btn sm"
                           aria-label={t("更多操作")}
-                          onclick={() => (openBackupMenu = openBackupMenu === rev.revId ? null : rev.revId)}
+                          onclick={() => (openSetMenu = openSetMenu === set.setId ? null : set.setId)}
                         >
                           <Icon name="more" size={14} />
                         </button>
                       </div>
                     </div>
 
-                    {#if openBackupMenu === rev.revId}
-                      <div class="sub-acts">
-                        <button class="chip" disabled={busy} onclick={() => void doPin(rev)}>
-                          {rev.pinned ? t("解锁") : t("锁定")}
-                        </button>
+                    {#if openSetMenu === set.setId}
+                      <div class="sub-acts" transition:expand>
+                        {#if !set.active}
+                          <button class="chip" disabled={busy} onclick={() => void doSwitch(set.setId, true)}>
+                            {t("仅本次游玩")}
+                          </button>
+                        {/if}
+                        {#if set.active && primaryRevealLocation}
+                          <button
+                            class="chip"
+                            onclick={() => {
+                              const target = primaryRevealLocation;
+                              openSetMenu = null;
+                              if (target) void doRevealLocation(target);
+                            }}
+                          >
+                            {t("打开文件夹")}
+                          </button>
+                        {/if}
+                        {#if set.active}
+                          <button class="chip" disabled={busy} onclick={() => void doBindLaunch(set.setId)}>
+                            {t("绑定当前启动项")}
+                          </button>
+                        {/if}
                         <button
-                          class="chip danger"
-                          disabled={busy || rev.pinned || !!needed}
-                          onclick={() => doDeleteBackup(rev)}
+                          class="chip"
+                          onclick={() => {
+                            renamingSetId = set.setId;
+                            renameValue = set.name === "default" ? "" : set.name;
+                            openSetMenu = null;
+                          }}
                         >
-                          {rev.pinned ? t("解锁后可删除") : t("删除")}
+                          {t("重命名")}
                         </button>
+                        <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, false)}>
+                          {t("导出 .htsave")}
+                        </button>
+                        <button class="chip" disabled={busy} onclick={() => void doExport(set.setId, true)}>
+                          {t("导出 ZIP")}
+                        </button>
+                        {#if !set.active && setsView.sets.length > 1}
+                          <button class="chip danger" disabled={busy || !!setsView.pendingTx || setsView.temporaryRevertTo === set.setId} onclick={() => doDeleteSet(set.setId)}>
+                            {t("删除")}
+                          </button>
+                        {/if}
                       </div>
                     {/if}
                   </div>
                 {/each}
               </div>
-            {/if}
-          </section>
+            </section>
 
-          <!-- Section 2.5: Cross-Device Sync (LAN + Cloud) -->
-          {#if syncInfo}
-            {@const hasLan = syncInfo.lanEnabled && (syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox)}
-            {@const hasCloud = syncInfo.cloudEnabled}
+            <!-- Backups -->
             <section class="sec">
               <div class="sec-head">
                 <div class="head-left">
-                  <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
-                  {#if pendingCloud}
-                    <span
-                      class="sync-pending-tag"
-                      class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
-                    >
-                      <span
-                        class="pending-dot"
-                        class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
-                        aria-hidden="true"
-                      ></span>
-                      <span>{t("待上传")}</span>
-                    </span>
+                  <h2>
+                    {showAllBackups
+                      ? t("全部备份")
+                      : t("{0}的备份", activeSet ? formatSetName(activeSet.name) : t("主存档"))}
+                    {#if setsView.backupBytes > 0} · {storageSize(setsView.backupBytes)}{/if}
+                  </h2>
+                  {#if setsView.sets.length > 1}
+                    <button class="link-btn" onclick={() => (showAllBackups = !showAllBackups)}>
+                      {showAllBackups ? t("仅看当前") : t("查看全部")}
+                    </button>
                   {/if}
                 </div>
                 <div class="head-acts">
-                  {#if hasLan}
-                    <button
-                      class="quiet sm accent-text"
-                      disabled={busy || syncing || !syncInfo.workKey}
-                      onclick={() => void doLanSync()}
-                    >
-                      {syncing ? t("正在同步…") : hasCloud ? t("同步局域网") : t("立即同步")}
-                    </button>
+                  {#if backups.length > 1}
+                    <button class="quiet sm" disabled={busy} onclick={() => doPrune()}>{t("清理")}</button>
                   {/if}
-                  {#if hasCloud}
-                    <button
-                      class="quiet sm accent-text"
-                      disabled={busy || syncing || !syncInfo.workKey}
-                      onclick={() => void doCloudSync()}
-                    >
-                      {syncing ? t("正在同步…") : t("同步仓库")}
-                    </button>
-                  {/if}
-                  {#if !hasLan && !hasCloud}
-                    <button class="quiet sm" onclick={() => nav.go({ name: "save-sync" })}>
-                      {t("去配置同步…")}
-                    </button>
-                  {/if}
+                  <button class="quiet sm accent-text" disabled={busy} onclick={() => (creatingBackup = !creatingBackup)}>
+                    {t("立即备份")}
+                  </button>
                 </div>
               </div>
 
-              {#key syncInfo}
-                <PlaytimeSync {game} inSaves disabled={busy || syncing} />
-              {/key}
-              <div class="rows">
-                <div class="row-block">
-                  <div class="row">
-                    <div class="row-text">
-                      <div class="title">{t("跨设备作品标识")}</div>
-                      <div class="meta" class:mono={syncInfo.workKey}>
-                        {#if syncInfo.workKey}
-                          {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
-                        {:else}
-                          {t("未识别（关联作品或手动指定后可跨设备对齐）")}
-                        {/if}
-                      </div>
+              {#if creatingBackup}
+                <div class="inline-form" transition:expand>
+                  <div class="inline-row">
+                    <div class="field inline-field">
+                      <input
+                        type="text"
+                        bind:value={backupNote}
+                        placeholder={t("备份备注（可选）")}
+                        onkeydown={(e) => e.key === "Enter" && void doCreateBackup()}
+                      />
                     </div>
-                    <div class="row-acts">
-                      <button
-                        class="quiet sm"
-                        disabled={busy || syncing}
-                        onclick={() => {
-                          workKeyDraft = syncInfo?.workKeyOverride ?? syncInfo?.workKey ?? "";
-                          editingWorkKey = !editingWorkKey;
-                        }}
-                      >
-                        {editingWorkKey ? t("取消") : t("修改")}
-                      </button>
-                    </div>
+                    <button class="primary sm" disabled={busy} onclick={() => void doCreateBackup()}>
+                      {t("确认")}
+                    </button>
+                    <button class="quiet sm" onclick={() => (creatingBackup = false)}>{t("取消")}</button>
                   </div>
-                  {#if editingWorkKey}
-                    <div class="inline-form">
-                      <div class="inline-row">
-                        <div class="field inline-field">
-                          <input
-                            type="text"
-                            class="mono"
-                            bind:value={workKeyDraft}
-                            placeholder="vndb:v12345"
-                            onkeydown={(e) => e.key === "Enter" && void saveWorkKey(false)}
-                          />
-                        </div>
-                        <button class="primary sm" disabled={busy} onclick={() => void saveWorkKey(false)}>
-                          {t("保存")}
-                        </button>
-                        {#if syncInfo.workKeyOverride}
-                          <button class="quiet sm" disabled={busy} onclick={() => void saveWorkKey(true)}>
-                            {t("恢复自动")}
-                          </button>
-                        {/if}
-                      </div>
-                    </div>
-                  {/if}
                 </div>
-              </div>
+              {/if}
 
-              {#if activeConflict || activeCompat}
-                <SyncConflictPanel
-                  conflict={activeConflict}
-                  compat={activeCompat}
-                  busy={busy}
-                  error={error}
-                  onResolveConflict={handleResolveConflict}
-                  onResolveCompat={handleResolveCompat}
-                  onCancel={() => {
-                    activeConflict = null;
-                    activeCompat = null;
-                  }}
-                />
+              {#if visibleBackups.length === 0}
+                <p class="empty-row">{t("暂无备份")}</p>
+              {:else}
+                <div class="rows">
+                  {#each visibleBackups as rev (rev.revId)}
+                    {@const tx = setsView.pendingTx}
+                    {@const needed = tx && ((tx.rollbackSetId === rev.setId && tx.rollbackRevId === rev.revId)
+                      || (tx.targetSetId === rev.setId && tx.targetRevId === rev.revId))}
+                    <div class="row-block" transition:unfold>
+                      <div class="row">
+                        <div class="row-text">
+                          <div class="title ellipsis">
+                            {#if showAllBackups}{setNameById(rev.setId)} · {/if}{formatBackupTitle(rev)}{#if rev.pinned} · {t("已锁定")}{/if}
+                          </div>
+                          <div class="meta tabular">
+                            {formatSaveTime(rev.createdAt)} · {t("{0} 个文件", rev.fileCount)} · {storageSize(rev.totalBytes)}
+                          </div>
+                        </div>
+                        <div class="row-acts">
+                          <button class="secondary sm" disabled={busy} onclick={() => void doRestore(rev)}>
+                            {t("还原")}
+                          </button>
+                          <button
+                            class="icon-btn sm"
+                            aria-label={t("更多操作")}
+                            onclick={() => (openBackupMenu = openBackupMenu === rev.revId ? null : rev.revId)}
+                          >
+                            <Icon name="more" size={14} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {#if openBackupMenu === rev.revId}
+                        <div class="sub-acts" transition:expand>
+                          <button class="chip" disabled={busy} onclick={() => void doPin(rev)}>
+                            {rev.pinned ? t("解锁") : t("锁定")}
+                          </button>
+                          <button
+                            class="chip danger"
+                            disabled={busy || rev.pinned || !!needed}
+                            onclick={() => doDeleteBackup(rev)}
+                          >
+                            {rev.pinned ? t("解锁后可删除") : t("删除")}
+                          </button>
+                        </div>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
               {/if}
             </section>
-          {:else if syncInfoFailed}
-            <section class="sec">
-              <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
-              <p role="alert">{t("无法读取同步设置。")}</p>
-              <button class="quiet sm accent-text" disabled={busy || syncing} onclick={() => run()}>{t("重试")}</button>
-            </section>
-          {/if}
+          </div>
 
-          <!-- Section 3: Collapsible Tracked Locations -->
-          {#if profile}
-            {@const totalTracked = profile.locations.length + profile.registryKeys.length}
-            <section class="sec loc-sec">
-              <button class="fold-head" onclick={() => (locationsOpen = !locationsOpen)}>
-                <span>{t("追踪位置")}</span>
-                <span class="meta">
-                  {totalTracked} {locationsOpen ? "▴" : "▾"}
-                </span>
-              </button>
-
-              {#if profile.discovery === "incomplete"}
-                <p class="meta" role="status">{t("上次存档探测不完整，请检查追踪位置。")}</p>
-              {:else if profile.discovery === "limited"}
-                <p class="meta">{t("上次仅观察到文件变化，新增位置需确认。")}</p>
-              {:else if profile.discovery === "process"}
-                <p class="meta">{t("已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。")}</p>
-              {/if}
-              {#if device.windowsNative && (profile.discovery === "limited" || profile.discovery === "incomplete")}
-                <WindowsObserver disabled={busy || syncing} />
-              {/if}
-              {#if device.windowsNative && (profile.candidates.length || profile.registryKeys.some(key => !key.enabled))}
-                <p class="meta">{saveSetupProblem("save_location_confirmation_required")}</p>
-              {/if}
-              {#if locationsOpen}
-                <div class="loc-body">
-                  <div class="loc-toolbar">
-                    <button class="chip" disabled={busy} onclick={() => void doPickLocation()}>
-                      {t("选择文件夹…")}
-                    </button>
-                    <button class="chip" disabled={busy} onclick={() => (addingManualLoc = !addingManualLoc)}>
-                      {t("手动输入路径")}
-                    </button>
-                    {#if device.windowsNative}
-                      <button class="chip" disabled={busy} onclick={() => (addingRegistry = !addingRegistry)}>{t("添加注册表项")}</button>
+          <div class="section-stack">
+            <!-- Cross-device sync -->
+            {#if syncInfo}
+              {@const hasLan = syncInfo.lanEnabled && (syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox)}
+              {@const hasCloud = syncInfo.cloudEnabled}
+              <section class="sec">
+                <div class="sec-head">
+                  <div class="head-left">
+                    <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
+                    {#if pendingCloud}
+                      <span
+                        class="sync-pending-tag"
+                        class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+                      >
+                        <span
+                          class="pending-dot"
+                          class:danger={pendingCloud.reason === "auth" || pendingCloud.reason === "conflict"}
+                          aria-hidden="true"
+                        ></span>
+                        <span>{t("待上传")}</span>
+                      </span>
                     {/if}
                   </div>
+                  <div class="head-acts">
+                    {#if hasLan}
+                      <button
+                        class="quiet sm accent-text"
+                        disabled={busy || syncing || !syncInfo.workKey}
+                        onclick={() => void doLanSync()}
+                      >
+                        {syncing ? t("正在同步…") : hasCloud ? t("同步局域网") : t("立即同步")}
+                      </button>
+                    {/if}
+                    {#if hasCloud}
+                      <button
+                        class="quiet sm accent-text"
+                        disabled={busy || syncing || !syncInfo.workKey}
+                        onclick={() => void doCloudSync()}
+                      >
+                        {syncing ? t("正在同步…") : t("同步仓库")}
+                      </button>
+                    {/if}
+                    {#if !hasLan && !hasCloud}
+                      <button class="quiet sm" onclick={() => nav.go({ name: "save-sync" })}>
+                        {t("去配置同步…")}
+                      </button>
+                    {/if}
+                  </div>
+                </div>
 
-                  {#if device.windowsNative && addingRegistry}
-                    <div class="inline-form">
-                      <div class="inline-row">
-                        <div class="field inline-field">
-                          <input type="text" bind:value={registryPath} aria-label={t("游戏专用注册表项")}
-                            placeholder="HKCU\Software\Vendor\Game" spellcheck="false" />
+                {#key syncInfo}
+                  <PlaytimeSync {game} inSaves disabled={busy || syncing} />
+                {/key}
+                <div class="rows">
+                  <div class="row-block">
+                    <div class="row">
+                      <div class="row-text">
+                        <div class="title">{t("跨设备作品标识")}</div>
+                        <div class="meta" class:mono={syncInfo.workKey}>
+                          {#if syncInfo.workKey}
+                            {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
+                          {:else}
+                            {t("未识别（关联作品或手动指定后可跨设备对齐）")}
+                          {/if}
                         </div>
-                        <button class="primary sm" disabled={busy || !registryPath.trim()} onclick={() => void run(async () => {
-                          await call("save_profile_add_registry", { gameId, path: registryPath.trim() }, null);
-                          registryPath = "";
-                          addingRegistry = false;
-                        })}>{t("添加")}</button>
                       </div>
-                      <p class="meta">{t("仅选择本作专用项。备份和恢复会包含其子项。")}</p>
-                    </div>
-                  {/if}
-                  {#if addingManualLoc}
-                    <div class="inline-form">
-                      <div class="inline-row">
-                        <label class="select-box">
-                          <span>{formatAnchor(manualAnchor)}</span>
-                          <Icon name="chevron-down" size={12} stroke={1.6} />
-                          <select bind:value={manualAnchor} aria-label={t("追踪位置")}>
-                            {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
-                              <option value={a}>{formatAnchor(a)}</option>
-                            {/each}
-                          </select>
-                        </label>
-                        {#if device.windowsNative}
-                          <select bind:value={manualKind} aria-label={t("类型")}>
-                            <option value="directory">{t("文件夹")}</option>
-                            <option value="file">{t("文件")}</option>
-                          </select>
-                        {/if}
-                        <div class="field inline-field">
-                          <input
-                            type="text"
-                            bind:value={manualPath}
-                            placeholder={t("相对路径，如 savedata")}
-                            onkeydown={(e) => e.key === "Enter" && void doAddManualLocation()}
-                          />
-                        </div>
-                        <button class="primary sm" disabled={busy || !manualPath.trim()} onclick={() => void doAddManualLocation()}>
-                          {t("添加")}
+                      <div class="row-acts">
+                        <button
+                          class="quiet sm"
+                          disabled={busy || syncing}
+                          onclick={() => {
+                            workKeyDraft = syncInfo?.workKeyOverride ?? syncInfo?.workKey ?? "";
+                            editingWorkKey = !editingWorkKey;
+                          }}
+                        >
+                          {editingWorkKey ? t("取消") : t("修改")}
                         </button>
                       </div>
                     </div>
-                  {/if}
-
-                  {#if profile.locations.length === 0 && profile.registryKeys.length === 0}
-                    <p class="empty-row">{t("暂无已追踪位置")}</p>
-                  {:else}
-                    <div class="rows">
-                      {#each profile.locations as loc (`${loc.anchor}:${loc.path}`)}
-                        <div class="row compact" transition:unfold>
-                          <div class="row-text">
-                            <div class="mono ellipsis">{formatAnchor(loc.anchor)} / {loc.path}</div>
-                            <div class="meta tabular">
-                              {t("{0} 个文件", loc.fileCount)} · {storageSize(loc.bytes)}
-                            </div>
+                    {#if editingWorkKey}
+                      <div class="inline-form" transition:expand>
+                        <div class="inline-row">
+                          <div class="field inline-field">
+                            <input
+                              type="text"
+                              class="mono"
+                              bind:value={workKeyDraft}
+                              placeholder="vndb:v12345"
+                              onkeydown={(e) => e.key === "Enter" && void saveWorkKey(false)}
+                            />
                           </div>
-                          <div class="row-acts">
-                            {#if canRevealLocation(loc)}
-                              <button class="quiet sm accent-text" onclick={() => void doRevealLocation(loc)}>
-                                {t("打开")}
-                              </button>
-                            {/if}
-                            <button
-                              class="quiet sm danger-text"
-                              disabled={busy}
-                              onclick={() => void run(() => removeSaveLocation(gameId, loc.anchor, loc.path))}
-                            >
-                              {t("移除")}
+                          <button class="primary sm" disabled={busy} onclick={() => void saveWorkKey(false)}>
+                            {t("保存")}
+                          </button>
+                          {#if syncInfo.workKeyOverride}
+                            <button class="quiet sm" disabled={busy} onclick={() => void saveWorkKey(true)}>
+                              {t("恢复自动")}
                             </button>
-                          </div>
+                          {/if}
                         </div>
-                      {/each}
+                      </div>
+                    {/if}
+                  </div>
+                </div>
 
-                      {#each profile.registryKeys as reg (reg.path)}
-                        <div class="row compact">
-                          <div class="row-text">
-                            <div class="mono ellipsis">{reg.path}</div>
-                            <div class="meta">
-                              {reg.sharedConflict ? t("跨游戏冲突（已隔离）") : t("注册表")}
-                            </div>
-                          </div>
-                          <input
-                            type="checkbox"
-                            checked={reg.enabled && !reg.sharedConflict}
-                            disabled={busy || reg.sharedConflict}
-                            onchange={(e) =>
-                              void run(() => toggleSaveRegistryKey(gameId, reg.path, e.currentTarget.checked))}
-                          />
-                        </div>
-                      {/each}
+                {#if activeConflict || activeCompat}
+                  <SyncConflictPanel
+                    conflict={activeConflict}
+                    compat={activeCompat}
+                    busy={busy}
+                    error={error}
+                    onResolveConflict={handleResolveConflict}
+                    onResolveCompat={handleResolveCompat}
+                    onCancel={() => {
+                      activeConflict = null;
+                      activeCompat = null;
+                    }}
+                  />
+                {/if}
+              </section>
+            {:else if syncInfoFailed}
+              <section class="sec">
+                <h2 class="sync-heading" tabindex="-1" {@attach focusSync}>{t("跨设备同步")}</h2>
+                <p role="alert">{t("无法读取同步设置。")}</p>
+                <button class="quiet sm accent-text" disabled={busy || syncing} onclick={() => run()}>{t("重试")}</button>
+              </section>
+            {/if}
+
+            <!-- Tracked locations -->
+            {#if profile}
+              {@const pending = device.windowsNative ? pendingLocations(profile) : 0}
+              {@const totalTracked = profile.locations.length + profile.registryKeys.filter(key => !device.windowsNative || key.enabled).length}
+              <section class="sec loc-sec">
+                <button class="fold-head" aria-expanded={locationsOpen} onclick={() => (locationsOpen = !locationsOpen)}>
+                  <span>{t("追踪位置")}</span>
+                  <span class="meta">
+                    {totalTracked}{#if pending}{" · "}{t("待确认 {0} 项", pending)}{/if} {locationsOpen ? "▴" : "▾"}
+                  </span>
+                </button>
+
+                {#if profile.discovery === "incomplete"}
+                  <p class="meta" role="status">{t("上次存档探测不完整，请检查追踪位置。")}</p>
+                {:else if profile.discovery === "limited"}
+                  <p class="meta">{t("上次仅观察到文件变化，新增位置需确认。")}</p>
+                {:else if profile.discovery === "process"}
+                  <p class="meta">{t("已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。")}</p>
+                {/if}
+                {#if device.windowsNative && profile.discovery !== "process"}
+                  <WindowsObserver disabled={busy || syncing} />
+                {/if}
+                {#if locationsOpen}
+                  <div class="loc-body" transition:expand>
+                    <div class="loc-toolbar">
+                      <button class="chip" disabled={busy} onclick={() => void doPickLocation()}>
+                        {t("选择文件夹…")}
+                      </button>
+                      <button class="chip" disabled={busy} onclick={() => (addingManualLoc = !addingManualLoc)}>
+                        {t("手动输入路径")}
+                      </button>
+                      {#if device.windowsNative}
+                        <button class="chip" disabled={busy} onclick={() => (addingRegistry = !addingRegistry)}>{t("添加注册表项")}</button>
+                      {/if}
                     </div>
-                  {/if}
 
-                  {#if profile.candidates.length}
-                    <div class="sub-group">
-                      {#each profile.candidates as cand (`${cand.anchor}:${cand.path}`)}
-                        <div class="row compact" transition:unfold>
-                          <div class="row-text">
-                            <div class="mono ellipsis muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
-                            <div class="meta">{formatCandidateReason(cand.reason)}</div>
+                    {#if device.windowsNative && addingRegistry}
+                      <div class="inline-form" transition:expand>
+                        <div class="inline-row">
+                          <div class="field inline-field">
+                            <input type="text" bind:value={registryPath} aria-label={t("游戏专用注册表项")}
+                              placeholder="HKCU\Software\Vendor\Game" spellcheck="false" />
                           </div>
-                          <div class="row-acts">
-                            <button
-                              class="quiet sm accent-text"
-                              disabled={busy}
-                              onclick={() => void run(() => adoptSaveCandidate(gameId, cand.anchor, cand.path, cand.kind))}
-                            >
-                              {t("追踪")}
-                            </button>
+                          <button class="primary sm" disabled={busy || !registryPath.trim()} onclick={() => void run(async () => {
+                            await call("save_profile_add_registry", { gameId, path: registryPath.trim() }, null);
+                            registryPath = "";
+                            addingRegistry = false;
+                          })}>{t("添加")}</button>
+                        </div>
+                        <p class="meta">{t("仅选择本作专用项。备份和恢复会包含其子项。")}</p>
+                      </div>
+                    {/if}
+                    {#if addingManualLoc}
+                      <div class="inline-form" transition:expand>
+                        <div class="inline-row">
+                          <label class="select-box">
+                            <span>{formatAnchor(manualAnchor)}</span>
+                            <Icon name="chevron-down" size={12} stroke={1.6} />
+                            <select bind:value={manualAnchor} aria-label={t("追踪位置")}>
+                              {#each ANCHORS.filter(a => !device.windowsNative || (a !== "driveCRoot" && a !== "programFiles")) as a (a)}
+                                <option value={a}>{formatAnchor(a)}</option>
+                              {/each}
+                            </select>
+                          </label>
+                          {#if device.windowsNative}
+                            <label class="select-box">
+                              <span>{t(manualKind === "directory" ? "文件夹" : "文件")}</span>
+                              <Icon name="chevron-down" size={12} stroke={1.6} />
+                              <select bind:value={manualKind} aria-label={t("类型")}>
+                                <option value="directory">{t("文件夹")}</option>
+                                <option value="file">{t("文件")}</option>
+                              </select>
+                            </label>
+                          {/if}
+                          <div class="field inline-field">
+                            <input
+                              type="text"
+                              bind:value={manualPath}
+                              placeholder={t("相对路径，如 savedata")}
+                              onkeydown={(e) => e.key === "Enter" && void doAddManualLocation()}
+                            />
+                          </div>
+                          <button class="primary sm" disabled={busy || !manualPath.trim()} onclick={() => void doAddManualLocation()}>
+                            {t("添加")}
+                          </button>
+                        </div>
+                      </div>
+                    {/if}
+
+                    {#if profile.locations.length === 0 && profile.registryKeys.length === 0}
+                      <p class="empty-row">{t("暂无已追踪位置")}</p>
+                    {:else}
+                      <div class="rows">
+                        {#each profile.locations as loc (`${loc.anchor}:${loc.path}`)}
+                          <div class="row compact" transition:unfold>
+                            <div class="row-text">
+                              <div class="mono save-path">{formatAnchor(loc.anchor)} / {loc.path}</div>
+                              <div class="meta tabular">
+                                {t("{0} 个文件", loc.fileCount)} · {storageSize(loc.bytes)}
+                              </div>
+                            </div>
+                            <div class="row-acts">
+                              {#if canRevealLocation(loc)}
+                                <button class="quiet sm accent-text" onclick={() => void doRevealLocation(loc)}>
+                                  {t("打开")}
+                                </button>
+                              {/if}
+                              <button
+                                class="quiet sm danger-text"
+                                disabled={busy}
+                                onclick={() => void run(() => removeSaveLocation(gameId, loc.anchor, loc.path))}
+                              >
+                                {t("移除")}
+                              </button>
+                            </div>
+                          </div>
+                        {/each}
+
+                        {#each profile.registryKeys as reg (reg.path)}
+                          <div class="row compact">
+                            <div class="row-text">
+                              <div class="mono save-path">{reg.path}</div>
+                              <div class="meta">
+                                {reg.sharedConflict ? t("跨游戏冲突（已隔离）") : t("注册表")}
+                              </div>
+                            </div>
+                            <SettingsSwitch
+                              touch={device.touch || device.phone}
+                              label={reg.path}
+                              checked={reg.enabled && !reg.sharedConflict}
+                              disabled={busy || reg.sharedConflict}
+                              onchange={checked => void run(() => toggleSaveRegistryKey(gameId, reg.path, checked))}
+                            />
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+
+                    {#if profile.candidates.length}
+                      <div class="sub-group">
+                        {#each profile.candidates as cand (`${cand.anchor}:${cand.path}`)}
+                          <div class="row compact" transition:unfold>
+                            <div class="row-text">
+                              <div class="mono save-path muted-path">{formatAnchor(cand.anchor)} / {cand.path}</div>
+                              <div class="meta">{formatCandidateReason(cand.reason)}</div>
+                            </div>
+                            <div class="row-acts">
+                              <button
+                                class="quiet sm accent-text"
+                                disabled={busy}
+                                onclick={() => void run(() => adoptSaveCandidate(gameId, cand.anchor, cand.path, cand.kind))}
+                              >
+                                {t("追踪")}
+                              </button>
+                              <button
+                                class="quiet sm"
+                                disabled={busy}
+                                onclick={() => void run(() => ignoreSaveLocation(gameId, cand.anchor, cand.path))}
+                              >
+                                {t("忽略")}
+                              </button>
+                            </div>
+                          </div>
+                        {/each}
+                      </div>
+                    {/if}
+
+                    {#if profile.ignored.length}
+                      <div class="sub-group">
+                        {#each profile.ignored as rule (`${rule.anchor}:${rule.path}`)}
+                          <div class="row compact" transition:unfold>
+                            <div class="row-text">
+                              <div class="mono save-path muted-path">{formatAnchor(rule.anchor)} / {rule.path}</div>
+                              <div class="meta">{t("已忽略")}</div>
+                            </div>
                             <button
                               class="quiet sm"
                               disabled={busy}
-                              onclick={() => void run(() => ignoreSaveLocation(gameId, cand.anchor, cand.path))}
+                              onclick={() => void run(() => unignoreSaveLocation(gameId, rule.anchor, rule.path))}
                             >
-                              {t("忽略")}
+                              {t("取消忽略")}
                             </button>
                           </div>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-
-                  {#if profile.ignored.length}
-                    <div class="sub-group">
-                      {#each profile.ignored as rule (`${rule.anchor}:${rule.path}`)}
-                        <div class="row compact" transition:unfold>
-                          <div class="row-text">
-                            <div class="mono ellipsis muted-path">{formatAnchor(rule.anchor)} / {rule.path}</div>
-                            <div class="meta">{t("已忽略")}</div>
-                          </div>
-                          <button
-                            class="quiet sm"
-                            disabled={busy}
-                            onclick={() => void run(() => unignoreSaveLocation(gameId, rule.anchor, rule.path))}
-                          >
-                            {t("取消忽略")}
-                          </button>
-                        </div>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            </section>
-          {/if}
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              </section>
+            {/if}
+          </div>
         {/if}
       </div>
     </div>
@@ -1285,10 +1306,11 @@
   .inline-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: var(--inline-gap);
   }
   .inline-field {
-    flex: 1;
+    flex: 1 1 10rem;
     min-width: 0;
     height: 32px;
     padding: 0 10px;
@@ -1528,6 +1550,7 @@
     flex-wrap: wrap;
     gap: 6px;
   }
+  .save-path { overflow-wrap: anywhere; white-space: normal; }
   .muted-path {
     color: var(--fg3);
   }
