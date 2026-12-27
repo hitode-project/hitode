@@ -191,6 +191,13 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 **Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
 **Verification**: Test
 
+### WINE-SYS-19 Short heap overruns
+
+**Rule**: Every heap block MUST have at least 16 unused bytes behind its data. A write into them MUST leave the heap and other blocks intact. `HeapSize` MUST return the requested size.
+**Verification**: Test
+
+> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
+
 ## Unix libraries
 
 ### WINE-UNIX-1 Guest ELF libraries
