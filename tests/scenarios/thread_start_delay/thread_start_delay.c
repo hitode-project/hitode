@@ -48,8 +48,8 @@ static int measure(DWORD flags, double *median)
         HANDLE thread = CreateThread(NULL, 0, worker, &job, flags, NULL);
         if (!thread)
             return -1;
-        if (flags)
-            ResumeThread(thread);
+        if (flags && ResumeThread(thread) != 1)
+            return -1;
         job.argument = &job;
         QueryPerformanceCounter(&begin);
         do {

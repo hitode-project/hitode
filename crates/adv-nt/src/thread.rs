@@ -66,7 +66,8 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     else {
         unreachable!()
     };
-    status::finish((|| {
+    let mut started = false;
+    let result = status::finish((|| {
         crate::information::current_process(env, process)?;
         let supported = THREAD_CREATE_FLAGS_CREATE_SUSPENDED
             | THREAD_CREATE_FLAGS_SKIP_THREAD_ATTACH
@@ -112,6 +113,7 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 process::signals::queue(env, id);
             } else {
                 env.sys.start_after_current(id);
+                started = true;
             }
             Ok(())
         })();
@@ -124,7 +126,12 @@ pub fn create(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             server::close(env, reply.handle)?;
         }
         initialized
-    })())
+    })());
+    if started {
+        // Ends the creator's quantum for its shorter head start.
+        return Outcome::host_request(move |_| result);
+    }
+    result
 }
 
 /// Marks the loader work the new thread skips, as Wine's `NtCreateThreadEx`.
@@ -245,11 +252,14 @@ pub fn resume(env: &mut Env<'_>, args: &[u32]) -> Outcome {
         }
         Ok(())
     })());
-    if resumed && let Ok(Some(context)) = context_of(env, thread) {
-        env.sys.start_after_current(context);
-        return Outcome::host_request(move |_| result);
+    if !resumed {
+        return result;
     }
-    result
+    // A thread of another process has no context here.
+    if let Ok(Some(context)) = context_of(env, thread) {
+        env.sys.start_after_current(context);
+    }
+    Outcome::host_request(move |_| result)
 }
 
 /// NtTerminateThread(thread, exit_code)

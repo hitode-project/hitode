@@ -90,6 +90,19 @@ impl ActiveContexts {
         }
     }
 
+    pub fn urgent(&self, ready: impl Fn(CtxId) -> bool) -> bool {
+        self.queue
+            .urgent(|slot| self.slots[slot as usize].is_some_and(&ready))
+    }
+
+    pub fn take(&mut self, id: CtxId) -> Option<crate::wake_queue::WakeStamp> {
+        let index = self
+            .entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()?;
+        self.queue.take(self.entries[index].slot)
+    }
+
     pub fn waiting(&self, ready: impl Fn(CtxId) -> bool) -> bool {
         self.queue
             .waiting(|slot| self.slots[slot as usize].is_some_and(&ready))

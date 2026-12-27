@@ -769,6 +769,9 @@ fn a_creator_finishes_its_stores_before_the_new_thread_runs() {
 fn a_new_thread_starts_before_threads_that_were_already_ready() {
     let mut r = Registry::default();
     r.add("test", "create", Conv::Stdcall { argc: 0 }, |e| {
+        for _ in 0..3 {
+            e.sys.spawn(e.cpu, "peer", PROC + 64, &[], 65536).unwrap();
+        }
         let id = e.sys.spawn(e.cpu, "worker", PROC, &[], 65536).unwrap();
         e.sys.start_after_current(id);
         // The creator loses the execution lease, but not its turn.
@@ -780,7 +783,12 @@ fn a_new_thread_starts_before_threads_that_were_already_ready() {
     r.add("test", "peer", Conv::Stdcall { argc: 0 }, |_| {
         Outcome::ExitProcess(7)
     });
+    r.add("test", "sleep", Conv::Stdcall { argc: 0 }, |e| {
+        let now = e.sys.clock.now_us();
+        Outcome::block_then_return(Wait::Until(now + 500_000), 0)
+    });
     let mut m = fixture(r, Clock::real());
+    let sleep = m.resolve_import("test", "sleep").unwrap();
     let create = m.resolve_import("test", "create").unwrap();
     let exit = m.resolve_import("test", "exit").unwrap();
     let peer = m.resolve_import("test", "peer").unwrap();
@@ -788,8 +796,7 @@ fn a_new_thread_starts_before_threads_that_were_already_ready() {
         a.call(create);
         a.bytes.extend_from_slice(&[0xb8, 42, 0, 0, 0]);
         a.mov_mem_eax(DATA);
-        let spin = a.here();
-        a.jmp(spin);
+        a.call(sleep).ret();
     });
     emit(&mut m, PROC, |a| {
         a.call(exit).ret();
@@ -798,20 +805,115 @@ fn a_new_thread_starts_before_threads_that_were_already_ready() {
         a.call(peer).ret();
     });
     m.spawn("creator", CODE, &[], 65536).unwrap();
-    for _ in 0..3 {
-        m.spawn("peer", PROC + 64, &[], 65536).unwrap();
-    }
     prepare(&mut m);
-    let result = loop {
-        match step(&mut m) {
-            SliceResult::Complete(RunResult::HostRequest) => {}
-            result => break result,
+    assert_eq!(exit_code(&mut m), 42);
+}
+
+/// Runs through host requests until the process exits.
+fn exit_code(m: &mut Machine<Cpu>) -> u32 {
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(5) {
+        match step(m) {
+            SliceResult::Yielded | SliceResult::Complete(RunResult::HostRequest) => {}
+            SliceResult::Complete(RunResult::Exited(code)) => return code,
+            result => panic!("{result:?}"),
         }
-    };
-    assert!(
-        matches!(result, SliceResult::Complete(RunResult::Exited(42))),
-        "{result:?}"
-    );
+    }
+    panic!("no exit within 5 s");
+}
+
+// spec: PROC-MACH-14
+#[test]
+fn a_creator_that_keeps_starting_threads_leaves_others_a_turn() {
+    let mut r = Registry::default();
+    r.add("test", "create", Conv::Stdcall { argc: 0 }, |e| {
+        let id = e.sys.spawn(e.cpu, "worker", PROC, &[], 65536).unwrap();
+        e.sys.start_after_current(id);
+        Outcome::host_request(|_| Outcome::Return(0))
+    });
+    r.add("test", "end", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitThread(0)
+    });
+    r.add("test", "peer", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitProcess(7)
+    });
+    let mut m = fixture(r, Clock::real());
+    let create = m.resolve_import("test", "create").unwrap();
+    let end = m.resolve_import("test", "end").unwrap();
+    let peer = m.resolve_import("test", "peer").unwrap();
+    emit(&mut m, CODE, |a| {
+        a.call(create);
+        a.jmp(CODE);
+    });
+    emit(&mut m, PROC, |a| {
+        a.call(end).ret();
+    });
+    emit(&mut m, PROC + 64, |a| {
+        a.call(peer).ret();
+    });
+    m.spawn("creator", CODE, &[], 65536).unwrap();
+    m.spawn("peer", PROC + 64, &[], 65536).unwrap();
+    prepare(&mut m);
+    assert_eq!(exit_code(&mut m), 7);
+}
+
+// spec: PROC-MACH-5, PROC-MACH-14
+#[test]
+fn a_handoff_in_the_head_start_goes_to_the_waiter() {
+    let mut r = Registry::default();
+    r.add("test", "wait", Conv::Stdcall { argc: 0 }, |e| {
+        let handle = e.sys.objects.insert(adv_machine::sched::Object::Event {
+            manual_reset: false,
+            signaled: false,
+        });
+        e.ext.insert(handle);
+        Outcome::block_then_return(
+            Wait::Object {
+                handle,
+                deadline: None,
+            },
+            0,
+        )
+    });
+    r.add("test", "create", Conv::Stdcall { argc: 0 }, |e| {
+        let id = e.sys.spawn(e.cpu, "worker", PROC, &[], 65536).unwrap();
+        e.sys.start_after_current(id);
+        let event = *e.ext.get::<adv_machine::sched::Handle>();
+        e.sys
+            .set_event_handoff(event, adv_machine::WakePriority::Normal, None);
+        Outcome::Return(0)
+    });
+    r.add("test", "worker", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitProcess(42)
+    });
+    r.add("test", "waiter", Conv::Stdcall { argc: 0 }, |_| {
+        Outcome::ExitProcess(5)
+    });
+    r.add("test", "sleep", Conv::Stdcall { argc: 0 }, |e| {
+        let now = e.sys.clock.now_us();
+        Outcome::block_then_return(Wait::Until(now + 500_000), 0)
+    });
+    let mut m = fixture(r, Clock::real());
+    let sleep = m.resolve_import("test", "sleep").unwrap();
+    let wait = m.resolve_import("test", "wait").unwrap();
+    let create = m.resolve_import("test", "create").unwrap();
+    let worker = m.resolve_import("test", "worker").unwrap();
+    let waiter = m.resolve_import("test", "waiter").unwrap();
+    emit(&mut m, CODE, |a| {
+        a.call(create);
+        a.call(sleep).ret();
+    });
+    emit(&mut m, PROC, |a| {
+        a.call(worker).ret();
+    });
+    emit(&mut m, PROC + 64, |a| {
+        a.call(wait);
+        a.call(waiter).ret();
+    });
+    m.spawn("waiter", PROC + 64, &[], 65536).unwrap();
+    m.spawn("creator", CODE, &[], 65536).unwrap();
+    prepare(&mut m);
+    assert_eq!(exit_code(&mut m), 5);
 }
 
 // spec: PROC-MACH-14

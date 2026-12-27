@@ -47,8 +47,8 @@ const HEAD_START_WORK: u64 = 50_000;
 /// The head start ends after runs that add up to this, whatever the creator
 /// completed.
 const HEAD_START_LIMIT: Duration = Duration::from_millis(1);
-/// What creators and their new threads run ahead of the normal order before it
-/// has a turn, so that creating threads cannot starve the others.
+/// Once creators and their new threads ran this long ahead of the normal order,
+/// it has a turn, so that creating threads cannot starve the others.
 const AHEAD_LIMIT: Duration = Duration::from_millis(2);
 
 /// Threads that have not started, each behind its creator (PROC-MACH-14).
@@ -56,8 +56,12 @@ const AHEAD_LIMIT: Duration = Duration::from_millis(2);
 #[derive(Default)]
 pub(crate) struct Starting {
     threads: Vec<Start>,
-    /// What these ran since the last turn of the normal order.
+    /// What these ran ahead of the normal order since its last turn.
     ahead: Duration,
+    /// The running context was chosen ahead of the normal order.
+    chosen: bool,
+    /// The creator handed its turn to a peer, so the normal order is next.
+    handed_off: bool,
 }
 
 struct Start {
@@ -73,6 +77,7 @@ struct Start {
 
 impl Starting {
     pub fn hold(&mut self, id: CtxId, creator: CtxId) {
+        self.threads.retain(|s| s.id != id);
         self.threads.push(Start {
             id,
             creator,
@@ -93,7 +98,7 @@ impl Starting {
     /// The context that runs ahead of the normal order: a thread that is due,
     /// or a creator in its head start.
     pub fn next(&self, ready: impl Fn(CtxId) -> bool) -> Option<CtxId> {
-        if self.ahead >= AHEAD_LIMIT {
+        if self.handed_off || self.ahead >= AHEAD_LIMIT {
             return None;
         }
         let due = self.threads.iter().filter(|s| s.due).map(|s| s.id);
@@ -101,9 +106,19 @@ impl Starting {
         due.chain(creators).find(|&id| ready(id))
     }
 
-    /// The normal order had a turn.
-    pub fn took_turn(&mut self) {
-        self.ahead = Duration::ZERO;
+    /// Notes who chose the next context: `next`, or the normal order, which
+    /// had its turn unless it only promoted a woken context.
+    pub fn chose(&mut self, ahead: bool, promoted: bool) {
+        self.chosen = ahead;
+        self.handed_off = false;
+        if !ahead && !promoted {
+            self.ahead = Duration::ZERO;
+        }
+    }
+
+    /// The running context hands its turn to a peer (PROC-MACH-5).
+    pub fn hand_off(&mut self) {
+        self.handed_off = !self.threads.is_empty();
     }
 
     /// The rest of `creator`'s head start, or another part of it for its work.
@@ -118,20 +133,25 @@ impl Starting {
 
     /// Spends the head start with the creator's own execution only, so a
     /// quantum or deadline that ends its turn early does not end the head start.
-    pub fn ran(&mut self, id: CtxId, started: Instant, elapsed: Duration, retired: u64) {
-        if self.threads.is_empty() {
-            return;
+    /// A thread has started once it `advanced`: an interrupt can come first.
+    pub fn ran(
+        &mut self,
+        id: CtxId,
+        started: Instant,
+        elapsed: Duration,
+        retired: u64,
+        advanced: bool,
+    ) {
+        if self.chosen {
+            self.ahead += elapsed;
         }
-        let mut ahead = false;
         self.threads.retain_mut(|s| {
             if s.id == id {
-                ahead = true;
-                return false;
+                return !advanced;
             }
             if s.due || s.creator != id {
                 return true;
             }
-            ahead = true;
             // The run that released the thread counts from there. How much of
             // its work came after is unknown.
             let time = if let Some(at) = s.created.take() {
@@ -146,9 +166,6 @@ impl Starting {
                 s.ran >= HEAD_START_LIMIT || s.ran >= HEAD_START && s.retired >= HEAD_START_WORK;
             true
         });
-        if ahead {
-            self.ahead += elapsed;
-        }
     }
 
     /// The creator blocked, yielded or waits for its peers.
@@ -298,44 +315,36 @@ mod tests {
         let early = begun.checked_sub(HEAD_START * 4).unwrap();
         let before = created.duration_since(early);
         let work = HEAD_START_WORK;
-        starting.ran(1, early, before + HEAD_START / 4, work);
+        starting.ran(1, early, before + HEAD_START / 4, work, true);
         assert!(starting.holds(2, |_| true));
         assert_eq!(starting.remaining(1), Some(HEAD_START * 3 / 4));
         assert_eq!(starting.remaining(3), None);
         // Another context's run spends nothing.
-        starting.ran(3, begun, HEAD_START * 4, work);
+        starting.ran(3, begun, HEAD_START * 4, work, true);
         assert!(starting.holds(2, |_| true));
-        starting.ran(1, begun, HEAD_START / 2, work);
+        starting.ran(1, begun, HEAD_START / 2, work, true);
         assert!(starting.holds(2, |_| true));
-        starting.ran(1, begun, HEAD_START / 4, 0);
+        starting.ran(1, begun, HEAD_START / 4, 0, true);
         assert!(!starting.holds(2, |_| true));
         // Time spent on translation leaves the creator its work, within the
         // limit.
         starting.retire(2);
         starting.hold(2, 1);
-        starting.ran(1, begun, Duration::ZERO, 0);
-        starting.ran(1, begun, HEAD_START_LIMIT * 2, work / 2);
+        starting.ran(1, begun, Duration::ZERO, 0, true);
+        starting.ran(1, begun, HEAD_START_LIMIT * 2, work / 2, true);
         assert!(starting.holds(2, |_| true));
         assert_eq!(starting.remaining(1), Some(HEAD_START));
-        starting.ran(1, begun, Duration::ZERO, work / 2);
+        starting.ran(1, begun, Duration::ZERO, work / 2, true);
         assert!(!starting.holds(2, |_| true));
         starting.retire(2);
         starting.hold(2, 1);
-        starting.ran(1, begun, Duration::ZERO, 0);
+        starting.ran(1, begun, Duration::ZERO, 0, true);
         for _ in 0..10 {
             assert!(starting.holds(2, |_| true));
-            starting.ran(1, begun, HEAD_START, 0);
+            starting.ran(1, begun, HEAD_START, 0, true);
         }
         assert!(!starting.holds(2, |_| true));
-        // Then the thread takes its turn, unless these had enough of them.
-        assert_eq!(starting.next(|_| true), None);
-        starting.took_turn();
         assert_eq!(starting.next(|_| true), Some(2));
-        starting.ran(2, begun, DEFAULT_QUANTUM, 0);
-        assert!(starting.threads.is_empty());
-        starting.hold(2, 1);
-        assert_eq!(starting.next(|_| true), Some(1));
-        assert_eq!(starting.next(|_| false), None);
         starting.retire(2);
         starting.hold(4, 1);
         starting.release(1);
@@ -344,6 +353,41 @@ mod tests {
         starting.hold(5, 1);
         starting.retire(5);
         assert!(starting.threads.is_empty());
+    }
+
+    // spec: PROC-MACH-14
+    #[test]
+    fn starting_threads_leave_the_normal_order_its_turn() {
+        let mut starting = Starting::default();
+        let begun = Instant::now();
+        // An ordinary turn before the creation spends nothing.
+        starting.chose(false, false);
+        starting.hold(2, 1);
+        starting.ran(1, begun, AHEAD_LIMIT * 2, 0, true);
+        assert_eq!(starting.next(|_| true), Some(1));
+        starting.chose(true, false);
+        starting.ran(1, begun, AHEAD_LIMIT, HEAD_START_WORK, true);
+        assert_eq!(starting.next(|_| true), None);
+        // A promoted wake is not the normal order's turn.
+        starting.chose(false, true);
+        assert_eq!(starting.next(|_| true), None);
+        starting.chose(false, false);
+        assert_eq!(starting.next(|_| true), Some(2));
+        // An interrupt can end the first turn before its first instruction.
+        starting.chose(true, false);
+        starting.ran(2, begun, Duration::ZERO, 0, false);
+        assert_eq!(starting.next(|_| true), Some(2));
+        starting.hand_off();
+        assert_eq!(starting.next(|_| true), None);
+        starting.chose(false, true);
+        assert_eq!(starting.next(|_| true), Some(2));
+        starting.ran(2, begun, Duration::ZERO, 1, true);
+        assert!(starting.threads.is_empty());
+        // Resuming a thread again replaces its entry.
+        starting.hold(2, 1);
+        starting.hold(2, 3);
+        assert_eq!(starting.threads.len(), 1);
+        assert_eq!(starting.next(|_| true), Some(3));
     }
     #[test]
     fn no_quantum_poll_when_only_timed_sleepers_remain() {
