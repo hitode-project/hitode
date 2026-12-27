@@ -51,9 +51,18 @@ fn direct(client: &TestCloudDevice, host: &TestCloudDevice, server: &LanServerHa
     );
 }
 
-// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22
-#[test]
-fn one_decision_preserves_every_branch_across_lan_hosted_folder_and_webdav() {
+struct Federation {
+    server: LanServerHandle,
+    _dav: MockHttpServer,
+    pc: TestCloudDevice,
+    lan: TestCloudDevice,
+    hosted: TestCloudDevice,
+    folder: TestCloudDevice,
+    web: TestCloudDevice,
+    directory: PathBuf,
+}
+
+fn federation() -> Federation {
     let pc = TestCloudDevice::new("bridge", "Windows", "v944");
     let lan = TestCloudDevice::new("direct", "Phone", "v944");
     let hosted = TestCloudDevice::new("hosted", "Phone", "v944");
@@ -95,6 +104,31 @@ fn one_decision_preserves_every_branch_across_lan_hosted_folder_and_webdav() {
     configure_cloud(&folder.data_dir, files::input(&directory)).unwrap();
     configure_cloud(&web.data_dir, dav_input()).unwrap();
 
+    Federation {
+        server,
+        _dav: dav,
+        pc,
+        lan,
+        hosted,
+        folder,
+        web,
+        directory,
+    }
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22
+#[test]
+fn one_decision_preserves_every_branch_across_lan_hosted_folder_and_webdav() {
+    let Federation {
+        server,
+        _dav,
+        pc,
+        lan,
+        hosted,
+        folder,
+        web,
+        ..
+    } = federation();
     lan.write_save(SLOT, b"direct");
     direct(&lan, &pc, &server);
     pc.write_save(SLOT, b"desktop");
@@ -155,6 +189,87 @@ fn one_decision_preserves_every_branch_across_lan_hosted_folder_and_webdav() {
             assert_eq!(copies(d), expected, "{}", d.game.id);
         }
     }
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-9, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22
+#[test]
+fn rotating_writers_repair_a_returning_store_without_forking_stale_devices() {
+    let Federation {
+        server,
+        _dav,
+        pc,
+        lan,
+        hosted,
+        folder,
+        web,
+        directory,
+    } = federation();
+    let offline = pc.root.join("offline");
+    pc.write_save(SLOT, b"initial");
+    synced(&pc);
+    direct(&lan, &pc, &server);
+    for d in [&hosted, &folder, &web] {
+        synced(d);
+    }
+    for (round, writer) in [&lan, &hosted, &web, &pc].into_iter().enumerate() {
+        let before = files::data_files(&directory);
+        fs::rename(&directory, &offline).unwrap();
+        let slot = format!("progress {round}").into_bytes();
+        writer.write_save(SLOT, &slot);
+        if std::ptr::eq(writer, &lan) {
+            direct(&lan, &pc, &server);
+        } else if !std::ptr::eq(writer, &pc) {
+            synced(writer);
+        }
+        let partial = files::run(&pc).unwrap();
+        assert_eq!(
+            partial.disposition(),
+            ReportDisposition::IncompleteRetryable,
+            "{partial:?}"
+        );
+        assert!(!list_pending_cloud(&pc.data_dir).is_empty());
+        fs::rename(&offline, &directory).unwrap();
+        synced(&pc);
+        assert_eq!(pc.read_save(SLOT), slot);
+
+        // The returning store loses the newest object after acknowledging it.
+        // Read from that store alone on a fresh installation after repair.
+        let mut new = files::data_files(&directory);
+        new.retain(|path| !before.contains(path));
+        assert_eq!(new.len(), 1);
+        fs::write(&new[0], b"incomplete").unwrap();
+        synced(&pc);
+        assert!(list_pending_cloud(&pc.data_dir).is_empty());
+        let reader = TestCloudDevice::new("isolated_reader", "Tablet", "v944");
+        configure_cloud(&reader.data_dir, files::input(&directory)).unwrap();
+        direct(&lan, &pc, &server);
+        for d in [&reader, &folder, &web, &hosted] {
+            synced(d);
+        }
+        for d in [&reader, &folder, &web, &hosted, &pc, &lan] {
+            assert_eq!(d.read_save(SLOT), slot, "round {round}: {}", d.game.id);
+            assert_eq!(
+                copies(d),
+                std::slice::from_ref(&slot),
+                "round {round}: {}",
+                d.game.id
+            );
+        }
+    }
+
+    // Reuse the original bytes deliberately, on the device that previously
+    // lagged behind. This is new progress and reuses an existing blob.
+    let count = files::data_files(&directory).len();
+    files::copy_slot(&folder, SLOT, b"initial");
+    for d in [&folder, &pc, &web, &hosted] {
+        synced(d);
+    }
+    direct(&lan, &pc, &server);
+    for d in [&folder, &web, &hosted, &pc, &lan] {
+        assert_eq!(d.read_save(SLOT), b"initial");
+        assert_eq!(copies(d).len(), 1);
+    }
+    assert_eq!(files::data_files(&directory).len(), count);
 }
 
 // spec: HOST-SAVE-8, HOST-SAVE-11, HOST-SAVE-20, HOST-SAVE-22

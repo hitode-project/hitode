@@ -395,7 +395,7 @@ fn audit_repository(dir: &Path, encrypted: bool) -> CloudConfigureInput {
     config
 }
 
-pub(super) fn audit_data_file(dir: &Path) -> PathBuf {
+pub(super) fn data_files(dir: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     for shard in fs::read_dir(dir.join("blobs")).unwrap() {
         let shard = shard.unwrap().path();
@@ -409,8 +409,26 @@ pub(super) fn audit_data_file(dir: &Path) -> PathBuf {
             }
         }
     }
+    files
+}
+
+pub(super) fn audit_data_file(dir: &Path) -> PathBuf {
+    let mut files = data_files(dir);
     assert_eq!(files.len(), 1);
     files.pop().unwrap()
+}
+
+pub(super) fn copy_slot(device: &TestCloudDevice, slot: &str, contents: &[u8]) {
+    let source = device.root.join("manual.sav");
+    fs::write(&source, contents).unwrap();
+    let target = device.game_dir.join("savedata").join(slot);
+    fs::copy(source, &target).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(target)
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(946684800))
+        .unwrap();
 }
 
 fn audit_live(d: &TestCloudDevice) -> Option<Vec<u8>> {

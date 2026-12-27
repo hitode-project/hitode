@@ -3,19 +3,6 @@
 use super::*;
 use save_sync::ReportDisposition::{Confirmed, NeedsResolution};
 
-fn copy_slot(device: &TestCloudDevice, slot: &str, contents: &[u8]) {
-    let source = device.root.join("manual.sav");
-    fs::write(&source, contents).unwrap();
-    let target = device.game_dir.join("savedata").join(slot);
-    fs::copy(source, &target).unwrap();
-    fs::File::options()
-        .write(true)
-        .open(target)
-        .unwrap()
-        .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(946684800))
-        .unwrap();
-}
-
 fn devices() -> (TestCloudDevice, TestCloudDevice, TestCloudDevice) {
     let player = TestCloudDevice::new("manual_player", "PC", "v6082");
     let tablet = TestCloudDevice::new("manual_tablet", "Tablet", "v6082");
