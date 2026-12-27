@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import { t } from "../lib/i18n.svelte";
+  import { EASE, MOTION } from "../lib/motion";
   import { region } from "../lib/overlay";
   import { prefs, savePrefs, subtitleBackground, translationColor } from "../lib/prefs.svelte";
+  import { reduced } from "../lib/reduced-motion";
   import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
   import type { Area } from "../lib/screen.svelte";
   import { originalLang } from "../lib/subtitles";
@@ -30,14 +33,19 @@
     onopen: () => void;
     onfix: (() => void) | undefined;
     reader: SubtitleReader;
+    /** A translation service is set up. */
+    translator: boolean;
+    automatic: boolean;
+    onauto: () => void;
     ontranslate: (() => void) | undefined;
-    onauto: (() => void) | undefined;
   }
-  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, lookup, mark, needsConfirmation, waiting, profile, reader, onopen, onfix, ontranslate, onauto }: Props = $props();
+  let { text, translation, problem, target, compact, frame, inset, selectable, selecting, lookup, mark, needsConfirmation, waiting, profile, reader, onopen, onfix, translator, automatic, onauto, ontranslate }: Props = $props();
   const style = $derived(prefs.subtitleStyle);
   const translatedColor = $derived(translationColor(target?.color ?? "zh", profile));
   const passthrough = $derived(style.locked && !style.selectLocked && !lookup);
   const interactive = $derived(!passthrough && !!text);
+  // Looking words up keeps a locked bar interactive, but not its translation button.
+  const translatable = $derived(translator && interactive && (!style.locked || !!style.selectLocked));
   let moving = $state.raw<{ x: number; y: number }>();
   const position = $derived(moving ?? reader.options.position ?? style.position);
   const movable = $derived(!style.locked && !!text);
@@ -45,8 +53,53 @@
   const reserve = $derived(translationOnly && waiting && !needsConfirmation);
   const showOriginal = $derived(!!text && (!translationOnly || (!translation && !waiting) || !!problem || needsConfirmation));
   const openLabel = $derived(needsConfirmation ? t("确认文本来源") : t("字幕与翻译"));
+  const canTranslate = $derived(!!ontranslate && !waiting);
+  const translateLabel = $derived((translation ? t("重新翻译") : t("翻译本句")) + " · " +
+    (automatic ? t("长按关闭自动翻译") : t("长按开启自动翻译")));
   const lockLabel = $derived(style.locked ? t("解锁字幕框") : t("锁定字幕框"));
   let bar = $state<HTMLDivElement>();
+  let line = $state<HTMLDivElement>();
+  let side = $state<HTMLDivElement>();
+  let width = $state(0);
+  let height = $state(0);
+  /** What the bar looked like before a change, even in the middle of the last one. */
+  let before: ReturnType<typeof look> | undefined;
+  let motions: Animation[] = [];
+  function look(bar: HTMLElement) {
+    return {
+      height: bar.offsetHeight,
+      buttons: Array.from(bar.querySelectorAll(":scope > button, .side > button"), (button) =>
+        ({ button, box: button.getBoundingClientRect() })),
+    };
+  }
+  function arrange() {
+    const from = before;
+    before = undefined;
+    for (const motion of motions) motion.cancel();
+    motions = [];
+    if (!bar) return;
+    stack();
+    if (!from || dragging || reduced.current) return;
+    const motion = { duration: MOTION.base, easing: EASE.glide };
+    const height = bar.offsetHeight;
+    if (from.height !== height) motions.push(bar.animate([{ height: `${from.height}px` }, { height: `${height}px` }], motion));
+    for (const { button, box } of look(bar).buttons) {
+      const old = from.buttons.find(b => b.button === button)?.box;
+      if (!old || (old.x === box.x && old.y === box.y)) continue;
+      motions.push(button.animate([{ transform: `translate(${old.x - box.x}px, ${old.y - box.y}px)` }, { transform: "none" }], motion));
+    }
+  }
+  // Stack the two buttons when the text is tall enough for both. The text is
+  // measured at its stacked width, so the answer does not depend on the last one.
+  function stack() {
+    if (!translatable || !side || !line?.firstElementChild) return;
+    side.style.flexDirection = "column";
+    const top = line.firstElementChild.getBoundingClientRect().top;
+    const bottom = line.lastElementChild!.getBoundingClientRect().bottom;
+    const { paddingTop, paddingBottom } = getComputedStyle(line);
+    const tall = bottom - top + parseFloat(paddingTop) + parseFloat(paddingBottom);
+    if (tall < side.offsetHeight) side.style.flexDirection = "row";
+  }
   let dragging = $state(false);
   let alternatives = $state(false);
   $effect(() => {
@@ -54,6 +107,11 @@
     if (!reader.hasAlternatives) return;
     const timer = setTimeout(() => alternatives = false, 3500);
     return () => clearTimeout(timer);
+  });
+  $effect.pre(() => {
+    void [text, translation, problem, waiting, needsConfirmation, alternatives, showOriginal, style.scale, style.width, style.locked, width, height, translatable];
+    if (bar) before ??= look(bar);
+    void tick().then(arrange);
   });
   let drag: {
     id: number;
@@ -139,6 +197,33 @@
     dragging = false;
   }
 
+  // A tap translates the line, a hold or a right click switches automatic
+  // translation. Android reports its own long press as a context menu.
+  let hold: ReturnType<typeof setTimeout> | undefined;
+  let held = false;
+  let holding = $state(false);
+  function switchAutomatic() {
+    release();
+    if (held) return;
+    held = true;
+    onauto();
+  }
+  function press(event: PointerEvent) {
+    release();
+    held = false;
+    if (event.button !== 0 || !event.isPrimary) return;
+    holding = true;
+    hold = setTimeout(switchAutomatic, 450);
+  }
+  function release() {
+    clearTimeout(hold);
+    holding = false;
+  }
+  function translate() {
+    if (held) held = false;
+    else if (canTranslate) ontranslate?.();
+  }
+
   function toggleLock() {
     drag = null;
     dragging = false;
@@ -150,7 +235,7 @@
 
 <!-- In pass-through mode only the side buttons claim input. The shortcut also
      keeps the webview visible between lines, before the first hook hit. -->
-<div class="area">
+<div class="area" bind:clientWidth={width} bind:clientHeight={height}>
   <div class="caption" class:compact class:movable class:interactive class:empty={!text && !needsConfirmation} class:locked={passthrough && !needsConfirmation} role="group" aria-label={t("字幕")}
     style:background={subtitleBackground()}
     bind:this={bar}
@@ -158,7 +243,7 @@
     style:--x={position?.x ?? 0.5} style:--y={position?.y ?? 0}
     style:--offset={position ? "0px" : `max(0px, max(4vh, ${(frame?.y ?? 0) + inset}px) - var(--safe-top))`}
     style:--count={showOriginal && (translation || problem || needsConfirmation) ? 2 : 1}
-    style:--scale={style.scale / 100} style:--width={style.width / 100} style:--lines={style.lines}
+    style:--scale={style.scale / 100} style:--width={style.width / 100}
     class:dragging onpointerdown={start} onpointermove={move}
     onpointerup={finish} onpointercancel={finish} onlostpointercapture={finish}
     {@attach interactive ? region : undefined}
@@ -167,7 +252,7 @@
       <Icon name="captions" size={20} />
     </button>
     {#if text || needsConfirmation}
-      <div class="line" class:reserve class:left={style.align === "left"} class:waiting role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
+      <div class="line" bind:this={line} class:reserve class:left={style.align === "left"} class:waiting role="group" style:color={style.original} title={movable ? t("拖动字幕框") : undefined}
         {@attach interactive ? selectable : undefined}>
         {#if showOriginal}<span data-subtitle="original" lang={originalLang(text)}><MarkedText {text} {mark} /></span>{/if}
         {#if needsConfirmation}
@@ -198,20 +283,21 @@
         {#if alternatives && !waiting && !problem && !needsConfirmation}
           <span class="prompt">{t("发现其他文本来源，已保留当前来源")}</span>
         {/if}
-        {#if interactive && onauto && !needsConfirmation && !waiting && !problem}
-          <button class="prompt" onclick={onauto}>{t("开启自动翻译")}</button>
-        {/if}
       </div>
     {/if}
-    {#if interactive && ontranslate && !problem && !waiting && !translation}
-      <button class="translate" aria-label={t("翻译本句")} title={t("翻译本句")} onclick={ontranslate}>
-        <Icon name="translate" size={19} />
+    <div class="side" bind:this={side}>
+      {#if translatable}
+        <button class="translate" class:holding class:automatic aria-disabled={!canTranslate} aria-label={translateLabel} title={translateLabel}
+          onclick={translate} onpointerdown={press} onpointerup={release} onpointerleave={release} onpointercancel={release}
+          oncontextmenu={event => { event.preventDefault(); switchAutomatic(); }} {@attach () => release}>
+          <Icon name="translate" size={18} />
+        </button>
+      {/if}
+      <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
+        onclick={toggleLock} {@attach interactive ? undefined : region}>
+        <Icon name={style.locked ? "lock" : "unlock"} size={17} />
       </button>
-    {/if}
-    <button aria-label={lockLabel} title={lockLabel} aria-pressed={style.locked}
-      onclick={toggleLock} {@attach interactive ? undefined : region}>
-      <Icon name={style.locked ? "lock" : "unlock"} size={17} />
-    </button>
+    </div>
     {#if movable}
       <div class="resize" role="slider" tabindex="0" aria-label={t("缩放字幕框")} title={t("缩放字幕框")}
         aria-valuemin={45} aria-valuemax={100} aria-valuenow={style.width} onkeydown={resizeKey}>
@@ -253,6 +339,7 @@
     flex: 1;
     display: grid;
     align-items: center;
+    align-content: center;
     align-self: stretch;
     min-width: 0;
     overflow: hidden;
@@ -270,14 +357,15 @@
   .line span {
     justify-self: center;
     max-width: 100%;
-    /* Share the safe height between both languages, down to whole lines. */
+    /* A long line opens the bar until the next one. Both languages share the
+       safe height, down to whole lines. */
     --available: calc((100cqh - var(--offset) - 8px - 0.84em - var(--controls, 0px)) / var(--count));
     max-height: var(--available);
     max-height: round(down, var(--available), 1lh);
     display: -webkit-box;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: var(--lines);
-    line-clamp: var(--lines);
+    -webkit-line-clamp: var(--lines, none);
+    line-clamp: var(--lines, none);
     overflow: hidden;
   }
   .line:has(.translation) [data-subtitle="original"] { font-size: 0.9em; }
@@ -329,7 +417,12 @@
   .movable { cursor: grab; touch-action: none; }
   .line.waiting, .line.left { text-wrap: wrap; }
   .line.left [data-subtitle], .line.left [aria-hidden] { justify-self: stretch; text-align: left; }
-  .caption .translate { color: #c6dcff; background: rgb(166 201 255 / 14%); }
+  .side { flex: none; display: flex; }
+  .caption .translate { color: #c6dcff; }
+  .translate[aria-disabled="true"]:not(.automatic) { opacity: 0.4; cursor: default; }
+  .caption .translate.automatic { color: #102744; }
+  .side :global(svg) { padding: 6px; border-radius: 10px; }
+  .movable .side :global(svg) { margin-right: -6px; }
   .dragging { cursor: grabbing; }
   .interactive:not(.dragging) [data-subtitle] {
     cursor: text;
@@ -349,7 +442,7 @@
     cursor: pointer;
     pointer-events: auto;
   }
-  .movable button[aria-pressed] { justify-items: end; }
+  .movable .side button { justify-items: end; }
   .caption > button:first-child, button[aria-pressed="true"] { color: #c6dcff; }
   .caption > button:first-child :global(svg) {
     padding: 6px;
@@ -358,6 +451,9 @@
   }
   .locked button:not(:hover, :active, :focus-visible, .waiting) { opacity: 0.4; }
   @media (prefers-reduced-motion: no-preference) {
+    .translate, .translate :global(svg) { transition: color var(--motion-base) ease, background var(--motion-base) ease, opacity var(--motion-base) ease, scale var(--motion-base) var(--ease-glide); }
+    /* Shrinks through the hold and springs back as it takes effect. */
+    .translate.holding :global(svg) { scale: 0.8; transition-duration: 450ms; }
     button.waiting :global(svg) { animation: pulse 1.3s ease-in-out infinite alternate; }
     @keyframes pulse { to { background: rgb(156 213 255 / 38%); color: white; } }
   }
@@ -370,6 +466,9 @@
     color: rgb(255 255 255 / 62%);
   }
   .resize { -webkit-touch-callout: none; }
+  .side button:is(:hover, :active) { background: none; }
+  .side button:is(:hover, :active) :global(svg) { background: rgba(255, 255, 255, 0.14); }
+  .side .translate.automatic :global(svg) { background: #c6dcff; }
   button:hover, button:active, .resize:hover, .resize:active { background: rgba(255, 255, 255, 0.14); }
   button:focus-visible, .resize:focus-visible { outline: 2px solid #8fb0f5; }
   @container (width < 272px) {
@@ -381,5 +480,6 @@
       min-height: 0;
     }
     .caption > button:first-child { margin-right: auto; }
+    .side { flex-direction: row !important; }
   }
 </style>

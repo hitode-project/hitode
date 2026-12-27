@@ -28,7 +28,6 @@ export interface SubtitleStyle {
   locked: boolean;
   scale: number;
   width: number;
-  lines: number;
   background: string;
   transparency: number;
   colorBy: "language" | "source";
@@ -45,7 +44,6 @@ export const defaultSubtitleStyle: SubtitleStyle = {
   locked: false,
   scale: 100,
   width: 90,
-  lines: 3,
   background: "#111824",
   transparency: 24,
   colorBy: "language",

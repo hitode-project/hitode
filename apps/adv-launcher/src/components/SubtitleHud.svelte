@@ -52,7 +52,6 @@
   const reader = untrack(() => new SubtitleReader(gameId, codepage));
   let enabled = $state(untrack(() => !!reader.options.enabled));
   let trial = $state.raw<Map<string, string>>();
-  let offered = $state(untrack(() => !!reader.options.suggestAuto));
   let hidden = $state(false);
   let automatic = $state(false);
   let configuring = $state(false);
@@ -159,9 +158,8 @@
     if (value && blocked) return configure();
     const autoService = !value ? undefined : interrupted?.always ? service?.activationId : reader.options.autoService;
     automatic = value;
-    offered = false;
     interrupted = undefined;
-    reader.save({ suggestAuto: value, autoService });
+    reader.save({ autoService });
     if (value && reader.needsConfirmation && reader.candidates.size) {
       if (!panel) onopen();
       pickTab("streams");
@@ -200,12 +198,10 @@
         // Permission for later sessions stays with the address it was given for.
         const moved = service.protocol !== next.protocol || service.baseUrl !== next.baseUrl;
         interrupted = { always: !moved && (interrupted?.always ?? always) };
-        offered = true;
       }
       automatic = false;
       blocked = "";
     }
-    if (automatic) offered = false;
     if (reader.options.autoService && reader.options.autoService !== next.activationId) reader.save({ autoService: undefined });
     if (live && service) live.translation = "";
     error = "";
@@ -221,7 +217,7 @@
         reader.save({ enabled });
       }
       setAutomatic(true);
-    } else if (interrupted) offered = true;
+    }
   }
   async function switchProfile(id: string) {
     if (!finishEditing()) return;
@@ -919,9 +915,9 @@
   <SubtitleBar lookup={canLookUp} {mark} profile={service?.profileId || "1"} waiting={!!visible?.waiting}
     text={visible?.text ?? ""} {frame} {inset} {compact} {needsConfirmation} {selectable} selecting={!!choice}
     {reader} onopen={openBar} onfix={blocked ? configure : undefined}
-    ontranslate={service?.model && live && !choice && (!automatic || failed === live)
-      ? () => { offered = false; request(live, true); } : undefined}
-    onauto={offered && service?.model && !automatic ? () => setAutomatic(true) : undefined}
+    ontranslate={service?.model && live && !choice && !needsConfirmation
+      ? () => request(live, true) : undefined}
+    translator={!!service?.model} {automatic} onauto={() => setAutomatic(!automatic)}
     translation={visible?.translation ?? ""} problem={blocked || visible?.problem || ""} {target} />
   {#if word}
     <div class="lookup" role="dialog" aria-label={t("查词")} style:top={word.place.top} style:bottom={word.place.bottom} style:--space={word.place.height}>

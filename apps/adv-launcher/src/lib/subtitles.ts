@@ -2,7 +2,6 @@
  * history are local to one subscription or game. */
 export interface SubtitleOptions {
   enabled?: boolean;
-  suggestAuto?: boolean;
   autoService?: string | undefined;
   position?: { x: number; y: number } | undefined;
   sync?: boolean;
