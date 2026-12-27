@@ -1,11 +1,12 @@
 <script lang="ts">
+  import { onMount } from "svelte";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
   import { assessment, type Access, type Grant, type Readiness } from "../lib/sharing";
 
-  let { peer, name }: {peer: string; name: string} = $props();
+  let { peer, name, initial }: {peer: string; name: string; initial?: string | undefined} = $props();
   let grants = $state<Grant[]>([]);
   let open = $state(false);
   let loading = $state(false);
@@ -15,6 +16,15 @@
   let checks = $state<Record<string,Readiness>>({});
   const byGame = $derived(new Map(grants.map(g => [g.gameId, g])));
   const matches = $derived(library.games.filter(g => g.title.toLowerCase().includes(query.trim().toLowerCase())));
+
+  onMount(() => {
+    if (!initial) return;
+    const game = library.get(initial);
+    if (game) {
+      query = game.title;
+      void toggle();
+    }
+  });
 
   async function toggle() {
     open = !open;

@@ -53,6 +53,70 @@ impl Drop for Fixture {
     }
 }
 
+// spec: HOST-NET-13, HOST-NET-16
+#[test]
+fn five_hundred_titles_keep_page_order_when_an_offer_is_accepted() {
+    let f = Fixture::new();
+    let publisher = Publisher::new(&f.data);
+    let library: Vec<_> = (0..500)
+        .map(|i| LibraryGame {
+            id: format!("game-{i}"),
+            ..f.game.clone()
+        })
+        .collect();
+    let binding = Root::new(&f.game.folder, &f.data).unwrap().binding();
+    publisher
+        .edit(|rules| {
+            rules.extend(library.iter().map(|game| Rule {
+                peer: "phone".into(),
+                share: format!("share-{}", game.id),
+                binding: binding.clone(),
+                grant: Grant {
+                    game_id: game.id.clone(),
+                    access: Access::Play,
+                    offered: false,
+                },
+            }));
+            Ok(())
+        })
+        .unwrap();
+    publisher
+        .grant("phone", &library[499], Some(Access::Download), true)
+        .unwrap();
+    let mut cursor = 0;
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let Response::Catalog { games, next } =
+            publisher.catalog("phone", &library, cursor).unwrap()
+        else {
+            panic!()
+        };
+        assert!(games.len() <= PAGE);
+        if cursor == 0 {
+            let first = &games[0];
+            assert!(first.offered);
+            assert_eq!(first.share, "share-game-499");
+            publisher
+                .handle(
+                    "phone",
+                    &library,
+                    Request::Accept {
+                        share: first.share.clone(),
+                        edition: first.edition.clone(),
+                    },
+                )
+                .unwrap();
+        }
+        for game in games {
+            assert!(seen.insert(game.share));
+        }
+        let Some(next) = next else { break };
+        assert!(next > cursor);
+        cursor = next;
+    }
+    assert_eq!(seen.len(), library.len());
+}
+
 // spec: HOST-NET-13
 #[test]
 fn catalog_is_per_device_persistent_and_has_no_host_paths() {

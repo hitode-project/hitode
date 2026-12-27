@@ -1,4 +1,5 @@
 <script lang="ts">
+  import SharedLibrary from "../components/SharedLibrary.svelte";
   import LibraryGrants from "../components/LibraryGrants.svelte";
   import PlaytimeSync from "../components/PlaytimeSync.svelte";
   import ActionConfirmation, { type Confirmation } from "../components/ActionConfirmation.svelte";
@@ -263,6 +264,10 @@
       clearTimeout(timer);
     };
   });
+
+  function focusPeers(node: HTMLElement) {
+    if (nav.visit.shareGame) void tick().then(() => node.scrollIntoView({ block: "start" }));
+  }
 
   onMount(() => {
     void refresh().then(() => {
@@ -811,7 +816,7 @@
       {/if}
     </section>
 
-    <section class="sec" aria-labelledby="sync-peers">
+    <section class="sec" aria-labelledby="sync-peers" use:focusPeers>
       <div class="sec-head">
         <h2 id="sync-peers">{t("已配对设备")}</h2>
         {#if statusView.enabled && statusView.peers.length > 0}
@@ -856,7 +861,9 @@
             </button>
           </div>
           {#if device.windowsNative && peer.platform !== "windows"}
-            <LibraryGrants peer={peer.deviceId} name={peer.deviceName} />
+            <LibraryGrants peer={peer.deviceId} name={peer.deviceName} initial={nav.visit.shareGame} />
+          {:else if !device.windowsNative && peer.platform === "windows"}
+            <SharedLibrary peer={peer.deviceId} name={peer.deviceName} />
           {/if}
         {/each}
       {/if}

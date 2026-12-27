@@ -2,7 +2,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { call, invokeHost, onHostEvent, preview } from "./bridge";
 import { t } from "./i18n.svelte";
 
-// Games on SMB and WebDAV servers (HOST-NET-5 to HOST-NET-8).
+// SMB, WebDAV and paired libraries share the same local store.
 
 export interface Server {
   id: string;
@@ -29,6 +29,12 @@ export interface NetworkGame {
   /** The managed copy's id. */
   id: string;
   server: string | null;
+  /** Present only on copies from a paired Hitode library. */
+  peer?: string;
+  share?: string;
+  gameId?: string;
+  edition?: string;
+  updating?: boolean;
   path: string;
   cached: number;
   total: number;

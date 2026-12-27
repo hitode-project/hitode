@@ -143,6 +143,12 @@ impl Publisher {
                         grant,
                     });
                 }
+                // Keep the page order stable while a recipient acknowledges
+                // invitations. Only a new send moves a title to the front.
+                if offer && let Some(index) = rules.iter().position(same) {
+                    let first = rules.remove(index);
+                    rules.insert(0, first);
+                }
             } else {
                 rules.retain(|r| !same(r));
             }
@@ -180,10 +186,11 @@ impl Publisher {
 
     fn catalog(&self, peer: &str, library: &[LibraryGame], cursor: u32) -> Reply<Response> {
         let rules = self.rules(peer)?;
+        let by_id: std::collections::HashMap<_, _> = library.iter().map(|g| (&g.id, g)).collect();
         let entries: Vec<_> = rules
             .iter()
             .filter_map(|r| {
-                let g = library.iter().find(|g| g.id == r.grant.game_id)?;
+                let g = *by_id.get(&r.grant.game_id)?;
                 local::component(&g.exe).then_some((r, g))
             })
             .collect();

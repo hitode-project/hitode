@@ -23,7 +23,11 @@ const SYNC: &str = "windows-sync";
 const STATUS: &str = "windows-status";
 const OBSERVE: &str = "windows-observe";
 const QUIT: &str = "windows-quit";
-const SYNC_SETTINGS: [&str; 3] = ["同步设置", "同期設定", "Sync settings"];
+const SYNC_SETTINGS: [&str; 3] = [
+    "同步与游戏共享",
+    "同期とゲーム共有",
+    "Sync and game sharing",
+];
 const LABELS: [[&str; 3]; 5] = [
     ["打开游戏库", "ライブラリを開く", "Open library"],
     ["立即同步", "今すぐ同期", "Sync now"],

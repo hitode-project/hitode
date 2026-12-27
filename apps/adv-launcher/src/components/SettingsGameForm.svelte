@@ -100,6 +100,14 @@
               ]}
             />
           </div>
+          {#if device.windowsNative && !game.setup}
+            <div class="row">
+              <span class="t">{t("跨设备游玩")}</span>
+              <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { shareGame: game.id })}>
+                {t("发送到已配对设备")}
+              </button>
+            </div>
+          {/if}
           {#if device.saveSets}
             <div class="row">
               <span class="t">{t("存档")}</span>

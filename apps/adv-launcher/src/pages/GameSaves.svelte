@@ -953,6 +953,9 @@
                 <p class="meta" role="status">{t("本次存档探测不完整，请检查追踪位置。")}</p>
               {:else if profile.discovery === "limited"}
                 <p class="meta">{t("仅观察了文件变化，新增位置需确认。")}</p>
+                <p class="meta">{t("如需进程追踪，请在默认目录为所有用户安装 Hitode，并确认 Hitode Save Observer 服务正在运行。")}</p>
+              {:else if profile.discovery === "process"}
+                <p class="meta">{t("已使用 ETW 追踪游戏进程。新增位置确认后才会纳入备份。")}</p>
               {/if}
               {#if device.windowsNative && (profile.candidates.length || profile.registryKeys.some(key => !key.enabled))}
                 <p class="meta">{saveSetupProblem("save_location_confirmation_required")}</p>

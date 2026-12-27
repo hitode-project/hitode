@@ -253,6 +253,14 @@ and portable installs can still collect file candidates without elevation.
 When ETW providers are unavailable, registry hints from paired saves and local
 approvals remain usable. The uninstaller removes the machine service.
 
+To check the live Windows event providers, run
+`cargo test -p adv-launcher --lib live_etw_observes -- --ignored` from a
+test account allowed to start ETW sessions. This writes a disposable file
+and registry value. Also test a normal launch through the installed observer
+and one without it. Check the coverage shown under tracked locations.
+A late attach or lost events must show incomplete coverage. Known backups
+must remain available even after stopping the service mid-session.
+
 For a Windows smoke test, use a disposable program that writes a slot under
 `savedata`. Add it, copy the launch command and run it. Check the play session
 and automatic backup. Close the library and verify its WebView2 processes exit.
@@ -260,6 +268,16 @@ Run the program directly, let it finish and reopen the library from the tray.
 Check for one additional session, then test a second launch command with
 Hitode already running. Confirm that switching saves is blocked while playing.
 Use a test peer to check offline retries, location approval and conflict handling.
+
+For paired play, register a disposable x86 program in its own folder. Pair a
+second device and check that its catalog starts empty. On Windows open the
+game settings, choose the paired device and send the program. At the receiver
+open the PC library in sync settings. Check on-demand launch, pause a full
+download, restart and resume. Disconnect the PC and launch the retained copy.
+A new edition requires an explicit update. Revoke the grant during a read
+and verify that subsequent requests fail while existing local saves remain.
+Run the large file-count check with
+`cargo test -p adv-launcher --lib twenty_thousand_small_files -- --ignored`.
 
 To keep builds on the checkout drive, set these in PowerShell before installing
 dependencies. The paths apply to child processes of this shell.
