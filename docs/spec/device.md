@@ -246,6 +246,24 @@ Software buffer creation MUST NOT fail solely because the mixer has registered a
 **Verification**: Test
 **Basis**: Wine dsound `dsound`, `ds3d` and `ds3d8` tests, which pass on Windows.
 
+### DEV-AUDIO-14 DirectSound effect sound
+
+**Rule**: Gargle, chorus, flanger, echo, distortion, compressor, parametric equalizer and Waves reverb MUST sound as Windows 11's do for the same parameters. Each effect's output MUST stop at full scale before the next effect.
+**Verification**: Test
+**Basis**: Windows 11, by its output for synthetic signals.
+
+### DEV-AUDIO-15 DirectSound effect chains
+
+**Rule**: A buffer's effects MUST process each source frame once, before its playback rate, volume and pan. Their past MUST last across the loop's end and end at each start and seek. New parameters MUST act at once on a playing buffer.
+**Verification**: Test
+**Basis**: Windows 11.
+
+### DEV-AUDIO-16 DirectSound effect objects
+
+**Rule**: `SetFX`, `GetObjectInPath` and `AcquireResources` MUST return Windows 11's results, which leave out the I3DL2 reverb. A failed effect MUST remove the whole chain. An effect object MUST keep its parameters while held, refuse any outside the documented limits, and lower filter frequencies to a third of the rate.
+**Verification**: Test
+**Basis**: Windows 11.
+
 ### DEV-AUDIO-5 Owned PCM timing
 
 **Rule**: Owned PCM clock conversion MUST use guest and device readings from the same synchronization point. Decode duration MUST NOT shift a continuous audio stream's presentation timestamps. Queue-depth metrics MUST measure total queued duration per stream.

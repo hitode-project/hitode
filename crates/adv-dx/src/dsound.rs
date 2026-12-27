@@ -11,6 +11,7 @@ use std::io::Write;
 use std::sync::Arc;
 
 mod capture;
+mod effects;
 mod enumeration;
 mod spatial;
 use spatial::{Deferred, Listener, Source, Vector};
@@ -136,7 +137,7 @@ const PROPERTIES: &[(&str, u8)] = &[
     ("QuerySupport", 4),
 ];
 /// The interfaces whose method tables the front allocates, by table index.
-const INTERFACES: [(&str, &[(&str, u8)]); 8] = [
+const INTERFACES: [(&str, &[(&str, u8)]); 9] = [
     ("IDirectSound8", DEVICE),
     ("IDirectSoundBuffer8", BUFFER),
     ("IDirectSoundNotify", NOTIFY),
@@ -145,6 +146,7 @@ const INTERFACES: [(&str, &[(&str, u8)]); 8] = [
     ("IKsPropertySet", PROPERTIES),
     ("IDirectSoundCapture", capture::CAPTURE),
     ("IDirectSoundFullDuplex", capture::DUPLEX),
+    ("IDirectSoundFX", effects::EFFECT),
 ];
 const IID_DEVICE: [u8; 16] = [
     0x83, 0xfa, 0x9a, 0x27, 0x81, 0x49, 0xce, 0x11, 0xa5, 0x21, 0, 0x20, 0xaf, 0x0b, 0xe5, 0x60,
@@ -375,6 +377,8 @@ enum Kind {
     /// An uninitialized DirectSoundCapture or DirectSoundFullDuplex object.
     Capture,
     Duplex,
+    /// The parameters of one of a buffer's effects.
+    Effect,
 }
 struct Object {
     kind: Kind,
@@ -387,6 +391,22 @@ struct Object {
     spatial: u32,
     properties: u32,
     buffer: Option<Buffer>,
+    effect: Option<effects::Parameters>,
+}
+impl Object {
+    fn new(kind: Kind, pointer: u32) -> Self {
+        Self {
+            kind,
+            pointer,
+            primary: 0,
+            level: NORMAL,
+            notify: 0,
+            spatial: 0,
+            properties: 0,
+            buffer: None,
+            effect: None,
+        }
+    }
 }
 struct ChunkDump {
     writer: std::io::BufWriter<std::fs::File>,
@@ -433,6 +453,10 @@ struct Buffer {
     base: u32,
     last_play_us: std::sync::atomic::AtomicU64,
     notifications: Vec<(u32, u32)>,
+    /// The effect objects its frames go through, in order.
+    effects: Vec<u32>,
+    /// Whether a deferred buffer's voice was acquired with these effects.
+    effects_acquired: bool,
     /// Whether a deferred buffer has its voice, which it reports as
     /// DSBSTATUS_LOCSOFTWARE once AcquireResources or Play allocated it.
     acquired: bool,
@@ -446,6 +470,12 @@ struct Buffer {
     trace_chunks: Option<ChunkDump>,
 }
 impl Buffer {
+    /// Give a deferred buffer its voice, and the effects it has then theirs.
+    fn acquire(&mut self) {
+        if !std::mem::replace(&mut self.acquired, true) {
+            self.effects_acquired = true;
+        }
+    }
     /// Protect an active writer from Lock onward. A stopped buffer only
     /// learns about preloads at Unlock, when the committed size is known.
     fn note_writer(&mut self, context: adv_machine::CtxId, committed: Option<u32>) {
@@ -1048,8 +1078,12 @@ fn retire(e: &mut Env<'_>, destroyed: adv_abi::com::Destroyed<Object>) {
             retire(e, ended);
         }
     }
+    let mut buffer = destroyed.value.buffer;
+    if let Some(buffer) = &mut buffer {
+        effects::detach(e, std::mem::take(&mut buffer.effects));
+    }
     let s = e.ext.get_mut::<Sound>();
-    if let Some(buffer) = destroyed.value.buffer {
+    if let Some(buffer) = buffer {
         s.buffer_ids.remove(&buffer.audio_id);
         if let Some(storage) = buffer.storage {
             s.audio.remove_pcm(buffer.audio_id);
@@ -1103,8 +1137,8 @@ fn object(
         Kind::Buffer => 1,
         Kind::Capture => 6,
         Kind::Duplex => 7,
-        Kind::Notify(_) | Kind::Spatial(_) | Kind::Properties => {
-            unreachable!("aliases belong to the buffer")
+        Kind::Notify(_) | Kind::Spatial(_) | Kind::Properties | Kind::Effect => {
+            unreachable!("aliases and effects belong to the buffer")
         }
     };
     let Some(ptr) = interface(e, i)? else {
@@ -1157,14 +1191,10 @@ fn object(
         ptr,
         iid,
         Object {
-            kind,
-            pointer: ptr,
-            primary: 0,
-            level: NORMAL,
             notify,
             spatial,
             properties,
-            buffer: None,
+            ..Object::new(kind, ptr)
         },
     ) else {
         for &(alias, _) in &aliases {
@@ -1197,98 +1227,6 @@ fn object(
     com.enable_guest(e, id);
     Ok(Some(ptr))
 }
-/// The shared buffer always owns an empty effects chain. Nonempty requests fail
-/// without publishing an effect object or discarding a requested DSP as success.
-fn empty_fx(e: &mut Env<'_>, pointer: u32, name: &str) -> Result<u32, CallError> {
-    let args: [u32; 5] = std::array::from_fn(|i| e.arg(i as u32));
-    let com = e.ext.get::<Sound>().com;
-    let Some(buffer) = com
-        .get::<Object>(&e.sys.objects, pointer)
-        .and_then(|object| object.buffer.as_ref())
-    else {
-        return Ok(INVALID);
-    };
-    let (flags, len, format) = (buffer.flags, buffer.len, buffer.format);
-    if flags & CTRL_FX == 0 {
-        return Ok(CONTROL_UNAVAILABLE);
-    }
-    if name == "GetObjectInPath" {
-        if args[1] == 0 || args[3] == 0 || args[4] == 0 {
-            return Ok(INVALID);
-        }
-        for address in [args[1], args[3]] {
-            check_range(e.cpu, address, 16, Prot::READ)?;
-        }
-        check_range(e.cpu, args[4], 4, Prot::WRITE)?;
-        // The native empty-chain failure preserves *ppObject, including a
-        // caller's sentinel. No interface reference or COM header is allocated.
-        return Ok(OBJECT_NOT_FOUND);
-    }
-    let playing =
-        buffer.playing && !buffer.finished(buffer.playback_clock.now_us(e.sys.clock.now_us()));
-    if playing || !buffer.locks.is_empty() {
-        return Ok(INVALID_CALL);
-    }
-    let count = args[1];
-    // Like Windows, a count and its arrays come together or not at all.
-    if (count == 0) != (args[2] == 0) || (count == 0 && args[3] != 0) {
-        return Ok(INVALID);
-    }
-    if count == 0 {
-        // No DSP, interface, array or per-effect allocation exists to retire.
-        return Ok(0);
-    }
-    let api = "dsound.dll!IDirectSoundBuffer8::SetFX";
-    if count > MAX_FX_DESCRIPTORS {
-        adv_abi::warn_unavailable(
-            e,
-            api,
-            "effect descriptor count exceeds the bounded 64-effect profile; no chain was changed",
-        );
-        return Ok(UNSUPPORTED);
-    }
-    if args[2] == 0 {
-        return Ok(INVALID);
-    }
-    check_range(e.cpu, args[2], count * 32, Prot::READ)?;
-    if args[3] != 0 {
-        check_range(e.cpu, args[3], count * 4, Prot::WRITE)?;
-    }
-    let mut registered_class = false;
-    for index in 0..count {
-        let mut descriptor = [0; 32];
-        e.cpu.read(args[2] + index * 32, &mut descriptor)?;
-        let word = |offset| u32::from_le_bytes(descriptor[offset..offset + 4].try_into().unwrap());
-        if word(0) != 32 || word(4) & !3 != 0 || word(4) == 3 || word(24) != 0 || word(28) != 0 {
-            return Ok(INVALID);
-        }
-        let class: [u8; 16] = descriptor[8..24].try_into().unwrap();
-        registered_class |= e
-            .ext
-            .try_get::<adv_os::com::ClassFactories>()
-            .is_some_and(|factories| factories.get(&class).is_some());
-    }
-    if args[3] != 0 {
-        for index in 0..count {
-            e.cpu.write_u32(args[3] + index * 4, 5)?; // DSFXR_UNKNOWN
-        }
-    }
-    let hr = if registered_class {
-        UNSUPPORTED
-    } else {
-        CLASS_NOT_REGISTERED
-    };
-    adv_abi::warn_unavailable(
-        e,
-        api,
-        &format!(
-            "nonempty effect DSP is unavailable; chain remains empty: count={count}, flags=0x{flags:08x}, bytes={len}, PCM rate={}, channels={}, bits={}, HRESULT=0x{hr:08x}",
-            format.rate, format.channels, format.bits,
-        ),
-    );
-    Ok(hr)
-}
-
 fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     let fallback: String;
     let name = match method_name(e.sys.thunks.get(e.thunk).f.data) {
@@ -1409,6 +1347,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     match kind {
         Kind::Properties => return Ok(PROPERTY_UNSUPPORTED),
         Kind::Capture | Kind::Duplex => return capture::method(e, kind, name),
+        Kind::Effect => return effects::method(e, a, name),
         _ => {}
     }
     if let Kind::Device {
@@ -1455,8 +1394,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                 if !fx {
                     e.cpu.write_u32(c, 0)?;
                 }
-                // Software PCM supports 3D and an empty FX chain, without
-                // hardware voices or effect-DSP constructors. Like Windows,
+                // Software PCM supports 3D and effects, without hardware
+                // voices. Like Windows,
                 // a primary buffer ignores DSBCAPS_LOCHARDWARE.
                 let ignored = if flags & 1 != 0 { 0x4 } else { 0 };
                 let unsupported = flags
@@ -1566,8 +1505,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                         count_create_failure(e, CreateFailure::Format);
                         return Ok(0x88780064); // DSERR_BADFORMAT, no publication.
                     }
-                    // Effects take 8- or 16-bit PCM, as on Windows.
-                    if !matches!(format.bits, 8 | 16) || format.float {
+                    // Effects take mono or stereo 8- or 16-bit PCM, as on Windows.
+                    if !matches!(format.bits, 8 | 16) || format.float || format.channels > 2 {
                         count_create_failure(e, CreateFailure::Effects);
                         let api = format!("dsound.dll!{}", e.sys.thunks.get(e.thunk).name);
                         adv_abi::warn_unavailable(
@@ -1739,6 +1678,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     base: 0,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
                     notifications: Vec::new(),
+                    effects: Vec::new(),
+                    effects_acquired: false,
                     acquired: false,
                     locks: Vec::new(),
                     writers: Default::default(),
@@ -1845,6 +1786,8 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
                     base: 0,
                     last_play_us: std::sync::atomic::AtomicU64::new(0),
                     notifications: Vec::new(),
+                    effects: Vec::new(),
+                    effects_acquired: false,
                     acquired: false,
                     locks: Vec::new(),
                     writers: Default::default(),
@@ -1998,24 +1941,18 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
     if let Kind::Spatial(parent) = kind {
         return spatial_call(e, name, parent);
     }
-    if matches!(name, "SetFX" | "GetObjectInPath") {
-        return empty_fx(e, a, name);
+    if name == "SetFX" {
+        return effects::set_fx(e, a);
+    }
+    if name == "GetObjectInPath" {
+        return effects::get_object_in_path(e, a);
     }
     if name == "AcquireResources" {
-        let flags = com
-            .get::<Object>(&e.sys.objects, a)
-            .unwrap()
-            .buffer
-            .as_ref()
-            .unwrap()
-            .flags;
-        if flags & LOC_DEFER == 0 {
-            return Ok(INVALID_CALL);
-        }
-        if b & !6 != 0 || b == 6 || c != 0 {
+        if b & !6 != 0 || b == 6 {
             return Ok(INVALID);
         }
-        if b == 2 {
+        let hr = effects::acquire(e, a, b == 2, c, e.arg(3))?;
+        if hr == 0 && b == 2 {
             adv_abi::warn_unavailable(
                 e,
                 "dsound.dll!IDirectSoundBuffer8::AcquireResources",
@@ -2023,11 +1960,7 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             );
             return Ok(INVALID_CALL);
         }
-        // The software PCM backing is already reserved and the FX chain is
-        // empty. No hardware/DSP resource is claimed and nothing starts playing.
-        let object = com.get_mut::<Object>(&mut e.sys.objects, a).unwrap();
-        object.buffer.as_mut().unwrap().acquired = true;
-        return Ok(0);
+        return Ok(hr);
     }
     if name == "Play" {
         let flags = com
@@ -2229,7 +2162,9 @@ fn result(e: &mut Env<'_>) -> Result<u32, CallError> {
             0
         }
         "Play" => {
-            buf.acquired |= buf.flags & LOC_DEFER != 0;
+            if buf.flags & LOC_DEFER != 0 {
+                buf.acquire();
+            }
             let ended = buf.finished(now);
             if ended {
                 buf.writers.clear();
@@ -2957,6 +2892,7 @@ mod tests {
     use adv_cpu::backend::Reg;
     use adv_machine::{Clock, Object as WaitObject};
     mod deferred;
+    mod effects;
     mod empty_fx;
     mod lifetime;
     const DATA: u32 = 0x500000;
