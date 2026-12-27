@@ -35,6 +35,14 @@ impl Exclusions {
                 }
                 continue;
             }
+            let local = saves::windows::Permissions::read(data, &entry.id).map_err(|_| DENIED)?;
+            for path in local.private_game_paths() {
+                excluded.0.insert(
+                    saves::sanitize_rel_path(path)
+                        .map_err(|_| DENIED)?
+                        .to_lowercase(),
+                );
+            }
             if let Some(profile) = existing(saves::profile_path(data, &entry.id))? {
                 excluded.add(profile)?;
             }

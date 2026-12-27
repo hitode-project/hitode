@@ -84,6 +84,19 @@ other device and paste the link in Add device, or use the short code. Keep it
 private until it expires. The QR code is generated locally. Windows protects
 the LAN identity and cloud credentials with DPAPI for the signed-in user.
 
+Sharing games is separate from pairing. In **Save sync**, expand a paired
+device to allow browsing, on-demand play or offline download for a specific
+game. The send action grants download access and leaves an invitation on the
+PC. The receiver must accept the invitation to download it. Only share a
+dedicated game folder. On-demand access permits reading game files. Revoking
+access stops future reads but cannot recall copies already received.
+
+On the other device, open the PC library under paired devices. Add a title
+for on-demand play or download a retained copy for offline use. A paused
+download resumes from the existing cache. Release a retained copy before
+choosing a new edition. Local edits and saves stay on the receiving device.
+Save sync handles progress separately, including work matching and conflicts.
+
 Windows can edit shared subtitle settings without running a translation service.
 In the game's subtitle settings choose the language and either the game or
 global glossary. **Export for Anki** saves UTF-8 text with tab-separated fields.

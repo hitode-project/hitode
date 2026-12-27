@@ -288,6 +288,21 @@ impl Permissions {
         Err(NEEDS_CONFIRMATION.into())
     }
 
+    /// A game copy must not contain any files which are already approved,
+    /// awaiting a decision, or only known from the local journal.
+    pub(crate) fn private_game_paths(&self) -> impl Iterator<Item = &str> {
+        self.files
+            .iter()
+            .chain(&self.hints)
+            .map(|hint| (hint.anchor, hint.path.as_str()))
+            .chain(
+                self.journal
+                    .iter()
+                    .map(|hint| (hint.anchor, hint.path.as_str())),
+            )
+            .filter_map(|(anchor, path)| (anchor == Anchor::GameDir).then_some(path))
+    }
+
     /// Project a portable profile into this device's UI without probing
     /// unapproved paths or changing the stored cross-device profile.
     pub(crate) fn show_hints(self, profile: &mut SaveProfile) {

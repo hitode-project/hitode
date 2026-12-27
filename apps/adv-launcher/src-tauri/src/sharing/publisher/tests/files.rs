@@ -110,6 +110,36 @@ fn manifest_excludes_saves_private_files_and_links_even_after_grant() {
     assert_eq!(files[0].path, "game.exe");
 }
 
+// spec: HOST-NET-15, HOST-SAVE-16
+#[test]
+fn a_local_write_hint_revokes_a_cached_resource_before_approval() {
+    let f = Fixture::new();
+    fs::write(f.game.folder.join("progress.bin"), b"private").unwrap();
+    let (server, item) = f.publish(Access::Play);
+    let files = f.listing(&server, &item);
+    let named = files
+        .iter()
+        .find(|file| file.path == "progress.bin")
+        .unwrap();
+    let hint = crate::saves::TrackedCandidate {
+        anchor: Anchor::GameDir,
+        path: named.path.clone(),
+        kind: crate::saves::LocationKind::File,
+        reason: crate::saves::CandidateReason::GameWrite,
+        last_seen_at: 1,
+    };
+    let mut data = serde_json::to_value(crate::saves::windows::Permissions::default()).unwrap();
+    data["journal"] = serde_json::json!([hint]);
+    let local: crate::saves::windows::Permissions = serde_json::from_value(data).unwrap();
+    local.write(&f.data, &f.game.id).unwrap();
+    assert_eq!(
+        f.read(&server, &item, vec![range(named, 0, 1)])
+            .unwrap_err(),
+        CHANGED
+    );
+    assert_eq!(f.listing(&server, &item).len(), 1);
+}
+
 // spec: HOST-NET-15
 #[test]
 fn resource_permissions_apply_to_each_operation_including_cache_hits() {
