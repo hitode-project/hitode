@@ -310,7 +310,8 @@ pub(crate) fn simplify(value: &Value, out: &mut Vec<Value>) {
     };
     let mut content = Vec::new();
     simplify(&value["content"], &mut content);
-    if !content.is_empty() {
+    // An empty cell keeps the rest of its row in place.
+    if !content.is_empty() || matches!(tag, "td" | "th") {
         out.push(json!({ "tag": tag, "content": content }));
     }
 }

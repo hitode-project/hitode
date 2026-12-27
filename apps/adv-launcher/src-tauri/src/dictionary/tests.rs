@@ -183,7 +183,8 @@ fn definitions_keep_plain_elements_only() {
             { "tag": "img", "path": "b.svg", "alt": "[b]" },
             { "tag": "br" },
             { "tag": "div", "style": { "color": "red" }, "content": { "tag": "span", "content": "<b>" } },
-            { "tag": "li", "content": [] }
+            { "tag": "li", "content": [] },
+            { "tag": "tr", "content": [{ "tag": "th" }, { "tag": "td", "content": "a" }] }
         ] },
         ["基", ["past"]]
     ]);
@@ -198,7 +199,11 @@ fn definitions_keep_plain_elements_only() {
                 { "tag": "ruby", "content": ["海", { "tag": "rt", "content": ["うみ"] }] },
                 "[b]",
                 { "tag": "br" },
-                { "tag": "div", "content": ["<b>"] }
+                { "tag": "div", "content": ["<b>"] },
+                { "tag": "tr", "content": [
+                    { "tag": "th", "content": [] },
+                    { "tag": "td", "content": ["a"] }
+                ] }
             ]
         ])
     );
