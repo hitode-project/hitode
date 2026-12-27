@@ -83,7 +83,7 @@
   {#if typeof recovery === "object"}
     <small>{t(recovering ? "正在安装运行库" : "从微软官方获取并安装到共享环境，所有游戏只需一次。")}</small>
   {:else if recovery === "sync-error"}
-    <small>{t("同步凭据、加密口令或云端仓库状态异常，仍可先使用本机存档启动。")}</small>
+    <small>{t("同步凭据、加密口令或仓库状态异常，仍可先使用本机存档启动。")}</small>
   {:else if recovery === "save-tx"}
     <small>{t("原存档已安全备份，恢复后即可继续。")}</small>
   {:else if registryFile}

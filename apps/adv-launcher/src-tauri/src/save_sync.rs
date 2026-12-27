@@ -39,6 +39,8 @@
 //!      executable-fingerprint mismatches require explicit `CompatResolution`,
 //!      and single-set failures never abort other sets in the same game.
 
+mod collection;
+pub(crate) use collection::Collection;
 pub(crate) mod history;
 
 use crate::library::{self, LibraryGame};
@@ -841,6 +843,12 @@ pub enum HeadPut {
 /// Transport interface implemented by WebDAV, S3, LAN mTLS peers, encrypted
 /// wrappers and in-memory test backends.
 pub trait SyncTransport: Sync {
+    /// Independent read sources in a local planning pass. Never share their
+    /// ETags or compare sequence numbers from different repositories.
+    fn sources(&self) -> &[&dyn SyncTransport] {
+        &[]
+    }
+
     fn protected(&self) -> bool {
         false
     }
@@ -3705,6 +3713,15 @@ fn sync_game_once(
         &snap.identity.device_id,
         &mut working_state.remote_head_cache,
     )?;
+    for source in transport.sources() {
+        // Another replica of this device may have advanced independently.
+        // Keep every branch until the revision graph can order them.
+        remote_docs.extend(fetch_all_device_heads(
+            *source,
+            "",
+            &mut working_state.remote_head_cache,
+        )?);
+    }
     let self_ckey = cache_key(transport.transport_id(), &snap.identity.device_id);
     // The documents may show another device that knows this work by another of
     // its identifiers. Meet it there before anything is published.

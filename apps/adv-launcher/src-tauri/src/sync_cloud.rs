@@ -29,7 +29,9 @@
 //!      strictly size-bounded; connection testing is strictly read-only.
 
 pub(crate) mod directory;
+mod group;
 pub(crate) mod hub;
+pub(crate) mod profiles;
 mod repository;
 mod smb;
 use repository::*;
@@ -739,6 +741,22 @@ pub fn configure_cloud(
 ) -> Result<CloudStatusView, String> {
     let normalized_backend = validate_and_normalize_backend(input.backend.clone())?;
     let _guard = lock_cloud_state();
+    if !input.enabled
+        || !backend_identity_matches(
+            &load_cloud_config_unlocked(data_dir).backend,
+            &normalized_backend,
+        )
+    {
+        profiles::require_empty(data_dir)?;
+    }
+    configure_unlocked(data_dir, input, normalized_backend)
+}
+
+fn configure_unlocked(
+    data_dir: &Path,
+    input: CloudConfigureInput,
+    normalized_backend: CloudBackendConfig,
+) -> Result<CloudStatusView, String> {
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let prev_secrets = load_cloud_secrets_unlocked(data_dir)?.0;
     let same_backend = backend_identity_matches(&prev_cfg.backend, &normalized_backend);
@@ -802,6 +820,7 @@ pub fn configure_cloud(
 
 pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
     let _guard = lock_cloud_state();
+    profiles::require_empty(data_dir)?;
     let cfg = CloudConfig::default();
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(cloud_secrets_path(data_dir));
@@ -1002,6 +1021,9 @@ pub fn import_cloud_bundle(
     let _guard = lock_cloud_state();
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
+    if !same_backend {
+        profiles::require_empty(data_dir)?;
+    }
     let protection = CLOUD_SECRETS
         .write(&cloud_secrets_path(data_dir), &secrets)
         .map_err(|e| e.to_string())?;
@@ -2373,25 +2395,8 @@ fn build_active_cloud_transport(
     data_dir: &Path,
     connect_timeout: Duration,
     read_timeout: Duration,
-) -> Result<RepositoryTransport, String> {
-    let (cfg, secrets) = {
-        let _guard = lock_cloud_state();
-        (
-            load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir)?.0,
-        )
-    };
-    if !cfg.enabled {
-        return Err("cloud sync is not enabled".into());
-    }
-    build_transport_from(
-        data_dir,
-        &cfg,
-        &secrets,
-        Some(data_dir.to_path_buf()),
-        connect_timeout,
-        read_timeout,
-    )
+) -> Result<group::Group, String> {
+    group::Group::open(data_dir, connect_timeout, read_timeout)
 }
 
 fn build_transport_from(
@@ -2497,6 +2502,14 @@ pub fn test_cloud_connection(
     data_dir: &Path,
     override_input: Option<CloudConfigureInput>,
 ) -> Result<CloudTestResult, String> {
+    test_repository_connection(data_dir, data_dir, override_input)
+}
+
+fn test_repository_connection(
+    local_data: &Path,
+    data_dir: &Path,
+    override_input: Option<CloudConfigureInput>,
+) -> Result<CloudTestResult, String> {
     let (cfg, secrets) = {
         let _guard = lock_cloud_state();
         let prev_cfg = load_cloud_config_unlocked(data_dir);
@@ -2522,7 +2535,7 @@ pub fn test_cloud_connection(
         }
     };
     let active = build_transport_from(
-        data_dir,
+        local_data,
         &cfg,
         &secrets,
         None,
@@ -2590,40 +2603,16 @@ pub fn test_cloud_connection(
 /// Argon2id or enumerating remote devices.
 pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
     let checked_at = library::now();
-    let (cfg, secrets) = {
-        let _guard = lock_cloud_state();
-        (
-            load_cloud_config_unlocked(data_dir),
-            load_cloud_secrets_unlocked(data_dir),
-        )
-    };
-    if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
+    if !load_cloud_config(data_dir).enabled {
         return CloudProbeView {
             status: "disabled".into(),
             checked_at,
             error: None,
         };
     }
-    let active = match secrets.and_then(|(secrets, _)| {
-        build_transport_from(
-            data_dir,
-            &cfg,
-            &secrets,
-            None,
-            Duration::from_secs(3),
-            Duration::from_secs(6),
-        )
-    }) {
-        Ok(t) => t,
-        Err(err) => {
-            return CloudProbeView {
-                status: classify_cloud_error(&err).into(),
-                checked_at,
-                error: Some(err),
-            };
-        }
-    };
-    match active.store.as_ref().probe_auth_readonly() {
+    match build_active_cloud_transport(data_dir, Duration::from_secs(3), Duration::from_secs(6))
+        .and_then(|active| active.probe())
+    {
         Ok(()) => CloudProbeView {
             status: "connected".into(),
             checked_at,
@@ -2687,7 +2676,7 @@ fn settle_cloud_report(
 #[allow(clippy::too_many_arguments)]
 fn sync_game_over_cloud_with_transport(
     app: Option<&tauri::AppHandle>,
-    active: &RepositoryTransport,
+    active: &group::Group,
     dest: &str,
     expected_gen: Option<u64>,
     game: &LibraryGame,
@@ -2696,14 +2685,7 @@ fn sync_game_over_cloud_with_transport(
     is_game_running: &dyn Fn() -> bool,
     activity: Option<&crate::game_storage::Activity>,
 ) -> Result<(GameSyncReport, save_sync::ReportDisposition), String> {
-    let report = save_sync::sync_game_core_with_activity(
-        game,
-        roots,
-        reg_io,
-        active,
-        is_game_running,
-        activity,
-    )?;
+    let report = active.sync(game, roots, reg_io, is_game_running, activity)?;
     let disposition =
         settle_cloud_report(app, roots.data_dir, &game.id, dest, expected_gen, &report);
     Ok((report, disposition))
@@ -3062,7 +3044,7 @@ pub fn retry_pending_cloud_uploads(
             });
         }
     };
-    if let Err(err) = active.store.as_ref().probe_auth_readonly() {
+    if let Err(err) = active.probe() {
         let kind = classify_cloud_error(&err);
         return Ok(CloudRetrySummary {
             attempted: 0,
@@ -3351,18 +3333,32 @@ pub async fn save_sync_resolve_conflict_cloud(
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            save_sync::resolve_conflict_core(
+            let resolution = active.resolve(|transport| {
+                save_sync::resolve_conflict_core(
+                    &game,
+                    &conflict,
+                    &resolution,
+                    &roots,
+                    reg_io,
+                    transport,
+                    &|| false,
+                )
+            })?;
+            // Keep the decision durable if the second phase loses a peer.
+            update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
+            sync_game_over_cloud_with_transport(
+                Some(&app_clone),
+                &active,
+                &dest,
+                expected_gen,
                 &game,
-                &conflict,
-                &resolution,
                 &roots,
                 reg_io,
-                &active,
                 &|| false,
-            )
+                None,
+            )?;
+            Ok::<_, String>(resolution)
         })?;
-        touch_cloud_synced(&data_dir);
-        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
         crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
@@ -3398,18 +3394,32 @@ pub async fn save_sync_resolve_compat_cloud(
         )?;
         let roots = crate::save_sets::build_roots(&data_dir, &drive_c, &game);
         let res = crate::save_sets::with_registry_io(&app_clone, &data_dir, &game, |reg_io| {
-            save_sync::resolve_compat_mismatch_core(
+            let resolution = active.resolve(|transport| {
+                save_sync::resolve_compat_mismatch_core(
+                    &game,
+                    &mismatch,
+                    &resolution,
+                    &roots,
+                    reg_io,
+                    transport,
+                    &|| false,
+                )
+            })?;
+            // Keep the decision durable if the second phase loses a peer.
+            update_pending_cloud_for_gen(&data_dir, &game.id, &dest, expected_gen, "offline", None);
+            sync_game_over_cloud_with_transport(
+                Some(&app_clone),
+                &active,
+                &dest,
+                expected_gen,
                 &game,
-                &mismatch,
-                &resolution,
                 &roots,
                 reg_io,
-                &active,
                 &|| false,
-            )
+                None,
+            )?;
+            Ok::<_, String>(resolution)
         })?;
-        touch_cloud_synced(&data_dir);
-        confirm_pending_cloud(&data_dir, &game.id, Some(&dest), expected_gen);
         crate::sync_lan::mark_all_peers_pending_for_game(&app_clone, &game.id);
         Ok(res)
     })
@@ -3426,6 +3436,8 @@ mod tests {
     mod files;
     #[cfg(windows)]
     mod hub;
+    #[cfg(windows)]
+    mod live_smb;
     use super::*;
     use crate::save_sets::{NoopRegistryIo, ensure_game_sets, load_set_meta, save_set_meta};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
@@ -4550,7 +4562,7 @@ mod tests {
             },
             &roots_b,
             &NoopRegistryIo,
-            &fresh_transport,
+            fresh_transport.primary(),
             &|| false,
         )
         .unwrap();

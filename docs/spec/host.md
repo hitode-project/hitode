@@ -751,6 +751,12 @@ Optional subtitle settings travel in protected device heads under the portable w
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-SAVE-22 Concurrent save repositories and LAN
+
+**Rule**: Multi-repository sync MUST consider reachable repositories and received LAN heads together before applying changes. Each repository MUST retain an independent identity, credentials and conditional writes. Partial delivery MUST remain pending while reachable repositories continue to sync.
+**Applies to**: Launcher
+**Verification**: Test
+
 ### HOST-SAVE-11 Save synchronization among many devices
 
 **Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.

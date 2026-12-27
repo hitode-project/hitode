@@ -6,7 +6,7 @@
   import { unfold } from "../lib/transitions";
   import { onMount, tick } from "svelte";
   import Subpage from "../components/Subpage.svelte";
-  import SettingsSeg from "../components/SettingsSeg.svelte";
+  import RepositoryFields from "../components/RepositoryFields.svelte";
   import SettingsSwitch from "../components/SettingsSwitch.svelte";
   import { device } from "../lib/device.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -14,9 +14,14 @@
   import { formatSaveTime } from "../lib/saves.svelte";
   import { pairingQr } from "../lib/pairing-qr";
   import {
+    newRepository, repositoryBackend, repositoryDraft, repositorySecrets,
+    type RepositoryDraft, type RepositoryKind,
+  } from "../lib/repository";
+  import {
     clearCloudConfig,
     cloudSync,
     configureCloud,
+    configureRepository,
     discoverLanPeers,
     exportCloudBundle,
     exportCloudPassphrase,
@@ -25,14 +30,19 @@
     hasRetryablePending,
     importCloudBundle,
     lanSync,
+    listRepositories,
     pairLanPeer,
     removeLanPeer,
+    removeRepository,
     renameSyncDevice,
     sameCloudBackendIdentity,
+    setHubAccess,
     setLanSyncEnabled,
     startLanPairing,
     stopLanPairing,
     testCloudConnection,
+    testRepository,
+    type AdditionalRepository,
     type CloudBackendConfig,
     type CloudConfigureInput,
     type CloudStatusView,
@@ -43,6 +53,13 @@
   let statusView = $state<LanStatusView | null>(null);
   let cloudView = $state<CloudStatusView | null>(null);
   const liveCloudView = $derived(cloudSync.status ?? cloudView);
+  let repositories = $state<AdditionalRepository[]>([]);
+  type Editor = { mode: "primary" } | { mode: "add" } | { mode: "edit"; id: string };
+  let editor = $state<Editor>({ mode: "primary" });
+  const primary = $derived(editor.mode === "primary");
+  const editedId = $derived(editor.mode === "edit" ? editor.id : null);
+  const targetFixed = $derived(editedId !== null || (primary && repositories.length > 0));
+  const saved = $derived(primary ? cloudView : repositories.find((entry) => entry.id === editedId)?.status ?? null);
   let loading = $state(true);
   let busy = $state(false);
   let discovering = $state(false);
@@ -59,22 +76,18 @@
   let discovered = $state<DiscoveredPeer[]>([]);
   let scannedOnce = $state(false);
 
-  // Cloud form state (end-to-end encryption defaults to ON).
-  let cloudKind = $state<"none" | "webDav" | "s3">("none");
-  let davUrl = $state("");
-  let davUser = $state("");
+  let draft = $state<RepositoryDraft>(newRepository("none"));
+  const cloudKind = $derived(draft.kind);
+  const backend = $derived(repositoryBackend(draft));
   let davPass = $state("");
-  let davAllowHttp = $state(false);
-
-  let s3Endpoint = $state("");
-  let s3Region = $state("auto");
-  let s3Bucket = $state("");
-  let s3Prefix = $state("");
-  let s3AccessKey = $state("");
   let s3SecretKey = $state("");
-  let s3PathStyle = $state(true);
-  let s3AllowHttp = $state(false);
-
+  const unavailable = $derived.by(() => {
+    if (backend.kind === "hub") {
+      const peer = backend.peer;
+      return peer ? !statusView?.peers.some((p) => p.deviceId === peer) : !device.windowsNative;
+    }
+    return cloudKind === "r2" && backend.kind === "s3" && !backend.endpoint;
+  });
   let cloudEncrypt = $state(true);
   let cloudPassphrase = $state("");
   let passphraseField = $state<HTMLInputElement>();
@@ -97,28 +110,12 @@
 
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
   const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v2e#"));
-  const sameSavedCloudBackend = $derived.by(() => {
-    if (!cloudView) return false;
-    const draft: CloudBackendConfig =
-      cloudKind === "webDav"
-        ? { kind: "webDav", url: davUrl, username: davUser }
-        : cloudKind === "s3"
-          ? {
-              kind: "s3",
-              endpoint: s3Endpoint,
-              region: s3Region,
-              bucket: s3Bucket,
-              prefix: s3Prefix,
-              accessKeyId: s3AccessKey,
-            }
-          : { kind: "none" };
-    return sameCloudBackendIdentity(cloudView.backend, draft);
-  });
+  const sameSavedCloudBackend = $derived(sameCloudBackendIdentity(saved?.backend, backend));
   const passphraseLocked = $derived(
-    Boolean(cloudView?.hasPassphrase && sameSavedCloudBackend && !editingPassphrase),
+    Boolean(saved?.hasPassphrase && sameSavedCloudBackend && !editingPassphrase),
   );
   const canGeneratePassphrase = $derived(
-    !passphraseLocked && !(sameSavedCloudBackend && cloudView?.knownRepoId),
+    !passphraseLocked && !(sameSavedCloudBackend && saved?.knownRepoId),
   );
   const unpairedDiscovered = $derived(
     discovered.filter(
@@ -130,60 +127,81 @@
     ),
   );
 
-  function hydrateCloudForm(view: CloudStatusView) {
-    cloudKind = view.backend.kind;
-    if (view.backend.kind === "webDav") {
-      davUrl = view.backend.url;
-      davUser = view.backend.username;
-      davAllowHttp = Boolean(view.backend.allowInsecureHttp);
-    } else if (view.backend.kind === "s3") {
-      s3Endpoint = view.backend.endpoint;
-      s3Region = view.backend.region || "auto";
-      s3Bucket = view.backend.bucket;
-      s3Prefix = view.backend.prefix ?? "";
-      s3AccessKey = view.backend.accessKeyId;
-      s3PathStyle = view.backend.forcePathStyle ?? true;
-      s3AllowHttp = Boolean(view.backend.allowInsecureHttp);
+  function labelFor(backend: CloudBackendConfig) {
+    switch (backend.kind) {
+      case "none": return t("选项|关闭");
+      case "directory": return backend.path;
+      case "hub": return !backend.peer
+        ? t("本机") : statusView?.peers.find((p) => p.deviceId === backend.peer)?.deviceName ?? t("设备未配对");
+      case "smb": return [backend.server, backend.share, backend.folder].filter(Boolean).join("/");
+      case "webDav": return backend.url;
+      case "s3": return [backend.endpoint, backend.bucket, backend.prefix].filter(Boolean).join("/");
     }
-    cloudEncrypt = view.encrypt;
+  }
+
+  function resetSecrets() {
+    davPass = "";
+    s3SecretKey = "";
+    cloudPassphrase = "";
+    showPassphrase = false;
+    revealedPassphrase = null;
+    editingPassphrase = false;
+    passphraseError = false;
+    closeExportCloud();
+    closeImportCloud();
+  }
+
+  function pickService(kind: RepositoryKind) {
+    resetSecrets();
+    const host = device.windowsNative ? "" : statusView?.peers.find((p) => p.platform === "windows")?.deviceId;
+    draft = newRepository(kind, host);
+    cloudEncrypt = true;
+    error = "";
+    notice = "";
+  }
+
+  function hydrateCloudForm(view: CloudStatusView) {
+    resetSecrets();
+    draft = repositoryDraft(view.backend);
+    cloudEncrypt = draft.kind === "hub" || view.encrypt;
     cloudAutoLaunch = view.autoSyncOnLaunch;
     cloudAutoExit = view.autoSyncOnExit;
     cloudHydrated = true;
   }
 
-  function buildCloudInput(): CloudConfigureInput {
-    let backend: CloudBackendConfig;
-    if (cloudKind === "webDav") {
-      backend = {
-        kind: "webDav",
-        url: davUrl.trim(),
-        username: davUser.trim(),
-        allowInsecureHttp: davAllowHttp,
-      };
-    } else if (cloudKind === "s3") {
-      backend = {
-        kind: "s3",
-        endpoint: s3Endpoint.trim(),
-        region: s3Region.trim() || "auto",
-        bucket: s3Bucket.trim(),
-        prefix: s3Prefix.trim(),
-        accessKeyId: s3AccessKey.trim(),
-        forcePathStyle: s3PathStyle,
-        allowInsecureHttp: s3AllowHttp,
-      };
-    } else {
-      backend = { kind: "none" };
+  function selectEditor(next: Editor) {
+    editor = next;
+    error = "";
+    notice = "";
+    if (next.mode === "add") {
+      pickService(device.windowsNative || statusView?.peers.some((p) => p.platform === "windows") ? "hub" : "webDav");
+    } else if (saved) {
+      hydrateCloudForm(saved);
     }
+  }
+
+  function buildCloudInput(): CloudConfigureInput {
     return {
       enabled: cloudKind !== "none",
       backend,
-      encrypt: cloudEncrypt,
-      autoSyncOnLaunch: cloudAutoLaunch,
-      autoSyncOnExit: cloudAutoExit,
-      webdavPassword: davPass.trim() ? davPass : null,
-      s3SecretAccessKey: s3SecretKey.trim() ? s3SecretKey : null,
-      passphrase: cloudPassphrase.trim() ? cloudPassphrase : null,
+      encrypt: cloudKind === "hub" || cloudEncrypt,
+      autoSyncOnLaunch: primary ? cloudAutoLaunch : !!cloudView?.autoSyncOnLaunch,
+      autoSyncOnExit: primary ? cloudAutoExit : !!cloudView?.autoSyncOnExit,
+      ...repositorySecrets(backend, device.windowsNative, davPass, s3SecretKey),
+      passphrase: cloudPassphrase.trim() && cloudEncrypt ? cloudPassphrase : null,
       clearPassphrase: !cloudEncrypt,
+    };
+  }
+
+  function confirmRemoveRepository(entry: AdditionalRepository) {
+    pendingConfirm = {
+      text: t("移除附加仓库「{0}」？仅清除本机配置和凭据，保留仓库中的存档。", labelFor(entry.status.backend)),
+      label: t("移除"),
+      act: () => run(async () => {
+        repositories = await removeRepository(entry.id);
+        cloudSync.notifyConfigChanged();
+        selectEditor({ mode: "primary" });
+      }, t("已移除附加仓库")),
     };
   }
 
@@ -194,6 +212,8 @@
       statusView = lan;
       cloudView = cloud;
       if (!cloudHydrated) hydrateCloudForm(cloud);
+      repositories = await listRepositories();
+      if (editor.mode === "edit" && !saved) selectEditor({ mode: "primary" });
     } catch (e) {
       error = String(e);
     } finally {
@@ -209,6 +229,7 @@
     if (res?.status === "connected" && cloudSync.pending.length > 0) {
       await cloudSync.retryPending(false);
     }
+    await refresh();
   }
 
   async function retryAllPending() {
@@ -217,7 +238,7 @@
     notice = "";
     const res = await cloudSync.retryPending(true);
     if (res && res.synced > 0 && res.remaining.length === 0) {
-      notice = t("已同步到云端");
+      notice = t("已同步到存档仓库");
     } else if (res?.health.error) {
       error = res.health.error;
     }
@@ -403,12 +424,9 @@
   }
 
   async function saveCloudSettings() {
-    if (
-      cloudKind !== "none" &&
-      cloudEncrypt &&
-      !cloudPassphrase.trim() &&
-      !(cloudView?.hasPassphrase && sameSavedCloudBackend)
-    ) {
+    if (unavailable) return;
+    if (cloudKind !== "none" && cloudEncrypt && !cloudPassphrase.trim() &&
+        !(saved?.hasPassphrase && sameSavedCloudBackend)) {
       error = "";
       notice = "";
       passphraseError = true;
@@ -418,19 +436,19 @@
       return;
     }
     passphraseError = false;
+    const input = buildCloudInput();
     await run(async () => {
       cloudSync.notifyConfigChanged();
-      const updated = await configureCloud(buildCloudInput());
-      cloudView = updated;
-      hydrateCloudForm(updated);
-      davPass = "";
-      s3SecretKey = "";
-      cloudPassphrase = "";
-      showPassphrase = false;
-      revealedPassphrase = null;
-      editingPassphrase = false;
-      exportedBundle = "";
-    }, cloudKind === "none" ? t("已关闭云端同步") : t("已保存云端同步配置"));
+      if (primary) {
+        const updated = await configureCloud(input);
+        cloudView = updated;
+        hydrateCloudForm(updated);
+      } else {
+        repositories = await configureRepository(editedId, input);
+        selectEditor({ mode: "primary" });
+      }
+    }, cloudKind === "none" ? t("已关闭仓库同步") : t("已保存仓库配置"));
+    if (error) return;
     if (liveCloudView?.enabled) {
       const res = await cloudSync.probe(true);
       if (res?.status === "connected" && hasRetryablePending(cloudSync.pending, true)) {
@@ -442,8 +460,11 @@
   async function generateKey() {
     error = "";
     notice = "";
+    const current = draft;
     try {
-      cloudPassphrase = await generateCloudPassphrase();
+      const generated = await generateCloudPassphrase();
+      if (current !== draft || !canGeneratePassphrase) return;
+      cloudPassphrase = generated;
       passphraseError = false;
       showPassphrase = true;
       revealedPassphrase = null;
@@ -463,10 +484,10 @@
       revealedPassphrase = null;
       return;
     }
-    if (!cloudView?.hasPassphrase) return;
+    if (!primary || !cloudView?.hasPassphrase || !sameSavedCloudBackend) return;
     try {
       const saved = await exportCloudPassphrase();
-      if (saved) {
+      if (saved && primary && sameSavedCloudBackend) {
         revealedPassphrase = saved;
       }
     } catch (e) {
@@ -481,7 +502,7 @@
       const text =
         cloudPassphrase.trim() ||
         revealedPassphrase ||
-        (cloudView?.hasPassphrase ? await exportCloudPassphrase() : null);
+        (primary && sameSavedCloudBackend && cloudView?.hasPassphrase ? await exportCloudPassphrase() : null);
       if (!text) return;
       await navigator.clipboard.writeText(text);
       notice = t("已复制加密口令");
@@ -537,13 +558,6 @@
       const updated = await importCloudBundle(raw, importProtectCode);
       cloudView = updated;
       hydrateCloudForm(updated);
-      davPass = "";
-      s3SecretKey = "";
-      cloudPassphrase = "";
-      showPassphrase = false;
-      revealedPassphrase = null;
-      editingPassphrase = false;
-      closeImportCloud();
     }, t("已导入云端同步配置"));
     if (liveCloudView?.enabled) {
       const res = await cloudSync.probe(true);
@@ -554,13 +568,15 @@
   }
 
   async function testCloud() {
-    if (testingCloud || busy || cloudKind === "none") return;
+    if (testingCloud || busy || unavailable || cloudKind === "none") return;
     testingCloud = true;
     error = "";
     notice = "";
     try {
-      const res = await testCloudConnection(buildCloudInput());
-      if (sameSavedCloudBackend && liveCloudView?.enabled) {
+      const res = primary
+        ? await testCloudConnection(buildCloudInput())
+        : await testRepository(editedId, buildCloudInput());
+      if (primary && sameSavedCloudBackend && liveCloudView?.enabled && !repositories.length) {
         cloudSync.markHealthy();
       }
       if (!res.repoExisted) {
@@ -572,7 +588,7 @@
       }
     } catch (e) {
       const msg = String(e);
-      if (sameSavedCloudBackend && cloudView?.enabled) {
+      if (primary && sameSavedCloudBackend && cloudView?.enabled && !repositories.length) {
         cloudSync.markError(msg);
       }
       error = msg;
@@ -583,32 +599,15 @@
 
   function confirmClearCloud() {
     pendingConfirm = {
-      text: t("清除本机的云端同步配置与凭据？云端已上传的存档不会被删除。"),
+      text: t("清除本机的仓库配置和凭据？仓库中的存档将保留。"),
       label: t("清除"),
       act: () =>
         run(async () => {
           cloudSync.notifyConfigChanged();
           const cleared = await clearCloudConfig();
           cloudView = cleared;
-          davUrl = "";
-          davUser = "";
-          davPass = "";
-          davAllowHttp = false;
-          s3Endpoint = "";
-          s3Region = "auto";
-          s3Bucket = "";
-          s3Prefix = "";
-          s3AccessKey = "";
-          s3SecretKey = "";
-          s3PathStyle = true;
-          s3AllowHttp = false;
-          cloudPassphrase = "";
-          showPassphrase = false;
-          revealedPassphrase = null;
-          editingPassphrase = false;
-          closeExportCloud();
           hydrateCloudForm(cleared);
-        }, t("已清除云端同步配置")),
+        }, t("已清除仓库配置")),
     };
   }
 </script>
@@ -663,7 +662,7 @@
         {/if}
       </div>
       <PlaytimeSync />
-      <p class="meta">{t("仅通过已配对的局域网设备或端到端加密的云存档同步。不会自动上传到 NextMoe。")}</p>
+      <p class="meta">{t("只与已配对的设备和配置的存档仓库同步。不会自动上传到 NextMoe。")}</p>
     </section>
 
     <section class="sec" aria-labelledby="sync-lan">
@@ -861,6 +860,20 @@
               {t("移除")}
             </button>
           </div>
+          {#if device.windowsNative}
+            <div class="row compact">
+              <span class="t two">
+                <span>{t("允许读写本机存档仓库")}</span>
+                <span class="meta">{t("此授权允许访问整个加密存档仓库，不会共享游戏文件。")}</span>
+              </span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("允许「{0}」读写本机存档仓库", peer.deviceName)}
+                checked={statusView.hubPeers.includes(peer.deviceId)}
+                onchange={(enabled) => void run(() => setHubAccess(peer.deviceId, enabled))}
+              />
+            </div>
+          {/if}
           {#if device.windowsNative && peer.platform !== "windows"}
             <LibraryGrants peer={peer.deviceId} name={peer.deviceName} initial={nav.visit.shareGame} />
           {:else if !device.windowsNative && peer.platform === "windows"}
@@ -873,7 +886,7 @@
     <section class="sec" aria-labelledby="sync-cloud">
       <div class="sec-head">
         <div class="sec-title-group">
-          <h2 id="sync-cloud">{t("云端同步")}</h2>
+          <h2 id="sync-cloud">{t("存档仓库")}</h2>
           {#if cloudView?.enabled && cloudSync.health !== "unknown" && cloudSync.health !== "disabled"}
             <span
               class="health-badge"
@@ -894,7 +907,7 @@
                 {#if cloudSync.health === "checking"}
                   {t("检测中…")}
                 {:else if cloudSync.health === "connected"}
-                  {t("已连接")}
+                  {repositories.length ? t("有可用仓库") : t("已连接")}
                 {:else if cloudSync.health === "auth_error"}
                   {t("凭据异常")}
                 {:else}
@@ -943,261 +956,206 @@
           {/if}
         </div>
       {/if}
-      <div class="row cloud-service">
-        {#if liveCloudView?.enabled && liveCloudView.lastSyncedAt}
+      {#if cloudView?.enabled}
+        <div class="row">
           <span class="t two">
-            <span>{t("云端服务")}</span>
-            <span class="meta">{t("最近同步 {0}", formatSaveTime(liveCloudView.lastSyncedAt))}</span>
+            <span>{t("主仓库")}</span>
+            <span class="meta location">{labelFor(cloudView.backend)}</span>
+            {#if liveCloudView?.lastSyncedAt}
+              <span class="meta">{t("最近同步 {0}", formatSaveTime(liveCloudView.lastSyncedAt))}</span>
+            {/if}
           </span>
-        {:else}
-          <span class="t">{t("云端服务")}</span>
+          {#if !primary}
+            <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "primary" })}>{t("编辑")}</button>
+          {/if}
+        </div>
+        {#each repositories as entry (entry.id)}
+          <div class="row">
+            <span class="t two">
+              <span>{t("附加仓库")}</span>
+              <span class="meta location">{labelFor(entry.status.backend)}</span>
+              {#if entry.error}
+                <span class="alert location">{entry.error}</span>
+              {:else if entry.status.lastSyncedAt}
+                <span class="meta">{t("最近同步 {0}", formatSaveTime(entry.status.lastSyncedAt))}</span>
+              {/if}
+            </span>
+            {#if editedId !== entry.id}
+              <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "edit", id: entry.id })}>{t("编辑")}</button>
+            {/if}
+            <button class="quiet" disabled={busy || testingCloud} onclick={() => confirmRemoveRepository(entry)}>{t("移除")}</button>
+          </div>
+        {/each}
+        {#if primary && repositories.length < 7}
+          <div class="toolbar">
+            <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "add" })}>{t("添加存档仓库")}</button>
+          </div>
         {/if}
-        <SettingsSeg
-          variant={device.phone ? "phone" : "page"}
-          label={t("云端服务")}
-          value={cloudKind}
-          onpick={(v) => {
-            passphraseError = false;
-            cloudKind = v as "none" | "webDav" | "s3";
-            error = "";
-            notice = "";
-          }}
-          options={[
-            { value: "none", label: t("选项|关闭") },
-            { value: "webDav", label: "WebDAV" },
-            { value: "s3", label: t("S3 兼容") },
-          ]}
-        />
-      </div>
+      {/if}
 
-      {#if cloudView?.plaintextCredentials && (cloudView.hasPassword || cloudView.hasSecretKey || cloudView.hasPassphrase)}
+      <div class="row cloud-service">
+        <span class="t">{primary ? t("主仓库") : editor.mode === "add" ? t("添加存档仓库") : t("附加仓库")}</span>
+        <select class="field" aria-label={t("仓库类型")} value={cloudKind}
+          disabled={targetFixed || testingCloud || busy} onchange={(e) => pickService(e.currentTarget.value as RepositoryKind)}>
+          {#if primary}<option value="none">{t("选项|关闭")}</option>{/if}
+          <option value="hub">{t("Hitode 托管设备")}</option>
+          <option value="smb">SMB / NAS</option>
+          <option value="webDav">WebDAV</option>
+          <option value="r2">Cloudflare R2</option>
+          <option value="s3">{t("S3 兼容")}</option>
+          <option value="directory">{t("本地文件夹")}</option>
+        </select>
+      </div>
+      {#if !primary}
+        <p class="meta">{t("附加仓库会同步所有允许的存档和已选附加内容，沿用主仓库的自动同步设置。各仓库可使用不同口令。")}</p>
+        <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "primary" })}>{t("取消")}</button>
+      {:else if targetFixed}
+        <p class="meta">{t("更换或关闭主仓库前，请先移除附加仓库。")}</p>
+      {/if}
+      {#if saved?.plaintextCredentials && (saved.hasPassword || saved.hasSecretKey || saved.hasPassphrase)}
         <p class="alert">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
       {/if}
-      <div class="toolbar">
-        {#if cloudView?.enabled}
+      {#if primary}
+        <div class="toolbar">
+          {#if cloudView?.enabled && (cloudView.backend.kind === "webDav" || cloudView.backend.kind === "s3")}
+            <button
+              class="quiet"
+              disabled={busy}
+              onclick={() => {
+                exportingCloud = !exportingCloud;
+                if (exportingCloud) closeImportCloud();
+                else closeExportCloud();
+                error = "";
+              }}
+            >
+              {exportingCloud ? t("收起") : t("导出配置…")}
+            </button>
+          {/if}
           <button
             class="quiet"
-            disabled={busy}
+            disabled={busy || targetFixed}
             onclick={() => {
-              exportingCloud = !exportingCloud;
-              if (exportingCloud) closeImportCloud();
-              else closeExportCloud();
+              importingCloud = !importingCloud;
+              if (importingCloud) closeExportCloud();
+              else closeImportCloud();
               error = "";
             }}
           >
-            {exportingCloud ? t("收起") : t("导出配置…")}
+            {importingCloud ? t("收起") : t("导入配置…")}
           </button>
-        {/if}
-        <button
-          class="quiet"
-          disabled={busy}
-          onclick={() => {
-            importingCloud = !importingCloud;
-            if (importingCloud) closeExportCloud();
-            else closeImportCloud();
-            error = "";
-          }}
-        >
-          {importingCloud ? t("收起") : t("导入配置…")}
-        </button>
-      </div>
-
-      {#if exportingCloud}
-        <div class="pair-card">
-          <div class="pair-title">{t("导出云端配置")}</div>
-          <div class="form-row">
-            <span class="meta">{t("传输保护码（可选）")}</span>
-            <div class="inline-form">
-              <input
-                class="field mono"
-                type="text"
-                placeholder={t("经聊天软件发送时建议填写")}
-                bind:value={exportProtectCode}
-                oninput={() => (exportedBundle = "")}
-              />
-              <button class="quiet" type="button" onclick={fillRandomProtectCode}>
-                {t("随机 6 位码")}
-              </button>
-            </div>
-          </div>
-          {#if exportedBundle}
-            <textarea
-              class="field mono bundle-box"
-              rows="3"
-              readonly
-              value={exportedBundle}
-              onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
-            ></textarea>
-          {/if}
-          <div class="pair-acts">
-            <button class="primary" disabled={busy} onclick={() => void copyCloudBundle()}>
-              {t("复制配置")}
-            </button>
-            <button class="quiet" disabled={busy} onclick={closeExportCloud}>
-              {t("关闭")}
-            </button>
-          </div>
         </div>
-      {/if}
 
-      {#if importingCloud}
-        <div class="pair-card">
-          <div class="pair-title">{t("导入云端配置")}</div>
-          <div class="form-stack">
-            <label class="form-row">
-              <span class="meta">{t("配置内容")}</span>
-              <textarea
-                class="field mono bundle-box"
-                rows="3"
-                placeholder="hitode-cloud://..."
-                bind:value={importBundleText}
-              ></textarea>
-            </label>
-            {#if importNeedsCode}
-              <label class="form-row">
-                <span class="meta">{t("传输保护码")}</span>
+        {#if exportingCloud}
+          <div class="pair-card">
+            <div class="pair-title">{t("导出云端配置")}</div>
+            <div class="form-row">
+              <span class="meta">{t("传输保护码（可选）")}</span>
+              <div class="inline-form">
                 <input
                   class="field mono"
                   type="text"
-                  placeholder={t("输入导出时设置的保护码")}
-                  bind:value={importProtectCode}
-                  onkeydown={(e) => {
-                    if (e.key === "Enter") void submitImportCloud();
-                  }}
+                  placeholder={t("经聊天软件发送时建议填写")}
+                  bind:value={exportProtectCode}
+                  oninput={() => (exportedBundle = "")}
                 />
-              </label>
+                <button class="quiet" type="button" onclick={fillRandomProtectCode}>
+                  {t("随机 6 位码")}
+                </button>
+              </div>
+            </div>
+            {#if exportedBundle}
+              <textarea
+                class="field mono bundle-box"
+                rows="3"
+                readonly
+                value={exportedBundle}
+                onclick={(e) => (e.currentTarget as HTMLTextAreaElement).select()}
+              ></textarea>
             {/if}
+            <div class="pair-acts">
+              <button class="primary" disabled={busy} onclick={() => void copyCloudBundle()}>
+                {t("复制配置")}
+              </button>
+              <button class="quiet" disabled={busy} onclick={closeExportCloud}>
+                {t("关闭")}
+              </button>
+            </div>
           </div>
-          <div class="pair-acts">
-            <button
-              class="primary"
-              disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
-              onclick={() => void submitImportCloud()}
-            >
-              {t("导入并保存")}
-            </button>
-            <button class="quiet" disabled={busy} onclick={closeImportCloud}>
-              {t("取消")}
-            </button>
+        {/if}
+
+        {#if importingCloud}
+          <div class="pair-card">
+            <div class="pair-title">{t("导入云端配置")}</div>
+            <div class="form-stack">
+              <label class="form-row">
+                <span class="meta">{t("配置内容")}</span>
+                <textarea
+                  class="field mono bundle-box"
+                  rows="3"
+                  placeholder="hitode-cloud://..."
+                  bind:value={importBundleText}
+                ></textarea>
+              </label>
+              {#if importNeedsCode}
+                <label class="form-row">
+                  <span class="meta">{t("传输保护码")}</span>
+                  <input
+                    class="field mono"
+                    type="text"
+                    placeholder={t("输入导出时设置的保护码")}
+                    bind:value={importProtectCode}
+                    onkeydown={(e) => {
+                      if (e.key === "Enter") void submitImportCloud();
+                    }}
+                  />
+                </label>
+              {/if}
+            </div>
+            <div class="pair-acts">
+              <button
+                class="primary"
+                disabled={busy || !importBundleText.trim() || (importNeedsCode && !importProtectCode.trim())}
+                onclick={() => void submitImportCloud()}
+              >
+                {t("导入并保存")}
+              </button>
+              <button class="quiet" disabled={busy} onclick={closeImportCloud}>
+                {t("取消")}
+              </button>
+            </div>
           </div>
-        </div>
+        {/if}
       {/if}
 
       {#if cloudKind !== "none"}
         <div class="pair-card">
-          {#if cloudKind === "webDav"}
-            <div class="form-stack">
-              <label class="form-row">
-                <span class="meta">{t("WebDAV 地址")}</span>
-                <input
-                  class="field"
-                  type="url"
-                  placeholder="https://dav.example.com/hitode/"
-                  bind:value={davUrl}
-                />
-              </label>
-              <div class="form-grid">
-                <label class="form-row">
-                  <span class="meta">{t("用户名")}</span>
-                  <input class="field" type="text" autocomplete="username" bind:value={davUser} />
-                </label>
-                <label class="form-row">
-                  <span class="meta">{t("密码或应用专用密码")}</span>
-                  <input
-                    class="field"
-                    type="password"
-                    autocomplete="current-password"
-                    placeholder={cloudView?.hasPassword && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
-                    bind:value={davPass}
-                  />
-                </label>
-              </div>
-            </div>
-            <div class="row compact">
-              <span class="t">{t("允许非 HTTPS 连接")}</span>
-              <SettingsSwitch
-                touch={device.touch}
-                label={t("允许非 HTTPS 连接")}
-                checked={davAllowHttp}
-                onchange={(v) => (davAllowHttp = v)}
-              />
-            </div>
-          {:else if cloudKind === "s3"}
-            <div class="form-stack">
-              <label class="form-row">
-                <span class="meta">{t("Endpoint 地址")}</span>
-                <input
-                  class="field"
-                  type="url"
-                  placeholder="https://<account>.r2.cloudflarestorage.com"
-                  bind:value={s3Endpoint}
-                />
-              </label>
-              <div class="form-grid">
-                <label class="form-row">
-                  <span class="meta">Bucket</span>
-                  <input class="field" type="text" placeholder="hitode-saves" bind:value={s3Bucket} />
-                </label>
-                <label class="form-row">
-                  <span class="meta">Region</span>
-                  <input class="field" type="text" placeholder="auto" bind:value={s3Region} />
-                </label>
-              </div>
-              <label class="form-row">
-                <span class="meta">{t("目录前缀（可选）")}</span>
-                <input class="field" type="text" placeholder="saves" bind:value={s3Prefix} />
-              </label>
-              <div class="form-grid">
-                <label class="form-row">
-                  <span class="meta">Access Key ID</span>
-                  <input class="field mono" type="text" bind:value={s3AccessKey} />
-                </label>
-                <label class="form-row">
-                  <span class="meta">Secret Access Key</span>
-                  <input
-                    class="field mono"
-                    type="password"
-                    placeholder={cloudView?.hasSecretKey && sameSavedCloudBackend ? t("已保存（留空保持不变）") : ""}
-                    bind:value={s3SecretKey}
-                  />
-                </label>
-              </div>
-            </div>
-            <div class="row compact">
-              <span class="t">{t("路径风格地址（Path-Style）")}</span>
-              <SettingsSwitch
-                touch={device.touch}
-                label={t("路径风格地址（Path-Style）")}
-                checked={s3PathStyle}
-                onchange={(v) => (s3PathStyle = v)}
-              />
-            </div>
-            <div class="row compact">
-              <span class="t">{t("允许非 HTTPS 连接")}</span>
-              <SettingsSwitch
-                touch={device.touch}
-                label={t("允许非 HTTPS 连接")}
-                checked={s3AllowHttp}
-                onchange={(v) => (s3AllowHttp = v)}
-              />
-            </div>
-          {/if}
-
+          <RepositoryFields
+            bind:draft bind:password={davPass} bind:secret={s3SecretKey}
+            saved={sameSavedCloudBackend ? saved : null}
+            peers={statusView.peers}
+            fixed={targetFixed}
+            busy={busy || testingCloud}
+            onerror={(message) => (error = message)}
+          />
           <div class="row compact">
             {#if cloudEncrypt}
               <span class="t two">
                 <span>{t("端到端加密")}</span>
-                <span class="meta">{t("忘记口令无法恢复云端存档")}</span>
+                <span class="meta">{t("忘记口令将无法恢复仓库中的存档")}</span>
               </span>
             {:else}
               <span class="t">{t("端到端加密")}</span>
             {/if}
-            <SettingsSwitch
-              touch={device.touch}
-              label={t("端到端加密")}
-              checked={cloudEncrypt}
-              onchange={(v) => { cloudEncrypt = v; passphraseError = false; }}
-            />
+            {#if cloudKind === "hub"}
+              <span class="meta">{t("始终启用")}</span>
+            {:else}
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("端到端加密")}
+                checked={cloudEncrypt}
+                onchange={(v) => { cloudEncrypt = v; passphraseError = false; }}
+              />
+            {/if}
           </div>
 
           {#if cloudEncrypt}
@@ -1206,12 +1164,14 @@
                 <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
                 <div class="field-links">
                   {#if passphraseLocked}
-                    <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
-                      {revealedPassphrase ? t("隐藏") : t("查看")}
-                    </button>
-                    <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
-                      {t("复制")}
-                    </button>
+                    {#if primary}
+                      <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
+                        {revealedPassphrase ? t("隐藏") : t("查看")}
+                      </button>
+                      <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
+                        {t("复制")}
+                      </button>
+                    {/if}
                     <button
                       class="link-btn"
                       type="button"
@@ -1238,7 +1198,7 @@
                         {t("复制")}
                       </button>
                     {/if}
-                    {#if editingPassphrase && cloudView?.hasPassphrase && sameSavedCloudBackend}
+                    {#if editingPassphrase && saved?.hasPassphrase && sameSavedCloudBackend}
                       <button
                         class="link-btn"
                         type="button"
@@ -1271,7 +1231,7 @@
                   type={showPassphrase ? "text" : "password"}
                   autocomplete="new-password"
                   placeholder={
-                    sameSavedCloudBackend && cloudView?.knownRepoId
+                    sameSavedCloudBackend && saved?.knownRepoId
                       ? t("输入该仓库原有的加密口令")
                       : t("输入或随机生成加密口令")
                   }
@@ -1284,33 +1244,35 @@
             </div>
           {/if}
 
-          <div class="row compact">
-            <span class="t">{t("启动游戏前自动检查云端")}</span>
-            <SettingsSwitch
-              touch={device.touch}
-              label={t("启动游戏前自动检查云端")}
-              checked={cloudAutoLaunch}
-              onchange={(v) => (cloudAutoLaunch = v)}
-            />
-          </div>
-          <div class="row compact last">
-            <span class="t">{t("退出游戏后自动上传到云端")}</span>
-            <SettingsSwitch
-              touch={device.touch}
-              label={t("退出游戏后自动上传到云端")}
-              checked={cloudAutoExit}
-              onchange={(v) => (cloudAutoExit = v)}
-            />
-          </div>
+          {#if primary}
+            <div class="row compact">
+              <span class="t">{t("启动游戏前检查所有仓库")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("启动游戏前检查所有仓库")}
+                checked={cloudAutoLaunch}
+                onchange={(v) => (cloudAutoLaunch = v)}
+              />
+            </div>
+            <div class="row compact last">
+              <span class="t">{t("退出游戏后同步到所有仓库")}</span>
+              <SettingsSwitch
+                touch={device.touch}
+                label={t("退出游戏后同步到所有仓库")}
+                checked={cloudAutoExit}
+                onchange={(v) => (cloudAutoExit = v)}
+              />
+            </div>
+          {/if}
 
           <div class="pair-acts">
-            <button class="primary" disabled={busy || testingCloud} onclick={() => void saveCloudSettings()}>
+            <button class="primary" disabled={busy || testingCloud || unavailable} onclick={() => void saveCloudSettings()}>
               {t("保存配置")}
             </button>
-            <button class="quiet" disabled={busy || testingCloud} onclick={() => void testCloud()}>
+            <button class="quiet" disabled={busy || testingCloud || unavailable} onclick={() => void testCloud()}>
               {testingCloud ? t("正在测试…") : t("测试连接")}
             </button>
-            {#if cloudView?.enabled || cloudView?.backend.kind !== "none"}
+            {#if primary && !targetFixed && (cloudView?.enabled || cloudView?.backend.kind !== "none")}
               <button class="quiet" disabled={busy || testingCloud} onclick={confirmClearCloud}>
                 {t("清除配置")}
               </button>
@@ -1320,7 +1282,7 @@
       {:else if cloudView?.enabled}
         <div class="toolbar">
           <button class="primary" disabled={busy} onclick={() => void saveCloudSettings()}>
-            {t("保存并关闭云端同步")}
+            {t("保存并关闭仓库同步")}
           </button>
         </div>
       {/if}
@@ -1432,7 +1394,8 @@
     color: var(--fg);
   }
   .cloud-service { flex-wrap: wrap; }
-  .cloud-service .t { flex-basis: auto; overflow-wrap: anywhere; }
+  .cloud-service select { width: auto; max-width: 100%; }
+  .location { overflow-wrap: anywhere; }
   .t.two {
     display: flex;
     flex-direction: column;
@@ -1531,11 +1494,6 @@
     flex-direction: column;
     gap: 5px;
     min-width: 0;
-  }
-  .form-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-    gap: 10px;
   }
   .row.compact {
     min-height: 46px;

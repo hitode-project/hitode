@@ -288,6 +288,15 @@ and verify that subsequent requests fail while existing local saves remain.
 Run the large file-count check with
 `cargo test -p adv-launcher --lib twenty_thousand_small_files -- --ignored`.
 
+To test a writable local SMB share on Windows, enter the share name alone.
+The test creates and removes a fresh subdirectory, runs an encrypted round
+trip, then races eight conditional updates against the same head.
+
+```powershell
+$OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+Read-Host 'Local test share name' | cargo test --locked -p adv-launcher --lib windows_share_round_trip_and_concurrent_replacement -- --ignored --nocapture
+```
+
 For the Windows to Android regression, connect one authorized arm64 test device
 and use the Android build environment below. Build the Android test executable
 with `python tools/env.py android -- cargo ndk -t arm64-v8a --platform 29 test --locked -p adv-launcher --lib --no-run --message-format=json`.

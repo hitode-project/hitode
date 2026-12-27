@@ -256,6 +256,22 @@ Font files dropped into drive C:'s `windows\Fonts` folder need no registry entry
 A game's settings list its imported and shipped files.
 Volume, mute, scaling and FPS controls in the game overlay apply immediately.
 Snapshots include the independent game data directory and registry. Automatic backups default to on with five retained copies; retention choices are three, five or ten and exclude manual backups.
+
+Under **Save sync**, keep your existing WebDAV or S3 repository as the
+primary and add up to seven more destinations. Cloudflare R2 uses the S3
+settings. The primary controls sync on launch and exit. Each destination
+has its own credentials, passphrase and pinned repository ID. The original
+configuration stays in place. Extra settings live in
+`saves-sync/repositories/`. Remove additional destinations before changing
+or clearing the primary. Removing a destination leaves remote objects intact.
+
+Paired LAN sync works by itself and alongside repositories. A device with the
+game can carry progress between its configured repositories and paired peers.
+A sync considers already received LAN saves and reachable repositories together.
+If a repository is offline, the others continue and the game stays pending for
+retry. Concurrent saves need a choice when neither descends from the other.
+A disconnected device can introduce another choice when it reconnects.
+
 A save repository can also use an existing dedicated directory or SMB share.
 Choose an empty folder for a new repository. Keep it separate from game files
 and live saves. The operating system must allow the app to reopen that path.

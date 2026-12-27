@@ -334,11 +334,11 @@
       if (skipped && skipped.action === "skipped") {
         await showSyncError(skipped.reason);
       } else if (pulled) {
-        status = t("已从云端拉取最新存档");
+        status = t("已从仓库拉取最新存档");
       } else if (pushed || report.headPublished) {
-        status = t("已与云端同步存档");
+        status = t("已同步到存档仓库");
       } else {
-        status = t("云端存档已是最新");
+        status = t("仓库中的存档已是最新");
       }
     } catch (e) {
       const msg = String(e);
@@ -853,7 +853,7 @@
                       disabled={busy || syncing || !syncInfo.workKey}
                       onclick={() => void doCloudSync()}
                     >
-                      {syncing ? t("正在同步…") : t("同步云端")}
+                      {syncing ? t("正在同步…") : t("同步仓库")}
                     </button>
                   {/if}
                   {#if !hasLan && !hasCloud}

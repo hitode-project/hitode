@@ -495,7 +495,7 @@ export class LaunchFlow {
           if (this.#needsSaveSetup(msg)) return;
           cloudSync.markError(msg);
           if (isPersistentCloudSyncError(msg)) {
-            this.#blocked(t("云端存档同步失败"), "sync-error");
+            this.#blocked(t("存档仓库同步失败"), "sync-error");
             return;
           }
           // Transient offline/timeout cloud error degrades cleanly to local launch.
