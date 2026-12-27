@@ -460,6 +460,16 @@ impl Network {
         if let Some(store) = stores.get(id).and_then(Weak::upgrade) {
             return Ok(store);
         }
+        Self::open_new(&mut stores, home, id, origin, limit)
+    }
+
+    fn open_new(
+        stores: &mut HashMap<String, Weak<Store>>,
+        home: &Home,
+        id: &str,
+        origin: &Origin,
+        limit: u64,
+    ) -> Reply<Arc<Store>> {
         let source: Box<dyn Source> = match &origin.paired {
             Some(paired) => Box::new(paired.source(home)),
             None => Box::new(Folder {
@@ -470,6 +480,14 @@ impl Network {
             }),
         };
         let root = home.imports().join(id).join(&origin.folder);
+        if origin.paired.is_some()
+            && (origin.folder != "game"
+                || fs::symlink_metadata(home.imports().join(id))
+                    .is_ok_and(|meta| meta.is_symlink())
+                || fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_symlink()))
+        {
+            return Err("network_denied".into());
+        }
         let manifest = home.dir().join(id).join("manifest");
         let store =
             Arc::new(Store::open(root, manifest, limit, source).map_err(|e| e.to_string())?);
@@ -519,6 +537,9 @@ impl Network {
         let limit = self.make_room(home, &id, config.limit)?;
         let store = self.open(home, &id, &origin, limit)?;
         store.set_limit(limit).map_err(|e| e.to_string())?;
+        if origin.paired.as_ref().is_some_and(|pair| pair.updating) {
+            return Err("network_changed".into());
+        }
         // Once pinned and complete the local edition plays without contacting
         // the publisher, even if the device was unpaired or the drive removed.
         if origin.paired.is_some() && offline(&store) {
@@ -562,6 +583,9 @@ impl Network {
         }
         let online = listing.is_ok() && origin.paired.is_none();
         if let Ok(listing) = &listing {
+            if origin.paired.is_some() {
+                hitode::check_tree(store.root(), listing)?;
+            }
             let held = saves::held(home, &id, library, &store)?;
             store
                 .update_except(listing, held)
@@ -1031,6 +1055,38 @@ fn create(
     stage_copy(home, origin, listing?, Box::new(source), cancelled, report).map(|(_, path)| path)
 }
 
+fn prepare_copy(
+    store: &Store,
+    listing: &[Entry],
+    paired: bool,
+    running: impl Fn() -> bool,
+    report: impl Fn(Progress),
+) -> Reply<()> {
+    let host_files = store.host_files();
+    let total = listing
+        .iter()
+        .filter(|entry| !entry.directory && host_files(Path::new(&entry.path)))
+        .map(|entry| entry.version.size)
+        .sum();
+    if paired && !store.has(&host_files) {
+        hitode::require_space(store.root(), total)?;
+    }
+    store
+        .complete(host_files, |bytes| {
+            report(Progress {
+                files: listing.len(),
+                bytes,
+                total,
+            });
+            running()
+        })
+        .map_err(code)?;
+    if !running() {
+        return Err("cancelled".into());
+    }
+    Ok(())
+}
+
 /// Both sorts of network game use the same sparse store and crash recovery.
 fn stage_copy(
     home: &Home,
@@ -1057,29 +1113,8 @@ fn stage_copy(
         )
         .map_err(text)?;
         store.update(&listing).map_err(text)?;
-        let host_files = store.host_files();
-        let total = listing
-            .iter()
-            .filter(|entry| !entry.directory && host_files(Path::new(&entry.path)))
-            .map(|entry| entry.version.size)
-            .sum();
-        if origin.paired.is_some() {
-            hitode::require_space(store.root(), total)?;
-        }
-        store
-            .complete(host_files, |bytes| {
-                report(Progress {
-                    files: listing.len(),
-                    bytes,
-                    total,
-                });
-                running()
-            })
-            .map_err(code)?;
+        prepare_copy(&store, &listing, origin.paired.is_some(), running, report)?;
         drop(store);
-        if !running() {
-            return Err("cancelled".into());
-        }
         home.save_origin(&id, &origin).map_err(text)?;
         fs::rename(&staging, home.imports().join(&id)).map_err(text)
     };
@@ -1147,6 +1182,8 @@ pub struct NetworkGame {
     kept: bool,
     /// The whole game is here to stay and plays without the server.
     offline: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    game_id: Option<String>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     paired: Option<hitode::Paired>,
     /// Of each game that runs from this copy.
@@ -1171,6 +1208,11 @@ pub async fn network_games(app: AppHandle) -> Reply<Vec<NetworkGame>> {
             };
             let status = store.status();
             Some(NetworkGame {
+                game_id: origin.paired.as_ref().and_then(|_| {
+                    saves::games_in(&home, &id, &library)
+                        .next()
+                        .map(|game| game.id.clone())
+                }),
                 saves: if origin.paired.is_some() {
                     Vec::new()
                 } else {

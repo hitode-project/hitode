@@ -1,5 +1,7 @@
 //! A paired library publishes immutable editions. This source has no folder
 //! write API, and never needs an SMB/WebDAV account. Saves travel separately.
+mod metadata;
+
 use super::*;
 use crate::library::{self, Library};
 use crate::sharing::Client;
@@ -12,6 +14,10 @@ pub(super) struct Paired {
     peer: String,
     share: String,
     edition: String,
+    /// Keep the last successful edition visible until a requested upgrade
+    /// has materialized all host files. Incomplete upgrades require a retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) updating: bool,
 }
 
 pub(super) fn require_space(path: &Path, needed: u64) -> Reply<()> {
@@ -35,7 +41,7 @@ pub async fn network_accept_shared(app: AppHandle, id: String) -> Reply<()> {
         let origin = game(&home, &id)?;
         let pair = origin.paired.as_ref().ok_or("network_missing")?;
         let store = network().open(&home, &id, &origin, u64::MAX)?;
-        if !offline(&store) {
+        if pair.updating || !offline(&store) {
             return Err("network_incomplete".into());
         }
         let (Response::Accepted, bytes) = pair.source(&home).client.request(Request::Accept {
@@ -71,6 +77,9 @@ impl Paired {
         library: &[LibraryGame],
         progress: impl Fn(Progress) -> bool,
     ) -> Reply<()> {
+        if self.updating {
+            return Err("network_changed".into());
+        }
         let source = self.source(home);
         let listing = source.listing(true, |files| {
             progress(Progress {
@@ -86,6 +95,7 @@ impl Paired {
         }) {
             return Err("network_missing".into());
         }
+        check_tree(store.root(), &listing)?;
         let held = saves::held(home, id, library, store)?;
         store
             .update_except(&listing, held)
@@ -154,6 +164,28 @@ impl Paired {
     }
 }
 
+/// A local link added since import is not a place where a subsequent
+/// listing may create game assets. Check parents before looking below them.
+pub(super) fn check_tree(root: &Path, listing: &[Entry]) -> Reply<()> {
+    let mut checked = HashSet::new();
+    for entry in listing {
+        let mut path = root.to_owned();
+        for part in Path::new(&entry.path).components() {
+            path.push(part);
+            if !checked.insert(path.clone()) {
+                continue;
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_symlink() => return Err("network_denied".into()),
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(_) => return Err("network_storage".into()),
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct LibrarySource {
     paired: Paired,
     client: Client,
@@ -165,7 +197,10 @@ fn valid_path(path: &str) -> bool {
         && !path.chars().any(char::is_control)
         && path.split('/').count() <= MAX_DEPTH + 1
         && path.split('/').all(|part| {
-            !matches!(part, "" | "." | "..") && part.len() <= 255 && !part.ends_with(['.', ' '])
+            !part.is_empty()
+                && !part.starts_with('.')
+                && part.len() <= 255
+                && !part.ends_with(['.', ' '])
         })
 }
 
@@ -312,7 +347,7 @@ fn existing(home: &Home, paired: &Paired, games: &[LibraryGame]) -> Reply<Option
         if old.peer != paired.peer || old.share != paired.share {
             continue;
         }
-        if old.edition != paired.edition {
+        if old.updating || old.edition != paired.edition {
             return Err("network_changed".into());
         }
         let game = saves::games_in(home, &id, games).next();
@@ -359,6 +394,7 @@ pub async fn network_add_shared(
             peer,
             share,
             edition,
+            updating: false,
         };
         if let Some(added) = existing(&home, &paired, &saves::library(&app))? {
             return Ok(added);
@@ -380,6 +416,7 @@ pub async fn network_add_shared(
         if !listing.iter().any(|f| f.path == item.exe && !f.directory) {
             return Err("network_missing".into());
         }
+        let cover = metadata::cover(&source.client, &item);
         let origin = Origin {
             paired: Some(paired),
             server: String::new(),
@@ -395,7 +432,10 @@ pub async fn network_add_shared(
             if library::machine(&folder.join(&item.exe)) != "x86" {
                 return Err("network_unsupported".into());
             }
-            let game = LibraryGame {
+            if cancelled.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            let mut game = LibraryGame {
                 id: game_id,
                 title: item.title,
                 folder,
@@ -405,7 +445,21 @@ pub async fn network_add_shared(
                 added_at: library::now(),
                 ..LibraryGame::default()
             };
-            register(&home, &app.state::<Mutex<Library>>(), game)
+            metadata::link(&mut game, &item.works);
+            let _artwork = crate::covers::PENDING_ARTWORK
+                .read()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some((mime, bytes)) = cover {
+                game.custom_cover = crate::covers::store(&home.0, &game.id, mime, &bytes).ok();
+            }
+            let bound = metadata::bind(&home.0, &game, item.work_key.as_deref())?;
+            let result = register(&home, &app.state::<Mutex<Library>>(), game);
+            if result.is_err()
+                && let Some(id) = bound
+            {
+                let _ = crate::save_sync::set_work_key_override(&home.0, &id, None);
+            }
+            result
         };
         match add() {
             Ok(game) => Ok(Added { id, game }),
@@ -416,6 +470,96 @@ pub async fn network_add_shared(
                 Err(error)
             }
         }
+    })
+    .await
+}
+
+/// Switch an explicitly chosen edition in place. The save profile, work
+/// identity and locally edited files all stay associated with the same game.
+#[tauri::command]
+pub async fn network_update_shared(
+    app: AppHandle,
+    id: String,
+    edition: String,
+    progress: Channel<Progress>,
+) -> Reply<Added> {
+    let files = app.state::<Activity>().acquire()?;
+    let home = Home::of(&app)?;
+    let cancelled = network().cancellable();
+    blocking(move || {
+        let _files = files;
+        let running = || !cancelled.load(Ordering::Acquire);
+        let mut origin = game(&home, &id)?;
+        let current = origin.paired.as_mut().ok_or("network_missing")?;
+        let next = Paired {
+            edition,
+            updating: false,
+            ..current.clone()
+        };
+        let source = next.source(&home);
+        let item = source.client.game(&next.share)?;
+        next.validate(&item)?;
+        let games = saves::library(&app);
+        let game = saves::games_in(&home, &id, &games)
+            .find(|g| g.exe == item.exe)
+            .ok_or("network_changed")?;
+        if item.readiness.machine != "x86" {
+            return Err("network_unsupported".into());
+        }
+        if crate::save_sets::load_pending_tx(&home.0, &game.id).is_some() {
+            return Err("save_tx_pending".into());
+        }
+        let listing = source.listing(false, |files| {
+            let _ = progress.send(Progress {
+                files,
+                bytes: 0,
+                total: 0,
+            });
+            running()
+        })?;
+        if !listing.iter().any(|e| e.path == item.exe && !e.directory) {
+            return Err("network_missing".into());
+        }
+        // Never reuse a live source bound to the previous edition.
+        current.updating = true;
+        let mut proposed = origin.clone();
+        proposed.paired = Some(next);
+        let store = {
+            let mut stores = network().stores.lock().unwrap();
+            if stores.get(&id).and_then(Weak::upgrade).is_some() {
+                return Err("network_busy".into());
+            }
+            Network::open_new(&mut stores, &home, &id, &proposed, u64::MAX)?
+        };
+        if store.kept() {
+            return Err("network_in_use".into());
+        }
+        if !running() {
+            return Err("cancelled".into());
+        }
+        if store.of_path(&game.folder.join(&game.exe)).is_none() {
+            return Err("network_changed".into());
+        }
+        check_tree(store.root(), &listing)?;
+        let held = saves::held(&home, &id, &games, &store)?;
+        // Until this marker is cleared, a partial transfer cannot launch
+        // through the offline fallback and mix old metadata with new bytes.
+        home.save_origin(&id, &origin).map_err(|e| e.to_string())?;
+        store
+            .update_except(&listing, held)
+            .map_err(|e| e.to_string())?;
+        prepare_copy(&store, &listing, true, running, |p| {
+            let _ = progress.send(p);
+        })?;
+        if library::machine(&game.folder.join(&game.exe)) != "x86" {
+            return Err("network_unsupported".into());
+        }
+        home.save_origin(&id, &proposed)
+            .map_err(|e| e.to_string())?;
+        Ok(Added {
+            id,
+            game: library::present_game(game.clone()),
+        })
     })
     .await
 }

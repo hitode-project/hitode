@@ -599,6 +599,12 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, macOS / iOS / Android
 **Verification**: Test
 
+### HOST-NET-18 Paired editions and identity
+
+**Rule**: Receivers MUST bind copies by peer and share, and import only validated artwork and work identifiers. Switching editions MUST be explicit and preserve local identity, save history and settings. An interrupted upgrade MUST block play until repaired.
+**Applies to**: Launcher, macOS / iOS / Android
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection

@@ -94,6 +94,7 @@ fn paired_copies_cannot_enable_folder_writes_when_joined() {
         peer: "peer".into(),
         share: "share".into(),
         edition: "first".into(),
+        updating: false,
     };
     origin.paired = Some(paired.clone());
     origin.unfinished = Some(true);
@@ -118,5 +119,94 @@ fn paired_copies_cannot_enable_folder_writes_when_joined() {
     other = paired;
     other.edition = "second".into();
     assert!(matches!(existing(&home,&other,&games),Err(e) if e=="network_changed"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+// spec: HOST-NET-3, HOST-NET-6
+#[test]
+fn a_link_added_since_import_does_not_redirect_the_next_listing() {
+    let root = std::env::temp_dir().join(format!("hitode-paired-link-{}", new_id().unwrap()));
+    let game = root.join("game");
+    fs::create_dir_all(&game).unwrap();
+    let files = manifest(|_| listing("voice/piece", "file", 6, None), |_| true).unwrap();
+    check_tree(&game, &files).unwrap();
+    std::os::unix::fs::symlink(&root, game.join("voice")).unwrap();
+    assert_eq!(check_tree(&game, &files).unwrap_err(), "network_denied");
+    fs::remove_dir_all(root).unwrap();
+}
+
+// spec: HOST-NET-1, HOST-NET-2, HOST-NET-6, HOST-NET-18
+#[test]
+fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
+    struct Host;
+    impl Source for Host {
+        fn read(&self, path: &str, _: &Version, _: u64, bytes: &mut [u8]) -> io::Result<()> {
+            assert_eq!(path, "game.exe");
+            bytes.fill(31);
+            Ok(())
+        }
+    }
+    let root = std::env::temp_dir().join(format!("hitode-offline-{}", new_id().unwrap()));
+    let home = Home(root.clone());
+    let mut origin = Origin {
+        paired: Some(Paired {
+            peer: "unknown".into(),
+            share: "one".into(),
+            edition: "before".into(),
+            updating: false,
+        }),
+        server: String::new(),
+        path: "example".into(),
+        folder: "game".into(),
+        last_used: 0,
+        unfinished: Some(false),
+    };
+    let files = manifest(
+        |n| {
+            if n == 0 {
+                listing("game.exe", "a", 6, Some(1))
+            } else {
+                listing("voice", "b", 10, None)
+            }
+        },
+        |_| true,
+    )
+    .unwrap();
+    let (id, folder) = stage_copy(
+        &home,
+        origin.clone(),
+        files,
+        Box::new(Host),
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    let network = Network::default();
+    let store = network.open(&home, &id, &origin, u64::MAX).unwrap();
+    assert_eq!(store.status().cached, 6);
+    assert!(!offline(&store));
+    store
+        .download_batches(
+            4,
+            |parts| {
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].path, "voice");
+                Ok(vec![32; 10])
+            },
+            |_| true,
+        )
+        .unwrap();
+    drop(store);
+
+    let exe = folder.join("game.exe");
+    let refresh = || network.refresh(&home, &exe, &[], &[], || true);
+    let ready = refresh().unwrap().unwrap();
+    assert!(offline(&ready.store));
+    assert!(!ready.online);
+    assert_eq!(fs::read(folder.join("voice")).unwrap(), [32; 10]);
+    drop(ready);
+    origin.paired.as_mut().unwrap().updating = true;
+    home.save_origin(&id, &origin).unwrap();
+    assert!(matches!(refresh(),Err(e) if e=="network_changed"));
     fs::remove_dir_all(root).unwrap();
 }
