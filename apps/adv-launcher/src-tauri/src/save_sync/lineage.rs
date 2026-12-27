@@ -228,6 +228,67 @@ pub(super) fn decide_set_sync(
         return SetDecision::UpToDate;
     }
 
+    let dedup_frontier = frontier(local, remotes, graph);
+
+    // Case 1: Local has no head yet (either no local set, or fresh empty set).
+    let Some(local_cand) = local else {
+        if dedup_frontier.len() == 1 {
+            let winner = dedup_frontier.into_iter().next().unwrap();
+            if has_local_meta {
+                if compat_mismatches(local_meta_compat, winner.compat.as_ref()) {
+                    return SetDecision::CompatForkRequired(Box::new(winner));
+                }
+                return SetDecision::PullRemote(Box::new(winner));
+            }
+            return SetDecision::CreateLocal(Box::new(winner));
+        }
+        // Multiple incomparable remote heads: NEVER pick by wall clock!
+        let common_ancestor = if dedup_frontier.len() >= 2 {
+            graph.common_ancestor(&dedup_frontier[0].rev_id, &dedup_frontier[1].rev_id)
+        } else {
+            None
+        };
+        return SetDecision::RemoteDivergenceConflict {
+            remotes: dedup_frontier,
+            common_ancestor,
+        };
+    };
+
+    // Case 2: Single winning head in frontier.
+    if dedup_frontier.len() == 1 {
+        return single_winner(local_cand, &dedup_frontier[0], remotes, graph);
+    }
+
+    // Case 3: Frontier has >= 2 incomparable distinct-content heads.
+    let local_in_frontier = dedup_frontier.iter().any(|c| c.is_local);
+    let remote_branches: Vec<HeadCandidate> =
+        dedup_frontier.into_iter().filter(|c| !c.is_local).collect();
+    if local_in_frontier && !remote_branches.is_empty() {
+        let common_ancestor = graph.common_ancestor(&local_cand.rev_id, &remote_branches[0].rev_id);
+        SetDecision::LocalVsRemoteConflict {
+            local: Box::new(local_cand.clone()),
+            remotes: remote_branches,
+            common_ancestor,
+        }
+    } else if remote_branches.len() >= 2 {
+        // Local was strictly dominated by remote branches -> RemoteDivergence (NOT LocalVsRemote!).
+        let common_ancestor =
+            graph.common_ancestor(&remote_branches[0].rev_id, &remote_branches[1].rev_id);
+        SetDecision::RemoteDivergenceConflict {
+            remotes: remote_branches,
+            common_ancestor,
+        }
+    } else {
+        SetDecision::PushLocal
+    }
+}
+
+/// Retain incomparable heads, preferring the local representative for equal bytes.
+fn frontier(
+    local: Option<&HeadCandidate>,
+    remotes: &[HeadCandidate],
+    graph: &LineageGraph,
+) -> Vec<HeadCandidate> {
     let mut all: Vec<HeadCandidate> = Vec::with_capacity(remotes.len() + 1);
     if let Some(l) = local {
         all.push(l.clone());
@@ -238,8 +299,7 @@ pub(super) fn decide_set_sync(
         }
     }
 
-    // Prune candidates strictly superseded by another candidate (by rev_id or
-    // strictly one-way digest ancestry). Never allow a cycle to empty the frontier.
+    // Remove strictly superseded heads. A cycle cannot empty the frontier.
     let mut frontier: Vec<HeadCandidate> = Vec::new();
     for (i, cand) in all.iter().enumerate() {
         let strictly_dominated = all
@@ -268,80 +328,37 @@ pub(super) fn decide_set_sync(
             dedup_frontier.push(cand);
         }
     }
+    dedup_frontier
+}
 
-    // Case 1: Local has no head yet (either no local set, or fresh empty set).
-    let Some(local_cand) = local else {
-        if dedup_frontier.len() == 1 {
-            let winner = dedup_frontier.into_iter().next().unwrap();
-            if has_local_meta {
-                if compat_mismatches(local_meta_compat, winner.compat.as_ref()) {
-                    return SetDecision::CompatForkRequired(Box::new(winner));
-                }
-                return SetDecision::PullRemote(Box::new(winner));
-            }
-            return SetDecision::CreateLocal(Box::new(winner));
-        }
-        // Multiple incomparable remote heads: NEVER pick by wall clock!
-        let common_ancestor = if dedup_frontier.len() >= 2 {
-            graph.common_ancestor(&dedup_frontier[0].rev_id, &dedup_frontier[1].rev_id)
-        } else {
-            None
-        };
-        return SetDecision::RemoteDivergenceConflict {
-            remotes: dedup_frontier,
-            common_ancestor,
-        };
-    };
-
-    // Case 2: Single winning head in frontier.
-    if dedup_frontier.len() == 1 {
-        let winner = &dedup_frontier[0];
-        let winner_strictly_descends_local =
-            winner.rev_id != local_cand.rev_id && graph.is_superseded_by(local_cand, winner);
-        if winner_strictly_descends_local {
-            if winner.content_digest != local_cand.content_digest
-                && compat_mismatches(local_cand.compat.as_ref(), winner.compat.as_ref())
-            {
-                return SetDecision::CompatForkRequired(Box::new(winner.clone()));
-            }
-            return SetDecision::PullRemote(Box::new(winner.clone()));
-        }
-        if winner.is_local || winner.content_digest == local_cand.content_digest {
-            let all_remotes_match = !remotes.is_empty()
-                && remotes.iter().all(|r| {
-                    r.rev_id == local_cand.rev_id || r.content_digest == local_cand.content_digest
-                });
-            if all_remotes_match {
-                return SetDecision::UpToDate;
-            }
-            return SetDecision::PushLocal;
-        }
-        if compat_mismatches(local_cand.compat.as_ref(), winner.compat.as_ref()) {
+fn single_winner(
+    local_cand: &HeadCandidate,
+    winner: &HeadCandidate,
+    remotes: &[HeadCandidate],
+    graph: &LineageGraph,
+) -> SetDecision {
+    let winner_strictly_descends_local =
+        winner.rev_id != local_cand.rev_id && graph.is_superseded_by(local_cand, winner);
+    if winner_strictly_descends_local {
+        if winner.content_digest != local_cand.content_digest
+            && compat_mismatches(local_cand.compat.as_ref(), winner.compat.as_ref())
+        {
             return SetDecision::CompatForkRequired(Box::new(winner.clone()));
         }
         return SetDecision::PullRemote(Box::new(winner.clone()));
     }
-
-    // Case 3: Frontier has >= 2 incomparable distinct-content heads.
-    let local_in_frontier = dedup_frontier.iter().any(|c| c.is_local);
-    let remote_branches: Vec<HeadCandidate> =
-        dedup_frontier.into_iter().filter(|c| !c.is_local).collect();
-    if local_in_frontier && !remote_branches.is_empty() {
-        let common_ancestor = graph.common_ancestor(&local_cand.rev_id, &remote_branches[0].rev_id);
-        SetDecision::LocalVsRemoteConflict {
-            local: Box::new(local_cand.clone()),
-            remotes: remote_branches,
-            common_ancestor,
+    if winner.is_local || winner.content_digest == local_cand.content_digest {
+        let all_remotes_match = !remotes.is_empty()
+            && remotes.iter().all(|r| {
+                r.rev_id == local_cand.rev_id || r.content_digest == local_cand.content_digest
+            });
+        if all_remotes_match {
+            return SetDecision::UpToDate;
         }
-    } else if remote_branches.len() >= 2 {
-        // Local was strictly dominated by remote branches -> RemoteDivergence (NOT LocalVsRemote!).
-        let common_ancestor =
-            graph.common_ancestor(&remote_branches[0].rev_id, &remote_branches[1].rev_id);
-        SetDecision::RemoteDivergenceConflict {
-            remotes: remote_branches,
-            common_ancestor,
-        }
-    } else {
-        SetDecision::PushLocal
+        return SetDecision::PushLocal;
     }
+    if compat_mismatches(local_cand.compat.as_ref(), winner.compat.as_ref()) {
+        return SetDecision::CompatForkRequired(Box::new(winner.clone()));
+    }
+    SetDecision::PullRemote(Box::new(winner.clone()))
 }

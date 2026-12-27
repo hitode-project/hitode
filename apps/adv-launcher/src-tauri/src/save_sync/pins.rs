@@ -173,24 +173,6 @@ impl Incoming {
     }
 }
 
-fn agreed_digest<'a>(
-    local: Option<&'a LocalSetSnapshot>,
-    staged: &'a StagedSetCommit,
-) -> Option<&'a str> {
-    match staged {
-        StagedSetCommit::AdoptEqualDigest { remote_rev, .. }
-        | StagedSetCommit::CreateLocalSet { remote_rev, .. }
-        | StagedSetCommit::ApplyPull { remote_rev, .. } => Some(&remote_rev.content_digest),
-        StagedSetCommit::AlreadyDone(
-            SetSyncOutcome::Pushed { .. } | SetSyncOutcome::UpToDate { .. },
-        )
-        | StagedSetCommit::ApplyRenameOnly { .. } => {
-            Some(&local?.head_rev.as_ref()?.content_digest)
-        }
-        _ => None,
-    }
-}
-
 /// Only receive locks from the agreed progress. Equal heads from independent
 /// devices may advertise different backups and must all be considered.
 pub(super) fn receive(
@@ -201,7 +183,7 @@ pub(super) fn receive(
     staged: &StagedSetCommit,
 ) -> Result<Incoming, String> {
     let mut incoming = Incoming::default();
-    let Some(digest) = agreed_digest(local, staged) else {
+    let Some(digest) = staged.pin_source(local) else {
         return Ok(incoming);
     };
     if remotes.iter().all(|head| head.pinned_revs.is_empty()) {
