@@ -225,6 +225,26 @@ fn as_caller<T>(pipe: &File, inspect: impl FnOnce() -> Option<T>) -> Option<T> {
     }
 }
 
+/// Verify the process instance named by an event while it still exists.
+/// An exited or inaccessible child can only contribute directory hints.
+pub(super) fn child(
+    pipe: Option<&File>,
+    pid: u32,
+    created: i64,
+    owner: &str,
+) -> Option<OwnedHandle> {
+    let inspect = || {
+        let process = process(pid)?;
+        let handle = process.as_raw_handle();
+        (native::creation_time(handle)? == created && native::owner(handle)? == owner)
+            .then_some(process)
+    };
+    match pipe {
+        Some(pipe) => as_caller(pipe, inspect),
+        None => inspect(),
+    }
+}
+
 fn serve(mut pipe: &File, expected: Option<u32>) -> Option<()> {
     let mut client = 0;
     if !ready(pipe, 1, Duration::from_secs(2)) {
@@ -267,7 +287,11 @@ fn serve(mut pipe: &File, expected: Option<u32>) -> Option<()> {
         }
         Some((game, session_id))
     })?;
-    trace.attach(pid, target.as_raw_handle(), Some((owner, session_id)))?;
+    trace.attach(
+        pid,
+        target.as_raw_handle(),
+        Some((owner, session_id, pipe.try_clone().ok()?)),
+    )?;
     pipe.write_all(&[1]).ok()?;
     let _retain = (caller, target);
     if !ready(pipe, 1, Duration::from_secs(24 * 3600)) {

@@ -26,6 +26,8 @@ struct Context {
     owner: String,
     created: i64,
     pids: BTreeSet<u32>,
+    caller: Option<fs::File>,
+    children: HashMap<u32, std::os::windows::io::OwnedHandle>,
     folder: String,
     opened: HashMap<(u32, u64), String>,
     changes: Changes,
@@ -44,6 +46,7 @@ impl Context {
             return;
         }
         self.pids.remove(&pid);
+        self.children.remove(&pid);
         self.opened.retain(|(p, _), _| *p != pid);
         if self.pids.contains(&parent)
             && session == self.session
@@ -80,6 +83,7 @@ impl Context {
             };
             if id == 2 {
                 if self.pids.remove(&child) {
+                    self.children.remove(&child);
                     self.opened.retain(|(p, _), _| *p != child);
                 }
             } else if child != self.root {
@@ -93,7 +97,23 @@ impl Context {
                         string(event, w!("ImageName")),
                     ) {
                         (Some(session), Some(image)) if !image.is_empty() => {
-                            self.process(child, parent, session as u32, &image)
+                            self.process(child, parent, session as u32, &image);
+                            if self.pids.contains(&child) {
+                                let verified = number(event, w!("CreateTime")).and_then(|time| {
+                                    service::child(
+                                        self.caller.as_ref(),
+                                        child,
+                                        time as i64,
+                                        &self.owner,
+                                    )
+                                });
+                                if let Some(handle) = verified {
+                                    self.children.insert(child, handle);
+                                } else {
+                                    self.pids.remove(&child);
+                                    self.changes.incomplete = true;
+                                }
+                            }
                         }
                         _ => self.changes.incomplete = true,
                     }
@@ -368,7 +388,7 @@ impl Trace {
         &mut self,
         pid: u32,
         handle: windows_sys::Win32::Foundation::HANDLE,
-        verified: Option<(String, u32)>,
+        verified: Option<(String, u32, fs::File)>,
     ) -> Option<()> {
         let folder = native::folder(handle)?;
         let created = native::creation_time(handle)?;
@@ -376,7 +396,10 @@ impl Trace {
         context.root = pid;
         context.created = created;
         (context.owner, context.session) = match verified {
-            Some(verified) => verified,
+            Some((owner, session, caller)) => {
+                context.caller = Some(caller);
+                (owner, session)
+            }
             None => (native::owner(handle)?, service::session(pid)?),
         };
         context.pids.insert(pid);
@@ -528,8 +551,14 @@ mod tests {
             pids: BTreeSet::from([42]),
             ..Default::default()
         };
+        // SAFETY: the current process is a live synthetic child for this test.
+        let process = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
+        let pid = std::process::id();
+        let time = native::creation_time(process).unwrap();
+        ctx.owner = native::owner(process).unwrap();
         let mut child = vec![0; 20];
-        child[0] = 43;
+        child[..4].copy_from_slice(&pid.to_le_bytes());
+        child[4..12].copy_from_slice(&time.to_le_bytes());
         child[12] = 42;
         child[16] = 3;
         send(
@@ -540,16 +569,19 @@ mod tests {
             1,
             with_name(child, r"Studio\child.exe"),
         );
-        assert!(ctx.pids.contains(&43));
+        assert!(ctx.pids.contains(&pid) && ctx.children.contains_key(&pid));
+        assert!(service::child(None, pid, time, "other").is_none());
+        assert!(service::child(None, pid, time - 1, &ctx.owner).is_none());
+        ctx.owner = "owner".into();
         for (v, create, write) in [(0, 36, 24), (1, 32, 16)] {
             let mut data = vec![0; create];
             data[write - 8] = 7;
             let name = format!("Studio\\slot{v}.sav");
-            send(&mut ctx, FILE, 12, v, 43, with_name(data, &name));
+            send(&mut ctx, FILE, 12, v, pid, with_name(data, &name));
             assert!(!ctx.changes.files.contains(&name));
             let mut data = vec![0; 48];
             data[write] = 7;
-            send(&mut ctx, FILE, 16, v, 43, data);
+            send(&mut ctx, FILE, 16, v, pid, data);
             assert!(ctx.changes.files.contains(&name));
         }
         let moved = with_name(vec![0; 40], r"Studio\日本語.sav");
@@ -604,7 +636,7 @@ mod tests {
             pids: BTreeSet::from([42]),
             folder: "studio\\".into(),
             opened: HashMap::new(),
-            changes: Changes::default(),
+            ..Default::default()
         };
         context.process(43, 42, 1, "Studio\\child.exe");
         context.process(44, 42, 1, "elsewhere\\helper.exe");

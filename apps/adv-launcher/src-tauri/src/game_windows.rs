@@ -9,7 +9,7 @@ pub(crate) use tray::open_window;
 use crate::game_storage::{self, Activity, Lease};
 use crate::library::{self, LastRun, Library};
 use crate::save_sets;
-use crate::saves::windows::journal::{Evidence, WriteJournal};
+use crate::saves::windows::journal::WriteJournal;
 use process::Process;
 pub(crate) use process::{exe_running, game_running};
 use serde::Serialize;
@@ -96,10 +96,12 @@ pub(crate) async fn start_game(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| game_folder.clone());
     let (_, revert) = save_sets::prepare_for_launch(&app, &id, exe.clone()).await?;
-    let journal = WriteJournal::begin(&game_folder);
+    let observed_folder = game_folder.clone();
     let process = game_storage::worker(move || {
+        let journal = WriteJournal::begin(&observed_folder);
+        let since = Instant::now();
         let args = launch_arguments.as_deref().unwrap_or_default();
-        if let Some(le) = locale_emulator {
+        let process = if let Some(le) = locale_emulator {
             if library::machine(&exe) != "x86" {
                 return Err(io::Error::other("Locale Emulator requires a 32-bit game"));
             }
@@ -107,18 +109,20 @@ pub(crate) async fn start_game(
             Process::with_locale(&exe, &le, guid, args)
         } else {
             Process::launch(&exe, &working_directory, args)
-        }
+        }?;
+        let started = process.started_since(since);
+        Ok((process, started, journal))
     })
     .await;
     match process {
-        Ok(process) => watch(
+        Ok((process, started, journal)) => watch(
             app,
             id,
             game_folder,
             process,
             lease,
             revert,
-            (Instant::now(), journal),
+            (started, journal),
         ),
         Err(error) => {
             if let Some(set_id) = revert {
@@ -150,7 +154,7 @@ fn watch(
     tauri::async_runtime::spawn_blocking(move || {
         process.observe(&mut journal);
         let result = process.wait(&folder);
-        finish(&app, &id, started, result, lease, revert, journal.finish());
+        finish(&app, &id, started, result, lease, revert, journal);
     });
 }
 
@@ -161,11 +165,15 @@ fn finish(
     result: io::Result<u32>,
     lease: Lease,
     revert: Option<String>,
-    evidence: Evidence,
+    journal: WriteJournal,
 ) {
-    let seconds = started.elapsed().as_secs().min(u64::from(u32::MAX)) as u32;
+    let elapsed = started.elapsed();
+    let ended = library::now();
+    let began = ended.saturating_sub(elapsed.as_millis() as u64);
+    let seconds = elapsed.as_secs().min(u64::from(u32::MAX)) as u32;
+    let evidence = journal.finish();
     let run = LastRun {
-        ended: library::now(),
+        ended,
         summary: None,
         error: match &result {
             Ok(0) => None,
@@ -181,7 +189,6 @@ fn finish(
     {
         eprintln!("could not save play session: {error}");
     }
-    let began = library::now().saturating_sub(started.elapsed().as_millis() as u64);
     let pending = if let Some(set_id) = revert {
         save_sets::revert_temporary_set_after_run(app, id, &set_id);
         None

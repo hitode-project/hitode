@@ -258,6 +258,11 @@ To check the live Windows event providers, run
 test account allowed to start ETW sessions. This writes a disposable file
 and registry value. Also test a normal launch through the installed observer
 and one without it. Check the coverage shown under tracked locations.
+Run the built-in check as a standard user before and after temporary consent.
+Cancel consent once and confirm the game still launches with directory
+observation. Verify that exiting from the tray ends the temporary helper.
+For a machine install, cancel removal at the running-app prompt and check
+the service registration. Repeat to completion and verify it is removed.
 A late attach or lost events must show incomplete coverage. Known backups
 must remain available even after stopping the service mid-session.
 
