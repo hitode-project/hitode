@@ -3,6 +3,7 @@
 mod external;
 mod process;
 pub(crate) mod shortcut;
+pub(crate) mod tools;
 pub(crate) mod tray;
 pub(crate) use tray::open_window;
 
@@ -135,13 +136,17 @@ pub(crate) async fn start_game(
     .await;
     match process {
         Ok((process, started, journal)) => watch(
-            app,
+            app.clone(),
             id,
             game_folder,
             process,
             lease,
             revert,
-            (started, journal),
+            Session {
+                started,
+                journal,
+                minimized: tray::minimize_for_game(&app),
+            },
         ),
         Err(error) => {
             if let Some(set_id) = revert {
@@ -158,6 +163,12 @@ pub(crate) async fn start_game(
     Ok(())
 }
 
+struct Session {
+    started: Instant,
+    journal: WriteJournal,
+    minimized: Option<isize>,
+}
+
 fn watch(
     app: AppHandle,
     id: String,
@@ -165,15 +176,15 @@ fn watch(
     process: Process,
     lease: Lease,
     revert: Option<String>,
-    (started, mut journal): (Instant, WriteJournal),
+    mut session: Session,
 ) {
     *app.state::<Sessions>().0.lock().unwrap() = Some(id.clone());
     tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
-        process.observe(&mut journal);
+        process.observe(&mut session.journal);
         let result = process.wait(&folder);
-        finish(&app, &id, started, result, lease, revert, journal);
+        finish(&app, &id, session, result, lease, revert);
     });
 }
 
@@ -192,17 +203,16 @@ fn backup_progress(
 fn finish(
     app: &AppHandle,
     id: &str,
-    started: Instant,
+    session: Session,
     result: io::Result<u32>,
     lease: Lease,
     revert: Option<String>,
-    journal: WriteJournal,
 ) {
-    let elapsed = started.elapsed();
+    let elapsed = session.started.elapsed();
     let ended = library::now();
     let began = ended.saturating_sub(elapsed.as_millis() as u64);
     let seconds = elapsed.as_secs().min(u64::from(u32::MAX)) as u32;
-    let evidence = journal.finish();
+    let evidence = session.journal.finish();
     let run = LastRun {
         ended,
         summary: None,
@@ -261,6 +271,9 @@ fn finish(
             summary: (),
         },
     );
+    if let Some(window) = session.minimized {
+        tray::restore_after_game(app, window);
+    }
     drop(lease);
     tray::refresh(app);
     if let Some(batch) = pending {

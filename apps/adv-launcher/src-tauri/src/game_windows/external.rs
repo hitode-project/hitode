@@ -98,7 +98,11 @@ fn observe(app: &AppHandle, since: Instant) {
         process,
         lease,
         revert,
-        (started, super::WriteJournal::external(&program.folder)),
+        super::Session {
+            started,
+            journal: super::WriteJournal::external(&program.folder),
+            minimized: None,
+        },
     );
 }
 

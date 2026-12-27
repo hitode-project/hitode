@@ -474,6 +474,7 @@ pub fn run() {
         game_windows::shortcut::windows_take_launch,
         game_windows::shortcut::windows_launch_command,
         game_windows::tray::windows_companion,
+        game_windows::tools::windows_tools,
         saves::windows::journal::check::windows_check_observer,
         game_windows::tray::windows_take_sync_target,
         saves::game_save_profile,

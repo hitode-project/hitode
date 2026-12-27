@@ -247,6 +247,29 @@ fn show_sync(app: &AppHandle) {
     let _ = app.emit("windows_open_sync", ());
 }
 
+/// Remember only the window identity. Closing to the tray must still release
+/// WebView2, and a replacement window belongs to the player.
+pub(super) fn minimize_for_game(app: &AppHandle) -> Option<isize> {
+    let window = app.get_webview_window("main")?;
+    if !window.is_visible().ok()? || window.is_minimized().ok()? {
+        return None;
+    }
+    let id = window.hwnd().ok()?.0 as isize;
+    window.minimize().ok()?;
+    Some(id)
+}
+
+pub(super) fn restore_after_game(app: &AppHandle, id: isize) {
+    if let Some(window) = app.get_webview_window("main")
+        && window.hwnd().is_ok_and(|hwnd| hwnd.0 as isize == id)
+        && window.is_visible().unwrap_or(false)
+        && window.is_minimized().unwrap_or(false)
+        && window.unminimize().is_ok()
+    {
+        let _ = window.set_focus();
+    }
+}
+
 pub(crate) fn open_window(app: &AppHandle) {
     if app
         .try_state::<Companion>()

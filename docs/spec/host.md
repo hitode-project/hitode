@@ -355,6 +355,10 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 
 An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first.
 
+After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.
+
+External tool paths stay on this PC. A game may use the shared Locale Emulator path or a per-program override. Standalone launches of LunaTranslator and Magpie require an explicit action and use only the registered executable without arguments.
+
 ### HOST-LIB-15 Windows companion
 
 **Rule**: External sessions MUST match a registered executable by canonical path, and exiting Hitode MUST leave native games running. Closing the manager with background service enabled MUST leave tracking and synchronizing available. Tray sync requests received during play MAY be combined and MUST run when the activity lease becomes available.
