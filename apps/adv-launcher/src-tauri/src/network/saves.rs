@@ -1001,6 +1001,7 @@ impl Exchange<'_> {
             self.registry,
             &TxOptions {
                 op: "network",
+                selection: None,
                 backup_kind: RevisionKind::PreSync,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::Keep,

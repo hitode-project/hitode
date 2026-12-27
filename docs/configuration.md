@@ -88,7 +88,10 @@ The launcher checks for an interrupted save transaction before starting a game.
 After play it makes a local backup of changed tracked progress and queues enabled
 transfers. If the program changes, create a separate save set or review the
 version and bind the program on the Saves page. A temporary set returns to the
-previous set and does not publish its progress.
+previous set. Temporary progress stays local even if you confirm the return
+manually or retry it after an interruption. Selecting that set permanently
+allows it to sync again. During recovery, Hitode keeps both required backups
+and their sets until the transaction finishes.
 
 To pair over LAN, display the temporary QR code in Save sync. Scan it on the
 other device and paste the link in Add device, or use the short code. Keep it

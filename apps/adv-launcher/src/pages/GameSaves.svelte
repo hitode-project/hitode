@@ -707,7 +707,7 @@
                         {t("导出 ZIP")}
                       </button>
                       {#if !set.active && setsView.sets.length > 1}
-                        <button class="chip danger" disabled={busy} onclick={() => doDeleteSet(set.setId)}>
+                        <button class="chip danger" disabled={busy || !!setsView.pendingTx || setsView.temporaryRevertTo === set.setId} onclick={() => doDeleteSet(set.setId)}>
                           {t("删除")}
                         </button>
                       {/if}
@@ -768,6 +768,9 @@
             {:else}
               <div class="rows">
                 {#each visibleBackups as rev (rev.revId)}
+                  {@const tx = setsView.pendingTx}
+                  {@const needed = tx && ((tx.rollbackSetId === rev.setId && tx.rollbackRevId === rev.revId)
+                    || (tx.targetSetId === rev.setId && tx.targetRevId === rev.revId))}
                   <div class="row-block" transition:unfold>
                     <div class="row">
                       <div class="row-text">
@@ -799,7 +802,7 @@
                         </button>
                         <button
                           class="chip danger"
-                          disabled={busy || rev.pinned}
+                          disabled={busy || rev.pinned || !!needed}
                           onclick={() => doDeleteBackup(rev)}
                         >
                           {rev.pinned ? t("解锁后可删除") : t("删除")}

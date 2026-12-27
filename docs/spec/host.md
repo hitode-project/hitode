@@ -714,10 +714,14 @@ When a game moves below its drive root, the host MUST update the generated drive
 **Rule**: The launcher MUST store save-set snapshots in a SHA-256 content-addressed store with conditional compression, retention pruning and garbage collection. Switches, imports and restores MUST back up overwritten data and persist a recovery transaction first, and MUST NOT write executables, game assets or system folders. Launches MUST block only on that game's interrupted transaction, and swaps MUST touch only same-game slots keyed by canonical host path.
 **Verification**: Test
 
+Manual deletion and retention MUST preserve both snapshots and their sets while a transaction is pending. An unreadable transaction MUST block launch, replacement and deletion for that game. A temporary selection MUST retain its return set.
+
 ### HOST-SAVE-8 Cross-device save synchronization model
 
 **Rule**: Cross-device save sync MUST exchange immutable SHA-256 blobs, portable revision manifests and per-device head documents, ordering revisions by causal lineage without silent overwrites. Remote blobs and revisions MUST pass digest and path-safety checks and MUST back up overwritten active saves before transactional materialization. Temporary sets MUST NOT push, interrupted transactions MUST block pulls, and incompatible executable fingerprints MUST NOT overwrite active sets.
 **Verification**: Test
+
+Automatic returns, manual returns and transaction recovery MUST exclude temporary progress from device heads and uploads. Permanently selecting or advancing the set ends this exclusion.
 
 Optional subtitle settings travel in protected device heads under the portable work key. Publication and local import require per-game opt-in. Only H-Code, matching hints, cleanup filters and player vocabulary are shared. For a vocabulary entry both devices keep the later edit or removal. A device otherwise fills missing settings without replacing local choices. These settings are independent of save-set revisions and never write guest files.
 

@@ -144,7 +144,7 @@ fn new_set_and_back_preserve_progress_and_block_a_changed_program() {
     assert_eq!(fs::read(f.slot()).unwrap(), b"first");
 }
 
-// spec: HOST-SAVE-14
+// spec: HOST-SAVE-7, HOST-SAVE-8, HOST-SAVE-14
 #[test]
 fn one_shot_return_to_an_empty_set_requires_confirmation_and_keeps_progress() {
     let f = Fixture::new();
@@ -172,6 +172,7 @@ fn one_shot_return_to_an_empty_set_requires_confirmation_and_keeps_progress() {
     switch(&next.set_id, false, true).unwrap();
     assert!(!f.slot().exists());
     switch(&original, true, false).unwrap();
+    assert!(delete_save_set_core(&f.dir, &f.game.id, &next.set_id).is_err());
     assert_eq!(fs::read(f.slot()).unwrap(), b"first");
     fs::write(f.slot(), b"one shot").unwrap();
     let empty = load_set_meta(&f.dir, &next.set_id).unwrap();
@@ -195,12 +196,132 @@ fn one_shot_return_to_an_empty_set_requires_confirmation_and_keeps_progress() {
 
     switch(&next.set_id, false, true).unwrap();
     assert!(!has_temporary_revert(&f.dir, &f.game.id));
+    let outgoing = load_set_meta(&f.dir, &original).unwrap();
+    assert!(outgoing.head_rev.is_some());
+    assert_eq!(outgoing.suppressed_push_rev, outgoing.head_rev);
     assert!(!f.slot().exists());
     switch(&original, false, false).unwrap();
+    assert!(f.active().suppressed_push_rev.is_none());
     assert_eq!(fs::read(f.slot()).unwrap(), b"one shot");
 }
 
-// spec: HOST-SAVE-14
+// spec: HOST-SAVE-7, HOST-SAVE-14
+#[test]
+fn an_unreadable_or_damaged_journal_cannot_look_idle() {
+    let f = Fixture::new();
+    let id = &f.game.id;
+    f.backup().unwrap();
+    let backup = f.backups().remove(0);
+    let path = pending_tx_path(&f.dir, id).unwrap();
+    for unreadable in [false, true] {
+        if unreadable {
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, b"{").unwrap();
+        }
+        assert!(matches!(load_pending_tx(&f.dir, id), Some(Err(_))));
+        assert!(
+            inspect_launch_save_set(
+                &f.dir,
+                &f.game,
+                &f.game.folder.join(&f.game.exe),
+                &f.roots()
+            )
+            .is_err()
+        );
+        assert!(f.backup().is_err());
+        assert!(delete_backup_core(&f.dir, id, &backup.set_id, &backup.rev_id).is_err());
+        assert!(
+            recover_pending_tx_core(id, RecoveryAction::Retry, &f.roots(), &NoopRegistryIo)
+                .is_err()
+        );
+        assert_eq!(prune_game_revisions(&f.dir, id), 0);
+        delete_orphans_core(&f.dir, &[], Some(id)).unwrap();
+        assert!(load_revision(&f.dir, &backup.set_id, &backup.rev_id).is_some());
+        assert!(path.exists());
+    }
+}
+
+// spec: HOST-SAVE-7, HOST-SAVE-8, HOST-SAVE-14
+#[test]
+fn interrupted_one_shot_return_keeps_both_recovery_options() {
+    for action in [RecoveryAction::Retry, RecoveryAction::Rollback] {
+        let f = Fixture::new();
+        let roots = f.roots();
+        let id = &f.game.id;
+        f.backup().unwrap();
+        let original = f.active();
+        let target = f.backups().remove(0);
+        let mut trial = create_save_set_core(
+            &f.dir,
+            id,
+            None,
+            "Trial".into(),
+            Some(&original.set_id),
+            None,
+        )
+        .unwrap();
+        switch_active_set_core(id, &trial.set_id, true, true, &roots, &NoopRegistryIo).unwrap();
+        fs::write(f.slot(), b"private").unwrap();
+        let index = ensure_game_sets(&f.dir, id, None).unwrap();
+        let change = SelectionChange::new(&index, &original.set_id, false);
+        trial = f.active();
+        let result = apply_revision_transactional(
+            id,
+            &mut trial,
+            &original,
+            &target,
+            &roots,
+            &NoopRegistryIo,
+            &TxOptions {
+                op: "switch",
+                selection: Some(&change),
+                backup_kind: RevisionKind::PreSwitch,
+                allow_empty_overwrite: false,
+                remove_scope: RemoveScope::All,
+                removed: &[],
+                extra_reg_imports: &[],
+            },
+            || Err("interrupted".into()),
+        );
+        assert_eq!(result.unwrap_err(), "interrupted");
+        let tx = load_pending_tx(&f.dir, id).unwrap().unwrap();
+        for (set, rev) in tx.dependencies() {
+            assert!(delete_backup_core(&f.dir, id, set, rev).is_err());
+            assert!(delete_save_set_core(&f.dir, id, set).is_err());
+        }
+        prune_and_gc(&f.dir, Some(id), Duration::ZERO).unwrap();
+        if action == RecoveryAction::Retry {
+            // Keep the outgoing metadata readable, but deny replacement.
+            let lock = File::options()
+                .read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+                .open(set_meta_path(&f.dir, &trial.set_id).unwrap())
+                .unwrap();
+            assert!(recover_pending_tx_core(id, action, &roots, &NoopRegistryIo).is_err());
+            assert!(has_temporary_revert(&f.dir, id));
+            assert!(load_pending_tx(&f.dir, id).is_some());
+            drop(lock);
+        }
+        recover_pending_tx_core(id, action, &roots, &NoopRegistryIo).unwrap();
+        assert!(load_pending_tx(&f.dir, id).is_none());
+        if action == RecoveryAction::Rollback {
+            assert_eq!(fs::read(f.slot()).unwrap(), b"private");
+            assert!(has_temporary_revert(&f.dir, id));
+            switch_active_set_core(id, &original.set_id, false, false, &roots, &NoopRegistryIo)
+                .unwrap();
+        }
+        assert_eq!(fs::read(f.slot()).unwrap(), b"first");
+        assert_eq!(f.active().set_id, original.set_id);
+        assert!(!has_temporary_revert(&f.dir, id));
+        let temp = load_set_meta(&f.dir, &trial.set_id).unwrap();
+        assert!(temp.head_rev.is_some());
+        assert_eq!(temp.head_rev, temp.suppressed_push_rev);
+    }
+}
+
+// spec: HOST-SAVE-7, HOST-SAVE-14
 #[test]
 fn recovery_rechecks_external_process_and_rollback_preserves_original() {
     use std::os::windows::process::CommandExt;
@@ -236,6 +357,7 @@ fn recovery_rechecks_external_process_and_rollback_preserves_original() {
         &NoopRegistryIo,
         &TxOptions {
             op: "restore",
+            selection: None,
             backup_kind: RevisionKind::PreRestore,
             allow_empty_overwrite: false,
             remove_scope: RemoveScope::All,
@@ -245,6 +367,11 @@ fn recovery_rechecks_external_process_and_rollback_preserves_original() {
         || Err("interrupted".into()),
     );
     assert_eq!(result.unwrap_err(), "interrupted");
+    let tx = load_pending_tx(&f.dir, &f.game.id).unwrap().unwrap();
+    for (set, rev) in tx.dependencies() {
+        assert!(delete_backup_core(&f.dir, &f.game.id, set, rev).is_err());
+    }
+    prune_and_gc(&f.dir, Some(&f.game.id), Duration::ZERO).unwrap();
     assert_eq!(fs::read(f.slot()).unwrap(), b"first");
     assert_eq!(f.backup().unwrap_err(), "save_tx_pending");
     let helper = f.game.folder.join(HELPER);

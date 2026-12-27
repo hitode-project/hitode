@@ -258,6 +258,77 @@ pub struct PendingTransaction {
     pub created_at: u64,
 }
 
+impl PendingTransaction {
+    fn dependencies(&self) -> [(&str, &str); 2] {
+        [
+            (&self.rollback_set_id, &self.rollback_rev_id),
+            (&self.target_set_id, &self.target_rev_id),
+        ]
+    }
+}
+
+/// The displaced owner of the target files need not be the active set.
+/// Keep the selection intent in the journal, outside the UI status payload.
+#[derive(Serialize, Deserialize)]
+struct Journal {
+    #[serde(flatten)]
+    tx: PendingTransaction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<SelectionChange>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SelectionChange {
+    previous_active: String,
+    previous_return: Option<String>,
+    next_return: Option<String>,
+}
+
+impl SelectionChange {
+    fn new(index: &GameSaveSets, target: &str, temporary: bool) -> Self {
+        let next_return = if !temporary {
+            None
+        } else if target == index.active_set_id {
+            index.temporary_revert_to.clone()
+        } else {
+            Some(index.active_set_id.clone())
+        };
+        Self {
+            previous_active: index.active_set_id.clone(),
+            previous_return: index.temporary_revert_to.clone(),
+            next_return,
+        }
+    }
+
+    /// The outgoing head may have been created by the transaction's backup.
+    /// Persist its exclusion while the old index still marks it temporary.
+    /// A failed write leaves the old guard (and any recovery journal) intact.
+    fn commit(&self, roots: &HostRoots<'_>, game: &str, index: &mut GameSaveSets) -> Reply<()> {
+        let data = roots.data_dir;
+        if self.previous_return.is_some() && self.previous_active != index.active_set_id {
+            let mut outgoing = load_set_meta(data, &self.previous_active)
+                .filter(|m| m.game_id == game)
+                .ok_or("Temporary save set missing")?;
+            if outgoing.head_rev != outgoing.suppressed_push_rev {
+                outgoing.suppressed_push_rev = outgoing.head_rev.clone();
+                save_set_meta(data, &outgoing).map_err(|e| e.to_string())?;
+            }
+        }
+        // An explicit permanent selection must survive the next launch,
+        // including when recovery completed the switch.
+        if index.temporary_revert_to.is_none()
+            && let Ok(fp) =
+                compute_launch_fingerprint(&roots.game_folder.join(roots.exe), roots.codepage)
+        {
+            index
+                .by_launch_key
+                .insert(fp.key(), index.active_set_id.clone());
+        }
+        save_game_sets(data, game, index).map_err(|e| e.to_string())
+    }
+}
+
 /// Which files of the pre-operation snapshot a transaction removes before it
 /// installs the target revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -992,43 +1063,73 @@ fn save_physical_slots(data_dir: &Path, ledger: &PhysicalSlotLedger) -> io::Resu
     write_json_atomic(&physical_slots_path(data_dir), ledger)
 }
 
-pub fn load_pending_tx(data_dir: &Path, game_id: &str) -> Option<PendingTransaction> {
-    let path = pending_tx_path(data_dir, game_id).ok()?;
-    let bytes = fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// Only a missing file means the game is idle. A failed read or decode
+/// still blocks launch, synchronization and destructive operations.
+fn load_journal(data_dir: &Path, game_id: &str) -> Option<Reply<Journal>> {
+    let bytes = match pending_tx_path(data_dir, game_id).and_then(fs::read) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+        Err(e) => return Some(Err(format!("Cannot read the save transaction: {e}"))),
+    };
+    Some(
+        serde_json::from_slice::<Journal>(&bytes)
+            .map_err(|e| format!("Cannot read the save transaction: {e}"))
+            .and_then(|journal| {
+                let tx = &journal.tx;
+                if tx.game_id == game_id
+                    && valid_id(&tx.tx_id)
+                    && tx
+                        .dependencies()
+                        .iter()
+                        .all(|(set, rev)| valid_id(set) && valid_id(rev))
+                {
+                    Ok(journal)
+                } else {
+                    Err("Invalid save transaction".into())
+                }
+            }),
+    )
 }
 
-pub fn list_all_pending_txs(data_dir: &Path) -> Vec<PendingTransaction> {
+pub fn load_pending_tx(data_dir: &Path, game_id: &str) -> Option<Reply<PendingTransaction>> {
+    load_journal(data_dir, game_id).map(|result| result.map(|journal| journal.tx))
+}
+
+pub fn list_all_pending_txs(data_dir: &Path) -> Reply<Vec<PendingTransaction>> {
     let mut out = Vec::new();
     let games_dir = data_dir.join("games");
     let Ok(entries) = fs::read_dir(games_dir) else {
-        return out;
+        return Ok(out);
     };
     for entry in entries.flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let path = entry.path().join(PENDING_TX_FILE);
-        if let Ok(bytes) = fs::read(path)
-            && let Ok(tx) = serde_json::from_slice::<PendingTransaction>(&bytes)
+        if let Some(game_id) = entry.file_name().to_str()
+            && valid_id(game_id)
+            && let Some(tx) = load_pending_tx(data_dir, game_id).transpose()?
         {
             out.push(tx);
         }
     }
     out.sort_by_key(|tx| tx.created_at);
-    out
+    Ok(out)
 }
 
-fn save_pending_tx(data_dir: &Path, tx: &PendingTransaction) -> io::Result<()> {
+fn save_pending_tx(
+    data_dir: &Path,
+    tx: PendingTransaction,
+    selection: Option<SelectionChange>,
+) -> io::Result<()> {
     let path = pending_tx_path(data_dir, &tx.game_id)?;
-    write_json_atomic(&path, tx)
+    write_json_atomic(&path, &Journal { tx, selection })
 }
 
-fn clear_pending_tx(data_dir: &Path, game_id: &str) {
-    if let Ok(path) = pending_tx_path(data_dir, game_id) {
-        let _ = fs::remove_file(&path);
-        sync_parent_dir(&path);
-    }
+fn clear_pending_tx(data_dir: &Path, game_id: &str) -> Reply<()> {
+    let path = pending_tx_path(data_dir, game_id).map_err(|e| e.to_string())?;
+    fs::remove_file(&path).map_err(|e| format!("Cannot finish the save transaction: {e}"))?;
+    sync_parent_dir(&path);
+    Ok(())
 }
 
 /// Ensures `game_id` has a valid `GameSaveSets` index.
@@ -2075,6 +2176,7 @@ fn import_staged_regs(stage_dir: &Path, reg_io: &dyn RegistryIo) -> Result<usize
 /// How one transaction treats the save set currently on disk.
 pub struct TxOptions<'a> {
     pub op: &'a str,
+    pub selection: Option<&'a SelectionChange>,
     pub backup_kind: RevisionKind,
     pub allow_empty_overwrite: bool,
     pub remove_scope: RemoveScope,
@@ -2367,7 +2469,7 @@ where
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(error);
     }
-    if let Err(e) = save_pending_tx(roots.data_dir, &tx) {
+    if let Err(e) = save_pending_tx(roots.data_dir, tx, opts.selection.cloned()) {
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(format!("persist save transaction journal: {e}"));
     }
@@ -2396,7 +2498,7 @@ where
         record_set_slots_in_ledger(roots.data_dir, target_meta, roots);
     }
     commit_meta()?;
-    clear_pending_tx(roots.data_dir, game_id);
+    clear_pending_tx(roots.data_dir, game_id)?;
     let _ = fs::remove_dir_all(&stage_dir);
     prune_game_revisions_keeping(
         roots.data_dir,
@@ -2697,21 +2799,9 @@ pub fn switch_active_set_core(
         )?;
     }
 
-    let previous_active = index.active_set_id.clone();
+    let selection = SelectionChange::new(&index, target_set_id, revert_after_run);
     index.active_set_id = target_set_id.to_owned();
-    if revert_after_run && previous_active != target_set_id {
-        index.temporary_revert_to = Some(previous_active);
-    } else if !revert_after_run {
-        index.temporary_revert_to = None;
-        // Persist the user's explicit permanent switch in `by_launch_key` so
-        // the next launch keeps the chosen save set instead of flipping back!
-        let exe_path = roots.game_folder.join(roots.exe);
-        if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-            index
-                .by_launch_key
-                .insert(fp.key(), target_set_id.to_owned());
-        }
-    }
+    index.temporary_revert_to = selection.next_return.clone();
     let mut committed_target = target_meta.clone();
     let cleared_suppressed = !revert_after_run && committed_target.suppressed_push_rev.is_some();
     if cleared_suppressed {
@@ -2721,11 +2811,11 @@ pub fn switch_active_set_core(
         committed_target.profile = occ.profile.clone();
         committed_target.updated_at = library::now();
     }
-    let commit_index = || -> Result<(), String> {
+    let mut commit_index = || -> Result<(), String> {
         if inherit_profile_from_occupant || cleared_suppressed {
             save_set_meta(roots.data_dir, &committed_target).map_err(|e| e.to_string())?;
         }
-        save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+        selection.commit(roots, game_id, &mut index)?;
         sync_legacy_profile_mirror(roots.data_dir, game_id, &committed_target.profile);
         Ok(())
     };
@@ -2759,6 +2849,7 @@ pub fn switch_active_set_core(
             reg_io,
             &TxOptions {
                 op: "switch",
+                selection: Some(&selection),
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: allow_empty_target && empty_target,
                 remove_scope: RemoveScope::All,
@@ -2784,6 +2875,7 @@ pub fn switch_active_set_core(
             reg_io,
             &TxOptions {
                 op: "switch",
+                selection: Some(&selection),
                 backup_kind: RevisionKind::PreSwitch,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
@@ -2831,7 +2923,8 @@ pub fn recover_pending_tx_core(
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
 ) -> Result<(), String> {
-    let tx = load_pending_tx(roots.data_dir, game_id)
+    let Journal { tx, selection } = load_journal(roots.data_dir, game_id)
+        .transpose()?
         .ok_or_else(|| format!("no interrupted save transaction for {game_id}"))?;
     let rollback_rev = load_revision(roots.data_dir, &tx.rollback_set_id, &tx.rollback_rev_id)
         .ok_or_else(|| format!("recovery snapshot missing: {}", tx.rollback_rev_id))?;
@@ -2846,7 +2939,35 @@ pub fn recover_pending_tx_core(
         ),
     };
     let mut apply_meta = load_set_meta(roots.data_dir, apply_set_id)
+        .filter(|m| m.game_id == game_id)
         .ok_or_else(|| format!("recovery save set missing: {apply_set_id}"))?;
+    let mut idx = ensure_game_sets(roots.data_dir, game_id, None).map_err(|e| e.to_string())?;
+    let whole_set = action == RecoveryAction::Rollback || tx.remove_scope == RemoveScope::All;
+    // Legacy journals did not distinguish the active set from the owner
+    // of the displaced files. Preserve their original recovery choice.
+    let change = if whole_set && (selection.is_some() || idx.active_set_id != *apply_set_id) {
+        let (active, return_to) = match (&selection, action) {
+            (Some(change), RecoveryAction::Rollback) => {
+                (&change.previous_active, change.previous_return.clone())
+            }
+            (Some(change), RecoveryAction::Retry) => (apply_set_id, change.next_return.clone()),
+            (None, _) => (apply_set_id, None),
+        };
+        if !idx.set_ids.contains(active)
+            || return_to
+                .as_ref()
+                .is_some_and(|id| id == active || !idx.set_ids.contains(id))
+        {
+            return Err("Recovery save set missing".into());
+        }
+        let active = active.clone();
+        let change = selection.unwrap_or_else(|| SelectionChange::new(&idx, &active, false));
+        idx.active_set_id = active;
+        idx.temporary_revert_to = return_to;
+        Some(change)
+    } else {
+        None
+    };
 
     #[cfg(windows)]
     if windows::native(roots.drive_c) {
@@ -2897,9 +3018,10 @@ pub fn recover_pending_tx_core(
     };
 
     // Staged `.reg` files of the interrupted transaction stay for a retry.
-    fs::create_dir_all(&tx.staging_dir).map_err(|e| format!("recreate staging dir: {e}"))?;
+    let staging = staging_root(roots.data_dir).join(&tx.tx_id);
+    fs::create_dir_all(&staging).map_err(|e| format!("recreate staging dir: {e}"))?;
     let cas = CasStore::new(roots.data_dir);
-    let staged_ops = stage_target(&cas, &apply_rev, &destinations, &tx.staging_dir, &[])?;
+    let staged_ops = stage_target(&cas, &apply_rev, &destinations, &staging, &[])?;
 
     #[cfg(windows)]
     native::require_idle(roots)?;
@@ -2932,11 +3054,10 @@ pub fn recover_pending_tx_core(
             if !tx.managed_reg_roots.is_empty() {
                 reg_io.restore_trees(&tx.managed_reg_roots, &apply_trees)?;
             }
-            import_staged_regs(&tx.staging_dir, reg_io)?;
+            import_staged_regs(&staging, reg_io)?;
         }
     }
 
-    let whole_set = action == RecoveryAction::Rollback || tx.remove_scope == RemoveScope::All;
     if action == RecoveryAction::Retry {
         let now = library::now();
         let mut meta_dirty = false;
@@ -2974,19 +3095,14 @@ pub fn recover_pending_tx_core(
         }
         record_set_slots_in_ledger(roots.data_dir, &apply_meta, roots);
     }
-    if let Ok(mut idx) = ensure_game_sets(roots.data_dir, &tx.game_id, None)
-        && idx.set_ids.iter().any(|id| id == apply_set_id)
-    {
-        if idx.active_set_id != *apply_set_id && whole_set {
-            idx.active_set_id = apply_set_id.clone();
-            save_game_sets(roots.data_dir, &tx.game_id, &idx).map_err(|e| e.to_string())?;
-        }
-        if idx.active_set_id == *apply_set_id {
-            sync_legacy_profile_mirror(roots.data_dir, &tx.game_id, &apply_meta.profile);
-        }
+    if let Some(change) = change {
+        change.commit(roots, game_id, &mut idx)?;
     }
-    clear_pending_tx(roots.data_dir, game_id);
-    let _ = fs::remove_dir_all(&tx.staging_dir);
+    if idx.active_set_id == *apply_set_id {
+        sync_legacy_profile_mirror(roots.data_dir, game_id, &apply_meta.profile);
+    }
+    clear_pending_tx(roots.data_dir, game_id)?;
+    let _ = fs::remove_dir_all(staging);
     Ok(())
 }
 
@@ -3015,7 +3131,7 @@ pub fn inspect_launch_save_set(
     exe_path: &Path,
     roots: &HostRoots<'_>,
 ) -> Result<(LaunchSaveCheck, Option<LaunchFingerprint>), String> {
-    if let Some(tx) = load_pending_tx(data_dir, &game.id) {
+    if let Some(tx) = load_pending_tx(data_dir, &game.id).transpose()? {
         return Ok((LaunchSaveCheck::PendingTxBlocked { tx }, None));
     }
     let work_key = crate::metadata::Key::of(game).map(crate::metadata::Key::into_string);
@@ -3200,6 +3316,7 @@ pub fn restore_backup_core(
         .ok_or_else(|| "backup snapshot not found".to_owned())?;
 
     let switching_set = set_id != index.active_set_id;
+    let selection = switching_set.then(|| SelectionChange::new(&index, set_id, false));
     let backup_kind = if switching_set {
         RevisionKind::PreSwitch
     } else {
@@ -3249,6 +3366,7 @@ pub fn restore_backup_core(
         reg_io,
         &TxOptions {
             op: "restore",
+            selection: selection.as_ref(),
             backup_kind,
             allow_empty_overwrite,
             remove_scope: RemoveScope::All,
@@ -3259,14 +3377,10 @@ pub fn restore_backup_core(
             save_set_meta(roots.data_dir, &next_target_meta).map_err(|e| e.to_string())?;
             crate::save_sync::bump_local_head_seq(roots.data_dir);
             // Keep active_set_id and launch binding synchronized with what is now on disk!
-            if switching_set {
+            if let Some(change) = &selection {
                 index.active_set_id = set_id.to_owned();
                 index.temporary_revert_to = None;
-                let exe_path = roots.game_folder.join(roots.exe);
-                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-                    index.by_launch_key.insert(fp.key(), set_id.to_owned());
-                }
-                save_game_sets(roots.data_dir, game_id, &index).map_err(|e| e.to_string())?;
+                change.commit(roots, game_id, &mut index)?;
                 sync_legacy_profile_mirror(roots.data_dir, game_id, &next_target_meta.profile);
             }
             Ok(())
@@ -3580,6 +3694,7 @@ pub fn execute_import_core(
             reg_io,
             &TxOptions {
                 op: "import",
+                selection: None,
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: req.allow_empty_overwrite,
                 remove_scope: match req.mode {
@@ -3669,6 +3784,7 @@ pub fn execute_import_core(
 
     let mut occupant = load_set_meta(roots.data_dir, &index.active_set_id)
         .ok_or_else(|| "active save set missing".to_owned())?;
+    let selection = SelectionChange::new(&index, &target_meta.set_id, req.revert_after_run);
     let applied = apply_revision_transactional(
         &game.id,
         &mut occupant,
@@ -3678,6 +3794,7 @@ pub fn execute_import_core(
         reg_io,
         &TxOptions {
             op: "import",
+            selection: Some(&selection),
             backup_kind: RevisionKind::PreSwitch,
             allow_empty_overwrite: req.allow_empty_overwrite,
             remove_scope: RemoveScope::All,
@@ -3687,20 +3804,9 @@ pub fn execute_import_core(
         || {
             let mut next_index =
                 ensure_game_sets(roots.data_dir, &game.id, None).map_err(|e| e.to_string())?;
-            let prev = next_index.active_set_id.clone();
             next_index.active_set_id = target_meta.set_id.clone();
-            if req.revert_after_run && prev != target_meta.set_id {
-                next_index.temporary_revert_to = Some(prev);
-            } else {
-                next_index.temporary_revert_to = None;
-                let exe_path = roots.game_folder.join(roots.exe);
-                if let Ok(fp) = compute_launch_fingerprint(&exe_path, roots.codepage) {
-                    next_index
-                        .by_launch_key
-                        .insert(fp.key(), target_meta.set_id.clone());
-                }
-            }
-            save_game_sets(roots.data_dir, &game.id, &next_index).map_err(|e| e.to_string())?;
+            next_index.temporary_revert_to = selection.next_return.clone();
+            selection.commit(roots, &game.id, &mut next_index)?;
             sync_legacy_profile_mirror(roots.data_dir, &game.id, &target_meta.profile);
             Ok(())
         },
@@ -4049,8 +4155,14 @@ fn prune_game_revisions_keeping(
         protected.insert((set_id.to_owned(), rev_id.to_owned()));
     }
     if let Some(tx) = load_pending_tx(data_dir, game_id) {
-        protected.insert((tx.rollback_set_id, tx.rollback_rev_id));
-        protected.insert((tx.target_set_id, tx.target_rev_id));
+        let Ok(tx) = tx else {
+            // We cannot identify this game's recovery snapshots.
+            return 0;
+        };
+        protected.extend(
+            tx.dependencies()
+                .map(|(set, rev)| (set.to_owned(), rev.to_owned())),
+        );
     }
     for set_id in &set_ids {
         if let Some(head) = load_set_meta(data_dir, set_id).and_then(|m| m.head_rev) {
@@ -4416,7 +4528,7 @@ pub async fn save_sets_list(app: AppHandle, game_id: String) -> Reply<GameSaveSe
                 });
             }
         }
-        let pending_tx = load_pending_tx(&data_dir, &game_id);
+        let pending_tx = load_pending_tx(&data_dir, &game_id).transpose()?;
         let backup_bytes = game_backup_bytes(&data_dir, &game_id);
         Ok(GameSaveSetsView {
             game_id,
@@ -4561,7 +4673,13 @@ pub(crate) fn delete_save_set_core(
     game_id: &str,
     set_id: &str,
 ) -> Result<(), String> {
+    if load_pending_tx(data_dir, game_id).is_some() {
+        return Err("Recover the interrupted save operation before deleting a save set".into());
+    }
     let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if index.temporary_revert_to.as_deref() == Some(set_id) {
+        return Err("Cannot delete the return target of a temporary save set".into());
+    }
     if index.active_set_id == set_id {
         return Err("cannot delete the active save set; switch to another set first".into());
     }
@@ -4838,31 +4956,35 @@ pub async fn save_backup_delete(
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
-        let index = ensure_game_sets(&data_dir, &game_id, None).map_err(|e| e.to_string())?;
-        if !index.set_ids.iter().any(|id| id == &set_id) {
-            return Err("save set does not belong to this game".into());
-        }
-        let meta =
-            load_set_meta(&data_dir, &set_id).ok_or_else(|| "save set not found".to_owned())?;
-        if meta.head_rev.as_deref() == Some(&rev_id) {
-            return Err("cannot delete the latest head snapshot of a save set".into());
-        }
-        let rev = load_revision(&data_dir, &set_id, &rev_id)
-            .ok_or_else(|| "backup snapshot not found".to_owned())?;
-        if rev.pinned {
-            return Err("unpin this backup before deleting it".into());
-        }
-        let path = rev_path(&data_dir, &set_id, &rev_id).map_err(|e| e.to_string())?;
-        fs::remove_file(path).map_err(|e| e.to_string())?;
-        let _ = prune_and_gc(
-            &data_dir,
-            Some(&game_id),
-            Duration::from_secs(GC_GRACE_SECS),
-        );
-        Ok(())
+        delete_backup_core(&data_dir, &game_id, &set_id, &rev_id)
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// The profile lock covers both dependency checks and removal.
+fn delete_backup_core(data_dir: &Path, game_id: &str, set_id: &str, rev_id: &str) -> Reply<()> {
+    if let Some(tx) = load_pending_tx(data_dir, game_id).transpose()?
+        && tx.dependencies().contains(&(set_id, rev_id))
+    {
+        return Err("Cannot delete a backup needed for recovery".into());
+    }
+    let index = ensure_game_sets(data_dir, game_id, None).map_err(|e| e.to_string())?;
+    if !index.set_ids.iter().any(|id| id == set_id) {
+        return Err("save set does not belong to this game".into());
+    }
+    let meta = load_set_meta(data_dir, set_id).ok_or("save set not found")?;
+    if meta.head_rev.as_deref() == Some(rev_id) {
+        return Err("cannot delete the latest head snapshot of a save set".into());
+    }
+    let rev = load_revision(data_dir, set_id, rev_id).ok_or("backup snapshot not found")?;
+    if rev.pinned {
+        return Err("unpin this backup before deleting it".into());
+    }
+    let path = rev_path(data_dir, set_id, rev_id).map_err(|e| e.to_string())?;
+    fs::remove_file(path).map_err(|e| e.to_string())?;
+    let _ = prune_and_gc(data_dir, Some(game_id), Duration::from_secs(GC_GRACE_SECS));
+    Ok(())
 }
 
 #[tauri::command]
@@ -5113,6 +5235,8 @@ pub fn delete_orphans_core(
                 && let Some(meta) = load_set_meta(data_dir, set_id)
                 && !known.contains(meta.game_id.as_str())
                 && only_game_id.is_none_or(|target| target == meta.game_id)
+                && load_pending_tx(data_dir, &meta.game_id).is_none()
+                && !has_temporary_revert(data_dir, &meta.game_id)
             {
                 let _ = fs::remove_dir_all(entry.path());
                 removed_ids.insert(meta.game_id);
@@ -5124,7 +5248,6 @@ pub fn delete_orphans_core(
         if let Ok(idx_path) = game_sets_path(data_dir, &gid) {
             let _ = fs::remove_file(idx_path);
         }
-        clear_pending_tx(data_dir, &gid);
     }
     prune_and_gc(data_dir, None, Duration::from_secs(0))
 }
@@ -5747,8 +5870,11 @@ pub async fn save_tx_status(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = saves::lock_profiles();
         match game_id {
-            Some(id) => Ok(load_pending_tx(&data_dir, &id).into_iter().collect()),
-            None => Ok(list_all_pending_txs(&data_dir)),
+            Some(id) => Ok(load_pending_tx(&data_dir, &id)
+                .transpose()?
+                .into_iter()
+                .collect()),
+            None => list_all_pending_txs(&data_dir),
         }
     })
     .await
@@ -5836,7 +5962,6 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
         return;
     };
     let _guard = saves::lock_profiles();
-    let outgoing_set_id = read_existing_game_sets(&data_dir, game_id).map(|i| i.active_set_id);
     let roots = build_roots(&data_dir, &drive_c, &game);
     let result = with_registry_io(app, &data_dir, &game, |reg_io| {
         switch_active_set_core(
@@ -5845,26 +5970,12 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
             &roots, reg_io,
         )
     });
-    match result {
-        Ok(_) => {
-            if let Some(out_id) = outgoing_set_id
-                && out_id != revert_to
-                && let Some(mut out_meta) = load_set_meta(&data_dir, &out_id)
-                && out_meta.head_rev.is_some()
-            {
-                // Mark the revision captured from the temporary session so
-                // automatic cross-device sync does not push temporary progress.
-                out_meta.suppressed_push_rev = out_meta.head_rev.clone();
-                let _ = save_set_meta(&data_dir, &out_meta);
-            }
-        }
-        Err(error) => {
-            eprintln!("could not revert temporary save set for {game_id}: {error}");
-            #[cfg(windows)]
-            {
-                drop(_guard);
-                native::revert_failed(app);
-            }
+    if let Err(error) = result {
+        eprintln!("could not revert temporary save set for {game_id}: {error}");
+        #[cfg(windows)]
+        {
+            drop(_guard);
+            native::revert_failed(app);
         }
     }
 }
@@ -6540,7 +6651,7 @@ mod tests {
             staging_dir: staging_root(&data).join("tx_a"),
             created_at: 1,
         };
-        save_pending_tx(&data, &fake_tx).unwrap();
+        save_pending_tx(&data, fake_tx, None).unwrap();
 
         // game_b MUST NOT be blocked by game_a's interrupted transaction!
         let (check_b, _) =
@@ -6646,6 +6757,7 @@ mod tests {
             &NoopRegistryIo,
             &TxOptions {
                 op: "restore",
+                selection: None,
                 backup_kind: RevisionKind::PreRestore,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::All,
@@ -7867,7 +7979,7 @@ mod tests {
         save_revision(&data, &import_rev).unwrap();
         save_pending_tx(
             &data,
-            &PendingTransaction {
+            PendingTransaction {
                 tx_id: "tx_merge".into(),
                 game_id: "g1".into(),
                 op: "import".into(),
@@ -7882,6 +7994,7 @@ mod tests {
                 staging_dir: staging_root(&data).join("tx_merge"),
                 created_at: 1,
             },
+            None,
         )
         .unwrap();
 
@@ -8464,6 +8577,7 @@ mod tests {
             &NoopRegistryIo,
             &TxOptions {
                 op: "import",
+                selection: None,
                 backup_kind: RevisionKind::PreImport,
                 allow_empty_overwrite: false,
                 remove_scope: RemoveScope::Keep,

@@ -2220,6 +2220,7 @@ fn apply_local_synced_revision(
         }
         let opts = TxOptions {
             op: ctx.op,
+            selection: None,
             backup_kind: RevisionKind::PreSync,
             allow_empty_overwrite: false,
             remove_scope: RemoveScope::All,
@@ -6391,6 +6392,65 @@ mod tests {
         );
         let phone_idx_after = ensure_game_sets(&phone.data_dir, &phone.game.id, None).unwrap();
         assert_eq!(phone_idx_after.set_ids.len(), 1);
+    }
+
+    // spec: HOST-SAVE-7, HOST-SAVE-8
+    #[test]
+    fn manual_return_excludes_the_one_shot_head_from_passive_and_active_sync() {
+        let remote = MemorySyncTransport::new();
+        let device = TestDevice::new("A", "g", Some("v900"), b"EXE", 932);
+        let data = &device.data_dir;
+        device.write_save("slot.sav", b"original");
+        device.sync(&remote).unwrap();
+        let current = ensure_game_sets(data, "g", None).unwrap().active_set_id;
+        let mut trial = device.create_populated_set("vndb:v900", "Trial", "slot.sav", b"trial");
+        trial.profile = load_set_meta(data, &current).unwrap().profile;
+        save_set_meta(data, &trial).unwrap();
+        let switch = |id, temporary| {
+            save_sets::switch_active_set_core(
+                "g",
+                id,
+                temporary,
+                false,
+                &device.roots(),
+                &device.reg,
+            )
+            .unwrap();
+        };
+        switch(&trial.set_id, true);
+        device.write_save("slot.sav", b"private");
+        switch(&current, false);
+        assert_eq!(device.read_save("slot.sav").unwrap(), b"original");
+        let id = trial.sync_set_id.unwrap();
+        let lan = build_local_device_heads_doc(data, std::slice::from_ref(&device.game)).unwrap();
+        assert!(!lan.works["vndb:v900"].contains_key(&id));
+        device.sync(&remote).unwrap();
+        let state = remote.inner.lock().unwrap();
+        assert!(
+            !state
+                .blobs
+                .contains_key(&crate::save_archive::sha256_hex(b"private"))
+        );
+        assert!(
+            state
+                .heads
+                .values()
+                .all(|(_, doc)| !doc.works["vndb:v900"].contains_key(&id))
+        );
+        drop(state);
+        // Choosing the set for normal play makes that head eligible again.
+        switch(&trial.set_id, false);
+        assert_eq!(device.read_save("slot.sav").unwrap(), b"private");
+        device.sync(&remote).unwrap();
+        assert!(
+            remote
+                .inner
+                .lock()
+                .unwrap()
+                .heads
+                .values()
+                .any(|(_, doc)| doc.works["vndb:v900"].contains_key(&id))
+        );
     }
 
     // spec: HOST-SAVE-8
