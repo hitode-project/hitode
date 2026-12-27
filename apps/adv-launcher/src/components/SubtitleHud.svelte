@@ -15,7 +15,7 @@
   import type { Area } from "../lib/screen.svelte";
   import { spatialNav } from "../lib/spatial-nav.svelte";
   import { SubtitleReader } from "../lib/subtitle-reader.svelte";
-  import { compose, endsDialogue, originalLang, remember, surroundings, type Dialogue, type Reading } from "../lib/subtitles";
+  import { endsDialogue, originalLang, remember, surroundings, type Dialogue, type Reading } from "../lib/subtitles";
   import {
     clearTranslationContext, switchTranslationProfile, translationConfig, translationError,
     translationStream, translationTarget, type TranslationConfig, type Usage, type Vocabulary,
@@ -248,9 +248,7 @@
   let stream = $state.raw<ReturnType<typeof translationStream>>();
   const current = $derived.by((): Dialogue | undefined => {
     if (tab !== "streams") return selected ?? live;
-    const preview = needsConfirmation
-      ? compose(reader.lines, previewSources, reader.options.clean ?? [])
-      : reader.reading;
+    const preview = needsConfirmation ? reader.read(previewSources) : reader.reading;
     if (preview?.source === live?.source && preview?.text === live?.text) return live;
     return preview && { text: preview.text, source: preview.source, translation: "" };
   });
