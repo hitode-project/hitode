@@ -261,7 +261,7 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
             HOST.with_borrow_mut(|host| {
                 if let Some(host) = host {
                     host.focus(target);
-                    // Changes from before the latest `pause` are stale.
+                    // Changes from before the latest wake are stale.
                     if change > host.overlay_change {
                         host.overlay_change = change;
                         host.container.set_overlay_visible(visible);
@@ -273,19 +273,22 @@ pub fn setup(app: &tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Emits `pause` after showing the overlay: a hidden WKWebView runs no
-/// animation frames, so it could never publish the menu that shows it.
-pub(crate) fn pause<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+/// Emits a menu command after showing the overlay: a hidden WKWebView runs no
+/// animation frames, so it could never publish what the command shows.
+pub(crate) fn command<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    event: &'static str,
+    payload: impl serde::Serialize + Clone + Send + 'static,
+) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        HOST.with_borrow_mut(|host| {
-            if let Some(host) = host {
-                host.overlay_change = handle.state::<OverlayState>().changes();
-                host.container.set_overlay_visible(true);
-            }
-        });
-        let _ = handle.emit("pause", ());
+        wake_overlay();
+        let _ = handle.emit(event, payload);
     });
+}
+
+pub(crate) fn pause<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    command(app, "pause", ());
 }
 
 #[tauri::command]
@@ -827,7 +830,7 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
     })
 }
 
-pub(crate) fn wake_overlay_for_gamepad() {
+pub(crate) fn wake_overlay() {
     HOST.with_borrow_mut(|host| {
         if let Some(host) = host {
             host.overlay_change = host.app.state::<OverlayState>().changes();

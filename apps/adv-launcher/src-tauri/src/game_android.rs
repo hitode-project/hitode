@@ -765,7 +765,7 @@ pub(crate) fn gamepad_game_state() -> (Option<String>, bool) {
     })
 }
 
-pub(crate) fn wake_overlay_for_gamepad() {}
+pub(crate) fn wake_overlay() {}
 
 /// Runs `f` on the Activity UI thread that owns [`HOST`].
 pub(crate) fn run_on_host_thread(app: &tauri::AppHandle, f: impl FnOnce() + Send + 'static) {

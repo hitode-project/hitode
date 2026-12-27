@@ -54,7 +54,7 @@ The window MUST remain opaque. The title bar's pause button MUST send the same `
 
 ### HOST-OVL-9 Hidden overlay
 
-**Rule**: On macOS the webview MUST be hidden over a running game while `visible` is false, and shown otherwise. The host MUST show it before emitting `pause` and when the game ends. Changes published before that `pause` MUST NOT hide it again.
+**Rule**: On macOS the webview MUST be hidden over a running game while `visible` is false, and shown otherwise. The host MUST show it before emitting `pause` or a subtitle shortcut and when the game ends. Changes published before that event MUST NOT hide it again.
 **Applies to**: Launcher, macOS
 **Verification**: Test
 

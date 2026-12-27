@@ -70,6 +70,9 @@ pub fn on_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
             let _ = tauri::Emitter::emit(app, PAUSE, ());
         }
         action if GAME_ITEMS[1..].iter().any(|item| item.0 == action) => {
+            #[cfg(target_os = "macos")]
+            crate::game::command(app, "subtitle-shortcut", action.to_owned());
+            #[cfg(not(target_os = "macos"))]
             let _ = tauri::Emitter::emit(app, "subtitle-shortcut", action);
         }
         // While a game runs, Quit ends only the game; the next one quits.
