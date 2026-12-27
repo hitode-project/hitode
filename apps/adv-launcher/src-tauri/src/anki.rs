@@ -208,6 +208,7 @@ mod backend {
 
     /// Run an action of AnkiConnect's version 6 interface.
     async fn ask(url: &str, action: &str, params: Value) -> Result<Value, String> {
+        // not-android: only macOS uses AnkiConnect.
         let client = reqwest::Client::builder()
             .no_proxy()
             .timeout(Duration::from_secs(15))

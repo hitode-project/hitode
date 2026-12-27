@@ -128,6 +128,11 @@ jobs:
         run: |
           python3 -m unittest discover -s tools/layering -v
           python3 tools/layering/check_layers.py
+      - name: Check TLS roots on Android
+        if: ${{ !cancelled() }}
+        run: |
+          python3 -m unittest tools/android/test_check_tls.py
+          python3 tools/android/check_tls.py
 
   # macOS runners are scarce (an organization runs at most five macOS jobs
   # at once), so a pull request uses two macOS jobs and nothing reruns after
