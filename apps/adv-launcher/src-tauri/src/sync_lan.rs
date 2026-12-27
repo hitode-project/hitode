@@ -6066,6 +6066,11 @@ mod tests {
             protocol::{Access, Range, Request, Response},
         };
         let host = TestPeerEnv::new("library_host", "desktop", "v123");
+        fs::write(
+            host.game_dir.join("game.exe"),
+            crate::sharing::test_program(),
+        )
+        .unwrap();
         let client = TestPeerEnv::new("library_guest", "tablet", "v123");
         host.write_save("one.sav", b"private");
         let server = LanServerHandle::start(

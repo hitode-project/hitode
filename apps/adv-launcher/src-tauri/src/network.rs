@@ -572,15 +572,6 @@ impl Network {
                 .then_some(listing)
                 .ok_or_else(|| Failure::Missing.into())
         });
-        if origin.paired.is_some()
-            && let Err(error) = &listing
-            && !matches!(
-                error.as_str(),
-                "network_unreachable" | "network_missing" | "network_busy"
-            )
-        {
-            return Err(error.clone());
-        }
         let online = listing.is_ok() && origin.paired.is_none();
         if let Ok(listing) = &listing {
             if origin.paired.is_some() {
@@ -597,8 +588,9 @@ impl Network {
         match listing {
             Ok(_) => {}
             _ if !running() => return Err("cancelled".into()),
-            // What is here is playable until a read misses.
-            Err(_) if !store.is_empty() && store.has(host_reads) => {}
+            // Only SMB and WebDAV allow playing until a read misses. Complete
+            // retained paired copies already returned above.
+            Err(_) if origin.paired.is_none() && !store.is_empty() && store.has(host_reads) => {}
             Err(error) => return Err(error),
         }
         store.complete(host_reads, |_| running()).map_err(code)?;

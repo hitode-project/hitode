@@ -523,11 +523,11 @@ A WebDAV server can redirect a read to a cloud drive's own servers. A request th
 
 ### HOST-NET-6 Adding and starting
 
-**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. A start MUST take the server's current listing, or the last one when the server does not answer and the host-read files are here.
+**Rule**: Adding a server folder MUST create a managed copy (HOST-LIB-7) that holds every name and size, and only the contents that the host reads. A cancelled or failed addition, or one that ends without a library entry, MUST leave no copy. SMB and WebDAV MAY fall back to the last listing when the server does not answer and the host-read files are here.
 **Applies to**: Launcher
 **Verification**: Test
 
-A listing without files or without the started program counts as no answer: the server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
+Starts MUST use a current listing unless the fallback above or HOST-NET-17 permits offline play. A listing without files or without the started program counts as no answer. The server's drive may be missing. A program that was replaced here still has to be on the server. The next launcher start removes an addition that never reached the library. An incomplete copy cannot be exported.
 
 ### HOST-NET-7 Shared limit
 
@@ -583,6 +583,8 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+Play and download grants, including invitations, MUST check for x86 and code page 932, 936 or 950. Other games remain browsable. Static OpenGL, disc and registry hints are advisory.
+
 ### HOST-NET-15 Paired game files
 
 **Rule**: Each request MUST recheck its grant, edition and selected file versions. Servers MUST exclude reparse points, shared links, tracked saves and private application data. Downloads require permission, and changed or missing files MUST fail the read.
@@ -606,6 +608,8 @@ The player can turn this off for each game, when adding it and later. Each uploa
 **Rule**: Receivers MUST bind copies by peer and share, and import only validated artwork and work identifiers. Switching editions MUST be explicit and preserve local identity, save history and settings. An interrupted upgrade MUST block play until repaired.
 **Applies to**: Launcher, macOS / iOS / Android
 **Verification**: Test
+
+Edition identifiers MUST reflect changes to shared resources as well as the program. A receipt for an earlier edition MUST NOT acknowledge an updated invitation.
 
 ## Menus and dialogs
 

@@ -14,6 +14,11 @@ mod publisher;
 #[cfg(windows)]
 mod compatibility;
 
+#[cfg(all(windows, test))]
+pub(crate) fn test_program() -> Vec<u8> {
+    compatibility::tests::image(None)
+}
+
 #[cfg(not(windows))]
 #[tauri::command]
 pub(crate) async fn library_catalog(

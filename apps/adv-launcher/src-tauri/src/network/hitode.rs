@@ -147,7 +147,8 @@ impl Paired {
         if game.access == Access::Browse {
             return Err("network_denied".into());
         }
-        if !matches!(game.codepage, 932 | 936 | 950)
+        if !game.readiness.supported()
+            || game.readiness.codepage != game.codepage
             || !valid_path(&game.exe)
             || !game.exe.to_ascii_lowercase().ends_with(".exe")
             || game.title.trim().is_empty()
@@ -503,9 +504,6 @@ pub async fn network_update_shared(
         let game = saves::games_in(&home, &id, &games)
             .find(|g| g.exe == item.exe)
             .ok_or("network_changed")?;
-        if item.readiness.machine != "x86" {
-            return Err("network_unsupported".into());
-        }
         if crate::save_sets::load_pending_tx(&home.0, &game.id).is_some() {
             return Err("save_tx_pending".into());
         }

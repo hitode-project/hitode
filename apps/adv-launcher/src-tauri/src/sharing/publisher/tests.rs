@@ -14,7 +14,7 @@ impl Fixture {
         let folder = path.join("private-location");
         fs::create_dir_all(&data).unwrap();
         fs::create_dir_all(&folder).unwrap();
-        fs::write(folder.join("game.exe"), b"sample").unwrap();
+        fs::write(folder.join("game.exe"), crate::sharing::test_program()).unwrap();
         let game = LibraryGame {
             id: "local_id".into(),
             folder: folder.canonicalize().unwrap(),
@@ -51,6 +51,53 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+// spec: HOST-NET-13, HOST-NET-14
+#[test]
+fn grants_check_the_program_before_any_offer_without_a_ui_probe() {
+    let mut f = Fixture::new();
+    let server = Publisher::new(&f.data);
+    let path = f.game.folder.join(&f.game.exe);
+    let mut x64 = crate::sharing::test_program();
+    x64[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+    for (image, codepage) in [
+        (x64, 932),
+        (b"unrecognized".to_vec(), 932),
+        (crate::sharing::test_program(), 1252),
+    ] {
+        fs::write(&path, image).unwrap();
+        f.game.codepage = codepage;
+        server
+            .grant("phone", &f.game, Some(Access::Browse), false)
+            .unwrap();
+        for (access, offer) in [
+            (Access::Play, false),
+            (Access::Download, false),
+            (Access::Download, true),
+        ] {
+            assert_eq!(
+                server
+                    .grant("phone", &f.game, Some(access), offer)
+                    .unwrap_err(),
+                "network_program_unsupported",
+            );
+            let rule = server.grants("phone").unwrap().pop().unwrap();
+            assert_eq!(rule.access, Access::Browse);
+            assert!(!rule.offered);
+        }
+    }
+    fs::write(
+        &path,
+        crate::sharing::compatibility::tests::image(Some(true)),
+    )
+    .unwrap();
+    f.game.codepage = 950;
+    server
+        .grant("phone", &f.game, Some(Access::Download), true)
+        .unwrap();
+    let item = f.catalog(&server, "phone").pop().unwrap();
+    assert!(item.offered && item.readiness.opengl && item.readiness.supported());
 }
 
 // spec: HOST-NET-13, HOST-NET-16
@@ -162,7 +209,11 @@ fn detached_and_replaced_folders_do_not_publish_new_files() {
     fs::rename(&f.game.folder, f.path.join("old")).unwrap();
     assert!(!f.catalog(&server, "phone")[0].available);
     fs::create_dir(&f.game.folder).unwrap();
-    fs::write(f.game.folder.join("game.exe"), b"other").unwrap();
+    fs::write(
+        f.game.folder.join("game.exe"),
+        crate::sharing::test_program(),
+    )
+    .unwrap();
     assert!(!f.catalog(&server, "phone")[0].available);
     server
         .grant("phone", &f.game, Some(Access::Play), false)

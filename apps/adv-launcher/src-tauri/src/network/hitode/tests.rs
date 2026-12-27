@@ -135,7 +135,7 @@ fn a_link_added_since_import_does_not_redirect_the_next_listing() {
     fs::remove_dir_all(root).unwrap();
 }
 
-// spec: HOST-NET-1, HOST-NET-2, HOST-NET-6, HOST-NET-18
+// spec: HOST-NET-1, HOST-NET-2, HOST-NET-6, HOST-NET-17, HOST-NET-18
 #[test]
 fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
     struct Host;
@@ -175,7 +175,7 @@ fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
     let (id, folder) = stage_copy(
         &home,
         origin.clone(),
-        files,
+        files.clone(),
         Box::new(Host),
         &AtomicBool::new(false),
         |_| {},
@@ -183,8 +183,27 @@ fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
     .unwrap();
     let network = Network::default();
     let store = network.open(&home, &id, &origin, u64::MAX).unwrap();
+    let exe = folder.join("game.exe");
+    let refresh = || network.refresh(&home, &exe, &[], &[], || true);
     assert_eq!(store.status().cached, 6);
+    // Host files alone cannot start a paired game offline, even though they
+    // suffice for an unreachable SMB or WebDAV source (HOST-NET-6).
+    assert!(store.has(store.host_files()));
+    assert!(!store.has(|_| true));
+    assert!(refresh().is_err());
+    // Even a fully cached edition may still be subject to eviction.
+    store.update(&files[..1]).unwrap();
+    assert!(store.has(|_| true) && !store.kept());
+    assert!(refresh().is_err());
+    store.update(&files).unwrap();
+    assert!(
+        store
+            .download_batches(4, |_| unreachable!(), |_| false)
+            .is_err()
+    );
+    assert!(store.kept());
     assert!(!offline(&store));
+    assert!(refresh().is_err());
     store
         .download_batches(
             4,
@@ -198,8 +217,6 @@ fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
         .unwrap();
     drop(store);
 
-    let exe = folder.join("game.exe");
-    let refresh = || network.refresh(&home, &exe, &[], &[], || true);
     let ready = refresh().unwrap().unwrap();
     assert!(offline(&ready.store));
     assert!(!ready.online);

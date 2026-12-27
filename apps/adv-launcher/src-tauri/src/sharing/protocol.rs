@@ -19,6 +19,13 @@ pub(crate) struct Readiness {
     pub registry: bool,
 }
 
+impl Readiness {
+    /// An OpenGL import, a disc or a registry file only warrants a warning.
+    pub(crate) fn supported(&self) -> bool {
+        self.machine == "x86" && matches!(self.codepage, 932 | 936 | 950)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Game {

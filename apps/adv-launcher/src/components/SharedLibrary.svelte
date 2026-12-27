@@ -1,6 +1,7 @@
 <script lang="ts">
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
+  import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { network, networkError } from "../lib/network.svelte";
   import { assessment, sharedActions, type Catalog } from "../lib/sharing";
@@ -80,7 +81,8 @@
       <div class="items">
         {#each entries as item (item.share)}
           {@const copy = copies.find(g => g.share === item.share)}
-          {@const actions = sharedActions(item, copy)}
+          {@const localExe = copy?.gameId ? library.get(copy.gameId)?.exe : undefined}
+          {@const actions = sharedActions(item, copy, localExe)}
           <div class="entry">
             <div class="title">
               <strong>{item.title}</strong>
@@ -94,6 +96,9 @@
               </p>
               {#if copy}
                 <p>{copy.offline ? t("已全部下载，可离线游玩") : t("已下载 {0} / {1}", storageSize(copy.cached), storageSize(copy.total))}</p>
+              {/if}
+              {#if actions.renamed && localExe}
+                <p>{t("主程序名称不同。请在电脑上重新选择「{0}」作为主程序后刷新，再更新副本。", localExe)}</p>
               {/if}
             </div>
             <div class="actions">

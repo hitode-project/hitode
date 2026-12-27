@@ -13,7 +13,7 @@ use std::sync::Mutex;
 const MAX_IMAGE: u64 = 32 * 1024 * 1024;
 const HEADER_BYTES: u64 = 64 * 1024;
 
-/// The edition tracks executable identity, times and the selected code page.
+/// The program tag tracks executable identity, times and the selected code page.
 /// Recheck adjacent files independently so installing a disc or a registry
 /// file never needs an executable change.
 #[derive(Default)]
@@ -24,14 +24,14 @@ impl Checks {
         &self,
         path: &Path,
         file: &File,
-        edition: &str,
+        program_tag: &str,
         codepage: u32,
     ) -> Readiness {
         let cached = self
             .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(edition)
+            .get(program_tag)
             .cloned();
         let mut result = cached.unwrap_or_else(|| {
             let result = program(path, file, codepage);
@@ -39,7 +39,7 @@ impl Checks {
             if cache.len() >= 1024 {
                 cache.clear();
             }
-            cache.insert(edition.to_owned(), result.clone());
+            cache.insert(program_tag.to_owned(), result.clone());
             result
         });
         if let Some(folder) = path.parent()
@@ -138,11 +138,11 @@ fn program(path: &Path, mut file: &File, codepage: u32) -> Readiness {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     // Synthetic PE headers with an optional ordinary or delayed OpenGL import.
-    fn image(import: Option<bool>) -> Vec<u8> {
+    pub(in crate::sharing) fn image(import: Option<bool>) -> Vec<u8> {
         let mut bytes = vec![0u8; 0x400];
         bytes[..2].copy_from_slice(b"MZ");
         bytes[0x3c] = 0x80;

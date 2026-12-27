@@ -105,11 +105,18 @@ PC. The receiver must accept the invitation to download it. Only share a
 dedicated game folder. On-demand access permits reading game files. Revoking
 access stops future reads but cannot recall copies already received.
 
+Hitode checks the program before granting play or download access, including
+when sending an invitation. Other devices can browse unsupported programs.
+OpenGL, disc and registry hints indicate possible extra setup.
+
 On the other device, open the PC library under paired devices. Add a title
 for on-demand play or download a retained copy for offline use. A paused
 download resumes from the existing cache. Release a retained copy before
 choosing a new edition. Local edits and saves stay on the receiving device.
-Save sync handles progress separately, including work matching and conflicts.
+Changes to shared assets also count as a new edition. To update a copy after
+renaming the main program, restore its original filename on the PC first.
+Only a complete, retained copy starts offline. Save sync handles progress
+separately, including work matching and conflicts.
 
 Windows can edit shared subtitle settings without running a translation service.
 In the game's subtitle settings choose the language and either the game or

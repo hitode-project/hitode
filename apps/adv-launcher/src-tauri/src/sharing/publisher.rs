@@ -48,7 +48,7 @@ impl Rule {
     }
 }
 
-fn edition(game: &LibraryGame, program: &local::Open) -> String {
+fn program_tag(game: &LibraryGame, program: &local::Open) -> String {
     program
         .stamp
         .tag(&format!("{}#{}", game.exe, game.codepage))
@@ -82,6 +82,7 @@ impl Publisher {
         apply(&mut next)?;
         save_sets::write_json_atomic(&self.data.join("library-shares.json"), &next)
             .map_err(|_| BUSY)?;
+        self.cache.retain_grants(&next);
         *locked = Ok(next);
         Ok(())
     }
@@ -114,9 +115,12 @@ impl Publisher {
         {
             return Err(DENIED.into());
         }
-        let binding = if access.is_some() {
+        let binding = if let Some(mode) = access {
             let root = Root::new(&game.folder, &self.data)?;
-            root.program(&game.exe)?;
+            let program = root.program(&game.exe)?;
+            if mode != Access::Browse && !self.assess(game, &root, &program).supported() {
+                return Err("network_program_unsupported".into());
+            }
             root.binding()
         } else {
             String::new()
@@ -166,20 +170,14 @@ impl Publisher {
     pub(crate) fn readiness(&self, game: &LibraryGame) -> Reply<Readiness> {
         let root = Root::new(&game.folder, &self.data)?;
         let program = root.program(&game.exe)?;
-        Ok(self.assess(game, &root, &program, &edition(game, &program)))
+        Ok(self.assess(game, &root, &program))
     }
 
-    fn assess(
-        &self,
-        game: &LibraryGame,
-        root: &Root,
-        program: &local::Open,
-        edition: &str,
-    ) -> Readiness {
+    fn assess(&self, game: &LibraryGame, root: &Root, program: &local::Open) -> Readiness {
         self.checks.assess(
             &root.path.join(&game.exe),
             &program.file,
-            edition,
+            &program_tag(game, program),
             game.codepage,
         )
     }
@@ -197,11 +195,20 @@ impl Publisher {
         let start = cursor as usize;
         let end = entries.len().min(start + PAGE);
         let mut games = Vec::new();
+        // Multiple library entries can use the same executable and list of
+        // exclusions. Inspect that tree once per page.
+        let mut editions = std::collections::HashMap::new();
+        let started = std::time::Instant::now();
         if end > start {
             let sync = save_sync::load_sync_state(&self.data).map_err(|_| BUSY)?;
             let identity =
                 save_sync::load_or_create_device_identity(&self.data).map_err(|_| BUSY)?;
             for &(rule, game) in &entries[start..end] {
+                // A cold resource index for several large games can exceed
+                // the LAN request deadline. Continue on a shorter next page.
+                if !games.is_empty() && started.elapsed() >= std::time::Duration::from_secs(2) {
+                    break;
+                }
                 let opened = rule
                     .root(game, &self.data)
                     .and_then(|root| {
@@ -237,8 +244,15 @@ impl Publisher {
                         .collect(),
                 };
                 if let Some((root, program)) = opened {
-                    entry.edition = edition(game, &program);
-                    entry.readiness = self.assess(game, &root, &program, &entry.edition);
+                    entry.readiness = self.assess(game, &root, &program);
+                    entry.codepage = entry.readiness.codepage;
+                    let edition = editions
+                        .entry((&game.folder, program_tag(game, &program)))
+                        .or_insert_with(|| self.edition(game, library, &root, &program));
+                    match edition {
+                        Ok(version) => entry.edition = version.clone(),
+                        Err(_) => entry.available = false,
+                    }
                     entry.work_key = save_sync::resolve_work_key(
                         game,
                         &sync,
@@ -249,6 +263,7 @@ impl Publisher {
                 games.push(entry);
             }
         }
+        let end = start + games.len();
         Ok(Response::Catalog {
             games,
             next: (end < entries.len()).then_some(end as u32),
@@ -301,8 +316,12 @@ impl Publisher {
                 edition: expected,
             } => {
                 let (_, game, root) = self.lookup(peer, games, &share)?;
-                if edition(game, &root.program(&game.exe)?) != expected {
+                let program = root.program(&game.exe)?;
+                if self.edition(game, games, &root, &program)? != expected {
                     return Err(CHANGED.into());
+                }
+                if !self.assess(game, &root, &program).supported() {
+                    return Err("network_program_unsupported".into());
                 }
                 self.edit(|rules| {
                     let rule = rules

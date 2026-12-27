@@ -21,7 +21,8 @@ class Transfer {
 
   async run(peer: string, item: SharedGame, action: Action) {
     const copy = network.games.find(g => g.peer === peer && g.share === item.share && g.gameId);
-    if (this.current || !sharedActions(item, copy)[action]) return;
+    const localExe = copy?.gameId ? library.get(copy.gameId)?.exe : undefined;
+    if (this.current || !sharedActions(item, copy, localExe)[action]) return;
     this.current = { peer, share: item.share, title: item.title, action };
     this.problem = null;
     this.stopping = false;

@@ -5,15 +5,53 @@
 use super::{BUSY, DENIED, MISSING, Reply};
 use crate::save_archive::sha256_hex;
 use std::fs::{self, File};
-use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+    FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileBasicInfo, FindCloseChangeNotification, FindFirstChangeNotificationW,
     GetFileInformationByHandle, GetFileInformationByHandleEx,
 };
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
+
+/// One-shot invalidation for a cached tree. No worker thread and no event
+/// history. A change (including notification overflow) retires the snapshot.
+pub(super) struct Watch(isize);
+
+impl Watch {
+    pub fn start(path: &Path) -> Option<Self> {
+        let path: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+        let changes = FILE_NOTIFY_CHANGE_ATTRIBUTES
+            | FILE_NOTIFY_CHANGE_DIR_NAME
+            | FILE_NOTIFY_CHANGE_FILE_NAME
+            | FILE_NOTIFY_CHANGE_LAST_WRITE
+            | FILE_NOTIFY_CHANGE_SIZE;
+        // SAFETY: path is NUL terminated and valid until the call returns.
+        let handle = unsafe { FindFirstChangeNotificationW(path.as_ptr(), 1, changes) };
+        if handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self(handle as isize))
+        }
+    }
+
+    pub fn unchanged(&self) -> bool {
+        // SAFETY: the owning watch is borrowed throughout the immediate poll.
+        unsafe { WaitForSingleObject(self.0 as HANDLE, 0) == WAIT_TIMEOUT }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: only a valid notification handle reaches this unique owner.
+        unsafe { FindCloseChangeNotification(self.0 as HANDLE) };
+    }
+}
 
 pub(super) fn component(name: &str) -> bool {
     !name.is_empty()

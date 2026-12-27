@@ -84,6 +84,7 @@ const MB = 1_048_576;
 export const LIMITS = [256, 512, 1024, 2048, 4096, 8192].map((mb) => mb * MB);
 
 const WORDS: Record<string, string> = {
+  network_program_unsupported: "跨端游玩和下载需要使用 CP932、CP936 或 CP950 的 x86 程序。仍可共享给对方浏览。",
   network_denied: "服务器拒绝了这个账号，请检查用户名和密码。",
   network_address: "地址不完整或格式不对。WebDAV 地址要以 https:// 开头。",
   network_insecure: "这个地址没有加密。请改用 https://，或打开“允许非 HTTPS 连接”。",

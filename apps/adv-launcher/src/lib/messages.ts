@@ -2155,4 +2155,12 @@ export const messages: Record<string, [string, string]> = {
   "平台与资料": ["Platform & metadata", "プラットフォーム・データベース"],
   "许可证": ["License", "ライセンス"],
   "第三方组件许可证": ["Third-party licenses", "サードパーティライセンス"],
+  "跨端游玩和下载需要使用 CP932、CP936 或 CP950 的 x86 程序。仍可共享给对方浏览。": [
+    "Play and download require an x86 program using CP932, CP936 or CP950. You can still share this title for browsing.",
+    "プレイとダウンロードには CP932、CP936、CP950 のいずれかを使用する x86 プログラムが必要です。閲覧のみの共有は可能です。",
+  ],
+  "主程序名称不同。请在电脑上重新选择「{0}」作为主程序后刷新，再更新副本。": [
+    "The main program name differs. Choose “{0}” as the main program on the PC, then refresh before updating this copy.",
+    "メインプログラムの名前が異なります。PC で「{0}」をメインプログラムに設定し、一覧を再読み込みしてから更新してください。",
+  ],
 };

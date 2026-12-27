@@ -4,10 +4,11 @@
 use super::private::Exclusions;
 use super::{
     Access, BUSY, CHANGED, DENIED, LibraryGame, MISSING, Publisher, Reply, Request, Response, Root,
-    edition, local,
+    local, program_tag,
 };
 use crate::covers;
 use crate::sharing::protocol::{File, MAX_RANGES, MAX_READ, Range};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
@@ -28,7 +29,9 @@ const MAX_SIZE: u64 = 1 << 40;
 pub(super) struct Cache(Mutex<VecDeque<Arc<Manifest>>>);
 
 struct Manifest {
-    share: String,
+    binding: String,
+    program: String,
+    watch: Option<local::Watch>,
     edition: String,
     files: Vec<File>,
     by_tag: HashMap<String, usize>,
@@ -38,6 +41,53 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn build(
+        game: &LibraryGame,
+        root: &Root,
+        program: &local::Open,
+        excludes: Exclusions,
+    ) -> Reply<Self> {
+        let mut manifest = Self {
+            binding: root.binding(),
+            program: program_tag(game, program),
+            watch: local::Watch::start(&root.path),
+            edition: String::new(),
+            files: Vec::new(),
+            by_tag: HashMap::new(),
+            excludes,
+            text: 0,
+            size: 0,
+        };
+        manifest.walk(&root.path, "", 0)?;
+        if !manifest
+            .files
+            .iter()
+            .any(|f| !f.directory && f.path == game.exe)
+            || local::stamp(&program.file)? != program.stamp
+        {
+            return Err(CHANGED.into());
+        }
+        // A stable order also keeps pages aligned if the cache was evicted.
+        // Directory times can change when an excluded save or log is written.
+        // Only the names of visible directories are part of the edition.
+        manifest.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        let mut digest = Sha256::new();
+        digest.update(manifest.program.as_bytes());
+        for (index, file) in manifest.files.iter().enumerate() {
+            if file.directory {
+                digest.update(b"d");
+                digest.update(file.path.as_bytes());
+            } else {
+                digest.update(b"f");
+                digest.update(file.tag.as_bytes());
+                manifest.by_tag.insert(file.tag.clone(), index);
+            }
+            digest.update([0]);
+        }
+        manifest.edition = format!("{:x}", digest.finalize());
+        Ok(manifest)
+    }
+
     fn walk(&mut self, dir: &Path, relative: &str, depth: usize) -> Reply<()> {
         let mut names = HashSet::new();
         for item in fs::read_dir(dir).map_err(|_| MISSING)? {
@@ -81,9 +131,6 @@ impl Manifest {
             self.size = self.size.saturating_add(size);
             if self.text > MAX_TEXT || self.size > MAX_SIZE {
                 return Err(DENIED.into());
-            }
-            if !directory {
-                self.by_tag.insert(tag.clone(), self.files.len());
             }
             // Windows records 100 ns intervals since 1601, Store uses Unix seconds.
             let modified = ((node.stamp.modified / 10_000_000) - 11_644_473_600).max(0) as u64;
@@ -165,22 +212,36 @@ impl Manifest {
 }
 
 impl Cache {
+    /// Drop the directory watch when the last grant to its root is revoked.
+    pub(super) fn retain_grants(&self, rules: &[super::Rule]) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|m| rules.iter().any(|rule| rule.binding == m.binding));
+    }
+
     fn get(
         &self,
-        share: &str,
-        edition: &str,
+        binding: &str,
+        program: &str,
         excludes: &Exclusions,
+        fresh: bool,
     ) -> Reply<Option<Arc<Manifest>>> {
         let mut cache = self.0.lock().map_err(|_| BUSY)?;
         let Some(i) = cache
             .iter()
-            .position(|m| m.share == share && m.edition == edition)
+            .position(|m| m.binding == binding && m.program == program)
         else {
             return Ok(None);
         };
         let item = cache.remove(i).ok_or(BUSY)?;
-        if item.excludes != *excludes {
-            return Err(CHANGED.into());
+        // Where notifications are unavailable, refresh on catalog, first
+        // manifest page and acknowledgement. Individual reads always verify
+        // the requested file tags against newly opened handles.
+        if item.excludes != *excludes
+            || !item.watch.as_ref().map_or(!fresh, local::Watch::unchanged)
+        {
+            return Ok(None);
         }
         cache.push_front(Arc::clone(&item));
         Ok(Some(item))
@@ -188,10 +249,11 @@ impl Cache {
 
     fn insert(&self, manifest: Manifest) -> Reply<Arc<Manifest>> {
         let mut cache = self.0.lock().map_err(|_| BUSY)?;
-        cache.retain(|entry| entry.share != manifest.share);
+        cache
+            .retain(|entry| entry.binding != manifest.binding || entry.program != manifest.program);
         let manifest = Arc::new(manifest);
         cache.push_front(Arc::clone(&manifest));
-        while cache.len() > 4
+        while cache.len() > super::PAGE
             || cache.iter().map(|m| m.files.len()).sum::<usize>() > MAX_ENTRIES
             || cache.iter().map(|m| m.text).sum::<usize>() > MAX_TEXT
         {
@@ -202,6 +264,48 @@ impl Cache {
 }
 
 impl Publisher {
+    fn manifest(
+        &self,
+        game: &LibraryGame,
+        library: &[LibraryGame],
+        root: &Root,
+        program: &local::Open,
+        fresh: bool,
+    ) -> Reply<Arc<Manifest>> {
+        let excludes = Exclusions::load(&self.data, game, library)?;
+        if let Some(snapshot) = self.cache.get(
+            &root.binding(),
+            &program_tag(game, program),
+            &excludes,
+            fresh,
+        )? {
+            return Ok(snapshot);
+        }
+        let mut snapshot = Manifest::build(game, root, program, excludes)?;
+        // The first enumeration can flush pending timestamps from recently
+        // created subdirectories. Retry once, but never serve a moving tree.
+        if snapshot.watch.as_ref().is_some_and(|w| !w.unchanged()) {
+            snapshot = Manifest::build(game, root, program, snapshot.excludes)?;
+            if snapshot.watch.as_ref().is_some_and(|w| !w.unchanged()) {
+                return Err(BUSY.into());
+            }
+        }
+        self.cache.insert(snapshot)
+    }
+
+    pub(super) fn edition(
+        &self,
+        game: &LibraryGame,
+        library: &[LibraryGame],
+        root: &Root,
+        program: &local::Open,
+    ) -> Reply<String> {
+        Ok(self
+            .manifest(game, library, root, program, true)?
+            .edition
+            .clone())
+    }
+
     pub(super) fn resource(
         &self,
         peer: &str,
@@ -235,42 +339,14 @@ impl Publisher {
             return Err(DENIED.into());
         }
         let program = root.program(&game.exe)?;
-        if edition(game, &program) != *expected {
+        let fresh = matches!(request, Request::Manifest { cursor: 0, .. });
+        let manifest = self.manifest(game, library, &root, &program, fresh)?;
+        if manifest.edition != *expected {
             return Err(CHANGED.into());
         }
-        let excludes = Exclusions::load(&self.data, game, library)?;
-        let fresh = matches!(request, Request::Manifest { cursor: 0, .. });
-        let cached = if fresh {
-            None
-        } else {
-            self.cache.get(share, expected, &excludes)?
-        };
-        let manifest = if let Some(manifest) = cached {
-            manifest
-        } else {
-            if !fresh && matches!(request, Request::Manifest { .. }) {
-                return Err(CHANGED.into());
-            }
-            let mut manifest = Manifest {
-                share: share.clone(),
-                edition: expected.clone(),
-                files: vec![],
-                by_tag: HashMap::new(),
-                excludes,
-                text: 0,
-                size: 0,
-            };
-            manifest.walk(&root.path, "", 0)?;
-            if !manifest
-                .files
-                .iter()
-                .any(|f| !f.directory && f.path == game.exe)
-                || local::stamp(&program.file)? != program.stamp
-            {
-                return Err(CHANGED.into());
-            }
-            self.cache.insert(manifest)?
-        };
+        if fresh && !self.assess(game, &root, &program).supported() {
+            return Err("network_program_unsupported".into());
+        }
         let result = match &request {
             Request::Manifest { cursor, .. } => (manifest.page(*cursor)?, Vec::new()),
             Request::Read { ranges, .. } => (Response::Bytes, manifest.read(&root, ranges)?),

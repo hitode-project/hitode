@@ -4,7 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
-  import { assessment, type Access, type Grant, type Readiness } from "../lib/sharing";
+  import { assessment, supported, type Access, type Grant, type Readiness } from "../lib/sharing";
 
   let { peer, name, initial }: {peer: string; name: string; initial?: string | undefined} = $props();
   let grants = $state<Grant[]>([]);
@@ -45,6 +45,9 @@
     busy = true;
     error = "";
     try {
+      if (access && access !== "browse" && !supported(await inspect(gameId))) {
+        return;
+      }
       grants = await call("library_share", { peer, gameId, access, offer }, grants);
     } catch (e) {
       error = networkError(e);
@@ -53,12 +56,18 @@
     }
   }
 
+  async function inspect(gameId: string) {
+    const result = await call<Readiness>("library_readiness", { gameId },
+      {machine: "x86", codepage: 932, disc:false, registry:false, opengl:false});
+    checks[gameId] = result;
+    return result;
+  }
+
   async function check(gameId: string) {
     busy = true;
     error = "";
     try {
-      checks[gameId] = await call<Readiness>("library_readiness", { gameId },
-        {machine: "x86", codepage: 932, disc:false, registry:false, opengl:false});
+      await inspect(gameId);
     } catch (e) {
       error = networkError(e);
     } finally {
@@ -80,12 +89,14 @@
         {#each matches as game (game.id)}
           {@const rule = byGame.get(game.id)}
           {@const info = checks[game.id]}
+          {@const incompatible = !!info && !supported(info)}
           <div class="entry">
             <div class="title">
               <strong>{game.title}</strong>
               {#if info}
                 <p>{t(assessment(info))} · {info.machine} {info.codepage ? "· CP" + info.codepage : ""}
                   {info.opengl ? "· OpenGL" : ""} {info.disc ? "· " + t("光盘") : ""} {info.registry ? "· .reg" : ""}</p>
+                {#if incompatible}<p>{networkError("network_program_unsupported")}</p>{/if}
               {/if}
               {#if rule?.offered}<p>{t("等待对方接收")}</p>{/if}
             </div>
@@ -94,10 +105,10 @@
               onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=rule?.access ?? ""; void set(game.id,v || null);}}>
               <option value="">{t("不共享")}</option>
               <option value="browse">{t("仅浏览")}</option>
-              <option value="play">{t("按需游玩")}</option>
-              <option value="download">{t("允许离线下载")}</option>
+              <option value="play" disabled={incompatible}>{t("按需游玩")}</option>
+              <option value="download" disabled={incompatible}>{t("允许离线下载")}</option>
             </select>
-            <button class="quiet" disabled={busy || !!rule?.offered || info?.machine === "x64"}
+            <button class="quiet" disabled={busy || !!rule?.offered || incompatible}
               onclick={() => set(game.id, "download", true)}>{t("发送并允许下载")}</button>
           </div>
         {:else}

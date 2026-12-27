@@ -63,6 +63,62 @@ fn range(file: &File, offset: u64, length: u32) -> Range {
     }
 }
 
+// spec: HOST-NET-15, HOST-NET-17, HOST-NET-18
+#[test]
+fn a_resource_patch_invalidates_the_edition_and_old_download_receipt() {
+    let f = Fixture::new();
+    let folder = f.game.folder.join("audio");
+    fs::create_dir(&folder).unwrap();
+    let patch = folder.join("voice.bin");
+    fs::write(&patch, b"first").unwrap();
+    let (server, first) = f.publish(Access::Download);
+    let files = f.listing(&server, &first);
+    let ask = Request::Manifest {
+        share: first.share.clone(),
+        edition: first.edition.clone(),
+        cursor: 0,
+        offline: false,
+    };
+    let catalog = || f.catalog(&server, "phone").pop().unwrap();
+    let accept = |item: &Game| {
+        f.request(
+            &server,
+            "phone",
+            Request::Accept {
+                share: item.share.clone(),
+                edition: item.edition.clone(),
+            },
+        )
+    };
+    fs::write(folder.join("slot.sav"), b"private").unwrap();
+    assert_eq!(catalog().edition, first.edition);
+    fs::write(&patch, b"second").unwrap();
+    server
+        .grant("phone", &f.game, Some(Access::Download), true)
+        .unwrap();
+    assert_eq!(accept(&first).unwrap_err(), CHANGED);
+    assert!(server.grants("phone").unwrap()[0].offered);
+    assert_eq!(f.request(&server, "phone", ask).unwrap_err(), CHANGED);
+    let exe = files.iter().find(|file| file.path == f.game.exe).unwrap();
+    assert_eq!(
+        f.read(&server, &first, vec![range(exe, 0, 2)]).unwrap_err(),
+        CHANGED
+    );
+    let current = catalog();
+    assert_ne!(current.edition, first.edition);
+    assert_eq!(first.share, current.share);
+    assert_eq!(
+        f.catalog(&Publisher::new(&f.data), "phone")[0].edition,
+        current.edition
+    );
+    assert!(accept(&current).is_ok());
+    fs::write(folder.join("added.dat"), b"third").unwrap();
+    let added = catalog();
+    assert_ne!(added.edition, current.edition);
+    fs::remove_file(patch).unwrap();
+    assert_ne!(catalog().edition, added.edition);
+}
+
 // spec: HOST-NET-15
 #[test]
 fn manifest_excludes_saves_private_files_and_links_even_after_grant() {
@@ -105,7 +161,9 @@ fn manifest_excludes_saves_private_files_and_links_even_after_grant() {
             .unwrap_err(),
         CHANGED
     );
-    let files = f.listing(&server, &item);
+    let refreshed = f.catalog(&server, "phone").pop().unwrap();
+    assert_ne!(refreshed.edition, item.edition);
+    let files = f.listing(&server, &refreshed);
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].path, "game.exe");
 }
@@ -137,7 +195,9 @@ fn a_local_write_hint_revokes_a_cached_resource_before_approval() {
             .unwrap_err(),
         CHANGED
     );
-    assert_eq!(f.listing(&server, &item).len(), 1);
+    let refreshed = f.catalog(&server, "phone").pop().unwrap();
+    assert_ne!(refreshed.edition, item.edition);
+    assert_eq!(f.listing(&server, &refreshed).len(), 1);
 }
 
 // spec: HOST-NET-15
@@ -206,9 +266,9 @@ fn reads_are_versioned_bounded_and_in_batch_order() {
         range(file("game.exe"), 0, 3),
         range(audio, 5, 1),
     ];
-    assert_eq!(f.read(&server, &item, batch.clone()).unwrap(), b"bcsamf");
+    assert_eq!(f.read(&server, &item, batch.clone()).unwrap(), b"bcMZ\0f");
     let restarted = Publisher::new(&f.data);
-    assert_eq!(f.read(&restarted, &item, batch).unwrap(), b"bcsamf");
+    assert_eq!(f.read(&restarted, &item, batch).unwrap(), b"bcMZ\0f");
     for invalid in [
         vec![],
         vec![range(audio, 0, 0)],
