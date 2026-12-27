@@ -1429,6 +1429,9 @@ fn derive_session_keys(
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "op")]
 enum LanRequest {
+    Library {
+        request: crate::sharing::protocol::Request,
+    },
     ListDevices,
     GetHeads {
         device_id: String,
@@ -1458,7 +1461,12 @@ enum LanRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "status")]
 enum LanResponse {
+    Library {
+        response: crate::sharing::protocol::Response,
+    },
     Devices {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        library: Option<u8>,
         ids: Vec<String>,
     },
     HeadsNotFound,
@@ -1948,6 +1956,61 @@ impl LanPeerTransport {
         &self.peer_device_name
     }
 
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn for_library(data: &Path, peer_id: &str) -> Result<Self, String> {
+        let cfg = load_lan_config(data)?;
+        let peer = cfg
+            .peers
+            .iter()
+            .find(|peer| cfg.enabled && peer.device_id == peer_id)
+            .ok_or("network_denied")?;
+        for timeout in [Duration::ZERO, Duration::from_millis(400)] {
+            for (_, addrs) in candidate_peer_addrs(data, std::slice::from_ref(peer), timeout) {
+                for addr in addrs {
+                    let Ok(t) = Self::connect(data, &addr, Some(peer_id), Duration::from_secs(2))
+                    else {
+                        continue;
+                    };
+                    return match t
+                        .rpc(&LanRequest::ListDevices, &[])
+                        .map_err(|_| "network_unreachable")?
+                        .0
+                    {
+                        LanResponse::Devices {
+                            library: Some(1), ..
+                        } => Ok(t),
+                        _ => Err("network_unsupported".into()),
+                    };
+                }
+            }
+        }
+        Err("network_unreachable".into())
+    }
+
+    #[cfg(any(not(windows), test))]
+    pub(crate) fn library(
+        &self,
+        request: &crate::sharing::protocol::Request,
+    ) -> Result<(crate::sharing::protocol::Response, Vec<u8>), String> {
+        let (response, bytes) = self
+            .rpc(
+                &LanRequest::Library {
+                    request: request.clone(),
+                },
+                &[],
+            )
+            .map_err(|_| "network_unreachable")?;
+        match response {
+            LanResponse::Library { response } => Ok((response, bytes)),
+            LanResponse::Err { message }
+                if message.starts_with("network_") && message.len() < 64 =>
+            {
+                Err(message)
+            }
+            _ => Err("network_denied".into()),
+        }
+    }
+
     fn rpc(&self, req: &LanRequest, tail: &[u8]) -> Result<(LanResponse, Vec<u8>), String> {
         let still_trusted = load_lan_config(&self.data_dir).is_ok_and(|cfg| {
             cfg.enabled
@@ -1989,7 +2052,7 @@ impl SyncTransport for LanPeerTransport {
 
     fn list_devices(&self) -> Result<Vec<String>, String> {
         match self.rpc(&LanRequest::ListDevices, &[])?.0 {
-            LanResponse::Devices { ids } => Ok(ids),
+            LanResponse::Devices { ids, .. } => Ok(ids),
             LanResponse::Err { message } => Err(message),
             _ => Err("unexpected LAN response for ListDevices".into()),
         }
@@ -3306,9 +3369,22 @@ fn handle_rpc_request(
     tail: &[u8],
 ) -> (LanResponse, Vec<u8>) {
     match req {
-        // Serve ONLY this device's own authenticated heads (never relay unsigned third-party heads).
+        LanRequest::Library { request } if !tail.is_empty() || !request.valid() => (
+            LanResponse::Err {
+                message: "network_denied".into(),
+            },
+            Vec::new(),
+        ),
+        LanRequest::Library { .. } => (
+            LanResponse::Err {
+                message: "network_unsupported".into(),
+            },
+            Vec::new(),
+        ),
+        // Serve only this device's own heads.
         LanRequest::ListDevices => (
             LanResponse::Devices {
+                library: None,
                 ids: vec![self_device_id.to_owned()],
             },
             Vec::new(),
@@ -5916,6 +5992,19 @@ mod tests {
     };
     use crate::save_sync::{ConflictKind, ConflictSide};
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
+
+    // spec: HOST-NET-12
+    #[test]
+    fn old_peers_keep_their_save_only_session() {
+        let msg: LanResponse =
+            serde_json::from_str(r#"{"status":"devices","ids":["device"]}"#).unwrap();
+        assert!(matches!(&msg, LanResponse::Devices { library: None, .. }));
+        assert!(serde_json::to_value(msg).unwrap().get("library").is_none());
+        let req = LanRequest::Library {
+            request: crate::sharing::protocol::Request::Catalog { cursor: 0 },
+        };
+        assert_eq!(serde_json::to_value(req).unwrap()["op"], "library");
+    }
 
     struct TestPeerEnv {
         root: PathBuf,

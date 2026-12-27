@@ -57,6 +57,7 @@ mod saves;
 mod screenshot;
 #[cfg(any(desktop, mobile))]
 mod settings;
+mod sharing;
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
 mod subtitle_menu;
 mod sync_cloud;

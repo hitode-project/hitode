@@ -563,6 +563,12 @@ This is for a PC that plays the original game in the same folder. Each side is c
 
 The player can turn this off for each game, when adding it and later. Each upload has a name that no other device uses. When one file of a save cannot take its place, those before it go back. A leftover of a lost connection is deleted by the next exchange of the device that made it. Two names that Windows does not tell apart stop the exchange. Saves on drive C and in the registry stay on this device. A folder without the game's program receives nothing: its drive may be missing. Between the last check and the replacement, a save on the PC can still be lost, because neither protocol joins the two steps.
 
+### HOST-NET-12 Paired library sessions
+
+**Rule**: Library clients MUST negotiate support over an authenticated LAN connection before sending library requests. Peers without that capability retain save sync. A read MUST name an opaque file version and request at most 128 ranges totalling at most 1 MiB, with no incoming binary body.
+**Applies to**: Launcher
+**Verification**: Test
+
 ## Menus and dialogs
 
 ### HOST-MENU-1 Native menu projection
