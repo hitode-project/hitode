@@ -207,7 +207,7 @@
       await refresh();
       if (okMessage) status = okMessage;
     } catch (e) {
-      error = String(e);
+      await showSyncError(e);
     } finally {
       busy = false;
     }
@@ -527,6 +527,7 @@
       <SaveImportSheet
         {gameId}
         activeSetId={setsView.activeSetId}
+        onsetup={showSyncError}
         onclose={() => (importing = false)}
         onimported={async () => {
           status = t("已导入");

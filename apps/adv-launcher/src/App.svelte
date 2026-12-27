@@ -18,6 +18,7 @@
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
+  import { runs } from "./lib/launch.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
@@ -80,6 +81,21 @@
     });
     void openSync();
     return () => { stop(); checked(); };
+  });
+
+  // A shortcut only selects a library entry. Use the regular launch page
+  // so local settings, transaction recovery and sync conflicts still apply.
+  $effect(() => {
+    if (!device.windowsNative || library.loading) return;
+    const launch = async () => {
+      const gameId = await call<string | null>("windows_take_launch", {}, null);
+      if (gameId && library.get(gameId) && !runs.running && nav.route.name !== "launch") {
+        nav.go({ name: "launch", gameId });
+      }
+    };
+    const stop = onHostEvent("windows_launch_requested", launch);
+    void launch();
+    return stop;
   });
 
   let backupError = $state("");

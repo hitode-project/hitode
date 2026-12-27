@@ -1,7 +1,7 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
   "添加注册表项": ["Add registry key", "レジストリキーを追加"],
-  "程序版本已更改。请新建存档集，或确认兼容后绑定当前启动项。": ["The executable changed. Create a save set or confirm compatibility and bind the current executable.", "プログラムが変更されました。新規セーブセットを作成するか、互換性を確認して現在の起動項目を関連付けてください。"],
+  "程序版本已更改。请新建并切换存档集，或确认兼容后绑定当前启动项。": ["The executable changed. Create and switch to a new save set or confirm compatibility and bind the current executable.", "プログラムが変更されました。新規セーブセットを作成して切り替えるか、互換性を確認して現在の起動項目を関連付けてください。"],
   "局域网配对二维码": ["LAN pairing QR code", "LAN ペアリング用 QR コード"],
   "扫码后，将配对链接粘贴到另一台设备的“添加设备”中。": ["Scan the code and paste the pairing link into Add device on the other device.", "コードをスキャンし、もう一方のデバイスの「デバイスを追加」にペアリングリンクを貼り付けてください。"],
   "其他设备提供的位置需要本机确认。只追踪本作专用的目录和注册表项，确认后请重试同步。": ["Review locations from other devices on this PC. Track only this game’s folders and registry keys, then retry sync.", "他の端末から届いた保存場所はこの PC で確認してください。このゲーム専用のフォルダーとレジストリキーだけを追跡し、再度同期してください。"],
@@ -12,6 +12,9 @@ export const messages: Record<string, [string, string]> = {
   "仅识别已入库的程序。外部启动后不会自动覆盖正在使用的存档。": ["Only programs in your library are tracked. Saves in use are never replaced during play.", "ライブラリにあるプログラムだけを検出します。プレイ中のセーブは上書きしません。"],
   "显示存档同步通知": ["Show save sync notifications", "セーブ同期の通知を表示"],
   "无法更新后台伴侣设置。": ["Could not update companion settings.", "バックグラウンド連携の設定を更新できませんでした。"],
+  "Windows 只恢复存档包中已获准的游戏注册表项，不执行 .reg 文件。": ["Windows restores approved game keys from save packages. It skips .reg scripts.", "Windows ではパッケージ内の許可したゲーム用キーのみ復元します。.reg ファイルは実行しません。"],
+  "复制启动命令": ["Copy launch command", "起動コマンドをコピー"],
+  "无法复制启动命令。": ["Could not copy the launch command.", "起動コマンドをコピーできません。"],
   "编辑全局词表": ["Edit global glossary", "共通用語集を編集"],
   "导出 Anki": ["Export for Anki", "Anki 用に書き出す"],
   "导出同步数据": ["Export sync data", "同期データを書き出す"],

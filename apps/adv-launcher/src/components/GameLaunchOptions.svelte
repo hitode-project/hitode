@@ -9,6 +9,21 @@
   const id = $props.id();
   let error = $state("");
 
+  let copied = $state("");
+  async function copyCommand() {
+    error = "";
+    const exe = form.exe;
+    try {
+      const command = await call<string>("windows_launch_command", { id: form.game.id }, "");
+      if (!command) throw new Error();
+      await navigator.clipboard.writeText(command);
+      copied = exe;
+      setTimeout(() => (copied = ""), 2200);
+    } catch {
+      error = t("无法复制启动命令。");
+    }
+  }
+
   async function chooseLauncher() {
     error = "";
     try {
@@ -48,6 +63,8 @@
       value={form.nativeOptions?.workingDirectory ?? ""} placeholder={t("游戏目录")}
       oninput={e => form.nativeOption("workingDirectory", e.currentTarget.value)} />
   </div>
+  <button class="quiet" onclick={copyCommand}>{t(copied === form.exe ? "已复制" : "复制启动命令")}</button>
+  {#if error}<p role="alert">{error}</p>{/if}
   {#if form.supportsLocale || form.nativeOptions?.localeEmulator}
     <div class="row">
       <span class="t">{t("转区工具")}</span>
@@ -58,7 +75,6 @@
         <button class="quiet" onclick={() => form.nativeOption("localeEmulator", "")}>{t("移除")}</button>
       {/if}
     </div>
-    {#if error}<p role="alert">{error}</p>{/if}
     {#if form.nativeOptions?.localeEmulator}
       <div class="arguments">
         <label for={id + "-profile"}>{t("转区配置 GUID")}</label>

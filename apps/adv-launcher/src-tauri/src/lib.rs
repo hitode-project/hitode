@@ -145,7 +145,9 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(windows)]
     let builder = builder.manage(game_windows::Sessions::default()).plugin(
-        tauri_plugin_single_instance::init(|app, _, _| game_windows::open_window(app)),
+        tauri_plugin_single_instance::init(|app, argv, _| {
+            game_windows::shortcut::reopen(app, argv)
+        }),
     );
     let builder = builder
         .manage(game_storage::Activity::default())
@@ -203,6 +205,7 @@ pub fn run() {
         sync_lan::init_runtime(app.handle());
         #[cfg(windows)]
         {
+            game_windows::shortcut::setup(app.handle());
             companion_sync::setup(app.handle());
             game_windows::tray::setup(app.handle())?;
         }
@@ -436,6 +439,8 @@ pub fn run() {
         host_info,
         game_windows::start_game,
         game_windows::running_game,
+        game_windows::shortcut::windows_take_launch,
+        game_windows::shortcut::windows_launch_command,
         game_windows::tray::windows_companion,
         game_windows::tray::windows_take_sync_target,
         saves::game_save_profile,

@@ -6979,7 +6979,21 @@ mod tests {
     // spec: HOST-SAVE-7
     #[test]
     fn hitode_package_export_and_reimport_roundtrips_files_and_registry() {
-        let root = unique_dir("htsave-roundtrip");
+        package_roundtrip(true);
+    }
+
+    // spec: HOST-SAVE-7
+    #[test]
+    fn registry_only_package_accepts_empty_file_selections() {
+        package_roundtrip(false);
+    }
+
+    fn package_roundtrip(include_files: bool) {
+        let root = unique_dir(if include_files {
+            "htsave-roundtrip"
+        } else {
+            "htsave-registry"
+        });
         let data = root.join("data");
         let game_dir = root.join("game");
         let drive_c = root.join("drive_c");
@@ -6995,7 +7009,9 @@ mod tests {
         reg.set(r"HKCU\Software\Brand\Game", "Clear", b"YES");
 
         update_set_profile(&data, "g1", None, None, Some(&roots), |p| {
-            p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            if include_files {
+                p.locations.push(tracked_dir(Anchor::GameDir, "savedata"));
+            }
             p.registry_keys.push(saves::TrackedRegistryKey {
                 path: r"HKCU\Software\Brand\Game".into(),
                 source: TrackSource::Auto,
@@ -7028,8 +7044,9 @@ mod tests {
                 override_path: None,
                 override_kind: None,
                 override_strip_prefix: None,
-                selected_files: None,
-                selected_reg_files: None,
+                // The import sheet sends empty selections for a registry-only package.
+                selected_files: (!include_files).then(Vec::new),
+                selected_reg_files: (!include_files).then(Vec::new),
                 allow_empty_overwrite: false,
             },
             &roots,
@@ -7038,7 +7055,11 @@ mod tests {
         .unwrap();
         assert_eq!(
             fs::read(game_dir.join("savedata/slot01.sav")).unwrap(),
-            b"ROUNDTRIP_SAVE"
+            if include_files {
+                b"ROUNDTRIP_SAVE".as_slice()
+            } else {
+                b"OVERWRITTEN"
+            }
         );
         let restored_reg = reg.trees.borrow()[r"HKCU\Software\Brand\Game"][""][0]
             .decode_data()

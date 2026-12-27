@@ -30,7 +30,11 @@ The main program runs in its folder by default. Game settings remember a working
 directory and launch arguments for each program. For x86 programs, select a
 local Locale Emulator LEProc executable and optionally a global profile GUID.
 Locale Emulator chooses the working directory and may supply its own arguments.
-The launcher keeps these choices on this computer.
+The launcher keeps these choices on this computer. Use **Copy launch command**
+to make a Windows shortcut or an entry in another launcher. The command uses
+`--launch` with the registered game ID and follows the ordinary save preflight.
+It always uses the current main program. A path or extra arguments on this
+command line cannot override that choice.
 
 Use the game's Saves page to review detected save folders and add a location
 manually. Windows resolves relocated user folders on this PC. Only approve
@@ -142,7 +146,10 @@ The optional manual input accepts a subset of LunaHook x86 H-Codes. String types
 
 Translation profiles and cloud save credentials share device protection. macOS and iOS keep a random key in Keychain and protect each file with XChaCha20-Poly1305. Android uses AES-GCM with a separate Android Keystore key per service. No biometric enrollment, StrongBox or Google services are required. A loaded translation session uses memory for each request.
 
-On first access, Hitode verifies that it can decrypt the new copy before atomically replacing an older plaintext file. If device protection is unavailable, existing plaintext remains readable and new saves can use private plaintext files (mode `0600` on Unix). Settings shows a notice when credentials are stored this way. The next load or save tries device protection again.
+Windows rejects unprotected credential files. If DPAPI is unavailable, the
+launcher reports a storage error and does not write new credentials in plaintext.
+
+On platforms with a legacy plaintext store, Hitode verifies that it can decrypt the new copy before atomically replacing an older plaintext file. If device protection is unavailable, existing plaintext remains readable and new saves can use private plaintext files (mode `0600` on Unix). Settings shows a notice when credentials are stored this way. The next load or save tries device protection again.
 
 An encrypted file that cannot be unlocked is preserved. Unlock the device or keychain and reopen the settings. Copying a protected file alone to a different device cannot restore the credentials. Keep a separate copy of your cloud save passphrase.
 

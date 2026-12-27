@@ -230,16 +230,27 @@ and `python tools/dev.py ui` starts Vite. For the native desktop window run
 `python tools/dev.py doctor desktop` and `python tools/dev.py ui desktop`.
 
 On Windows x64 install the Rust MSVC toolchain, Visual Studio C++ build tools,
-CMake, LLVM and WebView2. Windows release builds use the regular per-user application data directory. The Windows debug window uses the native title
-bar and keeps its library, WebView2 profile and caches under `hitode-dev` beside
-the executable. Cleaning that target directory also removes this development
-profile. To migrate the preview library, close both builds and copy
-`library.json` and `covers` from the preview app data folder to the empty
-release app data folder before adding games. Keep the preview copy until
-the library and covers have been verified. Test folder import, PE code
-page detection, library edits, VNDB,
-font selection and reports without Wine or FFmpeg. Windows starts x86 and x64 games in their own windows. Use the browser
-preview for the simulated overlay and Android for a translated game.
+CMake, LLVM and WebView2. Windows release builds use the regular per-user
+application data directory. The debug build keeps its library, WebView2 profile
+and caches under `hitode-dev` beside the executable. Cleaning that directory also
+removes this development profile. To migrate a preview library, exit both builds
+from the tray. Copy `library.json` and `covers` from the preview data folder to
+the empty release folder before adding games. Keep the original until verified.
+
+Windows runs registered x86 and x64 programs natively. The build excludes
+Wine, the guest runtime and FFmpeg. From the checkout root, run
+`pnpm --dir apps/adv-launcher build` followed by
+`cargo build --locked -p adv-launcher --bin adv-launcher --release --features tauri/custom-protocol`
+to embed the frontend in the executable. Omit `--release` for an isolated
+desktop smoke test. Use the browser preview for the simulated overlay.
+
+For a Windows smoke test, use a disposable program that writes a slot under
+`savedata`. Add it, copy the launch command and run it. Check the play session
+and automatic backup. Close the library and verify its WebView2 processes exit.
+Run the program directly, let it finish and reopen the library from the tray.
+Check for one additional session, then test a second launch command with
+Hitode already running. Confirm that switching saves is blocked while playing.
+Use a test peer to check offline retries, location approval and conflict handling.
 
 To keep builds on the checkout drive, set these in PowerShell before installing
 dependencies. The paths apply to child processes of this shell.

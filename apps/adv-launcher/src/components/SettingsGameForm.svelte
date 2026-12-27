@@ -147,6 +147,7 @@
 
         {#if !game.setup}<GameSubtitles {form} />{/if}
 
+        {#if !device.windowsNative}
         <section class="sec" aria-labelledby="gs-view">
           <h2 id="gs-view">{t("画面")}</h2>
           {#if device.gameView || preview}
@@ -221,9 +222,10 @@
               onpick={(v) => v === "inherit" ? form.reset("filter") : form.pick("filter", v)} />
           </div>
         </section>
+        {/if}
       </div>
 
-      {#if device.gameView || device.windowsNative || preview}
+      {#if device.gameView || preview}
         <div class="section-stack">
           <section class="sec" aria-labelledby="gs-font">
             <h2 id="gs-font">{t("字体")}</h2>
@@ -314,7 +316,7 @@
     </div>
 
     <div class="foot">
-      {#if device.gameView || device.windowsNative || preview}
+      {#if device.gameView || preview}
         <button class="quiet" disabled={!form.anyOverridden} onclick={() => form.resetAll()}>{t("全部恢复默认")}</button>
       {/if}
       <div style="flex: 1"></div>

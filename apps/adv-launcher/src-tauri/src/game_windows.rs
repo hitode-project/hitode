@@ -2,6 +2,7 @@
 //! and play history. A process handle, not the webview, owns the wait.
 mod external;
 mod process;
+pub(crate) mod shortcut;
 pub(crate) mod tray;
 pub(crate) use tray::open_window;
 
@@ -223,6 +224,10 @@ mod tests {
         let args = "--exact \"game_windows::tests::native_launch\"";
         match exe.file_name().and_then(|s| s.to_str()) {
             Some(PROGRAM | "LEProc.exe") => {
+                #[expect(
+                    clippy::zombie_processes,
+                    reason = "The launcher must exit before its child. The outer test waits on the child's Windows process handle."
+                )]
                 let _child = Command::new(std::env::current_dir().unwrap().join(HELPER))
                     .raw_arg(args)
                     .stdout(Stdio::null())
