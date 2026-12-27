@@ -44,6 +44,7 @@ mod deletion;
 mod lineage;
 use lineage::{LineageGraph, SetDecision, decide_set_sync};
 mod migration;
+mod pins;
 mod resolution;
 pub(crate) use collection::Collection;
 pub use resolution::resolve_conflict_core;
@@ -72,11 +73,11 @@ use crate::save_sets::{
     self, CasStore, DEFAULT_SET_NAME, GameSaveSets, HostRoots, LaunchFingerprint,
     MAX_SNAPSHOT_FILES, RegistryIo, RemoveScope, RevisionKind, STORE_VERSION, SaveRevision,
     SaveSetMeta, TxOptions, apply_revision_transactional, capture_live_snapshot,
-    compute_content_digest, compute_launch_fingerprint, create_save_set_core, ensure_game_sets,
-    ensure_groups_in_profile, ensure_registry_in_profile, group_file_rel, list_set_revisions,
-    load_pending_tx, load_revision, load_set_meta, new_random_id, record_set_slots_in_ledger,
-    remove_set_storage, revision_file_count, save_revision, save_set_meta,
-    sync_legacy_profile_mirror, valid_id, write_json_atomic,
+    compute_content_digest, compute_launch_fingerprint, ensure_game_sets, ensure_groups_in_profile,
+    ensure_registry_in_profile, group_file_rel, list_set_revisions, load_pending_tx, load_revision,
+    load_set_meta, new_random_id, record_set_slots_in_ledger, remove_set_storage,
+    revision_file_count, save_revision, save_set_meta, sync_legacy_profile_mirror, valid_id,
+    write_json_atomic,
 };
 use crate::saves;
 use serde::{Deserialize, Serialize};
@@ -2181,40 +2182,6 @@ fn upload_pinned_backups(
     Ok(pinned_ids)
 }
 
-fn download_pinned_backups(
-    data_dir: &Path,
-    transport: &dyn SyncTransport,
-    local_set_id: &str,
-    pinned_revs: &[String],
-    expected_work_key: &str,
-    expected_sync_set_id: &str,
-) -> Result<Vec<SaveRevision>, String> {
-    let mut fetched = Vec::new();
-    if pinned_revs.is_empty() {
-        return Ok(fetched);
-    }
-    let state = load_sync_state(data_dir)?;
-    for rev_id in pinned_revs {
-        let local_id = migration::local_id(&state, local_set_id, rev_id);
-        if !valid_id(rev_id) || load_revision(data_dir, local_set_id, local_id).is_some() {
-            continue;
-        }
-        let (remote_rev, _) = download_revision_and_blobs(
-            data_dir,
-            transport,
-            rev_id,
-            expected_work_key,
-            expected_sync_set_id,
-            None,
-        )?;
-        if remote_rev.kind != SyncRevisionKind::ManualPinned {
-            continue;
-        }
-        fetched.push(remote_to_local_revision(&remote_rev, local_set_id));
-    }
-    Ok(fetched)
-}
-
 // ---------------------------------------------------------------------------
 // Phase 1: Locked local snapshot & planning input collection
 // ---------------------------------------------------------------------------
@@ -2478,6 +2445,7 @@ fn phase1_collect_local(
             .as_ref()
             .map(|r| collect_parent_refs(data_dir, &meta.set_id, r))
             .unwrap_or_default();
+        pins::remember_alias(data_dir, &mut state_snapshot, &meta, &work_key, &all_revs)?;
         let pinned_revs = all_revs
             .iter()
             .filter(|r| r.kind == RevisionKind::Manual && r.pinned)
@@ -2518,7 +2486,6 @@ enum StagedSetCommit {
         local_set_id: String,
         expected_head_rev: Option<String>,
         remote_rev: Box<RemoteRevision>,
-        remote_pinned_ids: Vec<String>,
         new_name: Option<(String, u64)>,
     },
     ApplyRenameOnly {
@@ -2536,8 +2503,6 @@ enum StagedSetCommit {
         remote_rev: Box<RemoteRevision>,
         remote_name: String,
         remote_name_updated_at: u64,
-        remote_pinned_ids: Vec<String>,
-        pinned_local_revs: Vec<SaveRevision>,
         blobs_downloaded: usize,
     },
     CreateLocalSet {
@@ -2546,8 +2511,6 @@ enum StagedSetCommit {
         remote_rev: Box<RemoteRevision>,
         remote_name: String,
         remote_name_updated_at: u64,
-        remote_pinned_ids: Vec<String>,
-        pinned_local_revs: Vec<SaveRevision>,
         blobs_downloaded: usize,
     },
     DeleteLocalSet {
@@ -2919,7 +2882,6 @@ fn phase2_process_one_set(
                         local_set_id: snap.meta.set_id.clone(),
                         expected_head_rev: snap.meta.head_rev.clone(),
                         remote_rev: Box::new(rrev),
-                        remote_pinned_ids: rc.pinned_revs,
                         new_name: rename_from_remote,
                     });
                 }
@@ -3089,15 +3051,6 @@ fn phase2_process_one_set(
                 }));
             }
 
-            let pinned_local_revs = download_pinned_backups(
-                data_dir,
-                transport,
-                &snap.meta.set_id,
-                &remote_cand.pinned_revs,
-                work_key,
-                ssid,
-            )?;
-
             Ok(StagedSetCommit::ApplyPull {
                 sync_set_id: ssid.to_owned(),
                 local_set_id: snap.meta.set_id.clone(),
@@ -3106,8 +3059,6 @@ fn phase2_process_one_set(
                 remote_rev: Box::new(remote_rev),
                 remote_name: remote_cand.set_name,
                 remote_name_updated_at: remote_cand.name_updated_at,
-                remote_pinned_ids: remote_cand.pinned_revs,
-                pinned_local_revs,
                 blobs_downloaded,
             })
         }
@@ -3121,24 +3072,12 @@ fn phase2_process_one_set(
                 ssid,
                 Some(&remote_cand.content_digest),
             )?;
-            let mut pinned_local_revs = Vec::new();
-            for pid in &remote_cand.pinned_revs {
-                if valid_id(pid)
-                    && let Ok((prev, _)) =
-                        download_revision_and_blobs(data_dir, transport, pid, work_key, ssid, None)
-                    && prev.kind == SyncRevisionKind::ManualPinned
-                {
-                    pinned_local_revs.push(remote_to_local_revision(&prev, ""));
-                }
-            }
             Ok(StagedSetCommit::CreateLocalSet {
                 sync_set_id: ssid.to_owned(),
                 from_device_name: remote_cand.device_name,
                 remote_rev: Box::new(remote_rev),
                 remote_name: remote_cand.set_name,
                 remote_name_updated_at: remote_cand.name_updated_at,
-                remote_pinned_ids: remote_cand.pinned_revs,
-                pinned_local_revs,
                 blobs_downloaded,
             })
         }
@@ -3223,6 +3162,7 @@ fn phase3_commit_one_set(
     game: &LibraryGame,
     work_key: &str,
     staged: StagedSetCommit,
+    incoming: pins::Incoming,
     roots: &HostRoots<'_>,
     reg_io: &dyn RegistryIo,
     is_game_running: &dyn Fn() -> bool,
@@ -3232,14 +3172,16 @@ fn phase3_commit_one_set(
     dirty_self_doc: &mut bool,
 ) -> Result<SetSyncOutcome, String> {
     match staged {
-        StagedSetCommit::AlreadyDone(outcome) => Ok(outcome),
+        StagedSetCommit::AlreadyDone(outcome) => {
+            incoming.save_only(roots.data_dir)?;
+            Ok(outcome)
+        }
 
         StagedSetCommit::AdoptEqualDigest {
             sync_set_id,
             local_set_id,
             expected_head_rev,
             remote_rev,
-            remote_pinned_ids,
             new_name,
         } => {
             let _guard = saves::lock_profiles();
@@ -3255,6 +3197,7 @@ fn phase3_commit_one_set(
                     reason: "local save set changed during sync; retry".into(),
                 });
             }
+            let pinned_ids = incoming.save(roots.data_dir, &meta.set_id)?;
             let adopted = remote_to_local_revision(&remote_rev, &meta.set_id);
             save_revision(roots.data_dir, &adopted).map_err(|e| e.to_string())?;
             meta.head_rev = Some(adopted.rev_id.clone());
@@ -3286,7 +3229,7 @@ fn phase3_commit_one_set(
                         &meta,
                         &adopted.rev_id,
                         &adopted.content_digest,
-                        remote_pinned_ids,
+                        pinned_ids,
                     ),
                 );
             *dirty_self_doc = true;
@@ -3310,6 +3253,7 @@ fn phase3_commit_one_set(
                     reason: "local save set disappeared during sync".into(),
                 });
             };
+            incoming.save(roots.data_dir, &local_set_id)?;
             if name_updated_at > meta.name_updated_at {
                 meta.name = new_name;
                 meta.name_updated_at = name_updated_at;
@@ -3354,8 +3298,6 @@ fn phase3_commit_one_set(
             remote_rev,
             remote_name,
             remote_name_updated_at,
-            remote_pinned_ids,
-            pinned_local_revs,
             blobs_downloaded,
         } => {
             let _guard = saves::lock_profiles();
@@ -3426,11 +3368,9 @@ fn phase3_commit_one_set(
                 roots,
                 reg_io,
             };
+            let pinned_ids = incoming.save(roots.data_dir, &meta.set_id)?;
             let materialized =
                 apply_local_synced_revision(&ctx, &mut meta, &local_rev, &remote_rev)?;
-            for prev in pinned_local_revs {
-                let _ = save_revision(roots.data_dir, &prev);
-            }
             record_lineage_in_state(
                 working_state,
                 work_key,
@@ -3453,7 +3393,7 @@ fn phase3_commit_one_set(
                         &meta,
                         &local_rev.rev_id,
                         &local_rev.content_digest,
-                        remote_pinned_ids,
+                        pinned_ids,
                     ),
                 );
             *dirty_self_doc = true;
@@ -3473,8 +3413,6 @@ fn phase3_commit_one_set(
             remote_rev,
             remote_name,
             remote_name_updated_at,
-            remote_pinned_ids,
-            pinned_local_revs,
             blobs_downloaded,
         } => {
             let _guard = saves::lock_profiles();
@@ -3486,12 +3424,11 @@ fn phase3_commit_one_set(
             } else {
                 sync_set_id.clone()
             };
-            let mut created = create_save_set_core(
-                roots.data_dir,
+            let mut created = save_sets::new_set_meta(
                 &game.id,
                 Some(work_key.to_owned()),
                 new_name,
-                None,
+                Default::default(),
                 remote_rev.compat.clone(),
             )?;
             created.sync_set_id = Some(sync_set_id.clone());
@@ -3501,11 +3438,9 @@ fn phase3_commit_one_set(
             save_revision(roots.data_dir, &local_rev).map_err(|e| e.to_string())?;
             created.head_rev = Some(local_rev.rev_id.clone());
             created.updated_at = remote_rev.created_at.max(now);
+            let pinned_ids = incoming.save(roots.data_dir, &created.set_id)?;
             save_set_meta(roots.data_dir, &created).map_err(|e| e.to_string())?;
-            for mut prev in pinned_local_revs {
-                prev.set_id = created.set_id.clone();
-                let _ = save_revision(roots.data_dir, &prev);
-            }
+            link_complete_set(roots.data_dir, &created)?;
             record_lineage_in_state(
                 working_state,
                 work_key,
@@ -3528,7 +3463,7 @@ fn phase3_commit_one_set(
                         &created,
                         &local_rev.rev_id,
                         &local_rev.content_digest,
-                        remote_pinned_ids,
+                        pinned_ids,
                     ),
                 );
             *dirty_self_doc = true;
@@ -3860,11 +3795,33 @@ fn sync_game_once(
             }
         };
 
+        let ctx = UploadContext {
+            data_dir,
+            transport,
+            identity: &snap.identity,
+            work_key: &snap.work_key,
+            sync_set_id: &ssid,
+        };
+        let incoming = match pins::receive(&ctx, &working_state, local_set, &remote_cands, &staged)
+        {
+            Ok(pins) => pins,
+            Err(reason) => {
+                outcomes.push(SetSyncOutcome::Skipped {
+                    sync_set_id: ssid,
+                    reason,
+                });
+                continue;
+            }
+        };
+
+        let received_pins = incoming.report(local_set, &ssid);
+
         // Phase 3 (locked per-set commit): isolates failures per set.
         match phase3_commit_one_set(
             game,
             &snap.work_key,
             staged,
+            incoming,
             roots,
             reg_io,
             is_game_running,
@@ -3874,6 +3831,13 @@ fn sync_game_once(
             &mut dirty_self_doc,
         ) {
             Ok(mut outcome) => {
+                if matches!(
+                    outcome,
+                    SetSyncOutcome::UpToDate { .. } | SetSyncOutcome::Pushed { .. }
+                ) && let Some(received) = received_pins
+                {
+                    outcome = received;
+                }
                 if let SetSyncOutcome::Conflict(conflict) = &mut outcome {
                     conflict.observed_heads = conflict.snapshot(&remote_docs)?;
                 }
@@ -4678,7 +4642,7 @@ pub(crate) fn build_local_device_heads_doc(
                 .into_iter()
                 .filter(|r| r.kind == RevisionKind::Manual && r.pinned)
                 .take(MAX_PINNED_REVS)
-                .map(|r| migration::portable_pin(&state, r).rev_id)
+                .map(|r| pins::passive_id(&state, &work_key, head_rev_id, r))
                 .collect();
             latest_updated = latest_updated.max(meta.updated_at);
             works.entry(work_key.clone()).or_default().insert(
@@ -4747,22 +4711,17 @@ pub(crate) fn load_local_remote_revision(
             continue;
         };
         for set_id in &index.set_ids {
-            let local_id = migration::local_id(&state, set_id, rev_id);
-            let Some(mut rev) = load_revision(data_dir, set_id, local_id) else {
+            let Some(mut meta) = load_set_meta(data_dir, set_id) else {
                 continue;
             };
-            let Some(mut meta) = load_set_meta(data_dir, set_id) else {
+            let Some((mut rev, kind)) = pins::resolve(data_dir, &state, &meta, &work_key, rev_id)
+            else {
                 continue;
             };
             let Ok(ssid) = ensure_sync_set_id(data_dir, &index, &mut meta) else {
                 continue;
             };
             rev.rev_id = rev_id.to_owned();
-            let kind = if rev.kind == RevisionKind::Manual && rev.pinned {
-                SyncRevisionKind::ManualPinned
-            } else {
-                SyncRevisionKind::Head
-            };
             let parent_refs = collect_parent_refs(data_dir, &meta.set_id, &rev);
             let known = state
                 .set_ancestors
@@ -4837,12 +4796,15 @@ pub(crate) fn capture_active_head_after_run(
 #[cfg(test)]
 mod tests {
     mod many;
+    mod pins;
     #[cfg(windows)]
     mod windows;
 
     use super::*;
     use crate::save_archive::{GroupHint, PortableRegTree, SnapshotFile};
-    use crate::save_sets::{delete_save_set_core, rename_save_set_core, save_game_sets};
+    use crate::save_sets::{
+        create_save_set_core, delete_save_set_core, rename_save_set_core, save_game_sets,
+    };
     use crate::saves::{Anchor, LocationKind, TrackSource, TrackedLocation};
     use std::sync::Arc;
     use std::time::Duration;

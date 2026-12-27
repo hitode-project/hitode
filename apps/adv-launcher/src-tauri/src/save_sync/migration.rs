@@ -101,16 +101,20 @@ pub(super) fn rebind_pins(
         .iter()
         .filter(|rev| rev.kind == RevisionKind::Manual && rev.pinned)
     {
-        let portable = format!(
-            "pin_{}",
-            crate::save_archive::sha256_hex(format!("{}:{work}", pin.rev_id).as_bytes())
-        );
+        let portable = pin_id(work, &pin.rev_id);
         state
             .pin_aliases
             .entry(set.to_owned())
             .or_default()
             .insert(pin.rev_id.clone(), portable);
     }
+}
+
+pub(super) fn pin_id(work: &str, id: &str) -> String {
+    format!(
+        "pin_{}",
+        crate::save_archive::sha256_hex(format!("{id}:{work}").as_bytes())
+    )
 }
 
 pub(super) fn portable_pin(state: &SyncLocalState, mut rev: SaveRevision) -> SaveRevision {
