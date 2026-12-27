@@ -101,6 +101,10 @@ fn locale_command(le: &Path, exe: &Path, guid: &str, args: &str) -> io::Result<C
 }
 
 impl Process {
+    pub(super) fn observe(&self, journal: &mut super::WriteJournal, folder: &Path) {
+        journal.attach(self.id, self.handle.as_raw_handle(), folder)
+    }
+
     pub(super) fn launch(exe: &Path, cwd: &Path, args: &str) -> io::Result<Self> {
         let mut command = Command::new(exe);
         command.current_dir(cwd);

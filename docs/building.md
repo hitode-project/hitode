@@ -244,6 +244,15 @@ Wine, the guest runtime and FFmpeg. From the checkout root, run
 to embed the frontend in the executable. Omit `--release` for an isolated
 desktop smoke test. Use the browser preview for the simulated overlay.
 
+The NSIS installer offers current-user and all-users installations. In the
+default Program Files directory the all-users install registers Hitode Save
+Observer under LocalService. It runs the same image in service mode without a
+webview and opens an ETW session only while a local player requests observation.
+The launcher, game and Locale Emulator continue to run as the player. Per-user
+and portable installs can still collect file candidates without elevation.
+When ETW providers are unavailable, registry hints from paired saves and local
+approvals remain usable. The uninstaller removes the machine service.
+
 For a Windows smoke test, use a disposable program that writes a slot under
 `savedata`. Add it, copy the launch command and run it. Check the play session
 and automatic backup. Close the library and verify its WebView2 processes exit.

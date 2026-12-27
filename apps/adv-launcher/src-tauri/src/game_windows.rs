@@ -142,12 +142,13 @@ fn watch(
     process: Process,
     lease: Lease,
     revert: Option<String>,
-    (started, journal): (Instant, WriteJournal),
+    (started, mut journal): (Instant, WriteJournal),
 ) {
     *app.state::<Sessions>().0.lock().unwrap() = Some(id.clone());
     tray::refresh(&app);
     let _ = app.emit("game_started", &id);
     tauri::async_runtime::spawn_blocking(move || {
+        process.observe(&mut journal, &folder);
         let result = process.wait(&folder);
         finish(&app, &id, started, result, lease, revert, journal.finish());
     });

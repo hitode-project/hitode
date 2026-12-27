@@ -128,6 +128,14 @@ fn post_text(text: String) -> Result<usize, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(windows)]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--save-observer-service")
+    {
+        saves::windows::journal::service::run();
+        return;
+    }
     #[cfg(mobile)]
     adv_shell::init_system_log();
     #[cfg(target_os = "ios")]

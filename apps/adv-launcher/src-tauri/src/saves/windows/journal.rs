@@ -1,6 +1,9 @@
 //! A game session owns its watches. Directory events have no writer identity,
 //! so even a convincing save name outside the game stays a local suggestion.
 mod directories;
+mod etw;
+mod native;
+pub(crate) mod service;
 use super::*;
 use crate::saves::{Observation, ObservationCandidate, is_known_save_dir_name};
 use std::collections::BTreeSet;
@@ -12,12 +15,14 @@ use std::thread::{self, JoinHandle};
 pub(crate) enum Coverage {
     #[default]
     Limited,
+    Process,
     Incomplete,
 }
 
 impl Coverage {
     pub(crate) fn label(self) -> &'static str {
         match self {
+            Self::Process => "process",
             Self::Limited => "limited",
             Self::Incomplete => "incomplete",
         }
@@ -26,6 +31,7 @@ impl Coverage {
 
 #[derive(Default)]
 pub(crate) struct Evidence {
+    keys: BTreeSet<String>,
     files: BTreeSet<(Anchor, String)>,
     coverage: Coverage,
 }
@@ -125,6 +131,15 @@ impl Evidence {
         obs: &mut Observation,
     ) {
         local.discovery = Some(self.coverage);
+        for key in self.keys {
+            if local.registry_hints.len() < 64
+                && !local.registry_hints.contains(&key)
+                && !local.registry.iter().any(|k| ci_eq(k, &key))
+                && !profile.registry_keys.iter().any(|k| ci_eq(&k.path, &key))
+            {
+                local.registry_hints.push(key);
+            }
+        }
         let mut pending = BTreeSet::new();
         for (anchor, path) in self.files {
             if is_ignored(profile, anchor, &path) || local.allows(anchor, &path, LocationKind::File)
@@ -178,7 +193,13 @@ impl Evidence {
     }
 }
 
+enum Observer {
+    Direct(etw::Trace),
+    Installed(service::Broker),
+}
+
 pub(crate) struct WriteJournal {
+    trace: Option<(Observer, PathBuf)>,
     stop: Option<Sender<()>>,
     thread: Option<JoinHandle<Evidence>>,
 }
@@ -202,20 +223,45 @@ impl WriteJournal {
             .ok();
         let _ = started.recv_timeout(std::time::Duration::from_secs(2));
         Self {
+            trace: None,
             stop: Some(stop),
             thread,
         }
     }
 
+    pub(crate) fn attach(
+        &mut self,
+        pid: u32,
+        handle: windows_sys::Win32::Foundation::HANDLE,
+        folder: &Path,
+    ) {
+        self.trace = native::folder(handle)
+            .and_then(|parent| etw::Trace::start(pid, parent))
+            .map(Observer::Direct)
+            .or_else(|| service::Broker::connect(pid).map(Observer::Installed))
+            .map(|trace| (trace, folder.to_path_buf()));
+    }
+
     pub(crate) fn finish(mut self) -> Evidence {
         self.stop.take();
-        self.thread
+        let mut evidence = self
+            .thread
             .take()
             .and_then(|t| t.join().ok())
             .unwrap_or_else(|| Evidence {
                 coverage: Coverage::Incomplete,
                 ..Default::default()
-            })
+            });
+        if let Some((trace, folder)) = self.trace.take() {
+            match trace {
+                Observer::Direct(trace) => evidence.include(trace.finish(), &folder),
+                Observer::Installed(pipe) => match pipe.finish() {
+                    Some(changes) => evidence.include(changes, &folder),
+                    None => evidence.coverage = Coverage::Incomplete,
+                },
+            }
+        }
+        evidence
     }
 }
 

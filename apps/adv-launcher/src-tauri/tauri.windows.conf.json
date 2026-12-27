@@ -1,5 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installMode": "both",
+        "installerHooks": "build/observer.nsh"
+      }
+    }
+  },
   "app": {
     "windows": [
       {

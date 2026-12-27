@@ -711,6 +711,12 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+### HOST-SAVE-16 Process attribution for native saves
+
+**Rule**: The machine observer MUST accept only local connections from its installed launcher image for a target in the same user account and session. Process evidence MUST exclude unrelated writers and other users' registry paths. New paths outside the game and new registry trees remain candidates until approved on this computer.
+**Applies to**: Launcher, Windows
+**Verification**: Test
+
 ### HOST-SAVE-15 Native write journal
 
 **Rule**: Windows MUST confine automatic observation to the game session and retain only bounded save candidates. Directory notifications alone MUST NOT authorize new destinations or registry keys. An unavailable observer or lost events MUST leave known backups usable and report limited or incomplete coverage.
