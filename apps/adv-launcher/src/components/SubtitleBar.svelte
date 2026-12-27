@@ -5,7 +5,7 @@
   import { t } from "../lib/i18n.svelte";
   import { MAC_SHORTCUTS } from "../lib/key-layouts";
   import { EASE, MOTION } from "../lib/motion";
-  import { region } from "../lib/overlay";
+  import { region, schedule } from "../lib/overlay";
   import { prefs, savePrefs, subtitleBackground, translationColor } from "../lib/prefs.svelte";
   import { reduced } from "../lib/reduced-motion";
   import type { SubtitleReader } from "../lib/subtitle-reader.svelte";
@@ -114,7 +114,10 @@
   $effect.pre(() => {
     void [text, translation, problem, waiting, needsConfirmation, alternatives, showOriginal, style.scale, style.width, style.locked, width, height, translatable];
     if (bar) before ??= look(bar);
-    void tick().then(arrange);
+    void tick().then(() => {
+      arrange();
+      schedule();
+    });
   });
   let drag: {
     id: number;

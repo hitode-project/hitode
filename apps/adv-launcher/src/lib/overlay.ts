@@ -144,7 +144,8 @@ export function describe(): OverlayInput {
   };
 }
 
-function schedule(): void {
+/** Publish the regions again. Needed where they move without a change of size or class, as when only text changed. */
+export function schedule(): void {
   if (frame || typeof requestAnimationFrame === "undefined") return;
   frame = requestAnimationFrame(flush);
 }
