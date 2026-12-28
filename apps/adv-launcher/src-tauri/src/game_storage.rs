@@ -948,16 +948,15 @@ fn location(app: &AppHandle, folder: &Path) -> Reply<Location> {
             cache_bytes: 0,
         });
     }
+    #[cfg(target_os = "android")]
+    let can_reveal = folder.is_dir()
+        && crate::saves::can_reveal_resolved_path(folder, &crate::saves::drive_c_for(app), &root);
+    #[cfg(not(target_os = "android"))]
+    let can_reveal = cfg!(desktop) && folder.is_dir();
     Ok(Location {
         kind: "external",
         display_path: folder.to_path_buf(),
-        can_reveal: folder.is_dir()
-            && (cfg!(desktop)
-                || crate::saves::can_reveal_resolved_path(
-                    folder,
-                    &crate::saves::drive_c_for(app),
-                    &root,
-                )),
+        can_reveal,
         copy: None,
         cache_bytes: 0,
     })
