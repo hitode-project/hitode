@@ -288,6 +288,7 @@ fn server_read(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 .get_or_default::<AsyncReads>()
                 .0
                 .insert(io, (buffer, length));
+            nsi::serve(env)?;
         }
         write_bytes(env, buffer, &bytes[..size])?;
         if reply.wait != 0 && reply.header.error != PENDING {
@@ -332,7 +333,9 @@ pub(super) fn server_write(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             .read(buffer, &mut bytes)
             .map_err(|_| status::ACCESS_VIOLATION)?;
         let (reply, _) = server::request(env, &mut request, &[&bytes], &mut [])?;
-        if reply.wait != 0 && reply.header.error != PENDING {
+        if reply.header.error == PENDING {
+            nsi::serve(env)?;
+        } else if reply.wait != 0 {
             write_u32(env, io, reply.header.error)?;
             write_u32(env, io + 4, reply.size)?;
         }
@@ -676,7 +679,9 @@ pub fn flush_ex(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                     ..Default::default()
                 };
                 let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
-                if reply.event != 0 && reply.header.error != PENDING {
+                if reply.header.error == PENDING {
+                    nsi::serve(env)?;
+                } else if reply.event != 0 {
                     set_iosb(env, io, reply.header.error, 0)?;
                 }
                 Ok((reply.header.error, reply.event))

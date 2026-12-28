@@ -4,7 +4,7 @@
 pub(crate) mod information;
 mod io;
 pub mod network;
-mod nsi;
+pub(crate) mod nsi;
 mod probes;
 mod recent;
 mod socket;
@@ -344,7 +344,7 @@ impl Open {
 
     /// Opens the file and returns the Information value.
     fn open(&self, env: &mut Env<'_>) -> Result<u32, Error> {
-        let attributes = Attributes::read(env, self.attributes)?;
+        let mut attributes = Attributes::read(env, self.attributes)?;
         let name = attributes
             .name
             .as_deref()
@@ -373,8 +373,10 @@ impl Open {
             }
             Lookup::Missing(host) => (host, true),
             Lookup::Device => {
-                if attributes.root == 0 {
-                    nsi::attach(env, name)?;
+                if attributes.root == 0
+                    && let Some(device) = nsi::attach(env, name)?
+                {
+                    attributes.name = Some(device);
                 }
                 let mut request = OpenFileObjectRequest {
                     access: self.access,

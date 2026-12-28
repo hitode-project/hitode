@@ -25,6 +25,8 @@ server retains ownership of the sockets, readiness queues and completion state.
 
 Wine serves this device from a driver process, and a machine holds one process.
 The platform registers the device with the server on its first open instead.
+Each process has a device of its own, since the processes of a session share the
+server's namespace and each answers only its own requests.
 
 ### NT-NSI-2 Fixed network identity
 

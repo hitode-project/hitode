@@ -1,4 +1,5 @@
 /* Build: i686-w64-mingw32-gcc -mcrtdll=msvcrt-os -O2 network_adapters.c -o network_adapters.exe -liphlpapi -lws2_32 */
+#define _WIN32_WINNT 0x0600
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -8,7 +9,14 @@
 #define CHECK(condition) do { step++; if (!(condition)) { \
     printf("step %d: error %lu\n", step, error); return step; } } while (0)
 
-int main(void)
+/* Exits with a change notification pending. */
+static DWORD WINAPI notify(void *overlapped)
+{
+    HANDLE handle;
+    return NotifyAddrChange(&handle, overlapped) != ERROR_IO_PENDING;
+}
+
+int main(int argc, char **argv)
 {
     int step = 0;
     DWORD error = 0;
@@ -35,6 +43,9 @@ int main(void)
     CHECK(error == 0);
     error = ConvertInterfaceLuidToIndex(&luid, &index);
     CHECK(error == 0 && index == ethernet->Index);
+    MIB_IPINTERFACE_ROW entry = {.Family = AF_INET, .InterfaceLuid = luid};
+    error = GetIpInterfaceEntry(&entry);
+    CHECK(error == 0 && entry.InterfaceIndex == ethernet->Index);
     size = 0;
     error = GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &size);
     CHECK(error == ERROR_BUFFER_OVERFLOW);
@@ -75,5 +86,23 @@ int main(void)
     CHECK(!GetOverlappedResult(handle, &overlapped, &done, FALSE));
     error = GetLastError();
     CHECK(error == ERROR_OPERATION_ABORTED);
+
+    /* A thread's exit cancels its notification. */
+    OVERLAPPED orphan = {.hEvent = CreateEventA(NULL, TRUE, FALSE, NULL)};
+    HANDLE thread = CreateThread(NULL, 0, notify, &orphan, 0, NULL);
+    CHECK(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
+    CHECK(GetExitCodeThread(thread, &done) && done == 0);
+    CHECK(WaitForSingleObject(orphan.hEvent, 5000) == WAIT_OBJECT_0);
+
+    /* A second process sees the same while this one holds the device. */
+    if (argc == 1) {
+        char command[MAX_PATH + 8];
+        STARTUPINFOA startup = {.cb = sizeof(startup)};
+        PROCESS_INFORMATION child;
+        snprintf(command, sizeof(command), "\"%s\" child", argv[0]);
+        CHECK(CreateProcessA(NULL, command, NULL, NULL, FALSE, 0, NULL, NULL, &startup, &child));
+        CHECK(WaitForSingleObject(child.hProcess, 20000) == WAIT_OBJECT_0);
+        CHECK(GetExitCodeProcess(child.hProcess, &error) && error == 0);
+    }
     return 0;
 }

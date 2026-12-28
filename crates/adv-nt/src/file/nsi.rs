@@ -12,11 +12,11 @@
 use adv_machine::Env;
 
 use crate::protocol::{
-    CreateDeviceManagerRequest, CreateDeviceRequest, CreateSymlinkRequest,
-    GetNextDeviceRequestRequest, SetIrpResultRequest,
+    CreateDeviceManagerRequest, CreateDeviceRequest, GetNextDeviceRequestRequest,
+    SetHandleInfoRequest, SetIrpResultRequest,
 };
+use crate::server;
 use crate::status::{self, Error, Status};
-use crate::{object::Attributes, server};
 
 const PENDING: Status = 0x103;
 const BUFFER_OVERFLOW: Status = 0x8000_0005;
@@ -29,8 +29,10 @@ struct Device {
     notifications: Vec<u32>,
 }
 
-/// Registers the device before the open of `name` when it names it.
-pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<(), Error> {
+/// Registers the device before an open of `name`, and returns the name to
+/// open. The processes of a session share the server's namespace, and each
+/// answers only its own requests, so each has a device of its own.
+pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<Option<Vec<u16>>, Error> {
     let name = String::from_utf16_lossy(name);
     let named = [
         r"\??\Nsi",
@@ -40,8 +42,14 @@ pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<(), Error> {
     ]
     .iter()
     .any(|device| name.eq_ignore_ascii_case(device));
-    if !named || env.ext.try_get::<Device>().is_some() {
-        return Ok(());
+    if !named {
+        return Ok(None);
+    }
+    let device: Vec<u16> = format!(r"\Device\Nsi-{:x}", env.sys.pid)
+        .encode_utf16()
+        .collect();
+    if env.ext.try_get::<Device>().is_some() {
+        return Ok(Some(device));
     }
     let mut request = CreateDeviceManagerRequest {
         access: 0x10_0000, // SYNCHRONIZE
@@ -50,37 +58,28 @@ pub(super) fn attach(env: &mut Env<'_>, name: &[u16]) -> Result<(), Error> {
     let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
     status::check(reply.header.error)?;
     let manager = reply.handle;
-    let device: Vec<u8> = r"\Device\Nsi"
-        .encode_utf16()
-        .flat_map(u16::to_le_bytes)
-        .collect();
+    let bytes: Vec<u8> = device.iter().copied().flat_map(u16::to_le_bytes).collect();
     let mut request = CreateDeviceRequest {
         user_ptr: 1,
         manager,
         ..Default::default()
     };
-    let (reply, _) = server::request(env, &mut request, &[&device], &mut [])?;
+    let (reply, _) = server::request(env, &mut request, &[&bytes], &mut [])?;
     status::check(reply.header.error)?;
-    let link = Attributes {
-        root: 0,
-        attributes: 0x10 | 0x40 | 0x80, // OBJ_PERMANENT | OBJ_CASE_INSENSITIVE | OBJ_OPENIF
-        name: Some(r"\??\Nsi".encode_utf16().collect()),
-        security: Vec::new(),
-    };
-    let mut request = CreateSymlinkRequest {
-        access: 0xf0001, // SYMBOLIC_LINK_ALL_ACCESS
+    // The handle is the platform's, but guests close handles by number.
+    let mut request = SetHandleInfoRequest {
+        handle: manager,
+        flags: 2, // HANDLE_FLAG_PROTECT_FROM_CLOSE
+        mask: 2,
         ..Default::default()
     };
-    let (reply, _) = server::request(env, &mut request, &[&link.wire(), &device], &mut [])?;
-    if reply.header.error != status::OBJECT_NAME_EXISTS {
-        status::check(reply.header.error)?;
-    }
-    server::close(env, reply.handle)?;
+    let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+    status::check(reply.header.error)?;
     env.ext.insert(Device {
         manager,
         notifications: Vec::new(),
     });
-    Ok(())
+    Ok(Some(device))
 }
 
 /// How the driver ends one request.
@@ -92,7 +91,7 @@ enum Answer {
 }
 
 /// Answers every request the server has queued for the device.
-pub(super) fn serve(env: &mut Env<'_>) -> Result<(), Error> {
+pub(crate) fn serve(env: &mut Env<'_>) -> Result<(), Error> {
     let Some(manager) = env.ext.try_get::<Device>().map(|device| device.manager) else {
         return Ok(());
     };
@@ -476,7 +475,7 @@ fn ip_interface(interface: &Interface, v6: bool) -> Row {
             .u32(124, 64)
             .0,
         Record::new(88)
-            .u32(4, interface.index)
+            .u32(0, interface.index)
             .u32(16, loopback.into())
             .0,
         vec![0; 32],
@@ -592,6 +591,20 @@ mod tests {
                 Table::find(&module(low), number).err(),
                 Some(status::NOT_SUPPORTED)
             );
+        }
+    }
+
+    // spec: NT-NSI-1
+    #[test]
+    fn every_view_of_an_interface_has_its_index() {
+        for (low, number, column, offset) in
+            [(0x11, 0, 3, 0), (0x11, 2, 0, 0), (0, 7, 2, 0), (1, 7, 2, 0)]
+        {
+            let table = Table::find(&module(low), number).ok().unwrap();
+            let indexes: Vec<u32> = (table.rows.iter())
+                .map(|row| word(&row[column], offset))
+                .collect();
+            assert_eq!(indexes, [LOOPBACK.index, ETHERNET.index]);
         }
     }
 
