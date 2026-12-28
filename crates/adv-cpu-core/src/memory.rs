@@ -1416,8 +1416,9 @@ impl Memory {
     /// permissions, code and the owner's own accesses are unaffected.
     /// Trapped pages are soft pages: they carry SHARED and stay out of the
     /// window. The owner calls this again before each entry, since a mapping
-    /// change drops the mark.
-    pub fn trap_pages(&mut self, pages: impl Iterator<Item = u32>) -> Result<(), String> {
+    /// change drops the mark. Returns the pages trapped for the first time:
+    /// code that folded a word of theirs must be translated again.
+    pub fn trap_pages(&mut self, pages: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
         let mut slots = [0; 4];
         let mut count = 0;
         for page in pages {
@@ -1431,7 +1432,7 @@ impl Memory {
         let wanted = &slots[..count];
         if self.fast.trapped == wanted && wanted.iter().all(|&page| self.perms[page] & SHARED != 0)
         {
-            return Ok(());
+            return Ok(Vec::new());
         }
         for page in std::mem::replace(&mut self.fast.trapped, wanted.to_vec()) {
             if !wanted.contains(&page) {
@@ -1444,11 +1445,24 @@ impl Memory {
                 self.refresh_trap(page)?;
             }
         }
+        let mut first = Vec::new();
         for &page in wanted {
             Arc::make_mut(&mut self.perms)[page] |= SHARED;
             self.refresh_trap(page)?;
+            if !self.fast.observed.contains(&page) {
+                self.fast.observed.push(page);
+                first.push((page * PAGE_SIZE) as u32);
+            }
         }
-        Ok(())
+        Ok(first)
+    }
+
+    /// Whether translated code may take the word at `addr` as a constant,
+    /// which a page that was ever trapped does not allow.
+    pub fn foldable(&self, addr: u32, len: u32) -> bool {
+        self.fast.observed.is_empty()
+            || !(addr as usize / PAGE_SIZE..=(addr.wrapping_add(len - 1)) as usize / PAGE_SIZE)
+                .any(|page| self.fast.observed.contains(&page))
     }
 
     /// Republishes the access classes of `page` and ends current grants.

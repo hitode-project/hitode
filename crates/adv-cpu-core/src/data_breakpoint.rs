@@ -40,9 +40,26 @@ fn watches(regs: &[u32; 6]) -> impl Iterator<Item = Watch> + '_ {
     })
 }
 
+fn repeated_string(instruction: &Instruction) -> bool {
+    instruction.is_string_instruction()
+        && (instruction.has_rep_prefix() || instruction.has_repne_prefix())
+}
+
 impl CpuState {
     pub fn has_data_breakpoints(&self) -> bool {
         watches(&self.debug_regs).next().is_some()
+    }
+
+    /// Whether EIP is at a repeated string instruction. After one of its
+    /// elements ran, the instruction is then unfinished.
+    pub fn at_repeated_string(&self, memory: &Memory) -> bool {
+        repeated_string(&self.next_instruction(memory))
+    }
+
+    fn next_instruction(&self, memory: &Memory) -> Instruction {
+        let mut bytes = [0; 15];
+        let (len, _) = memory.peek(self.eip, &mut bytes);
+        Decoder::with_ip(32, &bytes[..len], u64::from(self.eip), DecoderOptions::NONE).decode()
     }
 
     /// The page addresses that hold watched bytes.
@@ -53,14 +70,8 @@ impl CpuState {
     /// Bitmask of the data breakpoints the instruction at EIP touches when it
     /// completes from this state, one element for a repeated string.
     pub fn data_breakpoint_hit(&self, memory: &Memory) -> u32 {
-        let mut bytes = [0; 15];
-        let (len, _) = memory.peek(self.eip, &mut bytes);
-        let mut decoder =
-            Decoder::with_ip(32, &bytes[..len], u64::from(self.eip), DecoderOptions::NONE);
-        let instruction = decoder.decode();
-        let repeated = instruction.is_string_instruction()
-            && (instruction.has_rep_prefix() || instruction.has_repne_prefix());
-        if instruction.is_invalid() || repeated && self.regs[1] == 0 {
+        let instruction = self.next_instruction(memory);
+        if instruction.is_invalid() || repeated_string(&instruction) && self.regs[1] == 0 {
             return 0;
         }
         let bit = bit_offset(&instruction, self);

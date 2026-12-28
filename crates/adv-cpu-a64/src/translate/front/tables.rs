@@ -77,7 +77,7 @@ pub(super) fn prepare(work: &mut Unit, memory: &Memory) {
             continue;
         };
         let len = n * 4;
-        if !image(&work.images, disp, len) {
+        if !image(&work.images, disp, len) || !memory.foldable(disp, len) {
             continue;
         }
         let Ok(range) = memory.committed(disp, len as usize) else {

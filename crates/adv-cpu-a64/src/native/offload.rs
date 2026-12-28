@@ -1442,6 +1442,11 @@ impl<'a, U, R> Session<'a, U, R> {
             return None;
         }
         let (job, policy) = self.job(key)?;
+        if cpu.has_data_breakpoints() {
+            // Pages trap only while their thread runs on the owner.
+            policy.back_off(REOFFER);
+            return None;
+        }
         let iteration = policy.iteration();
         let Some(ranges) = self
             .admission

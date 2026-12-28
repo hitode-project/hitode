@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <windows.h>
 
-enum { READ_WRITE = 3, WRITE = 1 };
+enum { READ_WRITE = 3, WRITE = 1, EXECUTE = 0 };
 
 /* The watched bytes and plain data share a page, as do code and data in a
    packed image. */
@@ -19,6 +19,10 @@ static LONG CALLBACK handler(EXCEPTION_POINTERS *info)
     hit_eip = info->ContextRecord->Eip;
     hit_flags = info->ContextRecord->EFlags;
     hit_address = (DWORD)info->ExceptionRecord->ExceptionAddress;
+    /* An execution breakpoint repeats until its handler sets RF. */
+    for (int slot = 0; slot < 4; slot++)
+        if (hit_dr6 >> slot & 1 && !(info->ContextRecord->Dr7 >> (16 + 4 * slot) & 3))
+            info->ContextRecord->EFlags |= 0x10000;
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
@@ -49,6 +53,26 @@ static void __attribute__((noinline)) store(volatile void *at, DWORD value)
     __asm__ volatile("movl %1, (%0)" :: "r"(at), "r"(value) : "memory");
 }
 
+extern char fill_instruction[];
+
+/* Fills with a string instruction whose address is fill_instruction. */
+static void __attribute__((noinline)) fill(volatile void *to, DWORD count)
+{
+    __asm__ volatile("cld\n_fill_instruction:\n\trep stosl" : "+D"(to), "+c"(count)
+                     : "a"(9) : "memory");
+}
+
+static void nothing(void)
+{
+}
+
+static void (*volatile function)(void) = nothing;
+
+static void __attribute__((noinline)) call_function(void)
+{
+    __asm__ volatile("call *%0" :: "m"(function) : "eax", "ecx", "edx", "memory");
+}
+
 static DWORD WINAPI other_thread(void *at)
 {
     return load(at, &(DWORD){0});
@@ -67,7 +91,7 @@ int main(void)
     store(page + 0x100, 0x11223344);
     /* Translate the accesses before anything is watched. */
     for (int i = 0; i < 2000; i++)
-        value += load(page + 0x100, &next);
+        value += load(page + 0x100, &next), call_function();
 
     /* A load traps after it completes. */
     watch(0, page + 0x102, READ_WRITE, 1);
@@ -104,11 +128,27 @@ int main(void)
     __asm__ volatile("movl %%esp, %%ecx\n\tleal 4(%0), %%esp\n\tpushl $7\n\tmovl %%ecx, %%esp"
                      :: "r"(&slot) : "ecx", "memory");
     CHECK(hits == 1 && slot == 7);
-    void *to = (void *)(page + 0x200);
-    DWORD count = 64;
+
+    /* A repeated string stops between its elements with RF set, and after
+       its last element like any other instruction. */
     watch(0, page + 0x210, WRITE, 4);
-    __asm__ volatile("cld\n\trep stosl" : "+D"(to), "+c"(count) : "a"(9) : "memory");
-    CHECK(hits == 1 && count == 0 && page[0x2fc] == 9);
+    fill(page + 0x200, 64);
+    CHECK(hits == 1 && page[0x2fc] == 9);
+    CHECK(hit_eip == (DWORD)fill_instruction && hit_flags & 0x10000);
+    watch(0, page + 0x2fc, WRITE, 4);
+    fill(page + 0x200, 64);
+    CHECK(hits == 1);
+    CHECK(hit_eip == (DWORD)fill_instruction + 2 && !(hit_flags & 0x10000));
+    watch(0, fill_instruction, EXECUTE, 1);
+    fill(page + 0x200, 64);
+    CHECK(hits == 1);
+    CHECK(hit_eip == (DWORD)fill_instruction && !(hit_flags & 0x10000));
+
+    /* An indirect call reads its slot. */
+    watch(0, &function, READ_WRITE, 4);
+    for (int i = 0; i < 100; i++)
+        call_function();
+    CHECK(hits == 100 && hit_eip == (DWORD)nothing);
 
     /* Breakpoints belong to one thread. */
     watch(0, page + 0x100, READ_WRITE, 4);

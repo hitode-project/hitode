@@ -195,13 +195,6 @@ pub fn deliver(env: &mut Env<'_>, event: Exception, mut checkpoint: Checkpoint) 
         record.information[0] = 0;
     }
     mapping::normalize_context(&record, &mut checkpoint.state);
-    if record.code == 0x8000_0004 {
-        // An execution breakpoint is a fault: RF lets its instruction run.
-        let [.., dr6, dr7] = env.cpu.debug_registers();
-        if (0..4).any(|slot| dr6 >> slot & 1 != 0 && dr7 >> (16 + 4 * slot) & 3 == 0) {
-            checkpoint.state.eflags |= 1 << 16;
-        }
-    }
     enter_dispatcher(env, checkpoint, &record, &[])
 }
 

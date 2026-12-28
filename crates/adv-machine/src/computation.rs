@@ -141,9 +141,11 @@ impl<B: Backend> Machine<B> {
         // leave the registers it started from there.
         self.save_loaded();
         let mut result = (0, true);
-        self.computation
-            .offered
-            .retain(|&id| self.sys.context(id).is_ready());
+        // New debug registers take effect when their context is loaded.
+        self.computation.offered.retain(|&id| {
+            let context = self.sys.context(id);
+            context.is_ready() && context.pending_debug_regs.is_none()
+        });
         if !self.computation.offered.is_empty() {
             let timer = (!self.sys.clock.is_virtual())
                 .then(|| self.sys.next_deadline())
@@ -875,6 +877,67 @@ mod tests {
             .collect();
         assert!(done.iter().any(|line| line.ends_with("\t0")), "{trace}");
         assert!(done.iter().any(|line| line.ends_with("\t1")), "{trace}");
+    }
+
+    // spec: WINE-THR-6 A64-MEM-15
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn a_context_with_data_breakpoints_computes_on_the_owner() {
+        let _workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        const OUTPUT: u32 = 0x0060_0000;
+        const SPACE: u32 = 0x10_0000;
+        const COUNT: u32 = 160_000;
+        // The second context's last store.
+        const WATCHED: u32 = OUTPUT + SPACE + (COUNT - 1) * 4;
+        // Armed before the context runs, or while its offer is held.
+        for held in [false, true] {
+            let mut m = machine(true);
+            m.cpu.set_async_compilation(false);
+            m.cpu.map(CODE, 4096, Prot::RX).unwrap();
+            m.cpu.map(OUTPUT, SPACE * 2, Prot::RW).unwrap();
+            let mut code = Asm::new(CODE);
+            // nop; head: mov [edi],eax; add edi,4
+            code.bytes
+                .extend_from_slice(&[0x90, 0x89, 0x07, 0x83, 0xc7, 4]);
+            code.dec_ecx().jnz(CODE + 1).ret();
+            m.cpu.write(CODE, &code.bytes).unwrap();
+            for id in 0..2 {
+                let context = m.spawn("test", CODE, &[], 0x1_0000).unwrap();
+                assert!(m.sys.set_initial_registers(
+                    context,
+                    &[
+                        (Reg::Eax, id + 1),
+                        (Reg::Ecx, COUNT),
+                        (Reg::Edi, OUTPUT + id * SPACE)
+                    ]
+                ));
+            }
+            let armed = Some([WATCHED, 0, 0, 0, 0, 0xf_0001]);
+            if !held {
+                m.sys.contexts[1].pending_debug_regs = armed;
+            }
+            let mut offered = !held;
+            let stop = loop {
+                // A short slice ends with the offer held; a long one lets a
+                // job reach the watched store.
+                let slice = Duration::from_micros(if offered { 1_000_000 } else { 5 });
+                match m.run_slice(slice) {
+                    crate::SliceResult::Yielded => {
+                        if !offered && m.computation.holds(1) {
+                            m.sys.contexts[1].pending_debug_regs = armed;
+                            offered = true;
+                        }
+                    }
+                    stop => break stop,
+                }
+            };
+            assert!(offered, "no slice ended with the offer held");
+            let crate::SliceResult::Complete(RunResult::Failed(error)) = stop else {
+                panic!("held {held}: {stop:?}");
+            };
+            let trap = format!("Trap {{ vector: 1, pc: {} }}", CODE + 3);
+            assert!(error.ctx == 1 && error.message.contains(&trap), "{error:?}");
+        }
     }
 
     // spec: PROC-MACH-1 A64-TR-9

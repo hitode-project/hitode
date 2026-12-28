@@ -25,6 +25,8 @@ pub struct FastPermissions {
     selective: bool,
     /// Pages every data access leaves to the owner; see `Memory::trap_pages`.
     pub(super) trapped: Vec<usize>,
+    /// Every page trapped so far, whose words translated code never folds.
+    pub(super) observed: Vec<usize>,
     /// Address-space table for windows whose guest base is nonzero.
     native: Option<Table>,
     body: Option<Table>,
@@ -43,6 +45,7 @@ impl FastPermissions {
             dirty: BTreeMap::new(),
             selective: false,
             trapped: Vec::new(),
+            observed: Vec::new(),
             native: None,
             body: None,
             version: 0,
