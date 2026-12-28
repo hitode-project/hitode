@@ -35,8 +35,7 @@ The rules are in [execution.md](../../docs/spec/execution.md) and [a64.md](../..
 
 The a64 engine executes first visits and translates hot traces directly to AArch64.
 Guest registers live in fixed host registers, and guest memory uses a guarded
-window with recovery side tables. Its design is described in
-[`adv-cpu-a64`](../adv-cpu-a64/README.md).
+window with recovery side tables. See the [`adv-cpu-a64` module map](../../ARCHITECTURE.md#adv-cpu-a64).
 
 ```sh
 cargo test --release -p adv-cpu

@@ -25,6 +25,8 @@ pub(super) struct Round {
     /// The contexts that ran while this round was held.
     served: Vec<CtxId>,
     delivery: Option<u64>,
+    #[cfg(test)]
+    interrupt_on_offer: Option<(CtxId, WakeEvent)>,
 }
 
 impl Round {
@@ -59,6 +61,12 @@ impl Round {
             return;
         }
         self.offered.push(id);
+        #[cfg(test)]
+        if let Some((target, wake)) = &self.interrupt_on_offer
+            && id == *target
+        {
+            wake.signal();
+        }
         if self.offered.len() == 1 {
             self.await_peers(sys);
         }
@@ -879,6 +887,23 @@ mod tests {
         assert!(done.iter().any(|line| line.ends_with("\t1")), "{trace}");
     }
 
+    #[cfg(target_arch = "aarch64")]
+    fn run_until_offer(m: &mut Machine<Cpu>) {
+        // Give context 1 a computing peer and interrupt before the round can drain.
+        m.sys.contexts[0].computed = Some(m.sys.completed_frames);
+        m.sys.rr_last = Some(0);
+        let wake = WakeEvent::new().unwrap();
+        m.cpu.set_waker(wake.clone()).unwrap();
+        m.computation.interrupt_on_offer = Some((1, wake.clone()));
+        assert!(matches!(
+            m.run_slice(Duration::MAX),
+            crate::SliceResult::Yielded
+        ));
+        assert!(m.computation.holds(1));
+        m.computation.interrupt_on_offer = None;
+        wake.take_interrupt();
+    }
+
     // spec: WINE-THR-6 A64-MEM-15
     #[test]
     #[cfg(target_arch = "aarch64")]
@@ -912,27 +937,12 @@ mod tests {
                     ]
                 ));
             }
-            let armed = Some([WATCHED, 0, 0, 0, 0, 0xf_0001]);
-            if !held {
-                m.sys.contexts[1].pending_debug_regs = armed;
+            if held {
+                run_until_offer(&mut m);
             }
-            let mut offered = !held;
-            let stop = loop {
-                // A short slice ends with the offer held; a long one lets a
-                // job reach the watched store.
-                let slice = Duration::from_micros(if offered { 1_000_000 } else { 5 });
-                match m.run_slice(slice) {
-                    crate::SliceResult::Yielded => {
-                        if !offered && m.computation.holds(1) {
-                            m.sys.contexts[1].pending_debug_regs = armed;
-                            offered = true;
-                        }
-                    }
-                    stop => break stop,
-                }
-            };
-            assert!(offered, "no slice ended with the offer held");
-            let crate::SliceResult::Complete(RunResult::Failed(error)) = stop else {
+            m.sys.contexts[1].pending_debug_regs = Some([WATCHED, 0, 0, 0, 0, 0xf_0001]);
+            let stop = m.run();
+            let RunResult::Failed(error) = stop else {
                 panic!("held {held}: {stop:?}");
             };
             let trap = format!("Trap {{ vector: 1, pc: {} }}", CODE + 3);
@@ -970,11 +980,11 @@ mod tests {
                 ]
             ));
         }
-        let mut held = 0;
-        while let crate::SliceResult::Yielded = m.run_slice(Duration::from_micros(5)) {
-            held += usize::from(!m.computation.offered.is_empty());
-        }
-        assert!(held != 0, "no slice ended with an offer held");
+        run_until_offer(&mut m);
+        assert!(matches!(
+            m.run_slice(Duration::MAX),
+            crate::SliceResult::Complete(RunResult::Exited(_))
+        ));
         for id in 0..CONTEXTS {
             let mut data = vec![0; COUNT as usize * 4];
             m.cpu.read(OUTPUT + id * SPACE, &mut data).unwrap();

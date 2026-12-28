@@ -3,6 +3,7 @@ use lzma_rust2::{XzOptions, XzWriter};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -25,25 +26,44 @@ fn stage_asset(source: &Path, asset: &Path) {
     }
 }
 
-/// Writes the solid archive of `contents`. Compression takes minutes and this
-/// script reruns with every commit, so an archive of the same files stays.
+/// Cargo gives each worktree and build profile a different OUT_DIR.
 fn compress(contents: &[PathBuf], id: &str, archive: &Path) {
     let record = archive.with_extension("id");
-    if archive.is_file() && std::fs::read_to_string(&record).is_ok_and(|saved| saved == id) {
-        return;
+    let local = archive.is_file() && fs::read_to_string(&record).is_ok_and(|saved| saved == id);
+    let cache = PathBuf::from(std::env::var_os("CARGO_HOME").unwrap()).join("hitode/wine");
+    let shared = cache.join(format!("{id}.xz"));
+    if !shared.is_file() {
+        fs::create_dir_all(&cache).unwrap();
+        let lock = fs::File::create(shared.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        // A concurrent build may have published the archive while we waited.
+        if !shared.is_file() {
+            let partial = shared.with_extension("tmp");
+            if local {
+                fs::copy(archive, &partial).unwrap();
+            } else {
+                write_archive(contents, &partial);
+            }
+            fs::rename(partial, &shared).unwrap();
+        }
     }
-    // An interrupted run leaves no record beside its partial archive.
-    let _ = std::fs::remove_file(&record);
+    if !local {
+        fs::write(&record, "").unwrap();
+        fs::copy(shared, archive).unwrap();
+        fs::write(record, id).unwrap();
+    }
+}
+
+fn write_archive(contents: &[PathBuf], archive: &Path) {
     let mut options = XzOptions::with_preset(9);
     options.lzma_options.nice_len = 273;
     options.lzma_options.depth_limit = 512;
-    let file = std::fs::File::create(archive).unwrap();
+    let file = fs::File::create(archive).unwrap();
     let mut compressed = XzWriter::new(file, options).unwrap();
     for path in contents {
-        std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut compressed).unwrap();
+        std::io::copy(&mut fs::File::open(path).unwrap(), &mut compressed).unwrap();
     }
     compressed.finish().unwrap();
-    std::fs::write(record, id).unwrap();
 }
 
 pub fn bundle() {
