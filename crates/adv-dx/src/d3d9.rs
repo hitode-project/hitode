@@ -708,15 +708,13 @@ fn register_base(env: &mut Env<'_>, id: Id, iid: Iid, pointer: u32) -> bool {
 }
 fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     // Interfaces, not the payload's pointer field, name every registration.
-    let mut resource_id = None;
+    let mut child = None;
     if let Some(owner) = child_owner(&destroyed.value)
         && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
     {
         for pointer in &destroyed.interfaces {
             let id = d.hot.borrow_mut().remove_child(*pointer);
-            if matches!(&destroyed.value, Payload::Resource(r) if r.pointer == *pointer) {
-                resource_id = id;
-            }
+            child = child.or(id);
         }
     }
 
@@ -774,14 +772,14 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
             destroy(env, factory);
         }
     } else if let Payload::Resource(resource) = destroyed.value {
-        recording::forget(env, resource.device, resource_id, resource.pointer);
+        recording::forget(env, resource.device, child, resource.pointer);
         resources::destroy(env, resource);
     } else if let Payload::Buffer(buffer) = destroyed.value {
         buffers::destroy(env, buffer);
     } else if let Payload::Query(q) = destroyed.value {
         queries::destroy(env, q);
     } else if let Payload::SwapChain(chain) = destroyed.value {
-        swapchain::destroy(env, resource_id, chain);
+        swapchain::destroy(env, child, chain);
     } else if let Payload::StateBlock(block) = destroyed.value {
         {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();

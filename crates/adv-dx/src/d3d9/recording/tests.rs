@@ -2935,7 +2935,14 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
         package_b_call(&mut f, "IDirect3DSurface9::Release", &[extra_back]),
         0
     );
-    // Once released, non-Ex Reset succeeds again.
+    // Once released, the device forgets it and non-Ex Reset succeeds again.
+    {
+        let e = env(&mut f);
+        let Some(Payload::Device(d)) = com(&e).get::<Payload>(&e.sys.objects, device) else {
+            panic!("the device is gone");
+        };
+        assert!(d.additional.is_empty());
+    }
     f.okay("IDirect3DDevice9::Reset", &[device, reset_params]);
 }
 
