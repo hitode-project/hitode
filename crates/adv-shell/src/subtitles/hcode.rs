@@ -16,8 +16,8 @@ enum Slot {
 pub(super) const PAYLOAD: u16 = 48_416;
 
 pub(super) enum Content {
-    Text(String, bool),
-    Character([u8; 4], usize, Encoding),
+    Text(Vec<u16>, bool),
+    Byte(u8, Codec),
 }
 
 #[derive(Clone, Copy)]
@@ -54,7 +54,7 @@ impl Slot {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Encoding {
+enum Encoding {
     Ansi(Codec),
     Utf8,
     Utf16,
@@ -73,14 +73,35 @@ impl Encoding {
     }
 
     fn content(self, bytes: &[u8], full: bool) -> Content {
-        let text = self.decode(bytes);
-        // A non-full string hook can send one character per call.
-        if !full && bytes.len() <= 4 && text.chars().count() == 1 {
-            let mut word = [0; 4];
-            word[..bytes.len()].copy_from_slice(bytes);
-            return Content::Character(word, bytes.len(), self);
-        }
-        Content::Text(text, full)
+        let units = match self {
+            Self::Ansi(codec) => {
+                if let [byte] = bytes {
+                    return Content::Byte(*byte, codec);
+                }
+                codec.to_utf16(nls::CP_ACP, bytes)
+            }
+            Self::Utf8 => String::from_utf8_lossy(bytes).encode_utf16().collect(),
+            Self::Utf16 => bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect(),
+            Self::Utf32 => bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .flat_map(|b| {
+                    let ch = char::from_u32(u32::from_le_bytes(*b))
+                        .unwrap_or(char::REPLACEMENT_CHARACTER);
+                    let mut pair = [0; 2];
+                    let len = ch.encode_utf16(&mut pair).len();
+                    pair.into_iter().take(len)
+                })
+                .collect(),
+        };
+        Content::Text(units, full)
     }
 
     fn unit(self) -> u8 {
@@ -88,31 +109,6 @@ impl Encoding {
             Self::Ansi(_) | Self::Utf8 => 1,
             Self::Utf16 => 2,
             Self::Utf32 => 4,
-        }
-    }
-
-    pub(super) fn decode(self, bytes: &[u8]) -> String {
-        match self {
-            Self::Ansi(codec) => codec.decode(bytes),
-            Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-            Self::Utf16 => char::decode_utf16(
-                bytes
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .copied()
-                    .map(u16::from_le_bytes),
-            )
-            .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
-            .collect(),
-            Self::Utf32 => bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| {
-                    char::from_u32(u32::from_le_bytes(b)).unwrap_or(char::REPLACEMENT_CHARACTER)
-                })
-                .collect(),
         }
     }
 }
@@ -318,11 +314,7 @@ impl Recipe {
                 if character.big_endian && bytes[1] != 0 {
                     bytes.swap(0, 1);
                 }
-                1 + usize::from(
-                    nls::lead_byte_ranges(codec.acp)
-                        .iter()
-                        .any(|&(lo, hi)| (lo..=hi).contains(&bytes[0])),
-                )
+                1 + usize::from(codec.is_lead_byte(nls::CP_ACP, bytes[0]))
             }
             Encoding::Utf8 => match bytes[0] {
                 0..=0x7f => 1,
@@ -337,7 +329,7 @@ impl Recipe {
         bytes[..len]
             .iter()
             .any(|&byte| byte != 0)
-            .then_some((source, Content::Character(bytes, len, self.encoding)))
+            .then(|| (source, self.encoding.content(&bytes[..len], false)))
     }
 }
 
@@ -550,7 +542,7 @@ mod tests {
             end: End::Terminated,
         });
         assert!(
-            matches!(utf8.extract(&hit), Some((Source::Hook(1,0,17), Content::Text(text, false))) if text == "仮名")
+            matches!(utf8.extract(&hit), Some((Source::Hook(1,0,17), Content::Text(text, false))) if text.iter().copied().eq("仮名".encode_utf16()))
         );
 
         let sjis = Parameters::parse("S932#-4").unwrap().lower(936);
@@ -562,7 +554,7 @@ mod tests {
             end: End::Complete,
         });
         assert!(
-            matches!(sjis.extract(&hit), Some((Source::Hook(1,11,0), Content::Text(text, false))) if text == "あい")
+            matches!(sjis.extract(&hit), Some((Source::Hook(1,11,0), Content::Text(text, false))) if text.iter().copied().eq("あい".encode_utf16()))
         );
         let recipe = Parameters::parse("S-4:1E8").unwrap().lower(932);
         assert_eq!(
@@ -596,10 +588,7 @@ mod tests {
             let recipe = Parameters::parse(kind).unwrap().lower(932);
             assert!(matches!(
                 recipe.extract(&hit),
-                Some((
-                    Source::Hook(1, 0, 0),
-                    Content::Character([0x82, 0xa0, _, _], 2, _)
-                ))
+                Some((Source::Hook(1, 0, 0), Content::Text(text, false))) if text == [0x3042]
             ));
         }
         assert_eq!(

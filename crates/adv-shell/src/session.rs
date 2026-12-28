@@ -723,6 +723,10 @@ impl Session {
         self.driver.view.hub().push(Event::Subtitles(sink));
     }
 
+    pub fn set_subtitle_delay(&self, delay_ms: u16) {
+        self.driver.view.hub().push(Event::SubtitleDelay(delay_ms));
+    }
+
     /// Replace the live reader's H-Code. An empty code removes it.
     pub fn set_text_hook(&self, code: String) -> std::sync::mpsc::Receiver<Result<(), String>> {
         let (reply, result) = std::sync::mpsc::sync_channel(1);
