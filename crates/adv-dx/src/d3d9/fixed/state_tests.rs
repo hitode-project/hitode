@@ -727,6 +727,7 @@ mod fixed_completion {
                 common: resources::Common::default(),
                 auto_filter: 2,
                 owns_surface: false,
+                back_buffer: None,
                 lockable: false,
                 lock: None,
                 offscreen_shadow: None,

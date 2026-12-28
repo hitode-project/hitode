@@ -1824,9 +1824,9 @@ fn d3d9_package_b_swap_chain_identity_references_and_device_lifetime() {
     assert!(com(&e).get::<Payload>(&e.sys.objects, device).is_none());
 }
 
-// spec: GFX-SWAP-1, GFX-CAP-3
+// spec: GFX-SWAP-1
 #[test]
-fn d3d9_package_b_swap_chain_getters_reset_and_excluded_additional_chains() {
+fn d3d9_package_b_swap_chain_getters_reset_and_invalid_additional_chains() {
     use adv_abi::types::D3DDISPLAYMODE;
     let mut f = fixture();
     let device = f.device;
@@ -1847,7 +1847,7 @@ fn d3d9_package_b_swap_chain_getters_reset_and_excluded_additional_chains() {
             "IDirect3DDevice9::CreateAdditionalSwapChain",
             &[device, 0, output]
         ),
-        UNAVAILABLE
+        INVALID
     );
     assert_eq!(f.m.cpu.read_u32(output).unwrap(), 0);
     f.okay("IDirect3DSwapChain9::GetBackBuffer", &[chain, 0, 0, output]);
@@ -2683,4 +2683,378 @@ fn mrt_clear_survives_primary_overwrite_and_preserves_order_across_secondary_rea
         [0, 0, 255, 255],
         "rt0 top-left must remain red from the partial MRT clear after selective rt1 readback"
     );
+}
+
+fn additional_params(hwnd: u32, effect: i32, count: u32, flags: u32) -> D3DPRESENT_PARAMETERS {
+    D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 0,
+        BackBufferHeight: 0,
+        BackBufferFormat: 0,
+        BackBufferCount: count,
+        SwapEffect: effect,
+        hDeviceWindow: hwnd,
+        Windowed: 1,
+        Flags: flags,
+        PresentationInterval: 0x8000_0000,
+        ..D3DPRESENT_PARAMETERS::default()
+    }
+}
+
+// spec: GFX-SWAP-1, GFX-D3D9-2
+#[test]
+fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
+    let mut f = fixture();
+    f.m.ext.get_mut::<State>().provider.window = |_, _, hwnd, _| match hwnd {
+        0x7788 => Some((16, 12)),
+        0x8899 => Some((10, 6)),
+        _ => None,
+    };
+    f.m.ext.get_mut::<State>().provider.visible = |_, _, _, _| Some(true);
+    f.m.ext.get_mut::<State>().provider.front_image = |ext, id| {
+        (ext.get::<State>().provider.target)(ext, id)
+            .map(|t| t.image)
+            .ok_or_else(|| "missing front image".into())
+    };
+    let device = f.device;
+    let implicit = package_b_chain(&mut f);
+    let output = f.packet(0u32);
+
+    // Reject fullscreen, unknown window, and unsupported parameters.
+    let fullscreen = f.packet(D3DPRESENT_PARAMETERS {
+        Windowed: 0,
+        ..additional_params(0x8899, 1, 1, 0)
+    });
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DDevice9::CreateAdditionalSwapChain",
+            &[device, fullscreen, output]
+        ),
+        INVALID
+    );
+    let bad_window = f.packet(additional_params(0x9999, 1, 1, 0));
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DDevice9::CreateAdditionalSwapChain",
+            &[device, bad_window, output]
+        ),
+        INVALID
+    );
+    let unsupported = f.packet(D3DPRESENT_PARAMETERS {
+        MultiSampleType: 2,
+        ..additional_params(0x8899, 1, 1, 0)
+    });
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DDevice9::CreateAdditionalSwapChain",
+            &[device, unsupported, output]
+        ),
+        UNAVAILABLE
+    );
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), 0);
+
+    // Fallback to focus window when hDeviceWindow == 0, and write normalized parameters back.
+    let fallback_params = f.packet(additional_params(0, 1, 0, D3DPRESENTFLAG_VIDEO));
+    f.okay(
+        "IDirect3DDevice9::CreateAdditionalSwapChain",
+        &[device, fallback_params, output],
+    );
+    let fallback_chain = f.m.cpu.read_u32(output).unwrap();
+    let normalized_fallback = GuestPtr::<D3DPRESENT_PARAMETERS>::new(fallback_params)
+        .read(&f.m.cpu)
+        .unwrap();
+    assert_eq!(
+        (
+            normalized_fallback.BackBufferWidth,
+            normalized_fallback.BackBufferHeight,
+            normalized_fallback.BackBufferFormat,
+            normalized_fallback.BackBufferCount,
+            normalized_fallback.hDeviceWindow,
+            normalized_fallback.Flags,
+        ),
+        (16, 12, 22, 1, 0x7788, D3DPRESENTFLAG_VIDEO)
+    );
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[fallback_chain]),
+        0
+    );
+
+    // Create an independent COPY chain on a second window with lockable back buffer.
+    let params = f.packet(additional_params(0x8899, 3, 1, 1));
+    f.okay(
+        "IDirect3DDevice9::CreateAdditionalSwapChain",
+        &[device, params, output],
+    );
+    let extra = f.m.cpu.read_u32(output).unwrap();
+    assert_ne!(extra, implicit);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DDevice9::GetNumberOfSwapChains", &[device]),
+        1
+    );
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DDevice9::GetSwapChain",
+            &[device, 1, output]
+        ),
+        INVALID
+    );
+
+    // GetPresentParameters returns the chain's own normalized parameters.
+    let read_params = f.packet(D3DPRESENT_PARAMETERS::default());
+    f.okay(
+        "IDirect3DSwapChain9::GetPresentParameters",
+        &[extra, read_params],
+    );
+    let ep = GuestPtr::<D3DPRESENT_PARAMETERS>::new(read_params)
+        .read(&f.m.cpu)
+        .unwrap();
+    assert_eq!(
+        (
+            ep.BackBufferWidth,
+            ep.BackBufferHeight,
+            ep.hDeviceWindow,
+            ep.SwapEffect
+        ),
+        (10, 6, 0x8899, 3)
+    );
+
+    // GetBackBuffer and GetContainer round-trip the owning swap chain.
+    f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 0, 0, output]);
+    let extra_back = f.m.cpu.read_u32(output).unwrap();
+    assert_ne!(extra_back, f.back);
+    let chain_iid = f.packet(swapchain::IID_SWAP_CHAIN);
+    f.okay(
+        "IDirect3DSurface9::GetContainer",
+        &[extra_back, chain_iid, output],
+    );
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), extra);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[extra]),
+        1
+    );
+
+    // Implicit back buffer GetContainer returns the implicit swap chain.
+    f.okay(
+        "IDirect3DSurface9::GetContainer",
+        &[f.back, chain_iid, output],
+    );
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), implicit);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[implicit]),
+        1
+    );
+
+    // Non-Ex Reset fails while an additional swap chain is alive.
+    let reset_params = f.packet(additional_params(0x7788, 1, 1, 1));
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DDevice9::Reset", &[device, reset_params]),
+        INVALID
+    );
+
+    // Lock, clear, and present on the additional chain without affecting implicit front.
+    let locked = f.packet([0u32; 2]);
+    f.okay("IDirect3DSurface9::LockRect", &[extra_back, locked, 0, 0]);
+    f.okay("IDirect3DSurface9::UnlockRect", &[extra_back]);
+    clear(&mut f, 0xff112233);
+    f.okay("IDirect3DDevice9::Present", &[device, 0, 0, 0, 0]);
+    let implicit_front = device_mut(&mut env(&mut f), device)
+        .unwrap()
+        .frame
+        .submitted;
+
+    f.okay(
+        "IDirect3DDevice9::SetRenderTarget",
+        &[device, 0, extra_back],
+    );
+    clear(&mut f, 0xff445566);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[device, 0, f.back]);
+    let dest = f.packet([0i32, 0, 8, 4]);
+    // Base IDirect3DSwapChain9::Present accepts DONOTWAIT (1) and LINEAR_CONTENT (2).
+    f.okay(
+        "IDirect3DSwapChain9::Present",
+        &[extra, 0, dest, 0, 0, ex::DONOTWAIT | 2],
+    );
+    // Other nonzero flags return UNAVAILABLE on non-Ex devices.
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DSwapChain9::Present",
+            &[extra, 0, 0, 0, 0, ex::DONOTFLIP]
+        ),
+        UNAVAILABLE
+    );
+    assert_eq!(
+        device_mut(&mut env(&mut f), device)
+            .unwrap()
+            .frame
+            .submitted,
+        implicit_front
+    );
+
+    // GetFrontBufferData captures the additional chain's presented pixels.
+    f.okay(
+        "IDirect3DDevice9::CreateOffscreenPlainSurface",
+        &[device, 10, 6, 21, 2, output, 0],
+    );
+    let readback = f.m.cpu.read_u32(output).unwrap();
+    f.okay(
+        "IDirect3DSwapChain9::GetFrontBufferData",
+        &[extra, readback],
+    );
+    f.okay("IDirect3DSurface9::LockRect", &[readback, locked, 0, 0x10]);
+    let ptr = f.m.cpu.read_u32(locked + 4).unwrap();
+    let pixel = f.m.cpu.read_u32(ptr).unwrap();
+    assert_eq!(pixel, 0xff445566);
+    f.okay("IDirect3DSurface9::UnlockRect", &[readback]);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSurface9::Release", &[readback]),
+        0
+    );
+
+    // Releasing the swap chain while holding its back buffer keeps the surface usable.
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[extra]),
+        0
+    );
+    f.okay(
+        "IDirect3DDevice9::SetRenderTarget",
+        &[device, 0, extra_back],
+    );
+    clear(&mut f, 0xff778899);
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[device, 0, f.back]);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSurface9::Release", &[extra_back]),
+        0
+    );
+    // Once released, non-Ex Reset succeeds again.
+    f.okay("IDirect3DDevice9::Reset", &[device, reset_params]);
+}
+
+// spec: GFX-SWAP-1, GFX-D3D9-2
+#[test]
+fn additional_swap_chain_flip_rotates_buffers_preserving_identities() {
+    let mut f = fixture();
+    f.m.ext.get_mut::<State>().provider.window = |_, _, hwnd, _| match hwnd {
+        0x7788 => Some((16, 12)),
+        0x8899 => Some((8, 6)),
+        _ => None,
+    };
+    f.m.ext.get_mut::<State>().provider.visible = |_, _, _, _| Some(true);
+    f.m.ext.get_mut::<State>().provider.front_image = |ext, id| {
+        (ext.get::<State>().provider.target)(ext, id)
+            .map(|t| t.image)
+            .ok_or_else(|| "missing front image".into())
+    };
+    let device = f.device;
+    let output = f.packet(0u32);
+    let params = f.packet(additional_params(0x8899, 2, 2, 0));
+    f.okay(
+        "IDirect3DDevice9::CreateAdditionalSwapChain",
+        &[device, params, output],
+    );
+    let extra = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 0, 0, output]);
+    let b0 = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 1, 0, output]);
+    let b1 = f.m.cpu.read_u32(output).unwrap();
+    assert_ne!(b0, b1);
+    let before = {
+        let e = env(&mut f);
+        (
+            resources::resource(&e, b0).unwrap().surface.unwrap(),
+            resources::resource(&e, b1).unwrap().surface.unwrap(),
+        )
+    };
+    f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+    let after = {
+        let e = env(&mut f);
+        (
+            resources::resource(&e, b0).unwrap().surface.unwrap(),
+            resources::resource(&e, b1).unwrap().surface.unwrap(),
+        )
+    };
+    assert_ne!(before.0, after.0);
+    assert_eq!(after.0, before.1);
+    assert_ne!(after.1, before.0);
+    assert_ne!(after.1, before.1);
+    f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 0, 0, output]);
+    assert_eq!(f.m.cpu.read_u32(output).unwrap(), b0);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSurface9::Release", &[b0]),
+        1
+    );
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSurface9::Release", &[b0]),
+        0
+    );
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSurface9::Release", &[b1]),
+        0
+    );
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[extra]),
+        0
+    );
+}
+
+// spec: GFX-SWAP-1, GFX-D3D9-3
+#[test]
+fn additional_swap_chain_ex_tracks_present_count_and_survives_reset_ex() {
+    let mut f = fixture();
+    let out = f.packet(0u32);
+    f.okay("Direct3DCreate9Ex", &[32, out]);
+    let factory = f.m.cpu.read_u32(out).unwrap();
+    let input = f.packet(D3DPRESENT_PARAMETERS {
+        BackBufferWidth: 16,
+        BackBufferHeight: 12,
+        BackBufferFormat: 22,
+        SwapEffect: 1,
+        hDeviceWindow: 0x7788,
+        Windowed: 1,
+        ..Default::default()
+    });
+    f.okay(
+        "IDirect3D9Ex::CreateDeviceEx",
+        &[factory, 0, 1, 0x7788, 0x44, input, 0, out],
+    );
+    let dev = f.m.cpu.read_u32(out).unwrap();
+    f.m.ext.get_mut::<State>().provider.window = |_, _, hwnd, _| match hwnd {
+        0x7788 => Some((16, 12)),
+        0x8899 => Some((8, 8)),
+        _ => None,
+    };
+    f.m.ext.get_mut::<State>().provider.visible = |_, _, _, _| Some(true);
+    f.okay("IDirect3DDevice9::GetSwapChain", &[dev, 0, out]);
+    let implicit = f.m.cpu.read_u32(out).unwrap();
+    let params = f.packet(additional_params(0x8899, 1, 1, 0));
+    f.okay(
+        "IDirect3DDevice9::CreateAdditionalSwapChain",
+        &[dev, params, out],
+    );
+    let extra = f.m.cpu.read_u32(out).unwrap();
+    let ex_iid = f.packet([0x91886cafu32, 0x4d2e1c3d, 0x4c3eaba0, 0x03338d7d]);
+    f.okay("IDirect3DSwapChain9::QueryInterface", &[extra, ex_iid, out]);
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), extra);
+    assert_eq!(
+        package_b_call(&mut f, "IDirect3DSwapChain9::Release", &[extra]),
+        1
+    );
+    f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+    f.okay("IDirect3DSwapChain9Ex::GetLastPresentCount", &[extra, out]);
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), 1);
+    f.okay(
+        "IDirect3DSwapChain9Ex::GetLastPresentCount",
+        &[implicit, out],
+    );
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), 0);
+    // ResetEx succeeds while the additional swap chain is alive and preserves it.
+    f.okay("IDirect3DDevice9Ex::ResetEx", &[dev, input, 0]);
+    f.okay("IDirect3DSwapChain9Ex::GetLastPresentCount", &[extra, out]);
+    assert_eq!(f.m.cpu.read_u32(out).unwrap(), 1);
+    for ptr in [extra, implicit, dev, factory] {
+        assert_eq!(release(&mut env(&mut f), ptr), 0);
+    }
 }

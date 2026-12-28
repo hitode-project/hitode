@@ -143,7 +143,7 @@ enum Payload {
     Declaration(declaration::Declaration),
     Shader(shaders::Shader),
     StateBlock(Box<shaders::stateblocks::StateBlock>),
-    SwapChain(Id),
+    SwapChain(swapchain::SwapChain),
     Query(queries::Query),
 }
 struct Device {
@@ -369,12 +369,13 @@ enum Operation {
     },
     Present {
         owner: Id,
+        target: swapchain::SwapTarget,
         hwnd: u32,
         token: u64,
         surface: u32,
         deadline: Option<u64>,
         repeat_slot: Option<pacing::Slot>,
-        copy: Option<(Id, presentation::Copy)>,
+        copy: Option<presentation::Copy>,
     },
     Upload {
         resource: Id,
@@ -663,7 +664,7 @@ fn child_owner(payload: &Payload) -> Option<Id> {
         Payload::Declaration(r) => r.device,
         Payload::Shader(r) => r.device,
         Payload::StateBlock(r) => r.device,
-        Payload::SwapChain(device) => *device,
+        Payload::SwapChain(chain) => chain.device(),
         Payload::Query(q) => q.device,
         _ => return None,
     })
@@ -800,6 +801,8 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
         buffers::destroy(env, buffer);
     } else if let Payload::Query(q) = destroyed.value {
         queries::destroy(env, q);
+    } else if let Payload::SwapChain(chain) = destroyed.value {
+        swapchain::destroy(env, chain);
     } else if let Payload::StateBlock(block) = destroyed.value {
         {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();
@@ -1580,8 +1583,11 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if !extended {
         let outstanding_default = d.hot.borrow().children.values().any(|&id| {
             com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
-                && matches!(com.get_identity(&env.sys.objects, id),
-                Some(Payload::Resource(r)) if r.desc.Pool == 0)
+                && match com.get_identity(&env.sys.objects, id) {
+                    Some(Payload::Resource(r)) => r.desc.Pool == 0,
+                    Some(Payload::SwapChain(swapchain::SwapChain::Additional(_))) => true,
+                    _ => false,
+                }
         });
         // Direct3D 8 state blocks are handles that survive Reset; a Direct3D 8
         // Reset that cannot proceed reports the device lost, not an invalid call.
@@ -1808,6 +1814,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             .map(|()| Completion::Command),
         Operation::Present {
             owner,
+            target,
             hwnd,
             surface,
             deadline,
@@ -1815,8 +1822,8 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             ..
         } => {
             gpu.set_base_video(crate::dshow::presented_video(env, owner.key()));
-            let result = if let Some((device, copy)) = copy {
-                presentation::execute(env, &mut gpu, *device, *hwnd, *surface, *copy)
+            let result = if let Some(copy) = copy {
+                presentation::execute(env, &mut gpu, *owner, *target, *hwnd, *surface, *copy)
             } else {
                 let (rotate, damage) = match com(env).get_identity(&env.sys.objects, *owner) {
                     Some(Payload::Device(d)) => (d.frame.rotate, recording::changed(&d.frame)),
@@ -1988,6 +1995,10 @@ fn dispatch_now(env: &mut Env<'_>, owner: Id, operation: Operation) -> Outcome {
             }
             let resources = match &operation {
                 Operation::Copy { resources, .. } => resources.map(Some),
+                Operation::Present {
+                    target: swapchain::SwapTarget::Additional(chain),
+                    ..
+                } => [Some(*chain), None],
                 _ => [None; 2],
             };
             let mut retained = [None; 2];
@@ -2253,13 +2264,81 @@ fn present_with_flags(
     dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
-    let Some(d) = device(env, this.addr()) else {
+    if device(env, this.addr()).is_none() {
+        return Outcome::Return(INVALID);
+    }
+    let id = com(env)
+        .identity::<Payload>(&env.sys.objects, this.addr())
+        .unwrap();
+    present_chain(
+        env,
+        id,
+        swapchain::SwapTarget::Implicit,
+        source,
+        destination,
+        override_window,
+        dirty,
+        flags,
+    )
+}
+
+fn present_chain(
+    env: &mut Env<'_>,
+    id: Id,
+    target: swapchain::SwapTarget,
+    source: GuestPtr<RECT>,
+    destination: GuestPtr<RECT>,
+    override_window: Handle,
+    dirty: GuestPtr<()>,
+    flags: u32,
+) -> Outcome {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
         return Outcome::Return(INVALID);
     };
     if d.hot.borrow().scene {
         return Outcome::Return(INVALID);
     }
-    let parameters = d.parameters;
+    let device_pointer = d.pointer;
+    let extended = d.extended;
+    let gpu_lost = d.gpu_lost;
+    let needs_reset = d.needs_reset;
+    let active = d.frame.active.is_some();
+    let max_latency = d.max_latency;
+    let (parameters, surface, front, flip_front, previous, locked) = match target {
+        swapchain::SwapTarget::Implicit => {
+            let locked = d.all_back_buffers().any(|buffer_id| {
+                matches!(com(env).get_identity(&env.sys.objects, buffer_id),
+                    Some(Payload::Resource(r)) if resources::locked(env, r))
+            });
+            (
+                d.parameters,
+                d.surface,
+                d.front,
+                d.flip_front,
+                d.boundary,
+                locked,
+            )
+        }
+        swapchain::SwapTarget::Additional(chain_id) => {
+            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                com(env).get_identity(&env.sys.objects, chain_id)
+            else {
+                return Outcome::Return(INVALID);
+            };
+            let locked = chain.all_back_buffers().any(|buffer_id| {
+                matches!(com(env).get_identity(&env.sys.objects, buffer_id),
+                    Some(Payload::Resource(r)) if resources::locked(env, r))
+            });
+            (
+                chain.parameters,
+                chain.surface,
+                chain.front,
+                chain.flip_front,
+                chain.boundary,
+                locked,
+            )
+        }
+    };
     let copy = match presentation::validate(
         env,
         parameters,
@@ -2271,27 +2350,20 @@ fn present_with_flags(
         Ok(copy) => copy,
         Err(error) => return Outcome::Return(error),
     };
-    let d = device(env, this.addr()).unwrap();
-    if d.all_back_buffers().any(|id| {
-        matches!(com(env).get_identity(&env.sys.objects, id),
-            Some(Payload::Resource(r)) if resources::locked(env, r))
-    }) {
+    if locked {
         return Outcome::Return(INVALID);
     }
-    let surface = d.surface;
-    let previous = d.boundary;
     let provider = env.ext.get::<State>().provider;
-    let extended = d.extended;
     let no_wait = flags & ex::DONOTWAIT != 0;
     let no_flip = flags & ex::DONOTFLIP != 0;
     if no_flip && parameters.Windowed != 0 {
         return Outcome::Return(INVALID);
     }
-    if d.gpu_lost || (extended && d.needs_reset) {
+    if gpu_lost || (extended && needs_reset) {
         return Outcome::Return(DEVICE_LOST);
     }
     let visible_surface = if copy.is_some() || parameters.SwapEffect == 2 {
-        d.front.or(d.flip_front).unwrap_or(surface)
+        front.or(flip_front).unwrap_or(surface)
     } else {
         surface
     };
@@ -2300,7 +2372,7 @@ fn present_with_flags(
             .ext
             .get::<State>()
             .fullscreen
-            .is_some_and(|owner| owner != d.pointer)
+            .is_some_and(|owner| owner != device_pointer)
     {
         return Outcome::Return(ex::OCCLUDED);
     }
@@ -2312,13 +2384,11 @@ fn present_with_flags(
     ) == Some(false);
     let occluded = extended && ex::window_occluded(env, parameters.hDeviceWindow);
     if no_wait {
-        if d.frame.active.is_some()
-            || (!hidden && previous.is_some_and(|at| at > env.sys.clock.now_us()))
-        {
+        if active || (!hidden && previous.is_some_and(|at| at > env.sys.clock.now_us())) {
             return Outcome::Return(ex::STILL_DRAWING);
         }
         if let Some(gpu) = env.ext.get::<State>().gpu.as_ref()
-            && let Err(error) = gpu.admit_present_with_limit(d.max_latency, true)
+            && let Err(error) = gpu.admit_present_with_limit(max_latency, true)
         {
             return match error {
                 Error::Busy => Outcome::Return(ex::STILL_DRAWING),
@@ -2365,9 +2435,6 @@ fn present_with_flags(
             (None, None)
         }
     };
-    let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .unwrap();
     let deadline = if no_wait { None } else { deadline };
     let submit = move |env: &mut Env<'_>| {
         if no_flip {
@@ -2383,11 +2450,12 @@ fn present_with_flags(
         recording::present_operation(
             env,
             id,
+            target,
             target_hwnd,
             surface,
             deadline,
             repeat_slot,
-            copy.map(|copy| (id, copy)),
+            copy,
         )
     };
     let result = if no_wait {
@@ -2395,10 +2463,23 @@ fn present_with_flags(
     } else {
         submit(env)
     };
-    if !matches!(result, Outcome::Return(hr) if hr != 0)
-        && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id)
-    {
-        d.boundary = next_boundary;
+    if !matches!(result, Outcome::Return(hr) if hr != 0) {
+        match target {
+            swapchain::SwapTarget::Implicit => {
+                if let Some(Payload::Device(d)) =
+                    com(env).get_identity_mut(&mut env.sys.objects, id)
+                {
+                    d.boundary = next_boundary;
+                }
+            }
+            swapchain::SwapTarget::Additional(chain_id) => {
+                if let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                    com(env).get_identity_mut(&mut env.sys.objects, chain_id)
+                {
+                    chain.boundary = next_boundary;
+                }
+            }
+        }
     }
     if occluded {
         recording::follow(env, result, |_| Outcome::Return(ex::OCCLUDED))

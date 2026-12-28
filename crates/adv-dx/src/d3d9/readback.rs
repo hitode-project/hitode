@@ -145,6 +145,7 @@ pub(super) fn create_offscreen(
             surface,
             storage,
             owns_surface: surface.is_some(),
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,
@@ -656,11 +657,17 @@ pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) ->
     if r.desc.Pool != 0 || r.desc.MultiSampleType != 0 || r.desc.MultiSampleQuality != 0 {
         return false;
     }
-    let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
-        return false;
-    };
-    matches!(com(env).get_identity(&env.sys.objects, r.device),
-        Some(Payload::Device(d)) if d.parameters.Flags & 1 != 0 && d.is_back_buffer(id))
+    match r.back_buffer {
+        Some(resources::BackBuffer::Implicit) => {
+            let Some(id) = com(env).identity::<Payload>(&env.sys.objects, pointer) else {
+                return false;
+            };
+            matches!(com(env).get_identity(&env.sys.objects, r.device),
+                Some(Payload::Device(d)) if d.parameters.Flags & 1 != 0 && d.is_back_buffer(id))
+        }
+        Some(resources::BackBuffer::Additional(_)) => r.lockable,
+        None => false,
+    }
 }
 fn lock_rectangle(
     env: &Env<'_>,
@@ -1538,40 +1545,63 @@ pub(super) fn front(
     chain: u32,
     destination: GuestPtr<()>,
 ) -> Outcome {
+    if chain != 0 {
+        return Outcome::Return(INVALID);
+    }
+    let Some(owner) = com(env)
+        .identity::<Payload>(&env.sys.objects, this.addr())
+        .filter(|_| device(env, this.addr()).is_some())
+    else {
+        return Outcome::Return(INVALID);
+    };
+    front_target(env, owner, swapchain::SwapTarget::Implicit, destination)
+}
+
+pub(super) fn front_target(
+    env: &mut Env<'_>,
+    owner: Id,
+    target: swapchain::SwapTarget,
+    destination: GuestPtr<()>,
+) -> Outcome {
     if let Some(outcome) = settle(env, destination.addr(), move |env| {
-        front(env, this, chain, destination)
+        front_target(env, owner, target, destination)
     }) {
         return outcome;
     }
-    if let Some(owner) = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .filter(|_| device(env, this.addr()).is_some())
-    {
+    if matches!(
+        com(env).get_identity(&env.sys.objects, owner),
+        Some(Payload::Device(_))
+    ) {
         return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
-            read_front(env, this, chain, destination)
+            read_front_target(env, owner, target, destination)
         });
     }
     Outcome::Return(INVALID)
 }
 
-fn read_front(
+fn read_front_target(
     env: &mut Env<'_>,
-    this: GuestPtr<()>,
-    chain: u32,
+    owner: Id,
+    target: swapchain::SwapTarget,
     destination: GuestPtr<()>,
 ) -> Outcome {
-    if chain != 0 {
-        return Outcome::Return(INVALID);
-    }
-    let Some(owner) = com(env).identity::<Payload>(&env.sys.objects, this.addr()) else {
-        return Outcome::Return(INVALID);
+    let (submitted, initial, back) = match target {
+        swapchain::SwapTarget::Implicit => {
+            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+                return Outcome::Return(INVALID);
+            };
+            (d.frame.submitted, d.surface, d.back_buffer)
+        }
+        swapchain::SwapTarget::Additional(chain_id) => {
+            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                com(env).get_identity(&env.sys.objects, chain_id)
+            else {
+                return Outcome::Return(INVALID);
+            };
+            (chain.submitted, chain.surface, chain.back_buffer)
+        }
     };
-    let Some(d) = device(env, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    let submitted = d.frame.submitted;
-    let initial = d.surface;
-    if let Some(back) = d.back_buffer {
+    if let Some(back) = back {
         recording::trace::readback(env, back);
     }
     let Some(dst) = resources::resource(env, destination.addr()) else {

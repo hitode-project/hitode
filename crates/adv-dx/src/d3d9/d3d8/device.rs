@@ -39,10 +39,10 @@ fn display(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<D3DDISPLAYMOD
 fn additional(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    _parameters: GuestPtr<PresentParameters>,
+    parameters: GuestPtr<PresentParameters>,
     output: GuestPtr<u32>,
 ) -> u32 {
-    swapchain::additional(env, this, GuestPtr::new(0), output)
+    swapchain::additional_from(env, this, Presentation::Eight(parameters), output)
 }
 #[win32(d3d8, name = "IDirect3DDevice8::Reset", level = implement)]
 fn reset(

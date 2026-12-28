@@ -245,24 +245,32 @@ prevents admission. A busy submission MUST preserve pending commands without
 advancing the refresh boundary or replaying completed work. The latency setting accepts 1–30 within the shared
 queue limit, with zero restoring the default of three.
 
-### GFX-SWAP-1 Implicit swap chain
+### GFX-SWAP-1 Implicit and additional swap chains
 
-**Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. Its presentation, backbuffer, display mode and front-buffer capture methods MUST use the device's existing behavior, including pacing and damage. Higher indices MUST return `D3DERR_INVALIDCALL`, and additional swap chains MUST return `D3DERR_NOTAVAILABLE`.
+**Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. `CreateAdditionalSwapChain` MUST create windowed swap chains with independent back buffers, parameters, front buffers and presentation counts. `GetSwapChain` indices above zero MUST return `D3DERR_INVALIDCALL`.
 **Verification**: Test
 
 `QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. On Ex devices
 the same object supports `IDirect3DSwapChain9Ex` and counts successful
-presentations through both interfaces. Fullscreen `DONOTFLIP` waits without
+presentations independently per swap chain. Fullscreen `DONOTFLIP` waits without
 publishing or incrementing the count. Public references
-retain the device; `GetDevice` adds a device reference. `GetPresentParameters`
-returns the normalized device parameters, including after Reset. `CreateDevice`
-and `Reset` accept and preserve the advisory `D3DPRESENTFLAG_VIDEO` bit.
+retain the device; `GetDevice` adds a device reference. `GetContainer` on a
+back buffer returns its owning swap chain. `GetPresentParameters`
+returns the normalized parameters, including after Reset on the implicit chain.
+`CreateAdditionalSwapChain` rejects fullscreen requests, null or unwritable
+parameters, and unknown windows with `D3DERR_INVALIDCALL`. Unsupported
+presentation parameters return `D3DERR_NOTAVAILABLE`. An additional swap chain
+owns its back-buffer surfaces so a held back buffer outlives the chain.
+Non-Ex `Reset` rejects live additional swap chains; `ResetEx` preserves them.
+`CreateDevice`, `CreateAdditionalSwapChain` and `Reset` accept and preserve the
+advisory `D3DPRESENTFLAG_VIDEO` bit.
 Both `GetRasterStatus` methods use the host display phase, or machine-clock
 refresh phase, with one modeled blanking line after the visible rows; sustained
 busy-wait polling yields in bounded timed steps up to the vertical blank
 boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
-missed. Nonzero Present flags are unsupported.
-After Present, both GetFrontBufferData methods MUST capture the last successfully submitted image for DISCARD, FLIP and COPY. Later writes stay invisible until submission. The destination MUST be an unlocked A8R8G8B8 system-memory surface matching the submitted extent.
+missed. Base `IDirect3DSwapChain9::Present` accepts `D3DPRESENT_DONOTWAIT` and
+`D3DPRESENT_LINEAR_CONTENT`; other nonzero flags return `D3DERR_NOTAVAILABLE`.
+After Present, `GetFrontBufferData` methods MUST capture the last successfully submitted image for DISCARD, FLIP and COPY. Later writes stay invisible until submission. The destination MUST be an unlocked A8R8G8B8 system-memory surface matching the submitted extent.
 Windowed presentation accepts source and destination rectangles independently of swap effect. Clipping a stretched presentation MUST retain the original sampling coordinates. Partial updates MUST preserve pixels outside the visible destination from the last successful submission, including after a full-frame Present or a failed update.
 
 ### GFX-QUERY-1 Nonblocking queries

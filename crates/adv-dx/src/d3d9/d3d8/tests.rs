@@ -655,3 +655,31 @@ fn compressed_textures_need_whole_blocks_at_the_top_level() {
         INVALID
     );
 }
+
+// spec: GFX-SWAP-1, GFX-D3D8-1
+#[test]
+fn d3d8_additional_swap_chain_exposes_swap_chain8_and_back_buffer() {
+    let mut f = Eight::new();
+    let device = f.device();
+    let output = f.packet(0u32);
+    let params = f.packet(PresentParameters {
+        BackBufferWidth: 8,
+        BackBufferHeight: 6,
+        BackBufferFormat: 22,
+        BackBufferCount: 1,
+        SwapEffect: 1,
+        hDeviceWindow: 0x7788,
+        Windowed: 1,
+        ..PresentParameters::default()
+    });
+    f.okay(
+        "IDirect3DDevice8::CreateAdditionalSwapChain",
+        &[device, params, output],
+    );
+    let chain = f.read::<u32>(output);
+    f.okay("IDirect3DSwapChain8::GetBackBuffer", &[chain, 0, 0, output]);
+    let back = f.read::<u32>(output);
+    assert_ne!(back, 0);
+    assert_eq!(f.call("IDirect3DSurface8::Release", &[back]), 0);
+    assert_eq!(f.call("IDirect3DSwapChain8::Release", &[chain]), 0);
+}

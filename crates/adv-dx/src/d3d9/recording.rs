@@ -332,7 +332,7 @@ pub(super) fn owner(env: &Env<'_>, id: Id) -> Id {
         Some(Payload::Declaration(d)) => d.device,
         Some(Payload::Shader(s)) => s.device,
         Some(Payload::StateBlock(b)) => b.device,
-        Some(Payload::SwapChain(owner)) => *owner,
+        Some(Payload::SwapChain(chain)) => chain.device(),
         Some(Payload::Query(q)) => q.device,
         _ => id,
     }
@@ -1299,6 +1299,15 @@ pub(super) fn cancel(env: &mut Env<'_>, operation: &Operation) {
             for (resource, level) in held {
                 clear_upload_lock(env, resource, level, true);
             }
+            if let Operation::Present {
+                target: swapchain::SwapTarget::Additional(chain_id),
+                ..
+            } = operation
+                && let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                    com(env).get_identity_mut(&mut env.sys.objects, *chain_id)
+            {
+                chain.last_copy = None;
+            }
         }
     }
 }
@@ -1375,15 +1384,16 @@ pub(super) fn retry_present(env: &mut Env<'_>, owner: Id, operation: &Operation)
 pub(super) fn present_operation(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     hwnd: u32,
     surface: u32,
     deadline: Option<u64>,
     repeat_slot: Option<pacing::Slot>,
-    copy: Option<(Id, presentation::Copy)>,
+    copy: Option<presentation::Copy>,
 ) -> Outcome {
     dirty::flush_all(env, owner, move |env| {
         if crate::text::on(env) {
-            note_present(env, owner, copy.map(|(_, copy)| copy));
+            note_present(env, owner, target, copy);
         }
         let token = token(env, owner);
         dispatch_now(
@@ -1391,6 +1401,7 @@ pub(super) fn present_operation(
             owner,
             Operation::Present {
                 owner,
+                target,
                 hwnd,
                 token,
                 surface,
@@ -1402,15 +1413,35 @@ pub(super) fn present_operation(
     })
 }
 
-/// Note for text records that the device shows its back buffer in its window.
-fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        return;
+/// Note for text records that the swap chain shows its back buffer in its window.
+fn note_present(
+    env: &Env<'_>,
+    owner: Id,
+    target: swapchain::SwapTarget,
+    copy: Option<presentation::Copy>,
+) {
+    let (back_buffer, p) = match target {
+        swapchain::SwapTarget::Implicit => {
+            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+                return;
+            };
+            let Some(back_buffer) = d.all_back_buffers().next() else {
+                return;
+            };
+            (back_buffer, d.parameters)
+        }
+        swapchain::SwapTarget::Additional(chain_id) => {
+            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                com(env).get_identity(&env.sys.objects, chain_id)
+            else {
+                return;
+            };
+            let Some(back_buffer) = chain.all_back_buffers().next() else {
+                return;
+            };
+            (back_buffer, chain.parameters)
+        }
     };
-    let Some(back_buffer) = d.all_back_buffers().next() else {
-        return;
-    };
-    let p = d.parameters;
     let whole = |w, h| adv_device::surface::Rect { x: 0, y: 0, w, h };
     let (destination, map) = match copy {
         Some(copy) => match copy.mapping([p.BackBufferWidth, p.BackBufferHeight]) {
@@ -1441,6 +1472,7 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
 pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, Error> {
     let Operation::Present {
         owner,
+        target,
         hwnd,
         token,
         surface,
@@ -1458,14 +1490,26 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
         .check()?;
     enter(env, *owner, *token, Reason::Present)?;
-    let flip = presentation::prepare_flip(env, *owner)?;
-    let presentation = hash((hwnd, surface, copy.map(|(_, c)| c.key())));
-    let copy_baseline = copy.map(|(_, copy)| (*surface, copy));
+    let flip = presentation::prepare_flip(env, *owner, *target)?;
+    let presentation = hash((hwnd, surface, copy.map(presentation::Copy::key)));
+    let copy_baseline = copy.map(|copy| (*surface, copy));
     let verify = env.ext.get::<State>().verify_frames;
     let output = env.ext.get::<State>().provider.presentation_serial;
-    let serial = frame(env, *owner)
-        .submitted
-        .and_then(|front| output(env.ext, *hwnd, front));
+    let (submitted, last_copy) = match target {
+        swapchain::SwapTarget::Implicit => {
+            let f = frame(env, *owner);
+            (f.submitted, f.last_copy)
+        }
+        swapchain::SwapTarget::Additional(chain_id) => {
+            match com(env).get_identity(&env.sys.objects, *chain_id) {
+                Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) => {
+                    (chain.submitted, chain.last_copy)
+                }
+                _ => return Err(Error::Invalid("swap chain no longer exists".into())),
+            }
+        }
+    };
+    let serial = submitted.and_then(|front| output(env.ext, *hwnd, front));
     // A tap can end between Presents. Discard the run it interrupted,
     // including a long static image, before observing the new one.
     let interrupted = pacing::take_input(env.ext);
@@ -1477,24 +1521,40 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     if repeat && !verify {
         // A Present with no backbuffer work can itself be a guest clock.
         let repeat_slot = repeat_slot.filter(|_| {
+            let back = match target {
+                swapchain::SwapTarget::Implicit => {
+                    match com(env).get_identity(&env.sys.objects, *owner) {
+                        Some(Payload::Device(d)) => d.back_buffer,
+                        _ => None,
+                    }
+                }
+                swapchain::SwapTarget::Additional(chain_id) => {
+                    match com(env).get_identity(&env.sys.objects, *chain_id) {
+                        Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) => {
+                            chain.back_buffer
+                        }
+                        _ => None,
+                    }
+                }
+            };
+            let Some(id) = back else {
+                return false;
+            };
+            let content = key::content(env, id, None, 0);
             let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner) else {
                 return false;
             };
-            d.back_buffer.is_some_and(|id| {
-                d.frame
-                    .core
-                    .contents
-                    .had_base(&key::content(env, id, None, 0))
-            })
+            d.frame.core.contents.had_base(&content)
         });
         let provider = env.ext.get::<State>().provider;
         // COPY presents the preserved destination, even on an elided frame.
-        let front = frame(env, *owner).submitted.unwrap();
+        let front = submitted.unwrap();
         let serial = (provider.repeat)(env.ext, front)?;
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(
             env,
             *owner,
+            *target,
             *token,
             presentation,
             copy_baseline,
@@ -1531,18 +1591,20 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let plan = f
             .core
             .plan(record::Reason::Present { slot, full }, granularity);
-        f.rotate = !flip && !f.nonblocking && f.core.rotatable(slot);
+        f.rotate = !matches!(target, swapchain::SwapTarget::Additional(_))
+            && !flip
+            && !f.nonblocking
+            && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);
         }
-        let force = flip || f.core.force_present();
-        let last_copy = f.last_copy;
+        let force = flip || submitted.is_none() || f.core.force_present();
         f.core.present_damage(
             &plan,
             size,
             copy.is_some(),
             |delta, current| {
-                if let Some((_, copy)) = copy {
+                if let Some(copy) = copy {
                     // The private front survives intervening publications. The
                     // surface provider handles a change of published source.
                     copy.damage(
@@ -1585,36 +1647,74 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
-        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, *owner)
-        else {
-            unreachable!()
-        };
         let front = if copy.is_some() {
-            d.front.unwrap()
+            match target {
+                swapchain::SwapTarget::Implicit => {
+                    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner)
+                    else {
+                        unreachable!()
+                    };
+                    d.front.unwrap()
+                }
+                swapchain::SwapTarget::Additional(chain_id) => {
+                    let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                        com(env).get_identity(&env.sys.objects, *chain_id)
+                    else {
+                        unreachable!()
+                    };
+                    chain.front.unwrap()
+                }
+            }
         } else {
             *surface
         };
-        d.frame.submitted = Some(front);
+        match target {
+            swapchain::SwapTarget::Implicit => {
+                if let Some(Payload::Device(d)) =
+                    com(env).get_identity_mut(&mut env.sys.objects, *owner)
+                {
+                    d.frame.submitted = Some(front);
+                }
+            }
+            swapchain::SwapTarget::Additional(chain_id) => {
+                if let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                    com(env).get_identity_mut(&mut env.sys.objects, *chain_id)
+                {
+                    chain.submitted = Some(front);
+                }
+            }
+        }
         let visible = output(env.ext, *hwnd, front).map(|_| serial);
-        d.frame.presented = Some((completion, visible));
+        frame(env, *owner).presented = Some((completion, visible));
     }
     if verify {
-        verify_pixels(env, *owner, *surface, copy.is_some(), repeat)?;
+        verify_pixels(env, *owner, *target, *surface, copy.is_some(), repeat)?;
     }
     let (completion, serial) = frame(env, *owner).presented.take().unwrap();
     frame(env, *owner)
         .cadence
         .publish(serial.is_some() && repeat_slot.is_some());
-    finish(env, *owner, *token, presentation, copy_baseline, serial);
+    finish(
+        env,
+        *owner,
+        *target,
+        *token,
+        presentation,
+        copy_baseline,
+        serial,
+    );
     if flip {
-        frame(env, *owner).baseline = None;
-        presentation::flip(env, *owner, copy.is_some());
+        if matches!(target, swapchain::SwapTarget::Implicit) {
+            frame(env, *owner).baseline = None;
+        }
+        presentation::flip(env, *owner, *target, copy.is_some());
     }
     Ok(completion)
 }
 fn finish(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     token: u64,
     presentation: u128,
     copy: Option<(u32, presentation::Copy)>,
@@ -1623,22 +1723,39 @@ fn finish(
     let (f, counters) = frame_and_counters(env, owner);
     f.core.finish_metrics(counters);
     unlock(env, owner, token);
+    match target {
+        swapchain::SwapTarget::Implicit => {
+            let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
+            else {
+                unreachable!()
+            };
+            d.present_count = d.present_count.wrapping_add(1);
+            d.frame.last_copy = copy;
+        }
+        swapchain::SwapTarget::Additional(chain_id) => {
+            if let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
+                com(env).get_identity_mut(&mut env.sys.objects, chain_id)
+            {
+                chain.present_count = chain.present_count.wrapping_add(1);
+                chain.last_copy = copy;
+            }
+        }
+    }
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
         unreachable!()
     };
-    d.present_count = d.present_count.wrapping_add(1);
     let f = &mut d.frame;
     f.predict_readback();
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;
-    f.last_copy = copy;
     f.reuse.finish();
     env.ext.get_mut::<State>().indices.finish();
 }
 fn verify_pixels(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     surface: u32,
     copy: bool,
     repeat: bool,
@@ -1652,9 +1769,21 @@ fn verify_pixels(
     let provider = state.provider;
     if frame(env, owner).readback.is_none() {
         let surface = if copy {
-            match com(env).get_identity(&env.sys.objects, owner) {
-                Some(Payload::Device(d)) => d.front.unwrap(),
-                _ => unreachable!(),
+            match target {
+                swapchain::SwapTarget::Implicit => {
+                    match com(env).get_identity(&env.sys.objects, owner) {
+                        Some(Payload::Device(d)) => d.front.unwrap(),
+                        _ => unreachable!(),
+                    }
+                }
+                swapchain::SwapTarget::Additional(chain_id) => {
+                    match com(env).get_identity(&env.sys.objects, chain_id) {
+                        Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) => {
+                            chain.front.unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                }
             }
         } else {
             surface
