@@ -404,3 +404,10 @@ Samples MUST populate those surfaces and invoke PrepareSurface followed by Prese
 **Verification**: Test
 
 Withdrawn: MEDIA-VIDEO-15
+
+### MEDIA-VIDEO-16 Enhanced Video Renderer
+
+**Rule**: `CLSID_EnhancedVideoRenderer` MUST expose `IMFGetService`, `IEVRFilterConfig`, `IEVRFilterConfigEx`, and `IMFVideoRenderer` directly, returning `IMFVideoDisplayControl` and `IMFVideoMixerControl[2]` only through their services. Display configuration MUST persist across `AddFilter` and pin connection without creating a guest window. `SetFullscreen(TRUE)` and custom `InitializeRenderer` objects MUST fail with `E_NOTIMPL` and a capability warning.
+**Verification**: Test
+
+`GetCurrentImage` MUST return the `BITMAPINFOHEADER` separately from a `CoTaskMemAlloc` pixel buffer.

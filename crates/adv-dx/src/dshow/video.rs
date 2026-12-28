@@ -56,6 +56,16 @@ pub(crate) fn available(env: &Env<'_>, graph: u32) -> bool {
     renderer(env, graph).is_some()
 }
 
+pub(crate) fn is_evr_renderer(env: &Env<'_>, graph: u32) -> bool {
+    renderer(env, graph).is_some_and(|id| {
+        env.ext
+            .get::<State>()
+            .filters
+            .get(&id)
+            .is_some_and(|f| f.evr.is_some())
+    })
+}
+
 pub(crate) fn connected(env: &Env<'_>, graph: u32) -> bool {
     info(env, graph).is_some()
 }
@@ -342,6 +352,16 @@ pub fn pump_video<B: adv_cpu::backend::Backend>(
         let g = &env.ext.get::<State>().graphs[&graph];
         let geometry = owner_geometry(&env, g.video.owner);
         if geometry != g.video_geometry {
+            if let Some(r) = renderer(&env, graph)
+                && env
+                    .ext
+                    .get::<State>()
+                    .filters
+                    .get(&r)
+                    .is_some_and(|f| f.evr.is_some())
+            {
+                super::evr::sync_video(&mut env, r);
+            }
             update(&mut env, graph)
                 .map_err(|hr| format!("DirectShow video window update failed ({hr:#x})"))?;
         }
