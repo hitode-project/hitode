@@ -8,6 +8,7 @@
 
 static volatile LONG spins;
 static HANDLE never;
+static HANDLE waiter_ready;
 
 static DWORD WINAPI spinner(void *parameter)
 {
@@ -16,6 +17,7 @@ static DWORD WINAPI spinner(void *parameter)
 
 static DWORD WINAPI waiter(void *parameter)
 {
+    SetEvent(waiter_ready);
     WaitForSingleObject(never, INFINITE);
     return 1;
 }
@@ -47,12 +49,15 @@ int main(void)
     CloseHandle(spinning);
 
     never = CreateEventA(NULL, TRUE, FALSE, NULL);
+    waiter_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
     waiting = CreateThread(NULL, 0, waiter, NULL, 0, NULL);
+    WaitForSingleObject(waiter_ready, INFINITE);
     Sleep(5);
     TerminateThread(waiting, 4);
     waited = WaitForSingleObject(waiting, INFINITE);
     GetExitCodeThread(waiting, &waiter_code);
     CloseHandle(waiting);
+    CloseHandle(waiter_ready);
 
     spun = GetTickCount() - start >= 20;
     printf("ticked=%lu suspended=%lu frozen=%lu resumed=%lu ran=%lu joined=%lu code=%lu "
