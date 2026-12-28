@@ -2,7 +2,13 @@
 use crate::library::{self, LastRun, Library};
 use adv_shell::Session;
 use serde::Serialize;
-use std::{collections::BTreeMap, path::PathBuf, sync::Mutex, time::Instant};
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use tauri::{Emitter, Manager, WebviewWindow};
 
 #[derive(Clone, Serialize)]
@@ -32,14 +38,272 @@ enum Finished {
     },
 }
 
-/// A running script: its console's input, and when it first showed a frame
-/// or a dialog. Until then it runs behind the run page (WINE-SES-11).
+/// A running script: its console's input and its playtime tracker, which only
+/// begins counting once the script shows a frame or a dialog (WINE-SES-11).
 pub(crate) struct Script {
     input: adv_shell::ConsoleInput,
-    shown: Option<Instant>,
+    playtime: Option<PlaytimeSession>,
 }
 static SCRIPT: Mutex<Option<Script>> = Mutex::new(None);
 static SESSION_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// How often active play time is checkpointed to `library.json` (HOST-LIB-6).
+pub(crate) const PLAYTIME_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(60);
+
+struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        if let Some(f) = self.0.take() {
+            f();
+        }
+    }
+}
+
+/// Pure active-playtime accumulator keeping subsecond remainders across
+/// incremental checkpoints while excluding paused and backgrounded intervals.
+struct PlaytimeState {
+    counting: bool,
+    paused: bool,
+    finished: bool,
+    running_since: Option<Instant>,
+    unflushed: Duration,
+}
+
+impl PlaytimeState {
+    fn new(is_script: bool, now: Instant) -> Self {
+        Self {
+            counting: !is_script,
+            paused: false,
+            finished: false,
+            running_since: (!is_script).then_some(now),
+            unflushed: Duration::ZERO,
+        }
+    }
+
+    fn on_shown(&mut self, now: Instant) {
+        if self.finished || self.counting {
+            return;
+        }
+        self.counting = true;
+        if !self.paused {
+            self.running_since = Some(now);
+        }
+    }
+
+    fn set_paused(&mut self, paused: bool, now: Instant) {
+        if self.finished || self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if paused {
+            if let Some(since) = self.running_since.take() {
+                self.unflushed += now.saturating_duration_since(since);
+            }
+        } else if self.counting {
+            self.running_since = Some(now);
+        }
+    }
+
+    fn accrue(&mut self, now: Instant) {
+        if !self.finished
+            && self.counting
+            && !self.paused
+            && let Some(since) = self.running_since
+        {
+            self.unflushed += now.saturating_duration_since(since);
+            self.running_since = Some(now);
+        }
+    }
+
+    fn has_whole_second(&self, now: Instant) -> bool {
+        if self.finished || !self.counting {
+            return false;
+        }
+        let extra = self
+            .running_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since));
+        (self.unflushed + extra).as_secs() > 0
+    }
+
+    fn take_whole_seconds(&mut self, now: Instant) -> Option<u32> {
+        if self.finished || !self.counting {
+            return None;
+        }
+        self.accrue(now);
+        let secs = self.unflushed.as_secs().min(u32::MAX as u64) as u32;
+        self.unflushed = self
+            .unflushed
+            .saturating_sub(Duration::from_secs(u64::from(secs)));
+        Some(secs)
+    }
+
+    fn restore_unflushed(&mut self, seconds: u32) {
+        self.unflushed += Duration::from_secs(u64::from(seconds));
+    }
+
+    fn finish(&mut self, now: Instant) -> Option<u32> {
+        if self.finished {
+            return None;
+        }
+        self.accrue(now);
+        self.running_since = None;
+        self.finished = true;
+        if !self.counting {
+            return None;
+        }
+        let secs = self.unflushed.as_secs().min(u32::MAX as u64) as u32;
+        self.unflushed = Duration::ZERO;
+        Some(secs)
+    }
+}
+
+struct PlaytimeInner {
+    game_id: String,
+    session_gen: u64,
+    state: Mutex<PlaytimeState>,
+    cancel: tokio::sync::Notify,
+}
+
+/// Shared incremental playtime tracker for one running game session.
+#[derive(Clone)]
+pub(crate) struct PlaytimeSession {
+    inner: Arc<PlaytimeInner>,
+}
+
+impl PlaytimeSession {
+    pub(crate) fn new(game_id: String, session_gen: u64, is_script: bool) -> Self {
+        Self {
+            inner: Arc::new(PlaytimeInner {
+                game_id,
+                session_gen,
+                state: Mutex::new(PlaytimeState::new(is_script, Instant::now())),
+                cancel: tokio::sync::Notify::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn set_paused(&self, paused: bool) {
+        self.inner
+            .state
+            .lock()
+            .unwrap()
+            .set_paused(paused, Instant::now());
+    }
+
+    pub(crate) fn on_shown(&self) {
+        self.inner.state.lock().unwrap().on_shown(Instant::now());
+    }
+
+    fn is_finished(&self) -> bool {
+        self.inner.state.lock().unwrap().finished
+    }
+
+    fn has_unflushed_second(&self, now: Instant) -> bool {
+        self.inner.state.lock().unwrap().has_whole_second(now)
+    }
+
+    /// Flushes any accrued whole seconds into `library` without holding the
+    /// tracker lock across disk I/O. Restores the delta if saving fails.
+    pub(crate) fn flush_into_library(
+        &self,
+        library: &mut Library,
+        now: Instant,
+        ended: u64,
+    ) -> io::Result<()> {
+        let taken = self.inner.state.lock().unwrap().take_whole_seconds(now);
+        let Some(secs) = taken.filter(|&secs| secs > 0) else {
+            return Ok(());
+        };
+        if let Err(error) =
+            library.checkpoint_play_time(&self.inner.game_id, self.inner.session_gen, secs, ended)
+        {
+            self.inner.state.lock().unwrap().restore_unflushed(secs);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Persists an immediate playtime checkpoint off the UI thread.
+    pub(crate) fn checkpoint(&self, app: tauri::AppHandle) {
+        self.checkpoint_with_done(app, None);
+    }
+
+    /// Same as [`Self::checkpoint`], invoking `on_done` once persistence completes.
+    pub(crate) fn checkpoint_with_done(
+        &self,
+        app: tauri::AppHandle,
+        on_done: Option<Box<dyn FnOnce() + Send>>,
+    ) {
+        let guard = DoneGuard(on_done);
+        if !self.has_unflushed_second(Instant::now()) {
+            return;
+        }
+        let tracker = self.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _guard = guard;
+            let state = app.state::<Mutex<Library>>();
+            let mut lib = state.lock().unwrap();
+            if let Err(error) = tracker.flush_into_library(&mut lib, Instant::now(), library::now())
+            {
+                log::warn!("could not checkpoint play time: {error}");
+            }
+        });
+    }
+
+    /// Periodically flushes accrued active play time until the session finishes.
+    pub(crate) fn start_periodic(&self, app: tauri::AppHandle) {
+        let tracker = self.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                if tracker.is_finished() {
+                    break;
+                }
+                if tokio::time::timeout(
+                    PLAYTIME_CHECKPOINT_INTERVAL,
+                    tracker.inner.cancel.notified(),
+                )
+                .await
+                .is_ok()
+                {
+                    break;
+                }
+                if tracker.is_finished() {
+                    break;
+                }
+                if !tracker.has_unflushed_second(Instant::now()) {
+                    continue;
+                }
+                let app_clone = app.clone();
+                let flush_tracker = tracker.clone();
+                let _ = tauri::async_runtime::spawn_blocking(move || {
+                    let state = app_clone.state::<Mutex<Library>>();
+                    let mut lib = state.lock().unwrap();
+                    if let Err(error) =
+                        flush_tracker.flush_into_library(&mut lib, Instant::now(), library::now())
+                    {
+                        log::warn!("could not checkpoint play time: {error}");
+                    }
+                })
+                .await;
+            }
+        });
+    }
+
+    /// Stops tracking, wakes any periodic checkpoint task, and seals the
+    /// session in `library` when the run counts toward play history.
+    pub(crate) fn finish_into_library(
+        &self,
+        library: &mut Library,
+        now: Instant,
+        run: LastRun,
+    ) -> Option<io::Result<()>> {
+        let remaining = self.inner.state.lock().unwrap().finish(now);
+        self.inner.cancel.notify_one();
+        remaining.map(|secs| {
+            library.finished_session(&self.inner.game_id, self.inner.session_gen, secs, run)
+        })
+    }
+}
 
 /// Allocates a monotonically increasing generation identifier for a session so
 /// late pause/background checkpoints can never overwrite a completed session.
@@ -72,14 +336,6 @@ pub(crate) fn checkpoint_saves_with_done(
     session_gen: u64,
     on_done: Option<Box<dyn FnOnce() + Send>>,
 ) {
-    struct DoneGuard(Option<Box<dyn FnOnce() + Send>>);
-    impl Drop for DoneGuard {
-        fn drop(&mut self) {
-            if let Some(f) = self.0.take() {
-                f();
-            }
-        }
-    }
     let guard = DoneGuard(on_done);
     if mode == crate::saves::MergeMode::Disabled {
         return;
@@ -104,9 +360,10 @@ pub(crate) fn checkpoint_saves_with_done(
 }
 
 /// The session of `script`, when prepared for one, has started.
-pub(crate) fn started(script: Option<Script>) {
-    if script.is_some() {
-        *SCRIPT.lock().unwrap() = script;
+pub(crate) fn started(script: Option<Script>, playtime: &PlaytimeSession) {
+    if let Some(mut script) = script {
+        script.playtime = Some(playtime.clone());
+        *SCRIPT.lock().unwrap() = Some(script);
     }
 }
 
@@ -120,8 +377,13 @@ pub fn script_input(line: String) -> Result<(), String> {
 
 /// The running script first showed something: the game view takes over.
 pub(crate) fn shown(window: &WebviewWindow, id: &str) {
-    if let Some(script) = SCRIPT.lock().unwrap().as_mut() {
-        script.shown.get_or_insert_with(Instant::now);
+    if let Some(playtime) = SCRIPT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|script| script.playtime.clone())
+    {
+        playtime.on_shown();
     }
     let _ = window.emit("game_shown", id);
 }
@@ -135,7 +397,7 @@ pub(crate) fn finished(
     window: &WebviewWindow,
     id: String,
     result: Result<adv_shell::Finished, adv_shell::RunError>,
-    started: Instant,
+    playtime: PlaytimeSession,
     save_mode: crate::saves::MergeMode,
     save_set_id: Option<String>,
     revert_to_set_id: Option<String>,
@@ -144,11 +406,7 @@ pub(crate) fn finished(
     activity_lease: Option<crate::game_storage::Lease>,
 ) {
     window.state::<crate::translation::Translations>().stop();
-    let elapsed = started.elapsed();
-    let played = match SCRIPT.lock().unwrap().take() {
-        Some(script) => script.shown.map(|at| at.elapsed()),
-        None => Some(elapsed),
-    };
+    let _ = SCRIPT.lock().unwrap().take();
     crate::saves::mark_session_finished(session_gen);
     let saves = match &result {
         Ok(finished) => finished.saves.clone(),
@@ -158,17 +416,16 @@ pub(crate) fn finished(
         Ok(finished) => finished.summary.clone(),
         Err(error) => (*error.summary).clone(),
     };
-    if let Some(played) = played
-        && let Err(error) = window.state::<Mutex<Library>>().lock().unwrap().finished(
-            &id,
-            played.as_secs() as u32,
-            LastRun {
-                ended: library::now(),
-                summary: Some(summary.clone()),
-                error: result.as_ref().err().map(|error| error.message.clone()),
-            },
-        )
-    {
+    let run = LastRun {
+        ended: library::now(),
+        summary: Some(summary.clone()),
+        error: result.as_ref().err().map(|error| error.message.clone()),
+    };
+    if let Some(Err(error)) = playtime.finish_into_library(
+        &mut window.state::<Mutex<Library>>().lock().unwrap(),
+        Instant::now(),
+        run,
+    ) {
         eprintln!("could not save play session: {error}");
     }
     let save_id = id.clone();
@@ -434,7 +691,10 @@ impl Playback {
             })
             .map_err(|e| e.to_string())?;
             options.console = Some(console);
-            script = Some(Script { input, shown: None });
+            script = Some(Script {
+                input,
+                playtime: None,
+            });
         }
         let save_mode = if setup.is_some() || self.script() {
             crate::saves::MergeMode::Disabled
@@ -609,4 +869,119 @@ pub async fn live_summary_wait(
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn test_library(name: &str) -> (PathBuf, Library, String) {
+        let dir = std::env::temp_dir().join(format!(
+            "adv-playtime-{}-{}-{}",
+            std::process::id(),
+            name,
+            library::now()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let exe = dir.join("game.exe");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&exe, b"MZ").unwrap();
+        let mut lib = Library::load(dir.join("app")).unwrap();
+        let game = lib.add(&dir, "game.exe", 932, "Game").unwrap();
+        (dir, lib, game.id)
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn playtime_state_preserves_subsecond_remainder_and_excludes_paused_intervals() {
+        let t0 = Instant::now();
+        let mut state = PlaytimeState::new(false, t0);
+        // 1.4s active -> flushes 1s, keeps 0.4s remainder.
+        assert_eq!(
+            state.take_whole_seconds(t0 + Duration::from_millis(1400)),
+            Some(1)
+        );
+        // Pause after 0.7s more active -> total unflushed is 1.1s.
+        state.set_paused(true, t0 + Duration::from_millis(2100));
+        // 30s paused adds nothing.
+        state.set_paused(false, t0 + Duration::from_millis(32_100));
+        // 0.2s active after resume -> total unflushed is 1.3s.
+        assert_eq!(state.finish(t0 + Duration::from_millis(32_300)), Some(1));
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn playtime_state_restores_failed_flush_and_blocks_late_checkpoints_after_finish() {
+        let t0 = Instant::now();
+        let mut state = PlaytimeState::new(false, t0);
+        assert_eq!(
+            state.take_whole_seconds(t0 + Duration::from_secs(5)),
+            Some(5)
+        );
+        state.restore_unflushed(5);
+        assert_eq!(
+            state.take_whole_seconds(t0 + Duration::from_secs(8)),
+            Some(8)
+        );
+        assert_eq!(state.finish(t0 + Duration::from_secs(10)), Some(2));
+        assert!(!state.has_whole_second(t0 + Duration::from_secs(50)));
+        assert_eq!(state.take_whole_seconds(t0 + Duration::from_secs(50)), None);
+        assert_eq!(state.finish(t0 + Duration::from_secs(50)), None);
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn playtime_state_script_counts_only_after_shown() {
+        let t0 = Instant::now();
+        let mut hidden = PlaytimeState::new(true, t0);
+        assert!(!hidden.has_whole_second(t0 + Duration::from_secs(10)));
+        assert_eq!(
+            hidden.take_whole_seconds(t0 + Duration::from_secs(10)),
+            None
+        );
+        assert_eq!(hidden.finish(t0 + Duration::from_secs(10)), None);
+
+        let mut shown = PlaytimeState::new(true, t0);
+        shown.on_shown(t0 + Duration::from_secs(4));
+        // Repeating on_shown does not reset the start point.
+        shown.on_shown(t0 + Duration::from_secs(9));
+        assert_eq!(shown.finish(t0 + Duration::from_secs(12)), Some(8));
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn playtime_session_checkpoints_and_finishes_into_library_without_double_counting() {
+        let (dir, mut lib, game_id) = test_library("session");
+        let tracker = PlaytimeSession::new(game_id.clone(), 42, false);
+        let t0 = Instant::now();
+        {
+            let mut state = tracker.inner.state.lock().unwrap();
+            *state = PlaytimeState::new(false, t0);
+        }
+        let ended = library::now();
+        tracker
+            .flush_into_library(&mut lib, t0 + Duration::from_secs(12), ended)
+            .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 12);
+        assert_eq!(lib.games[0].sessions.len(), 1);
+        let run = LastRun {
+            ended: ended + 5_000,
+            summary: None,
+            error: None,
+        };
+        tracker
+            .finish_into_library(&mut lib, t0 + Duration::from_secs(17), run.clone())
+            .unwrap()
+            .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 17);
+        assert_eq!(lib.games[0].sessions.len(), 1);
+        assert_eq!(lib.games[0].last_run.as_ref(), Some(&run));
+        // Late checkpoint after finish is ignored.
+        tracker
+            .flush_into_library(&mut lib, t0 + Duration::from_secs(100), ended + 90_000)
+            .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 17);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
