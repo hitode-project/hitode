@@ -266,7 +266,7 @@ Header macros, placeholder names in script examples and names read only to clear
 | `ADV_SOUND_BANK_CHILD` | Fixture | Unset; set by the parent test |
 | `ADV_STATIC_CODEC_TEST_IMAGE` | Fixture | Unset: skip the local PE fixtures. Takes a path list with a Theora and SSE MDCT image first, and an optional x87 MDCT image second. |
 | `ADV_TEST_FFMPEG` | Fixture | `ffmpeg` |
-| `ADV_TEST_GPU_BACKEND` | Fixture | Automatic; `vulkan` or `metal` |
+| `ADV_TEST_GPU_BACKEND` | Fixture | Automatic. Select `vulkan` or `metal`. GPU tests fail if no device opens. |
 | `ADV_TEST_DISC` | Fixture | None; a read-only disc image must be given |
 | `ADV_TEXT_DIAGNOSTICS` | Diagnostic | Off |
 | `ADV_TIER1_CENSUS` | Diagnostic | Off; census of x87 exact-path forms |

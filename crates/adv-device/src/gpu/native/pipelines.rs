@@ -1906,9 +1906,7 @@ struct V {{ @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32> 
     // spec: GFX-INPUT-1, GFX-CACHE-8, GFX-METAL-1
     #[test]
     fn every_recipe_and_attribute_fetch_compiles_and_executes() {
-        let Some((mut gpu, mut queue, consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, mut queue, consumer) = open();
         let image = gpu.image(1, 1).unwrap();
         gpu.upload(
             &image,
@@ -2075,9 +2073,7 @@ struct V {{ @builtin(position) position:vec4<f32>, @location(0) color:vec4<f32> 
     // spec: GFX-COPY-1
     #[test]
     fn programmable_constants_border_helpers_and_per_slot_adapters_execute() {
-        let Some((mut gpu, mut queue, consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, mut queue, consumer) = open();
         let alpha = gpu.texture(1, 1, 1, gpu::TexelFormat::A8).unwrap();
         let opaque = gpu.texture(1, 1, 1, gpu::TexelFormat::Bgrx8).unwrap();
         let rect = gpu::Rect {
@@ -2230,9 +2226,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) uv:vec2<f32> }
     // spec: GFX-CACHE-7, GFX-CACHE-10
     #[test]
     fn dual_output_draw_reuses_its_predicted_pipeline() {
-        let Some((mut gpu, _queue, _consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, _queue, _consumer) = open();
         let target = gpu
             .target(1, 1, false)
             .unwrap()
@@ -2260,9 +2254,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
     // spec: GFX-CACHE-7, GFX-CACHE-8, GFX-CACHE-10
     #[test]
     fn a_different_draw_compiles_only_its_recipe_and_does_not_archive_the_prediction() {
-        let Some((mut gpu, _queue, _consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, _queue, _consumer) = open();
         let directory =
             std::env::temp_dir().join(format!("adv-anticipated-cache-{}", std::process::id()));
         gpu.set_pipeline_cache_directory(Some(&directory));
@@ -2327,9 +2319,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
     // spec: GFX-CACHE-7, GFX-CACHE-8, GFX-CACHE-9, GFX-CACHE-10
     #[test]
     fn archives_round_trip_share_demand_and_discard_corruption() {
-        let Some((mut gpu, mut queue, consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, mut queue, consumer) = open();
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let directory = std::env::temp_dir().join(format!(
             "adv-native-cache-{}-{}",
@@ -2500,9 +2490,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
     // spec: GFX-CACHE-1
     #[test]
     fn lru_eviction_releases_evicted_pipeline_jobs_and_handles() {
-        let Some((gpu, _queue, _consumer)) = open() else {
-            return;
-        };
+        let (gpu, _queue, _consumer) = open();
         let mut pipelines = Pipelines::with_capacity(2);
         let state_for = |mask: u8| {
             let mut state = DrawState::new(1, 1);
@@ -2608,9 +2596,7 @@ struct Colors { @location(0) a:vec4<f32>, @location(1) b:vec4<f32> }
         assert_eq!(state.writing.as_deref(), Some(path.as_path()));
         assert!(state.pending.is_empty());
 
-        let Some((gpu, _queue, _consumer)) = open() else {
-            return;
-        };
+        let (gpu, _queue, _consumer) = open();
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let directory = std::env::temp_dir().join(format!(
             "adv-debounce-cache-{}-{}",

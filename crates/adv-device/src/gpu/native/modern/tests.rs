@@ -172,9 +172,7 @@ fn read_image(gpu: &mut Gpu, image: &Image, mip: u32, bpp: u32) -> Vec<u8> {
 fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
     use crate::gpu::native::{pass, resources::tests::open, stream};
 
-    let Some((mut gpu, _queue, consumer)) = open() else {
-        return;
-    };
+    let (mut gpu, _queue, consumer) = open();
     let texture = image(&gpu, 4, 4, Format::Rgba8Unorm, 1, 2, Usage::COLOR);
     let view = |mip| {
         texture
@@ -234,7 +232,7 @@ fn modern_runs_stop_at_attachment_changes_clears_and_queries() {
 // spec: GFX-REC-7 GFX-CAP-4
 #[test]
 fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let image = target(&gpu, 2, 1, Format::Rgba8Unorm);
     let fragment = shader(
         "
@@ -278,7 +276,7 @@ fn modern_run_rebinds_captured_storage_ranges_and_scissors() {
 // spec: GFX-CAP-5
 #[test]
 fn image_filter_downsamples_and_resolves_with_point_loads() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::R32Float;
     let texture = image(
         &gpu,
@@ -405,7 +403,7 @@ fn quad_shader(quads: &[[f32; 4]], width: f32, height: f32) -> Arc<ModernShader>
 
 #[test]
 fn pixel_probe_fill_and_viewport() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let image = target(&gpu, 32, 32, Format::Rgba8Unorm);
     let white = shader(WHITE, Stage::Fragment);
     for (name, quad) in [
@@ -480,7 +478,7 @@ fn compare_coverage(gpu: &mut Gpu, image: &Image, name: &str, width: usize, heig
 
 #[test]
 fn pixel_probe_standard_multisample_resolve_and_load() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let resolved = target(&gpu, 17, 19, Format::Rgba8Unorm);
     let mut quads = Vec::new();
     for k in 0..17 {
@@ -572,7 +570,7 @@ fn pixel_probe_standard_multisample_resolve_and_load() {
 #[test]
 #[cfg(target_vendor = "apple")]
 fn native_multisample_values_match_the_standard_positions() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::Rgba8Unorm;
     let caps = gpu.device().caps();
     let sample_counts = caps.format_sample_counts(format);
@@ -700,7 +698,7 @@ struct Pixel {
 #[test]
 #[cfg(target_vendor = "apple")]
 fn metal_sample_mask_output_reduces_input_coverage() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let format = Format::Rgba8Unorm;
     let msaa = image(&gpu, 1, 1, format, 4, 1, Usage::COLOR | Usage::SAMPLED);
     let sampled = target(&gpu, 4, 1, format);
@@ -773,7 +771,7 @@ fn metal_sample_mask_output_reduces_input_coverage() {
 // spec: GFX-PASS-1 GFX-PASS-3
 #[test]
 fn mrt_compute_boundaries_predication_and_queries() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let storage = image(
         &gpu,
         2,
@@ -1070,7 +1068,7 @@ fn compare_samples(name: &str, actual: &[f32], tolerance: f32) {
 #[test]
 fn sampling_probe_address_srgb_and_compression() {
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let texels = image(
         &gpu,
         4,
@@ -1283,7 +1281,7 @@ fn sampling_probe_address_srgb_and_compression() {
 
 #[test]
 fn alpha_swizzle_vertex_and_fragment_banks_and_generate_mips() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let alpha = image(
         &gpu,
         2,
@@ -1409,7 +1407,7 @@ struct Output { @builtin(position) p: vec4<f32>, @location(0) alpha: vec4<f32> }
 
 #[test]
 fn pixel_probe_render_target_conversions() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let vertex = shader(TRIANGLE, Stage::Vertex);
     let fragment = shader(
         "
@@ -1546,7 +1544,7 @@ fn sample_aspect(image: &Image, plane: u32) -> ImageView {
 fn sampling_probe_comparison_depth_and_stencil() {
     use adv_gpu::pipeline::{StencilFace, StencilOp};
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let vertex = shader(TRIANGLE, Stage::Vertex);
     let depth = image(
         &gpu,
@@ -1807,7 +1805,7 @@ fn sampling_probe_comparison_depth_and_stencil() {
 #[test]
 fn sampling_probe_mip_selection_and_clamp() {
     use adv_gpu::resource::{Address, BorderColor, Filter, SamplerDesc};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let mips = image(
         &gpu,
         64,
@@ -1926,7 +1924,7 @@ fn sampling_probe_mip_selection_and_clamp() {
 #[test]
 fn pixel_probe_texel_mapping_and_filter_weights() {
     use adv_gpu::resource::{Address, Filter};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let pattern = image(
         &gpu,
         4,
@@ -2102,7 +2100,7 @@ fn pixel_probe_texel_mapping_and_filter_weights() {
 #[test]
 fn pixel_probe_output_merger() {
     use adv_gpu::pipeline::{BlendComponent, BlendOp, Factor};
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let blend = |src, dst| BlendComponent {
         src,
         dst,
@@ -2220,7 +2218,7 @@ fn pixel_probe_output_merger() {
 
 #[test]
 fn pixel_probe_line_and_point_coverage() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let target = target(&gpu, 32, 32, Format::Rgba8Unorm);
     let fragment = shader(WHITE, Stage::Fragment);
     for (name, topology, points, edge) in [
@@ -2273,7 +2271,7 @@ fn pixel_probe_line_and_point_coverage() {
 
 #[test]
 fn sampling_probe_custom_border() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let texels = image(
         &gpu,
         4,
@@ -2321,7 +2319,7 @@ fn tap(x: i32) -> vec4<f32> {
 
 #[test]
 fn sampling_probe_depth_bias_clip_and_viewport_depth() {
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let fragment = shader("@fragment fn main() {}", Stage::Fragment);
     let load = "
 @group(1) @binding(0) var dep: texture_depth_2d;
@@ -2417,7 +2415,7 @@ fn maximum_textures_samplers_constants_and_uavs_execute_together() {
     use adv_gpu::resource::{Address, Filter};
     use std::fmt::Write;
 
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let constants = buffer(&gpu, 14 * 65536, BufferUsage::UNIFORM, Memory::Upload);
     let mut slots = SlotBindings::default();
     let mut source = String::new();
@@ -2530,7 +2528,7 @@ fn maximum_textures_samplers_constants_and_uavs_execute_together() {
 fn vertex_streams_buffer_srvs_and_constant_buffers_keep_their_offsets_and_lengths() {
     use std::fmt::Write;
 
-    let Some(mut gpu) = executor() else { return };
+    let mut gpu = executor();
     let stride = u64::from(gpu.device().caps().limits.storage_offset_alignment).max(256);
     const CONSTANTS: u64 = 14;
     const STREAMS: u64 = 32;
@@ -2647,9 +2645,7 @@ fn slot_tables_hold_a_draws_registers_inline_in_register_order() {
 // spec: GFX-CACHE-1
 #[test]
 fn prepare_dispatch_caches_compute_pipelines_and_prevents_identity_aliasing() {
-    let Some(gpu) = executor() else {
-        return;
-    };
+    let gpu = executor();
     let cs_a = Arc::new(
         ModernShader::wgsl(
             1,

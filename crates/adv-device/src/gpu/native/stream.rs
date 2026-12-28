@@ -771,11 +771,6 @@ mod wake_tests {
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (mut producer, consumer) = channel(device.ring(64 << 10).unwrap());

@@ -3423,7 +3423,7 @@ mod tests {
     // spec: GFX-REC-1
     #[test]
     fn invalid_program_is_rejected_before_reaching_the_worker() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let peer = gpu.fork().unwrap();
         let target = gpu.target(4, 4, false).unwrap();
         let mut draw = program();
@@ -3441,7 +3441,7 @@ mod tests {
     // spec: GFX-BUFFER-2, GFX-CACHE-1
     #[test]
     fn facade_fixed_and_programmable_share_ordered_uploads() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(3, 1, false).unwrap();
         gpu.clear(&target, Some([0.; 4]), None).unwrap();
         let mut state = DrawState::new(3, 1);
@@ -3503,9 +3503,7 @@ mod tests {
     #[test]
     #[cfg(not(target_vendor = "apple"))]
     fn clipped_swap_copy_preserves_border_mapping_and_stored_alpha() {
-        let Some(mut gpu) = super::super::owner::tests::swap_gpu() else {
-            return;
-        };
+        let mut gpu = super::super::owner::tests::swap_gpu();
         let src = gpu.presentation_target(80, 48, false).unwrap();
         let dst = gpu.presentation_target(72, 48, false).unwrap();
         gpu.clear(&src, Some([1., 0., 0., 0.25]), None).unwrap();
@@ -3561,9 +3559,7 @@ mod tests {
     #[test]
     #[cfg(not(target_vendor = "apple"))]
     fn partial_swap_uploads_survive_rotation_without_extra_draws() {
-        let Some(mut gpu) = super::super::owner::tests::swap_gpu() else {
-            return;
-        };
+        let mut gpu = super::super::owner::tests::swap_gpu();
         let target = gpu.presentation_target(97, 111, false).unwrap();
         let image = &target.image;
         gpu.clear(&target, Some([1., 0., 0., 1.]), None).unwrap();
@@ -3630,7 +3626,7 @@ mod tests {
     // spec: GFX-SAMPLER-4, GFX-REC-1
     #[test]
     fn facade_textured_draw_and_blits_preserve_exact_pixels() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         let image = gpu.image(2, 2).unwrap();
         gpu.upload(
@@ -3688,7 +3684,7 @@ mod tests {
     // spec: GFX-SAMPLER-1, GFX-SAMPLER-4, GFX-CACHE-1
     #[test]
     fn facade_sampling_flags_follow_each_bound_image() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(1, 1, false).unwrap();
         let mut state = DrawState::new(1, 1);
         state.texture_op = gpu::TextureOp::Texture;
@@ -3748,7 +3744,7 @@ mod tests {
     // spec: GFX-SAMPLER-1, GFX-SAMPLER-4
     #[test]
     fn facade_programmable_samplers_and_adapters_follow_both_stages() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(1, 1, false).unwrap();
         let alpha = gpu.texture(1, 1, 1, gpu::TexelFormat::A8).unwrap();
         let opaque = gpu.texture(1, 1, 1, gpu::TexelFormat::Bgrx8).unwrap();
@@ -3792,12 +3788,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
         let mut gpu = match Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android")))
         {
             Ok(gpu) => gpu,
-            Err(Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                return;
-            }
             Err(error) => panic!("device: {error}"),
         };
         let make_image = |gpu: &Gpu| {
@@ -4053,9 +4043,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-5
     #[test]
     fn multi_clip_draws_share_ring_data_and_render_exact_disjoint_regions() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(4, 4, false).unwrap();
         gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
         let clips = [
@@ -4144,9 +4132,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn vertex_and_upload_slices_snapshot_before_caller_mutation() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         let image = gpu.image(2, 2).unwrap();
         let whole = Rect {
@@ -4193,11 +4179,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (tx, rx) = mpsc::channel();
@@ -4305,11 +4286,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (ev_tx, ev_rx) = mpsc::channel();
@@ -4410,9 +4386,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-5
     #[test]
     fn multi_clip_draws_handle_more_than_eight_clips() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(8, 8, false).unwrap();
         gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
         // 16 disjoint 1x1 clips in a checkerboard pattern (> 8 inline SmallVec capacity).
@@ -4445,9 +4419,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn worker_failure_is_per_facade_skips_queued_work_and_clears_on_reset() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let mut peer = gpu.fork().unwrap();
         let target = gpu.target(2, 2, false).unwrap();
         gpu.clear(&target, Some([0., 1., 0., 1.]), None).unwrap();
@@ -4471,9 +4443,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn set_wake_backpressure_is_scoped_per_facade_and_blit_tracks_draw_count() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let peer = gpu.fork().unwrap();
         let wake = Arc::new(adv_sync::WakeEvent::new().unwrap());
         gpu.set_wake(Some(wake));
@@ -4514,9 +4484,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-REC-1
     #[test]
     fn drain_worker_releases_queued_counters_before_returning() {
-        let Some(mut gpu) = executor() else {
-            return;
-        };
+        let mut gpu = executor();
         let target = gpu.target(2, 2, false).unwrap();
         for _ in 0..200 {
             gpu.clear(&target, Some([0., 0., 0., 1.]), None).unwrap();
@@ -4562,11 +4530,6 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
             ..Default::default()
         }) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("open device: {error}"),
         };
         let (entered_tx, entered_rx) = mpsc::channel();
@@ -4643,7 +4606,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-BUFFER-2, GFX-REC-7
     #[test]
     fn adjacent_programmable_draws_reuse_identical_constant_ring_offsets() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(4, 1, false).unwrap();
         gpu.clear(&target, Some([0.; 4]), None).unwrap();
 
@@ -4705,7 +4668,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-SAMPLER-1
     #[test]
     fn unmipped_sampler_uses_min_filter_on_minification_and_mag_filter_on_magnification() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         // 4x4 texture with 2 mip levels:
         // - level 0: alternating black/white vertical columns
         // - level 1 (2x2): solid red (BGRA = 0, 0, 255, 255) to detect accidental mip selection
@@ -4821,7 +4784,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-PASS-1, GFX-SHADER-3
     #[test]
     fn mrt_fixed_opaque_quad_preserves_secondary_target() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let rt0 = gpu.target(4, 4, false).unwrap();
         let rt1 = gpu.target(4, 4, false).unwrap();
         let mrt = rt0
@@ -4839,7 +4802,7 @@ struct V { @builtin(position) position:vec4<f32>, @location(0) alpha:f32 }
     // spec: GFX-CAP-1
     #[test]
     fn target_with_extra_colors_rejects_aliased_storage() {
-        let Some(gpu) = executor() else { return };
+        let gpu = executor();
         let rt0 = gpu.target(4, 4, false).unwrap();
         let rt1 = gpu.target(4, 4, false).unwrap();
         assert!(matches!(
