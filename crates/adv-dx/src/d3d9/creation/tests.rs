@@ -38,11 +38,11 @@ fn dialog_box_mode_is_inert_outside_scene_and_fullscreen_requires_a_gdi_back_buf
     let (pointer, owner, back_pointer, back) = super::super::tests::setup(&mut env);
     let this = GuestPtr::new(pointer);
     if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
-        d.parameters.Windowed = 1;
-        d.parameters.BackBufferFormat = 21;
-        d.parameters.Flags = 1;
-        d.parameters.SwapEffect = 1;
-        d.back_buffer = Some(back);
+        d.chain.parameters.Windowed = 1;
+        d.chain.parameters.BackBufferFormat = 21;
+        d.chain.parameters.Flags = 1;
+        d.chain.parameters.SwapEffect = 1;
+        d.chain.back_buffer = Some(back);
     }
     if let Some(Payload::Resource(r)) = com(&env).get_identity_mut(&mut env.sys.objects, back) {
         r.lock = Some(resources::Lock {
@@ -69,13 +69,13 @@ fn dialog_box_mode_is_inert_outside_scene_and_fullscreen_requires_a_gdi_back_buf
     }
     if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
         d.hot.borrow_mut().scene = false;
-        d.parameters.Windowed = 0;
+        d.chain.parameters.Windowed = 0;
     }
     // A fullscreen ARGB back buffer is not GDI-compatible; X8R8G8B8 is.
     assert_eq!(set_dialogs(&mut env, this, 1), INVALID);
     assert_eq!(set_dialogs(&mut env, this, 0), 0);
     if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
-        d.parameters.BackBufferFormat = 22;
+        d.chain.parameters.BackBufferFormat = 22;
     }
     assert_eq!(set_dialogs(&mut env, this, 1), 0);
     assert_eq!(

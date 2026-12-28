@@ -6,7 +6,7 @@ ID prefix: GFX-PACE
 ID prefix: GFX-SWAP
 ID prefix: GFX-QUERY
 
-This spec covers GPU render passes, Direct3D 9 frame recording, frame pacing, the implicit swap chain and queries. [graphics.md](graphics.md) covers the rest of the graphics stack, and [README.md](README.md) explains the format.
+This spec covers GPU render passes, Direct3D 9 frame recording, frame pacing, swap chains and queries. [graphics.md](graphics.md) covers the rest of the graphics stack, and [README.md](README.md) explains the format.
 
 ## GPU render passes
 
@@ -249,6 +249,7 @@ queue limit, with zero restoring the default of three.
 
 **Rule**: `GetSwapChain(0)` MUST return one stable, AddRef'd `IDirect3DSwapChain9` identity retained internally until device destruction. `CreateAdditionalSwapChain` MUST create windowed swap chains with independent back buffers, parameters, front buffers and presentation counts. `GetSwapChain` indices above zero MUST return `D3DERR_INVALIDCALL`.
 **Verification**: Test
+**Basis**: Observed on Windows 11.
 
 `QueryInterface` supports `IUnknown` and `IDirect3DSwapChain9`. On Ex devices
 the same object supports `IDirect3DSwapChain9Ex` and counts successful
@@ -258,20 +259,30 @@ retain the device; `GetDevice` adds a device reference. `GetContainer` on a
 back buffer returns its owning swap chain. `GetPresentParameters`
 returns the normalized parameters, including after Reset on the implicit chain.
 `CreateAdditionalSwapChain` rejects fullscreen requests, null or unwritable
-parameters, and unknown windows with `D3DERR_INVALIDCALL`. Unsupported
+parameters, and unknown windows with `D3DERR_INVALIDCALL`. A size taken from a
+window without a drawing area returns `E_INVALIDARG`. Unsupported
 presentation parameters return `D3DERR_NOTAVAILABLE`. An additional swap chain
 owns its back-buffer surfaces so a held back buffer outlives the chain.
 Non-Ex `Reset` rejects live additional swap chains; `ResetEx` preserves them.
+An additional swap chain can present inside a scene.
 `CreateDevice`, `CreateAdditionalSwapChain` and `Reset` accept and preserve the
 advisory `D3DPRESENTFLAG_VIDEO` bit.
 Both `GetRasterStatus` methods use the host display phase, or machine-clock
 refresh phase, with one modeled blanking line after the visible rows; sustained
 busy-wait polling yields in bounded timed steps up to the vertical blank
 boundary and delivers `InVBlank` on wakeup so narrow blanking windows are not
-missed. Base `IDirect3DSwapChain9::Present` accepts `D3DPRESENT_DONOTWAIT` and
-`D3DPRESENT_LINEAR_CONTENT`; other nonzero flags return `D3DERR_NOTAVAILABLE`.
+missed. Base `IDirect3DSwapChain9::Present` accepts `D3DPRESENT_DONOTWAIT`,
+`D3DPRESENT_LINEAR_CONTENT` and `D3DPRESENT_VIDEO_RESTRICT_TO_MONITOR`; other
+nonzero flags return `D3DERR_INVALIDCALL`.
 After Present, `GetFrontBufferData` methods MUST capture the last successfully submitted image for DISCARD, FLIP and COPY. Later writes stay invisible until submission. The destination MUST be an unlocked A8R8G8B8 system-memory surface matching the submitted extent.
 Windowed presentation accepts source and destination rectangles independently of swap effect. Clipping a stretched presentation MUST retain the original sampling coordinates. Partial updates MUST preserve pixels outside the visible destination from the last successful submission, including after a full-frame Present or a failed update.
+
+### GFX-SWAP-2 Interleaved swap chains
+
+**Rule**: A Present MUST publish everything drawn into its back buffer since its own swap chain last presented, including frames that another swap chain ended. Pixel verification MUST compare each swap chain with its own previous pixels.
+**Verification**: Test
+
+One recorded frame can draw the back buffers of several swap chains, and any Present ends it. Changes to the other back buffers accumulate until those swap chains present.
 
 ### GFX-QUERY-1 Nonblocking queries
 

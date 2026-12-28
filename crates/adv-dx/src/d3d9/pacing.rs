@@ -148,7 +148,7 @@ fn raster_display(env: &Env<'_>, owner: Option<Id>) -> (u32, u32) {
     if let Some(id) = owner
         && let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id)
     {
-        let (_, height, hz) = capabilities::effective_display(env, d.parameters);
+        let (_, height, hz) = capabilities::effective_display(env, d.chain.parameters);
         return (height, hz);
     }
     let (_, height, hz) = (env.ext.get::<State>().provider.display)(env.ext);

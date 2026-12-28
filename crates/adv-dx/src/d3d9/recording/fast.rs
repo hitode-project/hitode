@@ -359,7 +359,7 @@ pub(super) fn input(
     };
     let mut target = targets::draw_target_of(env, d).ok()?;
     let needs_depth = hot.fixed.render[&7] != 0 || hot.fixed.render[&52] != 0;
-    let attachments_head = (d.render_target.or(d.back_buffer), d.depth_stencil);
+    let attachments_head = (d.render_target.or(d.chain.back_buffer), d.depth_stencil);
     let binding_ok = key::binding_matches(d);
     let (state, hashed) = {
         drop(hot);

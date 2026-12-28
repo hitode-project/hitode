@@ -96,7 +96,7 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
             f.okay("IDirect3DDevice9::SetRenderTarget", &[d, 0, other]);
             if read {
                 let owner = id(&mut f);
-                let source = device(&env(&mut f), d).unwrap().back_buffer.unwrap();
+                let source = device(&env(&mut f), d).unwrap().chain.back_buffer.unwrap();
                 let destination = com(&env(&mut f))
                     .identity::<Payload>(&f.m.sys.objects, other)
                     .unwrap();
@@ -646,9 +646,11 @@ fn verification_executes_repeats_async_and_counts_real_pixel_mismatches() {
     // Corrupt the retained reference only: the diagnostic must detect it, rather
     // than merely asserting that two copies of its own hash agree.
     let owner = id(&mut f);
-    frame(&mut env(&mut f), owner)
-        .core
-        .previous
+    let pointer = f.device;
+    device_mut(&mut env(&mut f), pointer)
+        .unwrap()
+        .chain
+        .verified
         .as_mut()
         .unwrap()
         .2[0] ^= 1;
@@ -884,7 +886,7 @@ fn fixed_key_cache_tracks_setters_stateblock_apply_and_reset_between_draws() {
     assert_eq!(old, original);
     f.okay("IDirect3DStateBlock9::Release", &[block]);
     f.okay("IDirect3DDevice9::EndScene", &[d]);
-    let parameters = device(&env(&mut f), d).unwrap().parameters;
+    let parameters = device(&env(&mut f), d).unwrap().chain.parameters;
     let parameters = f.packet(parameters);
     f.okay("IDirect3DDevice9::Reset", &[d, parameters]);
     changed(&mut f, &mut old);
@@ -1385,7 +1387,7 @@ fn repeat_keeps_refresh_wait_and_reset_release_and_unsupported_capture_commit_co
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     let pointer = f.device;
     let e = env(&mut f);
-    let back = device(&e, pointer).unwrap().back_buffer.unwrap();
+    let back = device(&e, pointer).unwrap().chain.back_buffer.unwrap();
     let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, back) else {
         unreachable!()
     };
@@ -2862,7 +2864,7 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
     f.okay("IDirect3DDevice9::Present", &[device, 0, 0, 0, 0]);
     let implicit_front = device_mut(&mut env(&mut f), device)
         .unwrap()
-        .frame
+        .chain
         .submitted;
 
     f.okay(
@@ -2877,19 +2879,23 @@ fn additional_swap_chain_validates_normalizes_and_is_independent_of_implicit() {
         "IDirect3DSwapChain9::Present",
         &[extra, 0, dest, 0, 0, ex::DONOTWAIT | 2],
     );
-    // Other nonzero flags return UNAVAILABLE on non-Ex devices.
+    // Windows 11 also accepts VIDEO_RESTRICT_TO_MONITOR (0x10) and refuses the rest.
+    f.okay(
+        "IDirect3DSwapChain9::Present",
+        &[extra, 0, dest, 0, 0, 0x10],
+    );
     assert_eq!(
         package_b_call(
             &mut f,
             "IDirect3DSwapChain9::Present",
             &[extra, 0, 0, 0, 0, ex::DONOTFLIP]
         ),
-        UNAVAILABLE
+        INVALID
     );
     assert_eq!(
         device_mut(&mut env(&mut f), device)
             .unwrap()
-            .frame
+            .chain
             .submitted,
         implicit_front
     );
@@ -3057,4 +3063,139 @@ fn additional_swap_chain_ex_tracks_present_count_and_survives_reset_ex() {
     for ptr in [extra, implicit, dev, factory] {
         assert_eq!(release(&mut env(&mut f), ptr), 0);
     }
+}
+
+/// An additional chain on its own window, and its back buffer.
+fn second_chain(f: &mut Fixture, effect: i32) -> (u32, u32) {
+    f.m.ext.get_mut::<State>().provider.window = |_, _, hwnd, _| match hwnd {
+        0x7788 => Some((16, 12)),
+        0x8899 => Some((8, 6)),
+        0x99aa => Some((0, 0)),
+        _ => None,
+    };
+    f.m.ext.get_mut::<State>().provider.front_image = |ext, id| {
+        (ext.get::<State>().provider.target)(ext, id)
+            .map(|t| t.image)
+            .ok_or_else(|| "missing front image".into())
+    };
+    let output = f.packet(0u32);
+    let params = f.packet(additional_params(0x8899, effect, 1, 0));
+    f.okay(
+        "IDirect3DDevice9::CreateAdditionalSwapChain",
+        &[f.device, params, output],
+    );
+    let extra = f.m.cpu.read_u32(output).unwrap();
+    f.okay("IDirect3DSwapChain9::GetBackBuffer", &[extra, 0, 0, output]);
+    (extra, f.m.cpu.read_u32(output).unwrap())
+}
+
+/// The area the last Present published.
+fn published(f: &Fixture, size: (u32, u32)) -> u64 {
+    let last = f.m.ext.get::<Presents>().damage.last().unwrap();
+    last.as_ref()
+        .map_or(u64::from(size.0) * u64::from(size.1), |region| {
+            region.area()
+        })
+}
+
+fn target(f: &mut Fixture, surface: u32) {
+    f.okay("IDirect3DDevice9::SetRenderTarget", &[f.device, 0, surface]);
+}
+
+// spec: GFX-SWAP-2
+#[test]
+fn a_present_publishes_what_changed_before_another_chain_presented() {
+    for effect in [1, 3] {
+        for partial in [false, true] {
+            for barrier in [false, true] {
+                let mut f = fixture();
+                let (extra, extra_back) = second_chain(&mut f, effect);
+                let back = f.back;
+                for n in 0..4u32 {
+                    let color = 0xff101010 + n * 0x00101010;
+                    target(&mut f, back);
+                    clear(&mut f, color);
+                    target(&mut f, extra_back);
+                    clear(&mut f, !color | 0xff000000);
+                    if barrier {
+                        assert!(matches!(flush(&mut f, Reason::Lock), Outcome::Return(0)));
+                    }
+                    f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+                    assert_eq!(published(&f, (8, 6)), 48, "{effect} {partial} {barrier}");
+                    target(&mut f, back);
+                    if partial {
+                        let rect = f.packet([0i32, 0, 2, 2]);
+                        f.okay(
+                            "IDirect3DDevice9::Clear",
+                            &[f.device, 1, rect, 1, 0xffabcdef, 1f32.to_bits(), 0],
+                        );
+                    }
+                    present(&mut f);
+                    assert_eq!(published(&f, (16, 12)), 192, "{effect} {partial} {barrier}");
+                }
+            }
+        }
+    }
+}
+
+// spec: GFX-SWAP-2
+#[test]
+fn an_unchanged_back_buffer_stays_undamaged_between_other_chains_presents() {
+    let mut f = fixture();
+    let (extra, extra_back) = second_chain(&mut f, 1);
+    let back = f.back;
+    clear(&mut f, 0xff123456);
+    present(&mut f);
+    for n in 0..3u32 {
+        target(&mut f, extra_back);
+        clear(&mut f, 0xff000000 + n);
+        f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+    }
+    target(&mut f, back);
+    present(&mut f);
+    assert_eq!(published(&f, (16, 12)), 0);
+}
+
+// spec: GFX-SWAP-2 GFX-REC-3
+#[test]
+fn verification_compares_each_chain_with_its_own_pixels() {
+    let mut f = fixture();
+    let (extra, extra_back) = second_chain(&mut f, 1);
+    f.m.ext.get_mut::<State>().verify_frames = true;
+    let back = f.back;
+    for _ in 0..3 {
+        target(&mut f, back);
+        clear(&mut f, 0xff112233);
+        present(&mut f);
+        target(&mut f, extra_back);
+        clear(&mut f, 0xff445566);
+        f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+    }
+    assert_eq!(f.m.ext.get::<State>().frames.verification_mismatches, 0);
+}
+
+// spec: GFX-SWAP-1
+#[test]
+fn additional_chains_present_inside_a_scene_and_need_a_client_area() {
+    let mut f = fixture();
+    let (extra, extra_back) = second_chain(&mut f, 1);
+    let device = f.device;
+    target(&mut f, extra_back);
+    f.okay("IDirect3DDevice9::BeginScene", &[device]);
+    clear(&mut f, 0xff445566);
+    f.okay("IDirect3DSwapChain9::Present", &[extra, 0, 0, 0, 0, 0]);
+    f.okay("IDirect3DDevice9::EndScene", &[device]);
+    let output = f.packet(0u32);
+    let mut params = additional_params(0x99aa, 1, 1, 0);
+    params.BackBufferWidth = 0;
+    params.BackBufferHeight = 0;
+    let params = f.packet(params);
+    assert_eq!(
+        package_b_call(
+            &mut f,
+            "IDirect3DDevice9::CreateAdditionalSwapChain",
+            &[device, params, output]
+        ),
+        0x8007_0057
+    );
 }

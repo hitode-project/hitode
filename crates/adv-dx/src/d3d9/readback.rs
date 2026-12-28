@@ -663,7 +663,7 @@ pub(super) fn lockable_back_buffer(env: &Env<'_>, pointer: u32, r: &Resource) ->
                 return false;
             };
             matches!(com(env).get_identity(&env.sys.objects, r.device),
-                Some(Payload::Device(d)) if d.parameters.Flags & 1 != 0 && d.is_back_buffer(id))
+                Some(Payload::Device(d)) if d.chain.parameters.Flags & 1 != 0 && d.chain.is_back_buffer(id))
         }
         Some(resources::BackBuffer::Additional(_)) => r.lockable,
         None => false,
@@ -1585,22 +1585,10 @@ fn read_front_target(
     target: swapchain::SwapTarget,
     destination: GuestPtr<()>,
 ) -> Outcome {
-    let (submitted, initial, back) = match target {
-        swapchain::SwapTarget::Implicit => {
-            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-                return Outcome::Return(INVALID);
-            };
-            (d.frame.submitted, d.surface, d.back_buffer)
-        }
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity(&env.sys.objects, chain_id)
-            else {
-                return Outcome::Return(INVALID);
-            };
-            (chain.submitted, chain.surface, chain.back_buffer)
-        }
+    let Some(chain) = swapchain::chain(env, owner, target) else {
+        return Outcome::Return(INVALID);
     };
+    let (submitted, initial, back) = (chain.submitted, chain.surface, chain.back_buffer);
     if let Some(back) = back {
         recording::trace::readback(env, back);
     }

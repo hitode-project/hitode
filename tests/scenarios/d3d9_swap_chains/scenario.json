@@ -1,0 +1,7 @@
+{
+  "gpu": true,
+  "spec": ["GFX-SWAP-1", "GFX-SWAP-2"],
+  "exe": "d3d9_swap_chains.exe",
+  "args": ["--headless-gpu"],
+  "seconds": 60
+}

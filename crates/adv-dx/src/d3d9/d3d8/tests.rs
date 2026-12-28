@@ -156,7 +156,7 @@ fn windowed_direct3d8_presents_immediately_unless_it_asks_for_copy_vsync() {
     let mut f = Eight::new();
     let parameters = |f: &mut Eight| {
         let e = super::super::stretch::tests::env(&mut f.0.m);
-        device(&e, f.0.device).unwrap().parameters
+        device(&e, f.0.device).unwrap().chain.parameters
     };
     let created = parameters(&mut f);
     assert_eq!(created.SwapEffect, 1);

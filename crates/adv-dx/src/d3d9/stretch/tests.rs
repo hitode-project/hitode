@@ -144,7 +144,7 @@ impl Fixture {
         assert_eq!(f.finish(result), 0);
         f.device = f.m.cpu.read_u32(output).unwrap();
         let e = env(&mut f.m);
-        let id = device(&e, f.device).unwrap().back_buffer.unwrap();
+        let id = device(&e, f.device).unwrap().chain.back_buffer.unwrap();
         let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, id) else {
             panic!()
         };
