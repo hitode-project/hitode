@@ -774,6 +774,10 @@ impl Executor {
                 self.interpreter.probes_mut().left(&mut self.state);
             }
             let has_hw_bp = self.state.debug_regs[5] & 0xff != 0;
+            if has_hw_bp || self.memory.has_trapped_pages() {
+                self.memory.trap_pages(self.state.data_breakpoint_pages())?;
+            }
+            let data_breakpoints = has_hw_bp && self.state.has_data_breakpoints();
             if has_hw_bp {
                 #[cfg(native)]
                 if let Some(native) = &mut self.native {
@@ -853,7 +857,12 @@ impl Executor {
             let had_rf = self.state.eflags & (1 << 16) != 0;
             // A restored TF or RF needs precise instruction boundaries.
             let precise_flags = self.state.eflags & ((1 << 8) | (1 << 16)) != 0;
-            let units = self.state.fuel.min(BLOCK_UNITS) as u32;
+            // Breakpoints compare every instruction the interpreter runs.
+            let units = if has_hw_bp {
+                1
+            } else {
+                self.state.fuel.min(BLOCK_UNITS) as u32
+            };
             let (units, observed) = trace.as_deref_mut().map_or((units, None), |trace| {
                 trace.prepare(units, &self.state, &self.memory)
             });
@@ -870,6 +879,10 @@ impl Executor {
             // A guest callback has already returned to the owner. Complete
             // its instruction precisely, even at an indirect call or return.
             let owner = entry.is_some_and(|p| matches!(p.timing, Timing::Entry | Timing::Callback));
+            let mut data_hit = 0;
+            if data_breakpoints {
+                data_hit = self.state.data_breakpoint_hit(&self.memory);
+            }
             let (execution, last_units) = if observed.is_some() || owner {
                 let execution = if probed {
                     self.run_probed(1, &mut repeating)
@@ -885,6 +898,9 @@ impl Executor {
                     let exit = self.run_native(stop, bridge)?;
                     // Translated code may have run on to another instruction.
                     pc = self.state.eip;
+                    if data_breakpoints {
+                        data_hit = self.state.data_breakpoint_hit(&self.memory);
+                    }
                     probed = self.interpreter.probes().at(pc);
                     exit
                 }
@@ -897,12 +913,13 @@ impl Executor {
                         (execution, execution.units)
                     }
                     #[cfg(native)]
-                    Exit::FirstVisit if has_hw_bp => {
-                        let execution =
-                            self.interpreter
-                                .run_chunk(&mut self.state, &mut self.memory, 1);
-                        (execution, execution.units)
-                    }
+                    Exit::FirstVisit if has_hw_bp => self.interpreter.run_block(
+                        &mut self.state,
+                        &mut self.memory,
+                        units,
+                        stop,
+                        None,
+                    ),
                     #[cfg(native)]
                     Exit::FirstVisit => {
                         let fuel = self.state.fuel.min(crate::native::SLICE) as u32;
@@ -922,12 +939,6 @@ impl Executor {
                     Exit::FirstVisit => unreachable!("no native dispatch"),
                     Exit::Untracked if probed => {
                         let execution = self.run_probed(units, &mut repeating);
-                        (execution, execution.units)
-                    }
-                    Exit::Untracked if has_hw_bp => {
-                        let execution =
-                            self.interpreter
-                                .run_chunk(&mut self.state, &mut self.memory, 1);
                         (execution, execution.units)
                     }
                     Exit::Untracked => self.interpreter.run_block(
@@ -1059,6 +1070,20 @@ impl Executor {
                     &self.memory,
                 );
             }
+            let step = match step {
+                // The access completed, so this is a trap with RF clear.
+                Step::Executed | Step::Trap { vector: 1, .. }
+                    if data_hit != 0 && execution.units != 0 =>
+                {
+                    self.state.debug_regs[4] = (self.state.debug_regs[4] & !0xf) | data_hit;
+                    self.state.eflags &= !(1 << 16);
+                    Step::Trap {
+                        pc: self.state.eip,
+                        vector: 1,
+                    }
+                }
+                other => other,
+            };
             match step {
                 Step::Executed => {
                     if had_rf && execution.units != 0 {
@@ -1525,5 +1550,150 @@ mod speed_tests {
         cpu.state.eflags |= 1 << 16;
         assert_eq!(cpu.run(0x10004, 100).unwrap(), RunOutcome::ReachedStop);
         assert_eq!(cpu.state.eip, 0x10004);
+    }
+
+    /// Arms DR0 for any access to four bytes at `address`.
+    fn watch(cpu: &mut Executor, address: u32) {
+        cpu.state.debug_regs = [address, 0, 0, 0, 0, 0xf_0001];
+    }
+
+    // spec: WINE-THR-6, A64-MEM-15
+    #[test]
+    fn data_breakpoints_stop_translated_accesses_after_they_complete() {
+        // Each instruction accesses [esi], and `jmp` returns to it.
+        for code in [
+            &[0x8b, 0x06][..],                           // mov eax, [esi]
+            &[0x89, 0x06],                               // mov [esi], eax
+            &[0x01, 0x06],                               // add [esi], eax
+            &[0xf0, 0x0f, 0xc1, 0x06],                   // lock xadd [esi], eax
+            &[0xff, 0x36],                               // push [esi]
+            &[0xdb, 0x06],                               // fild dword [esi]
+            &[0xd9, 0x1e],                               // fstp dword [esi]
+            &[0x0f, 0x10, 0x06],                         // movups xmm0, [esi]
+            &[0xa5, 0x83, 0xee, 0x04, 0x83, 0xef, 0x04], // movsd; back up
+        ] {
+            let mut cpu = Executor::address_space().unwrap();
+            cpu.map(0x10000, 0x1000, 5).unwrap();
+            cpu.map(0x20000, 0x8000, 3).unwrap();
+            let mut program = code.to_vec();
+            program.extend([0xeb, 0u8.wrapping_sub(code.len() as u8 + 2)]);
+            cpu.write(0x10000, &program).unwrap();
+            cpu.state.eip = 0x10000;
+            let reset = |cpu: &mut Executor| {
+                cpu.state.regs[4] = 0x27000;
+                cpu.state.regs[6] = 0x20100;
+                cpu.state.regs[7] = 0x24100;
+                cpu.state.x87 = Default::default();
+            };
+            // Translated before the breakpoint exists.
+            for _ in 0..8 {
+                reset(&mut cpu);
+                assert_eq!(cpu.run(0, 200).unwrap(), RunOutcome::Budget);
+            }
+            for round in 0..64 {
+                reset(&mut cpu);
+                cpu.state.eip = 0x10000;
+                watch(&mut cpu, 0x20100);
+                let next = 0x10000
+                    + if code[0] == 0xa5 {
+                        1
+                    } else {
+                        code.len() as u32
+                    };
+                let outcome = cpu.run(0, 200).unwrap();
+                assert_eq!(
+                    outcome,
+                    RunOutcome::Trap {
+                        pc: next,
+                        vector: 1
+                    },
+                    "{code:x?} {round}"
+                );
+                assert_eq!(cpu.state.debug_regs[4], 1);
+            }
+            // Another breakpoint of the same page leaves these accesses alone.
+            reset(&mut cpu);
+            watch(&mut cpu, 0x20200);
+            assert_eq!(cpu.run(0, 400).unwrap(), RunOutcome::Budget, "{code:x?}");
+            assert!(cpu.memory.traps(0x20100, 4));
+            // A thread without breakpoints gets the page back.
+            cpu.state.debug_regs = [0; 6];
+            reset(&mut cpu);
+            assert_eq!(cpu.run(0, 400).unwrap(), RunOutcome::Budget, "{code:x?}");
+            assert!(!cpu.memory.has_trapped_pages());
+            assert!(cpu.memory.direct(0x20100, 4, true).is_some());
+        }
+    }
+
+    // spec: WINE-THR-6, A64-MEM-15
+    #[test]
+    fn data_breakpoints_stop_repeated_strings_after_their_element() {
+        // rep stosd, rep movsd, repe cmpsd, repne scasd over 0x40 elements.
+        // Each watches the element at index 0x10 of one operand.
+        for (code, source) in [
+            (&[0xf3, 0xab][..], false),
+            (&[0xf3, 0xa5], false),
+            (&[0xf3, 0xa5], true),
+            (&[0xf3, 0xa7], false),
+            (&[0xf3, 0xa7], true),
+            (&[0xf2, 0xaf], false),
+        ] {
+            let mut cpu = Executor::address_space().unwrap();
+            cpu.map(0x10000, 0x1000, 5).unwrap();
+            cpu.map(0x20000, 0x8000, 3).unwrap();
+            let mut program = code.to_vec();
+            program.extend([0xeb, 0xfe]);
+            cpu.write(0x10000, &program).unwrap();
+            let start = |cpu: &mut Executor| {
+                cpu.state.eip = 0x10000;
+                cpu.state.regs[0] = 7;
+                cpu.state.regs[1] = 0x40;
+                cpu.state.regs[6] = 0x20100;
+                cpu.state.regs[7] = 0x24100;
+                cpu.write(0x24000, &[0; 0x1000]).unwrap();
+            };
+            for _ in 0..8 {
+                start(&mut cpu);
+                assert_eq!(cpu.run(0, 200).unwrap(), RunOutcome::Budget);
+            }
+            for round in 0..16 {
+                start(&mut cpu);
+                watch(&mut cpu, if source { 0x20140 } else { 0x24140 });
+                assert!(
+                    matches!(cpu.run(0, 200).unwrap(), RunOutcome::Trap { vector: 1, .. }),
+                    "{code:x?} {source} {round}"
+                );
+                assert_eq!(cpu.state.regs[1], 0x2f, "{code:x?} {source} {round}");
+                // The rest of the string runs on from there.
+                assert_eq!(cpu.run(0, 200).unwrap(), RunOutcome::Budget);
+                assert_eq!(cpu.state.regs[1], 0, "{code:x?} {source} {round}");
+            }
+        }
+    }
+
+    // spec: A64-MEM-15
+    #[test]
+    fn trapped_pages_survive_mapping_changes() {
+        let mut cpu = Executor::address_space().unwrap();
+        cpu.map(0x10000, 0x1000, 5).unwrap();
+        cpu.map(0x20000, 0x1000, 3).unwrap();
+        cpu.write(0x10000, &[0x8b, 0x06, 0xeb, 0xfc]).unwrap();
+        cpu.state.regs[6] = 0x20000;
+        let hit = |cpu: &mut Executor| {
+            cpu.state.eip = 0x10000;
+            watch(cpu, 0x20000);
+            matches!(cpu.run(0, 100).unwrap(), RunOutcome::Trap { vector: 1, .. })
+        };
+        assert!(hit(&mut cpu));
+        cpu.protect(0x20000, 0x1000, 1).unwrap();
+        assert!(hit(&mut cpu));
+        cpu.unmap(0x20000, 0x1000).unwrap();
+        assert!(!hit(&mut cpu), "an access that faults does not trap");
+        cpu.map(0x20000, 0x1000, 3).unwrap();
+        assert!(hit(&mut cpu));
+        assert!(hit(&mut cpu));
+        cpu.state.debug_regs = [0; 6];
+        assert_eq!(cpu.run(0, 100).unwrap(), RunOutcome::Budget);
+        assert_eq!(cpu.memory.perms[0x20], 3);
     }
 }

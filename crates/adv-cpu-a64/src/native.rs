@@ -396,7 +396,9 @@ unsafe extern "C" fn access(
     let width = (kind & 31) as usize;
     // SAFETY: the runtime is live; the cold path shares this transfer field.
     let vector = unsafe { &mut (*runtime).value_frame.operand };
-    let done = if kind & runtime::ACCESS_STORE != 0 {
+    let done = if memory.traps(address, width) {
+        None
+    } else if kind & runtime::ACCESS_STORE != 0 {
         let scalar = value.to_le_bytes();
         let bytes = if width > 4 {
             &vector[..width]
@@ -508,6 +510,10 @@ unsafe extern "C" fn locked_access(
         .locked_value
         .expect("prepared locked operation");
     let frame = &mut runtime.value_frame;
+    // SAFETY: as below.
+    if unsafe { &*owner.memory }.traps(frame.address, operation.width()) {
+        return 1;
+    }
     frame.eflags = (nzcv >> 24 & 0xc0)
         | (!nzcv >> 29 & 1)
         | (nzcv >> 17 & 0x800)
@@ -548,6 +554,10 @@ unsafe extern "C" fn value_access(runtime: *mut Runtime, width: u32, phase: u32)
     let memory = unsafe { &mut *owner.memory };
     let at = runtime.value_frame.address;
     let bytes = &mut runtime.value_frame.operand[..width as usize];
+    // Phase 2 completes a store phase 1 admitted.
+    if phase != 2 && memory.traps(at, bytes.len()) {
+        return runtime::VALUE_ACCESS_REFUSED;
+    }
     let ready = match phase {
         0 => {
             adv_cpu_core::floating::check_access(memory, 0, at, bytes.len(), false).is_ok()

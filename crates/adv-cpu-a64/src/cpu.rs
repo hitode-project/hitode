@@ -408,6 +408,8 @@ impl Guest for View<'_> {
     }
     fn set_debug_registers(&mut self, regs: [u32; 6]) {
         self.state.debug_regs = regs;
+        // Translated code leaves after the call, and the owner arms them.
+        self.memory.epoch += 1;
     }
 }
 

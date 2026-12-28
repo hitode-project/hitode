@@ -293,6 +293,13 @@ A suspended thread MUST NOT acquire objects through a pending in-process wait. O
 **Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` respected.
 **Verification**: Test
 
+### WINE-THR-6 Data breakpoints
+
+**Rule**: Enabled `DR0`–`DR3` data breakpoints MUST raise `STATUS_SINGLE_STEP` after an instruction of their thread accesses a watched byte. The exception MUST report the next instruction with `EFLAGS.RF` clear.
+**Verification**: Test — the scenario's checks also pass on Windows 11 x86.
+
+Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the host, in system calls and in functions it runs for the guest, do not trap.
+
 ## Time
 
 ### WINE-TIME-1 Shared clock page
