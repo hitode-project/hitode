@@ -52,6 +52,7 @@ pub(crate) struct Filter {
     pub source_path: Vec<u16>,
     pub dmo: Option<super::dmo::Dmo>,
     pub vmr: Option<super::vmr::Vmr>,
+    pub evr: Option<super::evr::Evr>,
     /// The controlling outer object of an aggregated filter, and the filter's
     /// own non-delegating IUnknown; both zero otherwise.
     pub outer: u32,
@@ -173,6 +174,17 @@ pub(crate) fn create_vmr_renderer(env: &mut Env<'_>, iid: Iid, outer: u32, outpu
     }
 }
 
+pub(super) fn create_evr_renderer(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Outcome {
+    create_filter(
+        env,
+        iid,
+        outer,
+        output,
+        Role::VideoRenderer,
+        super::evr::CLSID_ENHANCED_VIDEO_RENDERER,
+    )
+}
+
 /// CoCreateInstance of a host filter. Like Windows, an aggregated filter hands
 /// out only its inner IUnknown.
 pub(super) fn create_filter(
@@ -192,7 +204,9 @@ pub(super) fn create_filter(
         Err(error) => return Outcome::Return(error),
     };
     let com = state(env).com;
-    let result = match if super::vmr::supports(env, base, iid) {
+    let result = match if super::vmr::supports(env, base, iid)
+        && super::evr::supports(env, base, base, iid)
+    {
         com.query::<Obj>(&mut env.sys.objects, base, iid)
     } else {
         Err(adv_os::com::QueryError::NoInterface)
@@ -214,11 +228,26 @@ pub(super) fn new_filter(
     outer: u32,
 ) -> Result<u32, u32> {
     let is_vmr = role == Role::VideoRenderer && clsid == super::vmr::CLSID_VIDEO_MIXING_RENDERER;
+    let is_evr = role == Role::VideoRenderer && clsid == super::evr::CLSID_ENHANCED_VIDEO_RENDERER;
     let faces: &[Face] = match role {
         Role::FileSource => &[Face::BaseFilter, Face::FileSource],
         Role::DmoDecoder => &[Face::BaseFilter, Face::DmoWrapper, Face::PersistStream],
         Role::AudioDecoder => &[Face::BaseFilter, Face::MpegAudioDecoder],
         Role::Splitter => &[Face::BaseFilter, Face::StreamSelect],
+        Role::VideoRenderer if is_evr => &[
+            Face::BaseFilter,
+            Face::EvrGetService,
+            Face::EvrFilterConfig,
+            Face::EvrVideoRenderer,
+            Face::EvrDisplayControl,
+            Face::EvrMixerControl,
+            Face::VmrMisc,
+            Face::VmrQuality,
+            Face::VmrStatistics,
+            Face::VmrProperties,
+            Face::MediaSeeking,
+            Face::MediaPosition,
+        ],
         Role::VideoRenderer if is_vmr => &[
             Face::BaseFilter,
             Face::VmrFilterConfig,
@@ -256,7 +285,14 @@ pub(super) fn new_filter(
             *faces.last().unwrap()
         },
     );
-    let vmr = (role == Role::VideoRenderer).then(|| super::vmr::Vmr::new(env));
+    let vmr = if is_evr {
+        Some(super::vmr::Vmr::new_evr(env))
+    } else if role == Role::VideoRenderer {
+        Some(super::vmr::Vmr::new(env))
+    } else {
+        None
+    };
+    let evr = is_evr.then(super::evr::Evr::new);
     state(env).filters.insert(
         base,
         Filter {
@@ -270,6 +306,7 @@ pub(super) fn new_filter(
             source_path: Vec::new(),
             dmo: None,
             vmr,
+            evr,
             outer,
             inner,
             position: 0,
@@ -295,6 +332,7 @@ pub(super) fn new_filter(
             (OUTPUT, "Out", MEDIATYPE_AUDIO),
         ],
         Role::AudioRenderer => &[(INPUT, "Audio Input pin (rendered)", MEDIATYPE_AUDIO)],
+        Role::VideoRenderer if is_evr => &[(INPUT, "EVR Input0", MEDIATYPE_VIDEO)],
         Role::VideoRenderer if is_vmr => &[(INPUT, "VMR Input0", MEDIATYPE_VIDEO)],
         Role::VideoRenderer => &[(INPUT, "Video Input pin (rendered)", MEDIATYPE_VIDEO)],
         // Pins follow the decoder chosen by IDMOWrapperFilter::Init.
@@ -332,6 +370,8 @@ pub(super) fn new_pin(
     }
     if dir == INPUT && clsid == super::vmr::CLSID_VIDEO_MIXING_RENDERER {
         faces.extend([Face::VmrAccelerator, Face::VmrOverlay, Face::VmrQuality]);
+    } else if dir == INPUT && clsid == super::evr::CLSID_ENHANCED_VIDEO_RENDERER {
+        faces.push(Face::VmrQuality);
     } else {
         if mpeg || owned {
             faces.push(Face::QualityControl);
@@ -827,9 +867,15 @@ pub(crate) fn join_graph(
     name: Vec<u16>,
     then: Done,
 ) -> Outcome {
-    let f = state(env).filters.get_mut(&filter).unwrap();
-    f.graph = graph;
-    f.name = name;
+    let is_evr = {
+        let f = state(env).filters.get_mut(&filter).unwrap();
+        f.graph = graph;
+        f.name = name;
+        graph != 0 && f.evr.is_some()
+    };
+    if is_evr {
+        super::evr::sync_video(env, filter);
+    }
     then(env, S_OK)
 }
 
@@ -1868,13 +1914,24 @@ fn connect_hosts(env: &mut Env<'_>, out: u32, input: u32) -> u32 {
     if in_role == Role::DmoDecoder && !super::dmo::connect_input(env, input, &mt) {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
-    let state = self::state(env);
-    let o = state.pins.get_mut(&out).unwrap();
-    o.peer = input;
-    o.mt = Some(mt.clone());
-    let i = state.pins.get_mut(&input).unwrap();
-    i.peer = out;
-    i.mt = Some(mt);
+    let (in_filter, is_evr) = {
+        let state = self::state(env);
+        let o = state.pins.get_mut(&out).unwrap();
+        o.peer = input;
+        o.mt = Some(mt.clone());
+        let i = state.pins.get_mut(&input).unwrap();
+        i.peer = out;
+        i.mt = Some(mt);
+        let in_filter = i.filter;
+        let is_evr = state
+            .filters
+            .get(&in_filter)
+            .is_some_and(|f| f.evr.is_some());
+        (in_filter, is_evr)
+    };
+    if is_evr {
+        super::evr::sync_video(env, in_filter);
+    }
     S_OK
 }
 

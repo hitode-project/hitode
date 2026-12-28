@@ -22,11 +22,13 @@ use adv_pe::{ImportModule, ImportName};
 const QUARTZ: &str = "quartz.dll";
 const WMVCORE: &str = "wmvcore.dll";
 const QASF: &str = "qasf.dll";
+const EVR: &str = "evr.dll";
 const READ_THREAD: &str = "<DirectShowReadThread>";
 const E_FAIL: u32 = 0x8000_4005;
 const ORIGINAL_QUARTZ: &str = adv_dx::dshow::WINE_QUARTZ;
 const ORIGINAL_WMVCORE: &str = "winewmvcore.dll";
 const ORIGINAL_QASF: &str = "wineqasf.dll";
+const ORIGINAL_EVR: &str = "wineevr.dll";
 
 pub fn media_diagnostics(
     ext: &Ext,
@@ -85,10 +87,42 @@ const QASF_EXPORTS: &[ExportSpec] = &[
     ("DllRegisterServer", 3, 0),
     ("DllUnregisterServer", 4, 0),
 ];
+
+const EVR_EXPORTS: &[ExportSpec] = &[
+    ("DllCanUnloadNow", 1, 0),
+    ("DllGetClassObject", 2, 3),
+    ("DllRegisterServer", 3, 0),
+    ("DllUnregisterServer", 4, 0),
+    ("MFConvertColorInfoFromDXVA", 5, 0),
+    ("MFConvertColorInfoToDXVA", 6, 2),
+    ("MFConvertFromFP16Array", 7, 0),
+    ("MFConvertToFP16Array", 8, 0),
+    ("MFCopyImage", 9, 6),
+    ("MFCreateDXSurfaceBuffer", 10, 4),
+    ("MFCreateVideoMediaType", 11, 2),
+    ("MFCreateVideoMediaTypeFromBitMapInfoHeader", 12, 0),
+    ("MFCreateVideoMediaTypeFromSubtype", 13, 2),
+    ("MFCreateVideoMediaTypeFromVideoInfoHeader2", 14, 0),
+    ("MFCreateVideoMediaTypeFromVideoInfoHeader", 15, 9),
+    ("MFCreateVideoMixer", 16, 4),
+    ("MFCreateVideoMixerAndPresenter", 17, 6),
+    ("MFCreateVideoOTA", 18, 0),
+    ("MFCreateVideoPresenter2", 19, 0),
+    ("MFCreateVideoPresenter", 20, 4),
+    ("MFCreateVideoSampleAllocator", 21, 2),
+    ("MFCreateVideoSampleFromSurface", 22, 2),
+    ("MFGetPlaneSize", 23, 4),
+    ("MFGetStrideForBitmapInfoHeader", 24, 3),
+    ("MFGetUncompressedVideoFormat", 25, 0),
+    ("MFInitVideoFormat", 26, 0),
+    ("MFInitVideoFormat_RGB", 27, 4),
+    ("MFIsFormatYUV", 28, 1),
+];
 const MODULES: &[(&str, &str, &[ExportSpec])] = &[
     (QUARTZ, ORIGINAL_QUARTZ, QUARTZ_EXPORTS),
     (WMVCORE, ORIGINAL_WMVCORE, WMVCORE_EXPORTS),
     (QASF, ORIGINAL_QASF, QASF_EXPORTS),
+    (EVR, ORIGINAL_EVR, EVR_EXPORTS),
 ];
 
 pub(super) fn register(registry: &mut Registry) {
@@ -115,10 +149,10 @@ fn forward(env: &mut Env<'_>) -> Outcome {
     let data = env.sys.thunks.get(env.thunk).f.data;
     let (module, original, exports) = MODULES[(data >> 32) as usize];
     let (name, _, argc) = exports[data as u32 as usize];
-    if matches!(module, QUARTZ | QASF) && name == "DllCanUnloadNow" {
+    if matches!(module, QUARTZ | QASF | EVR) && name == "DllCanUnloadNow" {
         return Outcome::Return(1);
     }
-    if matches!(module, QUARTZ | QASF) && name == "DllGetClassObject" {
+    if matches!(module, QUARTZ | QASF | EVR) && name == "DllGetClassObject" {
         let mut class = [0; 16];
         if env.cpu.read(env.arg(0), &mut class).is_ok() && adv_dx::dshow::has_graph_class(&class) {
             return super::class::get_class_object(env, |class| {

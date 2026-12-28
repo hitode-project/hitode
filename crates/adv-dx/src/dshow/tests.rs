@@ -771,6 +771,7 @@ fn aggregated_host_filters_hand_out_their_inner_unknown_and_forward_to_the_outer
         CLSID_MPEG_AUDIO_CODEC,
         CLSID_WMASF_READER,
         vmr::CLSID_VIDEO_MIXING_RENDERER,
+        evr::CLSID_ENHANCED_VIDEO_RENDERER,
     ] {
         let create = |m: &mut Machine<JitCpu>, iid| {
             m.cpu.write_u32(output, 0xdead).unwrap();

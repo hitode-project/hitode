@@ -242,7 +242,7 @@ fn rect_property(rect: Rect, method: &str) -> u32 {
 
 /// Absent renderers retain the graph distributor's E_NOINTERFACE behavior.
 pub(crate) fn call(env: &mut Env<'_>, graph: u32, face: Face, method: &str) -> Option<Outcome> {
-    if !super::available(env, graph) {
+    if !super::available(env, graph) || super::is_evr_renderer(env, graph) {
         return Some(Outcome::Return(E_NOINTERFACE));
     }
     if !super::connected(env, graph) {
@@ -339,6 +339,10 @@ pub(crate) fn create_vmr_window(env: &mut Env<'_>, filter: u32) -> Outcome {
 
 pub(crate) fn connect_vmr_window(env: &mut Env<'_>, filter: u32) -> Outcome {
     use crate::dshow::{alloc, free};
+    if state(env).filters[&filter].evr.is_some() {
+        crate::dshow::evr::sync_video(env, filter);
+        return Outcome::Return(S_OK);
+    }
     let f = &state(env).filters[&filter];
     let (graph, hwnd, mode) = (
         f.graph,

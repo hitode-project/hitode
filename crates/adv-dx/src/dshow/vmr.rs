@@ -334,6 +334,13 @@ impl Vmr {
         }
     }
 
+    pub fn new_evr(env: &mut Env<'_>) -> Self {
+        let mut vmr = Self::new(env);
+        vmr.mode = VMR_MODE_WINDOWLESS;
+        vmr.streams = 1;
+        vmr
+    }
+
     fn take_sample_buf(&mut self, len: usize) -> Vec<u8> {
         let mut buf = self.sample_pool.pop().unwrap_or_default();
         buf.resize(len, 0);
@@ -905,6 +912,7 @@ pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Op
         Face::VmrNotify => return Some(notify_call(env, filter, method)),
         Face::VmrFilterConfig => config_call(env, filter, method),
         Face::VmrWindowlessControl => windowless_call(env, filter, method),
+        Face::VmrMisc if method == "GetMiscFlags" => 1,
         Face::VmrOverlay if method == "GetWindowHandle" => {
             let hwnd = filter_vmr(env, filter)?.hwnd;
             write_word(env, env.arg(1), hwnd)

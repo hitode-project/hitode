@@ -19,6 +19,7 @@ mod automation;
 mod dmo;
 #[cfg(test)]
 mod error_text_tests;
+mod evr;
 mod filter;
 mod graph;
 pub(crate) mod host;
@@ -326,13 +327,18 @@ pub(crate) enum Face {
     VmrNotify,
     VmrAccelerator,
     VmrOverlay,
+    EvrGetService,
+    EvrFilterConfig,
+    EvrVideoRenderer,
+    EvrDisplayControl,
+    EvrMixerControl,
     MpegAudioDecoder,
     StreamSelect,
     /// An aggregated object's own, non-delegating IUnknown.
     Inner,
 }
 
-const FACES: [(Face, &str); 45] = [
+const FACES: [(Face, &str); 50] = [
     (Face::FilterGraph, "IFilterGraph2"),
     (Face::MediaControl, "IMediaControl"),
     (Face::MediaEvent, "IMediaEventEx"),
@@ -375,6 +381,11 @@ const FACES: [(Face, &str); 45] = [
     (Face::VmrNotify, "IVMRSurfaceAllocatorNotify"),
     (Face::VmrAccelerator, "IAMVideoAccelerator"),
     (Face::VmrOverlay, "IOverlay"),
+    (Face::EvrGetService, "IMFGetService"),
+    (Face::EvrFilterConfig, "IEVRFilterConfigEx"),
+    (Face::EvrVideoRenderer, "IMFVideoRenderer"),
+    (Face::EvrDisplayControl, "IMFVideoDisplayControl"),
+    (Face::EvrMixerControl, "IMFVideoMixerControl2"),
     (Face::MpegAudioDecoder, "IMpegAudioDecoder"),
     (Face::StreamSelect, "IAMStreamSelect"),
     (Face::Inner, "IUnknown"),
@@ -429,6 +440,14 @@ impl Face {
             Face::VmrNotify => &[vmr::IID_IVMRSURFACEALLOCATORNOTIFY],
             Face::VmrAccelerator => &[vmr::IID_IAMVIDEOACCELERATOR],
             Face::VmrOverlay => &[vmr::IID_IOVERLAY],
+            Face::EvrGetService => &[evr::IID_IMFGETSERVICE],
+            Face::EvrFilterConfig => &[evr::IID_IEVRFILTERCONFIG, evr::IID_IEVRFILTERCONFIGEX],
+            Face::EvrVideoRenderer => &[evr::IID_IMFVIDEORENDERER],
+            Face::EvrDisplayControl => &[evr::IID_IMFVIDEODISPLAYCONTROL],
+            Face::EvrMixerControl => &[
+                evr::IID_IMFVIDEOMIXERCONTROL,
+                evr::IID_IMFVIDEOMIXERCONTROL2,
+            ],
             Face::MpegAudioDecoder => &[IID_IMPEGAUDIODECODER],
             Face::StreamSelect => &[IID_IAMSTREAMSELECT],
             Face::Inner => &[],
@@ -515,6 +534,7 @@ fn interface_methods(interface: &str) -> Vec<(&'static str, Conv, u16)> {
     dmo::interface_methods(interface)
         .or_else(|| filter::interface_methods(interface).map(<[_]>::to_vec))
         .or_else(|| vmr::interface_methods(interface).map(<[_]>::to_vec))
+        .or_else(|| evr::interface_methods(interface).map(<[_]>::to_vec))
         .unwrap_or_default()
 }
 
@@ -562,6 +582,10 @@ pub fn install<B: adv_cpu::backend::Backend>(m: &mut adv_machine::Machine<B>) {
         vmr::CLSID_VIDEO_MIXING_RENDERER,
         filter::create_vmr_renderer,
     );
+    classes.register(
+        evr::CLSID_ENHANCED_VIDEO_RENDERER,
+        filter::create_evr_renderer,
+    );
 }
 
 /// Classes exported by the native graph front. Wine retains its audio
@@ -576,6 +600,7 @@ pub fn has_graph_class(class: &Iid) -> bool {
         dmo::CLSID_DMO_WRAPPER,
         CLSID_WMASF_READER,
         vmr::CLSID_VIDEO_MIXING_RENDERER,
+        evr::CLSID_ENHANCED_VIDEO_RENDERER,
     ]
     .contains(class)
 }
@@ -950,6 +975,11 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         | Face::VmrNotify
         | Face::VmrAccelerator
         | Face::VmrOverlay => vmr::call(env, face, &method, this),
+        Face::EvrGetService
+        | Face::EvrFilterConfig
+        | Face::EvrVideoRenderer
+        | Face::EvrDisplayControl
+        | Face::EvrMixerControl => evr::call(env, face, &method, this),
         Face::Inner => None,
     };
     outcome.unwrap_or_else(|| {
@@ -980,7 +1010,7 @@ pub(crate) fn query_interface(env: &mut Env<'_>, this: u32, iid: u32, output: u3
         return E_POINTER;
     };
     if let Some(filter) = canonical(env, this)
-        && !vmr::supports(env, filter, requested)
+        && (!vmr::supports(env, filter, requested) || !evr::supports(env, this, filter, requested))
     {
         return E_NOINTERFACE;
     }
