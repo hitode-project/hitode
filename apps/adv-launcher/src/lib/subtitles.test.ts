@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, surroundings, type Dialogue, type Line } from "./subtitles.ts";
+import { SourceConfidence, advanceLine, cleanText, compose, endsDialogue, menuRedraw, remember, replacesHook, restoreSources, sourceKind, surroundings, type Cleanup, type Dialogue, type Line } from "./subtitles.ts";
 import { dateEdits, mergeTables, syncTables } from "./glossary.ts";
 
 // spec: HOST-OVL-10
@@ -59,27 +59,27 @@ test("another hook cannot replace dialogue with missing glyphs in the same burst
 });
 
 // spec: HOST-OVL-10
-test("automatic readings exclude menu bars and collapse uniformly redrawn glyphs", () => {
+test("menu redraws are excluded and repeated glyphs are kept until filtered", () => {
   const menu = { text: "表示(V)設定(S)終了(F4)", source: "A", signature: "a", hook: false, manual: false, settleMs: 500 };
   assert.equal(menuRedraw([menu]), true);
   assert.equal(menuRedraw([{ ...menu, text: "設定(S)を確認しよう。" }]), false);
   const text = "おおおおききなな空空。。";
   const lines = new Map([["A", { source: "A", text, signature: "a", at: 0, readyAt: 500 }]]);
-  assert.equal(compose(lines, ["A"], [], true)?.text, "おおきな空。");
+  assert.equal(compose(lines, ["A"], ["repeats"])?.text, "おおきな空。");
   assert.equal(compose(lines, ["A"], [])?.text, text);
   for (const natural of ["いいえ、いいえ、", "ああっっ", "おおきな空。"]) {
     lines.get("A")!.text = natural;
-    assert.equal(compose(lines, ["A"], [], true)?.text, natural);
+    assert.equal(compose(lines, ["A"], [])?.text, natural);
   }
 });
 
 // spec: HOST-OVL-10
-test("speaker redraws require evidence on the same hook and keep the manual preview intact", () => {
+test("the repeat filter removes speaker redraws only with evidence on the same hook", () => {
   const lines = new Map<string, Line>();
   function show(text: string) {
     const change = { source: "A", signature: "a", hook: true, manual: false, settleMs: 500, text };
     lines.set("A", advanceLine(change, lines.get("A"), 0));
-    return compose(lines, ["A"], [], true)?.text;
+    return compose(lines, ["A"], ["repeats"])?.text;
   }
   assert.equal(show("寧寧「こんにちは」"), "寧寧「こんにちは」");
   assert.equal(show("桜井桜井「はいはい」"), "桜井「はいはい」");
@@ -90,10 +90,157 @@ test("speaker redraws require evidence on the same hook and keep the manual prev
 
 // spec: HOST-OVL-10
 test("cleanup is optional and preserves legitimate double kana and line breaks", () => {
-  const raw = "\u0002{朝/あさ}\r\n｜学校《がっこう》<ruby>海<rt>うみ</rt></ruby>";
-  assert.equal(cleanText(raw, []), raw);
-  assert.equal(cleanText(raw, ["controls", "ruby"]), "朝\n学校海");
+  const raw = "\u0002{朝/あさ}\0\r\n｜学校《がっこう》<ruby>海<rt>うみ</rt></ruby>";
+  const lines = new Map([["A", { source: "A", text: raw, signature: "a", at: 0, readyAt: 0 }]]);
+  assert.equal(compose(lines, ["A"], ["controls", "ruby"])?.text, "朝\n学校海");
+  assert.equal(compose(lines, ["A"], [])?.text, raw);
   assert.equal(cleanText("おおおおいい\nあっという間\nあっという間\n青空青空", ["repeats"]), "おおい\nあっという間\n青空");
+});
+
+// spec: HOST-OVL-10
+test("exact glyph, phrase and combined redraws preserve the original dialogue", () => {
+  const originals = [
+    "妈妈抱抱我", "我想回家", "空が青い", "おおきな空", "ここにいるよ", "こんにちは", "行こう", "やっぱりそうだ",
+    "いいえ、いいえ", "雨が降ってきた", "今天天气很好", "等等我", "おおい", "おやすみ。", "「えっ？」", "ABC",
+  ];
+  for (const text of originals) {
+    const drawn = Array.from(text, glyph => glyph.repeat(2)).join("");
+    for (const raw of [text, drawn, text.repeat(2), drawn.repeat(2)]) {
+      assert.equal(cleanText(raw, ["repeats"]), text, raw);
+    }
+  }
+  for (const text of ["好好", "谢谢", "啊", "哈哈哈", "！！", "𠮷𠮷"]) {
+    assert.equal(cleanText(text, ["repeats"]), text);
+  }
+});
+
+// spec: HOST-OVL-10
+test("an ambiguous final glyph needs matching redraw evidence from the same source", () => {
+  const lines = new Map<string, Line>();
+  function show(source: string, text: string) {
+    const change = { source, signature: source, hook: true, manual: false, settleMs: 0, text };
+    lines.set(source, advanceLine(change, lines.get(source), lines.size * 100));
+    return compose(lines, [source], ["repeats"])?.text;
+  }
+  assert.equal(show("A", "妈妈妈妈抱抱抱抱我我。"), "妈妈抱抱我。");
+  assert.equal(show("B", "我我想想回回家家。"), "我我想想回回家家。");
+  assert.equal(show("A", "我我想想回回家家。"), "我想回家。");
+  assert.equal(compose(lines, ["A"], ["controls", "ruby"])?.text, "我我想想回回家家。");
+  assert.equal(show("A", "AABB。CC。"), "AABB。CC。");
+  assert.equal(show("A", "爸爸妈妈看看我"), "爸爸妈妈看看我");
+  assert.equal(cleanText("AABBCC\nおおおおききなな空空。", ["repeats"]), "ABC\nおおきな空。");
+});
+
+// spec: HOST-OVL-10
+test("the first reading can explain its own redraws without history", () => {
+  for (const [raw, expected] of [
+    ["ここんんににちちはは。", "こんにちは。"],
+    ["おおややすすみみ。。。", "おやすみ。。"],
+    ["ははいいははいい。", "はいはい。"],
+    ["ドキ".repeat(4), "ドキドキ"],
+    ["わわくく".repeat(4), "わくわく"],
+    ["ABC".repeat(3), "ABC"],
+    ["高高兴兴开开心心。", "高高兴兴开开心心。"],
+  ]) assert.equal(cleanText(raw, ["repeats"]), expected);
+});
+
+// spec: HOST-OVL-10
+test("glyph and phrase counts restore intentional doubles and single-glyph reactions independently", () => {
+  for (const glyphs of [1, 2, 3]) for (const phrases of [1, 2, 3]) {
+    const lines = new Map<string, Line>();
+    let now = 0;
+    for (const text of ["今日は晴れ。", "明日は雨。", "谢谢", "啊", "哈哈哈", "ああっっ！！", "来来往往", "想想看看听听", "！！", "𠮷𠮷"]) {
+      const raw = Array.from(text, glyph => glyph.repeat(glyphs)).join("").repeat(phrases);
+      const change = { source: "A", signature: "a", text: raw, hook: true, manual: false, settleMs: 0 };
+      lines.set("A", advanceLine(change, lines.get("A"), now += 600));
+      assert.equal(compose(lines, ["A"], ["repeats"])?.text, text, raw);
+      assert.equal(compose(lines, ["A"], ["ruby", "controls"])?.text, raw);
+    }
+  }
+});
+
+// spec: HOST-OVL-10
+test("glyph counts only survive on the live source with matching evidence", () => {
+  const lines = new Map<string, Line>();
+  let now = 0;
+  function show(source: string, text: string) {
+    const change = { source, signature: source, text, manual: false, hook: true, settleMs: 0 };
+    lines.set(source, advanceLine(change, lines.get(source), now += 600));
+    return compose(lines, [source], ["repeats"])?.text;
+  }
+  show("A", "ああっっ！！");
+  show("A", "想想看看听听");
+  assert.equal(show("A", "等等我"), "等等我");
+  show("A", "今今天天晴晴。。");
+  show("A", "明明天天雨雨。。");
+  assert.equal(show("A", "哈哈哈哈哈哈"), "哈哈哈");
+  assert.equal(show("B", "哈哈哈哈哈哈"), "哈哈哈哈哈哈");
+  assert.equal(show("A", "哈哈哈"), "哈哈哈");
+  show("A", "今今今天天天晴晴晴。。。");
+  assert.equal(show("A", "哈哈哈哈哈哈"), "哈哈哈哈哈哈");
+  show("A", "明明明天天天雨雨雨。。。");
+  assert.equal(show("A", "哈哈哈哈哈哈"), "哈哈");
+  lines.clear();
+  assert.equal(show("A", "哈哈哈哈哈哈"), "哈哈哈哈哈哈");
+});
+
+// spec: HOST-OVL-10
+test("a hook's phrase count preserves short repeated words with and without glyph redraws", () => {
+  for (const copies of [1, 2, 3]) for (const glyphs of [1, 2]) {
+    const lines = new Map<string, Line>();
+    let now = 0;
+    for (const text of ["今日は晴れ。", "行こう。", "はいはい", "ドキドキ", "いよいよ", "もっともっと"]) {
+      const raw = Array.from(text, glyph => glyph.repeat(glyphs)).join("").repeat(copies) + "\n";
+      const change = { source: "A", signature: "a", text: raw, hook: true, manual: false, settleMs: 0 };
+      lines.set("A", advanceLine(change, lines.get("A"), now += 600));
+      assert.equal(compose(lines, ["A"], ["repeats"])?.text, text + "\n", raw);
+      assert.equal(compose(lines, ["A"], ["ruby", "controls"])?.text, raw);
+    }
+  }
+});
+
+// spec: HOST-OVL-10
+test("phrase evidence stays on its hook and resets on a conflicting draw count", () => {
+  const lines = new Map<string, Line>();
+  let now = 0;
+  function show(source: string, text: string) {
+    const change = { source, signature: source, text, hook: true, manual: false, settleMs: 0 };
+    lines.set(source, advanceLine(change, lines.get(source), now += 600));
+    return compose(lines, [source], ["repeats"])?.text;
+  }
+  show("A", "今日は晴れ。");
+  show("A", "今日は晴れ。");
+  assert.equal(show("A", "はいはい"), "はい");
+  show("A", "明日は雨。");
+  assert.equal(show("A", "はいはい"), "はいはい");
+  assert.equal(show("B", "はいはい"), "はい");
+  assert.equal(show("A", "行こう。".repeat(2)), "行こう。");
+  assert.equal(show("A", "はいはい"), "はい");
+  show("A", "帰ろう。".repeat(2));
+  assert.equal(show("A", "はいはい".repeat(2)), "はいはい");
+  assert.equal(show("A", "どうぞ".repeat(3)), "どうぞ");
+});
+
+// spec: HOST-OVL-10
+test("all eight filter combinations preserve distinct raw rows and selected sources", () => {
+  const raw = "\u0002今今日日\r\n｜今日《きょう》\r\n｜今日《こんにち》";
+  const make = (source: string) => ({ source, signature: source, text: raw, at: 0, readyAt: 0 });
+  const lines = new Map([["A", make("A")], ["B", make("B")]]);
+  for (const repeats of [false, true]) for (const ruby of [false, true]) for (const controls of [false, true]) {
+    const filters: Cleanup[] = [];
+    if (controls) filters.push("controls");
+    if (ruby) filters.push("ruby");
+    if (repeats) filters.push("repeats");
+    const expected = [
+      (controls ? "" : "\u0002") + (repeats ? "今日" : "今今日日"),
+      ruby ? "今日" : "｜今日《きょう》",
+      ruby ? "今日" : "｜今日《こんにち》",
+    ].join(controls ? "\n" : "\r\n");
+    assert.equal(compose(lines, ["A"], filters)?.text, expected);
+    assert.equal(compose(lines, ["A", "B"], filters)?.text, expected + "\n" + expected);
+  }
+  assert.equal(cleanText("海\r\n海", ["repeats"]), "海");
+  assert.equal(cleanText("はい\nはいはい", ["repeats"]), "はい\nはい");
 });
 
 // spec: HOST-OVL-11
@@ -137,8 +284,8 @@ test("history keeps quick replies but coalesces redraws, speaker joins and typew
   assert.equal(endsDialogue(line, { ...line, text: "えっ？" }, 900), false);
   assert.equal(endsDialogue(line, undefined, 400), true);
   const first = { ...line, text: "えっ。", readyAt: 300, signature: "a" };
-  const wrapped = advanceLine({ ...first, hook: true, manual: false, text: "えっ。\nはい。", settleMs: 1500 }, first, 800);
-  assert.equal(endsDialogue(first, wrapped, 800), false);
+  const later = advanceLine({ ...first, hook: true, manual: false, text: "えっ。\nはい。", settleMs: 0 }, first, 800);
+  assert.equal(endsDialogue(first, later, 800), true);
 });
 
 // spec: HOST-OVL-11

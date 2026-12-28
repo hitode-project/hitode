@@ -441,6 +441,7 @@ impl Ui {
                 window::Event::AudioSuspended(_)
                 | window::Event::Volume(_)
                 | window::Event::Subtitles(_)
+                | window::Event::SubtitleDelay(_)
                 | window::Event::TextHook(..)
                 | window::Event::AudioDuck(_)
                 | window::Event::Paused(_)

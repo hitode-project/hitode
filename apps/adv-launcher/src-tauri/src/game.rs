@@ -541,6 +541,11 @@ pub fn game_set_subtitles(window: WebviewWindow, subscription: Option<u32>) -> R
 }
 
 #[tauri::command]
+pub fn game_set_subtitle_delay(delay_ms: u16) {
+    with_session(|session| session.set_subtitle_delay(delay_ms));
+}
+
+#[tauri::command]
 pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
     let (reply, result) = std::sync::mpsc::sync_channel(1);
     window

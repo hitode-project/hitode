@@ -1475,6 +1475,9 @@ fn drive(
                     window::Event::Subtitles(sink) => {
                         subtitles.subscribe(&mut session, sink, options.codepage.unwrap_or(932));
                     }
+                    window::Event::SubtitleDelay(ms) => {
+                        subtitles.hook_delay = Some(Duration::from_millis(ms.into()));
+                    }
                     window::Event::TextHook(code, reply) => {
                         let _ = reply.send(subtitles.set_hook(
                             &mut session,

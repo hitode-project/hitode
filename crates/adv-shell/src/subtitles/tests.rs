@@ -77,7 +77,7 @@ fn dynamic_registration() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn direct_reader() {
     let wine::Wine { dist, probes } = wine::wine().unwrap();
-    check_reader(&dist, &probes, ("ShinaRio READ", "あいうえお"));
+    check_reader(&dist, &probes, ("ShinaRio READ", "あいうえお\n"));
 }
 
 fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): (&str, &str)) {
@@ -168,8 +168,7 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): 
         reader.update(&mut session, frame, &keys);
         readings.extend(rx.try_iter().flatten());
     }
-    // Give character streams their quiet period and directly read
-    // buffers a chance to return from their first scheduled sample.
+    // Wait for other hooks and the first direct sample to settle.
     let settle = Instant::now() + Duration::from_secs(2);
     while reader.state.next.is_some()
         || (name == "ShinaRio READ"
@@ -203,8 +202,8 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): 
     assert_eq!(hook.len(), 2);
     assert_ne!(hook[0].source, hook[1].source);
     assert_ne!(hook[0].signature, hook[1].signature);
-    assert_eq!(hook[0].text, "日本語");
-    assert_eq!(hook[1].text, "かな");
+    assert_eq!(hook[0].text, "日本語\n日本語\n");
+    assert_eq!(hook[1].text, "かな\n");
     assert!(
         readings
             .iter()
@@ -296,27 +295,25 @@ fn check_reader(dist: &std::path::Path, probes: &std::path::Path, (name, text): 
 fn a_slice_keeps_the_last_change_per_source_in_order() {
     let mut reader = Reader::default();
     let mut changes = Vec::new();
-    let first = Source::Hook(1, 0, 0);
-    for i in 0..4096 {
-        reader
-            .stream(first)
-            .queue(if i % 2 == 0 { "あ" } else { "い" }.into());
-    }
-    reader.stream(Source::Gdi(2, 7)).queue("う".into());
-    reader.stream(first).queue("え".into());
+    let first = Source::Gdi(1, 7);
+    let draw = |stream: &mut Stream, text: &str| {
+        stream.cells.insert((0, 0), text.into());
+        stream.deadline = Some(Instant::now());
+    };
+    draw(reader.stream(first), "あ");
+    draw(reader.stream(Source::Gdi(2, 7)), "う");
+    draw(reader.stream(first), "え");
     reader.collect(Instant::now(), false, &mut changes);
     assert_eq!(
         changes.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
         ["う", "え"]
     );
     changes.clear();
-    reader.stream(first).queue("え".into());
+    draw(reader.stream(first), "え");
     reader.collect(Instant::now(), false, &mut changes);
     assert!(changes.is_empty());
     for split in 1..=MAX_STREAMS {
-        reader
-            .stream(Source::Hook(1, 0, split as u32))
-            .queue("お".into());
+        reader.stream(Source::Hook(1, 0, split as u32));
     }
     reader.collect(Instant::now(), false, &mut changes);
     assert_eq!(reader.streams.len(), MAX_STREAMS);
@@ -332,30 +329,48 @@ fn hook_fragments_follow_their_own_source_across_slices() {
     let b = Source::Hook(2, 0, 0);
     let start = Instant::now();
     let at = |ms| start + Duration::from_millis(ms);
-    reader.stream(a).hook_text("『あ".into(), false, start);
-    reader.stream(b).hook_text("う。".into(), false, start);
+    let text = |s: &str, full| Content::Text(s.encode_utf16().collect(), full);
+    reader.stream(a).push(text("あ。", false), start, QUIET);
+    reader.stream(a).push(text("あ。い", false), start, QUIET);
+    reader.stream(b).push(text("かき", true), start, QUIET);
     reader.collect(start, false, &mut changes);
-    assert_eq!(changes[0].settle_delay, CONTINUATION);
-    assert_eq!(changes[1].settle_delay, Duration::from_millis(200));
-    reader.stream(a).hook_text("い』".into(), false, at(900));
+    assert!(changes.is_empty());
+    reader
+        .stream(a)
+        .push(text("「う？」", false), at(400), QUIET);
+    reader.stream(b).push(text("かき", true), at(400), QUIET);
     reader
         .stream(b)
-        .hook_text("\x05え。".into(), false, at(950));
+        .push(text("く", true), at(400), Duration::from_millis(200));
+    reader.collect(at(500), true, &mut changes);
+    assert!(changes.is_empty());
+    reader.collect(at(601), false, &mut changes);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].text, "かき\nかき\nく");
+    assert_eq!(changes[0].settle_delay, Duration::ZERO);
     reader
-        .stream(b)
-        .hook_text("\x05お。".into(), false, at(960));
-    reader.collect(at(960), false, &mut changes);
-    assert_eq!(changes[2].text, "『あい』");
-    assert_eq!(changes[2].settle_delay, CONTINUATION);
-    assert_eq!(changes[3].settle_delay, CONTINUATION);
-    assert_eq!(changes[3].text, "う。\nえ。\nお。");
-    reader.stream(a).hook_text("かき".into(), false, at(1000));
-    assert_eq!(reader.stream(a).pending.as_deref(), Some("かき"));
-    reader.stream(a).hook_text("くけ".into(), true, at(3000));
-    reader.stream(a).hook_text("こさ".into(), true, at(3100));
-    assert_eq!(reader.stream(a).pending.as_deref(), Some("くけ\nこさ"));
-    reader.collect(at(3100), false, &mut changes);
-    assert_eq!(changes[4].settle_delay, QUIET);
+        .stream(a)
+        .push(text("\x05A_1\0 ", false), at(850), QUIET);
+    reader.collect(at(1351), false, &mut changes);
+    assert_eq!(changes[1].text, "あ。あ。い「う？」\x05A_1\0 ");
+
+    let cp = adv_os::nls::Codec::new(932);
+    reader
+        .stream(a)
+        .push(Content::Byte(0x82, cp), at(1500), QUIET);
+    reader
+        .stream(a)
+        .push(Content::Byte(0xa0, cp), at(1600), QUIET);
+    reader.collect(at(2101), false, &mut changes);
+    assert_eq!(changes[2].text, "あ");
+
+    let limit = "🌊".repeat(MAX_BUFFER / 2);
+    reader.stream(a).push(text(&limit, false), at(2500), QUIET);
+    reader.collect(at(2500), false, &mut changes);
+    assert_eq!(changes.len(), 3);
+    reader.stream(a).push(text("!", false), at(2510), QUIET);
+    reader.collect(at(2510), false, &mut changes);
+    assert_eq!(changes[3].text, limit + "!");
 }
 
 // spec: HOST-OVL-10

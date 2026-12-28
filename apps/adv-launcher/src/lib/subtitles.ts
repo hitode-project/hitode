@@ -8,6 +8,7 @@ export interface SubtitleOptions {
   code?: string;
   sources?: string[];
   clean?: Cleanup[];
+  delayMs?: number;
 }
 export type Cleanup = "controls" | "ruby" | "repeats";
 export interface Reading {
@@ -16,9 +17,16 @@ export interface Reading {
   at: number;
   readyAt: number;
 }
-export interface Line extends Reading {
+interface DrawCounts {
+  previousCopies?: number;
+  glyphCopies?: number;
+  phraseCopies?: number;
+}
+export interface Line extends Reading, DrawCounts {
   signature: string;
   repeatsNames?: boolean;
+  previousGlyphCopies?: number;
+  previousPhraseCopies?: number;
 }
 export interface Change {
   source: string;
@@ -37,12 +45,41 @@ export function advanceLine(change: Change, previous: Line | undefined, now: num
   const { source, text, signature, settleMs } = change;
   // A typewriter update extends an existing burst, even when its last
   // glyph arrives long after the speaker's name.
-  // A wrapped row may arrive after a fast translation has already started.
-  const extendsBurst = previous && text.startsWith(previous.text) &&
-    (now <= previous.readyAt || text[previous.text.length] === "\n");
+  const extendsBurst = previous && now <= previous.readyAt && text.startsWith(previous.text);
   const at = extendsBurst ? previous.at : now;
   const repeatsNames = previous?.repeatsNames || (change.hook && (doubledName.exec(text)?.[1]?.length ?? 0) > 1);
-  return { source, signature, text, at, repeatsNames, readyAt: now + settleMs };
+  // Only a distinct reading can corroborate a redraw. Never learn from a
+  // typewriter prefix or from the result of a cleanup filter.
+  let previousCopies = previous?.previousCopies ?? 0;
+  let previousGlyphCopies = previous?.previousGlyphCopies ?? 0;
+  let glyphCopies = previous?.glyphCopies ?? 0;
+  let previousPhraseCopies = previous?.previousPhraseCopies ?? 0;
+  let phraseCopies = previous?.phraseCopies ?? 0;
+  if (previous && !extendsBurst && previous.text !== text) {
+    const row = previous.text.trimEnd().split(/\r\n?|\n/).at(-1)!;
+    const draw = glyphRuns(row, previous);
+    if (change.hook) {
+      // Single-glyph reactions and ambiguous doubles neither teach nor
+      // invalidate the multiplier from the last informative readings.
+      if (draw.evidence && !draw.ambiguous) {
+        glyphCopies = previousGlyphCopies === draw.evidence ? draw.evidence : 0;
+        previousGlyphCopies = draw.evidence;
+      }
+      const { copies, short } = phrasePattern(draw.text);
+      // A short repeated word cannot tell us how often the hook fires.
+      if (copies && !short) {
+        // One line with extra whole copies can itself contain a repeated phrase.
+        if (previousPhraseCopies === copies) phraseCopies = copies;
+        else if (phraseCopies <= 1 || copies % phraseCopies !== 0) phraseCopies = 0;
+        previousPhraseCopies = copies;
+      }
+    }
+    previousCopies = draw.evidence;
+  }
+  return {
+    source, signature, text, at, repeatsNames, readyAt: now + settleMs,
+    previousCopies, previousGlyphCopies, glyphCopies, previousPhraseCopies, phraseCopies,
+  };
 }
 
 const burstMs = 150;
@@ -83,8 +120,8 @@ export class SourceConfidence {
         const otherKey = comparable(other.text);
         // A redraw can end with a single punctuation mark. Compare glyphs
         // after punctuation normalization, keeping the original source text.
-        original ??= deduplicate(key, true);
-        if (otherKey === original || deduplicate(otherKey, true) === original) {
+        original ??= glyphRuns(key, undefined, true).text;
+        if (otherKey === original || glyphRuns(otherKey, undefined, true).text === original) {
           if (key !== original && otherKey === original) reading = source;
           this.mirrors.add(source);
           continue;
@@ -147,26 +184,100 @@ export function menuRedraw(readings: Change[]): boolean {
     !hook && text.includes("(") && (text.match(/\((?:[A-Z]|F\d{1,2})\)/g)?.length ?? 0) > 1);
 }
 
-// Collapse a common drawing multiplicity across the whole row. Keep a
-// deliberate doubled kana when the rest of the line was only drawn once.
-function deduplicate(row: string, automatic: boolean): string {
-  const runs = row.match(/(.)\1*/gu);
-  // Short exclamations and repeated phrases can be intentional.
-  if (runs && runs.length >= (automatic ? 4 : 2)) {
-    let copies = 0;
-    for (const run of runs) {
-      let n = run.length / (run.codePointAt(0)! > 0xffff ? 2 : 1);
-      while (n) [copies, n] = [n, copies % n];
-      if (copies === 1) break;
+// The common divisor keeps deliberate doubles within a repeated draw.
+function glyphRuns(row: string, { previousCopies = 0, glyphCopies = 0 }: DrawCounts = {}, automatic = false) {
+  const runs = row.match(/(.)\1*/gu) ?? [];
+  let tail = "";
+  let copies = 0;
+  let uniform = true;
+  for (let i = 0; i < runs.length; ++i) {
+    const run = runs[i]!;
+    const width = run.codePointAt(0)! > 0xffff ? 2 : 1;
+    let n = run.length / width;
+    // A lone final glyph can be identical to the last repeated glyph.
+    if (i === runs.length - 1 && copies > 1 && n % copies === 1) {
+      tail = run.slice(-width);
+      if (--n === 0) {
+        runs.pop();
+        break;
+      }
+      runs[i] = run.slice(0, -width);
     }
-    if (copies > 1) row = runs.map(run => run.slice(0, run.length / copies)).join("");
+    if (i && n !== copies) uniform = false;
+    while (n) [copies, n] = [n, copies % n];
+    if (copies === 1) break;
   }
-  if (automatic) return row;
-  const period = (row + row).indexOf(row, 1);
-  return period > 1 && period < row.length ? row.slice(0, period) : row;
+  // A few distinct glyphs can all be intentional doubles, even if the
+  // entire phrase repeats. Use the hook's count only if every run fits.
+  const ambiguous = copies > 1 && uniform && new Set(runs.map(run => run.codePointAt(0))).size <= 3;
+  const learned = ambiguous && glyphCopies > 0 && copies % glyphCopies === 0;
+  if (learned) copies = glyphCopies;
+  // With no history, accept an unpaired punctuation mark after a long draw,
+  // unequal multiples, or two copies of the same drawn phrase.
+  const standalone = !automatic && tail && /\p{P}/u.test(tail) &&
+    (!uniform || runs.length >= 5 || phrasePattern(row.slice(0, -tail.length)).copies > 1);
+  const matching = copies === glyphCopies || (runs.length >= 3 && copies === previousCopies);
+  const exact = runs.length >= (automatic ? 4 : 2) && (!tail || matching || standalone);
+  if (copies > 1 && (learned || exact)) {
+    row = runs.map(run => run.slice(0, run.length / copies)).join("") + tail;
+  }
+  return { text: row, evidence: runs.length >= 3 ? copies : 0, ambiguous };
 }
 
-export function cleanText(text: string, filters: Cleanup[]): string {
+function phrasePattern(row: string) {
+  const period = (row + row).indexOf(row, 1);
+  const first = row.codePointAt(0)! > 0xffff ? 2 : 1;
+  if (period <= first) return { copies: 0, short: false };
+  const short = period < row.length && Array.from(row.slice(0, period)).length <= 3;
+  return { copies: row.length / period, short };
+}
+
+function deduplicate(row: string, counts: DrawCounts) {
+  const { glyphCopies = 0, phraseCopies = 0 } = counts;
+  // For a single repeated glyph the two redraw stages are indistinguishable.
+  // Only divide by their product when it fits the original code point count.
+  if (glyphCopies && /^(.)\1+$/u.test(row)) {
+    const factor = glyphCopies * (phraseCopies || 1);
+    const width = row.codePointAt(0)! > 0xffff ? 2 : 1;
+    return row.length / width % factor === 0 ? row.slice(0, row.length / factor) : row;
+  }
+  const { text } = glyphRuns(row, counts);
+  const { copies, short } = phrasePattern(text);
+  if (copies <= 1) return text;
+  // Divide by the observed draw count only when it exactly tiles this row.
+  // A long repeated phrase contradicts a previously single-draw source.
+  if (phraseCopies && (short || phraseCopies > 1) && copies % phraseCopies === 0) {
+    return text.slice(0, text.length / phraseCopies);
+  }
+  // On the first reading a short word may itself be repeated. Remove the
+  // fewest complete copies consistent with the observed period.
+  if (!phraseCopies && short) {
+    for (let factor = 2; factor * factor <= copies; factor++) {
+      if (copies % factor === 0) return text.slice(0, text.length / factor);
+    }
+  }
+  return text.slice(0, text.length / copies);
+}
+
+export function cleanText(text: string, filters: Cleanup[], history: DrawCounts = {}): string {
+  if (filters.includes("repeats")) {
+    // Compare raw rows before any filter can make two different rows equal.
+    const rows = text.split(/(\r\n?|\n)/);
+    const counts = {
+      previousCopies: history.previousCopies ?? 0,
+      glyphCopies: history.glyphCopies ?? 0,
+      phraseCopies: history.phraseCopies ?? 0,
+    };
+    let result = "";
+    for (let i = 0; i < rows.length; i += 2) {
+      const row = rows[i]!;
+      if (row && row === rows[i - 2]) continue;
+      if (i) result += rows[i - 1];
+      result += row.replace(/[^\p{Cc}]+/gu, part => deduplicate(part, counts));
+      if (row && i + 2 < rows.length) counts.previousCopies = glyphRuns(row, counts).evidence;
+    }
+    text = result;
+  }
   if (filters.includes("controls")) {
     text = text.replace(/\r\n?/g, "\n").replace(/[\p{Cc}]/gu, c => c === "\n" || c === "\t" ? c : "");
   }
@@ -174,9 +285,6 @@ export function cleanText(text: string, filters: Cleanup[]): string {
     text = text.replace(/<rt\b[^>]*>[^<]*<\/rt>|<\/?(?:ruby|rb)\b[^>]*>/gi, "")
       .replace(/\{([^{}\n/:]+)[/:][^{}\n]+\}/g, "$1")
       .replace(/｜?(\p{Script=Han}+)《[^《》\n]+》/gu, "$1");
-  }
-  if (filters.includes("repeats")) {
-    text = text.split("\n").map(row => deduplicate(row, false)).filter((line, i, rows) => !line || line !== rows[i - 1]).join("\n");
   }
   return text.trim() ? text : "";
 }
@@ -192,7 +300,7 @@ export function restoreSources(lines: Map<string, Line>, keys: string[]): string
   return keys.map(key => names.get(key) ?? "");
 }
 
-export function compose(lines: Map<string, Line>, sources: string[], filters: Cleanup[], automaticHook = false): Reading | undefined {
+export function compose(lines: Map<string, Line>, sources: string[], filters: Cleanup[]): Reading | undefined {
   const picked: Line[] = [];
   let newest = -Infinity;
   for (const source of sources) {
@@ -205,12 +313,11 @@ export function compose(lines: Map<string, Line>, sources: string[], filters: Cl
   // from an earlier line must not be attributed to a later narration.
   const burst = picked.filter(line => newest - line.at <= burstMs);
   if (!burst.length) return;
-  const cleanNames = automaticHook || filters.includes("repeats");
-  let text = burst.map(line => cleanNames && line.repeatsNames ? line.text.replace(doubledName, "$1") : line.text).join("\n");
-  if (automaticHook && !filters.includes("repeats") && /^(.)\1/mu.test(text)) {
-    text = text.split("\n").map(row => deduplicate(row, true)).join("\n");
-  }
-  if (filters.length) text = cleanText(text, filters);
+  const cleanNames = filters.includes("repeats");
+  const text = burst.map(line => {
+    const raw = cleanNames && line.repeatsNames ? line.text.replace(doubledName, "$1") : line.text;
+    return filters.length ? cleanText(raw, filters, line) : raw;
+  }).filter(Boolean).join("\n");
   if (!text) return;
   return {
     source: burst.map(line => line.source).join(" + "),
