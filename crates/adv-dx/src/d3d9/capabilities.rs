@@ -85,7 +85,7 @@ pub(super) fn mode_value(env: &Env<'_>) -> D3DDISPLAYMODE {
         .fullscreen
         .and_then(|owner| device(env, owner))
     {
-        return device_mode(env, d.parameters);
+        return device_mode(env, d.chain.parameters);
     }
     let (width, height, refresh) = (env.ext.get::<State>().provider.display)(env.ext);
     D3DDISPLAYMODE {
@@ -206,7 +206,7 @@ pub(super) fn device_display(
     let mode = if d.extended {
         mode_value(env)
     } else {
-        device_mode(env, d.parameters)
+        device_mode(env, d.chain.parameters)
     };
     put(env, output, mode)
 }
@@ -804,19 +804,19 @@ mod tests {
 
         let (dev_ptr, dev_id, _, _) = super::super::tests::setup(&mut env);
         if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
-            d.parameters.Windowed = 1;
+            d.chain.parameters.Windowed = 1;
         }
         assert_eq!(device_display(&mut env, GuestPtr::new(dev_ptr), 0, out), 0);
         let windowed = out.read(env.cpu).unwrap();
         assert_eq!((windowed.Width, windowed.Height), (16, 12));
 
         if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, dev_id) {
-            d.parameters.Windowed = 0;
-            d.parameters.BackBufferWidth = 1600;
-            d.parameters.BackBufferHeight = 900;
+            d.chain.parameters.Windowed = 0;
+            d.chain.parameters.BackBufferWidth = 1600;
+            d.chain.parameters.BackBufferHeight = 900;
             // Unsupported fullscreen refresh requests must fall back to the
             // advertised host refresh rate rather than drifting from pacing.
-            d.parameters.FullScreen_RefreshRateInHz = 75;
+            d.chain.parameters.FullScreen_RefreshRateInHz = 75;
         }
         assert_eq!(device_display(&mut env, GuestPtr::new(dev_ptr), 0, out), 0);
         let fullscreen = out.read(env.cpu).unwrap();

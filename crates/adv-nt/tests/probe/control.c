@@ -1,7 +1,7 @@
 /* The thread-control probe: a busy-wait on the tick count, which makes no
  * system call, a spinning thread that is suspended, resumed and terminated,
- * and a waiting thread that is terminated. It exits with 0 only when every
- * step did what Windows does.
+ * and a waiting and an endlessly sleeping thread that are terminated. It exits
+ * with 0 only when every step did what Windows does.
  * Build: i686-w64-mingw32-gcc -O1 -o control.exe control.c */
 #include <windows.h>
 #include <stdio.h>
@@ -9,6 +9,7 @@
 static volatile LONG spins;
 static HANDLE never;
 static HANDLE waiter_ready;
+static HANDLE sleeper_ready;
 
 static DWORD WINAPI spinner(void *parameter)
 {
@@ -22,10 +23,17 @@ static DWORD WINAPI waiter(void *parameter)
     return 1;
 }
 
+static DWORD WINAPI sleeper(void *parameter)
+{
+    SetEvent(sleeper_ready);
+    Sleep(INFINITE);
+    return 1;
+}
+
 int main(void)
 {
-    HANDLE spinning, waiting;
-    DWORD start, suspended, resumed, spun, frozen, ran, joined, code, waited, waiter_code;
+    HANDLE spinning, waiting, sleeping;
+    DWORD start, suspended, resumed, spun, frozen, ran, joined, code, waited, waiter_code, slept, sleeper_code;
     LONG before, after;
 
     start = GetTickCount();
@@ -59,12 +67,24 @@ int main(void)
     CloseHandle(waiting);
     CloseHandle(waiter_ready);
 
+    sleeper_ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+    sleeping = CreateThread(NULL, 0, sleeper, NULL, 0, NULL);
+    WaitForSingleObject(sleeper_ready, INFINITE);
+    slept = WaitForSingleObject(sleeping, 20);
+    TerminateThread(sleeping, 5);
+    WaitForSingleObject(sleeping, INFINITE);
+    GetExitCodeThread(sleeping, &sleeper_code);
+    CloseHandle(sleeping);
+    CloseHandle(sleeper_ready);
+
     spun = GetTickCount() - start >= 20;
     printf("ticked=%lu suspended=%lu frozen=%lu resumed=%lu ran=%lu joined=%lu code=%lu "
-           "waited=%lu waiter=%lu\n",
-           spun, suspended, frozen, resumed, ran, joined, code, waited, waiter_code);
+           "waited=%lu waiter=%lu slept=%lu sleeper=%lu\n",
+           spun, suspended, frozen, resumed, ran, joined, code, waited, waiter_code,
+           slept, sleeper_code);
     return spun && suspended == 0 && frozen && resumed == 1 && ran && joined == WAIT_OBJECT_0
                    && code == 3 && waited == WAIT_OBJECT_0 && waiter_code == 4
+                   && slept == WAIT_TIMEOUT && sleeper_code == 5
                ? 0
                : 1;
 }

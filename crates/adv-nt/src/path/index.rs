@@ -322,9 +322,7 @@ mod tests {
 
     #[cfg(any(target_vendor = "apple", target_os = "android"))]
     fn rename_through_nt(root: &Path, name: &str) {
-        let Some(install) = wine::dist() else {
-            return;
-        };
+        let install = wine::dist();
         use crate::{file, server};
         use adv_cpu::{
             Cpu,

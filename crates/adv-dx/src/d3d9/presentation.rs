@@ -180,8 +180,9 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) =
-        (provider.window)(env.ext, &env.sys.objects, window, None).ok_or(INVALID)?;
+    let (width, height) = (provider.window)(env.ext, &env.sys.objects, window, None)
+        .filter(|&(width, height)| width != 0 && height != 0)
+        .ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
         if rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top {
             return Err(INVALID);
@@ -286,15 +287,19 @@ pub(super) fn validate(
 
 /// Reserve the initial front before publishing. Only a successful Present
 /// advances the queue, including when the GPU suspends and retries a frame.
-pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        unreachable!()
+pub(super) fn prepare_flip(
+    env: &mut Env<'_>,
+    owner: Id,
+    swap: swapchain::SwapTarget,
+) -> Result<bool, Error> {
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return Err(Error::Invalid("swap chain no longer exists".into()));
     };
-    let p = d.parameters;
+    let (p, existing) = (chain.parameters, chain.flip_front);
     if p.SwapEffect != 2 {
         return Ok(false);
     }
-    if d.flip_front.is_none() {
+    if existing.is_none() {
         let state = env.ext.get_mut::<State>();
         let insert = state.provider.insert;
         let gpu = state.gpu.as_mut().unwrap();
@@ -303,22 +308,22 @@ pub(super) fn prepare_flip(env: &mut Env<'_>, owner: Id) -> Result<bool, Error> 
             .with_alpha_mode(format::alpha_mode(p.BackBufferFormat));
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         let front = insert(env.ext, target).map_err(Error::Unavailable)?;
-        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
-        else {
-            unreachable!()
+        let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+            release(env, Some(front));
+            return Err(Error::Invalid("swap chain no longer exists".into()));
         };
-        d.flip_front = Some(front);
+        chain.flip_front = Some(front);
     }
     Ok(true)
 }
 
 /// Rotate storage through the stable COM surfaces, including the front.
-pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-        unreachable!()
+pub(super) fn flip(env: &mut Env<'_>, owner: Id, swap: swapchain::SwapTarget, composed: bool) {
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return;
     };
-    let buffers: smallvec::SmallVec<[_; 3]> = d.all_back_buffers().collect();
-    let mut next = d.flip_front.unwrap();
+    let buffers: smallvec::SmallVec<[_; 3]> = chain.all_back_buffers().collect();
+    let mut next = chain.flip_front.unwrap();
     let mut first = next;
     for id in buffers.into_iter().rev() {
         let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
@@ -329,15 +334,13 @@ pub(super) fn flip(env: &mut Env<'_>, owner: Id, composed: bool) {
         let pointer = r.pointer;
         recording::forget(env, owner, Some(id), pointer);
     }
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
-        unreachable!()
+    let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+        return;
     };
-    d.surface = first;
-    d.flip_front = Some(next);
-    if !composed {
-        let previous = d.front.take();
-        release(env, previous);
-    }
+    chain.surface = first;
+    chain.flip_front = Some(next);
+    let previous = if composed { None } else { chain.front.take() };
+    release(env, previous);
 }
 
 /// Align in destination space before clipping. Translate only the surviving
@@ -367,6 +370,7 @@ pub(super) fn execute(
     env: &mut Env<'_>,
     gpu: &mut Gpu,
     device: Id,
+    swap: swapchain::SwapTarget,
     hwnd: u32,
     back_buffer: u32,
     copy: Copy,
@@ -375,8 +379,11 @@ pub(super) fn execute(
     let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, device) else {
         return Err(Error::Invalid("COPY device no longer exists".into()));
     };
-    let old_front = d.front;
     let damage = recording::changed(&d.frame);
+    let Some(chain) = swapchain::chain(env, device, swap) else {
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
+    };
+    let (old_front, submitted, last_copy) = (chain.front, chain.submitted, chain.last_copy);
     let source = (provider.target)(env.ext, back_buffer)
         .ok_or_else(|| Error::Invalid("COPY back buffer no longer exists".into()))?;
     let (reuse, target) = if let Some(front) = old_front
@@ -392,9 +399,9 @@ pub(super) fn execute(
     };
     // A direct Present supersedes the private composition. A failed one
     // can leave unpublished writes in it. Both invalidate last_copy.
-    if !copy.covers_destination() && (reuse.is_none() || d.frame.last_copy.is_none()) {
+    if !copy.covers_destination() && (reuse.is_none() || last_copy.is_none()) {
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
-        if let Some(id) = d.frame.submitted {
+        if let Some(id) = submitted {
             let previous = (provider.front_image)(env.ext, id).map_err(Error::Device)?;
             gpu.copy(
                 &previous,
@@ -455,10 +462,11 @@ pub(super) fn execute(
     let front = (provider.insert)(env.ext, target).map_err(Error::Unavailable)?;
     let serial = (provider.present_copy)(env, hwnd, front, damage, gpu)
         .inspect_err(|_| release(env, Some(front)))?;
-    let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) else {
-        unreachable!()
+    let Some(chain) = swapchain::chain_mut(env, device, swap) else {
+        release(env, Some(front));
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
     };
-    d.front = Some(front);
+    chain.front = Some(front);
     release(env, old_front);
     Ok(serial)
 }

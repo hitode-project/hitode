@@ -39,6 +39,8 @@ pub struct MediaTypes {
 
 /// The file Wine's own quartz keeps once the native front takes `quartz.dll`.
 pub const WINE_QUARTZ: &str = "winequartz.dll";
+/// Likewise for `evr.dll`.
+pub const WINE_EVR: &str = "wineevr.dll";
 
 #[derive(Clone, Copy)]
 pub struct Host {
@@ -76,10 +78,11 @@ const IID_ICLASSFACTORY: adv_os::com::Iid = super::guid(
     [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
 );
 
-/// Create `class` from Wine's own quartz, as CoCreateInstance would, and hand
+/// Create `class` from Wine's own `module`, as CoCreateInstance would, and hand
 /// the new `iid` interface (zero on failure) to `then` with the HRESULT.
 pub(crate) fn create_wine(
     env: &mut Env<'_>,
+    module: &str,
     class: adv_os::com::Iid,
     outer: u32,
     iid: adv_os::com::Iid,
@@ -90,7 +93,7 @@ pub(crate) fn create_wine(
     let entry = env
         .ext
         .try_get::<Host>()
-        .and_then(|host| (host.export)(env, WINE_QUARTZ, "DllGetClassObject"));
+        .and_then(|host| (host.export)(env, module, "DllGetClassObject"));
     let Some(entry) = entry else {
         return then(env, 0, E_NOINTERFACE);
     };

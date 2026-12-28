@@ -54,9 +54,7 @@ fn with_modules(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
 // spec: DEV-DISC-1, DEV-DISC-3, DEV-DISC-4, DEV-DISC-6, DEV-DISC-7, WINE-SES-1, WINE-SES-4, WINE-SES-9, WINE-SES-10, WINE-SES-15
 #[test]
 fn mounted_volumes_and_install_paths_survive_processes_and_prefix_reuse() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     if std::env::var_os("ADV_NT_PROBE_CHILD").is_none() {
         let root = std::env::temp_dir().join(format!("adv-wine-volumes-{}", std::process::id()));
         let game = root.join("game");
@@ -299,9 +297,7 @@ fn cabinet(files: &[(&str, &[u8])]) -> Vec<u8> {
 // spec: WINE-SES-10, WINE-SES-12, WINE-SES-14
 #[test]
 fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     if !in_own_process("a_disc_setup_installs_a_game_that_then_runs_from_drive_c") {
         return;
     }
@@ -422,9 +418,7 @@ fn a_disc_setup_installs_a_game_that_then_runs_from_drive_c() {
 #[test]
 fn a_setup_wizard_shows_natively_and_a_tree_falls_back_to_its_painting() {
     use adv_runtime::{ControlKind, DialogEvent};
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     if !in_own_process("a_setup_wizard_shows_natively_and_a_tree_falls_back_to_its_painting") {
         return;
     }
@@ -556,9 +550,7 @@ fn labelled(mut image: Vec<u8>, label: &str) -> Vec<u8> {
 // spec: WINE-SES-13
 #[test]
 fn a_disc_changes_while_a_setup_waits_and_kept_files_read_the_first() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     if !in_own_process("a_disc_changes_while_a_setup_waits_and_kept_files_read_the_first") {
         return;
     }

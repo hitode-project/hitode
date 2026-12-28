@@ -19,6 +19,11 @@ pub(super) enum Kind {
     Texture,
     Surface,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum BackBuffer {
+    Implicit,
+    Additional(Id),
+}
 /// D3DUSAGE_AUTOGENMIPMAP: the runtime derives every sublevel from level zero.
 pub(super) const AUTOGEN: u32 = 0x400;
 pub(super) struct Resource {
@@ -30,6 +35,7 @@ pub(super) struct Resource {
     pub surface: Option<u32>,
     pub storage: u32,
     pub owns_surface: bool,
+    pub back_buffer: Option<BackBuffer>,
     /// CPU access requested for a standalone render target.
     pub lockable: bool,
     pub lock: Option<Lock>,
@@ -120,6 +126,7 @@ impl Resource {
             surface: None,
             storage: 0,
             owns_surface: false,
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,
@@ -277,6 +284,7 @@ fn texture_surface(
             surface: selected.surface,
             storage: 0,
             owns_surface: false,
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,
@@ -348,20 +356,28 @@ fn surface_container(
     let Some(r) = resource(env, this.addr()).filter(|r| r.kind == Kind::Surface) else {
         return Outcome::Return(INVALID);
     };
-    let is_back_buffer = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .is_some_and(|id| {
-            matches!(
-                com(env).get_identity(&env.sys.objects, r.device),
-                Some(Payload::Device(d)) if d.is_back_buffer(id)
-            )
-        });
     let parent = if let Some(container) = r.container {
         container
-    } else if !is_back_buffer && (r.owns_surface || r.depth.is_some() || r.desc.Pool >= 2) {
+    } else if let Some(owner) = r.back_buffer {
+        let pointer = match owner {
+            BackBuffer::Implicit => {
+                let device = r.device;
+                let Some(pointer) = swapchain::ensure_implicit(env, device) else {
+                    return Outcome::Return(OUT_OF_MEMORY);
+                };
+                pointer
+            }
+            BackBuffer::Additional(chain) => {
+                let Some(pointer) = com(env).canonical(&env.sys.objects, chain) else {
+                    return Outcome::Return(INVALID);
+                };
+                pointer
+            }
+        };
+        return query(env, GuestPtr::new(pointer), iid, output);
+    } else if r.owns_surface || r.depth.is_some() || r.desc.Pool >= 2 {
         r.device
     } else {
-        // Back buffers have a swap-chain container, not a device container.
         return Outcome::Return(UNAVAILABLE);
     };
     let pointer = match com(env).get_identity(&env.sys.objects, parent) {
@@ -516,6 +532,16 @@ pub(super) fn implicit_back_buffer(
     surface: u32,
     owns_surface: bool,
 ) -> Option<Id> {
+    swap_chain_back_buffer(env, device, p, surface, owns_surface, BackBuffer::Implicit)
+}
+pub(super) fn swap_chain_back_buffer(
+    env: &mut Env<'_>,
+    device: Id,
+    p: D3DPRESENT_PARAMETERS,
+    surface: u32,
+    owns_surface: bool,
+    owner: BackBuffer,
+) -> Option<Id> {
     let (pointer, id) = make(
         env,
         Resource {
@@ -536,6 +562,7 @@ pub(super) fn implicit_back_buffer(
             surface: Some(surface),
             storage: 0,
             owns_surface,
+            back_buffer: Some(owner),
             lockable: p.Flags & 1 != 0,
             lock: None,
             offscreen_shadow: None,
@@ -558,6 +585,14 @@ pub(super) fn extra_back_buffers(
     env: &mut Env<'_>,
     device: Id,
     p: D3DPRESENT_PARAMETERS,
+) -> Result<Vec<Id>, u32> {
+    extra_swap_chain_back_buffers(env, device, p, BackBuffer::Implicit)
+}
+pub(super) fn extra_swap_chain_back_buffers(
+    env: &mut Env<'_>,
+    device: Id,
+    p: D3DPRESENT_PARAMETERS,
+    owner: BackBuffer,
 ) -> Result<Vec<Id>, u32> {
     let count = p.BackBufferCount.saturating_sub(1) as usize;
     let mut created = Vec::with_capacity(count);
@@ -585,7 +620,7 @@ pub(super) fn extra_back_buffers(
             release_extra_back_buffers(env, created);
             return Err(OUT_OF_MEMORY);
         };
-        let Some(id) = implicit_back_buffer(env, device, p, surface, true) else {
+        let Some(id) = swap_chain_back_buffer(env, device, p, surface, true, owner) else {
             let _ = (provider.remove)(env.ext, env.cpu, surface);
             release_extra_back_buffers(env, created);
             return Err(OUT_OF_MEMORY);
@@ -613,13 +648,35 @@ pub(super) fn back_buffer(
     if output.write(env.cpu, 0).is_err() {
         return Outcome::Return(INVALID);
     }
-    let Some(d) = device(env, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    if swap != 0 || kind != 0 {
+    if device(env, this.addr()).is_none() || swap != 0 {
         return Outcome::Return(INVALID);
     }
-    let Some(buffer_id) = d.back_buffer_at(index) else {
+    let owner = com(env)
+        .identity::<Payload>(&env.sys.objects, this.addr())
+        .unwrap();
+    back_buffer_of(
+        env,
+        owner,
+        swapchain::SwapTarget::Implicit,
+        index,
+        kind,
+        output,
+    )
+}
+pub(super) fn back_buffer_of(
+    env: &mut Env<'_>,
+    device_id: Id,
+    target: swapchain::SwapTarget,
+    index: u32,
+    kind: i32,
+    output: GuestPtr<u32>,
+) -> Outcome {
+    if output.write(env.cpu, 0).is_err() || kind != 0 {
+        return Outcome::Return(INVALID);
+    }
+    let buffer_id =
+        swapchain::chain(env, device_id, target).and_then(|chain| chain.back_buffer_at(index));
+    let Some(buffer_id) = buffer_id else {
         return Outcome::Return(INVALID);
     };
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, buffer_id) else {
@@ -792,6 +849,7 @@ pub(super) fn create_texture(
             surface: levels[0].surface,
             storage,
             owns_surface: pool < 2,
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,
@@ -1749,14 +1807,15 @@ fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
         Ok(image) => image,
         Err(error) => return gpu_error(error),
     };
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: source.width(),
+        h: source.height(),
+    };
     let operation = Operation::Copy {
-        rectangle: Rect {
-            x: 0,
-            y: 0,
-            w: source.width(),
-            h: source.height(),
-        },
         source,
+        mapping: adv_device::gpu::BlitMapping::between(whole, level.whole()),
         region: level.whole(),
         destination,
         filter: if r.auto_filter == 2 {
@@ -1880,6 +1939,7 @@ mod tests {
                 surface: None,
                 storage: 0,
                 owns_surface: false,
+                back_buffer: None,
                 lockable: false,
                 lock: None,
                 offscreen_shadow: None,
@@ -1987,6 +2047,7 @@ mod tests {
                 surface: Some(7),
                 storage: 0,
                 owns_surface: false,
+                back_buffer: None,
                 lockable: false,
                 lock: None,
                 offscreen_shadow: None,

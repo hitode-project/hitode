@@ -13,9 +13,6 @@ mod wine {
 // spec: HOST-OVL-10 WINE-UNIX-8 EXEC-PROBE-1
 #[test]
 fn japanese_draws_and_hcode_streams_share_the_live_reader() {
-    if wine::dist().is_none() {
-        return;
-    }
     let run = |name: &str| {
         let status = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -38,7 +35,7 @@ fn japanese_draws_and_hcode_streams_share_the_live_reader() {
 /// change needs a new distribution before these tests can cover it.
 #[test]
 fn the_pinned_reader_matches_the_adapter_sources() {
-    let Some(dist) = wine::dist() else { return };
+    let dist = wine::dist();
     let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/text_reader");
     for entry in std::fs::read_dir(sources).unwrap() {
         let path = entry.unwrap().path();
@@ -55,28 +52,28 @@ fn the_pinned_reader_matches_the_adapter_sources() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn draws_and_engine_entries() {
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     check_reader(&dist, &probes, ("SRPGStudio", "ひとで"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn engine_callback() {
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     check_reader(&dist, &probes, ("Retouch1", "あいう"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn dynamic_registration() {
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     check_reader(&dist, &probes, ("IronGameSystem", "あ"));
 }
 
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn direct_reader() {
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     check_reader(&dist, &probes, ("ShinaRio READ", "あいうえお\n"));
 }
 

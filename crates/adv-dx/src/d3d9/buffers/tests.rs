@@ -475,7 +475,7 @@ fn d3d9_package_d_stream_frequencies_preserve_stateblocks_and_reset() {
             ext: &mut f.m.ext,
             thunk: 0,
         };
-        device(&e, f.device).unwrap().parameters
+        device(&e, f.device).unwrap().chain.parameters
     };
     let parameters = f.packet(parameters);
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);

@@ -74,9 +74,7 @@ fn dll() -> Vec<u8> {
 // spec: CODEC-MODULE-1, DEV-AUDIO-3
 #[test]
 fn shipped_module_admission_and_callback_decoding() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-vorbisfile-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

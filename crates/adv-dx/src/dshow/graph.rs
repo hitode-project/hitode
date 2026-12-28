@@ -142,6 +142,7 @@ pub(crate) struct Graph {
     pub video: video::window::WindowState,
     pub video_frame: Option<adv_device::surface::VideoFrame>,
     pub video_geometry: Option<VideoWindowGeometry>,
+    pub video_shown: video::Shown,
 }
 
 impl Graph {
@@ -400,6 +401,7 @@ pub(crate) fn create(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Ou
             video: video::window::WindowState::default(),
             video_frame: None,
             video_geometry: None,
+            video_shown: video::Shown::default(),
         },
     );
     let com = state(env).com;
@@ -837,7 +839,7 @@ fn add_filter_then(
     } else {
         S_OK
     };
-    let host = canonical(env, filter).filter(|c| state(env).filters.contains_key(c));
+    let host = filter::host_filter(env, filter);
     let graph_face = g(env, graph).faces[0];
     if let Some(host) = host {
         add_ref(env, host);
@@ -859,6 +861,7 @@ fn add_filter_then(
                         host: Some(host),
                         seeking: 0,
                     });
+                    super::evr::sync_video(env, host);
                 }
                 then(env, added)
             }),
@@ -901,6 +904,40 @@ fn add_filter_then(
             guest_call(env, filter, 8, vec![clock], move |env, _| then(env, added))
         }),
     )
+}
+
+/// What IBaseFilter::JoinFilterGraph and SetSyncSource told a host filter.
+#[derive(PartialEq, Eq)]
+pub(super) struct Membership {
+    pub graph: u32,
+    /// Its IFilterGraph.
+    pub face: u32,
+    pub name: Vec<u16>,
+    pub clock: u32,
+}
+
+/// The live graph `host` has joined.
+pub(super) fn membership(env: &Env<'_>, host: u32) -> Option<Membership> {
+    let state = env.ext.get::<State>();
+    let f = state.filters.get(&host)?;
+    let graph = state.graphs.get(&f.graph)?;
+    let member = graph.members.iter().any(|m| m.host == Some(host));
+    Some(Membership {
+        graph: f.graph,
+        face: graph.faces[0],
+        name: f.name.clone(),
+        clock: if member { graph.clock } else { 0 },
+    })
+}
+
+/// Drive the host member `host` through its own COM methods from now on, as
+/// guest members are. The graph's reference to it carries over.
+pub(super) fn make_guest(env: &mut Env<'_>, graph: u32, host: u32) {
+    video::detach(env, graph);
+    let members = &mut g(env, graph).members;
+    if let Some(member) = members.iter_mut().find(|m| m.host == Some(host)) {
+        member.host = None;
+    }
 }
 
 pub(super) fn remove_filter(env: &mut Env<'_>, graph: u32, filter: u32) -> Outcome {

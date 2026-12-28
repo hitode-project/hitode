@@ -11,7 +11,7 @@ mod wine {
     ));
 }
 
-fn probe(jit: bool) -> Option<String> {
+fn probe(jit: bool) -> String {
     let (result, output) = common::run_probe_inspect(
         "key_state.exe",
         false,
@@ -44,7 +44,7 @@ fn probe(jit: bool) -> Option<String> {
                 assert!(syscalls >= 512);
             }
         },
-    )?;
+    );
     assert!(
         matches!(result, adv_machine::RunResult::Exited(0)),
         "{result:?}: {output}"
@@ -53,24 +53,20 @@ fn probe(jit: bool) -> Option<String> {
         output.trim().strip_prefix("keys=").unwrap().len(),
         256 * 4 * 2
     );
-    Some(output)
+    output
 }
 
 // spec: NAT-BODY-12
 #[test]
 #[ignore = "interpreter subprocess of key_state_matches_wine"]
 fn key_state_interpreter() {
-    if let Some(output) = probe(false) {
-        print!("{output}");
-    }
+    print!("{}", probe(false));
 }
 
 // spec: NAT-BODY-12
 #[test]
 fn key_state_matches_wine() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     let reference = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -88,5 +84,5 @@ fn key_state_matches_wine() {
     );
     let text = String::from_utf8(reference.stdout).unwrap();
     let expected = text.lines().find(|line| line.starts_with("keys=")).unwrap();
-    assert_eq!(probe(true).unwrap().trim(), expected);
+    assert_eq!(probe(true).trim(), expected);
 }

@@ -163,20 +163,15 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         IID_DEVICE,
         Payload::Device(Box::new(Device {
             extended: false,
-            present_count: 0,
             max_latency: ex::DEFAULT_LATENCY,
             pointer: 0,
             factory,
-            surface: 0,
-            front: None,
-            flip_front: None,
-            parameters: D3DPRESENT_PARAMETERS::default(),
+            chain: swapchain::Chain::new(D3DPRESENT_PARAMETERS::default(), 0),
+            additional: Vec::new(),
             creator: 0,
             preserve_fpu: true,
             creation: creation::State::new(0, 1, 0, 0x22).unwrap(),
             needs_reset: false,
-            back_buffer: None,
-            extra_back_buffers: Vec::new(),
             swap_chain: None,
             queries: queries::DeviceState::default(),
             depth_stencil: None,
@@ -188,7 +183,6 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             recording: None,
             frame: recording::Recording::default(),
             gpu_lost: false,
-            boundary: None,
             misc: Misc::default(),
             dialect: Dialect::D3D9,
             handles: d3d8::Handles::default(),
@@ -222,6 +216,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             surface: None,
             storage: 0,
             owns_surface: false,
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,
@@ -594,7 +589,7 @@ fn get_direct3d_preserves_factory_identity_after_original_release_and_outlives_d
     };
     let (device, owner, _, back) = setup(&mut env);
     if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
-        d.back_buffer = Some(back);
+        d.chain.back_buffer = Some(back);
     }
     let factory = self::device(&env, device).unwrap().factory;
     let original = com(&env).canonical(&env.sys.objects, factory).unwrap();

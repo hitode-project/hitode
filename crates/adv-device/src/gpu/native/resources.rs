@@ -876,7 +876,7 @@ pub(super) mod tests {
         Address, BorderColor, BufferDesc, BufferUsage, Filter, Memory, SamplerDesc,
     };
 
-    pub(in crate::gpu::native) fn open() -> Option<(Gpu, adv_gpu::Queue, stream::Consumer)> {
+    pub(in crate::gpu::native) fn open() -> (Gpu, adv_gpu::Queue, stream::Consumer) {
         let options = adv_gpu::queue::DeviceOptions {
             software: !cfg!(any(target_vendor = "apple", target_os = "android")),
             validation: !cfg!(target_os = "android"),
@@ -885,12 +885,6 @@ pub(super) mod tests {
         };
         let (device, queue) = match adv_gpu::Device::open(&options) {
             Ok(opened) => opened,
-            Err(adv_gpu::Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                return None;
-            }
             Err(error) => panic!("open native device: {error}"),
         };
         let (ring, resident) = device
@@ -918,7 +912,7 @@ pub(super) mod tests {
             capture: Default::default(),
         });
         let gpu = Gpu::facade(execution, None).unwrap();
-        Some((gpu, queue, consumer))
+        (gpu, queue, consumer)
     }
     pub(in crate::gpu::native) fn upload_chunk(
         gpu: &mut Gpu,
@@ -1219,9 +1213,7 @@ pub(super) mod tests {
     // spec: GFX-SAMPLER-4, GFX-COPY-1
     #[test]
     fn native_formats_round_trip_through_ring_sampling_and_readback() {
-        let Some((mut gpu, mut queue, consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, mut queue, consumer) = open();
         let mut mismatches = Vec::new();
         for format in [
             TexelFormat::Bgra8,
@@ -1308,15 +1300,9 @@ pub(super) mod tests {
         assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
     }
 
-    pub(in crate::gpu::native) fn executor() -> Option<Gpu> {
+    pub(in crate::gpu::native) fn executor() -> Gpu {
         match Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))) {
-            Ok(gpu) => Some(gpu),
-            Err(Error::Unavailable(reason))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                eprintln!("skipped: {reason}");
-                None
-            }
+            Ok(gpu) => gpu,
             Err(error) => panic!("device: {error}"),
         }
     }
@@ -1329,7 +1315,7 @@ pub(super) mod tests {
     // spec: GFX-SAMPLER-4
     #[test]
     fn staged_rows_survive_chunk_handoffs_submissions_and_readbacks() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let target = gpu.target(16, 16, false).unwrap();
         let rectangle = Rect {
             x: 0,
@@ -1364,7 +1350,7 @@ pub(super) mod tests {
     // spec: GFX-SAMPLER-4
     #[test]
     fn staged_snapshot_can_exceed_the_upload_ring() {
-        let Some(mut gpu) = executor() else { return };
+        let mut gpu = executor();
         let (width, height) = (4096, 4097);
         let target = gpu.target(width, height, false).unwrap();
         let rectangle = Rect {
@@ -1396,9 +1382,7 @@ pub(super) mod tests {
     // spec: GFX-SAMPLER-4
     #[test]
     fn staging_pool_reuses_the_smallest_fit_after_the_last_reference() {
-        let Some((mut gpu, _, _)) = open() else {
-            return;
-        };
+        let (mut gpu, _, _) = open();
         let stage =
             |gpu: &mut Gpu, size| gpu.stage(size, 1, |_| Ok::<(), ()>(())).unwrap().unwrap();
         let small = stage(&mut gpu, 4);
@@ -1428,9 +1412,7 @@ pub(super) mod tests {
     // spec: GFX-SAMPLER-4
     #[test]
     fn uploads_validate_bounds_and_preserve_mip_views() {
-        let Some((mut gpu, mut queue, consumer)) = open() else {
-            return;
-        };
+        let (mut gpu, mut queue, consumer) = open();
         let image = gpu.texture(4, 4, 3, TexelFormat::Bgra8).unwrap();
         let mip = image.mip_level(1).unwrap();
         assert_eq!((mip.width(), mip.height(), mip.mip_levels()), (2, 2, 1));

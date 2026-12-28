@@ -51,6 +51,18 @@ Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windo
 
 For a nonempty load configuration directory, the structure's own size determines whether it contains the SafeSEH fields. The directory size can be 64 bytes.
 
+### WINE-SRC-9 Host code or a Wine patch
+
+**Rule**: A Wine module's difference from Windows MUST be fixed in host code, including native bodies (NAT-ID-1), when that is practical. Otherwise a patch in `tools/wine/patches` MAY fix it, or absorb a program error that also crashes on Windows. The patch header MUST state the behavior or error, how it was established and why host code is not practical.
+**Verification**: Review — whether host code is practical needs judgment.
+
+Host code is not practical when:
+
+1. Programs read the module's own bytes or layout.
+2. A native body would have to rewrite much of the module or depend on its private structures.
+
+A patch carries a test that fails without it, and adds no private interface between Wine and the host.
+
 ## Server
 
 ### WINE-SRV-1 In-process server
@@ -726,10 +738,10 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 
 ### WINE-MEDIA-8 Native DirectShow graphs
 
-**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed RGB frames over `IMemInputPin`.
+**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll` and EVR via `evr.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed frames over `IMemInputPin`.
 **Verification**: Test
 
-Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed RGB frames to presentation frames.
+Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed frames to presentation frames.
 
 ### WINE-MEDIA-9 Native synchronous reader
 

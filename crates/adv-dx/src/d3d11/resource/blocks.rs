@@ -234,7 +234,6 @@ mod tests {
     fn partial_bc1_subresource_write_updates_only_dirty_subresource_and_preserves_others() {
         let gpu = match Gpu::request(!cfg!(any(target_vendor = "apple", target_os = "android"))) {
             Ok(gpu) => gpu,
-            Err(_) if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() => return,
             Err(error) => panic!("open gpu: {error:?}"),
         };
         let caps = gpu.device().caps();

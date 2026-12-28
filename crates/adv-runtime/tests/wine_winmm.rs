@@ -26,9 +26,7 @@ mod wine {
 // spec: WINE-AUD-8, WINE-AUD-9, WINE-AUD-10, WINE-AUD-11, WINE-AUD-14, WINE-AUD-15
 #[test]
 fn native_winmm_callbacks_sounds_and_forwarding() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-winmm-{}", std::process::id()));
     let game = root.join("probe");
     std::fs::create_dir_all(&game).unwrap();

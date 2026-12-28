@@ -186,10 +186,7 @@ pub(super) struct Recording {
     pub(super) active: Option<u64>,
     nonblocking: bool,
     next: u64,
-    /// Borrowed surface id of the last successful submission, before FLIP rotation.
-    pub(super) submitted: Option<u32>,
     cadence: pacing::Cadence,
-    pub(super) last_copy: Option<(u32, presentation::Copy)>,
     presented: Option<(Completion, Option<u64>)>,
     readback: Option<adv_device::gpu::Readback>,
     job: Option<adv_sync::background::Task>,
@@ -332,7 +329,7 @@ pub(super) fn owner(env: &Env<'_>, id: Id) -> Id {
         Some(Payload::Declaration(d)) => d.device,
         Some(Payload::Shader(s)) => s.device,
         Some(Payload::StateBlock(b)) => b.device,
-        Some(Payload::SwapChain(owner)) => *owner,
+        Some(Payload::SwapChain(chain)) => chain.device(),
         Some(Payload::Query(q)) => q.device,
         _ => id,
     }
@@ -421,7 +418,7 @@ fn restore_operation(env: &Env<'_>, owner: Id) -> Option<Operation> {
     };
     let source = d.frame.baseline.as_ref()?;
     env.ext.get::<State>().gpu.as_ref()?.check().ok()?;
-    let destination = (env.ext.get::<State>().provider.target)(env.ext, d.surface)?;
+    let destination = (env.ext.get::<State>().provider.target)(env.ext, d.chain.surface)?;
     if source.shares_storage(&destination.image) {
         return None;
     }
@@ -433,11 +430,11 @@ fn restore_operation(env: &Env<'_>, owner: Id) -> Option<Operation> {
     };
     Some(Operation::Copy {
         source: source.clone(),
-        rectangle,
+        mapping: adv_device::gpu::BlitMapping::between(rectangle, rectangle),
         destination,
         region: rectangle,
         filter: adv_device::gpu::Filter::Nearest,
-        resources: [d.back_buffer?; 2],
+        resources: [d.chain.back_buffer?; 2],
         levels: [0; 2],
     })
 }
@@ -926,7 +923,7 @@ pub(super) fn flush(
         let f = frame(env, owner);
         if f.core.cursor.ops == f.core.commands.len() {
             let surface = match com(env).get_identity(&env.sys.objects, owner) {
-                Some(Payload::Device(d)) => d.surface,
+                Some(Payload::Device(d)) => d.chain.surface,
                 _ => unreachable!(),
             };
             frame(env, owner).baseline =
@@ -1285,7 +1282,6 @@ pub(super) fn cancel(env: &mut Env<'_>, operation: &Operation) {
             f.core.cancel();
             f.reset_prediction();
             f.observe = None;
-            f.last_copy = None;
             f.readback_targets.clear();
             f.plan = None;
             f.rotate = false;
@@ -1298,6 +1294,13 @@ pub(super) fn cancel(env: &mut Env<'_>, operation: &Operation) {
             let held = std::mem::take(&mut f.held_uploads);
             for (resource, level) in held {
                 clear_upload_lock(env, resource, level, true);
+            }
+            let target = match operation {
+                Operation::Present { target, .. } => *target,
+                _ => swapchain::SwapTarget::Implicit,
+            };
+            if let Some(chain) = swapchain::chain_mut(env, *owner, target) {
+                chain.last_copy = None;
             }
         }
     }
@@ -1322,13 +1325,11 @@ fn text_origin(operation: &Operation) -> crate::text::Origin {
         },
         Operation::Copy {
             source,
-            rectangle,
-            region,
+            mapping,
             filter,
             ..
         } => {
-            let (scale, offset) = adv_device::gpu::BlitMapping::between(*rectangle, *region)
-                .sampling(*filter, [source.width(), source.height()]);
+            let (scale, offset) = mapping.sampling(*filter, [source.width(), source.height()]);
             crate::text::Origin {
                 upload: None,
                 copy: Some(adv_machine::text_records::Map { scale, offset }),
@@ -1375,15 +1376,16 @@ pub(super) fn retry_present(env: &mut Env<'_>, owner: Id, operation: &Operation)
 pub(super) fn present_operation(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     hwnd: u32,
     surface: u32,
     deadline: Option<u64>,
     repeat_slot: Option<pacing::Slot>,
-    copy: Option<(Id, presentation::Copy)>,
+    copy: Option<presentation::Copy>,
 ) -> Outcome {
     dirty::flush_all(env, owner, move |env| {
         if crate::text::on(env) {
-            note_present(env, owner, copy.map(|(_, copy)| copy));
+            note_present(env, owner, target, copy);
         }
         let token = token(env, owner);
         dispatch_now(
@@ -1391,6 +1393,7 @@ pub(super) fn present_operation(
             owner,
             Operation::Present {
                 owner,
+                target,
                 hwnd,
                 token,
                 surface,
@@ -1402,15 +1405,20 @@ pub(super) fn present_operation(
     })
 }
 
-/// Note for text records that the device shows its back buffer in its window.
-fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
-    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+/// Note for text records that the swap chain shows its back buffer in its window.
+fn note_present(
+    env: &Env<'_>,
+    owner: Id,
+    target: swapchain::SwapTarget,
+    copy: Option<presentation::Copy>,
+) {
+    let Some(chain) = swapchain::chain(env, owner, target) else {
         return;
     };
-    let Some(back_buffer) = d.all_back_buffers().next() else {
+    let Some(back_buffer) = chain.back_buffer else {
         return;
     };
-    let p = d.parameters;
+    let p = chain.parameters;
     let whole = |w, h| adv_device::surface::Rect { x: 0, y: 0, w, h };
     let (destination, map) = match copy {
         Some(copy) => match copy.mapping([p.BackBufferWidth, p.BackBufferHeight]) {
@@ -1421,6 +1429,7 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
         None => {
             let provider = env.ext.get::<State>().provider;
             let Some((w, h)) = (provider.window)(env.ext, &env.sys.objects, p.hDeviceWindow, None)
+                .filter(|&(w, h)| w != 0 && h != 0)
             else {
                 return;
             };
@@ -1441,6 +1450,7 @@ fn note_present(env: &Env<'_>, owner: Id, copy: Option<presentation::Copy>) {
 pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, Error> {
     let Operation::Present {
         owner,
+        target,
         hwnd,
         token,
         surface,
@@ -1458,14 +1468,16 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         .ok_or_else(|| Error::Unavailable("D3D9 GPU is absent".into()))?
         .check()?;
     enter(env, *owner, *token, Reason::Present)?;
-    let flip = presentation::prepare_flip(env, *owner)?;
-    let presentation = hash((hwnd, surface, copy.map(|(_, c)| c.key())));
-    let copy_baseline = copy.map(|(_, copy)| (*surface, copy));
+    let flip = presentation::prepare_flip(env, *owner, *target)?;
+    let presentation = hash((hwnd, surface, copy.map(presentation::Copy::key)));
+    let copy_baseline = copy.map(|copy| (*surface, copy));
     let verify = env.ext.get::<State>().verify_frames;
     let output = env.ext.get::<State>().provider.presentation_serial;
-    let serial = frame(env, *owner)
-        .submitted
-        .and_then(|front| output(env.ext, *hwnd, front));
+    let Some(chain) = swapchain::chain(env, *owner, *target) else {
+        return Err(Error::Invalid("swap chain no longer exists".into()));
+    };
+    let (submitted, last_copy, back) = (chain.submitted, chain.last_copy, chain.back_buffer);
+    let serial = submitted.and_then(|front| output(env.ext, *hwnd, front));
     // A tap can end between Presents. Discard the run it interrupted,
     // including a long static image, before observing the new one.
     let interrupted = pacing::take_input(env.ext);
@@ -1477,24 +1489,24 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
     if repeat && !verify {
         // A Present with no backbuffer work can itself be a guest clock.
         let repeat_slot = repeat_slot.filter(|_| {
+            let Some(id) = back else {
+                return false;
+            };
+            let content = key::content(env, id, None, 0);
             let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, *owner) else {
                 return false;
             };
-            d.back_buffer.is_some_and(|id| {
-                d.frame
-                    .core
-                    .contents
-                    .had_base(&key::content(env, id, None, 0))
-            })
+            d.frame.core.contents.had_base(&content)
         });
         let provider = env.ext.get::<State>().provider;
         // COPY presents the preserved destination, even on an elided frame.
-        let front = frame(env, *owner).submitted.unwrap();
+        let front = submitted.unwrap();
         let serial = (provider.repeat)(env.ext, front)?;
         env.ext.get_mut::<State>().frames.eliminated_frames += 1;
         finish(
             env,
             *owner,
+            *target,
             *token,
             presentation,
             copy_baseline,
@@ -1524,6 +1536,9 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let image = (provider.target)(env.ext, *surface).unwrap().image;
         let slot = hash(image.id());
         let size = (image.width(), image.height());
+        let back = back.map(|id| key::content(env, id, None, 0));
+        let pending =
+            swapchain::chain(env, *owner, *target).and_then(|chain| chain.pending.clone());
         let (f, counters) = frame_and_counters(env, *owner);
         // A DONOTWAIT retry can follow other guest draws. Execute whole commands
         // on the same target so abandoning this plan preserves the completed prefix.
@@ -1531,18 +1546,25 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let plan = f
             .core
             .plan(record::Reason::Present { slot, full }, granularity);
-        f.rotate = !flip && !f.nonblocking && f.core.rotatable(slot);
+        f.rotate = !matches!(target, swapchain::SwapTarget::Additional(_))
+            && !flip
+            && !f.nonblocking
+            && f.core.rotatable(slot);
         if verify && copy.is_none() {
             f.verify_image = Some(image);
         }
-        let force = flip || f.core.force_present();
-        let last_copy = f.last_copy;
+        let force = flip || submitted.is_none() || f.core.force_present();
+        // Frames that other chains ended may have drawn this back buffer too.
+        let since = (pending.is_some() || !f.core.tracks(slot))
+            .then(|| f.core.written(slot, back.as_ref(), size, pending))
+            .flatten();
         f.core.present_damage(
             &plan,
             size,
             copy.is_some(),
             |delta, current| {
-                if let Some((_, copy)) = copy {
+                let delta = since.as_ref().or(delta);
+                if let Some(copy) = copy {
                     // The private front survives intervening publications. The
                     // surface provider handles a change of published source.
                     copy.damage(
@@ -1585,36 +1607,73 @@ pub(super) fn present(env: &mut Env<'_>, operation: &Operation) -> Result<Comple
         let Completion::Presented(serial, _) = completion else {
             unreachable!()
         };
-        let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, *owner)
-        else {
-            unreachable!()
-        };
+        let chain = swapchain::chain_mut(env, *owner, *target).expect("retained swap chain");
         let front = if copy.is_some() {
-            d.front.unwrap()
+            chain.front.unwrap()
         } else {
             *surface
         };
-        d.frame.submitted = Some(front);
+        chain.submitted = Some(front);
         let visible = output(env.ext, *hwnd, front).map(|_| serial);
-        d.frame.presented = Some((completion, visible));
+        frame(env, *owner).presented = Some((completion, visible));
     }
     if verify {
-        verify_pixels(env, *owner, *surface, copy.is_some(), repeat)?;
+        verify_pixels(env, *owner, *target, *surface, copy.is_some(), repeat)?;
     }
     let (completion, serial) = frame(env, *owner).presented.take().unwrap();
     frame(env, *owner)
         .cadence
         .publish(serial.is_some() && repeat_slot.is_some());
-    finish(env, *owner, *token, presentation, copy_baseline, serial);
+    carry(env, *owner, *target);
+    finish(
+        env,
+        *owner,
+        *target,
+        *token,
+        presentation,
+        copy_baseline,
+        serial,
+    );
     if flip {
-        frame(env, *owner).baseline = None;
-        presentation::flip(env, *owner, copy.is_some());
+        if matches!(target, swapchain::SwapTarget::Implicit) {
+            frame(env, *owner).baseline = None;
+        }
+        presentation::flip(env, *owner, *target, copy.is_some());
     }
     Ok(completion)
+}
+/// The frame this Present ends may have drawn other chains' back buffers. Keep
+/// what it changed there until those chains present.
+fn carry(env: &mut Env<'_>, owner: Id, presented: swapchain::SwapTarget) {
+    let provider = env.ext.get::<State>().provider;
+    for target in swapchain::others(env, owner, presented) {
+        let Some(chain) = swapchain::chain(env, owner, target) else {
+            continue;
+        };
+        let Some(back) = chain.back_buffer else {
+            continue;
+        };
+        let (surface, pending) = (chain.surface, chain.pending.clone());
+        let Some(image) = (provider.target)(env.ext, surface).map(|target| target.image) else {
+            continue;
+        };
+        let size = (image.width(), image.height());
+        let back = key::content(env, back, None, 0);
+        let core = &frame(env, owner).core;
+        let pending = if core.force_present() {
+            Some(adv_device::surface::Region::whole(size))
+        } else {
+            core.written(hash(image.id()), Some(&back), size, pending)
+        };
+        if let Some(chain) = swapchain::chain_mut(env, owner, target) {
+            chain.pending = pending;
+        }
+    }
 }
 fn finish(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     token: u64,
     presentation: u128,
     copy: Option<(u32, presentation::Copy)>,
@@ -1623,22 +1682,26 @@ fn finish(
     let (f, counters) = frame_and_counters(env, owner);
     f.core.finish_metrics(counters);
     unlock(env, owner, token);
+    if let Some(chain) = swapchain::chain_mut(env, owner, target) {
+        chain.present_count = chain.present_count.wrapping_add(1);
+        chain.last_copy = copy;
+        chain.pending = None;
+    }
     let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) else {
         unreachable!()
     };
-    d.present_count = d.present_count.wrapping_add(1);
     let f = &mut d.frame;
     f.predict_readback();
     f.core.finish(presentation, serial);
     f.rotate = false;
     f.verify_image = None;
-    f.last_copy = copy;
     f.reuse.finish();
     env.ext.get_mut::<State>().indices.finish();
 }
 fn verify_pixels(
     env: &mut Env<'_>,
     owner: Id,
+    target: swapchain::SwapTarget,
     surface: u32,
     copy: bool,
     repeat: bool,
@@ -1652,10 +1715,9 @@ fn verify_pixels(
     let provider = state.provider;
     if frame(env, owner).readback.is_none() {
         let surface = if copy {
-            match com(env).get_identity(&env.sys.objects, owner) {
-                Some(Payload::Device(d)) => d.front.unwrap(),
-                _ => unreachable!(),
-            }
+            swapchain::chain(env, owner, target)
+                .and_then(|chain| chain.front)
+                .unwrap()
         } else {
             surface
         };
@@ -1690,15 +1752,23 @@ fn verify_pixels(
             Err(_) => return Err(Error::Device("frame verification service stopped".into())),
         }
     }
-    let (f, counters) = frame_and_counters(env, owner);
+    let f = frame(env, owner);
     let ticket = f.readback.as_mut().unwrap();
     let Some(pixels) = ticket.poll() else {
         return Err(Error::Busy);
     };
     let pixels = (ticket.width, ticket.height, pixels?);
     f.readback = None;
+    // Each chain shows its own pixels, so each compares with its own last ones.
+    let previous = swapchain::chain_mut(env, owner, target).and_then(|chain| chain.verified.take());
+    let (f, counters) = frame_and_counters(env, owner);
+    f.core.previous = previous;
     if f.core.verify(pixels, repeat, counters) {
         log::warn!("D3D9 frame pixel verification mismatch outside damage");
+    }
+    let verified = f.core.previous.take();
+    if let Some(chain) = swapchain::chain_mut(env, owner, target) {
+        chain.verified = verified;
     }
     Ok(())
 }

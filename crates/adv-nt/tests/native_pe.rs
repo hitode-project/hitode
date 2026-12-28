@@ -35,7 +35,7 @@ impl Rng {
         self.0 as u32
     }
 }
-fn dist() -> Option<PathBuf> {
+fn dist() -> PathBuf {
     wine::dist()
 }
 fn address(pe: &Pe, name: &str) -> u32 {
@@ -251,7 +251,7 @@ fn put(data: &mut [u8], at: u32, width: u32, value: u32) {
 // spec: NAT-BODY-1, NAT-BODY-10
 #[test]
 fn embedded_adler32_matches_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for module in [
         "cabinet.dll",
         "dbghelp.dll",
@@ -319,7 +319,7 @@ fn embedded_adler32_matches_wine() {
 // spec: NAT-BODY-1, NAT-BODY-9
 #[test]
 fn png_row_family_matches_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "windowscodecs.dll", true);
     let (mut reference, _) = machine(&dist, "windowscodecs.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -369,7 +369,7 @@ fn png_row_family_matches_wine() {
 // spec: NAT-BODY-1, NAT-BODY-9
 #[test]
 fn png_do_bgr_matches_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "windowscodecs.dll", true);
     let (mut reference, _) = machine(&dist, "windowscodecs.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -414,7 +414,7 @@ fn png_do_bgr_matches_wine() {
 // spec: NAT-BODY-1, NAT-BODY-11
 #[test]
 fn embedded_zmemcpy_matches_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for module in [
         "cabinet.dll",
         "dbghelp.dll",
@@ -466,7 +466,7 @@ fn embedded_zmemcpy_matches_wine() {
 // spec: NAT-BODY-1, NAT-BODY-8
 #[test]
 fn d3dx_versions_share_integer_pixels() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for version in 24..=43 {
         let module = format!("d3dx9_{version}.dll");
         let (mut native, pe) = machine(&dist, &module, true);
@@ -529,7 +529,7 @@ fn d3dx_versions_share_integer_pixels() {
 // spec: NAT-BODY-1, NAT-BODY-8
 #[test]
 fn d3dx_integer_pixels_match_wine_and_preserve_hooks() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let module = "d3dx9_43.dll";
     let (mut native, pe) = machine(&dist, module, true);
     let (mut reference, _) = machine(&dist, module, false);
@@ -717,9 +717,7 @@ fn d3dx_integer_pixels_match_wine_and_preserve_hooks() {
 // spec: NAT-BODY-1, NAT-BODY-6
 #[test]
 fn crt_exports_match_wine() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut rng = Rng(0xb3f1a021d537dca9);
     for module in [
         "ntdll",
@@ -903,9 +901,7 @@ fn crt_exports_match_wine() {
 // spec: NAT-BODY-1, NAT-BODY-6
 #[test]
 fn crt_faults_raise_at_entry_before_writes() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     for module in ["ntdll.dll", "msvcrt.dll"] {
         for name in [
             "memset", "memmove", "memcpy", "memcmp", "memchr", "strlen", "strnlen", "wcslen",
@@ -1154,9 +1150,7 @@ fn counted_body(m: &mut Machine<Cpu>, name: &str, context: u32, args: &[u32]) {
 // spec: NAT-BODY-6, NAT-BODY-15
 #[test]
 fn pe_bodies_access_memory_by_page() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     for module in ["ntdll.dll", "msvcrt.dll", "ucrtbase.dll"] {
         let (mut m, _) = machine(&dist, module, true);
         let context = m.spawn("counted-body", CODE, &[], 0x10000).unwrap();
@@ -1199,7 +1193,7 @@ fn pe_bodies_access_memory_by_page() {
 #[test]
 #[ignore = "translated-call microbenchmark"]
 fn crt_zlib_translated_call_benchmark() {
-    let dist = dist().unwrap();
+    let dist = dist();
     for (module, name, len, args, dynamic) in [
         (
             "msvcrt.dll",
@@ -1309,7 +1303,7 @@ fn crt_zlib_translated_call_benchmark() {
 // spec: NAT-BODY-1, NAT-BODY-6
 #[test]
 fn crt_windows_results_and_page_ends() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for module in ["ntdll.dll", "msvcrt.dll", "ucrtbase.dll"] {
         let (mut m, pe) = machine(&dist, module, true);
         // Measured on Windows 11 x86: all preserve LastError; only strncmp's
@@ -1427,7 +1421,7 @@ fn crt_windows_results_and_page_ends() {
 // spec: NAT-BODY-8, NAT-BODY-16
 #[test]
 fn d3dx_all_formats_filters_and_overlap() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = machine(&dist, "d3dx9_43.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -1630,7 +1624,7 @@ fn translated_loop(m: &mut Machine<Cpu>, entry: u32, args: &[u32], iterations: u
 #[test]
 #[ignore = "translated pixel micro-benchmark; nextest enforces a timeout"]
 fn translated_pe_pixel_microbenchmark() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for module in ["d3dx9_43.dll", "windowscodecs.dll"] {
         let (mut m, pe) = machine(&dist, module, true);
         let table = m.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -1713,7 +1707,7 @@ fn translated_pe_pixel_microbenchmark() {
 // spec: NAT-BODY-8, NAT-BODY-9, NAT-BODY-16
 #[test]
 fn pixel_bodies_fault_at_entry() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for (module, name, argc) in [
         (
             "windowscodecs.dll",
@@ -1803,7 +1797,7 @@ fn pixel_bodies_fault_at_entry() {
 // spec: NAT-BODY-9, NAT-BODY-16
 #[test]
 fn png_metadata_overlap_keeps_read_order() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "windowscodecs.dll", true);
     let (mut reference, _) = machine(&dist, "windowscodecs.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -1837,7 +1831,7 @@ fn png_metadata_overlap_keeps_read_order() {
 // spec: NAT-BODY-8, NAT-BODY-16
 #[test]
 fn d3dx_float_controls_match_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = machine(&dist, "d3dx9_43.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -1981,7 +1975,7 @@ fn d3dx_float_controls_match_wine() {
 // spec: NAT-BODY-9, NAT-BODY-16
 #[test]
 fn png_short_rows_and_wrapped_average_complete() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for name in [
         "png_read_filter_row_sub",
         "png_read_filter_row_up",
@@ -2024,7 +2018,7 @@ fn png_short_rows_and_wrapped_average_complete() {
 // spec: NAT-BODY-8, NAT-BODY-16
 #[test]
 fn d3dx_block_rounding_wraps_and_zero_divisors_fault() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let (mut native, pe) = machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = machine(&dist, "d3dx9_43.dll", false);
     let table = native.ext.get::<adv_nt::identity::Images>().0[&pe.image_base]
@@ -2107,7 +2101,7 @@ fn nls_layout_matches_dwarf() {
     let Some(debug) = wine::debug_dist() else {
         return;
     };
-    let dist = dist().unwrap();
+    let dist = dist();
     let source = include_str!("../src/native/nls.rs");
     for module in ["kernelbase", "ntdll"] {
         let dll = debug.join(format!("usr/local/lib/wine/i386-windows/{module}.dll"));
@@ -2258,9 +2252,7 @@ fn nls_layout_matches_dwarf() {
 // spec: NAT-BODY-20
 #[test]
 fn nls_name_pool_offsets_identify_wine_search_entries() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let data = std::fs::read(dist.join("share/wine/nls/locale.nls")).unwrap();
     let word = |at: usize| u16::from_le_bytes(data[at..at + 2].try_into().unwrap());
     let dword = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;

@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-SES-4, WINE-SES-5
 #[test]
 fn chosen_windows_reaches_the_game_and_its_children_and_leaves_with_the_session() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-profile-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

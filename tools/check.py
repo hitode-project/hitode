@@ -310,7 +310,7 @@ def affected(target: str, extra: list[str], dry_run: bool) -> bool:
     if wine:
         print("Wine tests require ADV_WINE_DIST or the cached Wine installation")
     if gpu:
-        print("GPU tests require a backend (ADV_GPU_REQUIRE_BACKEND=1)")
+        print("GPU tests require a backend")
     if dry_run:
         for command in commands:
             print(shlex.join(command))
@@ -323,8 +323,6 @@ def affected(target: str, extra: list[str], dry_run: bool) -> bool:
         if not dist.is_dir():
             raise ValueError("Set ADV_WINE_DIST to the pinned Wine installation to run the Wine tests.")
         env["ADV_WINE_DIST"] = str(dist)
-    if gpu:
-        env["ADV_GPU_REQUIRE_BACKEND"] = "1"
     for key, value in (("CARGO_PROFILE_DEV_DEBUG", "0"), ("CARGO_PROFILE_TEST_DEBUG", "0"),
                        ("CARGO_PROFILE_TEST_OPT_LEVEL", "1"), ("CARGO_INCREMENTAL", "0")):
         env.setdefault(key, value)

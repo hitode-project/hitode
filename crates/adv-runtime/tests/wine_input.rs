@@ -80,9 +80,7 @@ fn expect_input(
 }
 
 fn run(probe: &str, gpu: bool) {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-{probe}-{}", std::process::id()));
     let mut fds = [0; 2];
     // SAFETY: fds has room for both ends.
@@ -254,9 +252,7 @@ fn directinput_action_map_filters_by_device() {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root =
         std::env::temp_dir().join(format!("adv-wine-dinput-action-map-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

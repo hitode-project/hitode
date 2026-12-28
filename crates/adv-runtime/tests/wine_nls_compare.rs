@@ -13,8 +13,8 @@ mod wine {
         "/../adv-nt/tests/common/wine.rs"
     ));
 }
-fn probe(reference: bool) -> Option<String> {
-    let wine::Wine { dist, probes } = wine::wine()?;
+fn probe(reference: bool) -> String {
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nls-compare-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -76,21 +76,17 @@ fn probe(reference: bool) -> Option<String> {
     );
     assert!(output.contains("done "), "incomplete probe: {output}");
     std::fs::remove_dir_all(root).unwrap();
-    Some(output)
+    output
 }
 #[test]
 #[ignore = "oracle subprocess of comparisons_match_wine"]
 fn comparison_oracle() {
-    if let Some(output) = probe(true) {
-        print!("{output}");
-    }
+    print!("{}", probe(true));
 }
 // spec: NAT-BODY-20
 #[test]
 fn comparisons_match_wine() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     let reference = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", "comparison_oracle", "--ignored", "--nocapture"])
         .output()
@@ -110,7 +106,7 @@ fn comparisons_match_wine() {
         })
         .collect();
     eprintln!("oracle {}", expected.last().unwrap());
-    let actual = probe(false).unwrap();
+    let actual = probe(false);
     let actual: Vec<_> = actual.lines().collect();
     assert_eq!(actual.len(), expected.len());
     for (case, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {

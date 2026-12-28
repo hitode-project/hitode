@@ -146,9 +146,10 @@ fn follow(env: &Env<'_>, mut out: u32) -> Option<End> {
         if pin.peer == 0 {
             return None;
         }
-        let Some(peer) = state.pins.get(&pin.peer) else {
+        let Some(peer) = super::filter::host_pin(env, pin.peer) else {
             return Some(End::Guest(out));
         };
+        let peer = &state.pins[&peer];
         let filter = state.filters.get(&peer.filter)?;
         match filter.role {
             Role::AudioRenderer => return Some(End::AudioRenderer),
@@ -1711,7 +1712,7 @@ mod tests {
     use adv_machine::Machine;
 
     use super::*;
-    use crate::dshow::tests::{activate, env, machine, method, query};
+    use crate::dshow::tests::{activate, env, exporting, machine, method, query};
 
     const OUTPUT: u32 = 0x500000;
 
@@ -2370,23 +2371,7 @@ mod tests {
     #[test]
     fn pump_host_never_returns_past_deadline_for_guest_session() {
         let (mut m, graph, _, _) = failure_session();
-        m.ext.insert(Host {
-            allocator: crate::interop::GuestAllocator {
-                allocate: |_, _| unreachable!(),
-                free: |_, _| unreachable!(),
-            },
-            open: |_, _, _| unreachable!(),
-            demux: |_, _, _| unreachable!(),
-            read: |_, _, _| unreachable!(),
-            close: |_, _| unreachable!(),
-            thread: |_, _| unreachable!(),
-            event: |_| unreachable!(),
-            signal: |_, _, _| unreachable!(),
-            post: |_, _| unreachable!(),
-            media_types: |_, _| unreachable!(),
-            sample: |_, _, _, _| unreachable!(),
-            export: |_, _, _| None,
-        });
+        m.ext.insert(exporting(|_, _, _| None));
         let now = m.sys.clock.now_us();
         let past = now.saturating_sub(50_000);
 

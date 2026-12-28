@@ -10,13 +10,10 @@ use adv_machine::RunResult;
 // spec: WINE-SYS-6, WINE-UNIX-3
 #[test]
 fn window_procedures_nest_and_return() {
-    let Some((result, output)) =
+    let (result, output) =
         common::run_probe_on("wndproc.exe", false, adv_unix::Platform, |machine| {
             adv_unix::install(machine)
-        })
-    else {
-        return;
-    };
+        });
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}\n{output}"

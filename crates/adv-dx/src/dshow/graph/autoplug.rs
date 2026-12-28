@@ -1044,33 +1044,10 @@ fn next_type(
             return then(env, E_POINTER, found);
         };
         found.push((major, sub));
-        free_media_type(
-            env,
-            mt,
-            Box::new(move |env| next_type(env, types, scratch, found, then)),
-        )
+        task::delete_media_type(env, mt, move |env| {
+            next_type(env, types, scratch, found, then)
+        })
     })
-}
-
-/// DeleteMediaType: the format block, its IUnknown, then the structure.
-fn free_media_type(env: &mut Env<'_>, mt: u32, then: Finish) -> Outcome {
-    let unknown = env.cpu.read_u32(mt + 60).unwrap_or(0);
-    let format = env.cpu.read_u32(mt + 68).unwrap_or(0);
-    let Some(task_free) = export(env, "combase.dll", "CoTaskMemFree") else {
-        return then(env);
-    };
-    let release: Finish = Box::new(move |env| {
-        let finish: Finish =
-            Box::new(move |_| Outcome::call(task_free, vec![mt], move |env, _| then(env)));
-        if unknown == 0 {
-            return finish(env);
-        }
-        guest_call(env, unknown, 2, vec![], move |env, _| finish(env))
-    });
-    if format == 0 {
-        return release(env);
-    }
-    Outcome::call(task_free, vec![format], move |env, _| release(env))
 }
 
 /// Every pin of `filter`, each holding a reference.

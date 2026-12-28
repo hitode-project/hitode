@@ -61,9 +61,7 @@ fn run_script(
 // spec: WINE-SES-11
 #[test]
 fn restores_reg_and_batch_files_into_the_shared_prefix() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let root = std::env::temp_dir().join(format!("adv-wine-registry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     let game = root.join("game");

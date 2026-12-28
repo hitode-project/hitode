@@ -5,9 +5,7 @@ mod common;
 // spec: SRV-SYNC-2, WINE-THR-1, WINE-THR-2
 #[test]
 fn alertable_device_wait_delivers_apc() {
-    let Some((result, output)) = common::run_probe("inproc_alert.exe", false) else {
-        return;
-    };
+    let (result, output) = common::run_probe("inproc_alert.exe", false);
     assert!(
         matches!(result, adv_machine::RunResult::Exited(0)),
         "{result:?}"

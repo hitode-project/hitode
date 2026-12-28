@@ -20,9 +20,7 @@ mod wine {
 // spec: WINE-SES-5, WINE-SES-8, DEV-FONT-1, DEV-FONT-4, WINE-UNIX-6
 #[test]
 fn discovered_fonts_and_aliases_survive_prefix_reuse() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let child = std::env::var_os("ADV_FONT_PROBE_ROOT");
     let root = child.as_ref().map(PathBuf::from).unwrap_or_else(|| {
         std::env::temp_dir().join(format!("adv-wine-fonts-{}", std::process::id()))
@@ -154,9 +152,7 @@ fn discovered_fonts_and_aliases_survive_prefix_reuse() {
 // spec: DEV-FONT-12, DEV-FONT-13, WIN32-GDI-19, WINE-SES-5, WINE-SES-8
 #[test]
 fn installed_shipped_and_imported_fonts_reach_every_process() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     // A process runs one wineserver, so the sessions run in a child.
     let Some(root) = std::env::var_os("ADV_FONT_INSTALL_ROOT").map(PathBuf::from) else {
         let root =
@@ -292,9 +288,7 @@ fn installed_shipped_and_imported_fonts_reach_every_process() {
 // spec: WINE-UNIX-6, WINE-SES-5
 #[test]
 fn dc_font_code_page_and_hooked_glyph_outline_follow_locale_association() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-font-codepage-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -363,8 +357,8 @@ fn dc_font_code_page_and_hooked_glyph_outline_follow_locale_association() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
-fn probe(name: &str, draw: bool) -> Option<(Vec<u8>, String, Duration, String)> {
-    let wine::Wine { dist, probes } = wine::wine()?;
+fn probe(name: &str, draw: bool) -> (Vec<u8>, String, Duration, String) {
+    let wine::Wine { dist, probes } = wine::wine();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/font-probes")
         .join(format!("{}-{name}-{}", std::process::id(), u8::from(draw)));
@@ -386,12 +380,12 @@ fn probe(name: &str, draw: bool) -> Option<(Vec<u8>, String, Duration, String)> 
             .unwrap()
             .parse::<f64>()
             .unwrap();
-        return Some((
+        return (
             std::fs::read(root.join("record")).unwrap(),
             std::fs::read_to_string(root.join("stdout")).unwrap(),
             Duration::from_secs_f64(time),
             std::fs::read_to_string(root.join("stats")).unwrap(),
-        ));
+        );
     }
     let root = PathBuf::from(std::env::var_os("ADV_FONT_PROBE_ROOT").unwrap());
     if root.exists() {
@@ -493,7 +487,7 @@ fn probe(name: &str, draw: bool) -> Option<(Vec<u8>, String, Duration, String)> 
     );
     let record =
         std::fs::read(game.join(format!("{}.bin", name.replace('_', "-")))).unwrap_or_default();
-    Some((record, stdout, elapsed, String::from_utf8(stats).unwrap()))
+    (record, stdout, elapsed, String::from_utf8(stats).unwrap())
 }
 
 #[test]
@@ -503,7 +497,7 @@ fn font_probe_child() {
     };
     let task = std::fs::read_to_string(root.join("task")).unwrap();
     let (name, draw) = task.split_once('\n').unwrap();
-    let (record, _, elapsed, stats) = probe(name, draw == "1").unwrap();
+    let (record, _, elapsed, stats) = probe(name, draw == "1");
     std::fs::write(root.join("record"), record).unwrap();
     std::fs::write(root.join("elapsed"), elapsed.as_secs_f64().to_string()).unwrap();
     std::fs::write(root.join("stats"), stats).unwrap();
@@ -512,9 +506,7 @@ fn font_probe_child() {
 // spec: WINE-UNIX-6, WIN32-GDI-10, WIN32-GDI-12, DEV-FONT-1
 #[test]
 fn font_stack_records_use_native_glyphs_and_composition() {
-    let Some((bytes, _, _, stats)) = probe("font-stack", false) else {
-        return;
-    };
+    let (bytes, _, _, stats) = probe("font-stack", false);
     assert!(bytes.len() > 300_000);
     assert!(stats.contains("gdi32.dll!ExtTextOutW"), "{stats}");
     use adv_device::text::{Character, GlyphFormat, GlyphRequest, TextInput, Transform};
@@ -666,9 +658,7 @@ fn restored_font_probe_records() {
         "drawtext-lines",
         "font-resource-private",
     ] {
-        let Some((bytes, _, _, _)) = probe(name, false) else {
-            return;
-        };
+        let (bytes, _, _, _) = probe(name, false);
         assert!(!bytes.is_empty(), "{name}");
         match name {
             "gdi_text_query" => assert_pixels(&bytes, &query_reference(), "restored queries"),
@@ -686,11 +676,9 @@ fn font_loading_and_drawing_timings() {
     let mut loading = Vec::new();
     let mut drawing = Vec::new();
     for _ in 0..5 {
-        let Some((_, _, time, _)) = probe("font-timing", false) else {
-            return;
-        };
+        let (_, _, time, _) = probe("font-timing", false);
         loading.push(time.as_secs_f64());
-        let (_, stdout, _, _) = probe("font-timing", true).unwrap();
+        let (_, stdout, _, _) = probe("font-timing", true);
         drawing.push(stdout.trim().parse::<f64>().unwrap());
     }
     loading.sort_by(f64::total_cmp);
@@ -704,9 +692,7 @@ fn font_loading_and_drawing_timings() {
 // spec: WINE-UNIX-6, WINE-UNIX-7, WINE-SES-5, DEV-FONT-1
 #[test]
 fn directwrite_uses_the_host_cff_glyphs_without_freetype() {
-    let Some((bytes, _, _, stats)) = probe("font-dwrite", false) else {
-        return;
-    };
+    let (bytes, _, _, stats) = probe("font-dwrite", false);
     assert!(bytes.len() > 28);
     assert!(bytes[28..].iter().any(|&b| b != 0));
     assert!(stats.contains("dwrite.so!get_glyph_outline"), "{stats}");
@@ -716,9 +702,6 @@ fn directwrite_uses_the_host_cff_glyphs_without_freetype() {
 // spec: DEV-FONT-6
 #[test]
 fn wine_fonts_fill_missing_families_but_never_link_symbols() {
-    if wine::dist().is_none() {
-        return;
-    }
     let mut text = direct_text();
     let mut latin = request("ADV Resource Fixture", -19);
     latin.encoding = adv_device::text::Encoding::Latin;
@@ -771,7 +754,7 @@ fn request(face: &str, height: i32) -> adv_device::text::FontRequest {
 fn direct_text() -> adv_device::text::Text {
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../adv-device/tests/fixtures");
     adv_device::text::Text::with_font_directories(std::slice::from_ref(&fixtures))
-        .with_windows_fonts(&wine::dist().unwrap().join("share/wine/fonts"))
+        .with_windows_fonts(&wine::dist().join("share/wine/fonts"))
         .with_installed_fonts(&[
             (fixtures.join("font-resource.ttf"), 1),
             (fixtures.join("font-resource-japanese-cff.otf"), 1),
@@ -1434,9 +1417,7 @@ fn private_resource_reference(bytes: &[u8]) {
 #[test]
 fn restored_native_query_format_cases() {
     use adv_device::text::*;
-    let Some((bytes, _, _, _)) = probe("font-query-formats", false) else {
-        return;
-    };
+    let (bytes, _, _, _) = probe("font-query-formats", false);
     let mut text = direct_text();
     let mut overrides = Overrides::default();
     for (aliases, targets) in text.replacement_fonts().unwrap().families {
