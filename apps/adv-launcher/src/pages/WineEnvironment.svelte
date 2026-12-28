@@ -350,9 +350,10 @@
   }
   .summary strong { font-size: 24px; font-variant-numeric: tabular-nums; }
   .summary .quiet {
-    height: 32px;
-    padding: 0 12px;
-    border-radius: 16px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     display: inline-flex;
     align-items: center;
     white-space: nowrap;
@@ -473,10 +474,5 @@
     width: min(440px, calc(100% - 32px));
   }
   dialog::backdrop { background: rgba(0, 0, 0, 0.42); }
-  :global(:root[data-device="phone"]) .summary .quiet {
-    height: 36px;
-    border-radius: 18px;
-    font-size: 14px;
-  }
   :global(:root[data-device="phone"]) .head { font-size: 15px; }
 </style>

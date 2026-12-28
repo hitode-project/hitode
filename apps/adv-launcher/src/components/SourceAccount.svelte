@@ -97,7 +97,7 @@
   .user, .action { display: inline-flex; align-items: center; gap: var(--nav-inset); }
   .user { color: var(--ok); overflow-wrap: anywhere; }
   .user :global(svg) { flex: none; }
-  .action { border: none; padding: var(--nav-inset) var(--control-padding); min-height: var(--control-height); border-radius: var(--radius-pill); color: var(--accent); background: var(--field); cursor: pointer; }
+  .action { border: none; padding: var(--nav-inset) var(--action-padding); min-height: var(--action-height); font-size: var(--action-size); border-radius: var(--radius-pill); color: var(--accent); background: var(--field); cursor: pointer; }
   .action:hover { background: var(--sel); }
   .action:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .muted { color: var(--fg2); margin-left: auto; }

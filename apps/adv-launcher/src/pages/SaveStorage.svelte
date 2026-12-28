@@ -382,7 +382,7 @@
     flex-direction: column;
   }
   .row {
-    min-height: 58px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;

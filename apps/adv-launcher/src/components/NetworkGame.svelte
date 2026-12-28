@@ -85,8 +85,8 @@
   h3 { margin: 0 0 6px; font-size: 14px; }
   p { margin: 6px 0; }
   .sub { font-size: 12.5px; color: var(--fg3); }
-  .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
-  .row { display: flex; align-items: center; gap: 10px; min-height: 52px; }
+  .acts > .quiet { min-height: var(--action-height); padding: 0 var(--action-padding); box-sizing: border-box; display: inline-flex; align-items: center; }
+  .row { display: flex; align-items: center; gap: 10px; min-height: var(--row-height); }
   .names { flex: 1; min-width: 0; display: grid; gap: 2px; font-size: 14px; }
   .path { overflow-wrap: anywhere; }
   .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }

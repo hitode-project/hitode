@@ -34,7 +34,7 @@
 
 <style>
   .row {
-    min-height: 56px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     gap: 12px;
@@ -42,7 +42,7 @@
   }
   .t {
     flex: 1;
-    font-size: 14px;
+    font-size: var(--row-size);
     color: var(--fg);
   }
   .size {
@@ -54,11 +54,12 @@
   button {
     flex: none;
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 16px;
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     white-space: nowrap;
   }
   button[disabled] {
@@ -70,13 +71,5 @@
     margin: 6px 0 0;
     color: var(--danger);
     font-size: 12px;
-  }
-  :global(:root[data-device="phone"]) .t {
-    font-size: 15px;
-  }
-  :global(:root[data-device="phone"]) button {
-    height: 36px;
-    border-radius: 18px;
-    font-size: 14px;
   }
 </style>

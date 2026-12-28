@@ -91,7 +91,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 52px;
+    min-height: var(--row-height);
     padding: 6px 0;
     border-bottom: 1px solid var(--line);
     box-sizing: border-box;
@@ -105,7 +105,7 @@
     min-width: 0;
     display: grid;
     gap: 2px;
-    font-size: 14px;
+    font-size: var(--row-size);
   }
   .meta { color: var(--fg3); font-size: 12px; }
   .meta:empty { display: none; }
@@ -113,14 +113,14 @@
   a:hover { text-decoration: underline; }
   .act {
     flex: 0 0 auto;
-    min-height: 34px;
-    padding: 0 14px;
+    min-height: var(--action-height);
+    padding: 0 var(--action-padding);
     border: 0;
     border-radius: var(--radius-pill);
     background: var(--control-fill);
     color: var(--accent);
     font: inherit;
-    font-size: 13px;
+    font-size: var(--action-size);
     font-weight: 500;
     cursor: pointer;
   }

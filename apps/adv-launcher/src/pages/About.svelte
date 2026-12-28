@@ -481,7 +481,7 @@
     justify-content: space-between;
     gap: 12px;
     width: 100%;
-    min-height: 44px;
+    min-height: var(--row-height-sm);
     padding: 4px 0;
     border-bottom: 1px solid var(--line);
     font-size: 14px;

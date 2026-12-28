@@ -18,6 +18,7 @@
   import { device } from "./lib/device.svelte";
   import { jit } from "./lib/jit.svelte";
   import { LibraryView, library } from "./lib/library.svelte";
+  import { notice } from "./lib/notice.svelte";
   import { nav } from "./lib/nav.svelte";
   import { setGameActive } from "./lib/overlay";
   import { releaseCoverHueMemory } from "./lib/cover-hue";
@@ -69,8 +70,7 @@
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
 
-  let backupError = $state("");
-  $effect(() => onHostEvent<string>("backup_failed", (error) => backupError = error));
+  $effect(() => onHostEvent<string>("backup_failed", (error) => notice.error = error));
   $effect(() => onHostEvent<string | null>("edge_back", (edge) => {
     nav.requestBack(edge === "left" || edge === "right" ? edge : undefined);
   }));
@@ -172,11 +172,11 @@
 
 {#if jit.active && jit.memoryMissing && !prefs.memoryNoticeSeen}<MemoryNotice />
 {:else if route.name === "library" && !prefs.sourcesAsked && library.games.length}<MetadataGuide />{/if}
-{#if backupError}
-  <div class="backup-error" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
-    <span class="backup-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
-    <span class="backup-msg">{backupError}</span>
-    <button type="button" class="quiet" onclick={() => (backupError = "")}>{t("关闭")}</button>
+{#if notice.error}
+  <div class="error-notice" role="alert" transition:fly={{ y: -12, duration: motionMs("base") }}>
+    <span class="error-icon"><Icon name="warning" size={16} stroke={1.5} /></span>
+    <span class="error-msg">{notice.error}</span>
+    <button type="button" class="quiet" onclick={() => (notice.error = "")}>{t("关闭")}</button>
   </div>
 {/if}
 {#if cloudSync.toast && route.name !== "game"}
@@ -360,7 +360,7 @@
 {/key}
 
 <style>
-  .backup-error {
+  .error-notice {
     position: fixed;
     z-index: 100;
     top: calc(var(--safe-top) + 16px);
@@ -380,20 +380,21 @@
     font-size: 13px;
     line-height: 1.45;
   }
-  .backup-icon {
+  .error-icon {
     flex: 0 0 auto;
     display: grid;
     color: var(--danger);
   }
-  .backup-msg {
+  .error-msg {
     flex: 1;
     min-width: 0;
   }
-  .backup-error .quiet {
+  .error-notice .quiet {
     flex: 0 0 auto;
-    height: 30px;
-    padding: 0 12px;
-    border-radius: 15px;
+    min-height: var(--action-height);
+    box-sizing: border-box;
+    padding: 0 var(--action-padding);
+    border-radius: var(--radius-pill);
     display: inline-flex;
     align-items: center;
   }

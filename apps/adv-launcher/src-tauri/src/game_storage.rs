@@ -953,8 +953,11 @@ fn location(app: &AppHandle, folder: &Path) -> Reply<Location> {
         display_path: folder.to_path_buf(),
         can_reveal: folder.is_dir()
             && (cfg!(desktop)
-                || (cfg!(target_os = "android")
-                    && crate::library::android_external_volume(folder).is_some())),
+                || crate::saves::can_reveal_resolved_path(
+                    folder,
+                    &crate::saves::drive_c_for(app),
+                    &root,
+                )),
         copy: None,
         cache_bytes: 0,
     })
@@ -1007,11 +1010,8 @@ pub(crate) async fn reveal_game_files(
     return tauri_plugin_opener::open_path(folder, None::<&str>).map_err(error);
     #[cfg(target_os = "android")]
     {
-        if let Some(relative) = relative_copy(&root, &folder) {
-            crate::android::reveal_import(&app, &relative).await
-        } else {
-            crate::android::reveal_folder(&app, &folder).await
-        }
+        let drive_c = crate::saves::drive_c_for(&app);
+        crate::saves::reveal_android_path(&app, &folder, &drive_c, &root).await
     }
     #[cfg(target_os = "ios")]
     {

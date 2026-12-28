@@ -1853,7 +1853,26 @@ fn classify_android_reveal(
     None
 }
 
-fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) -> bool {
+/// Opens a folder, or the one that holds a file, wherever the Files app can reach it.
+#[cfg(target_os = "android")]
+pub(crate) async fn reveal_android_path(
+    app: &AppHandle,
+    host: &Path,
+    drive_c: &Path,
+    imports_root: &Path,
+) -> Reply<()> {
+    let folder = reveal_target_dir(host).ok_or("path does not exist")?;
+    match classify_android_reveal(&folder, drive_c, imports_root) {
+        Some(AndroidRevealTarget::DriveC(rel)) => {
+            crate::android::reveal_drive_folder(app, &rel).await
+        }
+        Some(AndroidRevealTarget::Import(rel)) => crate::android::reveal_import(app, &rel).await,
+        Some(AndroidRevealTarget::External(dir)) => crate::android::reveal_folder(app, &dir).await,
+        None => Err("The system file manager cannot open this folder".into()),
+    }
+}
+
+pub(crate) fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root: &Path) -> bool {
     #[cfg(desktop)]
     {
         let _ = (drive_c, imports_root);
@@ -1883,7 +1902,7 @@ pub struct SaveProfileView {
     pub updated_at: u64,
 }
 
-fn drive_c_for(app: &AppHandle) -> PathBuf {
+pub(crate) fn drive_c_for(app: &AppHandle) -> PathBuf {
     #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]
     if let Ok(drive) = crate::drive::drive(app) {
         return drive;
@@ -2282,20 +2301,7 @@ pub async fn reveal_save_location(
     }
     #[cfg(target_os = "android")]
     {
-        let folder = reveal_target_dir(&host).ok_or("path does not exist")?;
-        let imports_root = data_dir.join("imports");
-        match classify_android_reveal(&folder, &drive_c, &imports_root) {
-            Some(AndroidRevealTarget::DriveC(rel)) => {
-                crate::android::reveal_drive_folder(&app, &rel).await
-            }
-            Some(AndroidRevealTarget::Import(rel)) => {
-                crate::android::reveal_import(&app, &rel).await
-            }
-            Some(AndroidRevealTarget::External(dir)) => {
-                crate::android::reveal_folder(&app, &dir).await
-            }
-            None => Err("The system file manager cannot open this folder".into()),
-        }
+        reveal_android_path(&app, &host, &drive_c, &data_dir.join("imports")).await
     }
     #[cfg(not(any(desktop, target_os = "android")))]
     {

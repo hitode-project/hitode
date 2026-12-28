@@ -34,16 +34,15 @@
 <style>
   details { border-bottom: 1px solid var(--line); }
   summary {
-    min-height: 52px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     gap: 8px;
-    font-size: 14px;
+    font-size: var(--row-size);
     text-wrap: balance;
     list-style: none;
     cursor: pointer;
   }
-  :global([data-device="phone"]) summary { font-size: 15px; }
   summary::-webkit-details-marker { display: none; }
   summary:hover { color: var(--accent); }
   summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
