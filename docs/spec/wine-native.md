@@ -152,6 +152,11 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 **Rule**: The `ntdll.dll!find_dll_file` wrapper MUST restrict WINE-SYS-18 to calls from `load_dll` made by `import_dll`. It MUST apply in interpreted and translated execution. Dynamic loads and missing dependencies of a found module MUST retain Wine's behavior.
 **Verification**: Test
 
+### NAT-BODY-23 Video processor blit
+
+**Rule**: `VideoProcessBlt` of `dxva2.dll` MUST fill the target rectangle with the background color, then scale each sample into its clipped destination (GFX-COPY-5). It MUST apply in interpreted and translated execution. A blit with a surface the host's Direct3D 9 does not own MUST run Wine's function.
+**Verification**: Test
+
 ## Static codec kernels
 
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.

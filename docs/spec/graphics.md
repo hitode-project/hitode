@@ -550,6 +550,14 @@ Plain surfaces with native texels stage dirty regions in packed rows. An outstan
 
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
 
+### GFX-COPY-5 Scaling into plain surfaces
+
+**Rule**: StretchRect MUST return `D3DERR_INVALIDCALL` when it would scale into an offscreen plain surface. `IDirectXVideoProcessor::VideoProcessBlt` MUST scale into the surfaces of its video service, whose descriptions report no render-target usage.
+**Verification**: Test
+**Basis**: Observed on Windows 11.
+
+The host draws `VideoProcessBlt` in place of Wine's `dxva2` (NAT-BODY-23).
+
 ### GFX-STATE-1 Neutral fixed state
 
 **Rule**: Defaults, setters, and queries MUST agree for DITHERENABLE, COLORVERTEX, WRAP0–WRAP7, and AMBIENT. Enabling dithering or texture-coordinate wrapping MUST fail explicitly. AMBIENT MUST accept and preserve every DWORD value.

@@ -93,6 +93,8 @@ mod crt;
 mod d3dcompiler;
 mod d3dx_frame;
 mod d3dx_math;
+mod dxva2;
+pub use dxva2::VideoProcessor;
 mod dib;
 mod fonts;
 pub use fonts::FontFrontend;
@@ -471,6 +473,7 @@ static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
     bodies.extend(imm::bodies());
+    bodies.push(dxva2::body());
     bodies.push(imports::body());
     bodies.extend(profile::bodies());
     bodies
@@ -947,6 +950,7 @@ fn bind_one(
     } else if d3dx_frame::is_required_wrap(name)
         || d3dcompiler::is_required_wrap(name)
         || imm::is_required_wrap(name)
+        || name == dxva2::NAME
         || name == imports::NAME
     {
         sys.required_redirects.insert(entry);

@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const STACK: u32 = 0x550000;
+pub(in crate::d3d9) const STACK: u32 = 0x550000;
 #[derive(Default)]
 struct Surfaces {
     next: u32,
@@ -411,7 +411,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
     let readonly = f.m.sys.vm.alloc(&mut f.m.cpu, 4096, Prot::READ).unwrap();
     let plain = f.surface(16, 12, 22, 0);
     for (src, sr, dst, dr, filter, error) in [
-        (source, from, plain, scaled, 1, UNAVAILABLE),
+        (source, from, plain, scaled, 1, INVALID),
         (source, 0, source, 0, 0, UNAVAILABLE),
         (source, invalid, f.back, from, 0, INVALID),
         (source, 0, f.back, from, 3, INVALID),
@@ -462,7 +462,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
             .keys()
             .any(|(_, reason)| {
                 reason.contains("source=2x2 format=21 rect=(0,0,2,2)")
-                    && reason.contains("destination=16x12 format=22 rect=(0,0,3,2); filter=1")
+                    && reason.contains("destination=2x2 format=21 rect=(0,0,2,2); filter=0")
             })
     );
     assert_eq!(release(&mut env(&mut f.m), f.device), 0);
@@ -703,7 +703,7 @@ fn linear_full_source_scaling_matches_native_rgba_and_ignores_guest_draw_state()
     assert_eq!(release(&mut env(&mut f.m), destination), 0);
 }
 
-// spec: GFX-COPY-1
+// spec: GFX-COPY-1, GFX-COPY-5
 #[test]
 fn scaling_handles_single_texel_axes_and_filters_cropped_sources() {
     let mut f = Fixture::new();
@@ -840,19 +840,9 @@ fn scaling_handles_single_texel_axes_and_filters_cropped_sources() {
         "IDirect3DDevice9::StretchRect",
         &[f.device, source, 0, plain, 0, 2],
     );
-    assert_eq!(f.finish(result), UNAVAILABLE);
+    // Windows 11 refuses to scale into a plain surface.
+    assert_eq!(f.finish(result), INVALID);
     assert_eq!(f.submissions(), submitted);
-    assert!(
-        f.m.ext
-            .get::<ApiDiagnostics>()
-            .warnings
-            .keys()
-            .any(|(_, reason)| {
-                reason.contains("render-target destination")
-                    && reason.contains("source=4x4 format=21")
-                    && reason.contains("destination=3x3 format=21 rect=(0,0,3,3); filter=2")
-            })
-    );
     // This guard is specific to scaling: the previously supported plain-to-plain
     // equal-size copy still succeeds, including an explicit partial source.
     let equal = f.packet(RECT {

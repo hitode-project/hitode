@@ -51,11 +51,13 @@ mod targets;
 mod tests;
 mod unchanged;
 mod update_texture;
+mod video;
 use direct::{HotDevice, SharedD3D9};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+pub use video::process as video_process_blt;
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
