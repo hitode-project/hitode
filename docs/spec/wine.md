@@ -621,7 +621,7 @@ The transient boot machine uses Tier-1 translation. Its policy is independent of
 
 ### WINE-SES-4 Fixed identity
 
-**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` MUST fail.
+**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` and `res_query` MUST fail, and the resolver MUST name only the loopback server.
 Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU. A Windows version, date offset or variable the player sets MUST reach every process of the session. It MUST NOT outlast the session.
 **Verification**: Test
 

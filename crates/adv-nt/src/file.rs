@@ -4,6 +4,7 @@
 pub(crate) mod information;
 mod io;
 pub mod network;
+mod nsi;
 mod probes;
 mod recent;
 mod socket;
@@ -372,6 +373,9 @@ impl Open {
             }
             Lookup::Missing(host) => (host, true),
             Lookup::Device => {
+                if attributes.root == 0 {
+                    nsi::attach(env, name)?;
+                }
                 let mut request = OpenFileObjectRequest {
                     access: self.access,
                     attributes: attributes.attributes,
@@ -383,6 +387,7 @@ impl Open {
                 let (reply, _) =
                     server::request(env, &mut request, &[&attributes.name_bytes()], &mut [])?;
                 status::check(reply.header.error)?;
+                nsi::serve(env)?;
                 write_u32(env, self.handle, reply.handle)?;
                 return Ok(FILE_OPENED);
             }

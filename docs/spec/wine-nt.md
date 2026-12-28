@@ -15,6 +15,22 @@ This spec covers the NT services `adv-nt` provides to Wine's Windows DLLs. [wine
 The NT platform serves the Wine AFD send, receive and available-byte queries. The
 server retains ownership of the sockets, readiness queues and completion state.
 
+## Network configuration
+
+### NT-NSI-1 Network configuration device
+
+**Rule**: `\??\Nsi` MUST answer Wine's enumeration and parameter requests for interfaces, addresses, neighbors and routes. Other tables and requests MUST fail with `STATUS_NOT_SUPPORTED`. A change notification MUST stay pending until it is cancelled.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/nsiproxy.sys`.
+
+Wine serves this device from a driver process, and a machine holds one process.
+The platform registers the device with the server on its first open instead.
+
+### NT-NSI-2 Fixed network identity
+
+**Rule**: The device MUST show the loopback interface and one disconnected Ethernet adapter. The adapter's hardware address MUST be locally administered and the same on every host.
+**Verification**: Test
+
 ## NT files
 
 NT services follow Wine 11.0's argument checks, server requests and status codes.

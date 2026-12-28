@@ -451,6 +451,7 @@ pub(super) fn server_ioctl(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 .get_or_default::<AsyncReads>()
                 .0
                 .insert(io, (out, out_size));
+            nsi::serve(env)?;
         }
         write_bytes(env, out, &bytes[..size])?;
         if reply.wait != 0 && reply.header.error != PENDING {
@@ -574,6 +575,9 @@ fn cancel_io(env: &mut Env<'_>, handle: u32, io: u32, output: u32, only_thread: 
     if code == status::INVALID_HANDLE {
         return Outcome::Return(code);
     }
+    if let Err(error) = nsi::serve(env) {
+        return status::finish(Err(error));
+    }
     if code == 0 && reply.cancel_handle != 0 {
         return crate::sync::wait_then_alertable(
             env,
@@ -602,6 +606,7 @@ pub fn cancel_sync(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             ..Default::default()
         };
         let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+        nsi::serve(env)?;
         set_iosb(env, args[2], reply.header.error, 0)?;
         status::check(reply.header.error)
     })();
