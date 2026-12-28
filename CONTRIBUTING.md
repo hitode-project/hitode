@@ -42,7 +42,7 @@ Locally, check what you changed. CI covers downstream crates and the workspace o
 - When a regression slips through, add a scenario that catches it, so the same kind cannot pass again.
 - The full workspace suite (`cargo test-full`) and the full sample matrix are for batched changes and baseline updates.
 - Report compatibility separately for each engine and entry path. A game's compatibility adaptation counts as initially complete if and only if it plays normally through at least one full chapter (or longer), audio and video (if any) play normally, and menus, controls, and save/load interactions work properly.
-- Widen an API's implementation only on evidence of a real call or an observable difference. A static import, a DLL name or an optional probe is not evidence.
+- Implement APIs to behave as Windows does. Establish that behavior from real calls, measurements on Windows or Microsoft's documentation. For Wine changes, follow [WINE-SRC-9](docs/spec/wine.md#wine-src-9-host-code-or-a-wine-patch).
 - Back a speed claim with its mechanism and with counts that do not depend on machine load, such as retired instructions, host calls, work per frame or generated code bytes. Timing two builds against each other is not evidence.
 
 ## Switches
