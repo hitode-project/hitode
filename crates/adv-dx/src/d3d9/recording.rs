@@ -430,7 +430,7 @@ fn restore_operation(env: &Env<'_>, owner: Id) -> Option<Operation> {
     };
     Some(Operation::Copy {
         source: source.clone(),
-        rectangle,
+        mapping: adv_device::gpu::BlitMapping::between(rectangle, rectangle),
         destination,
         region: rectangle,
         filter: adv_device::gpu::Filter::Nearest,
@@ -1325,13 +1325,11 @@ fn text_origin(operation: &Operation) -> crate::text::Origin {
         },
         Operation::Copy {
             source,
-            rectangle,
-            region,
+            mapping,
             filter,
             ..
         } => {
-            let (scale, offset) = adv_device::gpu::BlitMapping::between(*rectangle, *region)
-                .sampling(*filter, [source.width(), source.height()]);
+            let (scale, offset) = mapping.sampling(*filter, [source.width(), source.height()]);
             crate::text::Origin {
                 upload: None,
                 copy: Some(adv_machine::text_records::Map { scale, offset }),

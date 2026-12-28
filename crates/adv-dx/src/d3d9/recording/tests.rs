@@ -113,7 +113,7 @@ fn dead_pass_pixels_match_verification_and_near_misses_keep_observed_outputs() {
                     owner,
                     Operation::Copy {
                         source: image,
-                        rectangle,
+                        mapping: adv_device::gpu::BlitMapping::between(rectangle, rectangle),
                         destination: target,
                         region: rectangle,
                         filter: Filter::Nearest,

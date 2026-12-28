@@ -13,12 +13,28 @@ pub(super) fn register(registry: &mut Registry) {
 }
 
 /// Whose rules a scaled copy into a plain surface follows.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Scaler {
     /// `StretchRect` scales only into render targets.
     Stretch,
-    /// The video processor also scales into its service's plain surfaces.
-    Video,
+    /// The video processor also scales into its service's plain surfaces, and
+    /// draws only inside this part of the target.
+    Video(RECT),
+}
+
+impl Scaler {
+    /// The part drawn of `destination`, which only the video processor clips.
+    fn drawn(self, destination: Option<RECT>) -> Option<RECT> {
+        match (self, destination) {
+            (Scaler::Video(area), Some(whole)) => Some(RECT {
+                left: area.left.max(whole.left),
+                top: area.top.max(whole.top),
+                right: area.right.min(whole.right),
+                bottom: area.bottom.min(whole.bottom),
+            }),
+            _ => destination,
+        }
+    }
 }
 
 fn read_rect(env: &Env<'_>, pointer: GuestPtr<RECT>) -> Result<Option<RECT>, u32> {
@@ -135,10 +151,15 @@ fn copy_body(
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };
-    let to = match bounded(destination_rect, dst.desc.Width, dst.desc.Height) {
+    let drawn = scaler.drawn(destination_rect);
+    let to = match bounded(drawn, dst.desc.Width, dst.desc.Height) {
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };
+    let mut mapping = adv_device::gpu::BlitMapping::between(from, to);
+    if let Some(whole) = destination_rect {
+        mapping.destination = [whole.left, whole.top, whole.right, whole.bottom];
+    }
     let sampling = match filter {
         0 | 1 => adv_device::gpu::Filter::Nearest,
         2 => adv_device::gpu::Filter::Linear,
@@ -188,14 +209,14 @@ fn copy_body(
             "color blits support 21/22 and same-format 23; other format conversions are unavailable",
         );
     }
+    if scaler == Scaler::Stretch && (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {
+        return Outcome::Return(INVALID);
+    }
     if dst.desc.Usage == 0 && src.desc.Usage != 0 {
         return unavailable(
             env,
             "render-target to offscreen-plain blits are unavailable",
         );
-    }
-    if (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 && scaler == Scaler::Stretch {
-        return Outcome::Return(INVALID);
     }
     let source_id = com(env)
         .identity::<Payload>(&env.sys.objects, source.addr())
@@ -236,7 +257,7 @@ fn copy_body(
         owner,
         Operation::Copy {
             source,
-            rectangle: from,
+            mapping,
             destination,
             region: to,
             filter: sampling,

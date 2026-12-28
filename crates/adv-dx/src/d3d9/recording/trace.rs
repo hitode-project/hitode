@@ -112,9 +112,9 @@ pub(super) fn command(index: usize, p: &key::Prepared, reused: bool, contents: &
             d.state.alpha_test,
         ),
         Operation::Copy {
-            rectangle, region, ..
+            mapping, region, ..
         } => {
-            format!("copy {} -> {}", rect(*rectangle), rect(*region))
+            format!("copy {} -> {}", rect(mapping.source_rect()), rect(*region))
         }
         Operation::Upload { rectangle, .. } => format!("upload {}", rect(*rectangle)),
         _ => "other".into(),

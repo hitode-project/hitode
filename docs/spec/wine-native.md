@@ -154,7 +154,7 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 
 ### NAT-BODY-23 Video processor blit
 
-**Rule**: `VideoProcessBlt` of `dxva2.dll` MUST fill the target rectangle with the background color, then scale each sample into its clipped destination (GFX-COPY-5). It MUST apply in interpreted and translated execution. A blit with a surface the host's Direct3D 9 does not own MUST run Wine's function.
+**Rule**: `VideoProcessBlt` of `dxva2.dll` MUST fill the target rectangle with the background color, then scale each sample into its destination and clip the result (GFX-COPY-5). It MUST apply in interpreted and translated execution. A blit with a surface the host's Direct3D 9 does not own MUST run Wine's function.
 **Verification**: Test
 
 ## Static codec kernels

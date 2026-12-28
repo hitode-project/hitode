@@ -422,7 +422,7 @@ fn prepare_checked(
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             filter,
@@ -438,7 +438,7 @@ fn prepare_checked(
             (
                 2u8,
                 image(source),
-                rect(*rectangle),
+                mapping,
                 target_key(destination),
                 rect(*region),
                 filter,
@@ -696,11 +696,11 @@ fn validate(operation: &Operation) -> Result<(), u32> {
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             ..
-        } => bounds(source, *rectangle) && bounds(&destination.image, *region),
+        } => bounds(source, mapping.source_rect()) && bounds(&destination.image, *region),
         Operation::Draw(d) => {
             let s = &d.state;
             let v = s.viewport;

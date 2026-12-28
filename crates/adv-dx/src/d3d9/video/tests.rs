@@ -102,6 +102,41 @@ fn video_blits_fill_the_background_and_scale_clipped_samples_into_plain_surfaces
 
 // spec: NAT-BODY-23
 #[test]
+fn clipping_a_sample_keeps_its_scale() {
+    let mut f = Fixture::new();
+    let source = f.surface(2, 1, 22, 0);
+    let target = f.surface(4, 1, 22, 0);
+    let device = f.device;
+    let halves = [(0, 0xffff0000), (1, 0xff0000ff)];
+    for (left, color) in halves {
+        let half = f.packet([left, 0, left + 1, 1]);
+        f.okay(
+            "IDirect3DDevice9::ColorFill",
+            &[device, source, half, color],
+        );
+    }
+    // Eight pixels wide, of which the target shows the middle four.
+    let samples = [sample(source, [0, 0, 2, 1], [-2, 0, 6, 1])];
+    assert_eq!(
+        blit(&mut f, target, params([0, 0, 4, 1], BLACK), &samples),
+        Some(0)
+    );
+    let image = f.image(target);
+    let pixels = f.pixels(&image);
+    let (red, blue) = ([0, 0, 255, 255], [255, 0, 0, 255]);
+    assert_eq!(pixels, [red, red, blue, blue].concat());
+
+    let samples = [sample(source, [0, 0, 2, 1], [0, 0, 8, 1])];
+    assert_eq!(
+        blit(&mut f, target, params([0, 0, 4, 1], BLACK), &samples),
+        Some(0)
+    );
+    let pixels = f.pixels(&image);
+    assert_eq!(pixels, [red; 4].concat());
+}
+
+// spec: NAT-BODY-23
+#[test]
 fn a_failed_sample_keeps_the_rest_of_the_blit() {
     let mut f = Fixture::new();
     let source = f.surface(2, 2, 22, 0);

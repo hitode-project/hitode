@@ -412,6 +412,7 @@ fn plain_surface_identity_reset_and_rejected_blits_do_not_submit_or_leak() {
     let plain = f.surface(16, 12, 22, 0);
     for (src, sr, dst, dr, filter, error) in [
         (source, from, plain, scaled, 1, INVALID),
+        (f.back, from, plain, scaled, 1, INVALID),
         (source, 0, source, 0, 0, UNAVAILABLE),
         (source, invalid, f.back, from, 0, INVALID),
         (source, 0, f.back, from, 3, INVALID),

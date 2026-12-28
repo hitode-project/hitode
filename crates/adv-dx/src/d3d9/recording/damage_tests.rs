@@ -2135,21 +2135,12 @@ fn local_damage_crosses_scaled_copy_and_fixed_or_shader_composition_exactly() {
                         [source, middle]
                             .map(|s| com(&e).identity::<Payload>(&e.sys.objects, s).unwrap())
                     };
+                    let whole = |w, h| Rect { x: 0, y: 0, w, h };
                     let operation = Operation::Copy {
                         source: f.image(source),
-                        rectangle: Rect {
-                            x: 0,
-                            y: 0,
-                            w: 16,
-                            h: 12,
-                        },
+                        mapping: BlitMapping::between(whole(16, 12), whole(32, 24)),
                         destination: f.target(middle),
-                        region: Rect {
-                            x: 0,
-                            y: 0,
-                            w: 32,
-                            h: 24,
-                        },
+                        region: whole(32, 24),
                         filter: Filter::Linear,
                         resources,
                         levels: [0; 2],
@@ -2772,7 +2763,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             };
             let copy_snap = Operation::Copy {
                 source: f.image(rt),
-                rectangle: full_rt,
+                mapping: BlitMapping::between(full_rt, full_rt),
                 destination: f.target(snapshot),
                 region: full_rt,
                 filter: Filter::Nearest,
@@ -2841,7 +2832,7 @@ fn partial_clear_on_padded_target_elides_static_draws_and_snapshot_copies() {
             };
             let copy_back = Operation::Copy {
                 source: f.image(rt),
-                rectangle: view,
+                mapping: BlitMapping::between(view, view),
                 destination: f.target(f.back),
                 region: view,
                 filter: Filter::Nearest,

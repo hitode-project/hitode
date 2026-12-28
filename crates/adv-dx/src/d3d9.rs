@@ -368,8 +368,9 @@ enum Operation {
     },
     Copy {
         source: adv_device::gpu::Image,
-        rectangle: adv_device::surface::Rect,
+        mapping: adv_device::gpu::BlitMapping,
         destination: Target,
+        /// The part of the mapped destination that is written.
         region: adv_device::surface::Rect,
         filter: adv_device::gpu::Filter,
         resources: [Id; 2],
@@ -1846,14 +1847,23 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             filter,
             ..
-        } => gpu
-            .blit(source, *rectangle, &destination.image, *region, *filter)
-            .map(|()| Completion::Command),
+        } => if mapping.fills(*region) {
+            gpu.blit(
+                source,
+                mapping.source_rect(),
+                &destination.image,
+                *region,
+                *filter,
+            )
+        } else {
+            gpu.blit_mapped(source, *mapping, &destination.image, *region, *filter)
+        }
+        .map(|()| Completion::Command),
         Operation::Flush { .. } => unreachable!("flush is executed by the recording owner"),
     };
     env.ext.get_mut::<State>().gpu = Some(gpu);
