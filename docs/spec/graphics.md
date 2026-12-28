@@ -140,7 +140,7 @@ For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on p
 
 ### GFX-CAP-3 Excluded resources
 
-**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, additional swap chains, slots beyond the second render target, or software-VP large constants.
+**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, slots beyond the second render target, or software-VP large constants.
 **Verification**: Test
 
 ### GFX-CAP-4 Direct3D 11 capability derivation

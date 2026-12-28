@@ -15,6 +15,7 @@ fn fixture(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         r.desc.Format = 21;
         r.desc.Width = 8;
         r.desc.Height = 6;
+        r.back_buffer = Some(resources::BackBuffer::Implicit);
     }
     (device, owner, pointer, id)
 }

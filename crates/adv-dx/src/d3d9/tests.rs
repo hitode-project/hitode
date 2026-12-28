@@ -222,6 +222,7 @@ pub(super) fn setup(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
             surface: None,
             storage: 0,
             owns_surface: false,
+            back_buffer: None,
             lockable: false,
             lock: None,
             offscreen_shadow: None,

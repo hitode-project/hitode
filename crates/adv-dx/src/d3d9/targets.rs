@@ -198,6 +198,7 @@ pub(super) fn create(
             surface: Some(surface),
             storage: 0,
             owns_surface: true,
+            back_buffer: None,
             lockable: lockable != 0,
             lock: None,
             offscreen_shadow: None,
