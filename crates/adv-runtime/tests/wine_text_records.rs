@@ -33,9 +33,7 @@ fn text(line: &DrawnLine) -> String {
 /// Run the test `child` alone in a new test process, as Wine keeps one
 /// server per process.
 fn in_child(child: &str) {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     let status = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--ignored", "--exact", child, "--nocapture"])
         .status()
@@ -52,9 +50,7 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/text-records")
         .join(std::process::id().to_string());
@@ -290,7 +286,7 @@ fn drawn_text_is_recorded_where_it_is_drawn_and_wherever_it_is_copied_child() {
 /// on, with a GPU when `gpu`, and return the records it left.
 fn recorded(exe: &str, gpu: bool) -> TextBatch {
     use adv_runtime::wine::session::Session;
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/text-records-session")
         .join(std::process::id().to_string());
@@ -584,9 +580,7 @@ fn probes_named_by_image_record_each_commit_with_the_text_records() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn probes_named_by_image_record_each_commit_with_the_text_records_child() {
     use adv_machine::probes::{Address, End, Length, Reg, Span, Timing, Unbound};
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/text-probes")
         .join(std::process::id().to_string());

@@ -3,7 +3,7 @@
 //! it must finish with no failures.
 //!
 //! It needs `ADV_WINE_DIST` and `ADV_WINETEST_DIR`, the directory that holds
-//! `<module>_<test>.exe`; without them it is skipped. The server runs once
+//! `<module>_<test>.exe`; without the latter it is skipped. The server runs once
 //! per process, so each case runs in a child process of this test binary.
 #![cfg(any(target_vendor = "apple", target_os = "android"))]
 
@@ -72,8 +72,8 @@ fn wine_conformance_cases_pass() {
     if std::env::var_os(CASE).is_some() {
         return;
     }
-    if wine::dist().is_none() || std::env::var_os("ADV_WINETEST_DIR").is_none() {
-        eprintln!("skipped: ADV_WINE_DIST or ADV_WINETEST_DIR is not set");
+    if std::env::var_os("ADV_WINETEST_DIR").is_none() {
+        eprintln!("skipped: ADV_WINETEST_DIR is not set");
         return;
     }
     let exe = std::env::current_exe().unwrap();
@@ -114,7 +114,7 @@ fn run_case() {
         return;
     };
     let case = case.into_string().unwrap();
-    let dist = wine::dist().unwrap();
+    let dist = wine::dist();
     let tests = PathBuf::from(std::env::var_os("ADV_WINETEST_DIR").unwrap());
     let root = std::env::temp_dir().join(format!("adv-winetest-{case}-{}", std::process::id()));
     let game = root.join("game");

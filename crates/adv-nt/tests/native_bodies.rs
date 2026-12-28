@@ -4,7 +4,7 @@
 //! reference then drops its redirects, so it runs Wine's code. The same
 //! random calls must leave the same memory, return registers and stack in
 //! both, and a call that faults must fault on the same byte.
-//! `ADV_WINE_DIST` names the distribution; without it the test is skipped.
+//! `ADV_WINE_DIST` names the distribution; without it the test fails.
 
 #[cfg(any(target_vendor = "apple", target_os = "android"))]
 use adv_wineserver as _;
@@ -125,9 +125,7 @@ fn call(machine: &mut Machine<Cpu>, data: &[u8], args: [u32; 3]) -> Result<Vec<u
 // spec: NAT-BODY-1
 #[test]
 fn report_non_distribution_image_does_not_bind_distribution_bodies() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let dll = dist.join("lib/wine/i386-windows/ntdll.dll");
     let image = std::fs::read(&dll).unwrap();
     let native = machine(&dll, &image, "memcpy");
@@ -146,9 +144,7 @@ fn report_non_distribution_image_does_not_bind_distribution_bodies() {
 // spec: NAT-BODY-1, A64-CALL-4, A64-CALL-5
 #[test]
 fn ntdll_memcpy_matches_wine() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let dll = dist.join("lib/wine/i386-windows/ntdll.dll");
     let image = std::fs::read(&dll).unwrap();
     let mut native = machine(&dll, &image, "memcpy");

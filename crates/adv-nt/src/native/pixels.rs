@@ -486,7 +486,7 @@ mod tests {
         use adv_cpu::Cpu;
         use adv_machine::{Clock, Machine, layout::PARK_ADDR};
 
-        let Some(dist) = wine::dist() else { return };
+        let dist = wine::dist();
         let root = dist.join("lib/wine/i386-windows");
         let mut machine = Machine::new(
             Cpu::new(PARK_ADDR, true).unwrap(),

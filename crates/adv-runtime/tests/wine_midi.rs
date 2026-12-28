@@ -22,9 +22,7 @@ mod wine {
 // spec: WINE-AUD-5, WINE-AUD-6, WINE-AUD-12
 #[test]
 fn midi_messages_streams_and_mci_produce_pcm() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-midi-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

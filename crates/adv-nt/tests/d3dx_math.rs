@@ -288,9 +288,7 @@ fn assert_f32s_within_ulp(label: &str, actual: &[f32], expected: &[f32], max_ulp
 // spec: A64F-FP-10, NAT-BODY-1, NAT-BODY-16, NAT-BODY-17, NAT-BODY-18
 #[test]
 fn d3dx9_math_bodies_bind_and_match_wine_within_ulp_bounds() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let (mut native, d3dx) = build_machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = build_machine(&dist, "d3dx9_43.dll", false);
     reference.sys.redirects.clear();
@@ -902,9 +900,7 @@ fn d3dx9_math_bodies_bind_and_match_wine_within_ulp_bounds() {
 // spec: A64F-FP-5, A64F-FP-10
 #[test]
 fn d3dx9_math_bodies_honor_mxcsr_rounding_sticky_flags_daz_ftz_and_unmasked_xm() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let (mut native, d3dx) = build_machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = build_machine(&dist, "d3dx9_43.dll", false);
     reference.sys.redirects.clear();
@@ -1109,9 +1105,7 @@ fn d3dx9_math_bodies_honor_mxcsr_rounding_sticky_flags_daz_ftz_and_unmasked_xm()
 // spec: A64F-FP-10, NAT-BODY-18
 #[test]
 fn d3dx9_array_transforms_match_wine_when_output_overlaps_matrix() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let (mut native, d3dx) = build_machine(&dist, "d3dx9_43.dll", true);
     let (mut reference, _) = build_machine(&dist, "d3dx9_43.dll", false);
     reference.sys.redirects.clear();

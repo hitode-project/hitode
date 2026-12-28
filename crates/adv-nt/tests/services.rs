@@ -74,7 +74,7 @@ impl adv_machine::Resolver for Platform {
 }
 
 fn worker(trace: bool) {
-    let Some((result, output)) = common::run_probe_engine(
+    let (result, output) = common::run_probe_engine(
         "services.exe",
         true,
         "null",
@@ -90,9 +90,7 @@ fn worker(trace: bool) {
             assert_eq!(machine.ext.get::<TimeAudits>().done, 63);
         },
         true,
-    ) else {
-        return;
-    };
+    );
     println!("{output}");
     assert!(
         matches!(result, adv_machine::RunResult::Exited(0)),
@@ -114,9 +112,7 @@ fn service_reference() {
 // spec: NAT-BODY-2, NAT-BODY-18, EXEC-CALL-3
 #[test]
 fn service_bodies_match_guest_results_and_slow_cases() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     let run = |name| {
         let output = std::process::Command::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test-timeout.sh"),

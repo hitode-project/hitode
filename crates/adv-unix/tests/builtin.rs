@@ -49,7 +49,7 @@ fn wine_loads_host_exports_and_calls_hookable_imports() {
         Conv::Stdcall { argc: 1 },
         imported,
     );
-    let Some((result, output)) = common::run_probe_with_prefix(
+    let (result, output) = common::run_probe_with_prefix(
         "builtin.exe",
         false,
         Platform(registry),
@@ -93,9 +93,7 @@ fn wine_loads_host_exports_and_calls_hookable_imports() {
             adv_unix::builtin::install(&prefix.join("drive_c"), &image).unwrap();
             assert_eq!(std::fs::metadata(&original).unwrap().ino(), inode);
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

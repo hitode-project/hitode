@@ -2510,9 +2510,7 @@ mod tests {
     #[test]
     fn report_wine_stubs_locate_the_failure() {
         let _guard = crate::panic_report::test_guard();
-        let Some(wine::Wine { dist, probes }) = wine::wine() else {
-            return;
-        };
+        let wine::Wine { dist, probes } = wine::wine();
         let root = std::env::temp_dir().join(format!("adv-report-stub-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let mut environment = WineHost::default();
@@ -2629,7 +2627,7 @@ mod tests {
     #[ignore = "subprocess entry for execution limit reports"]
     fn limits_child() {
         let root = std::env::current_dir().unwrap();
-        let dist = wine::dist().unwrap();
+        let dist = wine::dist();
         let frames = root.join("frames").exists();
         let mut options = Options::new(
             root.join(if frames { "d3d9.exe" } else { "popup_menu.exe" }),
@@ -2682,9 +2680,7 @@ mod tests {
     // spec: WINE-UI-5, WINE-SES-7
     #[test]
     fn final_reports_cover_limits_and_failure() {
-        let Some(wine::Wine { dist: _, probes }) = wine::wine() else {
-            return;
-        };
+        let wine::Wine { dist: _, probes } = wine::wine();
         let root = std::env::temp_dir().join(format!("adv-wine-limits-{}", std::process::id()));
         for mode in ["time", "frames", "failure"] {
             let frames = mode == "frames";
@@ -2749,7 +2745,7 @@ mod tests {
     #[ignore = "subprocess entry for the headless control test"]
     fn headless_control_child() {
         let root = std::env::current_dir().unwrap();
-        let dist = wine::dist().unwrap();
+        let dist = wine::dist();
         let mut options = Options::new(root.join("popup_menu.exe"), root.join("data"));
         options.wine = Some(dist.clone());
         options.wine_prefix = Some(root.join("prefix"));
@@ -2768,13 +2764,10 @@ mod tests {
     // spec: WINE-UI-1, WINE-UI-2, WINE-UI-3, WINE-UI-4, WINE-UI-5, WINE-UI-6, WINE-SES-7
     #[test]
     fn headless_wine_control() {
-        let Some(wine::Wine {
+        let wine::Wine {
             dist: _dist,
             probes,
-        }) = wine::wine()
-        else {
-            return;
-        };
+        } = wine::wine();
         let root = std::env::temp_dir().join(format!("adv-wine-control-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         std::fs::copy(

@@ -5,18 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
-/// The stripped installation `ADV_WINE_DIST` names, or `None` when it is
-/// unset: a developer machine without Wine skips these tests, CI fails them.
-/// One that is set must be complete, or the test fails rather than skipping.
-pub fn dist() -> Option<PathBuf> {
-    let Some(dist) = std::env::var_os("ADV_WINE_DIST").map(PathBuf::from) else {
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "ADV_WINE_DIST is not set: CI runs every Wine test"
-        );
-        eprintln!("skipped: ADV_WINE_DIST is not set");
-        return None;
-    };
+/// The stripped installation `ADV_WINE_DIST` names. The test fails when it is
+/// unset or incomplete: a skipped test would pass without checking anything.
+pub fn dist() -> PathBuf {
+    let dist = std::env::var_os("ADV_WINE_DIST")
+        .map(PathBuf::from)
+        .expect("ADV_WINE_DIST is not set: Wine tests need an installation (docs/building.md)");
     for required in [
         "lib/wine/i386-windows/ntdll.dll",
         "lib/wine/i386-windows/LunaHook32.dll",
@@ -31,14 +25,14 @@ pub fn dist() -> Option<PathBuf> {
             dist.display()
         );
     }
-    Some(dist)
+    dist
 }
 
 /// The unstripped build beside `ADV_WINE_DIST`, whose DWARF the layout
 /// tests compare against, or `None` where only the stripped release
 /// userland exists, as in CI.
 pub fn debug_dist() -> Option<PathBuf> {
-    let debug = dist()?.with_file_name("wine11-sse-dist");
+    let debug = dist().with_file_name("wine11-sse-dist");
     if !debug.is_dir() {
         eprintln!("skipped: no unstripped Wine build at {}", debug.display());
         return None;
@@ -65,13 +59,13 @@ pub struct Wine {
 }
 
 /// As [`dist`], with the probes `tools/wine/probes.py` builds from
-/// `crates/*/tests/probe`, so none is missing or older than its source.
-pub fn wine() -> Option<Wine> {
-    let dist = dist()?;
-    Some(Wine {
-        dist,
+/// `crates/*/tests/probe`, so none is missing or older than its source. A test
+/// that runs in child processes calls it first, so that they find them built.
+pub fn wine() -> Wine {
+    Wine {
+        dist: dist(),
         probes: probes().to_owned(),
-    })
+    }
 }
 
 fn probes() -> &'static Path {

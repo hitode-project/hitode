@@ -95,9 +95,7 @@ fn a_child_inherits_the_ui_mailbox_when_its_launcher_exits() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn display_child_session() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-display-child-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let config = Config {
@@ -149,9 +147,7 @@ fn display_child_session() {
 // spec: WINE-GFX-7
 #[test]
 fn a_waiting_program_publishes_its_frame_to_the_ui() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-display-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -213,9 +209,7 @@ fn worker_thread_gdi_blits_publish_on_wait_without_message_pump() {
 #[test]
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn gdi_worker_flush_session() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root =
         std::env::temp_dir().join(format!("adv-wine-gdi-worker-flush-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

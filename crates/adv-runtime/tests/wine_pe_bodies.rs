@@ -15,8 +15,8 @@ mod wine {
     ));
 }
 
-fn probe(jit: bool) -> Option<String> {
-    let wine::Wine { dist, probes } = wine::wine()?;
+fn probe(jit: bool) -> String {
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-pe-bodies-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -47,22 +47,18 @@ fn probe(jit: bool) -> Option<String> {
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {output}");
     assert!(output.starts_with("conversion="), "{output}");
     std::fs::remove_dir_all(root).unwrap();
-    Some(output)
+    output
 }
 
 #[test]
 #[ignore = "interpreter subprocess of code_page_results_match_wine"]
 fn code_page_probe_interpreter() {
-    if let Some(output) = probe(false) {
-        println!("probe-output={}", output.trim());
-    }
+    println!("probe-output={}", probe(false).trim());
 }
 
 #[test]
 fn code_page_results_match_wine() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     let reference = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
@@ -83,6 +79,6 @@ fn code_page_results_match_wine() {
         .lines()
         .find_map(|l| l.strip_prefix("probe-output="))
         .unwrap();
-    let actual = probe(true).unwrap();
+    let actual = probe(true);
     assert_eq!(actual.trim(), expected);
 }

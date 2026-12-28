@@ -33,9 +33,7 @@ fn probe(name: &str, expected: &str) {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-media-{}-{name}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let exe = root.join(format!("media_{name}.exe"));

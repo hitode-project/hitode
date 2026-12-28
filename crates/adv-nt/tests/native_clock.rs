@@ -97,9 +97,7 @@ fn call(machine: &mut Machine<Cpu>, counter: u32, frequency: u32) -> [u32; 7] {
 // spec: NAT-BODY-2
 #[test]
 fn performance_counter_matches_wine() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let dll = dist.join("lib/wine/i386-windows/ntdll.dll");
     let image = std::fs::read(&dll).unwrap();
     let mut native = machine(&dll, &image);

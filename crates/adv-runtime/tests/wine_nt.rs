@@ -41,7 +41,7 @@ fn probe_inspect(
         );
         return None;
     }
-    let wine::Wine { dist, probes } = wine::wine()?;
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{test}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -423,9 +423,7 @@ fn crashes_from_refused_slack_rerun_with_nop_slack() {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{TEST}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -829,9 +827,6 @@ fn loader_retries_static_imports_after_a_search_miss() {
         ("later", 22),
     ];
     let Some(index) = std::env::var_os(CASE) else {
-        if wine::dist().is_none() {
-            return;
-        }
         // The in-process Wine server is global. Give each launch its own process.
         for (i, &(cp, name, _)) in names.iter().enumerate() {
             for (j, &(case, _)) in cases.iter().enumerate() {
@@ -856,8 +851,7 @@ fn loader_retries_static_imports_after_a_search_miss() {
     let index: usize = index.to_str().unwrap().parse().unwrap();
     let (cp, name, raw) = names[index / cases.len()];
     let (case, expected) = cases[index % cases.len()];
-    let wine::Wine { dist, probes } =
-        wine::wine().expect("the parent checked the Wine distribution");
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-static-import-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -1009,9 +1003,7 @@ fn probe_reg_create_key(test: &str, jit: bool) {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-nt-{test}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

@@ -45,7 +45,7 @@ fn play(test: &str, probe: &str) -> Option<Played> {
         );
         return None;
     }
-    let wine::Wine { dist, probes } = wine::wine()?;
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-{probe}-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

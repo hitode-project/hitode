@@ -45,9 +45,7 @@ fn counted(env: &mut Env<'_>) -> Outcome {
 // spec: NAT-ID-2, NAT-BODY-4
 #[test]
 fn offscreen_gdi_reaches_dib_bodies() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     // Each run needs its own process because Wine's server holds global state.
     let mut outputs = Vec::new();
     for name in ["dib_native_child", "dib_wine_child"] {
@@ -70,7 +68,7 @@ fn offscreen_gdi_reaches_dib_bodies() {
 }
 fn probe(native: bool) {
     use adv_machine::RunResult;
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "dib_bodies.exe",
         false,
         "null",
@@ -115,9 +113,7 @@ fn probe(native: bool) {
                 }
             }
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

@@ -14,9 +14,7 @@ mod wine {
 // spec: MEDIA-GRAPH-1
 #[test]
 fn empty_graph_preserves_identity_state_enumeration_and_event_contract() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-dshow-empty-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let exe = root.join("dshow_empty_graph.exe");

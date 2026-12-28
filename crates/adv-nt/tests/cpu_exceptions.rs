@@ -34,8 +34,7 @@ fn engine(native: bool) {
         |_, _| {},
         |_| {},
         native,
-    )
-    .expect("the parent checked the installation");
+    );
     assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
     assert_eq!(output.replace("\r\n", "\n"), WINDOWS);
 }
@@ -54,9 +53,7 @@ fn native() {
 // spec: NT-SYS-7
 #[test]
 fn bound_and_interrupt_gates_raise_what_windows_raises() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     for name in ["interpreted", "native"] {
         let output = std::process::Command::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test-timeout.sh"),

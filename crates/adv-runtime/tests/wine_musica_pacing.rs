@@ -108,9 +108,7 @@ fn frames(
 // spec: PROC-CLOCK-8, NAT-BODY-18
 #[test]
 fn only_musica_frames_wait_for_the_vsync_unless_input_is_held() {
-    let Some(wine) = wine::wine() else {
-        return;
-    };
+    let wine = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-musica-{}", std::process::id()));
     let mut host = Host::default();
     let mut frames = |files: &[&str], held| frames(&mut host, (&wine, &root), files, held);

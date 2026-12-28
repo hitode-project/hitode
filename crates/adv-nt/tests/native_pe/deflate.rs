@@ -214,7 +214,7 @@ fn compare(
 // spec: NAT-BODY-1, NAT-BODY-11
 #[test]
 fn fast_batches_preserve_wine_state() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     for module in [
         "dbghelp.dll",
         "user32.dll",

@@ -22,9 +22,7 @@ mod wine {
 // spec: WINE-SES-10, WINE-SES-8, WINE-SES-3, WINE-SES-1, WINE-DLL-3, WINE-SES-2
 #[test]
 fn sequential_sessions_reclaim_clients_and_keep_the_prefix() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     assert!(
         std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -43,7 +41,7 @@ fn sequential_sessions_reclaim_clients_and_keep_the_prefix() {
 #[ignore = "subprocess entry: Wine owns process-global server state"]
 fn sequential_sessions_child() {
     use adv_runtime::wine::session::{Host, SessionOptions};
-    let wine::Wine { dist, probes } = wine::wine().unwrap();
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-lifecycle-{}", std::process::id()));
     let first = root.join("first");
     let second = root.join("second");
@@ -244,9 +242,7 @@ fn native_child_session() {
 }
 
 fn program_session(child: bool) {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-session-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();
@@ -367,9 +363,7 @@ fn popup_choice_and_cancel_child() {
     use adv_runtime::MenuEvent;
     use std::sync::atomic::Ordering;
 
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-popup-{}", std::process::id()));
     let (mut output, stdout) = std::io::pipe().unwrap();
     let config = Config {
@@ -481,9 +475,7 @@ fn a_message_box_is_projected_natively_from_its_first_frame() {
 fn message_box_child() {
     use adv_runtime::DialogEvent;
 
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-box-{}", std::process::id()));
     let (mut output, stdout) = std::io::pipe().unwrap();
     let config = Config {

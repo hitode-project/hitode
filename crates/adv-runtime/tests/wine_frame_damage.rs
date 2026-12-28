@@ -96,7 +96,7 @@ fn wine_identical_redraws_publish_nothing_and_partial_redraws_keep_damage() {
     // The capture precedes the store's GPU facade on this thread.
     #[cfg(feature = "gpu")]
     let mut capture = Some(adv_device::gpu::test_support::SurfaceCapture::new().unwrap());
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "frame_damage.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -149,9 +149,7 @@ fn wine_identical_redraws_publish_nothing_and_partial_redraws_keep_damage() {
                 }
             }
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

@@ -59,7 +59,7 @@ fn wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter() {
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
     let mut presented = None;
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "d3d9.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -93,9 +93,7 @@ fn wine_gdi_draws_into_d3d9_surfaces_that_reach_the_presenter() {
                 count(&frame.bgra, stride, 64, 32, [0xff, 0, 0]),
             ));
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"
@@ -126,7 +124,7 @@ fn wine_d3d8_copies_draws_and_presents_through_the_d3d9_front() {
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
     let mut presented = None;
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "d3d8.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -153,9 +151,7 @@ fn wine_d3d8_copies_draws_and_presents_through_the_d3d9_front() {
                     .map(|color| count(&frame.bgra, stride, 64, 32, color)),
             ));
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"
@@ -180,7 +176,7 @@ fn d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders() {
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
     let mut presented = None;
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "d3d9_fx20.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -208,9 +204,7 @@ fn d3dx9_fx20_effect_with_sampler_state_and_pass_shaders_renders() {
                 count(&frame.bgra, stride, 64, 64, [0, 0xff, 0]),
             ));
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

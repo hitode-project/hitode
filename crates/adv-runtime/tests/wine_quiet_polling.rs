@@ -32,9 +32,7 @@ fn until(session: &mut Session, output: &mut File, text: &mut String, expected: 
 // spec: DEV-FRAME-8, NAT-BODY-18, PROC-CLOCK-7, PROC-CLOCK-3, PROC-CLOCK-5, PROC-CLOCK-6, WINE-SES-2
 #[test]
 fn wine_peek_and_time_loop_idles_and_notifications_wake_it() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-quiet-poll-{}", std::process::id()));
     let mut fds = [0; 2];
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);

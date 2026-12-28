@@ -36,9 +36,7 @@ fn play(version: u32) {
         );
         return;
     }
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root =
         std::env::temp_dir().join(format!("adv-wine-xaudio-{version}-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

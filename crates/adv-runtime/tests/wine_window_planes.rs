@@ -93,7 +93,7 @@ fn owned_popups_show_over_the_main_frame_without_replacing_it() {
     let mut seen = Vec::new();
     #[cfg(feature = "gpu")]
     let mut capture = Some(adv_device::gpu::test_support::SurfaceCapture::new().unwrap());
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "window_planes.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -130,9 +130,7 @@ fn owned_popups_show_over_the_main_frame_without_replacing_it() {
             });
         },
         |machine| seen.clone_from(&machine.ext.get::<Checkpoints>().seen),
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

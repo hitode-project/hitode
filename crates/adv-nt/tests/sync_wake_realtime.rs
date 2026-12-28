@@ -9,9 +9,7 @@ use adv_machine::RunResult;
 // spec: NT-PROC-2, PROC-MACH-5, WINE-THR-1
 #[test]
 fn bare_alerts_coalesce_when_the_first_alert_arms_preemption() {
-    let Some((result, output)) = common::run_probe("sync-wake.exe", true) else {
-        return;
-    };
+    let (result, output) = common::run_probe("sync-wake.exe", true);
     assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
     assert_eq!(output.trim(), "alerts=1 timer=1 apcs=3");
 }
