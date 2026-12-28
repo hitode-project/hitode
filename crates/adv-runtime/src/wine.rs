@@ -520,7 +520,9 @@ fn d3d9_provider() -> adv_dx::d3d9::SurfaceProvider {
             if windowed_reset.is_none() && window.exclusive().is_some() {
                 return window.exclusive();
             }
-            geometry(ext, objects, hwnd).map(|window| (window.width, window.height))
+            Some(
+                geometry(ext, objects, hwnd).map_or((0, 0), |window| (window.width, window.height)),
+            )
         },
         visible: |ext, _, hwnd, surface| {
             if surface.is_some() && ext.get::<Surfaces<Snapshot>>().base_source() == surface {

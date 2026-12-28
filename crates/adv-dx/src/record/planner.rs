@@ -596,6 +596,35 @@ impl<P> Recording<P> {
         !self.force_present() && !self.partial && self.damage.rotatable(slot)
     }
 
+    /// Whether the analysis knows what this frame changed on `slot`.
+    pub fn tracks(&self, slot: u128) -> bool {
+        self.damage.changed.contains_key(&slot)
+    }
+
+    /// Everything written to `content` on `slot` since its output was last
+    /// published: `pending` from earlier frames and this frame's changes. A
+    /// write whose changes the analysis lost counts as the whole output.
+    pub fn written(
+        &self,
+        slot: u128,
+        content: Option<&ResourceKey>,
+        size: (u32, u32),
+        pending: Option<Region>,
+    ) -> Option<Region> {
+        let changed = match self.damage.changed.get(&slot) {
+            Some(changed) => changed.clone(),
+            None if content.is_some_and(|key| self.contents.had_base(key)) => Region::whole(size),
+            None => return pending,
+        };
+        Some(match pending {
+            Some(mut pending) => {
+                pending.union(&changed);
+                pending
+            }
+            None => changed,
+        })
+    }
+
     pub fn present_damage(
         &mut self,
         plan: &Plan<P>,

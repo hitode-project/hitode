@@ -753,11 +753,12 @@ fn verification_checks_outside_changed_bounds_and_reads_presented_rotation_slot(
         assert_eq!(latest(&mut f), reference(&mut f, colors));
     }
     assert_eq!(f.m.ext.get::<State>().frames.verification_mismatches, 0);
-    let owner = id(&mut f);
     // A pixel outside the changed quad's damage cell.
-    frame(&mut env(&mut f), owner)
-        .core
-        .previous
+    let pointer = f.device;
+    device_mut(&mut env(&mut f), pointer)
+        .unwrap()
+        .chain
+        .verified
         .as_mut()
         .unwrap()
         .2[(11 * 16 + 15) * 4] ^= 1;
@@ -1141,7 +1142,7 @@ fn composite_fixture(verify: bool) -> (Fixture, Composite) {
     f.okay("IDirect3DDevice9::Reset", &[f.device, parameters]);
     let pointer = f.device;
     let e = env(&mut f);
-    let back = device(&e, pointer).unwrap().back_buffer.unwrap();
+    let back = device(&e, pointer).unwrap().chain.back_buffer.unwrap();
     let Some(Payload::Resource(r)) = com(&e).get_identity(&e.sys.objects, back) else {
         unreachable!()
     };
@@ -1564,7 +1565,7 @@ fn copy_presentation_preserves_local_damage_and_rebases_changed_rectangles() {
         let mut f = fixture();
         f.m.ext.get_mut::<State>().verify_frames = verify;
         let pointer = f.device;
-        let mut parameters = device(&env(&mut f), pointer).unwrap().parameters;
+        let mut parameters = device(&env(&mut f), pointer).unwrap().chain.parameters;
         parameters.SwapEffect = swap_effect;
         let parameters = f.packet(parameters);
         f.okay("IDirect3DDevice9::Reset", &[pointer, parameters]);

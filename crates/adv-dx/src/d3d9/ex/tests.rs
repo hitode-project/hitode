@@ -246,7 +246,7 @@ fn nonblocking_presents_share_the_frame_budget_and_count_only_successes() {
     .unwrap();
     let mut e = env(&mut f.m);
     let (owner, device) = device_with_id(&e, d).unwrap();
-    let surface = device.surface;
+    let surface = device.chain.surface;
     let result = recording::try_present(&mut e, owner, |env| {
         recording::present_operation(
             env,

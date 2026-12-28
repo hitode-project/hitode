@@ -1,6 +1,9 @@
 //! Implicit and additional swap chains over the shared D3D9 device and presenter.
 use super::*;
 use adv_abi::types::{D3DDISPLAYMODE, D3DDISPLAYMODEEX};
+use adv_device::surface::Region;
+
+const E_INVALIDARG: u32 = 0x8007_0057;
 
 pub(super) const IID_SWAP_CHAIN: Iid = [
     0xf2, 0x50, 0x49, 0x79, 0xfc, 0xad, 0x8a, 0x45, 0x90, 0x5e, 0x10, 0xa1, 0x0b, 0x0b, 0x50, 0x3b,
@@ -10,27 +13,58 @@ const IID_SWAP_CHAIN_EX: Iid = [
     0xaf, 0x6c, 0x88, 0x91, 0x3d, 0x1c, 0x2e, 0x4d, 0xa0, 0xab, 0x3e, 0x4c, 0x7d, 0x8d, 0x33, 0x03,
 ];
 
+const LINEAR_CONTENT: u32 = 2;
+const VIDEO_RESTRICT_TO_MONITOR: u32 = 0x10;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwapTarget {
     Implicit,
     Additional(Id),
 }
 
-pub(super) struct AdditionalSwapChain {
-    pub(super) device: Id,
+/// What one swap chain owns. The device holds the implicit chain's state and
+/// every additional chain holds its own.
+pub(super) struct Chain {
     pub(super) parameters: D3DPRESENT_PARAMETERS,
     pub(super) surface: u32,
+    /// Shared surface-store identity, owned exclusively by this chain.
     pub(super) front: Option<u32>,
+    /// The front of the FLIP queue has back-buffer dimensions, even when
+    /// a rectangle Present composes a differently sized window surface.
     pub(super) flip_front: Option<u32>,
     pub(super) back_buffer: Option<Id>,
     pub(super) extra_back_buffers: Vec<Id>,
     pub(super) present_count: u32,
+    /// The last refresh boundary, so vsync-locked boundaries keep their phase.
     pub(super) boundary: Option<u64>,
+    /// Borrowed surface id of the last successful submission, before FLIP rotation.
     pub(super) submitted: Option<u32>,
     pub(super) last_copy: Option<(u32, presentation::Copy)>,
+    /// Back-buffer changes in frames that other chains ended since this
+    /// chain's last Present.
+    pub(super) pending: Option<Region>,
+    /// The pixels this chain last presented, while frames are verified.
+    pub(super) verified: Option<(u32, u32, Vec<u8>)>,
 }
 
-impl AdditionalSwapChain {
+impl Chain {
+    pub(super) fn new(parameters: D3DPRESENT_PARAMETERS, surface: u32) -> Self {
+        Self {
+            parameters,
+            surface,
+            front: None,
+            flip_front: None,
+            back_buffer: None,
+            extra_back_buffers: Vec::new(),
+            present_count: 0,
+            boundary: None,
+            submitted: None,
+            last_copy: None,
+            pending: None,
+            verified: None,
+        }
+    }
+
     pub(super) fn back_buffer_at(&self, index: u32) -> Option<Id> {
         if index == 0 {
             self.back_buffer
@@ -39,11 +73,69 @@ impl AdditionalSwapChain {
         }
     }
 
+    pub(super) fn is_back_buffer(&self, id: Id) -> bool {
+        self.all_back_buffers().any(|buffer| buffer == id)
+    }
+
     pub(super) fn all_back_buffers(&self) -> impl Iterator<Item = Id> + '_ {
         self.back_buffer
             .into_iter()
             .chain(self.extra_back_buffers.iter().copied())
     }
+}
+
+/// The state of the chain `target` names, unless it is gone.
+pub(super) fn chain<'a>(env: &'a Env<'_>, owner: Id, target: SwapTarget) -> Option<&'a Chain> {
+    match target {
+        SwapTarget::Implicit => match com(env).get_identity(&env.sys.objects, owner)? {
+            Payload::Device(d) => Some(&d.chain),
+            _ => None,
+        },
+        SwapTarget::Additional(id) => match com(env).get_identity(&env.sys.objects, id)? {
+            Payload::SwapChain(SwapChain::Additional(additional)) => Some(&additional.chain),
+            _ => None,
+        },
+    }
+}
+
+pub(super) fn chain_mut<'a>(
+    env: &'a mut Env<'_>,
+    owner: Id,
+    target: SwapTarget,
+) -> Option<&'a mut Chain> {
+    match target {
+        SwapTarget::Implicit => match com(env).get_identity_mut(&mut env.sys.objects, owner)? {
+            Payload::Device(d) => Some(&mut d.chain),
+            _ => None,
+        },
+        SwapTarget::Additional(id) => match com(env).get_identity_mut(&mut env.sys.objects, id)? {
+            Payload::SwapChain(SwapChain::Additional(additional)) => Some(&mut additional.chain),
+            _ => None,
+        },
+    }
+}
+
+/// The device's chains other than `presenting`.
+pub(super) fn others(
+    env: &Env<'_>,
+    owner: Id,
+    presenting: SwapTarget,
+) -> smallvec::SmallVec<[SwapTarget; 2]> {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
+        return Default::default();
+    };
+    if d.additional.is_empty() {
+        return Default::default();
+    }
+    std::iter::once(SwapTarget::Implicit)
+        .chain(d.additional.iter().copied().map(SwapTarget::Additional))
+        .filter(|&target| target != presenting)
+        .collect()
+}
+
+pub(super) struct AdditionalSwapChain {
+    pub(super) device: Id,
+    pub(super) chain: Chain,
 }
 
 pub(super) enum SwapChain {
@@ -60,10 +152,14 @@ impl SwapChain {
     }
 }
 
-pub(super) fn destroy(env: &mut Env<'_>, chain: SwapChain) {
-    let SwapChain::Additional(chain) = chain else {
+pub(super) fn destroy(env: &mut Env<'_>, id: Option<Id>, chain: SwapChain) {
+    let SwapChain::Additional(additional) = chain else {
         return;
     };
+    let AdditionalSwapChain { device, chain } = *additional;
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device) {
+        d.additional.retain(|&live| Some(live) != id);
+    }
     for binding in chain
         .back_buffer
         .into_iter()
@@ -204,7 +300,7 @@ pub(super) fn additional_from(
     let focus = if d.creation.focus() != 0 {
         d.creation.focus()
     } else {
-        d.parameters.hDeviceWindow
+        d.chain.parameters.hDeviceWindow
     };
     let Ok(input) = parameters.read(env.cpu) else {
         return INVALID;
@@ -223,6 +319,19 @@ pub(super) fn additional_from(
                     "IDirect3DDevice9::CreateAdditionalSwapChain",
                     &reason,
                 );
+            }
+            // A window without a client area cannot supply the missing size.
+            let window = match input.hDeviceWindow {
+                0 => focus,
+                window => window,
+            };
+            let provider = env.ext.get::<State>().provider;
+            if e == INVALID
+                && (input.BackBufferWidth == 0 || input.BackBufferHeight == 0)
+                && (provider.window)(env.ext, &env.sys.objects, window, None)
+                    .is_some_and(|(width, height)| width == 0 || height == 0)
+            {
+                return E_INVALIDARG;
             }
             return e;
         }
@@ -264,16 +373,7 @@ pub(super) fn additional_from(
     }
     let chain = AdditionalSwapChain {
         device: device_id,
-        parameters: normalized,
-        surface,
-        front: None,
-        flip_front: None,
-        back_buffer: None,
-        extra_back_buffers: Vec::new(),
-        present_count: 0,
-        boundary: None,
-        submitted: None,
-        last_copy: None,
+        chain: Chain::new(normalized, surface),
     };
     let Some((pointer, chain_id)) = object(
         env,
@@ -323,11 +423,12 @@ pub(super) fn additional_from(
             return error;
         }
     };
-    if let Some(Payload::SwapChain(SwapChain::Additional(chain))) =
-        com(env).get_identity_mut(&mut env.sys.objects, chain_id)
-    {
+    if let Some(chain) = chain_mut(env, device_id, SwapTarget::Additional(chain_id)) {
         chain.back_buffer = Some(back_buffer);
         chain.extra_back_buffers = extra_back_buffers;
+    }
+    if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device_id) {
+        d.additional.push(chain_id);
     }
     if parameters.write(env.cpu, normalized).is_err() || output.write(env.cpu, pointer).is_err() {
         release(env, pointer);
@@ -352,18 +453,15 @@ pub(super) fn chain_present(
         return Outcome::Return(INVALID);
     };
     let extended = d.extended;
-    // LINEAR_CONTENT has no effect without D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION.
-    if extended {
-        if flags & !(ex::DONOTWAIT | 2 | ex::DONOTFLIP) != 0 {
-            return Outcome::Return(INVALID);
-        }
-    } else if flags & !(ex::DONOTWAIT | 2) != 0 {
-        adv_abi::warn_unavailable(
-            env,
-            "IDirect3DSwapChain9::Present",
-            "unsupported presentation flags",
-        );
-        return Outcome::Return(UNAVAILABLE);
+    // LINEAR_CONTENT has no effect without D3DCAPS3_LINEAR_TO_SRGB_PRESENTATION,
+    // and VIDEO_RESTRICT_TO_MONITOR has none with a single monitor.
+    let accepted = if extended {
+        ex::DONOTWAIT | LINEAR_CONTENT | ex::DONOTFLIP
+    } else {
+        ex::DONOTWAIT | LINEAR_CONTENT | VIDEO_RESTRICT_TO_MONITOR
+    };
+    if flags & !accepted != 0 {
+        return Outcome::Return(INVALID);
     }
     present_chain(
         env,
@@ -409,15 +507,8 @@ fn parameters(
     let Some((owner, target)) = resolve(env, this.addr()) else {
         return INVALID;
     };
-    let value = match target {
-        SwapTarget::Implicit => match com(env).get_identity(&env.sys.objects, owner) {
-            Some(Payload::Device(d)) => d.parameters,
-            _ => return INVALID,
-        },
-        SwapTarget::Additional(chain) => match com(env).get_identity(&env.sys.objects, chain) {
-            Some(Payload::SwapChain(SwapChain::Additional(c))) => c.parameters,
-            _ => return INVALID,
-        },
+    let Some(value) = chain(env, owner, target).map(|chain| chain.parameters) else {
+        return INVALID;
     };
     output.write(env.cpu, value).map_or(INVALID, |()| 0)
 }
@@ -466,15 +557,8 @@ fn present_count(env: &mut Env<'_>, this: GuestPtr<()>, output: GuestPtr<u32>) -
     let Some((owner, target)) = resolve(env, this.addr()) else {
         return INVALID;
     };
-    let count = match target {
-        SwapTarget::Implicit => match com(env).get_identity(&env.sys.objects, owner) {
-            Some(Payload::Device(d)) => d.present_count,
-            _ => return INVALID,
-        },
-        SwapTarget::Additional(chain) => match com(env).get_identity(&env.sys.objects, chain) {
-            Some(Payload::SwapChain(SwapChain::Additional(c))) => c.present_count,
-            _ => return INVALID,
-        },
+    let Some(count) = chain(env, owner, target).map(|chain| chain.present_count) else {
+        return INVALID;
     };
     capabilities::put(env, output, count)
 }

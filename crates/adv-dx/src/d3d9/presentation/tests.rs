@@ -716,9 +716,16 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 2);
+    assert_eq!(
+        device(&env, pointer).unwrap().chain.parameters.SwapEffect,
+        2
+    );
     let back = |env: &Env<'_>, index| {
-        let id = device(env, pointer).unwrap().back_buffer_at(index).unwrap();
+        let id = device(env, pointer)
+            .unwrap()
+            .chain
+            .back_buffer_at(index)
+            .unwrap();
         let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
             unreachable!()
         };
@@ -795,7 +802,7 @@ fn flip_rotates_pixels_through_each_back_buffer_and_the_front() {
     }
     let recycled = back(&env, 0).1;
     assert_eq!(pixels(&mut env, &recycled.image), red);
-    let front = device(&env, pointer).unwrap().flip_front.unwrap();
+    let front = device(&env, pointer).unwrap().chain.flip_front.unwrap();
     let image = env.ext.get::<Surfaces>().targets[&front].image.clone();
     assert_eq!(pixels(&mut env, &image), green);
 }
@@ -830,9 +837,12 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     ));
     let pointer = output.read(env.cpu).unwrap();
     assert_ne!(pointer, 0);
-    assert_eq!(device(&env, pointer).unwrap().parameters.SwapEffect, 3);
+    assert_eq!(
+        device(&env, pointer).unwrap().chain.parameters.SwapEffect,
+        3
+    );
     assert_eq!(input.read(env.cpu).unwrap().SwapEffect, 3);
-    let surface = device(&env, pointer).unwrap().surface;
+    let surface = device(&env, pointer).unwrap().chain.surface;
     let target = env.ext.get::<Surfaces>().targets[&surface].clone();
     let expected = (0..16 * 12)
         .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
@@ -869,7 +879,7 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
     assert_eq!(pixels(&mut env, &target.image), expected);
     let snapshot = env.ext.get::<Surfaces>().frames[0].clone();
     assert_eq!(frame_pixels(&mut env, &snapshot), expected);
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = device(&env, pointer).unwrap().chain.front.unwrap();
     assert_ne!(front, surface);
     assert_eq!(env.ext.get::<Surfaces>().targets.len(), 2);
     // Rendering after Present changes the original target but not its frame snapshot.
@@ -950,7 +960,7 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(INVALID)
     ));
-    assert_eq!(device(&env, pointer).unwrap().front, Some(front));
+    assert_eq!(device(&env, pointer).unwrap().chain.front, Some(front));
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     assert_eq!(pixels(&mut env, &front_target.image), green);
     input.write(env.cpu, replacement).unwrap();
@@ -958,8 +968,8 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(0)
     ));
-    assert_eq!(device(&env, pointer).unwrap().parameters, replacement);
-    assert_eq!(device(&env, pointer).unwrap().front, None);
+    assert_eq!(device(&env, pointer).unwrap().chain.parameters, replacement);
+    assert_eq!(device(&env, pointer).unwrap().chain.front, None);
     assert!(!env.ext.get::<Surfaces>().targets.contains_key(&front));
     assert_eq!(input.read(env.cpu).unwrap(), replacement);
     let replacement_target = env.ext.get::<Surfaces>().targets[&surface].clone();
@@ -980,7 +990,7 @@ fn copy_create_present_retains_pixels_and_reset_retains_effect_using_one_gpu() {
         reset(&mut env, GuestPtr::new(pointer), input),
         Outcome::Return(INVALID)
     ));
-    assert_eq!(device(&env, pointer).unwrap().parameters, replacement);
+    assert_eq!(device(&env, pointer).unwrap().chain.parameters, replacement);
     assert_eq!(super::super::release(&mut env, pointer), 0);
     assert_eq!(env.sys.objects.alias_count(com(&env).namespace()), aliases);
     assert!(env.ext.get::<Surfaces>().targets.is_empty());
@@ -1018,7 +1028,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = device(&env, pointer).unwrap().chain.surface;
     let target = env.ext.get::<Surfaces>().targets[&back].clone();
     let original = (0..16 * 12)
         .flat_map(|i| [i as u8, (i * 7) as u8, (i * 13) as u8, 255])
@@ -1051,7 +1061,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = device(&env, pointer).unwrap().chain.front.unwrap();
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     let first_snapshot = env.ext.get::<Surfaces>().frames[0].clone();
 
@@ -1249,12 +1259,12 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(INVALID)
     ));
-    let submitted = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    let submitted = device(&env, pointer).unwrap().chain.submitted.unwrap();
     assert_eq!(
         env.ext.get::<Surfaces>().targets[&submitted].image.id(),
         front_target.image.id()
     );
-    assert_eq!(device(&env, pointer).unwrap().front, Some(front));
+    assert_eq!(device(&env, pointer).unwrap().chain.front, Some(front));
     assert_eq!(env.ext.get::<Surfaces>().targets.len(), 2);
 
     env.ext.get_mut::<State>().provider.present_copy = publish;
@@ -1269,7 +1279,7 @@ fn partial_copy_preserves_front_pixels_back_buffer_and_prior_snapshots() {
         ),
         Outcome::Return(0)
     ));
-    let resized = device(&env, pointer).unwrap().frame.submitted.unwrap();
+    let resized = device(&env, pointer).unwrap().chain.submitted.unwrap();
     let targets = &env.ext.get::<Surfaces>().targets;
     assert_eq!(targets.len(), 2);
     assert_eq!(
@@ -1344,7 +1354,7 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = device(&env, pointer).unwrap().chain.surface;
     // Present 1 creates and publishes the COPY front surface.
     assert!(matches!(
         present(
@@ -1357,7 +1367,7 @@ fn copy_present_uses_published_front_surface_for_visible_pacing() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = device(&env, pointer).unwrap().chain.front.unwrap();
     assert_ne!(front, back);
     assert_eq!(env.ext.get::<BaseSource>().id, Some(front));
     // Presents must check `front` (not `back`), seeing visible=true: the second
@@ -1409,7 +1419,7 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
         Outcome::Return(0)
     ));
     let pointer = output.read(env.cpu).unwrap();
-    let back = device(&env, pointer).unwrap().surface;
+    let back = device(&env, pointer).unwrap().chain.surface;
     let target = env.ext.get::<Surfaces>().targets[&back].clone();
     // Fill back buffer with solid blue (BGRA: 255, 0, 0, 255) and stretch it into the top-left 8x6 quadrant.
     let blue = [255u8, 0, 0, 255];
@@ -1451,7 +1461,7 @@ fn stretched_copy_retains_back_buffer_and_clips_without_rescaling() {
         ),
         Outcome::Return(0)
     ));
-    let front = device(&env, pointer).unwrap().front.unwrap();
+    let front = device(&env, pointer).unwrap().chain.front.unwrap();
     let front_target = env.ext.get::<Surfaces>().targets[&front].clone();
     let front_pixels = pixels(&mut env, &front_target.image);
     for y in 0..12 {

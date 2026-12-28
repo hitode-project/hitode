@@ -674,21 +674,8 @@ pub(super) fn back_buffer_of(
     if output.write(env.cpu, 0).is_err() || kind != 0 {
         return Outcome::Return(INVALID);
     }
-    let buffer_id = match target {
-        swapchain::SwapTarget::Implicit => match com(env).get_identity(&env.sys.objects, device_id)
-        {
-            Some(Payload::Device(d)) => d.back_buffer_at(index),
-            _ => None,
-        },
-        swapchain::SwapTarget::Additional(chain_id) => {
-            match com(env).get_identity(&env.sys.objects, chain_id) {
-                Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) => {
-                    chain.back_buffer_at(index)
-                }
-                _ => None,
-            }
-        }
-    };
+    let buffer_id =
+        swapchain::chain(env, device_id, target).and_then(|chain| chain.back_buffer_at(index));
     let Some(buffer_id) = buffer_id else {
         return Outcome::Return(INVALID);
     };

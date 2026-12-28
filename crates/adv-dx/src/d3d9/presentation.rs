@@ -180,8 +180,9 @@ pub(super) fn validate(
     } else {
         override_window
     };
-    let (width, height) =
-        (provider.window)(env.ext, &env.sys.objects, window, None).ok_or(INVALID)?;
+    let (width, height) = (provider.window)(env.ext, &env.sys.objects, window, None)
+        .filter(|&(width, height)| width != 0 && height != 0)
+        .ok_or(INVALID)?;
     for rectangle in [source, destination].into_iter().flatten() {
         if rectangle.right <= rectangle.left || rectangle.bottom <= rectangle.top {
             return Err(INVALID);
@@ -291,22 +292,10 @@ pub(super) fn prepare_flip(
     owner: Id,
     swap: swapchain::SwapTarget,
 ) -> Result<bool, Error> {
-    let (p, existing) = match swap {
-        swapchain::SwapTarget::Implicit => {
-            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-                unreachable!()
-            };
-            (d.parameters, d.flip_front)
-        }
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity(&env.sys.objects, chain_id)
-            else {
-                return Err(Error::Invalid("swap chain no longer exists".into()));
-            };
-            (chain.parameters, chain.flip_front)
-        }
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return Err(Error::Invalid("swap chain no longer exists".into()));
     };
+    let (p, existing) = (chain.parameters, chain.flip_front);
     if p.SwapEffect != 2 {
         return Ok(false);
     }
@@ -319,50 +308,22 @@ pub(super) fn prepare_flip(
             .with_alpha_mode(format::alpha_mode(p.BackBufferFormat));
         gpu.clear(&target, Some([0.0, 0.0, 0.0, 1.0]), None)?;
         let front = insert(env.ext, target).map_err(Error::Unavailable)?;
-        match swap {
-            swapchain::SwapTarget::Implicit => {
-                let Some(Payload::Device(d)) =
-                    com(env).get_identity_mut(&mut env.sys.objects, owner)
-                else {
-                    unreachable!()
-                };
-                d.flip_front = Some(front);
-            }
-            swapchain::SwapTarget::Additional(chain_id) => {
-                let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                    com(env).get_identity_mut(&mut env.sys.objects, chain_id)
-                else {
-                    release(env, Some(front));
-                    return Err(Error::Invalid("swap chain no longer exists".into()));
-                };
-                chain.flip_front = Some(front);
-            }
-        }
+        let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+            release(env, Some(front));
+            return Err(Error::Invalid("swap chain no longer exists".into()));
+        };
+        chain.flip_front = Some(front);
     }
     Ok(true)
 }
 
 /// Rotate storage through the stable COM surfaces, including the front.
 pub(super) fn flip(env: &mut Env<'_>, owner: Id, swap: swapchain::SwapTarget, composed: bool) {
-    let (buffers, mut next): (smallvec::SmallVec<[_; 3]>, u32) = match swap {
-        swapchain::SwapTarget::Implicit => {
-            let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, owner) else {
-                unreachable!()
-            };
-            (d.all_back_buffers().collect(), d.flip_front.unwrap())
-        }
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity(&env.sys.objects, chain_id)
-            else {
-                return;
-            };
-            (
-                chain.all_back_buffers().collect(),
-                chain.flip_front.unwrap(),
-            )
-        }
+    let Some(chain) = swapchain::chain(env, owner, swap) else {
+        return;
     };
+    let buffers: smallvec::SmallVec<[_; 3]> = chain.all_back_buffers().collect();
+    let mut next = chain.flip_front.unwrap();
     let mut first = next;
     for id in buffers.into_iter().rev() {
         let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) else {
@@ -373,27 +334,12 @@ pub(super) fn flip(env: &mut Env<'_>, owner: Id, swap: swapchain::SwapTarget, co
         let pointer = r.pointer;
         recording::forget(env, owner, Some(id), pointer);
     }
-    let previous = match swap {
-        swapchain::SwapTarget::Implicit => {
-            let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
-            else {
-                unreachable!()
-            };
-            d.surface = first;
-            d.flip_front = Some(next);
-            if !composed { d.front.take() } else { None }
-        }
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity_mut(&mut env.sys.objects, chain_id)
-            else {
-                return;
-            };
-            chain.surface = first;
-            chain.flip_front = Some(next);
-            if !composed { chain.front.take() } else { None }
-        }
+    let Some(chain) = swapchain::chain_mut(env, owner, swap) else {
+        return;
     };
+    chain.surface = first;
+    chain.flip_front = Some(next);
+    let previous = if composed { None } else { chain.front.take() };
     release(env, previous);
 }
 
@@ -434,17 +380,10 @@ pub(super) fn execute(
         return Err(Error::Invalid("COPY device no longer exists".into()));
     };
     let damage = recording::changed(&d.frame);
-    let (old_front, submitted, last_copy) = match swap {
-        swapchain::SwapTarget::Implicit => (d.front, d.frame.submitted, d.frame.last_copy),
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity(&env.sys.objects, chain_id)
-            else {
-                return Err(Error::Invalid("COPY swap chain no longer exists".into()));
-            };
-            (chain.front, chain.submitted, chain.last_copy)
-        }
+    let Some(chain) = swapchain::chain(env, device, swap) else {
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
     };
+    let (old_front, submitted, last_copy) = (chain.front, chain.submitted, chain.last_copy);
     let source = (provider.target)(env.ext, back_buffer)
         .ok_or_else(|| Error::Invalid("COPY back buffer no longer exists".into()))?;
     let (reuse, target) = if let Some(front) = old_front
@@ -523,24 +462,11 @@ pub(super) fn execute(
     let front = (provider.insert)(env.ext, target).map_err(Error::Unavailable)?;
     let serial = (provider.present_copy)(env, hwnd, front, damage, gpu)
         .inspect_err(|_| release(env, Some(front)))?;
-    match swap {
-        swapchain::SwapTarget::Implicit => {
-            let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, device)
-            else {
-                unreachable!()
-            };
-            d.front = Some(front);
-        }
-        swapchain::SwapTarget::Additional(chain_id) => {
-            let Some(Payload::SwapChain(swapchain::SwapChain::Additional(chain))) =
-                com(env).get_identity_mut(&mut env.sys.objects, chain_id)
-            else {
-                release(env, Some(front));
-                return Err(Error::Invalid("COPY swap chain no longer exists".into()));
-            };
-            chain.front = Some(front);
-        }
-    }
+    let Some(chain) = swapchain::chain_mut(env, device, swap) else {
+        release(env, Some(front));
+        return Err(Error::Invalid("COPY swap chain no longer exists".into()));
+    };
+    chain.front = Some(front);
     release(env, old_front);
     Ok(serial)
 }
