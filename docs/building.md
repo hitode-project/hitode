@@ -55,7 +55,8 @@ with `up --runner`, described in
 ## Wine media distribution
 
 Wine 11.0 builds with the patches in `tools/wine/patches`; each one's header
-states the Windows behavior it restores. The Windows media modules run
+states the Windows behavior it restores. [WINE-SRC-9](spec/wine.md#wine-src-9-host-code-or-a-wine-patch)
+says when to patch Wine and when to use host code. The Windows media modules run
 in the guest, including the patched `msadp32.acm` driver and Wine Media reader
 stream-name queries. The XAudio2 modules link FAudio with exact buffer
 completion and refill scheduling for streaming voices. The host implements the Unix interfaces of winegstreamer
