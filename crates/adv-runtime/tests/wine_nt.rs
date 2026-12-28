@@ -988,7 +988,9 @@ fn thread_control_with_time_skip() {
     assert!(matches!(stop, Stop::Exited(0)), "{stop:?}: {text}");
     assert_eq!(
         text.lines().collect::<Vec<_>>(),
-        ["ticked=1 suspended=0 frozen=1 resumed=1 ran=1 joined=0 code=3 waited=0 waiter=4"]
+        [
+            "ticked=1 suspended=0 frozen=1 resumed=1 ran=1 joined=0 code=3 waited=0 waiter=4 slept=258 sleeper=5"
+        ]
     );
 }
 
