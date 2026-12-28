@@ -24,10 +24,12 @@ mod filter;
 mod graph;
 pub(crate) mod host;
 pub use host::{
-    DemuxFile, Host, MediaEntry, MediaTypes, Opened, Ranges, ReadFile, Sampled, WINE_QUARTZ,
+    DemuxFile, Host, MediaEntry, MediaTypes, Opened, Ranges, ReadFile, Sampled, WINE_EVR,
+    WINE_QUARTZ,
 };
 mod sample;
 mod stream;
+mod task;
 pub(crate) use stream::convert_bgra;
 #[cfg(feature = "gpu")]
 pub(crate) use stream::presented_video;
@@ -482,6 +484,8 @@ pub(crate) enum Obj {
         sample: u32,
         length: u32,
     },
+    EvrDisplay(evr::Display),
+    EvrMixer(evr::Mixer),
 }
 
 pub(crate) struct State {
@@ -821,17 +825,11 @@ fn destroyed_object(env: &mut Env<'_>, canonical: u32, value: &Obj) {
             if let Some(vmr) = filter.vmr {
                 vmr::destroyed(env, vmr);
             }
+            if let Some(mut evr) = filter.evr {
+                evr.detach().release(env);
+            }
             for pin in filter.pins {
-                let com = self::state(env).com;
-                if let Some(id) = com.identity::<Obj>(&env.sys.objects, pin)
-                    && let Some(Some(destroyed)) =
-                        com.release_internal::<Obj>(&mut env.sys.objects, id)
-                {
-                    destroyed_object(env, pin, &destroyed.value);
-                    if let Some(&first) = destroyed.interfaces.iter().min() {
-                        free(env, first);
-                    }
-                }
+                release_internal(env, pin);
             }
         }
         Obj::Pin => {
@@ -849,7 +847,11 @@ fn destroyed_object(env: &mut Env<'_>, canonical: u32, value: &Obj) {
         Obj::EnumPins { filter, .. } => {
             release(env, *filter);
         }
-        Obj::DmoBuffer { .. } | Obj::EnumFilters { .. } | Obj::EnumTypes { .. } => {}
+        Obj::DmoBuffer { .. }
+        | Obj::EnumFilters { .. }
+        | Obj::EnumTypes { .. }
+        | Obj::EvrDisplay(_)
+        | Obj::EvrMixer(_) => {}
     }
 }
 
@@ -860,6 +862,50 @@ pub(crate) fn retain_internal(env: &mut Env<'_>, pointer: u32) -> bool {
         return false;
     };
     com.retain_internal(&mut env.sys.objects, id)
+}
+
+/// Drop a reference from [`retain_internal`].
+pub(crate) fn release_internal(env: &mut Env<'_>, pointer: u32) {
+    let com = state(env).com;
+    if let Some(id) = com.identity::<Obj>(&env.sys.objects, pointer)
+        && let Some(Some(destroyed)) = com.release_internal::<Obj>(&mut env.sys.objects, id)
+    {
+        destroyed_object(env, pointer, &destroyed.value);
+        if let Some(&first) = destroyed.interfaces.iter().min() {
+            free(env, first);
+        }
+    }
+}
+
+/// An object only the host holds until the application takes a reference: its
+/// canonical pointer, for [`release_internal`].
+pub(crate) fn create_internal(env: &mut Env<'_>, faces: &[Face], value: Obj) -> Result<u32, u32> {
+    let object = create(env, faces, value)?[0];
+    let retained = retain_internal(env, object);
+    release(env, object);
+    if retained {
+        Ok(object)
+    } else {
+        Err(E_OUTOFMEMORY)
+    }
+}
+
+/// The filter whose last reference a Release of `this` drops.
+pub(crate) fn last_reference(env: &Env<'_>, this: u32) -> Option<u32> {
+    let state = env.ext.try_get::<State>()?;
+    let last = |object| {
+        let id = state.com.identity::<Obj>(&env.sys.objects, object);
+        id.and_then(|id| state.com.references(&env.sys.objects, id)) == Some(1)
+    };
+    let object = canonical(env, this)?;
+    let filter = match payload(env, object)? {
+        Obj::Filter => object,
+        Obj::Pin => state.pins.get(&object)?.filter,
+        // An enumerator holds its filter.
+        Obj::EnumPins { filter, .. } if last(object) => *filter,
+        _ => return None,
+    };
+    last(filter).then_some(filter)
 }
 
 fn dispatch(env: &mut Env<'_>) -> Outcome {
@@ -903,7 +949,7 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
     if slot == 0 && matches!(payload(env, this), Some(Obj::Filter)) {
         let hr = query_interface(env, this, env.arg(1), env.arg(2));
         let filter = canonical(env, this).unwrap();
-        let inner = dmo::inner(env, filter);
+        let inner = evr::custom::inner(env, filter).unwrap_or_else(|| dmo::inner(env, filter));
         if hr == E_NOINTERFACE && inner != 0 {
             return guest_call(env, inner, 0, vec![env.arg(1), env.arg(2)], |_, hr| {
                 Outcome::Return(hr)
@@ -912,8 +958,9 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         return Outcome::Return(hr);
     }
     if slot == 2
-        && let Some(outcome) =
-            dmo::release_method(env, this).or_else(|| vmr::release_window(env, this))
+        && let Some(outcome) = dmo::release_method(env, this)
+            .or_else(|| evr::custom::release_method(env, this))
+            .or_else(|| vmr::release_window(env, this))
     {
         return outcome;
     }
@@ -922,6 +969,9 @@ fn dispatch(env: &mut Env<'_>) -> Outcome {
         1 => return Outcome::Return(add_ref(env, this)),
         2 => return graph::release_method(env, this),
         _ => {}
+    }
+    if let Some(outcome) = evr::custom::forward(env, face, slot.into(), this) {
+        return outcome;
     }
     if let Some(outcome) = automation::call(env, face, &method, this) {
         return outcome;
@@ -1010,7 +1060,7 @@ pub(crate) fn query_interface(env: &mut Env<'_>, this: u32, iid: u32, output: u3
         return E_POINTER;
     };
     if let Some(filter) = canonical(env, this)
-        && (!vmr::supports(env, filter, requested) || !evr::supports(env, this, filter, requested))
+        && !vmr::supports(env, filter, requested)
     {
         return E_NOINTERFACE;
     }
@@ -1153,25 +1203,7 @@ impl MediaType {
         })
     }
 
-    /// Fill a guest AM_MEDIA_TYPE; the format block is CoTaskMemAlloc'd so the
-    /// receiver may free it with DeleteMediaType / FreeMediaType.
-    pub fn write(&self, env: &mut Env<'_>, pointer: u32) -> Result<(), u32> {
-        if pointer == 0 || !env.cpu.accessible(pointer, MEDIA_TYPE_SIZE, Prot::WRITE) {
-            return Err(E_POINTER);
-        }
-        let data = if self.format.is_empty() {
-            0
-        } else {
-            let data = adv_os::com::task_alloc(env, self.format.len() as u32);
-            if data == 0 {
-                return Err(E_OUTOFMEMORY);
-            }
-            if env.cpu.write(data, &self.format).is_err() {
-                adv_os::com::task_free(env, data);
-                return Err(E_POINTER);
-            }
-            data
-        };
+    fn header(&self, format: u32) -> [u8; MEDIA_TYPE_SIZE as usize] {
         let mut raw = [0u8; MEDIA_TYPE_SIZE as usize];
         raw[0..16].copy_from_slice(&self.major);
         raw[16..32].copy_from_slice(&self.sub);
@@ -1180,27 +1212,91 @@ impl MediaType {
         raw[40..44].copy_from_slice(&self.sample_size.to_le_bytes());
         raw[44..60].copy_from_slice(&self.format_type);
         raw[64..68].copy_from_slice(&(self.format.len() as u32).to_le_bytes());
-        raw[68..72].copy_from_slice(&data.to_le_bytes());
-        if env.cpu.write(pointer, &raw).is_err() {
-            if data != 0 {
-                adv_os::com::task_free(env, data);
-            }
+        raw[68..72].copy_from_slice(&format.to_le_bytes());
+        raw
+    }
+
+    /// Fill an AM_MEDIA_TYPE the host passes as an argument. Its format block
+    /// is the host's: free it with [`filter::free_type_block`].
+    pub fn write(&self, env: &mut Env<'_>, pointer: u32) -> Result<(), u32> {
+        if pointer == 0 || !env.cpu.accessible(pointer, MEDIA_TYPE_SIZE, Prot::WRITE) {
+            return Err(E_POINTER);
+        }
+        let format = match self.format.len() as u32 {
+            0 => 0,
+            length => match adv_os::com::task_alloc(env, length) {
+                0 => return Err(E_OUTOFMEMORY),
+                format => format,
+            },
+        };
+        if (format != 0 && env.cpu.write(format, &self.format).is_err())
+            || env.cpu.write(pointer, &self.header(format)).is_err()
+        {
+            adv_os::com::task_free(env, format);
             return Err(E_POINTER);
         }
         Ok(())
     }
 
-    /// A new task-memory AM_MEDIA_TYPE, as CreateMediaType returns.
-    pub fn create(&self, env: &mut Env<'_>) -> Result<u32, u32> {
-        let pointer = adv_os::com::task_alloc(env, MEDIA_TYPE_SIZE);
-        if pointer == 0 {
-            return Err(E_OUTOFMEMORY);
+    /// Fill the application's AM_MEDIA_TYPE, which it clears with
+    /// FreeMediaType, and hand `then` the HRESULT.
+    pub fn give(
+        self,
+        env: &mut Env<'_>,
+        pointer: u32,
+        then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+    ) -> Outcome {
+        if pointer == 0 || !env.cpu.accessible(pointer, MEDIA_TYPE_SIZE, Prot::WRITE) {
+            return then(env, E_POINTER);
         }
-        if let Err(error) = self.write(env, pointer) {
-            adv_os::com::task_free(env, pointer);
-            return Err(error);
+        if self.format.is_empty() {
+            let written = env.cpu.write(pointer, &self.header(0));
+            return then(env, written.map_or(E_POINTER, |()| S_OK));
         }
-        Ok(pointer)
+        task::copy(env, self.format.clone(), move |env, format| {
+            if format == 0 {
+                return then(env, E_OUTOFMEMORY);
+            }
+            match env.cpu.write(pointer, &self.header(format)) {
+                Ok(()) => then(env, S_OK),
+                Err(_) => task::free(env, format, move |env| then(env, E_POINTER)),
+            }
+        })
+    }
+
+    /// A new AM_MEDIA_TYPE, zero on failure, for the application to free with
+    /// DeleteMediaType.
+    pub fn create(
+        self,
+        env: &mut Env<'_>,
+        then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+    ) -> Outcome {
+        task::copy(env, vec![0; MEDIA_TYPE_SIZE as usize], move |env, block| {
+            if block == 0 {
+                return then(env, 0);
+            }
+            self.give(env, block, move |env, hr| match hr {
+                S_OK => then(env, block),
+                _ => task::free(env, block, move |env| then(env, 0)),
+            })
+        })
+    }
+
+    /// Give the application a new AM_MEDIA_TYPE through its pointer `output`.
+    pub fn hand_over(
+        self,
+        env: &mut Env<'_>,
+        output: u32,
+        then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+    ) -> Outcome {
+        self.create(env, move |env, block| {
+            let given = output != 0 && env.cpu.write_u32(output, block).is_ok();
+            match (block, given) {
+                (0, _) => then(env, E_OUTOFMEMORY),
+                (_, true) => then(env, S_OK),
+                (_, false) => task::delete_media_type(env, block, move |env| then(env, E_POINTER)),
+            }
+        })
     }
 
     pub fn video_rgb(sub: Iid, width: u32, height: u32, frame_100ns: i64) -> Self {
@@ -1398,6 +1494,17 @@ impl MediaType {
     }
 
     /// Image geometry of a VIDEOINFOHEADER type: width, signed height, bit depth.
+    /// Bits per sample, channels and sample rate of a WAVEFORMATEX.
+    pub fn audio_geometry(&self) -> Option<(u16, u16, u32)> {
+        let (header, _) = self.format.split_at_checked(16)?;
+        let half = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+        Some((
+            half(14),
+            half(2),
+            u32::from_le_bytes(header[4..8].try_into().unwrap()),
+        ))
+    }
+
     pub fn video_geometry(&self) -> Option<(u32, i32, u16)> {
         if self.format_type != FORMAT_VIDEOINFO || self.format.len() < 88 {
             return None;

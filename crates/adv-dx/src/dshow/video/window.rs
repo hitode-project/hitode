@@ -31,6 +31,13 @@ pub(crate) struct Rect {
 }
 
 impl Rect {
+    pub(crate) const EMPTY: Self = Self {
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+    };
+
     pub(crate) fn image(info: &VideoInfo) -> Self {
         Self {
             left: 0,
@@ -54,6 +61,70 @@ impl Rect {
             && i64::from(self.left) + i64::from(self.width) <= i64::from(width)
             && i64::from(self.top) + i64::from(self.height) <= i64::from(height)
     }
+
+    /// The largest centered part of this area with the proportions
+    /// `width`:`height`, relative to its corner.
+    pub(crate) fn letterboxed(self, width: i64, height: i64) -> Option<Self> {
+        // The products of an extreme area and shape exceed 64 bits.
+        let (width, height) = (i128::from(width), i128::from(height));
+        let (area_width, area_height) = (i128::from(self.width), i128::from(self.height));
+        if [area_width, area_height, width, height]
+            .iter()
+            .any(|&side| side <= 0)
+        {
+            return None;
+        }
+        let (w, h) = if area_width * height <= area_height * width {
+            (area_width, (area_width * height / width).max(1))
+        } else {
+            ((area_height * width / height).max(1), area_height)
+        };
+        Some(Self {
+            left: ((area_width - w) / 2) as i32,
+            top: ((area_height - h) / 2) as i32,
+            width: w as i32,
+            height: h as i32,
+        })
+    }
+
+    /// Read a guest RECT. Its size may be negative.
+    pub(crate) fn read(env: &Env<'_>, pointer: u32) -> Result<Self, u32> {
+        if pointer == 0 {
+            return Err(E_POINTER);
+        }
+        let mut raw = [0u8; 16];
+        env.cpu.read(pointer, &mut raw).map_err(|_| E_POINTER)?;
+        let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
+        let (left, top) = (word(0), word(4));
+        Ok(Self {
+            left,
+            top,
+            width: word(8).checked_sub(left).ok_or(E_INVALIDARG)?,
+            height: word(12).checked_sub(top).ok_or(E_INVALIDARG)?,
+        })
+    }
+
+    /// Write a guest RECT.
+    pub(crate) fn write(self, env: &mut Env<'_>, pointer: u32) -> u32 {
+        if !writable(env, pointer, 16) {
+            return E_POINTER;
+        }
+        let (Some(right), Some(bottom)) = (
+            self.left.checked_add(self.width),
+            self.top.checked_add(self.height),
+        ) else {
+            return E_INVALIDARG;
+        };
+        let bytes: Vec<u8> = [self.left, self.top, right, bottom]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        if env.cpu.write(pointer, &bytes).is_err() {
+            E_POINTER
+        } else {
+            S_OK
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,6 +139,8 @@ pub(crate) struct WindowState {
     /// None follows the video window's entire client area on every resize.
     pub destination: Option<Rect>,
     pub visible: bool,
+    /// Lay the window over the owner's whole canvas instead of its client area.
+    pub fullscreen: bool,
     pub auto_show: bool,
     pub hide_cursor: bool,
     pub border_color: u32,
@@ -83,6 +156,7 @@ impl Default for WindowState {
             source: None,
             destination: None,
             visible: false,
+            fullscreen: false,
             auto_show: true,
             hide_cursor: false,
             border_color: 0,
@@ -125,7 +199,7 @@ fn window<'a>(env: &'a Env<'_>, graph: u32) -> &'a WindowState {
     &env.ext.get::<State>().graphs[&graph].video
 }
 
-fn writable(env: &Env<'_>, pointer: u32, length: u32) -> bool {
+pub(crate) fn writable(env: &Env<'_>, pointer: u32, length: u32) -> bool {
     pointer != 0 && env.cpu.accessible(pointer, length, Prot::WRITE)
 }
 
@@ -487,7 +561,7 @@ pub(crate) fn vmr_window_proc(env: &mut Env<'_>) -> Outcome {
 }
 
 pub(crate) fn vmr_window_call(env: &mut Env<'_>, filter: u32, method: &str) -> Outcome {
-    use crate::dshow::{alloc, free};
+    use crate::dshow::{alloc, free, task};
     let f = &state(env).filters[&filter];
     let (graph, hwnd) = (f.graph, f.vmr.as_ref().unwrap().hwnd);
     if !super::connected(env, graph) {
@@ -505,20 +579,12 @@ pub(crate) fn vmr_window_call(env: &mut Env<'_>, filter: u32, method: &str) -> O
                 "GetWindowTextW",
                 vec![hwnd, text, 512],
                 move |env, length| {
-                    let mut bytes = vec![0; length as usize * 2];
-                    let _ = env.cpu.read(text, &mut bytes);
-                    free(env, text);
-                    let wide: Vec<u16> = bytes
-                        .as_chunks::<2>()
-                        .0
-                        .iter()
-                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                        .collect();
-                    let bstr = adv_os::com::alloc_bstr(env, &wide);
-                    Outcome::Return(if env.cpu.write_u32(value, bstr).is_ok() {
-                        S_OK
-                    } else {
-                        E_POINTER
+                    task::string(env, text, length, move |env, string| {
+                        free(env, text);
+                        Outcome::Return(match string {
+                            0 => E_OUTOFMEMORY,
+                            _ => write_word(env, string),
+                        })
                     })
                 },
             )
@@ -1143,7 +1209,7 @@ fn current_image(env: &mut Env<'_>, graph: u32, info: &VideoInfo) -> u32 {
 
 /// BI_RGB 32-bit DIB, bottom-up, including the BITMAPINFOHEADER. Captures use
 /// source cropping but retain native pixels rather than destination scaling.
-fn dib(frame: &VideoFrame, source: Rect) -> Result<Vec<u8>, u32> {
+pub(crate) fn dib(frame: &VideoFrame, source: Rect) -> Result<Vec<u8>, u32> {
     let bgra = frame.bgra();
     if !source.in_image(frame.width, frame.height)
         || frame.pitch < frame.width.checked_mul(4).ok_or(E_FAIL)?

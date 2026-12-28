@@ -738,10 +738,10 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 
 ### WINE-MEDIA-8 Native DirectShow graphs
 
-**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll` and EVR via `evr.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed RGB frames over `IMemInputPin`.
+**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll` and EVR via `evr.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed frames over `IMemInputPin`.
 **Verification**: Test
 
-Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed RGB frames to presentation frames.
+Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed frames to presentation frames.
 
 ### WINE-MEDIA-9 Native synchronous reader
 
