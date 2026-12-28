@@ -243,6 +243,10 @@ impl LockedOperation {
         }
     }
 
+    pub fn width(self) -> usize {
+        usize::from(self.width)
+    }
+
     /// Commit registers and flags only after the corresponding memory update.
     pub fn update(
         self,

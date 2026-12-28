@@ -938,7 +938,7 @@ impl Native {
     /// Drops the units decoded from the pages of `start..end`, which hold
     /// every unit whose trace runs through a new boundary there, and the
     /// unit starting at it, whose dropping restores the links to it.
-    pub(super) fn cut(&mut self, start: u32, end: u32) {
+    pub(crate) fn cut(&mut self, start: u32, end: u32) {
         self.code.reload.clear();
         let end = u64::from(end).max(u64::from(start) + 1);
         let mut dropped = false;

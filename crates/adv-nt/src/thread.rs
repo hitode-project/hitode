@@ -267,23 +267,23 @@ pub fn terminate(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[thread, exit_code] = args else {
         unreachable!()
     };
-    let mut current = thread == CURRENT_THREAD;
-    if !current || exit_code != 0 {
-        let mut request = TerminateThreadRequest {
-            handle: thread,
-            exit_code: exit_code as i32,
-            ..Default::default()
-        };
-        let reply = match server::request(env, &mut request, &[], &mut []) {
-            Ok((reply, _)) => reply,
-            Err(error) => return status::finish(Err(error)),
-        };
-        if reply.header.error != status::SUCCESS {
-            return Outcome::Return(reply.header.error);
-        }
-        current = reply.self_ != 0;
+    let mut request = TerminateThreadRequest {
+        handle: thread,
+        exit_code: exit_code as i32,
+        ..Default::default()
+    };
+    let reply = match server::request(env, &mut request, &[], &mut []) {
+        Ok((reply, _)) => reply,
+        Err(error) => return status::finish(Err(error)),
+    };
+    if reply.header.error != status::SUCCESS {
+        return Outcome::Return(reply.header.error);
     }
-    if !current {
+    // The server has cancelled the thread's requests.
+    if let Err(error) = crate::file::nsi::serve(env) {
+        return status::finish(Err(error));
+    }
+    if reply.self_ == 0 {
         // The server has killed the thread; its context ends where it stands.
         return status::finish((|| {
             if let Some(context) = context_of(env, thread)? {

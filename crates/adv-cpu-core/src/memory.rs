@@ -854,7 +854,9 @@ impl Memory {
             // snapshot says; stores still trap so the first one retires COPY.
             let protection = |page: usize| {
                 let perms = self.perms[page];
-                if perms & (SHARED | LINEAR) != SHARED {
+                if self.fast.trapped.contains(&page) {
+                    Ok(GuestPageProtection::NONE)
+                } else if perms & (SHARED | LINEAR) != SHARED {
                     GuestPageProtection::new(perms & 7, self.watched[page])
                 } else if self.private_copy_pages.get(page) == Some(&Some(true)) {
                     GuestPageProtection::new(perms & (READ | EXEC), self.watched[page])
@@ -1382,9 +1384,98 @@ impl Memory {
 
     /// Whether `page` holds its bytes in the linear storage: it is not
     /// shared, or it is an owned private copy, whose SHARED bit is only a
-    /// store barrier (as `native_permissions` treats it).
+    /// store barrier (as `native_permissions` treats it), or only trapped.
     fn linear(&self, page: usize) -> bool {
-        self.perms[page] & SHARED == 0 || self.private_copy_pages.get(page) == Some(&Some(true))
+        self.perms[page] & SHARED == 0 || self.owns_linear(page)
+    }
+
+    /// Whether SHARED on `page` is a barrier over its own linear bytes.
+    fn owns_linear(&self, page: usize) -> bool {
+        self.private_copy_pages.get(page) == Some(&Some(true))
+            || self.fast.trapped.contains(&page)
+                && self.perms[page] & AUDIO == 0
+                && !self.shared_pages.contains_key(&page)
+    }
+
+    /// Whether `trap_pages` holds pages.
+    pub fn has_trapped_pages(&self) -> bool {
+        !self.fast.trapped.is_empty()
+    }
+
+    /// Whether an access touches a trapped page.
+    pub fn traps(&self, addr: u32, len: usize) -> bool {
+        self.has_trapped_pages()
+            && self.range(addr, len.max(1)).is_ok_and(|range| {
+                (range.start / PAGE_SIZE..=(range.end - 1) / PAGE_SIZE)
+                    .any(|page| self.fast.trapped.contains(&page))
+            })
+    }
+
+    /// Makes translated code leave every data access to `pages`, at most
+    /// four, and to no other page, to the interpreter (A64-MEM-15). Guest
+    /// permissions, code and the owner's own accesses are unaffected.
+    /// Trapped pages are soft pages: they carry SHARED and stay out of the
+    /// window. The owner calls this again before each entry, since a mapping
+    /// change drops the mark. Returns the pages trapped for the first time:
+    /// code that folded a word of theirs must be translated again.
+    pub fn trap_pages(&mut self, pages: impl Iterator<Item = u32>) -> Result<Vec<u32>, String> {
+        let mut slots = [0; 4];
+        let mut count = 0;
+        for page in pages {
+            if let Ok(range) = self.committed(page, PAGE_SIZE)
+                && !slots[..count].contains(&(range.start / PAGE_SIZE))
+            {
+                slots[count] = range.start / PAGE_SIZE;
+                count += 1;
+            }
+        }
+        let wanted = &slots[..count];
+        if self.fast.trapped == wanted && wanted.iter().all(|&page| self.perms[page] & SHARED != 0)
+        {
+            return Ok(Vec::new());
+        }
+        for page in std::mem::replace(&mut self.fast.trapped, wanted.to_vec()) {
+            if !wanted.contains(&page) {
+                let shared = self.perms[page] & AUDIO != 0
+                    || self.shared_pages.contains_key(&page)
+                    || self.private_copy_pages[page] == Some(true);
+                if !shared {
+                    Arc::make_mut(&mut self.perms)[page] &= !SHARED;
+                }
+                self.refresh_trap(page)?;
+            }
+        }
+        let mut first = Vec::new();
+        for &page in wanted {
+            Arc::make_mut(&mut self.perms)[page] |= SHARED;
+            self.refresh_trap(page)?;
+            if !self.fast.observed.contains(&page) {
+                self.fast.observed.push(page);
+                first.push((page * PAGE_SIZE) as u32);
+            }
+        }
+        Ok(first)
+    }
+
+    /// Whether translated code may take the word at `addr` as a constant,
+    /// which a page that was ever trapped does not allow.
+    pub fn foldable(&self, addr: u32, len: u32) -> bool {
+        self.fast.observed.is_empty()
+            || !(addr as usize / PAGE_SIZE..=(addr.wrapping_add(len - 1)) as usize / PAGE_SIZE)
+                .any(|page| self.fast.observed.contains(&page))
+    }
+
+    /// Republishes the access classes of `page` and ends current grants.
+    fn refresh_trap(&mut self, page: usize) -> Result<(), String> {
+        self.map_generation += 1;
+        self.epoch += 1;
+        self.code_generation += 1;
+        self.fast.invalidate(page..page + 1);
+        if !self.mapped[page] {
+            return Ok(());
+        }
+        self.update_plain_pages_bits(page..page + 1);
+        self.sync_window(page..page + 1)
     }
 
     /// Like `read`, but owned private copies are read too.

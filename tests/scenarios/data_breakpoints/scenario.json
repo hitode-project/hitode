@@ -1,0 +1,5 @@
+{
+  "spec": ["WINE-THR-6"],
+  "exe": "data_breakpoints.exe",
+  "seconds": 20
+}

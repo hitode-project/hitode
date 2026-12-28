@@ -290,8 +290,15 @@ A suspended thread MUST NOT acquire objects through a pending in-process wait. O
 
 ### WINE-THR-5 Debug register contexts
 
-**Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` respected.
+**Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` clear. A set `RF` MUST hold them off until the instruction completes, which for a repeated string is after its last element.
 **Verification**: Test
+
+### WINE-THR-6 Data breakpoints
+
+**Rule**: Enabled `DR0`–`DR3` data breakpoints MUST raise `STATUS_SINGLE_STEP` after an instruction of their thread accesses a watched byte. The exception MUST report the next instruction with `EFLAGS.RF` clear. Between the elements of a repeated string, it MUST report that instruction with `RF` set.
+**Verification**: Test — the scenario's checks also pass on Windows 11 x86.
+
+Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the host, in system calls and in functions it runs for the guest, do not trap.
 
 ## Time
 
@@ -614,7 +621,7 @@ The transient boot machine uses Tier-1 translation. Its policy is independent of
 
 ### WINE-SES-4 Fixed identity
 
-**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` MUST fail.
+**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` and `res_query` MUST fail, and the resolver MUST name only the loopback server.
 Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU. A Windows version, date offset or variable the player sets MUST reach every process of the session. It MUST NOT outlast the session.
 **Verification**: Test
 
