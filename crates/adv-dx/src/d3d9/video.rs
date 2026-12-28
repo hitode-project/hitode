@@ -16,7 +16,9 @@ const POINT_FILTER: i32 = 1;
 struct Blit {
     device: GuestPtr<()>,
     target: GuestPtr<()>,
-    /// Source surface, source rectangle and clipped destination rectangle.
+    /// The part of the target that is drawn.
+    area: RECT,
+    /// Source surface, source rectangle and destination rectangle.
     samples: std::vec::IntoIter<(GuestPtr<()>, RECT, RECT)>,
 }
 
@@ -49,13 +51,14 @@ pub fn process(env: &mut Env<'_>) -> Option<Outcome> {
         let source = rect(env, SAMPLE_SOURCE)?;
         let destination = rect(env, SAMPLE_DESTINATION)?;
         device_of(env, surface)?;
-        if let Some(destination) = intersection(area, destination) {
+        if intersects(area, destination) {
             parts.push((GuestPtr::new(surface), source, destination));
         }
     }
     let blit = Blit {
         device: GuestPtr::new(device),
         target: GuestPtr::new(target),
+        area,
         samples: parts.into_iter(),
     };
     let filled = super::stretch::fill(
@@ -99,7 +102,7 @@ fn draw(env: &mut Env<'_>, mut outcome: Outcome, mut blit: Blit) -> Outcome {
             (source, Some(from)),
             (blit.target, Some(to)),
             POINT_FILTER,
-            super::stretch::Scaler::Video,
+            super::stretch::Scaler::Video(blit.area),
         );
     }
 }
@@ -114,14 +117,8 @@ fn device_of(env: &Env<'_>, surface: u32) -> Option<u32> {
     }
 }
 
-fn intersection(a: RECT, b: RECT) -> Option<RECT> {
-    let both = RECT {
-        left: a.left.max(b.left),
-        top: a.top.max(b.top),
-        right: a.right.min(b.right),
-        bottom: a.bottom.min(b.bottom),
-    };
-    (both.left < both.right && both.top < both.bottom).then_some(both)
+fn intersects(a: RECT, b: RECT) -> bool {
+    a.left.max(b.left) < a.right.min(b.right) && a.top.max(b.top) < a.bottom.min(b.bottom)
 }
 
 /// The XRGB color of a studio-range YCbCr background, whose components are in

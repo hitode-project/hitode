@@ -37,6 +37,22 @@ impl BlitMapping {
         }
     }
 
+    /// The source texels, which lie inside their image.
+    pub fn source_rect(self) -> Rect {
+        let [left, top, right, bottom] = self.source.map(|edge| edge as u32);
+        Rect {
+            x: left,
+            y: top,
+            w: right.saturating_sub(left),
+            h: bottom.saturating_sub(top),
+        }
+    }
+
+    /// Whether `region` is the whole destination, with nothing clipped off.
+    pub fn fills(self, region: Rect) -> bool {
+        self.destination == Self::between(region, region).destination
+    }
+
     /// Map destination pixel coordinates to source texels for both rendering
     /// and consumers tracking which texels a subregion will read.
     pub fn sampling(self, filter: Filter, extent: [u32; 2]) -> ([f64; 2], [f64; 2]) {

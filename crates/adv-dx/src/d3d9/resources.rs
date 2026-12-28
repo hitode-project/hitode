@@ -1807,14 +1807,15 @@ fn generate_next(env: &mut Env<'_>, id: Id, index: usize) -> Outcome {
         Ok(image) => image,
         Err(error) => return gpu_error(error),
     };
+    let whole = Rect {
+        x: 0,
+        y: 0,
+        w: source.width(),
+        h: source.height(),
+    };
     let operation = Operation::Copy {
-        rectangle: Rect {
-            x: 0,
-            y: 0,
-            w: source.width(),
-            h: source.height(),
-        },
         source,
+        mapping: adv_device::gpu::BlitMapping::between(whole, level.whole()),
         region: level.whole(),
         destination,
         filter: if r.auto_filter == 2 {
