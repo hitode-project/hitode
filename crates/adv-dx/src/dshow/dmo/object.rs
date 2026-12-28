@@ -181,8 +181,9 @@ fn next_type(
             if let Ok(mt) = MediaType::read(env, scratch) {
                 types.push(mt);
             }
-            filter::free_type_block(env, scratch);
-            next_type(env, media, pin, scratch, at + 1, types, then)
+            task::clear_media_type(env, scratch, move |env| {
+                next_type(env, media, pin, scratch, at + 1, types, then)
+            })
         },
     )
 }
@@ -352,11 +353,11 @@ fn peer_types(
                     own_candidates(env, pin, peer, wanted, types)
                 });
             }
-            let pointer = env.cpu.read_u32(scratch + 4).unwrap();
-            types.push(MediaType::read(env, pointer).unwrap());
-            filter::free_type_block(env, pointer);
-            adv_os::com::task_free(env, pointer);
-            peer_types(env, pin, peer, wanted, enumerator, scratch, types)
+            let pointer = env.cpu.read_u32(scratch + 4).unwrap_or(0);
+            types.extend(MediaType::read(env, pointer));
+            task::delete_media_type(env, pointer, move |env| {
+                peer_types(env, pin, peer, wanted, enumerator, scratch, types)
+            })
         },
     )
 }
@@ -818,12 +819,16 @@ fn get_samples(env: &mut Env<'_>, mut output: Output, done: Done) -> Outcome {
             if hr == S_OK {
                 let mt = env.cpu.read_u32(out).unwrap();
                 return guest_call(env, media, 9, vec![index as u32, mt, 0], move |env, hr| {
-                    filter::free_type_block(env, mt);
-                    adv_os::com::task_free(env, mt);
-                    if hr != S_OK {
-                        return release_samples(env, output, Box::new(move |env, _| done(env, hr)));
-                    }
-                    get_samples(env, output, done)
+                    task::delete_media_type(env, mt, move |env| {
+                        if hr != S_OK {
+                            return release_samples(
+                                env,
+                                output,
+                                Box::new(move |env, _| done(env, hr)),
+                            );
+                        }
+                        get_samples(env, output, done)
+                    })
                 });
             }
             get_samples(env, output, done)

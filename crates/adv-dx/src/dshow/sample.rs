@@ -381,15 +381,13 @@ fn sample_method(env: &mut Env<'_>, this: u32, method: &str) -> Option<Outcome> 
             r(S_OK)
         }
         "GetMediaType" => {
-            let pointer = match s.media_type {
-                Some(mt) => match mt.create(env) {
-                    Ok(pointer) => pointer,
-                    Err(hr) => return r(hr),
-                },
-                None => 0,
+            if a1 == 0 || env.cpu.write_u32(a1, 0).is_err() {
+                return r(E_POINTER);
+            }
+            let Some(mt) = s.media_type else {
+                return r(S_FALSE);
             };
-            let _ = env.cpu.write_u32(a1, pointer);
-            r(if pointer == 0 { S_FALSE } else { S_OK })
+            Some(mt.hand_over(env, a1, |_, hr| Outcome::Return(hr)))
         }
         "SetMediaType" => {
             let mt = if a1 == 0 {

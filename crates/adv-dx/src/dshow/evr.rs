@@ -1,11 +1,17 @@
 //! Enhanced Video Renderer (EVR) COM interfaces backed by the host video
-//! layer and VMR push-mode `IMemInputPin` pipeline.
+//! layer and VMR push-mode `IMemInputPin` pipeline. A custom mixer or presenter
+//! hands the filter to Wine's EVR ([`custom`]).
 use adv_cpu::backend::Prot;
+use adv_device::media::VideoInfo;
+use adv_device::surface::{BlitRect, VideoFrame, VideoLayer};
 use adv_machine::{Conv, Env, Outcome};
 
 use super::filter::INPUT;
-use super::video::window::Rect;
+use super::video::window::{Rect, writable};
+use super::vmr::{FORMAT_VIDEOINFO2, write_word};
 use super::*;
+
+pub(crate) mod custom;
 
 pub(crate) const CLSID_ENHANCED_VIDEO_RENDERER: Iid = guid(
     0xfa10_746c,
@@ -69,14 +75,16 @@ pub(crate) const IID_IMFVIDEOMIXERCONTROL2: Iid = guid(
 );
 
 const MF_E_UNSUPPORTED_SERVICE: u32 = 0xc00d_36ba;
+const MF_E_INVALIDREQUEST: u32 = 0xc00d_36b2;
+const MF_E_INVALIDSTREAMNUMBER: u32 = 0xc00d_36b3;
 const E_FAIL: u32 = 0x8000_4005;
 const WS_CHILD: u32 = 0x4000_0000;
 const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-const WS_VISIBLE: u32 = 0x1000_0000;
 const EVR_MAX_STREAMS: u32 = 16;
 const MF_VIDEO_ARMODE_PRESERVE_PICTURE: u32 = 0x1;
 const MF_VIDEO_ARMODE_PRESERVE_PIXEL: u32 = 0x2;
 const MF_VIDEO_ARMODE_VALID_MASK: u32 = 0x7;
+const FULL_SOURCE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
 
 const GET_SERVICE_METHODS: &[(&str, Conv, u16)] = &[
     ("QueryInterface", Conv::Stdcall { argc: 3 }, 0),
@@ -167,85 +175,190 @@ pub(super) fn interface_methods(interface: &str) -> Option<&'static [(&'static s
 }
 
 pub(crate) struct Evr {
+    custom: Option<custom::Custom>,
+    /// Its default presenter's and mixer's objects, which hand out the service
+    /// interfaces. A renderer with custom ones has neither.
+    services: Option<Services>,
+    /// The application has chosen the number of streams.
+    configured: bool,
+    config_prefs: u32,
+}
+
+#[derive(Clone, Copy)]
+struct Services {
+    display: u32,
+    mixer: u32,
+}
+
+/// The default presenter. As on Windows, the application may keep it, with its
+/// settings, longer than the filter.
+pub(crate) struct Display {
+    /// The filter presenting through it, or zero.
+    filter: u32,
     hwnd: u32,
     source_norm: [f32; 4],
+    /// Nothing is shown before the application places the video.
     dest_rect: Option<Rect>,
+    fullscreen: bool,
     aspect_mode: u32,
     border_color: u32,
     rendering_prefs: u32,
-    config_prefs: u32,
-    streams: u32,
-    stream_zorder: Vec<u32>,
-    stream_rects: Vec<[f32; 4]>,
-    mixing_prefs: u32,
+}
+
+/// The default mixer.
+pub(crate) struct Mixer {
+    streams: Vec<Stream>,
+    prefs: u32,
+}
+
+struct Stream {
+    order: u32,
+    rect: [f32; 4],
 }
 
 impl Evr {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(env: &mut Env<'_>, filter: u32) -> Result<Self, u32> {
+        let faces = [Face::EvrDisplayControl, Face::EvrGetService];
+        let display = create_internal(env, &faces, Obj::EvrDisplay(Display::new(filter)))?;
+        let mixer = Mixer {
+            streams: vec![Stream::new(0)],
+            prefs: 0,
+        };
+        let mixer = match create_internal(env, &[Face::EvrMixerControl], Obj::EvrMixer(mixer)) {
+            Ok(mixer) => mixer,
+            Err(hr) => {
+                release_internal(env, display);
+                return Err(hr);
+            }
+        };
+        Ok(Self {
+            custom: None,
+            services: Some(Services { display, mixer }),
+            configured: false,
+            config_prefs: 0,
+        })
+    }
+
+    /// Part from the default presenter and mixer.
+    pub(crate) fn detach(&mut self) -> Detached {
+        Detached(self.services.take())
+    }
+}
+
+/// Default objects no filter uses any more.
+#[must_use]
+pub(crate) struct Detached(Option<Services>);
+
+impl Detached {
+    pub(crate) fn release(self, env: &mut Env<'_>) {
+        let Some(Services { display, mixer }) = self.0 else {
+            return;
+        };
+        if let Some(Obj::EvrDisplay(display)) = payload_mut(env, display) {
+            display.filter = 0;
+        }
+        release_internal(env, display);
+        release_internal(env, mixer);
+    }
+}
+
+impl Stream {
+    fn new(order: u32) -> Self {
         Self {
+            order,
+            rect: FULL_SOURCE,
+        }
+    }
+}
+
+impl Display {
+    fn new(filter: u32) -> Self {
+        Self {
+            filter,
             hwnd: 0,
-            source_norm: [0.0, 0.0, 1.0, 1.0],
+            source_norm: FULL_SOURCE,
             dest_rect: None,
+            fullscreen: false,
             aspect_mode: MF_VIDEO_ARMODE_PRESERVE_PICTURE | MF_VIDEO_ARMODE_PRESERVE_PIXEL,
             border_color: 0,
             rendering_prefs: 0,
-            config_prefs: 0,
-            streams: 1,
-            stream_zorder: vec![0],
-            stream_rects: vec![[0.0, 0.0, 1.0, 1.0]],
-            mixing_prefs: 0,
         }
     }
-}
 
-fn is_face(env: &Env<'_>, pointer: u32, face: Face) -> bool {
-    let Some(table) = env
-        .ext
-        .try_get::<State>()
-        .and_then(|s| s.tables.get(&face).copied())
-    else {
-        return false;
-    };
-    env.cpu.read_u32(pointer).ok() == Some(table)
-}
-
-/// Service-only EVR interfaces are withheld from direct QueryInterface on the
-/// filter object and returned only through `IMFGetService::GetService`.
-pub(crate) fn supports(env: &Env<'_>, this: u32, filter: u32, iid: Iid) -> bool {
-    let Some(state) = env.ext.try_get::<State>() else {
-        return true;
-    };
-    if state
-        .filters
-        .get(&filter)
-        .and_then(|f| f.evr.as_ref())
-        .is_none()
-    {
-        return true;
-    }
-    match iid {
-        IID_IMFVIDEODISPLAYCONTROL => is_face(env, this, Face::EvrDisplayControl),
-        IID_IMFVIDEOMIXERCONTROL | IID_IMFVIDEOMIXERCONTROL2 => {
-            is_face(env, this, Face::EvrMixerControl)
+    /// Where the owner's client area shows video: the screen, or the placed
+    /// rectangle.
+    fn area(&self, env: &Env<'_>) -> Option<Rect> {
+        if !self.fullscreen {
+            return self.dest_rect;
         }
-        _ => true,
+        video::owner_geometry(env, self.hwnd).map(|geometry| Rect {
+            left: 0,
+            top: 0,
+            width: geometry.canvas.0 as i32,
+            height: geometry.canvas.1 as i32,
+        })
+    }
+
+    /// The source pixels shown of `info`'s picture, and where they lie in
+    /// `area`, relative to its corner.
+    fn place(&self, info: &VideoInfo, aspect: (u32, u32), area: Rect) -> (Rect, Rect) {
+        let edge = |fraction: f32, size: u32| (fraction * size as f32).round() as i32;
+        let (width, height) = (info.width as i32, info.height as i32);
+        let [left, top, right, bottom] = self.source_norm;
+        let left = edge(left, info.width).min(width - 1);
+        let top = edge(top, info.height).min(height - 1);
+        let source = Rect {
+            left,
+            top,
+            width: edge(right, info.width).max(left + 1) - left,
+            height: edge(bottom, info.height).max(top + 1) - top,
+        };
+        let filled = Rect {
+            left: 0,
+            top: 0,
+            ..area
+        };
+        let preserve = MF_VIDEO_ARMODE_PRESERVE_PICTURE | MF_VIDEO_ARMODE_PRESERVE_PIXEL;
+        if self.aspect_mode & preserve == 0 {
+            return (source, filled);
+        }
+        // A crop keeps the shape its pixels have in the whole picture.
+        let shown = area.letterboxed(
+            i64::from(source.width) * i64::from(aspect.0) * i64::from(height),
+            i64::from(source.height) * i64::from(aspect.1) * i64::from(width),
+        );
+        (source, shown.unwrap_or(filled))
     }
 }
 
-fn writable(env: &Env<'_>, pointer: u32, len: u32) -> bool {
-    pointer != 0 && env.cpu.accessible(pointer, len, Prot::WRITE)
+/// The picture's proportions: what the connected type states, or its size.
+fn picture_aspect(env: &Env<'_>, filter: u32, info: &VideoInfo) -> (u32, u32) {
+    const LARGEST: u32 = 0xffff;
+    let stated = vmr::connected_type(env, filter)
+        .filter(|mt| mt.format_type == FORMAT_VIDEOINFO2 && mt.format.len() >= 72)
+        .map(|mt| {
+            let word = |at: usize| u32::from_le_bytes(mt.format[at..at + 4].try_into().unwrap());
+            (word(56), word(60))
+        })
+        .filter(|&(x, y)| (1..=LARGEST).contains(&x) && (1..=LARGEST).contains(&y));
+    let (x, y) = stated.unwrap_or((info.width, info.height));
+    let (mut divisor, mut rest) = (x, y);
+    while rest != 0 {
+        (divisor, rest) = (rest, divisor % rest);
+    }
+    (x / divisor.max(1), y / divisor.max(1))
+}
+
+/// Whether `pin` feeds the presented picture. Only an EVR's reference stream
+/// does; its substreams accept no type.
+pub(crate) fn presents(env: &Env<'_>, pin: u32) -> bool {
+    let state = env.ext.get::<State>();
+    let filter = &state.filters[&state.pins[&pin].filter];
+    filter.evr.is_none() || filter.pins.first() == Some(&pin)
 }
 
 fn readable(env: &Env<'_>, pointer: u32, len: u32) -> bool {
     pointer != 0 && env.cpu.accessible(pointer, len, Prot::READ)
-}
-
-fn write_word(env: &mut Env<'_>, pointer: u32, value: u32) -> u32 {
-    if !writable(env, pointer, 4) || env.cpu.write_u32(pointer, value).is_err() {
-        E_POINTER
-    } else {
-        S_OK
-    }
 }
 
 fn write_size(env: &mut Env<'_>, pointer: u32, width: u32, height: u32) -> u32 {
@@ -273,6 +386,12 @@ fn read_norm_rect(env: &Env<'_>, pointer: u32) -> Result<[f32; 4], u32> {
     ])
 }
 
+/// Whether a normalized rectangle is ordered and lies in the unit square.
+/// NaN fails every comparison.
+fn in_picture([left, top, right, bottom]: [f32; 4]) -> bool {
+    0.0 <= left && left <= right && right <= 1.0 && 0.0 <= top && top <= bottom && bottom <= 1.0
+}
+
 fn write_norm_rect(env: &mut Env<'_>, pointer: u32, rect: [f32; 4]) -> u32 {
     let mut raw = [0u8; 16];
     for (i, value) in rect.into_iter().enumerate() {
@@ -285,170 +404,58 @@ fn write_norm_rect(env: &mut Env<'_>, pointer: u32, rect: [f32; 4]) -> u32 {
     }
 }
 
-fn read_rect(env: &Env<'_>, pointer: u32) -> Result<Rect, u32> {
-    if !readable(env, pointer, 16) {
-        return Err(E_POINTER);
-    }
-    let mut raw = [0u8; 16];
-    env.cpu.read(pointer, &mut raw).map_err(|_| E_POINTER)?;
-    let left = i32::from_le_bytes(raw[0..4].try_into().unwrap());
-    let top = i32::from_le_bytes(raw[4..8].try_into().unwrap());
-    let right = i32::from_le_bytes(raw[8..12].try_into().unwrap());
-    let bottom = i32::from_le_bytes(raw[12..16].try_into().unwrap());
-    let width = right.checked_sub(left).ok_or(E_INVALIDARG)?;
-    let height = bottom.checked_sub(top).ok_or(E_INVALIDARG)?;
-    if width < 0 || height < 0 {
-        return Err(E_INVALIDARG);
-    }
-    Ok(Rect {
-        left,
-        top,
-        width,
-        height,
-    })
-}
-
-fn write_rect(env: &mut Env<'_>, pointer: u32, rect: Rect) -> u32 {
-    let Some(right) = rect.left.checked_add(rect.width) else {
-        return E_INVALIDARG;
-    };
-    let Some(bottom) = rect.top.checked_add(rect.height) else {
-        return E_INVALIDARG;
-    };
-    let mut raw = [0u8; 16];
-    raw[0..4].copy_from_slice(&rect.left.to_le_bytes());
-    raw[4..8].copy_from_slice(&rect.top.to_le_bytes());
-    raw[8..12].copy_from_slice(&right.to_le_bytes());
-    raw[12..16].copy_from_slice(&bottom.to_le_bytes());
-    if env.cpu.write(pointer, &raw).is_err() {
-        E_POINTER
-    } else {
-        S_OK
-    }
-}
-
-fn letterbox_destination(position: Rect, src_w: u32, src_h: u32) -> Option<Rect> {
-    if position.width <= 0 || position.height <= 0 || src_w == 0 || src_h == 0 {
+/// The graph `filter` presents in, unless another renderer or Wine's EVR does.
+fn presenting(env: &Env<'_>, filter: u32) -> Option<(u32, VideoInfo)> {
+    let state = env.ext.get::<State>();
+    let graph = state.filters.get(&filter)?.graph;
+    if custom::inner(env, filter).is_some() || video::renderer(env, graph) != Some(filter) {
         return None;
     }
-    let pw = i64::from(position.width);
-    let ph = i64::from(position.height);
-    let vw = i64::from(src_w);
-    let vh = i64::from(src_h);
-    let (w, h) = if pw * vh <= ph * vw {
-        (pw, (pw * vh / vw).max(1))
-    } else {
-        ((ph * vw / vh).max(1), ph)
-    };
-    Some(Rect {
-        left: ((pw - w) / 2) as i32,
-        top: ((ph - h) / 2) as i32,
-        width: w as i32,
-        height: h as i32,
-    })
+    Some((graph, video::info(env, graph)?))
 }
 
-fn effective_dest_rect(env: &Env<'_>, hwnd: u32, dest_rect: Option<Rect>) -> Rect {
-    if let Some(rect) = dest_rect {
-        return rect;
-    }
-    if hwnd != 0
-        && let Some(geometry) = video::owner_geometry(env, hwnd)
-    {
-        return Rect {
-            left: 0,
-            top: 0,
-            width: geometry.width.min(i32::MAX as u32) as i32,
-            height: geometry.height.min(i32::MAX as u32) as i32,
-        };
-    }
-    Rect {
-        left: 0,
-        top: 0,
-        width: 0,
-        height: 0,
-    }
-}
-
-/// Synchronize EVR's retained display state into the graph's embedded video
-/// window state. Called from setters, `JoinFilterGraph`, and both host and
-/// guest pin connections so pre-graph and pre-connect configuration survives.
+/// Give the graph's video the settings of the EVR presenting it, which may
+/// predate the graph or the connection. Does nothing for other filters.
 pub(crate) fn sync_video(env: &mut Env<'_>, filter: u32) {
-    let (graph, hwnd, source_norm, dest_rect, aspect_mode, border_color) = {
-        let Some(f) = env.ext.get::<State>().filters.get(&filter) else {
-            return;
-        };
-        let Some(evr) = f.evr.as_ref() else {
-            return;
-        };
-        (
-            f.graph,
-            evr.hwnd,
-            evr.source_norm,
-            evr.dest_rect,
-            evr.aspect_mode,
-            evr.border_color,
-        )
-    };
-    if graph == 0 || !env.ext.get::<State>().graphs.contains_key(&graph) {
+    let Some((graph, info)) = presenting(env, filter) else {
         return;
-    }
-    let info = video::info(env, graph);
-    let source = match info.as_ref() {
-        Some(info) if info.width > 0 && info.height > 0 && source_norm != [0.0, 0.0, 1.0, 1.0] => {
-            let w = info.width as f32;
-            let h = info.height as f32;
-            let left = (source_norm[0] * w)
-                .round()
-                .clamp(0.0, (info.width - 1) as f32) as i32;
-            let top = (source_norm[1] * h)
-                .round()
-                .clamp(0.0, (info.height - 1) as f32) as i32;
-            let right = (source_norm[2] * w).round().clamp((left + 1) as f32, w) as i32;
-            let bottom = (source_norm[3] * h).round().clamp((top + 1) as f32, h) as i32;
-            Some(Rect {
-                left,
-                top,
-                width: right - left,
-                height: bottom - top,
-            })
-        }
-        _ => None,
     };
-    let position = effective_dest_rect(env, hwnd, dest_rect);
-    let destination = if (aspect_mode & MF_VIDEO_ARMODE_PRESERVE_PICTURE) != 0 {
-        info.as_ref().and_then(|info| {
-            let (sw, sh) = source.map_or((info.width, info.height), |s| {
-                (s.width as u32, s.height as u32)
-            });
-            letterbox_destination(position, sw, sh)
-        })
-    } else {
-        None
+    let services = env.ext.get::<State>().filters[&filter].evr.as_ref();
+    let Some(Services { display, .. }) = services.and_then(|evr| evr.services) else {
+        return;
     };
+    let display = display_of(env, display);
+    let area = display.area(env);
+    let position = area.unwrap_or(Rect::EMPTY);
+    let (source, destination) = display.place(&info, picture_aspect(env, filter, &info), position);
+    let (hwnd, fullscreen) = (display.hwnd, display.fullscreen);
     let window = &mut state(env).graphs.get_mut(&graph).unwrap().video;
     window.owner = hwnd;
     window.auto_show = false;
-    window.visible = hwnd != 0;
-    window.style = WS_CHILD | WS_CLIPSIBLINGS | if hwnd != 0 { WS_VISIBLE } else { 0 };
+    window.style = WS_CHILD | WS_CLIPSIBLINGS;
+    window.set_visible(hwnd != 0 && area.is_some());
     window.position = Some(position);
-    window.source = source;
-    window.destination = destination;
-    window.border_color = border_color;
+    window.source = Some(source);
+    window.destination = Some(destination);
+    window.fullscreen = fullscreen;
 }
 
 pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Option<Outcome> {
-    let filter = canonical(env, this)?;
-    state(env)
-        .filters
-        .get(&filter)
-        .and_then(|f| f.evr.as_ref())?;
+    let object = canonical(env, this)?;
     let result = match face {
-        Face::EvrGetService if method == "GetService" => get_service(env, filter),
-        Face::EvrFilterConfig => filter_config(env, filter, method),
-        Face::EvrVideoRenderer if method == "InitializeRenderer" => initialize_renderer(env),
-        Face::EvrDisplayControl => display_control(env, filter, method),
-        Face::EvrMixerControl => mixer_control(env, filter, method),
+        Face::EvrVideoRenderer if method == "InitializeRenderer" => {
+            return Some(custom::initialize(env, object));
+        }
+        Face::EvrDisplayControl if method == "GetIdealVideoSize" => {
+            return Some(ideal_video_size(env));
+        }
+        Face::EvrDisplayControl if method == "GetCurrentImage" => {
+            return Some(current_image(env, object));
+        }
+        Face::EvrGetService if method == "GetService" => get_service(env, object),
+        Face::EvrFilterConfig => filter_config(env, object, method),
+        Face::EvrDisplayControl => display_control(env, object, method),
+        Face::EvrMixerControl => mixer_control(env, object, method),
         _ => return None,
     };
     Some(Outcome::Return(result))
@@ -458,7 +465,30 @@ fn filter_evr<'a>(env: &'a mut Env<'_>, filter: u32) -> Option<&'a mut Evr> {
     state(env).filters.get_mut(&filter)?.evr.as_mut()
 }
 
-fn get_service(env: &mut Env<'_>, filter: u32) -> u32 {
+fn display_of<'a>(env: &'a Env<'_>, object: u32) -> &'a Display {
+    match payload(env, object) {
+        Some(Obj::EvrDisplay(display)) => display,
+        _ => unreachable!("only a display has its interface"),
+    }
+}
+
+fn display_mut<'a>(env: &'a mut Env<'_>, object: u32) -> &'a mut Display {
+    match payload_mut(env, object) {
+        Some(Obj::EvrDisplay(display)) => display,
+        _ => unreachable!("only a display has its interface"),
+    }
+}
+
+fn mixer_mut<'a>(env: &'a mut Env<'_>, object: u32) -> &'a mut Mixer {
+    match payload_mut(env, object) {
+        Some(Obj::EvrMixer(mixer)) => mixer,
+        _ => unreachable!("only a mixer has its interface"),
+    }
+}
+
+/// `IMFGetService::GetService` of a filter, or of a display, which has the
+/// render service alone.
+fn get_service(env: &mut Env<'_>, object: u32) -> u32 {
     let (service_ptr, riid_ptr, output) = (env.arg(1), env.arg(2), env.arg(3));
     if service_ptr == 0 || riid_ptr == 0 || !writable(env, output, 4) {
         return E_POINTER;
@@ -468,35 +498,16 @@ fn get_service(env: &mut Env<'_>, filter: u32) -> u32 {
     else {
         return E_POINTER;
     };
-    let allowed = match service {
-        MR_VIDEO_RENDER_SERVICE => {
-            requested == IID_IMFVIDEODISPLAYCONTROL
-                || requested == IID_IMFGETSERVICE
-                || requested == adv_os::com::IUNKNOWN
-        }
-        MR_VIDEO_MIXER_SERVICE => {
-            requested == IID_IMFVIDEOMIXERCONTROL
-                || requested == IID_IMFVIDEOMIXERCONTROL2
-                || requested == IID_IMFGETSERVICE
-                || requested == adv_os::com::IUNKNOWN
-        }
+    let services = filter_evr(env, object).map(|evr| evr.services);
+    let provider = match (service, services) {
+        (MR_VIDEO_RENDER_SERVICE, None) => object,
+        (MR_VIDEO_RENDER_SERVICE, Some(Some(services))) => services.display,
+        (MR_VIDEO_MIXER_SERVICE, Some(Some(services))) => services.mixer,
         _ => return MF_E_UNSUPPORTED_SERVICE,
     };
-    if !allowed {
-        return E_NOINTERFACE;
-    }
     let com = state(env).com;
-    match com.resolve_interface::<Obj>(&mut env.sys.objects, filter, requested) {
-        Ok(pointer) => {
-            if add_ref(env, pointer) == 0 {
-                return E_OUTOFMEMORY;
-            }
-            if env.cpu.write_u32(output, pointer).is_err() {
-                release(env, pointer);
-                return E_POINTER;
-            }
-            S_OK
-        }
+    match com.query::<Obj>(&mut env.sys.objects, provider, requested) {
+        Ok(pointer) => write_word(env, output, pointer),
         Err(QueryError::NoInterface) => E_NOINTERFACE,
         Err(QueryError::ReferenceLimit) => E_OUTOFMEMORY,
         Err(QueryError::InvalidObject) => E_POINTER,
@@ -506,39 +517,42 @@ fn get_service(env: &mut Env<'_>, filter: u32) -> u32 {
 fn filter_config(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
     let arg = env.arg(1);
     match method {
+        // The number can be chosen once.
         "SetNumberOfStreams" => {
-            if !(1..=EVR_MAX_STREAMS).contains(&arg) {
+            let pins = state(env).filters[&filter].pins.len() as u32;
+            let configured = filter_evr(env, filter).unwrap().configured;
+            if arg > EVR_MAX_STREAMS || (arg == 0 && !configured) {
                 return E_INVALIDARG;
             }
-            let (connected, pin_count) = {
-                let s = state(env);
-                let f = &s.filters[&filter];
-                let connected = f.pins.iter().any(|p| s.pins[p].peer != 0);
-                (connected, f.pins.len())
-            };
-            if connected {
+            if vmr::connected_type(env, filter).is_some() || (configured && arg != pins) {
                 return VFW_E_WRONG_STATE;
             }
-            for &name in EVR_PIN_NAMES.iter().take(arg as usize).skip(pin_count) {
+            if arg > 1 {
+                adv_abi::warn_unavailable(
+                    env,
+                    "IEVRFilterConfig::SetNumberOfStreams",
+                    "EVR substreams are not mixed; their pins accept no type",
+                );
+            }
+            for stream in pins..arg {
+                let name = EVR_PIN_NAMES[stream as usize];
                 if let Err(hr) = filter::new_pin(env, filter, INPUT, name, MEDIATYPE_VIDEO, None) {
+                    filter::drop_pins(env, filter, pins as usize);
                     return hr;
                 }
             }
             let f = state(env).filters.get_mut(&filter).unwrap();
+            f.vmr.as_mut().unwrap().streams = arg;
             let evr = f.evr.as_mut().unwrap();
-            evr.streams = arg;
-            let old_len = evr.stream_zorder.len();
-            if (arg as usize) > old_len {
-                evr.stream_zorder.extend((old_len as u32)..arg);
-                evr.stream_rects.resize(arg as usize, [0.0, 0.0, 1.0, 1.0]);
-            }
-            if let Some(vmr) = f.vmr.as_mut() {
-                vmr.streams = arg;
+            evr.configured = true;
+            if let Some(Services { mixer, .. }) = evr.services {
+                let streams = &mut mixer_mut(env, mixer).streams;
+                streams.extend((streams.len() as u32..arg).map(Stream::new));
             }
             S_OK
         }
         "GetNumberOfStreams" => {
-            let value = filter_evr(env, filter).unwrap().streams;
+            let value = state(env).filters[&filter].pins.len() as u32;
             write_word(env, arg, value)
         }
         "SetConfigPrefs" => {
@@ -553,48 +567,40 @@ fn filter_config(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
     }
 }
 
-fn initialize_renderer(env: &mut Env<'_>) -> u32 {
-    if env.arg(1) == 0 && env.arg(2) == 0 {
-        S_OK
-    } else {
-        adv_abi::warn_unavailable(
-            env,
-            "IMFVideoRenderer::InitializeRenderer",
-            "custom EVR mixer or presenter objects are not supported",
-        );
-        E_NOTIMPL
-    }
-}
-
-fn refresh_if_connected(env: &mut Env<'_>, filter: u32) -> u32 {
+/// Show the video with this display's present settings.
+fn refresh(env: &mut Env<'_>, display: u32) -> u32 {
+    let filter = display_of(env, display).filter;
     sync_video(env, filter);
-    let graph = state(env).filters[&filter].graph;
-    if graph != 0 && video::info(env, graph).is_some() {
-        video::refresh(env, graph)
-    } else {
-        S_OK
+    match presenting(env, filter) {
+        Some((graph, _)) => video::refresh(env, graph),
+        None => S_OK,
     }
 }
 
-fn display_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
-    let graph = state(env).filters[&filter].graph;
-    let info = if graph != 0 {
-        video::info(env, graph)
-    } else {
-        None
-    };
+fn display_control(env: &mut Env<'_>, object: u32, method: &str) -> u32 {
     match method {
-        "GetNativeVideoSize" | "GetIdealVideoSize" => {
-            let (first, second) = (env.arg(1), env.arg(2));
-            if (first != 0 && !writable(env, first, 8))
-                || (second != 0 && !writable(env, second, 8))
+        "GetNativeVideoSize" => {
+            let (size, aspect) = (env.arg(1), env.arg(2));
+            if size == 0 && aspect == 0 {
+                return E_POINTER;
+            }
+            if [size, aspect]
+                .iter()
+                .any(|&pointer| pointer != 0 && !writable(env, pointer, 8))
             {
                 return E_POINTER;
             }
-            let (w, h) = info.map_or((0, 0), |i| (i.width, i.height));
-            for ptr in [first, second] {
-                if ptr != 0 && write_size(env, ptr, w, h) != S_OK {
-                    return E_POINTER;
+            let filter = display_of(env, object).filter;
+            let (native, shape) = match presenting(env, filter) {
+                Some((_, info)) => (
+                    (info.width, info.height),
+                    picture_aspect(env, filter, &info),
+                ),
+                None => ((0, 0), (0, 0)),
+            };
+            for (pointer, (width, height)) in [(size, native), (aspect, shape)] {
+                if pointer != 0 {
+                    write_size(env, pointer, width, height);
                 }
             }
             S_OK
@@ -609,14 +615,7 @@ fn display_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
                     Ok(r) => r,
                     Err(e) => return e,
                 };
-                if r.iter().any(|v| !v.is_finite())
-                    || r[0] < 0.0
-                    || r[1] < 0.0
-                    || r[2] > 1.0
-                    || r[3] > 1.0
-                    || r[0] >= r[2]
-                    || r[1] >= r[3]
-                {
+                if !in_picture(r) || r[0] == r[2] || r[1] == r[3] {
                     return E_INVALIDARG;
                 }
                 Some(r)
@@ -624,21 +623,26 @@ fn display_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
                 None
             };
             let dst = if dst_ptr != 0 {
-                match read_rect(env, dst_ptr) {
-                    Ok(r) => Some(r),
+                match Rect::read(env, dst_ptr) {
+                    Ok(r) if r.width >= 0 && r.height >= 0 => Some(r),
+                    Ok(_) => return E_INVALIDARG,
                     Err(e) => return e,
                 }
             } else {
                 None
             };
-            let evr = filter_evr(env, filter).unwrap();
+            let display = display_mut(env, object);
+            // As on Windows, a destination needs the window it lies in.
+            if dst.is_some() && display.hwnd == 0 {
+                return E_POINTER;
+            }
             if let Some(src) = src {
-                evr.source_norm = src;
+                display.source_norm = src;
             }
             if let Some(dst) = dst {
-                evr.dest_rect = Some(dst);
+                display.dest_rect = Some(dst);
             }
-            refresh_if_connected(env, filter)
+            refresh(env, object)
         }
         "GetVideoPosition" => {
             let (src_ptr, dst_ptr) = (env.arg(1), env.arg(2));
@@ -650,15 +654,15 @@ fn display_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
             {
                 return E_POINTER;
             }
-            let (source_norm, hwnd, dest_rect) = {
-                let evr = filter_evr(env, filter).unwrap();
-                (evr.source_norm, evr.hwnd, evr.dest_rect)
-            };
-            let dest = effective_dest_rect(env, hwnd, dest_rect);
+            let display = display_mut(env, object);
+            let (source_norm, dest) = (
+                display.source_norm,
+                display.dest_rect.unwrap_or(Rect::EMPTY),
+            );
             if src_ptr != 0 && write_norm_rect(env, src_ptr, source_norm) != S_OK {
                 return E_POINTER;
             }
-            if dst_ptr != 0 && write_rect(env, dst_ptr, dest) != S_OK {
+            if dst_ptr != 0 && dest.write(env, dst_ptr) != S_OK {
                 return E_POINTER;
             }
             S_OK
@@ -668,174 +672,230 @@ fn display_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
             if mode & !MF_VIDEO_ARMODE_VALID_MASK != 0 {
                 return E_INVALIDARG;
             }
-            filter_evr(env, filter).unwrap().aspect_mode = mode;
-            refresh_if_connected(env, filter)
+            display_mut(env, object).aspect_mode = mode;
+            refresh(env, object)
         }
         "GetAspectRatioMode" => {
-            let mode = filter_evr(env, filter).unwrap().aspect_mode;
+            let mode = display_mut(env, object).aspect_mode;
             write_word(env, env.arg(1), mode)
         }
         "SetVideoWindow" => {
             let hwnd = env.arg(1);
-            if hwnd != 0 && video::owner_geometry(env, hwnd).is_none() {
+            if video::owner_geometry(env, hwnd).is_none() {
                 return E_INVALIDARG;
             }
-            filter_evr(env, filter).unwrap().hwnd = hwnd;
-            refresh_if_connected(env, filter)
+            display_mut(env, object).hwnd = hwnd;
+            refresh(env, object)
         }
         "GetVideoWindow" => {
-            let hwnd = filter_evr(env, filter).unwrap().hwnd;
+            let hwnd = display_mut(env, object).hwnd;
             write_word(env, env.arg(1), hwnd)
         }
-        "RepaintVideo" => refresh_if_connected(env, filter),
-        "GetCurrentImage" => current_image(env, graph, info.as_ref()),
+        "RepaintVideo" => refresh(env, object),
+        // Windows stores this color but letterboxes with the mixer's black.
         "SetBorderColor" => {
-            let color = env.arg(1);
-            if color > 0x00ff_ffff {
-                return E_INVALIDARG;
-            }
-            filter_evr(env, filter).unwrap().border_color = color;
-            refresh_if_connected(env, filter)
+            display_mut(env, object).border_color = env.arg(1);
+            S_OK
         }
         "GetBorderColor" => {
-            let color = filter_evr(env, filter).unwrap().border_color;
+            let color = display_mut(env, object).border_color;
             write_word(env, env.arg(1), color)
         }
         "SetRenderingPrefs" => {
-            filter_evr(env, filter).unwrap().rendering_prefs = env.arg(1);
+            display_mut(env, object).rendering_prefs = env.arg(1);
             S_OK
         }
         "GetRenderingPrefs" => {
-            let prefs = filter_evr(env, filter).unwrap().rendering_prefs;
+            let prefs = display_mut(env, object).rendering_prefs;
             write_word(env, env.arg(1), prefs)
         }
         "SetFullscreen" => {
-            if env.arg(1) == 0 {
-                S_OK
-            } else {
-                adv_abi::warn_unavailable(
-                    env,
-                    "IMFVideoDisplayControl::SetFullscreen",
-                    "fullscreen EVR rendering is not supported",
-                );
-                E_NOTIMPL
-            }
+            display_mut(env, object).fullscreen = env.arg(1) != 0;
+            refresh(env, object)
         }
-        "GetFullscreen" => write_word(env, env.arg(1), 0),
+        "GetFullscreen" => {
+            let fullscreen = display_mut(env, object).fullscreen;
+            write_word(env, env.arg(1), fullscreen.into())
+        }
         _ => E_NOTIMPL,
     }
 }
 
-fn current_image(
-    env: &mut Env<'_>,
-    graph: u32,
-    info: Option<&adv_device::media::VideoInfo>,
-) -> u32 {
-    let (bih_ptr, dib_out, size_out, timestamp_out) =
-        (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
-    if !readable(env, bih_ptr, 40)
-        || !writable(env, bih_ptr, 40)
-        || !writable(env, dib_out, 4)
-        || !writable(env, size_out, 4)
-        || (timestamp_out != 0 && !writable(env, timestamp_out, 8))
+/// The smallest and largest sizes worth presenting: one pixel, and the screen.
+fn ideal_video_size(env: &mut Env<'_>) -> Outcome {
+    let (smallest, largest) = (env.arg(1), env.arg(2));
+    if (smallest == 0 && largest == 0)
+        || [smallest, largest]
+            .iter()
+            .any(|&pointer| pointer != 0 && !writable(env, pointer, 8))
     {
-        return E_POINTER;
+        return Outcome::Return(E_POINTER);
     }
-    if env.cpu.read_u32(bih_ptr).unwrap_or(0) != 40 {
-        return E_INVALIDARG;
+    if smallest != 0 {
+        write_size(env, smallest, 1, 1);
     }
-    if graph == 0 {
-        return E_UNEXPECTED;
+    if largest == 0 {
+        return Outcome::Return(S_OK);
     }
-    let Some(info) = info else {
-        return VFW_E_NOT_CONNECTED;
-    };
-    let bytes = match video::window::current_image_dib(env, graph, info) {
-        Ok(bytes) => bytes,
-        Err(error) => return error,
-    };
-    if bytes.len() < 40 {
-        return E_FAIL;
-    }
-    let pixels = &bytes[40..];
-    let dib_ptr = adv_os::com::task_alloc(env, pixels.len() as u32);
-    if dib_ptr == 0 {
-        return E_OUTOFMEMORY;
-    }
-    let ok = env.cpu.write(bih_ptr, &bytes[..40]).is_ok()
-        && env.cpu.write(dib_ptr, pixels).is_ok()
-        && env.cpu.write_u32(dib_out, dib_ptr).is_ok()
-        && env.cpu.write_u32(size_out, pixels.len() as u32).is_ok()
-        && (timestamp_out == 0 || write_i64(env, timestamp_out, 0));
-    if !ok {
-        adv_os::com::task_free(env, dib_ptr);
-        return E_POINTER;
-    }
-    S_OK
+    const SM_CXSCREEN: u32 = 0;
+    const SM_CYSCREEN: u32 = 1;
+    video::window::user(
+        env,
+        "GetSystemMetrics",
+        vec![SM_CXSCREEN],
+        move |env, width| {
+            video::window::user(
+                env,
+                "GetSystemMetrics",
+                vec![SM_CYSCREEN],
+                move |env, height| Outcome::Return(write_size(env, largest, width, height)),
+            )
+        },
+    )
 }
 
-fn mixer_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
+/// The picture as presented, letterbox included, at the size of its area, and
+/// its timestamp.
+fn presented_image(env: &Env<'_>, display: &Display) -> Result<(Vec<u8>, i64), u32> {
+    let filter = display.filter;
+    let (graph, info) = presenting(env, filter).ok_or(MF_E_INVALIDREQUEST)?;
+    let state = env.ext.get::<State>();
+    let shown = &state.graphs[&graph].video_shown;
+    let frame = video::latest(env, graph)
+        .filter(|_| state.filters[&filter].state != graph::STOPPED && shown.frames != 0)
+        .ok_or(MF_E_INVALIDREQUEST)?;
+    let time = shown.time;
+    let area = display
+        .area(env)
+        .filter(|rect| rect.width > 0 && rect.height > 0)
+        .unwrap_or_else(|| Rect::image(&info));
+    let (source, shown) = display.place(&info, picture_aspect(env, filter, &info), area);
+    let (width, height) = (area.width as u32, area.height as u32);
+    let layer = VideoLayer {
+        frame,
+        source: adv_device::surface::Rect {
+            x: source.left as u32,
+            y: source.top as u32,
+            w: source.width as u32,
+            h: source.height as u32,
+        },
+        destination: BlitRect {
+            x: shown.left.into(),
+            y: shown.top.into(),
+            w: shown.width as u32,
+            h: shown.height as u32,
+        },
+        background: None,
+        clip: adv_device::surface::Rect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        },
+        canvas: (width, height),
+        visible: true,
+        hide_cursor: false,
+    };
+    let bgra = layer.image().map_err(|_| E_FAIL)?;
+    let image = VideoFrame::from_bgra(width, height, width * 4, bgra.into());
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        ..area
+    };
+    Ok((video::window::dib(&image, whole)?, time))
+}
+
+fn current_image(env: &mut Env<'_>, object: u32) -> Outcome {
+    let (header_out, dib_out, size_out, time_out) =
+        (env.arg(1), env.arg(2), env.arg(3), env.arg(4));
+    if !readable(env, header_out, 40)
+        || !writable(env, header_out, 40)
+        || !writable(env, dib_out, 4)
+        || !writable(env, size_out, 4)
+        || (time_out != 0 && !writable(env, time_out, 8))
+    {
+        return Outcome::Return(E_POINTER);
+    }
+    if env.cpu.read_u32(header_out).unwrap_or(0) != 40 {
+        return Outcome::Return(E_INVALIDARG);
+    }
+    let (mut header, time) = match presented_image(env, display_of(env, object)) {
+        Ok(image) => image,
+        Err(error) => return Outcome::Return(error),
+    };
+    let pixels = header.split_off(40);
+    let size = pixels.len() as u32;
+    task::copy(env, pixels, move |env, dib| {
+        if dib == 0 {
+            return Outcome::Return(E_OUTOFMEMORY);
+        }
+        let written = env.cpu.write(header_out, &header).is_ok()
+            && env.cpu.write_u32(size_out, size).is_ok()
+            && (time_out == 0 || write_i64(env, time_out, time));
+        let output = if written { dib_out } else { 0 };
+        task::hand_over(env, dib, output, |_, hr| Outcome::Return(hr))
+    })
+}
+
+fn mixer_control(env: &mut Env<'_>, object: u32, method: &str) -> u32 {
     let a1 = env.arg(1);
     let a2 = env.arg(2);
     match method {
         "SetStreamZOrder" => {
-            let evr = filter_evr(env, filter).unwrap();
-            if a1 >= evr.streams {
+            let streams = &mut mixer_mut(env, object).streams;
+            if a2 as usize >= streams.len() {
                 return E_INVALIDARG;
             }
-            evr.stream_zorder[a1 as usize] = a2;
-            S_OK
+            // The reference stream stays below every substream.
+            match streams.get_mut(a1 as usize) {
+                Some(stream) if (a1 == 0) == (a2 == 0) => {
+                    stream.order = a2;
+                    S_OK
+                }
+                _ => MF_E_INVALIDREQUEST,
+            }
         }
         "GetStreamZOrder" => {
             if !writable(env, a2, 4) {
                 return E_POINTER;
             }
-            let evr = filter_evr(env, filter).unwrap();
-            if a1 >= evr.streams {
-                return E_INVALIDARG;
+            match mixer_mut(env, object).streams.get(a1 as usize) {
+                Some(&Stream { order, .. }) => write_word(env, a2, order),
+                None => MF_E_INVALIDSTREAMNUMBER,
             }
-            let value = evr.stream_zorder[a1 as usize];
-            write_word(env, a2, value)
         }
         "SetStreamOutputRect" => {
             let rect = match read_norm_rect(env, a2) {
                 Ok(r) => r,
                 Err(e) => return e,
             };
-            if rect.iter().any(|v| !v.is_finite())
-                || rect[0] < 0.0
-                || rect[1] < 0.0
-                || rect[2] > 1.0
-                || rect[3] > 1.0
-                || rect[0] > rect[2]
-                || rect[1] > rect[3]
-            {
+            if !in_picture(rect) {
                 return E_INVALIDARG;
             }
-            let evr = filter_evr(env, filter).unwrap();
-            if a1 >= evr.streams {
-                return E_INVALIDARG;
+            match mixer_mut(env, object).streams.get_mut(a1 as usize) {
+                Some(stream) => {
+                    stream.rect = rect;
+                    S_OK
+                }
+                None => MF_E_INVALIDSTREAMNUMBER,
             }
-            evr.stream_rects[a1 as usize] = rect;
-            S_OK
         }
         "GetStreamOutputRect" => {
             if !writable(env, a2, 16) {
                 return E_POINTER;
             }
-            let evr = filter_evr(env, filter).unwrap();
-            if a1 >= evr.streams {
-                return E_INVALIDARG;
+            match mixer_mut(env, object).streams.get(a1 as usize) {
+                Some(&Stream { rect, .. }) => write_norm_rect(env, a2, rect),
+                None => MF_E_INVALIDSTREAMNUMBER,
             }
-            let rect = evr.stream_rects[a1 as usize];
-            write_norm_rect(env, a2, rect)
         }
         "SetMixingPrefs" => {
-            filter_evr(env, filter).unwrap().mixing_prefs = a1;
+            mixer_mut(env, object).prefs = a1;
             S_OK
         }
         "GetMixingPrefs" => {
-            let prefs = filter_evr(env, filter).unwrap().mixing_prefs;
+            let prefs = mixer_mut(env, object).prefs;
             write_word(env, a1, prefs)
         }
         _ => E_NOTIMPL,
@@ -843,700 +903,4 @@ fn mixer_control(env: &mut Env<'_>, filter: u32, method: &str) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
-    use adv_cpu::backend::{Guest, GuestExt};
-    use adv_device::surface::VideoLayer;
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    use adv_machine::Resume;
-
-    use super::*;
-    use crate::dshow::tests::{DATA, activate, machine, method};
-
-    fn query_raw(
-        m: &mut adv_machine::Machine<adv_cpu::JitCpu>,
-        iface: u32,
-        iid: Iid,
-    ) -> (u32, u32) {
-        m.cpu.write(DATA, &iid).unwrap();
-        m.cpu.write_u32(DATA + 16, 0xdead_beef).unwrap();
-        let hr = method(m, "IBaseFilter::QueryInterface", &[iface, DATA, DATA + 16]);
-        (hr, m.cpu.read_u32(DATA + 16).unwrap())
-    }
-
-    fn query(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, iface: u32, iid: Iid) -> u32 {
-        let (hr, out) = query_raw(m, iface, iid);
-        assert_eq!(hr, S_OK);
-        out
-    }
-
-    fn get_service_raw(
-        m: &mut adv_machine::Machine<adv_cpu::JitCpu>,
-        get_service: u32,
-        service: Iid,
-        iid: Iid,
-    ) -> (u32, u32) {
-        m.cpu.write(DATA, &service).unwrap();
-        m.cpu.write(DATA + 16, &iid).unwrap();
-        m.cpu.write_u32(DATA + 32, 0xdead_beef).unwrap();
-        let hr = method(
-            m,
-            "IMFGetService::GetService",
-            &[get_service, DATA, DATA + 16, DATA + 32],
-        );
-        (hr, m.cpu.read_u32(DATA + 32).unwrap())
-    }
-
-    fn write_norm(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, addr: u32, rect: [f32; 4]) {
-        let mut raw = [0u8; 16];
-        for (i, v) in rect.into_iter().enumerate() {
-            raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        m.cpu.write(addr, &raw).unwrap();
-    }
-
-    fn read_norm(m: &adv_machine::Machine<adv_cpu::JitCpu>, addr: u32) -> [f32; 4] {
-        let mut raw = [0u8; 16];
-        m.cpu.read(addr, &mut raw).unwrap();
-        [
-            f32::from_le_bytes(raw[0..4].try_into().unwrap()),
-            f32::from_le_bytes(raw[4..8].try_into().unwrap()),
-            f32::from_le_bytes(raw[8..12].try_into().unwrap()),
-            f32::from_le_bytes(raw[12..16].try_into().unwrap()),
-        ]
-    }
-
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    fn write_rc(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, addr: u32, rect: [i32; 4]) {
-        let mut raw = [0u8; 16];
-        for (i, v) in rect.into_iter().enumerate() {
-            raw[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-        }
-        m.cpu.write(addr, &raw).unwrap();
-    }
-
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    fn read_rc(m: &adv_machine::Machine<adv_cpu::JitCpu>, addr: u32) -> [i32; 4] {
-        let mut raw = [0u8; 16];
-        m.cpu.read(addr, &mut raw).unwrap();
-        [
-            i32::from_le_bytes(raw[0..4].try_into().unwrap()),
-            i32::from_le_bytes(raw[4..8].try_into().unwrap()),
-            i32::from_le_bytes(raw[8..12].try_into().unwrap()),
-            i32::from_le_bytes(raw[12..16].try_into().unwrap()),
-        ]
-    }
-
-    fn find_pin(m: &mut adv_machine::Machine<adv_cpu::JitCpu>, filter: u32, name: &str) -> u32 {
-        let wide: Vec<u8> = name
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        m.cpu.write(DATA + 64, &wide).unwrap();
-        assert_eq!(
-            method(m, "IBaseFilter::FindPin", &[filter, DATA + 64, DATA]),
-            S_OK
-        );
-        m.cpu.read_u32(DATA).unwrap()
-    }
-
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    fn connect_guest_video(
-        m: &mut adv_machine::Machine<adv_cpu::JitCpu>,
-        input_pin: u32,
-        width: u32,
-        height: u32,
-    ) {
-        use crate::dshow::tests::STACK;
-        use adv_cpu::backend::Reg;
-        let guest_vt = DATA + 1024;
-        let guest_pin = DATA + 1100;
-        let add_ref_ret = DATA + 1200;
-        m.cpu
-            .write(add_ref_ret, &[0xb8, 1, 0, 0, 0, 0xc2, 4, 0])
-            .unwrap();
-        m.cpu.write_u32(guest_vt + 4, add_ref_ret).unwrap();
-        m.cpu.write_u32(guest_pin, guest_vt).unwrap();
-
-        let mt = MediaType::video_rgb(MEDIASUBTYPE_RGB32, width, height, 333_333);
-        let mt_addr = DATA + 256;
-        let fmt_addr = DATA + 512;
-        m.cpu.write(fmt_addr, &mt.format).unwrap();
-        let mut raw_mt = [0u8; MEDIA_TYPE_SIZE as usize];
-        raw_mt[0..16].copy_from_slice(&mt.major);
-        raw_mt[16..32].copy_from_slice(&mt.sub);
-        raw_mt[32..36].copy_from_slice(&1u32.to_le_bytes());
-        raw_mt[40..44].copy_from_slice(&mt.sample_size.to_le_bytes());
-        raw_mt[44..60].copy_from_slice(&mt.format_type);
-        raw_mt[64..68].copy_from_slice(&(mt.format.len() as u32).to_le_bytes());
-        raw_mt[68..72].copy_from_slice(&fmt_addr.to_le_bytes());
-        m.cpu.write(mt_addr, &raw_mt).unwrap();
-
-        let mut env = Env {
-            context: m.sys.current,
-            cpu: &mut m.cpu,
-            sys: &mut m.sys,
-            ext: &mut m.ext,
-            thunk: 0,
-        };
-        let thunk = env
-            .sys
-            .thunks
-            .iter()
-            .find(|(_, t)| t.name == "IPin::ReceiveConnection")
-            .unwrap()
-            .0;
-        env.thunk = thunk;
-        env.cpu.set_reg(Reg::Esp, STACK);
-        for (i, word) in [input_pin, guest_pin, mt_addr].into_iter().enumerate() {
-            env.cpu.write_u32(STACK + 4 + i as u32 * 4, word).unwrap();
-        }
-        let hr = match filter::call(&mut env, Face::Pin, "ReceiveConnection", input_pin).unwrap() {
-            Outcome::Call {
-                target, args, then, ..
-            } => {
-                assert_eq!(target, add_ref_ret);
-                assert_eq!(args, vec![guest_pin]);
-                match then(&mut env, Resume::Returned(1)) {
-                    Outcome::Return(hr) => hr,
-                    _ => panic!("unexpected continuation"),
-                }
-            }
-            Outcome::Return(hr) => hr,
-            _ => panic!("unexpected ReceiveConnection outcome"),
-        };
-        assert_eq!(hr, S_OK);
-    }
-
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    fn receive_rgb32(
-        m: &mut adv_machine::Machine<adv_cpu::JitCpu>,
-        input_pin: u32,
-        pixels: &[u8],
-    ) -> u32 {
-        use crate::dshow::tests::STACK;
-        use adv_cpu::backend::Reg;
-        let mem = query(m, input_pin, IID_IMEMINPUTPIN);
-        let sample_ptr = DATA + 2048;
-        let sample_vt = DATA + 2100;
-        let buf_ptr = DATA + 2300;
-        m.cpu.write(buf_ptr, pixels).unwrap();
-        m.cpu.write_u32(sample_ptr, sample_vt).unwrap();
-
-        // IMediaSample stubs: GetPointer(3), GetTime(5), IsPreroll(7), GetActualDataLength(11).
-        let get_ptr = DATA + 2400;
-        let get_len = DATA + 2416;
-        let get_time = DATA + 2432;
-        let is_preroll = DATA + 2448;
-        m.cpu.write_u32(sample_vt + 3 * 4, get_ptr).unwrap();
-        m.cpu.write_u32(sample_vt + 5 * 4, get_time).unwrap();
-        m.cpu.write_u32(sample_vt + 7 * 4, is_preroll).unwrap();
-        m.cpu.write_u32(sample_vt + 11 * 4, get_len).unwrap();
-
-        let mut env = Env {
-            context: m.sys.current,
-            cpu: &mut m.cpu,
-            sys: &mut m.sys,
-            ext: &mut m.ext,
-            thunk: 0,
-        };
-        let thunk = env
-            .sys
-            .thunks
-            .iter()
-            .find(|(_, t)| t.name == "IMemInputPin::Receive")
-            .unwrap()
-            .0;
-        env.thunk = thunk;
-        env.cpu.set_reg(Reg::Esp, STACK);
-        env.cpu.write_u32(STACK + 4, mem).unwrap();
-        env.cpu.write_u32(STACK + 8, sample_ptr).unwrap();
-        let mut outcome = vmr::input_method(&mut env, input_pin, "Receive").unwrap();
-        loop {
-            match outcome {
-                Outcome::Return(hr) => return hr,
-                Outcome::Call {
-                    target, args, then, ..
-                } => {
-                    let ret = if target == get_ptr {
-                        env.cpu.write_u32(args[1], buf_ptr).unwrap();
-                        S_OK
-                    } else if target == get_len {
-                        pixels.len() as u32
-                    } else if target == get_time {
-                        write_i64(&mut env, args[1], 0);
-                        write_i64(&mut env, args[2], 333_333);
-                        S_OK
-                    } else if target == is_preroll {
-                        S_FALSE
-                    } else {
-                        panic!("unexpected sample call {target:#x}");
-                    };
-                    outcome = then(&mut env, Resume::Returned(ret));
-                }
-                Outcome::Block { .. } => {
-                    let filter = env.ext.get::<State>().pins[&input_pin].filter;
-                    assert!(
-                        env.ext.get::<State>().filters[&filter]
-                            .vmr
-                            .as_ref()
-                            .unwrap()
-                            .prerolled
-                    );
-                    return S_OK;
-                }
-                _ => panic!("unexpected Receive outcome"),
-            }
-        }
-    }
-
-    fn test_machine() -> adv_machine::Machine<adv_cpu::JitCpu> {
-        let mut m = machine();
-        m.ext.insert(VideoProvider {
-            window: |_, _, hwnd| {
-                (hwnd == 0x200).then_some(VideoWindowGeometry {
-                    width: 800,
-                    height: 600,
-                    origin: (10, 20),
-                    canvas: (1024, 768),
-                    visible: true,
-                })
-            },
-            update: |ext, _, _, layer| {
-                let updates = ext.get_or_default::<Vec<Option<VideoLayer>>>();
-                updates.push(layer);
-                Ok(updates.len() as u64)
-            },
-            completed: |_, _| None,
-        });
-        m
-    }
-
-    // spec: MEDIA-VIDEO-16
-    #[test]
-    fn evr_exposes_direct_config_and_service_only_display_and_mixer_interfaces() {
-        let mut m = test_machine();
-        let evr = activate(&mut m, CLSID_ENHANCED_VIDEO_RENDERER, IID_IBASEFILTER);
-        let misc = query(&mut m, evr, vmr::IID_IAMFILTERMISCFLAGS);
-        assert_eq!(
-            method(&mut m, "IAMFilterMiscFlags::GetMiscFlags", &[misc]),
-            1
-        );
-
-        // Display and mixer control MUST NOT be directly QI-able on the filter.
-        assert_eq!(
-            query_raw(&mut m, evr, IID_IMFVIDEODISPLAYCONTROL),
-            (E_NOINTERFACE, 0)
-        );
-        assert_eq!(
-            query_raw(&mut m, evr, IID_IMFVIDEOMIXERCONTROL),
-            (E_NOINTERFACE, 0)
-        );
-        assert_eq!(
-            query_raw(&mut m, evr, IID_IMFVIDEOMIXERCONTROL2),
-            (E_NOINTERFACE, 0)
-        );
-
-        // Direct interfaces.
-        let get_svc = query(&mut m, evr, IID_IMFGETSERVICE);
-        let cfg = query(&mut m, evr, IID_IEVRFILTERCONFIG);
-        let cfg_ex = query(&mut m, evr, IID_IEVRFILTERCONFIGEX);
-        let vr = query(&mut m, evr, IID_IMFVIDEORENDERER);
-
-        assert_eq!(
-            method(
-                &mut m,
-                "IEVRFilterConfigEx::GetNumberOfStreams",
-                &[cfg, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 1);
-        assert_eq!(
-            method(&mut m, "IEVRFilterConfigEx::SetNumberOfStreams", &[cfg, 3]),
-            S_OK
-        );
-        assert_eq!(m.ext.get::<State>().filters[&evr].pins.len(), 3);
-        let _ = find_pin(&mut m, evr, "EVR Input0");
-        let _ = find_pin(&mut m, evr, "EVR Input1");
-        let _ = find_pin(&mut m, evr, "EVR Input2");
-        assert_eq!(
-            method(&mut m, "IEVRFilterConfigEx::SetConfigPrefs", &[cfg_ex, 0x5]),
-            S_OK
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IEVRFilterConfigEx::GetConfigPrefs",
-                &[cfg_ex, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 0x5);
-
-        assert_eq!(
-            method(&mut m, "IMFVideoRenderer::InitializeRenderer", &[vr, 0, 0]),
-            S_OK
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoRenderer::InitializeRenderer",
-                &[vr, 0x100, 0]
-            ),
-            E_NOTIMPL
-        );
-
-        // Services.
-        let (hr, _) = get_service_raw(&mut m, get_svc, GUID_NULL, IID_IMFVIDEODISPLAYCONTROL);
-        assert_eq!(
-            (hr, m.cpu.read_u32(DATA + 32).unwrap()),
-            (MF_E_UNSUPPORTED_SERVICE, 0)
-        );
-        let (hr, _) = get_service_raw(
-            &mut m,
-            get_svc,
-            MR_VIDEO_RENDER_SERVICE,
-            IID_IMFVIDEOMIXERCONTROL,
-        );
-        assert_eq!((hr, m.cpu.read_u32(DATA + 32).unwrap()), (E_NOINTERFACE, 0));
-        let (hr, display) = get_service_raw(
-            &mut m,
-            get_svc,
-            MR_VIDEO_RENDER_SERVICE,
-            IID_IMFVIDEODISPLAYCONTROL,
-        );
-        assert_eq!(hr, S_OK);
-        assert_ne!(display, 0);
-        let (hr, mixer) = get_service_raw(
-            &mut m,
-            get_svc,
-            MR_VIDEO_MIXER_SERVICE,
-            IID_IMFVIDEOMIXERCONTROL2,
-        );
-        assert_eq!(hr, S_OK);
-        assert_ne!(mixer, 0);
-
-        // Mixer control state and validation.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::SetStreamZOrder",
-                &[mixer, 1, 7]
-            ),
-            S_OK
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::GetStreamZOrder",
-                &[mixer, 1, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 7);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::SetStreamZOrder",
-                &[mixer, 9, 1]
-            ),
-            E_INVALIDARG
-        );
-        write_norm(&mut m, DATA, [0.1, 0.2, 0.9, 0.8]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::SetStreamOutputRect",
-                &[mixer, 0, DATA]
-            ),
-            S_OK
-        );
-        write_norm(&mut m, DATA, [0.0, 0.0, 0.0, 0.0]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::GetStreamOutputRect",
-                &[mixer, 0, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(read_norm(&m, DATA), [0.1, 0.2, 0.9, 0.8]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::SetMixingPrefs",
-                &[mixer, 0x3]
-            ),
-            S_OK
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoMixerControl2::GetMixingPrefs",
-                &[mixer, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 0x3);
-
-        // Fullscreen rejection.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetFullscreen",
-                &[display, 0]
-            ),
-            S_OK
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetFullscreen",
-                &[display, 1]
-            ),
-            E_NOTIMPL
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::GetFullscreen",
-                &[display, DATA]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 0);
-    }
-
-    #[cfg(any(not(feature = "gpu"), feature = "media"))]
-    // spec: MEDIA-VIDEO-16
-    #[test]
-    fn evr_preserves_pre_graph_config_and_publishes_frames_and_split_current_image() {
-        let mut m = test_machine();
-        let evr = activate(&mut m, CLSID_ENHANCED_VIDEO_RENDERER, IID_IBASEFILTER);
-        let get_svc = query(&mut m, evr, IID_IMFGETSERVICE);
-        let (hr, display) = get_service_raw(
-            &mut m,
-            get_svc,
-            MR_VIDEO_RENDER_SERVICE,
-            IID_IMFVIDEODISPLAYCONTROL,
-        );
-        assert_eq!(hr, S_OK);
-
-        // Configure before AddFilter and before pin connection.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetVideoWindow",
-                &[display, 0x200]
-            ),
-            S_OK
-        );
-        // Without SetVideoPosition, destination defaults to the owner window's client rect.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::GetVideoPosition",
-                &[display, DATA + 64, DATA + 80],
-            ),
-            S_OK
-        );
-        assert_eq!(read_norm(&m, DATA + 64), [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(read_rc(&m, DATA + 80), [0, 0, 800, 600]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetBorderColor",
-                &[display, 0x0011_2233]
-            ),
-            S_OK
-        );
-        write_norm(&mut m, DATA, [0.25, 0.0, 0.75, 1.0]);
-        write_rc(&mut m, DATA + 16, [0, 0, 400, 400]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetVideoPosition",
-                &[display, DATA, DATA + 16],
-            ),
-            S_OK
-        );
-        // Invalid source rect MUST fail without altering previous values.
-        write_norm(&mut m, DATA + 32, [0.8, 0.0, 0.2, 1.0]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetVideoPosition",
-                &[display, DATA + 32, 0],
-            ),
-            E_INVALIDARG
-        );
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::GetVideoPosition",
-                &[display, DATA + 64, DATA + 80],
-            ),
-            S_OK
-        );
-        assert_eq!(read_norm(&m, DATA + 64), [0.25, 0.0, 0.75, 1.0]);
-        assert_eq!(read_rc(&m, DATA + 80), [0, 0, 400, 400]);
-
-        let graph = activate(&mut m, CLSID_FILTERGRAPH, IID_IFILTERGRAPH2);
-        let control = query(&mut m, graph, IID_IMEDIACONTROL);
-        assert_eq!(
-            method(&mut m, "IFilterGraph2::AddFilter", &[graph, evr, 0]),
-            S_OK
-        );
-
-        // Graph IVideoWindow / IBasicVideo are withheld for EVR graphs.
-        let vw = query(&mut m, graph, IID_IVIDEOWINDOW);
-        let bv = query(&mut m, graph, IID_IBASICVIDEO);
-        assert_eq!(
-            method(&mut m, "IVideoWindow::get_Owner", &[vw, DATA]),
-            E_NOINTERFACE
-        );
-        assert_eq!(
-            method(&mut m, "IBasicVideo2::get_VideoWidth", &[bv, DATA]),
-            E_NOINTERFACE
-        );
-
-        let input_pin = find_pin(&mut m, evr, "EVR Input0");
-        connect_guest_video(&mut m, input_pin, 4, 2);
-
-        // Stream count cannot change while connected.
-        let cfg = query(&mut m, evr, IID_IEVRFILTERCONFIG);
-        assert_eq!(
-            method(&mut m, "IEVRFilterConfigEx::SetNumberOfStreams", &[cfg, 2]),
-            VFW_E_WRONG_STATE
-        );
-
-        // Verify native video size and preserved pre-graph window/position.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::GetNativeVideoSize",
-                &[display, DATA, DATA + 8]
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(DATA).unwrap(), 4);
-        assert_eq!(m.cpu.read_u32(DATA + 4).unwrap(), 2);
-
-        // Source crop [0.25, 0, 0.75, 1] of 4x2 => rect (1,0,2,2), square 2x2 inside 400x400.
-        assert_eq!(method(&mut m, "IMediaControl::Pause", &[control]), S_FALSE);
-        let frame = [
-            0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255, 10, 20, 30, 255,
-            40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
-        ];
-        assert_eq!(receive_rgb32(&mut m, input_pin, &frame), S_OK);
-
-        let layer = m
-            .ext
-            .get::<Vec<Option<VideoLayer>>>()
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            (
-                layer.source.x,
-                layer.source.y,
-                layer.source.w,
-                layer.source.h
-            ),
-            (1, 0, 2, 2)
-        );
-        assert_eq!(
-            (
-                layer.destination.x,
-                layer.destination.y,
-                layer.destination.w,
-                layer.destination.h,
-            ),
-            (10, 20, 400, 400)
-        );
-        assert_eq!(layer.background.unwrap().1, [0x11, 0x22, 0x33, 255]);
-
-        // Switching to PreservePicture with uncropped 4x2 inside 400x400 letterboxes to 400x200.
-        write_norm(&mut m, DATA, [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetVideoPosition",
-                &[display, DATA, 0]
-            ),
-            S_OK
-        );
-        let layer = m
-            .ext
-            .get::<Vec<Option<VideoLayer>>>()
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            (
-                layer.destination.x,
-                layer.destination.y,
-                layer.destination.w,
-                layer.destination.h,
-            ),
-            (10, 120, 400, 200)
-        );
-
-        // AspectRatioMode = 0 stretches to full 400x400.
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::SetAspectRatioMode",
-                &[display, 0]
-            ),
-            S_OK
-        );
-        let layer = m
-            .ext
-            .get::<Vec<Option<VideoLayer>>>()
-            .last()
-            .unwrap()
-            .as_ref()
-            .unwrap();
-        assert_eq!(
-            (
-                layer.destination.x,
-                layer.destination.y,
-                layer.destination.w,
-                layer.destination.h,
-            ),
-            (10, 20, 400, 400)
-        );
-
-        // GetCurrentImage returns BITMAPINFOHEADER separately from CoTaskMemAlloc pixel bytes.
-        let bih = DATA + 300;
-        let dib_out = DATA + 360;
-        let size_out = DATA + 364;
-        let ts_out = DATA + 368;
-        m.cpu.write(bih, &[0u8; 40]).unwrap();
-        m.cpu.write_u32(bih, 40).unwrap();
-        assert_eq!(
-            method(
-                &mut m,
-                "IMFVideoDisplayControl::GetCurrentImage",
-                &[display, bih, dib_out, size_out, ts_out],
-            ),
-            S_OK
-        );
-        assert_eq!(m.cpu.read_u32(bih).unwrap(), 40);
-        assert_eq!(m.cpu.read_u32(bih + 4).unwrap(), 4);
-        assert_eq!(m.cpu.read_u32(bih + 8).unwrap(), 2);
-        let dib_ptr = m.cpu.read_u32(dib_out).unwrap();
-        let dib_size = m.cpu.read_u32(size_out).unwrap();
-        assert_ne!(dib_ptr, 0);
-        assert_eq!(dib_size, 4 * 2 * 4);
-        let mut out_pixels = vec![0u8; dib_size as usize];
-        m.cpu.read(dib_ptr, &mut out_pixels).unwrap();
-        assert_eq!(out_pixels.len(), 32);
-        assert_eq!(m.cpu.read_u32(ts_out).unwrap(), 0);
-        assert_eq!(m.cpu.read_u32(ts_out + 4).unwrap(), 0);
-    }
-}
+mod tests;

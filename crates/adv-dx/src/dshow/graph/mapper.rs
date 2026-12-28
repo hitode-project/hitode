@@ -1,7 +1,7 @@
 //! The graph's filter mapper interfaces. Like quartz, the graph aggregates the
 //! system FilterMapper2, which Wine's quartz provides, creating it on first use.
 use super::*;
-use crate::dshow::host::create_wine;
+use crate::dshow::host::{WINE_QUARTZ, create_wine};
 
 const IID_IFILTERMAPPER: Iid = quartz(0x56a8_68a3);
 pub(super) const IID_IFILTERMAPPER2: Iid = guid(
@@ -47,6 +47,7 @@ pub(crate) fn query(env: &mut Env<'_>, graph: u32, iid: u32, output: u32) -> Out
     let unknown = adv_os::com::IUNKNOWN;
     create_wine(
         env,
+        WINE_QUARTZ,
         CLSID_FILTERMAPPER2,
         controlling,
         unknown,

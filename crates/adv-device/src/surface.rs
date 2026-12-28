@@ -952,6 +952,20 @@ impl VideoLayout {
     }
 }
 impl VideoLayer {
+    /// The composed layer as top-down BGRA of the canvas size, over black.
+    pub fn image(&self) -> Result<Vec<u8>, String> {
+        let (width, height) = self.canvas;
+        size(width, height)?;
+        let mut out = Snapshot {
+            width,
+            height,
+            bgra: [0, 0, 0, 0xff].repeat(width as usize * height as usize),
+            ..Default::default()
+        };
+        self.compose(&mut out)?;
+        Ok(out.bgra)
+    }
+
     pub fn layout(&self, extent: (u32, u32)) -> Result<VideoLayout, String> {
         self.validate()?;
         let mapped;

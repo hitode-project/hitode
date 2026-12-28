@@ -410,34 +410,33 @@ pub(crate) fn file_method(env: &mut Env<'_>, filter: u32, method: &str) -> Outco
             }
             let _ = env.cpu.write_u32(output, 0);
             let source = &state(env).filters[&filter];
-            let mut text = source.source_path.clone();
+            let text = source.source_path.clone();
             let pin = source.pins[0];
             let media_type = state(env).pins[&pin].mt.clone();
             if mt != 0 && !env.cpu.accessible(mt, MEDIA_TYPE_SIZE, Prot::WRITE) {
                 return Outcome::Return(E_POINTER);
             }
-            text.push(0);
-            let bytes: Vec<u8> = text.iter().flat_map(|unit| unit.to_le_bytes()).collect();
-            let pointer = adv_os::com::task_alloc(env, bytes.len() as u32);
-            if pointer == 0 {
-                return Outcome::Return(E_OUTOFMEMORY);
-            }
-            let _ = env.cpu.write(pointer, &bytes);
-            if mt != 0 {
-                let result = match media_type {
-                    Some(mt_value) => mt_value.write(env, mt),
-                    None => env
-                        .cpu
-                        .write(mt, &[0; MEDIA_TYPE_SIZE as usize])
-                        .map_err(|_| E_POINTER),
-                };
-                if let Err(error) = result {
-                    adv_os::com::task_free(env, pointer);
-                    return Outcome::Return(error);
+            task::copy_text(env, text, move |env, name| {
+                if name == 0 {
+                    return Outcome::Return(E_OUTOFMEMORY);
                 }
-            }
-            let _ = env.cpu.write_u32(output, pointer);
-            Outcome::Return(S_OK)
+                let finish = move |env: &mut Env<'_>, hr: u32| {
+                    if hr != S_OK {
+                        return task::free(env, name, move |_| Outcome::Return(hr));
+                    }
+                    let _ = env.cpu.write_u32(output, name);
+                    Outcome::Return(S_OK)
+                };
+                match media_type {
+                    Some(media_type) if mt != 0 => media_type.give(env, mt, finish),
+                    _ => {
+                        if mt != 0 {
+                            let _ = env.cpu.write(mt, &[0; MEDIA_TYPE_SIZE as usize]);
+                        }
+                        finish(env, S_OK)
+                    }
+                }
+            })
         }
         _ => Outcome::Return(E_NOTIMPL),
     }

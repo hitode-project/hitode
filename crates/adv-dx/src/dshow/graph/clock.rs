@@ -2,7 +2,7 @@
 //! member. Until one is set explicitly, leaving Stopped picks the default as
 //! quartz does: the newest member's own clock, else the system clock.
 use super::*;
-use crate::dshow::host::create_wine;
+use crate::dshow::host::{WINE_QUARTZ, create_wine};
 
 const IID_IREFERENCECLOCK: Iid = quartz(0x56a8_6897);
 const CLSID_SYSTEMCLOCK: Iid = amovie(0xe436_ebb1);
@@ -94,6 +94,7 @@ fn member_clock(env: &mut Env<'_>, graph: u32, mut filters: VecDeque<u32>, then:
     let Some(filter) = filters.pop_front() else {
         return create_wine(
             env,
+            WINE_QUARTZ,
             CLSID_SYSTEMCLOCK,
             0,
             IID_IREFERENCECLOCK,

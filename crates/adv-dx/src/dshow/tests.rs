@@ -104,6 +104,39 @@ pub(super) fn query(m: &mut Machine<JitCpu>, object: u32, iid: Iid) -> u32 {
     m.cpu.read_u32(DATA + 128).unwrap()
 }
 
+/// A host that only answers for the guest's module exports.
+pub(super) fn exporting(export: fn(&Env<'_>, &str, &str) -> Option<u32>) -> Host {
+    Host {
+        allocator: crate::interop::GuestAllocator {
+            allocate: |env, len| {
+                let heaps = env.ext.get_mut::<Heaps>();
+                heaps.alloc(env.cpu, &mut env.sys.vm, heaps.process_heap, len, true)
+            },
+            free: |env, pointer| {
+                let heaps = env.ext.get_mut::<Heaps>();
+                heaps.free(env.cpu, &mut env.sys.vm, heaps.process_heap, pointer);
+            },
+        },
+        open: |_, _, _| unreachable!(),
+        demux: |_, _, _| unreachable!(),
+        read: |_, _, _| unreachable!(),
+        close: |_, _| unreachable!(),
+        thread: |_, _| unreachable!(),
+        event: |env| {
+            let event = adv_machine::Object::Event {
+                manual_reset: true,
+                signaled: false,
+            };
+            Ok(env.sys.objects.insert(event))
+        },
+        signal: |_, _, _| unreachable!(),
+        post: |_, _| unreachable!(),
+        media_types: |_, _| unreachable!(),
+        sample: |_, _, _, _| unreachable!(),
+        export,
+    }
+}
+
 pub(crate) fn env(m: &mut Machine<JitCpu>) -> Env<'_> {
     let thunk = m.sys.thunks.iter().next().unwrap().0;
     Env {
@@ -367,7 +400,7 @@ fn completion_and_disabled_notification_follow_quartz() {
 
 /// An expected guest-call argument that matches any value, such as a pointer
 /// the host allocated.
-const ANY: u32 = u32::MAX;
+pub(super) const ANY: u32 = u32::MAX;
 
 /// Enter a quartz method and return its first outcome without resuming it.
 pub(crate) fn start_method(m: &mut Machine<JitCpu>, name: &str, args: &[u32]) -> Outcome {
@@ -395,7 +428,7 @@ pub(crate) fn start_method(m: &mut Machine<JitCpu>, name: &str, args: &[u32]) ->
 
 /// Run a quartz method that calls back into the guest exactly once per item
 /// of `expected`, checking each call's target and arguments.
-fn method_calls(
+pub(super) fn method_calls(
     m: &mut Machine<JitCpu>,
     name: &str,
     args: &[u32],
@@ -424,6 +457,94 @@ fn method_calls(
         Outcome::Return(value) => value,
         _ => panic!("{name} made an unexpected guest call"),
     }
+}
+
+#[test]
+// spec: MEDIA-GRAPH-28
+fn the_application_receives_blocks_from_its_own_allocator() {
+    const ALLOC: u32 = 0x7300_0000;
+    let mut m = machine();
+    let renderer = activate(&mut m, evr::CLSID_ENHANCED_VIDEO_RENDERER, IID_IBASEFILTER);
+    let pin = m.ext.get::<State>().filters[&renderer].pins[0];
+    m.ext.insert(exporting(|_, module, name| {
+        assert_eq!((module, name), ("combase.dll", "CoTaskMemAlloc"));
+        Some(ALLOC)
+    }));
+    let (output, block) = (DATA + 16, DATA + 512);
+    let name = "EVR Input0";
+    let length = (name.len() as u32 + 1) * 2;
+    assert_eq!(
+        method_calls(
+            &mut m,
+            "IPin::QueryId",
+            &[pin, output],
+            &[(ALLOC, &[length], block)]
+        ),
+        S_OK
+    );
+    assert_eq!(m.cpu.read_u32(output).unwrap(), block);
+    assert_eq!(
+        read_wide(&env(&mut m), block, 64),
+        name.encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+// spec: MEDIA-GRAPH-28
+fn a_block_the_application_cannot_receive_is_freed() {
+    const ALLOC: u32 = 0x7300_0000;
+    const FREE: u32 = 0x7300_0001;
+    let mut m = machine();
+    let splitter = activate(&mut m, CLSID_MPEG1_SPLITTER, IID_IBASEFILTER);
+    let input = m.ext.get::<State>().filters[&splitter].pins[0];
+    assert_eq!(method(&mut m, "IPin::EnumMediaTypes", &[input, DATA]), S_OK);
+    let types = m.cpu.read_u32(DATA).unwrap();
+    m.ext.insert(exporting(|_, _, name| match name {
+        "CoTaskMemAlloc" => Some(ALLOC),
+        "CoTaskMemFree" => Some(FREE),
+        _ => None,
+    }));
+    let (blocks, unmapped, fetched) = ([DATA + 512, DATA + 1024], 0x10, DATA + 16);
+    // One type, whose structure and format each take a block.
+    let next = |m: &mut Machine<JitCpu>, output, calls: &[(u32, &[u32], u32)]| {
+        method_calls(
+            m,
+            "IEnumMediaTypes::Next",
+            &[types, 1, output, fetched],
+            calls,
+        )
+    };
+    let structure: (u32, &[u32], u32) = (ALLOC, &[MEDIA_TYPE_SIZE], blocks[0]);
+    assert_eq!(
+        next(&mut m, DATA + 32, &[(ALLOC, &[MEDIA_TYPE_SIZE], 0)]),
+        S_FALSE
+    );
+    let freed = [structure, (FREE, &[blocks[0]], 0)];
+    assert_eq!(next(&mut m, unmapped, &freed), S_FALSE);
+    assert_eq!(m.cpu.read_u32(fetched).unwrap(), 0);
+    // The type it could not give is still the next one.
+    assert_eq!(next(&mut m, DATA + 32, &[structure]), S_OK);
+    assert_eq!(m.cpu.read_u32(DATA + 32).unwrap(), blocks[0]);
+    assert_eq!(m.cpu.read_u32(fetched).unwrap(), 1);
+}
+
+#[test]
+// spec: MEDIA-GRAPH-28
+fn malformed_media_types_are_refused_without_a_guest_free() {
+    let mut m = machine();
+    for pointer in [0, 0x10, 0xffff_fff0] {
+        let mut env = env(&mut m);
+        let outcome = task::delete_media_type(&mut env, pointer, |_| Outcome::Return(7));
+        assert!(matches!(outcome, Outcome::Return(7)));
+    }
+    let mut mt = MediaType::video_rgb(MEDIASUBTYPE_RGB32, 4, 2, 1);
+    mt.format[56..60].copy_from_slice(&i32::MIN.to_le_bytes());
+    assert!(filter::decoded_output(&mt).is_none());
+    mt.format.truncate(80);
+    assert!(filter::decoded_output(&mt).is_none());
+    mt.major = MEDIATYPE_AUDIO;
+    mt.format.truncate(15);
+    assert!(filter::decoded_output(&mt).is_none());
 }
 
 #[test]
@@ -807,6 +928,14 @@ fn aggregated_host_filters_hand_out_their_inner_unknown_and_forward_to_the_outer
             ),
             1
         );
+        if class == evr::CLSID_ENHANCED_VIDEO_RENDERER {
+            m.cpu.write(iid, &evr::IID_IMFVIDEODISPLAYCONTROL).unwrap();
+            let args = [inner, iid, output];
+            assert_eq!(
+                method(&mut m, "IUnknown::QueryInterface", &args),
+                E_NOINTERFACE
+            );
+        }
         assert_eq!(method(&mut m, "IUnknown::Release", &[inner]), 0);
     }
     assert!(m.ext.get::<State>().filters.is_empty());

@@ -28,7 +28,7 @@ const E_FAIL: u32 = 0x8000_4005;
 const ORIGINAL_QUARTZ: &str = adv_dx::dshow::WINE_QUARTZ;
 const ORIGINAL_WMVCORE: &str = "winewmvcore.dll";
 const ORIGINAL_QASF: &str = "wineqasf.dll";
-const ORIGINAL_EVR: &str = "wineevr.dll";
+const ORIGINAL_EVR: &str = adv_dx::dshow::WINE_EVR;
 
 pub fn media_diagnostics(
     ext: &Ext,

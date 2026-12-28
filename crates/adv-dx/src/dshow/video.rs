@@ -36,20 +36,23 @@ pub fn set_video_provider(ext: &mut Ext, provider: VideoProvider) {
     ext.insert(provider);
 }
 
-fn renderer(env: &Env<'_>, graph: u32) -> Option<u32> {
+/// The renderer behind the graph's one video layer: the first connected one,
+/// or the first.
+pub(super) fn renderer(env: &Env<'_>, graph: u32) -> Option<u32> {
     let state = env.ext.try_get::<State>()?;
-    state
+    let mut renderers = state
         .graphs
         .get(&graph)?
         .members
         .iter()
-        .filter_map(|m| m.host)
-        .find(|id| {
-            state
-                .filters
-                .get(id)
-                .is_some_and(|f| f.role == Role::VideoRenderer)
-        })
+        .filter_map(|m| Some((m.host?, state.filters.get(&m.host?)?)))
+        .filter(|(_, f)| f.role == Role::VideoRenderer);
+    let connected = |f: &filter::Filter| f.pins.iter().any(|pin| state.pins[pin].peer != 0);
+    renderers
+        .clone()
+        .find(|(_, f)| connected(f))
+        .or_else(|| renderers.next())
+        .map(|(id, _)| id)
 }
 
 pub(crate) fn available(env: &Env<'_>, graph: u32) -> bool {
@@ -113,6 +116,14 @@ pub(crate) fn owner_geometry(env: &Env<'_>, owner: u32) -> Option<VideoWindowGeo
     (provider.window)(env.ext, &env.sys.objects, owner)
 }
 
+/// What a renderer presented since its graph last left the stopped state.
+#[derive(Default)]
+pub(crate) struct Shown {
+    pub frames: u32,
+    /// The latest frame's timestamp, in 100 ns units.
+    pub time: i64,
+}
+
 fn key(graph: u32) -> u64 {
     (1u64 << 63) | u64::from(graph)
 }
@@ -123,7 +134,11 @@ fn layer(env: &Env<'_>, graph: u32) -> Option<VideoLayer> {
     if !window.visible || window.owner == 0 {
         return None;
     }
-    let geometry = owner_geometry(env, window.owner)?;
+    let mut geometry = owner_geometry(env, window.owner)?;
+    if window.fullscreen {
+        geometry.origin = (0, 0);
+        (geometry.width, geometry.height) = geometry.canvas;
+    }
     if !geometry.visible || geometry.width == 0 || geometry.height == 0 {
         return None;
     }
@@ -270,7 +285,10 @@ pub(crate) fn publish(
         diagnostics.last_frame_width = frame.width;
         diagnostics.last_frame_height = frame.height;
     }
-    state(env).graphs.get_mut(&graph).unwrap().video_frame = Some(frame.into_surface());
+    let g = state(env).graphs.get_mut(&graph).unwrap();
+    g.video_shown.frames += 1;
+    g.video_shown.time = (frame.pts_us * 10) as i64;
+    g.video_frame = Some(frame.into_surface());
     let visible = layer(env, graph).is_some();
     let serial = update(env, graph)?;
     if !visible {
@@ -352,15 +370,8 @@ pub fn pump_video<B: adv_cpu::backend::Backend>(
         let g = &env.ext.get::<State>().graphs[&graph];
         let geometry = owner_geometry(&env, g.video.owner);
         if geometry != g.video_geometry {
-            if let Some(r) = renderer(&env, graph)
-                && env
-                    .ext
-                    .get::<State>()
-                    .filters
-                    .get(&r)
-                    .is_some_and(|f| f.evr.is_some())
-            {
-                super::evr::sync_video(&mut env, r);
+            if let Some(renderer) = renderer(&env, graph) {
+                super::evr::sync_video(&mut env, renderer);
             }
             update(&mut env, graph)
                 .map_err(|hr| format!("DirectShow video window update failed ({hr:#x})"))?;
