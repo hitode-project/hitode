@@ -131,6 +131,7 @@ export const messages: Record<string, [string, string]> = {
   "编码": ["Encoding", "文字コード"],
   "更多操作": ["More actions", "その他の操作"],
   "游戏文件夹": ["Game folder", "ゲームフォルダー"],
+  "系统文件管理器无法打开此文件夹。": ["The system file manager cannot open this folder.", "システムのファイルマネージャーでこのフォルダーを開けません。"],
   "打开所在文件夹": ["Open containing folder", "保存先フォルダーを開く"],
   "编辑标题…": ["Edit title…", "タイトルを編集…"],
   "此游戏的设置…": ["Game settings…", "このゲームの設定…"],

@@ -267,18 +267,18 @@
     outline: none;
   }
   input:focus { border-color: var(--accent); }
-  .row { display: flex; align-items: center; gap: 10px; min-height: 52px; border-bottom: 1px solid var(--line); }
+  .row { display: flex; align-items: center; gap: 10px; min-height: var(--row-height); border-bottom: 1px solid var(--line); }
   .open {
     all: unset;
     flex: 1;
     min-width: 0;
-    min-height: 52px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     gap: 12px;
     cursor: pointer;
   }
-  .row > .quiet, .acts > .quiet { min-height: 44px; padding: 0 12px; box-sizing: border-box; display: inline-flex; align-items: center; }
+  .row > .quiet, .acts > .quiet { min-height: var(--action-height); padding: 0 var(--action-padding); box-sizing: border-box; display: inline-flex; align-items: center; }
   .destructive { color: var(--danger); }
   .problem { margin: 0; scroll-margin-bottom: 84px; }
   .open:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }

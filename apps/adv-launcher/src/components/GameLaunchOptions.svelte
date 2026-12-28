@@ -29,11 +29,11 @@
     border-bottom: 1px solid var(--line);
   }
   summary {
-    min-height: 52px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 14px;
+    font-size: var(--row-size);
     cursor: pointer;
   }
   summary::-webkit-details-marker {

@@ -307,9 +307,9 @@
   .rawbtn {
     all: unset;
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
-    margin-right: -12px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
+    margin-right: var(--outdent);
     display: flex;
     align-items: center;
     gap: 6px;

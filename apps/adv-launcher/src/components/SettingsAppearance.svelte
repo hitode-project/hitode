@@ -137,7 +137,7 @@
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 10px;
-    min-height: 56px;
+    min-height: var(--row-height);
     padding: 10px 0;
     box-sizing: border-box;
     border-bottom: 1px solid var(--line);

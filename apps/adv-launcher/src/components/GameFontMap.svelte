@@ -49,8 +49,8 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 52px;
-    font-size: 14px;
+    min-height: var(--row-height);
+    font-size: var(--row-size);
     cursor: pointer;
     list-style: none;
   }
@@ -76,12 +76,12 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 52px;
+    min-height: var(--row-height);
     border-bottom: 1px solid var(--line);
-    font-size: 14px;
+    font-size: var(--row-size);
   }
   .row.sm {
-    min-height: 44px;
+    min-height: var(--row-height-sm);
     gap: 10px;
   }
   .t {

@@ -47,7 +47,7 @@
   section { margin: 18px 0; }
   h3 { margin: 0 0 4px; font-size: 14px; }
   .destructive { color: var(--danger); }
-  .row { min-height: 56px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); font-size: 14px; }
+  .row { min-height: var(--row-height); display: flex; align-items: center; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--line); font-size: var(--row-size); }
   select { height: 34px; padding: 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--fg); font-size: 14px; }
   :global(:root[data-device="phone"]) select { height: 44px; }
 </style>

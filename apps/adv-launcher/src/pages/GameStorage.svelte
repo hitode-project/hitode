@@ -441,15 +441,6 @@
     background: var(--control-fill);
     color: var(--accent);
   }
-  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:not(.destructive) {
-    border-radius: 99px;
-    background: var(--field);
-    padding-inline: 14px;
-  }
-  :global([data-panels="cards"]) .file-details :is(.shot-row, .cache-row) > .quiet:hover:not(:disabled, .destructive) {
-    background: var(--control-fill);
-    color: var(--accent);
-  }
   :global([data-panels="cards"]) .game { gap: 16px; flex-wrap: nowrap; }
   :global([data-panels="cards"]) .game :global(.cv) { border-radius: 12px; box-shadow: var(--shadow); }
   :global([data-panels="cards"]) .file-location .game h2 { color: var(--fg); font-size: 19px; margin-bottom: 4px; }

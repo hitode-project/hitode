@@ -310,8 +310,3 @@ export function codepagePreview(text: string, from: number, to: number): string 
     return text;
   }
 }
-
-/** Host action: reveal the game's folder in Finder or Explorer. */
-export function revealFolder(path: string): Promise<void> {
-  return call("reveal_path", { path }, undefined);
-}
