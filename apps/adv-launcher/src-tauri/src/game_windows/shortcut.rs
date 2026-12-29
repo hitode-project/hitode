@@ -77,9 +77,138 @@ pub(crate) fn windows_launch_command(app: AppHandle, id: String) -> Result<Strin
     command(&exe, &id, &library.lock().unwrap().games)
 }
 
+fn shortcut_stem(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .take(96)
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let base = clean
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    let port = base
+        .strip_prefix("COM")
+        .or_else(|| base.strip_prefix("LPT"));
+    if clean.is_empty() {
+        "Hitode".into()
+    } else if matches!(
+        base.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || port.is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    {
+        format!("Hitode - {clean}")
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn write_link(path: &Path, exe: &Path, id: &str, icon: &Path) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize, IPersistFile,
+    };
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows::core::{HSTRING, Interface};
+
+    // SAFETY: COM is initialized and balanced on this worker. The interfaces
+    // are released before uninitializing, including on any failed setter.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = (|| {
+            let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+            link.SetPath(&HSTRING::from(exe))?;
+            link.SetArguments(&HSTRING::from(format!("{LAUNCH} {id}")))?;
+            link.SetWorkingDirectory(&HSTRING::from(exe.parent().unwrap()))?;
+            link.SetIconLocation(&HSTRING::from(icon), 0)?;
+            link.cast::<IPersistFile>()?
+                .Save(&HSTRING::from(path), true)
+        })();
+        CoUninitialize();
+        result
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn windows_create_shortcut(app: AppHandle, id: String) -> Result<String, String> {
+    use std::{fs, io};
+    use windows_sys::Win32::UI::Shell::FOLDERID_Desktop;
+    let (title, folder, main) = {
+        let library = app.state::<Mutex<Library>>();
+        let games = &library.lock().unwrap().games;
+        if !allowed(games, &id) {
+            return Err("Choose a game from the library".into());
+        }
+        let game = games
+            .iter()
+            .find(|g| g.id == id && g.setup.is_none())
+            .unwrap();
+        (game.title.clone(), game.folder.clone(), game.exe.clone())
+    };
+    crate::game_storage::worker(move || {
+        let desktop = crate::saves::windows::known_folder(&FOLDERID_Desktop)
+            .ok_or_else(|| io::Error::other("Desktop unavailable"))?;
+        let exe = std::env::current_exe()?;
+        let icon = super::entry(&folder.canonicalize()?, &main)?;
+        let stem = shortcut_stem(&title);
+        for i in 1..=100 {
+            let name = if i == 1 {
+                format!("{stem}.lnk")
+            } else {
+                format!("{stem} ({i}).lnk")
+            };
+            let path = desktop.join(&name);
+            // Reserve a new name so a title collision never overwrites a user's link.
+            match fs::File::create_new(&path) {
+                Ok(file) => drop(file),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+            if let Err(e) = write_link(&path, &exe, &id, &icon) {
+                let _ = fs::remove_file(&path);
+                return Err(io::Error::other(e));
+            }
+            return Ok(name);
+        }
+        Err(io::Error::other("No free shortcut name"))
+    })
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn shortcut_names_stay_on_the_desktop() {
+        assert_eq!(shortcut_stem("../A:B?* ."), "_A_B__");
+        assert_eq!(shortcut_stem("nul.txt"), "Hitode - nul.txt");
+        assert_eq!(shortcut_stem("LPT1"), "Hitode - LPT1");
+        assert_eq!(shortcut_stem("..."), "Hitode");
+        assert_eq!(shortcut_stem(&"試".repeat(300)).chars().count(), 96);
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn shell_link_can_be_saved_to_a_reserved_file() {
+        let path =
+            std::env::temp_dir().join(format!("{}.lnk", crate::save_sets::new_random_id("link")));
+        std::fs::File::create_new(&path).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        write_link(&path, &exe, "test", &exe).unwrap();
+        assert!(path.metadata().unwrap().len() > 0);
+        std::fs::remove_file(path).unwrap();
+    }
 
     // spec: HOST-LIB-14
     #[test]

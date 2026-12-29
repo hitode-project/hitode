@@ -21,7 +21,7 @@
   let showGlossary = $state(false);
 </script>
 
-<Subpage title={t("字幕与翻译")} backLabel={t("返回设置")} grouped>
+<Subpage title={device.windowsNative ? t("词典与词表") : t("字幕与翻译")} backLabel={t("返回设置")} grouped>
   {#if !windows}
     <div class="section-stack">
       <TranslationService bind:saved bind:language />

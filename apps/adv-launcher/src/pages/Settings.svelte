@@ -86,7 +86,7 @@
 
 {#snippet subtitles()}
   <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
-    {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+    {device.windowsNative ? t("词典与词表") : t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
   </button>
 {/snippet}
 

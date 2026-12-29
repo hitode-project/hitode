@@ -109,7 +109,7 @@ lzma-rust2 = { version = "0.23.0", default-features = false, features = ["encode
 [target.'cfg(windows)'.dependencies]
 adv-pe.workspace = true
 tauri = { version = "=2.12.3", features = ["tray-icon"] }
-windows = { version = "0.62.2", features = ["UI_Notifications", "Data_Xml_Dom"] }
+windows = { version = "0.62.2", features = ["UI_Notifications", "Data_Xml_Dom", "Win32_System_Com", "Win32_UI_Shell"] }
 tauri-plugin-single-instance = "2"
 winreg = "0.56.0"
 windows-sys = { version = "0.61.2", features = [

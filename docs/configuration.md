@@ -130,6 +130,8 @@ leaves the installed tool intact.
 - Windows runs both x86 and x64 games. When locale switching is enabled,
   Hitode uses `LEProc.exe` for x86 games and launches x64 games directly.
   You can choose a different executable and profile GUID per program.
+  Choose a profile by name from the adjacent LEConfig.xml (up to 1 MiB),
+  or enter a custom GUID. Missing or unreadable profiles leave manual entry available.
   The tool controls the working directory and may supply its own arguments.
   Existing program selections stay active until you disable them or return
   to the global default. Hitode cannot change the locale of a running game.
@@ -138,9 +140,12 @@ leaves the installed tool intact.
   Installers and alternate files do not start either tool. Hitode skips
   running tools and leaves them open after play.
 
-The Anki controls here use the same deck and connection as **Dictionaries**.
+The Anki controls here use the same deck and connection as **Dictionaries & glossary**,
+where **Paste and look up** searches from the start of the clipboard text.
 
-Use **Copy launch command** to make a Windows shortcut or an entry in another launcher. The command uses
+Use **Create desktop shortcut** in game settings to add a link with the main
+program’s icon. A number distinguishes duplicate names. Use **Copy launch command**
+for another launcher. The command uses
 `--launch` with the registered game ID and follows the ordinary save preflight.
 It always uses the current main program. A path or extra arguments on this
 command line cannot override that choice.

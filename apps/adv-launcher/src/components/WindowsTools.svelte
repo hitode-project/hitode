@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { nav } from "../lib/nav.svelte";
+  import { revealControl } from "../lib/reduced-motion";
   import { onMount } from "svelte";
   import { t } from "../lib/i18n.svelte";
   import { launchLabel, toolIds, tools, windowsTools, type ToolAction, type ToolSettings } from "../lib/windows-tools";
@@ -31,11 +33,18 @@
     }
   }
 
-  onMount(() => { void run({ kind: "list" }); });
+  let heading: HTMLElement;
+  onMount(() => {
+    void run({ kind: "list" });
+    if (nav.visit.focusTools) {
+      nav.visit.focusTools = false;
+      requestAnimationFrame(() => revealControl(heading));
+    }
+  });
 </script>
 
 <section class="sec" aria-labelledby="g-tools">
-  <h2 id="g-tools">{t("外部工具")}</h2>
+  <h2 id="g-tools" bind:this={heading} tabindex="-1">{t("外部工具")}</h2>
   {#each toolIds as tool}
     {@const path = settings?.paths[tool]?.replace(/^\\\\\?\\/, "")}
     {@const name = tools[tool].name}

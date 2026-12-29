@@ -278,9 +278,122 @@ pub(crate) async fn windows_tools(
     .map_err(|_| "tool_settings")?
 }
 
+pub(super) fn valid_guid(guid: &str) -> bool {
+    guid.len() == 36
+        && guid.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+#[derive(Serialize)]
+pub(crate) struct LocaleProfile {
+    name: String,
+    guid: String,
+}
+
+fn profiles(xml: &str) -> Option<Vec<LocaleProfile>> {
+    use quick_xml::{Reader, XmlVersion, events::Event};
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut found = BTreeMap::new();
+    let mut depth = 0;
+    let mut root = false;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(tag) => {
+                if depth == 0 && root {
+                    return None;
+                }
+                root = true;
+                depth += 1;
+                if !tag.local_name().as_ref().eq_ignore_ascii_case("Profile") {
+                    continue;
+                }
+                let mut name = String::new();
+                let mut guid = String::new();
+                for attr in tag.attributes() {
+                    let attr = attr.ok()?;
+                    let value = attr.normalized_value(XmlVersion::Implicit1_0).ok()?;
+                    if attr.key.as_ref().eq_ignore_ascii_case("Name") {
+                        name = value.trim().to_owned();
+                    } else if attr.key.as_ref().eq_ignore_ascii_case("Guid") {
+                        guid = value.trim().to_ascii_lowercase();
+                    }
+                }
+                if !name.is_empty() && valid_guid(&guid) {
+                    found
+                        .entry(guid.clone())
+                        .or_insert(LocaleProfile { name, guid });
+                }
+            }
+            Event::End(_) => depth -= 1,
+            Event::DocType(_) => return None,
+            Event::Text(t) if depth == 0 && !t.as_ref().trim().is_empty() => {
+                return None;
+            }
+            Event::Eof => return (depth == 0 && root).then(|| found.into_values().collect()),
+            _ => {}
+        }
+    }
+}
+
+fn read_profiles(exe: &Path) -> Option<Vec<LocaleProfile>> {
+    use std::io::Read;
+    const LIMIT: u64 = 1024 * 1024;
+    let path = Tool::LocaleEmulator
+        .checked(exe)
+        .ok()?
+        .with_file_name("LEConfig.xml");
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || crate::saves::windows::reparse(&meta) || meta.len() > LIMIT {
+        return None;
+    }
+    let mut xml = String::new();
+    fs::File::open(path)
+        .ok()?
+        .take(LIMIT + 1)
+        .read_to_string(&mut xml)
+        .ok()?;
+    if xml.len() as u64 > LIMIT {
+        return None;
+    }
+    profiles(xml.trim_start_matches('\u{feff}'))
+}
+
+#[tauri::command]
+pub(crate) async fn windows_locale_profiles(exe: PathBuf) -> Vec<LocaleProfile> {
+    tauri::async_runtime::spawn_blocking(move || read_profiles(&exe))
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn profile_list_is_bounded_and_rejects_partial_xml() {
+        let root = std::env::temp_dir().join(crate::save_sets::new_random_id("profiles"));
+        fs::create_dir(&root).unwrap();
+        let exe = root.join("LEProc.exe");
+        let config = root.join("LEConfig.xml");
+        fs::write(&exe, []).unwrap();
+        assert!(read_profiles(&exe).is_none());
+        let xml = r#"<Profiles><Profile Name="A &amp; B" Guid="12345678-1234-1234-1234-1234567890AB"/><Profile Name="Bad" Guid="invalid"/></Profiles>"#;
+        fs::write(&config, xml).unwrap();
+        let list = read_profiles(&exe).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].name, "A & B");
+        assert!(list[0].guid.ends_with("ab"));
+        assert!(profiles(xml.trim_end_matches("</Profiles>")).is_none());
+        fs::write(&config, " ".repeat(1024 * 1024) + xml).unwrap();
+        assert!(read_profiles(&exe).is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     // spec: HOST-LIB-14
     #[test]

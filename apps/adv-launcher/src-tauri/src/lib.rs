@@ -473,6 +473,8 @@ pub fn run() {
         game_windows::start_game,
         game_windows::running_game,
         game_windows::shortcut::windows_take_launch,
+        game_windows::shortcut::windows_create_shortcut,
+        game_windows::tools::windows_locale_profiles,
         game_windows::shortcut::windows_launch_command,
         game_windows::tray::windows_companion,
         game_windows::tools::windows_tools,

@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { launchLabel, toolIds, tools, windowsTools, type ToolSettings, type ToolAction, type Tool } from "../lib/windows-tools";
+  import { nav } from "../lib/nav.svelte";
+  import SelectFace from "./SelectFace.svelte";
+  import { onMount, tick } from "svelte";
+  import { launchLabel, toolIds, windowsTools, type ToolSettings, type ToolAction, type Tool } from "../lib/windows-tools";
   import SettingsSeg from "./SettingsSeg.svelte";
   import { expand } from "../lib/transitions";
   import type { GameForm } from "../lib/settings-form.svelte";
@@ -44,6 +46,53 @@
   onMount(() => {
     if (device.windowsNative) void configure({ kind: "list" });
   });
+
+  type Profile = { guid: string; name: string };
+  let profiles = $state<Profile[]>([]);
+  let custom = $state(false);
+  let guidInput = $state<HTMLInputElement>();
+  const guid = $derived(form.nativeOptions?.localeProfile ?? "");
+  const known = $derived(profiles.find(p => p.guid === guid.toLowerCase()));
+  const choice = $derived(custom ? "custom" : known?.guid ?? (guid ? "custom" : ""));
+
+  $effect(() => {
+    const exe = form.nativeOptions?.localeEmulator || shared;
+    form.exe;
+    profiles = [];
+    custom = false;
+    if (!device.windowsNative || !emulated || !exe) return;
+    let active = true;
+    void call<Profile[]>("windows_locale_profiles", { exe }, []).then(list => {
+      if (active) profiles = list;
+    }).catch(() => { /* Manual GUID entry remains available. */ });
+    return () => { active = false; };
+  });
+
+  async function selectProfile(value: string) {
+    custom = value === "custom";
+    if (!custom) form.nativeOption("localeProfile", value);
+    else {
+      await tick();
+      guidInput?.select();
+    }
+  }
+
+  let shortcut = $state("");
+  let creating = $state(false);
+  async function createShortcut() {
+    if (creating) return;
+    creating = true;
+    error = shortcut = "";
+    try {
+      const name = await call<string>("windows_create_shortcut", { id: form.game.id }, "");
+      if (!name) throw new Error();
+      shortcut = t("已在桌面创建 {0}", name);
+    } catch {
+      error = t("无法创建快捷方式，请检查主程序和桌面写入权限。");
+    } finally {
+      creating = false;
+    }
+  }
 
   let copied = $state("");
   async function copyCommand() {
@@ -125,7 +174,8 @@
         {:else if le}
           <button class="quiet" disabled={saving} onclick={chooseLauncher}>{t("选择 LEProc.exe")}</button>
         {:else if settings}
-          <span class="shared">{t("请先在「设置 → 外部工具」中选择 {0}。", tools[tool].file)}</span>
+          <button class="quiet" aria-label={t("设置 {0}…", label)}
+            onclick={() => nav.go({ name: "settings" }, { focusTools: true })}>{t("去设置…")}</button>
         {/if}
       </div>
     {/each}
@@ -143,13 +193,27 @@
           </button>
         </div>
         <div class="row">
+          <label for={id + "-profiles"}>{t("转区配置")}</label>
+          <SelectFace>
+            <select id={id + "-profiles"} value={choice} onchange={e => selectProfile(e.currentTarget.value)}>
+              <option value="">{t("默认")}</option>
+              {#each profiles as profile (profile.guid)}
+                <option value={profile.guid}>{profile.name}</option>
+              {/each}
+              <option value="custom">{t("自定义 GUID…")}</option>
+            </select>
+          </SelectFace>
+        </div>
+        {#if choice === "custom"}
+        <div class="row">
           <label for={id + "-profile"}>{t("转区配置 GUID")}</label>
           <span class="field input-wrap">
-            <input id={id + "-profile"} dir="ltr" value={form.nativeOptions?.localeProfile ?? ""}
+            <input bind:this={guidInput} id={id + "-profile"} dir="ltr" value={form.nativeOptions?.localeProfile ?? ""}
               placeholder={t("留空使用默认方式")} autocomplete="off" spellcheck={false}
               oninput={e => form.nativeOption("localeProfile", e.currentTarget.value.trim())} />
           </span>
         </div>
+        {/if}
         <p>{t("工作目录和附加参数由 Locale Emulator 配置决定。")}</p>
       </div>
     {/if}
@@ -157,11 +221,17 @@
   <div class="row">
     <span>{t("启动命令")}</span>
     <button class="quiet" onclick={copyCommand}>{t(copied === form.exe ? "已复制" : "复制启动命令")}</button>
+    {#if device.windowsNative}
+      <button class="quiet" disabled={creating} onclick={createShortcut}>{t("创建桌面快捷方式")}</button>
+    {/if}
   </div>
+  {#if shortcut}<p role="status">{shortcut}</p>{/if}
   {#if error}<p role="alert">{error}</p>{/if}
 {/if}
 
 <style>
+  select { max-width: min(52vw, 22rem); }
+  [role="status"] { overflow-wrap: anywhere; color: var(--fg2); }
   .row {
     display: flex;
     align-items: center;

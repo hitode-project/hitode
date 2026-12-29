@@ -39,7 +39,7 @@ pub(crate) fn reparse(meta: &fs::Metadata) -> bool {
     meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_folder(id: &GUID) -> Option<PathBuf> {
     let mut text = std::ptr::null_mut();
     // SAFETY: id and the out pointer live for the call. Shell allocates a
     // NUL-terminated path for the current user, released even on failure.

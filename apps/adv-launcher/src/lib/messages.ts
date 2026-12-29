@@ -1,5 +1,15 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "词典与词表": ["Dictionaries & glossary", "辞書と用語集"],
+  "粘贴并查词": ["Paste and look up", "貼り付けて検索"],
+  "无法读取有效文本，请手动粘贴。": ["Couldn’t read usable text. Paste it manually.", "有効なテキストを読み取れません。手動で貼り付けてください。"],
+  "转区配置": ["Locale profile", "ロケール設定"],
+  "自定义 GUID…": ["Custom GUID…", "GUID を指定…"],
+  "设置 {0}…": ["Configure {0}…", "{0} を設定…"],
+  "去设置…": ["Open settings…", "設定を開く…"],
+  "创建桌面快捷方式": ["Create desktop shortcut", "デスクトップにショートカットを作成"],
+  "已在桌面创建 {0}": ["Created {0} on the desktop", "デスクトップに {0} を作成しました"],
+  "无法创建快捷方式，请检查主程序和桌面写入权限。": ["Couldn’t create the shortcut. Check the main program and desktop permissions.", "作成できません。メインプログラムとデスクトップの書き込み権限を確認してください。"],
   "游戏进程写入": ["Written by the game process", "ゲームプロセスが書き込みました"],
   "游玩期间发生变化，写入来源未知": ["Changed during play, writer unknown", "プレイ中に変更されました。書き込み元は不明です"],
   "存档进程追踪（ETW）": ["Save tracing (ETW)", "セーブのプロセス追跡（ETW）"],

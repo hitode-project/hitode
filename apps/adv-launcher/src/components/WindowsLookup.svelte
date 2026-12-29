@@ -12,7 +12,25 @@
   let lookup = $state.raw<{ offset: number; result?: Lookup }>();
   let request = 0;
 
+  let pasteError = $state("");
+  async function paste() {
+    close();
+    const current = request;
+    try {
+      const value = (await navigator.clipboard.readText()).trim();
+      if (current !== request) return;
+      if (wordStart(value, 0) === undefined) throw new Error();
+      text = value;
+      await search(0);
+    } catch {
+      if (current !== request) return;
+      pasteError = t("无法读取有效文本，请手动粘贴。");
+      field.focus();
+    }
+  }
+
   function close() {
+    pasteError = "";
     request++;
     lookup = undefined;
   }
@@ -50,7 +68,9 @@
     </label>
   {/if}
   <button class="secondary" disabled={wordStart(text, 0) === undefined}>{t("查词")}</button>
+  <button type="button" class="quiet" onclick={paste}>{t("粘贴并查词")}</button>
 </form>
+{#if pasteError}<p role="alert">{pasteError}</p>{/if}
 {#if lookup}
   {@const next = wordStart(text, lookup.offset + (lookup.result?.words[0]?.length || 1))}
   {#key lookup}

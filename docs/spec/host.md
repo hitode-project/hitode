@@ -353,6 +353,8 @@ A scan MUST visit visible subdirectories up to the selected depth, even if an an
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+Desktop shortcuts MUST pass only --launch and a registered, installed game ID to Hitode. Profile discovery reads only the selected tool’s adjacent configuration and never starts it.
+
 An auxiliary program MUST retain the registered main program's save identity. A launch tracked by a Windows job MUST wait for game-folder descendants even when their intermediate launcher exits first.
 
 After a successful launch from Hitode, the visible manager minimizes until the tracked game processes have exited. Restore only the same, still-minimized window. External launches and failed starts leave the manager alone.

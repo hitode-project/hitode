@@ -78,12 +78,7 @@ fn locale_command(le: &Path, exe: &Path, guid: &str, args: &str) -> io::Result<C
     let mut command = Command::new(le);
     command.current_dir(le.parent().unwrap());
     if !guid.is_empty() {
-        if guid.len() != 36
-            || !guid.bytes().enumerate().all(|(i, b)| match i {
-                8 | 13 | 18 | 23 => b == b'-',
-                _ => b.is_ascii_hexdigit(),
-            })
-        {
+        if !super::tools::valid_guid(guid) {
             return Err(io::Error::other("Invalid Locale Emulator profile GUID"));
         }
         command.arg("-runas").arg(guid);
