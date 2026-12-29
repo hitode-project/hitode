@@ -23,6 +23,7 @@ mod evr;
 mod filter;
 mod graph;
 pub(crate) mod host;
+pub mod mf;
 pub use host::{
     DemuxFile, Host, MediaEntry, MediaTypes, Opened, Ranges, ReadFile, Sampled, WINE_EVR,
     WINE_QUARTZ,
@@ -1125,7 +1126,7 @@ pub(crate) fn read_wide(env: &Env<'_>, pointer: u32, max: usize) -> Vec<u16> {
 }
 
 /// Call method `slot` of any COM pointer, host or guest, through its vtable.
-pub(crate) fn guest_call(
+pub fn guest_call(
     env: &mut Env<'_>,
     this: u32,
     slot: u32,

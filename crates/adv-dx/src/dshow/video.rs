@@ -125,6 +125,7 @@ pub(crate) struct Shown {
 }
 
 fn key(graph: u32) -> u64 {
+    // Two graphs in one session can coexist until the previous one detaches.
     (1u64 << 63) | u64::from(graph)
 }
 
@@ -378,4 +379,40 @@ pub fn pump_video<B: adv_cpu::backend::Backend>(
         }
     }
     Ok(deadline)
+}
+
+// spec: MEDIA-MF-1
+#[cfg(test)]
+#[test]
+fn replacing_a_session_graph_retires_only_the_old_layer() {
+    use super::tests::{activate, env, machine};
+    let mut m = machine();
+    let old = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+    let new = activate(&mut m, CLSID_FILTERGRAPH, IID_IGRAPHBUILDER);
+    for graph in [old, new] {
+        state(&mut env(&mut m))
+            .graphs
+            .get_mut(&graph)
+            .unwrap()
+            .media_session = Some(1);
+    }
+    #[derive(Default)]
+    struct Removed(Vec<u64>);
+    set_video_provider(
+        &mut m.ext,
+        VideoProvider {
+            window: |_, _, _| None,
+            update: |ext, _, key, layer| {
+                assert!(layer.is_none());
+                ext.get_or_default::<Removed>().0.push(key);
+                Ok(0)
+            },
+            completed: |_, _| None,
+        },
+    );
+    detach(&mut env(&mut m), old);
+    detach(&mut env(&mut m), new);
+    let removed = &m.ext.get::<Removed>().0;
+    assert_eq!(removed.len(), 2);
+    assert_ne!(removed[0], removed[1]);
 }

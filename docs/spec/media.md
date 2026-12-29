@@ -2,7 +2,7 @@
 
 ID prefix: MEDIA
 
-This spec covers the native audio and video API front ends: DirectSound storage, DirectShow graphs and Windows Media. `adv-dx` implements them, and FFmpeg decodes through `adv-device` when the `media` feature is built.
+This spec covers the native audio and video API front ends: DirectSound storage, DirectShow graphs, Media Foundation and Windows Media. `adv-dx` implements them, and FFmpeg decodes through `adv-device` when the `media` feature is built.
 
 ## Audio APIs
 
@@ -264,6 +264,32 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 **Rule**: `IStreamSample::Update` on a running audio sample MUST clear a supplied event and return `MS_S_PENDING`. The event MUST be signalled once the sample is filled. At the end of the stream the call MUST return `MS_S_ENDOFSTREAM` and signal the event, and a stopped stream MUST leave it alone.
 **Verification**: Test
 **Basis**: Windows 11.
+
+## Media Foundation playback
+
+### MEDIA-MF-1 Session ownership
+
+**Rule**: A session MUST play direct edges from one resolved byte stream to standard audio and video activations through the native graph. Topologies with custom transforms, sinks, mixers or presenters MUST use Wine processing on the same session interface. Replacing a topology MUST retire the old graph without removing the new video layer.
+**Verification**: Test
+**Basis**: [IMFMediaSession::SetTopology](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-imfmediasession-settopology), Wine 11 `dlls/mf/tests/mf.c` and observed byte-stream and renderer calls.
+
+The resolver retains the original stream and supplies presentation descriptors. Host decoding reads it through IMFByteStream on a guest thread. This leaves source readers and custom topologies their original source.
+
+### MEDIA-MF-2 Session commands and events
+
+**Rule**: A session MUST serialize topology resolution, start, pause, stop and close, including commands received during resolution. Synchronous and asynchronous reads MUST share one event queue. Natural completion MUST report MEEndOfPresentation and MESessionEnded only after playback drains (MEDIA-FAIL-3).
+**Verification**: Test
+**Basis**: [Topology status](https://learn.microsoft.com/en-us/windows/win32/api/mfapi/ne-mfapi-mf_topostatus), [BeginGetEvent](https://learn.microsoft.com/en-us/windows/win32/api/mfobjects/nf-mfobjects-imfmediaeventgenerator-begingetevent), Wine 11 media session tests and observed callback subscriptions.
+
+The queue reports topology set before ready. Closing detaches the video layer and stops audio before MESessionClosed. Shutdown rejects further commands and waits for active event delivery before releasing the queue.
+
+### MEDIA-MF-3 Clock and renderer services
+
+**Rule**: The presentation clock MUST follow the host graph, freeze on pause and seek in 100 ns units. Session volume controls MUST apply to its mixer stream. Standard video services MUST share EVR placement and snapshot behavior (MEDIA-VIDEO-17).
+**Verification**: Test
+**Basis**: [IMFMediaSession::Start](https://learn.microsoft.com/en-us/windows/win32/api/mfidl/nf-mfidl-imfmediasession-start), Wine 11 `dlls/evr/tests/evr.c` and observed clock, display and channel-volume calls.
+
+Clock commands use the session command queue. Applications obtain the clock through GetClock and the volume and rate interfaces through GetService. Previously acquired interfaces follow the session when it switches to Wine.
 
 ## Windows Media decoder wrappers
 

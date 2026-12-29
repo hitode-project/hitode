@@ -486,9 +486,28 @@ fn mixer_mut<'a>(env: &'a mut Env<'_>, object: u32) -> &'a mut Mixer {
     }
 }
 
+pub(super) fn set_output_window(env: &mut Env<'_>, filter: u32, hwnd: u32) {
+    let Some(display) = filter_evr(env, filter)
+        .and_then(|evr| evr.services)
+        .map(|s| s.display)
+    else {
+        return;
+    };
+    let rect = video::owner_geometry(env, hwnd).map(|size| Rect {
+        left: 0,
+        top: 0,
+        width: size.width as i32,
+        height: size.height as i32,
+    });
+    let d = display_mut(env, display);
+    d.hwnd = hwnd;
+    d.dest_rect = rect;
+    sync_video(env, filter);
+}
+
 /// `IMFGetService::GetService` of a filter, or of a display, which has the
 /// render service alone.
-fn get_service(env: &mut Env<'_>, object: u32) -> u32 {
+pub(super) fn get_service(env: &mut Env<'_>, object: u32) -> u32 {
     let (service_ptr, riid_ptr, output) = (env.arg(1), env.arg(2), env.arg(3));
     if service_ptr == 0 || riid_ptr == 0 || !writable(env, output, 4) {
         return E_POINTER;

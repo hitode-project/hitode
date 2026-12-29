@@ -159,6 +159,8 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 
 For supported planar 4:2:0 inputs (GFX-COPY-4), the processor service advertises the progressive device and an X8R8G8B8 output. Other device and format queries stay with Wine.
 
+The Media Foundation front associates resolved sources with their streams through the byte-stream handler's BeginCreateObject and EndCreateObject calls (MEDIA-MF-1). Shutdown and final release retire these associations.
+
 ## Static codec kernels
 
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.

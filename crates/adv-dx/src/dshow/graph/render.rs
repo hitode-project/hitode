@@ -384,6 +384,53 @@ fn file(
     )
 }
 
+/// Connect the selected streams of a resolved Media Foundation source to
+/// the same native decoder and renderers as a file graph.
+pub(in crate::dshow) fn media_source(
+    env: &mut Env<'_>,
+    graph: u32,
+    source: filter::Source,
+    video: bool,
+    audio: bool,
+) -> Outcome {
+    let build = match Build::new(env, graph, false) {
+        Ok(build) => build,
+        Err(hr) => {
+            if let Some(handle) = source.file_handle {
+                host::close(env, handle);
+            }
+            return Outcome::Return(hr);
+        }
+    };
+    let splitter = build.splitter;
+    let info = source.info.clone().unwrap();
+    state(env).filters.get_mut(&splitter).unwrap().source = Some(source);
+    if video {
+        if let Err(hr) = member(
+            env,
+            graph,
+            Role::VideoRenderer,
+            evr::CLSID_ENHANCED_VIDEO_RENDERER,
+            "Enhanced Video Renderer",
+        ) {
+            return build.finish(env, hr);
+        }
+        let mt = filter::output_type(MEDIATYPE_VIDEO, &[]);
+        if let Err(hr) = filter::new_pin(env, splitter, OUTPUT, "Video", MEDIATYPE_VIDEO, Some(mt))
+        {
+            return build.finish(env, hr);
+        }
+    }
+    if audio {
+        let mt = filter::splitter_audio_type(&info, &[]);
+        if let Err(hr) = filter::new_pin(env, splitter, OUTPUT, "Audio", MEDIATYPE_AUDIO, Some(mt))
+        {
+            return build.finish(env, hr);
+        }
+    }
+    streams(env, build)
+}
+
 /// Both file sources and guest IAsyncReader sources arrive here with the same
 /// probed splitter outputs and use identical decoder/renderer negotiation.
 fn streams(env: &mut Env<'_>, build: Build) -> Outcome {
@@ -450,7 +497,7 @@ fn plug_streams(
         done[slot] = Some(Stream::Decoded(endpoint(env, decoder, OUTPUT)));
         plug_streams(env, build, outputs, done)
     };
-    if build.target.is_some() {
+    if build.target.is_some() || state(env).graphs[&build.graph].media_session.is_some() {
         return decode(env, build, outputs, done);
     }
     let (graph, existing_only) = (build.graph, build.existing_only);

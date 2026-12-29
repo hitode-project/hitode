@@ -383,6 +383,10 @@ pub(crate) fn apply_volume(env: &mut Env<'_>, graph: u32) {
     } else {
         (base, base * gain(g.balance))
     };
+    apply_gain(env, graph, [left, right]);
+}
+
+pub(super) fn apply_gain(env: &mut Env<'_>, graph: u32, gain: [f32; 2]) {
     let mut streams: Vec<u64> = state(env)
         .sessions
         .values()
@@ -392,7 +396,7 @@ pub(crate) fn apply_volume(env: &mut Env<'_>, graph: u32) {
     streams.extend(super::dmo::audio_streams(env, graph));
     if let Some(sound) = env.ext.try_get_mut::<Sound>() {
         for stream in streams {
-            sound.audio.set_stereo_gain(stream, [left, right]);
+            sound.audio.set_stereo_gain(stream, gain);
         }
     }
 }
@@ -2195,10 +2199,11 @@ mod tests {
         assert_eq!(audio.stream().metrics().ends, 1);
     }
 
-    // spec: MEDIA-FAIL-3
+    // spec: MEDIA-FAIL-3, MEDIA-MF-2
     #[test]
     fn end_retries_pending_pcm_before_sending_end() {
         let (mut m, graph, audio, mut reader) = audio_session();
+        mf::tests::attach(&mut env(&mut m), graph);
         m.ext
             .get_mut::<State>()
             .sessions
@@ -2217,6 +2222,7 @@ mod tests {
         assert!(!s.ended);
         assert_eq!(s.pending_audio.len(), 1);
         assert_eq!(m.ext.get::<State>().graphs[&graph].completed, 0);
+        assert!(!mf::tests::ended(&mut env(&mut m)));
         let Outcome::Block { then, .. } = outcome else {
             panic!("PCM must retry")
         };
@@ -2228,6 +2234,7 @@ mod tests {
         reader.read(&mut [], 0);
         let s = &m.ext.get::<State>().sessions[&1];
         assert!(s.ended && s.pending_audio.is_empty());
+        assert!(mf::tests::ended(&mut env(&mut m)));
         // The first block, those filling the data queue, then the pending one.
         assert_eq!(audio.stream().metrics().queued_blocks, 129);
         assert_eq!(audio.stream().metrics().ends, 1);
