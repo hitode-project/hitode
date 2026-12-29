@@ -375,7 +375,7 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 **Applies to**: Launcher
 **Verification**: Test
 
-Incremental checkpoints during active play, pause and backgrounding MUST update one `sessions` entry per run without double-counting. Paused and backgrounded intervals MUST NOT accrue duration.
+Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
 

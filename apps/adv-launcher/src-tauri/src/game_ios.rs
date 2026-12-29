@@ -113,7 +113,7 @@ impl Host {
     fn checkpoint_playtime(&self) {
         if let (Some(app), Some(playtime)) = (&self.app, &self.playtime) {
             let on_done = begin_background_save_task(app);
-            playtime.checkpoint_with_done(app.clone(), on_done);
+            playtime.checkpoint(app.clone(), on_done);
         }
     }
 
@@ -685,11 +685,10 @@ pub async fn start_game(
             host.save_mode = Some(save_mode);
             host.save_set_id = save_set_for_host;
             host.session_gen = session_gen;
-            host.playtime = Some(playtime.clone());
+            host.playtime = Some(playtime);
             host.playback = Some(playback);
             host.lifecycle.set_overlay_pause(false);
             host.apply_pause();
-            playtime.start_periodic(host_window.app_handle().clone());
             Ok(())
         })?;
         if !script {

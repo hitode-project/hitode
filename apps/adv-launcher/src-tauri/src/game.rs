@@ -422,12 +422,11 @@ pub async fn start_game(
                         host.save_mode = save_mode;
                         host.save_set_id = save_set_for_host;
                         host.session_gen = session_gen;
-                        host.playtime = Some(playtime.clone());
+                        host.playtime = Some(playtime);
                         host.playback = Some(playback);
                         host.paused = false;
                         host.sleeping = false;
                         host.apply_pause();
-                        playtime.start_periodic(host_window.app_handle().clone());
                         // AppKit installs its own quit handler while the app
                         // finishes launching; replace it once a game starts.
                         unsafe {
@@ -760,7 +759,7 @@ impl Host {
 
     fn checkpoint_playtime(&self) {
         if let Some(playtime) = &self.playtime {
-            playtime.checkpoint(self.app.clone());
+            playtime.checkpoint(self.app.clone(), None);
         }
     }
 
@@ -785,16 +784,15 @@ impl Host {
         if let Some(session) = &self.session {
             let background =
                 !NSApplication::sharedApplication(MainThreadMarker::new().unwrap()).isActive();
-            let paused = self.paused
-                || self.sleeping
+            let guest_paused = self.paused
                 || (background
                     && self
                         .playback
                         .as_ref()
                         .is_some_and(|p| p.pause_in_background));
-            session.set_paused(paused);
+            session.set_paused(guest_paused);
             if let Some(playtime) = &self.playtime {
-                playtime.set_paused(paused);
+                playtime.set_paused(guest_paused || self.sleeping);
             }
         }
     }
