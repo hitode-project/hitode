@@ -50,6 +50,9 @@ targets:
         # LAN save sync advertises and discovers `_hitode-sync._tcp`;
         # network games discover servers by `_smb._tcp`.
         NSBonjourServices: [_remotepairing._tcp, _hitode-sync._tcp, _smb._tcp]
+        CFBundleURLTypes:
+          - CFBundleURLSchemes: [hitode-pair]
+        NSCameraUsageDescription: Scan a pairing QR code on another Hitode device to sync saves over your local network.
         NSFaceIDUsageDescription: Verify your identity before revealing, copying or exporting saved API keys.
         NSLocalNetworkUsageDescription: Use the local network for LocalDevVPN JIT, game save sync, games on your own server and translation services you configure.
         # A mouse reports its buttons and wheel instead of posing as a finger.

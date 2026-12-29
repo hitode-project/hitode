@@ -75,6 +75,18 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 | Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to every destination. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
 
+In **Saves & sync**, choose **Show pairing code** on a desktop. On Android
+or iOS, tap **Scan to pair** and point the camera at that QR code. Hitode
+asks for camera access only when scanning. It reads frames locally and
+submits a valid pairing code immediately. If pairing fails, check the network
+and retry before the code expires. Cancel to leave without pairing.
+
+Opening a `hitode-pair://v2` link from the system camera or another app
+shows the destination and fingerprint in **Add device**. Check them before
+tapping **Pair**. Without camera permission, use nearby discovery or enter
+the address and eight-character code manually. If no camera is available,
+Hitode starts nearby discovery.
+
 In **Saves & sync**, test a repository on its row or refresh all statuses.
 Expand pending uploads to review failures, retry a game or open its Saves page.
 Each repository has its own passphrase. WebDAV, S3 and R2 settings can be

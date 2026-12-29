@@ -779,6 +779,8 @@ Subtitle settings travel in protected device heads under the portable work key, 
 **Rule**: LAN save sync MUST authenticate paired peers with hybrid Ed25519 + ML-DSA-87 signatures and encrypt sessions with ephemeral X25519 + ML-KEM-1024 hybrid keys and ChaCha20-Poly1305. Pairing MUST use a short-lived hybrid CPace + ML-KEM-1024 + Argon2id exchange with 128-bit fingerprints, single-use auto-close and lockout after failed guesses. Incoming LAN writes MUST store only verified blobs, write-once manifests and inbox heads without mutating live directories.
 **Verification**: Test
 
+Android and iOS MUST request camera access only for a user-initiated pairing scan. Denied or unavailable cameras MUST leave manual pairing available. In-app scans MUST submit valid pairing links immediately. External `hitode-pair://` links MUST require confirmation after showing the destination and fingerprint, including on cold launch. Both paths MUST accept only printable ASCII v2 pairing links of at most 512 bytes.
+
 Windows retries a busy UDP discovery port until it becomes available or the listener stops. A full refresh or missed heartbeat may try a paired peer's last local address. Without discovery, only authenticated contact can mark that peer online.
 
 An older LAN sequence or a different save under the same sequence MUST NOT receive a successful delivery receipt. Retries can supplement missing sets.

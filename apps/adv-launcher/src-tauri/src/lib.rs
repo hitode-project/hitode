@@ -430,6 +430,8 @@ pub fn run() {
                 sync_lan::save_sync_lan_set_enabled,
                 sync_lan::save_sync_lan_start_pairing,
                 sync_lan::save_sync_lan_stop_pairing,
+                sync_lan::save_sync_scan_pairing_qr,
+                sync_lan::save_sync_take_pairing_link,
                 sync_lan::save_sync_lan_pair_peer,
                 sync_lan::save_sync_lan_remove_peer,
                 sync_lan::save_sync_lan_discover,
@@ -500,6 +502,8 @@ pub fn run() {
         sync_lan::save_sync_lan_set_enabled,
         sync_lan::save_sync_lan_start_pairing,
         sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_scan_pairing_qr,
+        sync_lan::save_sync_take_pairing_link,
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
@@ -761,6 +765,8 @@ pub fn run() {
         sync_lan::save_sync_lan_set_enabled,
         sync_lan::save_sync_lan_start_pairing,
         sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_scan_pairing_qr,
+        sync_lan::save_sync_take_pairing_link,
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
@@ -984,6 +990,8 @@ pub fn run() {
         sync_lan::save_sync_lan_set_enabled,
         sync_lan::save_sync_lan_start_pairing,
         sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_scan_pairing_qr,
+        sync_lan::save_sync_take_pairing_link,
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
@@ -1209,6 +1217,8 @@ pub fn run() {
         sync_lan::save_sync_lan_set_enabled,
         sync_lan::save_sync_lan_start_pairing,
         sync_lan::save_sync_lan_stop_pairing,
+        sync_lan::save_sync_scan_pairing_qr,
+        sync_lan::save_sync_take_pairing_link,
         sync_lan::save_sync_lan_pair_peer,
         sync_lan::save_sync_lan_remove_peer,
         sync_lan::save_sync_lan_discover,
@@ -1270,6 +1280,14 @@ pub fn run() {
     app.run(game::run_event);
     #[cfg(windows)]
     app.run(game_windows::tray::run_event);
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "ios")]
+    app.run(|app, event| {
+        if let tauri::RunEvent::Opened { urls } = event {
+            for url in urls {
+                sync_lan::receive_pairing_link(Some(app), url.as_str());
+            }
+        }
+    });
+    #[cfg(not(any(windows, target_os = "macos", target_os = "ios")))]
     app.run(|_, _| {});
 }

@@ -5910,6 +5910,98 @@ pub async fn save_sync_lan_stop_pairing(app: tauri::AppHandle) -> Result<(), Str
     Ok(())
 }
 
+// A single, consume-once slot also covers links received before WebView startup.
+// Never broadcast the pairing secret or enqueue unbounded input from other apps.
+static PENDING_PAIRING: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(any(mobile, test))]
+fn valid_pairing_link(uri: &str) -> bool {
+    let Some(query) = uri.strip_prefix("hitode-pair://v2?") else {
+        return false;
+    };
+    if uri.len() > 512 || !uri.bytes().all(|b| b.is_ascii_graphic()) {
+        return false;
+    }
+    let mut keys = BTreeSet::new();
+    for item in query.split('&') {
+        let Some((key, value)) = item.split_once('=') else {
+            return false;
+        };
+        if !keys.insert(key)
+            || !match key {
+                "h" => {
+                    !value.is_empty()
+                        && value
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b".:-[]".contains(&c))
+                }
+                "p" => {
+                    value.bytes().all(|c| c.is_ascii_digit())
+                        && value.parse::<u16>().is_ok_and(|p| p != 0)
+                }
+                "k" => value.len() == 8 || (value.len() == 9 && value.as_bytes()[4] == b'-'),
+                "fp" => true,
+                _ => false,
+            }
+        {
+            return false;
+        }
+    }
+    keys.len() == 4 && parse_pairing_input(uri, "").is_ok()
+}
+
+#[cfg(any(mobile, test))]
+fn queue_pairing_link(uri: &str) -> bool {
+    if !valid_pairing_link(uri) {
+        return false;
+    }
+    *PENDING_PAIRING.lock().unwrap() = Some(uri.to_owned());
+    true
+}
+
+#[cfg(mobile)]
+pub fn receive_pairing_link(app: Option<&tauri::AppHandle>, uri: &str) {
+    use tauri::Emitter;
+    if queue_pairing_link(uri)
+        && let Some(app) = app
+    {
+        let _ = app.emit("pairing_link_ready", ());
+    }
+}
+
+#[tauri::command]
+pub fn save_sync_take_pairing_link() -> Option<String> {
+    PENDING_PAIRING.lock().unwrap().take()
+}
+
+#[cfg(mobile)]
+#[tauri::command]
+pub async fn save_sync_scan_pairing_qr(
+    app: tauri::AppHandle,
+) -> Result<tauri_plugin_storage::QrScanResult, String> {
+    use tauri_plugin_storage::{QrScanResult, StorageExt};
+    let result = app.storage().scan_pairing_qr().await?;
+    if let QrScanResult::Scanned { uri } = &result
+        && !valid_pairing_link(uri)
+    {
+        return Err("Invalid pairing QR code".into());
+    }
+    Ok(result)
+}
+
+#[cfg(not(mobile))]
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "lowercase")]
+pub enum QrScanResult {
+    Unavailable,
+}
+
+#[cfg(not(mobile))]
+#[tauri::command]
+pub fn save_sync_scan_pairing_qr() -> QrScanResult {
+    QrScanResult::Unavailable
+}
+
 #[tauri::command]
 pub async fn save_sync_lan_pair_peer(
     app: tauri::AppHandle,
@@ -6147,6 +6239,42 @@ mod tests {
     #[cfg(any(windows, target_os = "android"))]
     mod device;
     mod many;
+
+    // spec: HOST-SAVE-9
+    #[test]
+    fn external_links_are_strict_and_consumed_once() {
+        let uri = format_pairing_uri("192.0.2.1", 12345, "AAAA-BBBB", &"ab".repeat(16));
+        assert!(queue_pairing_link(&uri));
+        let latest = uri.replace("192.0.2.1", "2001:db8::1");
+        assert!(queue_pairing_link(&latest));
+        for bad in [
+            uri.replace("v2", "v1"),
+            uri.replace("12345", "0"),
+            uri.replace("12345", "65536"),
+            uri.replace("AAAABBBB", "AAAABBBU"),
+            uri.replace("192", "user@192"),
+            uri.replace("192", &"a".repeat(512)),
+            uri.replace("192", "例"),
+            format!("{uri}\n"),
+            format!("{uri}&h=other"),
+            format!("{uri}&extra=1"),
+            uri[..uri.len() - 1].to_owned(),
+        ] {
+            assert!(!queue_pairing_link(&bad));
+        }
+        assert_eq!(save_sync_take_pairing_link(), Some(latest));
+        assert_eq!(save_sync_take_pairing_link(), None);
+    }
+
+    // spec: HOST-SAVE-9
+    #[cfg(not(mobile))]
+    #[test]
+    fn desktop_scanner_is_unavailable() {
+        assert_eq!(
+            serde_json::to_value(save_sync_scan_pairing_qr()).unwrap(),
+            serde_json::json!({"status": "unavailable"})
+        );
+    }
 
     use super::*;
     use crate::save_sets::{

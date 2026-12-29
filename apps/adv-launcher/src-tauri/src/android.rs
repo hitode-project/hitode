@@ -631,6 +631,18 @@ pub(crate) fn discover_lan_peers_json(timeout_ms: u32) -> String {
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativePairingLink(
+    mut env: JNIEnv<'_>,
+    _activity: JObject<'_>,
+    uri: jni::objects::JString<'_>,
+) {
+    match env.get_string(&uri) {
+        Ok(value) => crate::sync_lan::receive_pairing_link(APP.get(), &String::from(value)),
+        Err(_) => clear_jni_exception(&mut env, "nativePairingLink"),
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_org_hitode_launcher_MainActivity_nativeSystemDeviceName(
     mut env: JNIEnv<'_>,
     _activity: JObject<'_>,

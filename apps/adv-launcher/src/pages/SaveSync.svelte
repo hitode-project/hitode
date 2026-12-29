@@ -15,9 +15,9 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
-  import { call } from "../lib/bridge";
+  import { call, inTauri } from "../lib/bridge";
   import { revealControl } from "../lib/reduced-motion";
-  import { pairingLink, pairingQr } from "../lib/pairing-qr";
+  import { pairingLink, pairingQr, scannedPairingLink } from "../lib/pairing-qr";
   import {
     newRepository, repositoryBackend, repositoryDraft, repositorySecrets,
     type RepositoryDraft, type RepositoryKind,
@@ -35,7 +35,9 @@
     hasRetryablePending,
     importCloudBundle,
     lanSync,
+    incomingPairing,
     pairLanPeer,
+    scanPairingQr,
     removeLanPeer,
     removeRepository,
     renameSyncDevice,
@@ -77,6 +79,9 @@
   let editingName = $state(false);
   let nameDraft = $state("");
 
+  const canScan = $derived(device.platform === "android" || device.platform === "ios" || (!inTauri && device.phone));
+  let scanHint = $state("");
+  let failedPair = $state(false);
   let addingPeer = $state(false);
   let codeField = $state<HTMLInputElement>();
   let addressField = $state<HTMLInputElement>();
@@ -448,17 +453,58 @@
     }
   }
 
-  async function scanNearby() {
+  function showLink(uri: string) {
+    if (!scannedPairingLink(uri)) return false;
+    peerAddress = uri;
+    peerCode = pasteError = error = notice = scanHint = "";
+    failedPair = false;
+    addingPeer = true;
+    return true;
+  }
+
+  $effect(() => {
+    if (loading || !statusView || busy || !incomingPairing.uri) return;
+    const uri = incomingPairing.uri;
+    incomingPairing.uri = null;
+    // External apps can only prepare a confirmation, never submit a pairing.
+    if (showLink(uri)) void tick().then(() => revealControl(pairButton));
+  });
+
+  async function scanCode() {
+    if (busy) return;
+    busy = true;
+    scanHint = "";
+    try {
+      const result = await scanPairingQr();
+      if (result.status === "cancelled") return;
+      if (result.status === "denied") {
+        scanHint = t("未获得相机权限，请在系统设置中开启相机权限，或使用附近发现与 8 位配对码配对。");
+      } else if (result.status === "unavailable") {
+        scanHint = t("当前设备没有可用相机，请使用扫描附近设备或手动输入配对码。");
+        addingPeer = true;
+        void scanNearby(true);
+      } else if (result.status === "scanned" && showLink(result.uri)) {
+        busy = false;
+        await submitPair();
+        if (failedPair) revealControl(pairButton);
+      }
+    } catch {
+      scanHint = t("无法扫码，请重试或手动配对。");
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function scanNearby(quiet = false) {
     if (discovering) return;
     discovering = true;
-    error = "";
-    notice = "";
+    scannedOnce = true;
+    if (!quiet) error = notice = "";
     try {
       discovered = await discoverLanPeers(1200);
-      scannedOnce = true;
-      await refresh();
+      if (!quiet) await refresh();
     } catch (e) {
-      error = String(e);
+      if (!quiet) error = String(e);
     } finally {
       discovering = false;
     }
@@ -473,8 +519,7 @@
         addressField?.focus();
         return;
       }
-      peerAddress = parsed.uri;
-      peerCode = "";
+      showLink(parsed.uri);
       await tick();
       revealControl(pairButton);
     } catch {
@@ -486,6 +531,7 @@
   async function pickDiscovered(peer: DiscoveredPeer) {
     pasteError = "";
     addingPeer = true;
+    failedPair = false;
     peerAddress = peer.addr;
     peerCode = "";
     notice = "";
@@ -502,8 +548,12 @@
       error = t("请输入另一台设备上显示的 8 位配对码");
       return;
     }
+    failedPair = false;
     await run(async () => {
-      const paired = await pairLanPeer(addr, code);
+      const paired = await pairLanPeer(addr, code).catch((cause) => {
+        failedPair = true;
+        throw cause;
+      });
       addingPeer = false;
       peerAddress = "";
       peerCode = "";
@@ -878,12 +928,22 @@
         <p class="meta">{t("启用后，附近设备可在配对前发现本机。共享游戏需要单独授权。")}</p>
 
         <div class="toolbar">
+          {#if canScan}
+            <button class="primary scan-qr" disabled={busy} onclick={scanCode}>
+              <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none"
+                stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+                <path d="M3 7h4l2-3h6l2 3h4v13H3z" />
+                <circle cx="12" cy="13" r="4" />
+              </svg>
+              {t("扫码配对")}
+            </button>
+          {/if}
           {#if statusView.pairing}
             <button class="quiet" disabled={busy} onclick={() => void closePairingCode()}>
               {t("停止配对")}
             </button>
           {:else}
-            <button class="primary" disabled={busy} onclick={() => void openPairingCode()}>
+            <button class={canScan ? "quiet" : "primary"} disabled={busy} onclick={() => void openPairingCode()}>
               {t("显示配对码")}
             </button>
           {/if}
@@ -893,7 +953,11 @@
             onclick={() => {
               addingPeer = !addingPeer;
               pasteError = "";
-              if (addingPeer) void tick().then(() => revealControl(addressField));
+              failedPair = false;
+              if (addingPeer) {
+                if (!scannedOnce && !discovered.length) void scanNearby(true);
+                void tick().then(() => revealControl(addressField));
+              }
               error = "";
             }}
           >
@@ -904,6 +968,7 @@
           </button>
         </div>
 
+        {#if scanHint}<p class="alert" role="alert">{scanHint}</p>{/if}
         {#if statusView.pairing}
           <div class="pair-card">
             <div class="pair-head">
@@ -916,7 +981,7 @@
                   {#if image}
                     <figure class="pair-qr">
                       <img src={image} alt={t("局域网配对二维码")} draggable="false" />
-                      <figcaption class="meta">{t("扫码后，将配对链接粘贴到另一台设备的“添加设备”中。")}</figcaption>
+                      <figcaption class="meta">{t("在另一台设备的「存档与同步」中点「扫码配对」，或用系统相机扫码打开。")}</figcaption>
                     </figure>
                   {/if}
                 {:catch}
@@ -955,9 +1020,19 @@
               <div class="pair-title">{t("配对局域网设备")}</div>
               <button class="quiet" disabled={busy} onclick={pastePairing}>{t("粘贴配对链接")}</button>
             </div>
-            {#if error}<p class="alert" role="alert">{error}</p>{/if}
+            {#if error}
+              <p class="alert" role="alert">
+                {#if failedPair}{t("配对失败，请确认两台设备在同一局域网内，且配对码仍然有效。")}<br />{/if}
+                {error}
+              </p>
+            {/if}
             {#if pasteError}<p class="alert" role="alert">{pasteError}</p>
-            {:else if previewLink}<p class="meta" role="status">{t("配对链接已就绪 · {0}", previewLink.address)}</p>{/if}
+            {:else if previewLink}
+              <div class="meta link-preview" role="status">
+                {t("配对链接已就绪 · {0}", previewLink.address)}
+                <div>{t("指纹")} · <span class="mono">{previewLink.fingerprint}</span></div>
+              </div>
+            {/if}
             <div class="form-stack">
               <label class="form-row">
                 <span class="meta">{t("设备地址或配对链接")}</span>
@@ -966,7 +1041,7 @@
                   type="text"
                   placeholder="192.168.1.10:54321 / hitode-pair://v2?..."
                   autocomplete="off" autocapitalize="off" spellcheck="false"
-                  bind:this={addressField} oninput={() => (pasteError = "")}
+                  bind:this={addressField} oninput={() => { pasteError = ""; failedPair = false; }}
                   bind:value={peerAddress}
                 />
               </label>
@@ -993,9 +1068,12 @@
                 disabled={busy || !peerAddress.trim() || (!isUriInput && !peerCode.trim())}
                 onclick={() => void submitPair()}
               >
-                {t("配对")}
+                {failedPair ? t("重试") : t("配对")}
               </button>
-              <button class="quiet" disabled={busy} onclick={() => (addingPeer = false)}>
+              <button class="quiet" disabled={busy} onclick={() => {
+                addingPeer = failedPair = false;
+                peerAddress = peerCode = pasteError = error = "";
+              }}>
                 {t("取消")}
               </button>
             </div>
@@ -1573,6 +1651,14 @@
     font-size: 12px;
     color: var(--fg3);
   }
+  .pair-acts .primary { min-height: 44px; }
+  .scan-qr {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .link-preview { overflow-wrap: anywhere; }
   .toolbar {
     display: flex;
     flex-wrap: wrap;

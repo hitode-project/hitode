@@ -121,6 +121,30 @@ class StoragePlugin(private val activity: Activity) : Plugin(activity) {
     private var pendingCancel: String? = null
 
     @Command
+    fun scanPairingQr(invoke: Invoke) {
+        try {
+            startActivityForResult(invoke, Intent(activity, QrScanActivity::class.java), "qrResult")
+        } catch (_: ActivityNotFoundException) {
+            invoke.resolve(JSObject().put("status", "unavailable"))
+        }
+    }
+
+    @ActivityCallback
+    fun qrResult(invoke: Invoke, result: ActivityResult) {
+        val reply = JSObject()
+        val status = when (result.resultCode) {
+            Activity.RESULT_OK -> {
+                reply.put("uri", result.data?.getStringExtra("uri"))
+                "scanned"
+            }
+            QrScanActivity.DENIED -> "denied"
+            QrScanActivity.UNAVAILABLE -> "unavailable"
+            else -> "cancelled"
+        }
+        invoke.resolve(reply.put("status", status))
+    }
+
+    @Command
     fun authorizeCredential(invoke: Invoke) {
         activity.runOnUiThread {
             try {

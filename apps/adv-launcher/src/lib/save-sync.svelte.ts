@@ -460,6 +460,15 @@ export async function stopLanPairing(): Promise<void> {
   await call<void>("save_sync_lan_stop_pairing", {}, undefined);
 }
 
+type QrScanResult = { status: "scanned"; uri: string } | { status: "denied" | "cancelled" | "unavailable" };
+
+export function scanPairingQr(): Promise<QrScanResult> {
+  return callHost<QrScanResult>("save_sync_scan_pairing_qr", {}, { status: "unavailable" });
+}
+
+// Keep credentials out of navigation history and the URL.
+export const incomingPairing = $state<{ uri: string | null }>({ uri: null });
+
 export async function pairLanPeer(address: string, code: string): Promise<TrustedPeer> {
   if (!inTauri) {
     const clean = address.trim();

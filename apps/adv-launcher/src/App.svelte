@@ -2,7 +2,7 @@
   import { untrack } from "svelte";
   import { fly } from "svelte/transition";
   import { t, locale } from "./lib/i18n.svelte";
-  import { call, onHostEvent } from "./lib/bridge";
+  import { call, onHostEvent, subscribeHost } from "./lib/bridge";
   import AndroidStorageBanner from "./components/AndroidStorageBanner.svelte";
   import Icon from "./components/Icon.svelte";
   import JitBanner from "./components/JitBanner.svelte";
@@ -27,7 +27,7 @@
   import { skinAttributes } from "./lib/skins";
   import { appearance, prefs, savePrefs } from "./lib/prefs.svelte";
   import { playtimeTracking } from "./lib/play-sync.svelte";
-  import { cloudSync, lanSync, saveSetupProblem, startSyncCoordinator } from "./lib/save-sync.svelte";
+  import { cloudSync, incomingPairing, lanSync, saveSetupProblem, startSyncCoordinator } from "./lib/save-sync.svelte";
   import { theme } from "./lib/theme.svelte";
   import { spatialNav } from "./lib/spatial-nav.svelte";
   import { updates } from "./lib/updates.svelte";
@@ -71,6 +71,22 @@
   import PhoneLibrary from "./phone/Library.svelte";
   import PhoneReport from "./phone/Report.svelte";
   import PhoneScan from "./phone/Scan.svelte";
+
+  $effect(() => {
+    if (device.platform !== "android" && device.platform !== "ios") return;
+    const takeLink = async () => {
+      const uri = await call<string | null>("save_sync_take_pairing_link", {}, null);
+      if (uri) incomingPairing.uri = uri;
+    };
+    const listener = subscribeHost("pairing_link_ready", takeLink);
+    void listener.ready.then(takeLink);
+    return listener.close;
+  });
+
+  $effect(() => {
+    if (!incomingPairing.uri || library.loading || runs.running) return;
+    if (!["save-sync", "game", "launch"].includes(nav.route.name)) nav.go({ name: "save-sync" });
+  });
 
   $effect(() => {
     if (!device.windowsNative || library.loading) return;

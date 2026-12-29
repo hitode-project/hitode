@@ -34,6 +34,17 @@
 		<string>_hitode-sync._tcp</string>
 		<string>_smb._tcp</string>
 	</array>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>hitode-pair</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSCameraUsageDescription</key>
+	<string>Scan a pairing QR code on another Hitode device to sync saves over your local network.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Verify your identity before revealing, copying or exporting saved API keys.</string>
 	<key>NSLocalNetworkUsageDescription</key>

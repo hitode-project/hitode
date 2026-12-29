@@ -18,6 +18,7 @@ android {
 kotlin { compilerOptions { jvmTarget = JvmTarget.JVM_1_8 } }
 
 dependencies {
+    implementation("com.google.zxing:core:3.5.3")
     implementation(project(":tauri-android"))
     implementation("androidx.appcompat:appcompat:1.6.0")
     implementation("com.fasterxml.jackson.core:jackson-databind:2.15.3")

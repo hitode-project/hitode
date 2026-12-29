@@ -1,4 +1,5 @@
 #sourceLocation(file: "tauri-plugin-storage/StoragePlugin.swift", line: 2)
+import AVFoundation
 import Foundation
 import LocalAuthentication
 import Tauri
@@ -89,6 +90,44 @@ class StoragePlugin: Plugin, UIDocumentPickerDelegate {
 
   deinit {
     for url in picked.values { url.stopAccessingSecurityScopedResource() }
+  }
+
+  @objc public func scanPairingQr(_ invoke: Invoke) {
+    guard let camera = AVCaptureDevice.default(for: .video) else {
+      invoke.resolve(["status": "unavailable"])
+      return
+    }
+    func presentScanner(_ allowed: Bool) {
+      DispatchQueue.main.async {
+        guard allowed else {
+          invoke.resolve(["status": "denied"])
+          return
+        }
+        guard var presenter = self.manager.viewController else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        while let next = presenter.presentedViewController { presenter = next }
+        guard presenter.view.window != nil, !presenter.isBeingDismissed,
+              !(presenter is PairingScanner) else {
+          invoke.resolve(["status": "unavailable"])
+          return
+        }
+        let scanner = PairingScanner()
+        scanner.modalPresentationStyle = .fullScreen
+        scanner.camera = camera
+        scanner.completion = { status, uri in
+          if let uri = uri { invoke.resolve(["status": status, "uri": uri]) }
+          else { invoke.resolve(["status": status]) }
+        }
+        presenter.present(scanner, animated: true)
+      }
+    }
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized: presentScanner(true)
+    case .notDetermined: AVCaptureDevice.requestAccess(for: .video, completionHandler: presentScanner)
+    default: presentScanner(false)
+    }
   }
 
   @objc public func authorizeCredential(_ invoke: Invoke) {
