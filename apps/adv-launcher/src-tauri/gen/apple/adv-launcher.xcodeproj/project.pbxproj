@@ -468,6 +468,8 @@
 		1A254F05463FCD2CA61DF5D8 /* release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				DEAD_CODE_STRIPPING = YES;
+				UNEXPORTED_SYMBOLS_FILE = "$(SRCROOT)/rust-private.exp";
 				DEPLOYMENT_POSTPROCESSING = YES;
 				STRIP_INSTALLED_PRODUCT = YES;
 				STRIP_STYLE = debugging;
@@ -654,6 +656,8 @@
 		FA591512A541A95A3C6C64F7 /* release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				DEAD_CODE_STRIPPING = YES;
+				UNEXPORTED_SYMBOLS_FILE = "$(SRCROOT)/rust-private.exp";
 				DEPLOYMENT_POSTPROCESSING = YES;
 				STRIP_INSTALLED_PRODUCT = YES;
 				STRIP_STYLE = debugging;

@@ -89,6 +89,8 @@ targets:
       groups: [app]
       configs:
         release:
+          DEAD_CODE_STRIPPING: YES
+          UNEXPORTED_SYMBOLS_FILE: $(SRCROOT)/rust-private.exp
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: debugging
@@ -159,6 +161,8 @@ targets:
         OTHER_LDFLAGS: $(inherited) -ladv_jit_helper -liconv -lresolv
       configs:
         release:
+          DEAD_CODE_STRIPPING: YES
+          UNEXPORTED_SYMBOLS_FILE: $(SRCROOT)/rust-private.exp
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: debugging

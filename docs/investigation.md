@@ -111,6 +111,14 @@ front for `ctl tap X Y` and `shot`. Save before `down` force-stops it.
 
 ## Live debugger
 
+For an Android release, extract the matching `*-android-arm64-symbols.zip`
+and point `HITODE_ANDROID_LIB` at its `libadv_launcher.so`. The archive records
+the SHA-256 of the packaged library and retains line tables for `llvm-symbolizer`.
+On Apple platforms use `atos` with `adv-launcher` from `*-macos-arm64-symbols.zip`
+or `Hitode` or `HitodeJIT` from `*-ios-symbols.zip`. Match the UUID to the crash
+report with `xcrun dwarfdump --uuid`. Apple archives retain function names.
+Source lines require a build with debug line tables.
+
 Packaged Wine keeps Hitode's full code identity tables. Guest `dbghelp` falls
 back to exports in the absence of other debug data. To inspect private COFF
 names in the guest, set `ADV_WINE_DIST` to the original pinned distribution

@@ -94,6 +94,11 @@ Apple silicon, run `python3 tools/macos/package_launcher.py android --install`.
 Use `--side-by-side NAME` to keep a release-signed copy installed. Updates
 require the same signing key, so keep your keystore outside the repository.
 
+Android releases use packed relocations with Android RELR tags for API 29.
+Before signing, CI uses [split_symbols.py](../tools/android/split_symbols.py)
+to check the tags, save a debug companion and verify loaded sections,
+symbols and line tables. It recompresses deflated entries with `zipalign -z`.
+
 Check APK alignment and assets with `python3 tools/android/check-apk.py APK`.
 See [Android tests](../tools/android/README.md) and
 [device sessions](investigation.md#development-sessions).
@@ -111,6 +116,10 @@ For TrollStore, install `ldid` and run
 `python3 tools/macos/package_launcher.py ios --trollstore` without a team.
 Install `target/package/ios/Hitode-TrollStore.ipa` through TrollStore and
 launch with JIT. See the [iOS guide](ios.zh-CN.md).
+
+Both iOS release targets enable dead code stripping and make Rust symbols
+local at link time. CI saves both linked images for `atos`, removes local
+symbols from the installation copies and verifies matching UUIDs before signing.
 
 ## Command-line runner
 
@@ -135,6 +144,10 @@ For the launcher app and DMG, run the following on Apple silicon.
 ```sh
 python3 tools/macos/package_launcher.py mac -- pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg
 ```
+
+Release CI keeps the linked executable for symbolication and verifies its UUID
+after stripping local symbols. It uses `libdeflate-gzip` for the macOS update
+archive and compares the decompressed tar stream with the original before signing.
 
 These commands package the standalone runner as `target/macos/ADV.app`.
 
