@@ -55,6 +55,11 @@ Use `--install` for the only connected device or `--install DEVICE` for a specif
 mobile device. With one platform, `-- COMMAND` runs a custom command in
 `apps/adv-launcher` with the same build environment.
 
+Release CI and the local packaging script run [compact.py](../tools/wine/compact.py)
+on the pinned Wine distribution. It removes trailing COFF tables from eligible
+PE32 images, checks section contents and updates PE checksums and identity
+hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
+
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
 

@@ -111,6 +111,11 @@ front for `ctl tap X Y` and `shot`. Save before `down` force-stops it.
 
 ## Live debugger
 
+Packaged Wine keeps Hitode's full code identity tables. Guest `dbghelp` falls
+back to exports in the absence of other debug data. To inspect private COFF
+names in the guest, set `ADV_WINE_DIST` to the original pinned distribution
+before building.
+
 Start `adv-run --debug` or set `ADV_DEBUG=1` for the launcher or runner.
 Attach to the session where the problem occurred.
 

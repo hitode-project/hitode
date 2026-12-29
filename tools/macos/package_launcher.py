@@ -203,7 +203,12 @@ def main(argv: list[str]) -> int:
         return 1
     try:
         try:
-            base = dict(os.environ, ADV_WINE_DIST=str(wine_dist(dict(os.environ))))
+            dist = wine_dist(dict(os.environ))
+            if not os.environ.get('ADV_WINE_DIST'):
+                dist = Path(subprocess.check_output([
+                    sys.executable, ROOT / 'tools/wine/compact.py', dist, ROOT / 'target/wine/player'
+                ], text=True).strip())
+            base = dict(os.environ, ADV_WINE_DIST=str(dist))
         except OSError as error:
             raise ValueError(f'could not download the pinned Wine build ({error}); run again to retry')
         for platform in platforms:

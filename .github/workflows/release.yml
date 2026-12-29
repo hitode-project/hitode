@@ -91,7 +91,12 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/wine"
           python3 tools/release/fetch_wine.py "$RUNNER_TEMP/wine"
-          echo "ADV_WINE_DIST=$RUNNER_TEMP/wine/wine11-sse-strip" >> "$GITHUB_ENV"
+          player="$RUNNER_TEMP/wine/wine11-sse-strip"
+          # Manual rebuilds can target tags predating the packaging tools.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f tools/wine/compact.py ]]; then
+            player=$(python3 tools/wine/compact.py "$player" "$RUNNER_TEMP/player")
+          fi
+          echo "ADV_WINE_DIST=$player" >> "$GITHUB_ENV"
       - name: Build the macOS app
         run: |
           python3 tools/macos/build.py --ffmpeg-only
