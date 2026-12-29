@@ -17,6 +17,7 @@ memchr = "2"
 thiserror.workspace = true
 
 [target.'cfg(unix)'.dependencies]
+icu_normalizer = { version = "2.3", default-features = false, features = ["compiled_data"] }
 libc = "0.2"
 
 [build-dependencies]
