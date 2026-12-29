@@ -1,5 +1,6 @@
 """Authored ELF/ZIP fixtures for check-apk.py; run with unittest, no SDK needed."""
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import struct
 import tempfile
@@ -9,6 +10,9 @@ import zipfile
 spec = importlib.util.spec_from_file_location("check_apk", Path(__file__).with_name("check-apk.py"))
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
+spec = importlib.util.spec_from_file_location("split_symbols", Path(__file__).with_name("split_symbols.py"))
+symbols = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(symbols)
 
 
 def elf(alignment=16384, *, wide=True, order="<", address=0):
@@ -34,6 +38,71 @@ def add_library(archive, name, data, *, aligned=True, compressed=False):
 
 
 class ApkTests(unittest.TestCase):
+    # spec: AND-APP-2, AND-APP-19
+    def test_replacing_library_drops_only_its_old_zip_padding(self):
+        source, player = BytesIO(), BytesIO()
+        with zipfile.ZipFile(source, "w") as apk:
+            add_library(apk, symbols.LIB, b"original", compressed=True)
+            add_library(apk, "assets/wine.xz", b"wine")
+        with zipfile.ZipFile(source) as apk:
+            symbols.write_player(apk, player, b"stripped")
+            self.assertTrue(apk.getinfo(symbols.LIB).extra)
+            self.assertEqual(apk.read(symbols.LIB), b"original")
+            with zipfile.ZipFile(player) as out:
+                self.assertEqual(out.read(symbols.LIB), b"stripped")
+                self.assertEqual(out.getinfo(symbols.LIB).extra, b"")
+                self.assertEqual(out.getinfo(symbols.LIB).compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(out.read("assets/wine.xz"), b"wine")
+                self.assertEqual(out.getinfo("assets/wine.xz").extra, apk.getinfo("assets/wine.xz").extra)
+                self.assertEqual(out.getinfo("assets/wine.xz").compress_type, zipfile.ZIP_STORED)
+
+    # spec: AND-APP-2, REPORT-SITE-1
+    def test_split_preserves_loaded_bytes_and_symbol_addresses(self):
+        def image(*, code=b"CODE", address=4096, stripped=False, padding=b"", line=b"line"):
+            sections = [
+                (b"", 0, 0, b""),
+                (b".text", 1, 6, code),
+                (b".shstrtab", 3, 0, b""),
+                (b".dynamic", 6, 0, struct.pack("<6Q", 0x6fffe000, 1024, 0x6fffe001, 8, 0x6fffe003, 8)),
+            ]
+            if not stripped:
+                sections.extend([
+                    (b".symtab", 2, 0, struct.pack("<IBBHQQ", 1 + len(padding), 2, 0, 1, address, 4)),
+                    (b".strtab", 3, 0, b"\0" + padding + b"handler\0"),
+                    (b".debug_line", 1, 0, line),
+                ])
+            names = b"".join(name + b"\0" for name, *_ in sections)
+            data = elf()
+            struct.pack_into("<H", data, 18, 183)
+            struct.pack_into("<Q", data, 40, 128)
+            struct.pack_into("<HHH", data, 58, 64, len(sections), 2)
+            data.extend(bytes(64 * len(sections)))
+            for i, (name, kind, flags, payload) in enumerate(sections):
+                if i == 2:
+                    payload = names
+                struct.pack_into("<IIQQQQ", data, 128 + i * 64, names.index(name), kind, flags,
+                                 4096 if flags else 0, 124 if flags else len(data), len(payload))
+                if not flags:
+                    data.extend(payload)
+            data[124:128] = code
+            return bytes(data)
+
+        original, player = image(), image(stripped=True)
+        symbols.check_release(original)
+        with self.assertRaisesRegex(ValueError, "RELR"):
+            symbols.check_release(original.replace(struct.pack("<Q", 0x6fffe000), bytes(8)))
+        with self.assertRaisesRegex(ValueError, "source line"):
+            symbols.check_release(player)
+        with self.assertRaisesRegex(ValueError, "changed debug section"):
+            symbols.verify(original, player, image(line=b"DIFF"))
+        symbols.verify(original, player, image(padding=b"unused\0"))
+        with self.assertRaisesRegex(ValueError, "changed loaded section"):
+            symbols.verify(original, image(stripped=True, code=b"DIFF"), original)
+        with self.assertRaisesRegex(ValueError, "changed symbol records"):
+            symbols.verify(original, player, image(address=4097))
+        with self.assertRaisesRegex(ValueError, "unsplit"):
+            symbols.verify(original, original, original)
+
     # spec: AND-APP-2
     def test_all_libraries_are_checked(self):
         with tempfile.TemporaryDirectory() as directory:

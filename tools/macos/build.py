@@ -42,22 +42,23 @@ def ndk_toolchain() -> Path:
 
 
 def configure(profile: dict, prefix: Path, mobile: str | None = None) -> list[str]:
+    sections = '-ffunction-sections -fdata-sections'
     if mobile == 'ios':
         sdk = subprocess.run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], check=True,
                              capture_output=True, text=True).stdout.strip()
         flags = f"-arch arm64 -mios-version-min={profile['minimum_ios']}"
         target = ['--enable-cross-compile', '--target-os=darwin', '--arch=aarch64',
                   '--cc=xcrun --sdk iphoneos clang', f'--sysroot={sdk}',
-                  f'--extra-cflags={flags}', f'--extra-ldflags={flags}']
+                  f'--extra-cflags={flags} {sections}', f'--extra-ldflags={flags}']
     elif mobile == 'android':
         # FFmpeg embeds its configure arguments in every archive. Keep the
         # checkout and the NDK path out of libraries shared with other hosts.
         prefix = Path('/hitode-ffmpeg')
         target = ['--enable-cross-compile', '--target-os=android', '--arch=aarch64',
-                  f"--cc=aarch64-linux-android{profile['minimum_android']}-clang",
+                  f"--cc=aarch64-linux-android{profile['minimum_android']}-clang", f'--extra-cflags={sections}',
                   '--ar=llvm-ar', '--nm=llvm-nm', '--ranlib=llvm-ranlib', '--strip=llvm-strip']
     else:
-        target = [f"--extra-cflags=-mmacosx-version-min={profile['minimum_macos']}",
+        target = [f"--extra-cflags=-mmacosx-version-min={profile['minimum_macos']} {sections}",
                   f"--extra-ldflags=-mmacosx-version-min={profile['minimum_macos']}"]
     media = ['--enable-demuxer=mov', '--enable-decoder=aac', '--enable-parser=aac']
     if mobile != 'android':
@@ -165,10 +166,18 @@ def build(jobs: int, ffmpeg_only: bool, mobile: str | None = None) -> dict:
             wine = (f"export ADV_WINE_DIST={shlex.quote(str(Path(wine_dist).resolve()))}\n"
                     if wine_dist else '')
             libclang = os.environ.get('LIBCLANG_PATH', '/Library/Developer/CommandLineTools/usr/lib')
+            # Xcode may drop the release profile chosen when creating the wrapper.
+            # Preserve it as a fallback, allowing explicit Cargo overrides later.
+            defaults = ''
+            if mobile == 'ios':
+                for name in ('CARGO_PROFILE_RELEASE_STRIP', 'CARGO_PROFILE_RELEASE_DEBUG'):
+                    if value := os.environ.get(name):
+                        defaults += f'export {name}=${{{name}:-{shlex.quote(value)}}}\n'
             wrapper.write_text('#!/bin/sh\n'
                                f"export FFMPEG_DIR='{prefix}'\n"
                                f"{wine}"
                                f"export LIBCLANG_PATH={shlex.quote(libclang)}\n"
+                               f"{defaults}"
                                "export CARGO_PROFILE_RELEASE_STRIP=\"${CARGO_PROFILE_RELEASE_STRIP:-symbols}\"\n"
                                "if [ \"$CARGO_PROFILE_RELEASE_STRIP\" = 'symbols' ]; then\n"
                                "  export CARGO_PROFILE_RELEASE_DEBUG=\"${CARGO_PROFILE_RELEASE_DEBUG:-0}\"\n"

@@ -343,7 +343,10 @@ pub fn query(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             entry[48..56].copy_from_slice(
                 &optical
                     .as_ref()
-                    .map_or(metadata.blocks() * 512, |entry| entry.allocated)
+                    .map_or_else(
+                        || crate::file::bundled::allocated(&metadata),
+                        |entry| entry.allocated,
+                    )
                     .to_le_bytes(),
             );
             entry[56..60].copy_from_slice(&basic[32..36]);

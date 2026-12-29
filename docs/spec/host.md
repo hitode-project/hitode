@@ -235,8 +235,17 @@ De-dithering expands source damage by two pixels before model and output damage 
 
 ### HOST-SES-12 Player execution lifetime
 
-**Rule**: The player MUST run at most one Wine session on its persistent execution owner. Idle execution MUST block without polling. Bundled Wine files MUST be prepared off the UI thread before game startup, without selecting the built-in stack when unavailable.
-Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
+**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream completely before publishing the installation's ready marker.
+**Verification**: Test
+
+### HOST-SES-15 Deferred Wine files
+
+**Rule**: Deferred Wine files MUST retain length and identity across prefix aliases and return to sparse storage after failed publication. The player MUST verify block and file contents before granting read access and prepare files before opens permitting data, permission or ownership changes. Cache reclamation MUST spare the startup set and MUST NOT run while the installation is in use.
+**Verification**: Test
+
+### HOST-SES-16 Wine module history
+
+**Rule**: The player MUST record the finished session's module usage in memory before the next launch. Background saves MUST NOT change active tracking or overwrite newer history with older observations.
 **Verification**: Test
 
 ### HOST-SES-13 Interactive scheduling
@@ -761,7 +770,7 @@ Devices are looked for at the same time, so that absent ones cost no more than o
 
 ### HOST-PKG-7 Complete package inputs
 
-**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper it runs through MUST carry that Wine installation.
+**Rule**: A local launcher package build MUST bundle a complete Wine installation: the one `ADV_WINE_DIST` names, otherwise the pinned build. It MUST stop before compiling when that installation, or a platform toolchain it needs, is missing. The Cargo wrapper MUST carry that Wine installation and preserve explicit release strip and debug settings through Xcode.
 **Applies to**: macOS, iOS, Android
 **Verification**: Test
 

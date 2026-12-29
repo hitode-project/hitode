@@ -19,6 +19,7 @@ dependencies = [
  "adv-unicorn",
  "bytemuck",
  "iced-x86",
+ "miniz_oxide 0.9.1",
  "sha2 0.10.9",
 ]
 
@@ -131,6 +132,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "libc",
+ "lzma-rust2",
  "ndk-sys",
  "objc2",
  "objc2-core-foundation",
@@ -220,6 +222,8 @@ dependencies = [
  "adv-codepage",
  "adv-display",
  "adv-gpu",
+ "adv-nt",
+ "adv-pe",
  "adv-report",
  "adv-shell",
  "argon2",

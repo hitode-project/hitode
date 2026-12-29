@@ -1,5 +1,5 @@
 # Builds a version tag into a draft release: the macOS DMG, both iOS IPAs,
-# the signed Android APK, license texts, the Wine source and checksums.
+# the signed Android APK, symbols, license texts, Wine source and checksums.
 # Each platform produces its own artifacts. Only the draft waits for all three.
 name: Release
 
@@ -91,8 +91,15 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/wine"
           python3 tools/release/fetch_wine.py "$RUNNER_TEMP/wine"
-          echo "ADV_WINE_DIST=$RUNNER_TEMP/wine/wine11-sse-strip" >> "$GITHUB_ENV"
+          player="$RUNNER_TEMP/wine/wine11-sse-strip"
+          # Manual rebuilds can target tags predating the packaging tools.
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f tools/wine/compact.py ]]; then
+            player=$(python3 tools/wine/compact.py "$player" "$RUNNER_TEMP/player")
+          fi
+          echo "ADV_WINE_DIST=$player" >> "$GITHUB_ENV"
       - name: Build the macOS app
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           python3 tools/macos/build.py --ffmpeg-only
           cd apps/adv-launcher
@@ -102,7 +109,14 @@ jobs:
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage"
           ditto target/aarch64-apple-darwin/release/bundle/macos/Hitode.app "$stage/Hitode.app"
-          strip -x "$stage/Hitode.app/Contents/MacOS/adv-launcher"
+          image="$stage/Hitode.app/Contents/MacOS/adv-launcher"
+          symbols="$RUNNER_TEMP/dist/Hitode-$VERSION-macos-arm64-symbols.zip"
+          uuid=$(xcrun dwarfdump --uuid "$image")
+          test -n "$uuid"
+          zip -qjX "$symbols" "$image"
+          python3 tools/privacy/scan.py --artifacts "$symbols"
+          strip -x "$image"
+          test "$uuid" = "$(xcrun dwarfdump --uuid "$image")"
           codesign --force --sign - --options runtime \
             --entitlements apps/adv-launcher/src-tauri/macos.entitlements "$stage/Hitode.app"
           codesign --verify --strict "$stage/Hitode.app"
@@ -113,8 +127,12 @@ jobs:
           codesign --verify --strict "$mount/Hitode.app"
           python3 tools/privacy/scan.py --artifacts "$mount"
           hdiutil detach -quiet "$mount"
-          COPYFILE_DISABLE=1 tar -czf "$RUNNER_TEMP/dist/Hitode-$VERSION-macos-arm64.app.tar.gz" \
-            -C "$stage" Hitode.app
+          # Preserve the gzip format understood by installed updaters.
+          brew install libdeflate
+          archive="$RUNNER_TEMP/dist/Hitode-$VERSION-macos-arm64.app.tar.gz"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/update.tar" -C "$stage" Hitode.app
+          libdeflate-gzip -12 -c "$RUNNER_TEMP/update.tar" > "$archive"
+          gzip -dc "$archive" | cmp "$RUNNER_TEMP/update.tar" -
       - name: Collect license texts
         run: |
           cargo fetch --locked --manifest-path apps/adv-launcher/src-tauri/Cargo.toml
@@ -145,6 +163,8 @@ jobs:
       - *install-launcher
       - *fetch-wine
       - name: Build the iOS app
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           python3 apps/adv-launcher/scripts/icons.py
           python3 tools/macos/build.py --ios
@@ -154,12 +174,28 @@ jobs:
           cp src-tauri/gen/apple/build/arm64/Hitode.ipa "$ipa"
           unzip -q "$ipa" -d "$RUNNER_TEMP/ipa"
           if codesign -dv "$RUNNER_TEMP/ipa/Payload/Hitode.app" 2>/dev/null; then echo "tauri signed the IPA"; exit 1; fi
+          # Keep both original linked images for atos, including local Rust names.
+          cd "$RUNNER_TEMP/ipa"
+          app=Payload/Hitode.app
+          helper="$app/PlugIns/HitodeJIT.appex/HitodeJIT"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ! -f "$helper" ]]; then
+            cp "$ipa" "$RUNNER_TEMP/Hitode-player.ipa"
+            exit 0
+          fi
+          for image in "$app/Hitode" "$helper"; do
+            uuid=$(xcrun dwarfdump --uuid "$image")
+            test -n "$uuid"
+            zip -qjX "$RUNNER_TEMP/dist/Hitode-$VERSION-ios-symbols.zip" "$image"
+            strip -x "$image"
+            test "$uuid" = "$(xcrun dwarfdump --uuid "$image")"
+          done
+          ditto -c -k --keepParent Payload "$RUNNER_TEMP/Hitode-player.ipa"
 
       - name: Sign the iOS IPAs with their entitlements
         run: |
           brew install ldid
           dist="$RUNNER_TEMP/dist"
-          unsigned="$RUNNER_TEMP/Hitode-unsigned.ipa"
+          unsigned="$RUNNER_TEMP/Hitode-player.ipa"
           # A manual rerun can select a tag that published the unsigned IPA.
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && ! -f tools/ios/sign_ipa.py ]]; then
             cp "$unsigned" "$dist/Hitode-$VERSION-ios-unsigned.ipa"
@@ -213,12 +249,23 @@ jobs:
       - *fetch-wine
       - name: Build the Android APK
         run: |
+          split="$GITHUB_WORKSPACE/tools/android/split_symbols.py"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f "$split" ]]; then
+            export CARGO_PROFILE_RELEASE_STRIP=none
+            export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+          fi
           python3 tools/macos/build.py --android
           cd apps/adv-launcher
           PATH="$GITHUB_WORKSPACE/target/android-ffmpeg/bin:$PATH" \
             pnpm tauri android build --ci --apk --target aarch64
-          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -P 16 4 \
-            src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk \
+          apk=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          if [[ "$CARGO_PROFILE_RELEASE_STRIP" == none ]]; then
+            python3 "$split" "$apk" "$RUNNER_TEMP/player.apk" \
+              "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-symbols.zip" \
+              "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+            apk="$RUNNER_TEMP/player.apk"
+          fi
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -f -z -P 16 4 "$apk" \
             "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-unsigned.apk"
           python3 "$GITHUB_WORKSPACE/tools/android/check-apk.py" "$RUNNER_TEMP/dist/Hitode-$VERSION-android-arm64-unsigned.apk"
 
@@ -338,6 +385,9 @@ jobs:
           version="${TAG#v}"
           out="$RUNNER_TEMP/release"
           mkdir -p "$out"
+          if [[ "$GITHUB_EVENT_NAME" != workflow_dispatch || -f tools/android/split_symbols.py ]]; then
+            cp "$RUNNER_TEMP"/artifacts/android/*-symbols.zip "$out/"
+          fi
           cp "$RUNNER_TEMP"/artifacts/macos/* "$RUNNER_TEMP"/artifacts/macos-signed/* \
             "$RUNNER_TEMP"/artifacts/ios/* "$RUNNER_TEMP"/artifacts/android-signed/* "$out/"
           python3 tools/privacy/scan.py --artifacts "$out/Hitode-$version-android-arm64.apk" \

@@ -14,7 +14,7 @@ use adv_gpu::{
     },
     present::YuvColor,
     resource::{Address, BorderColor, BufferSlice, Filter, SamplerDesc},
-    shader::{ShaderDesc, Source, Stage},
+    shader::Stage,
 };
 
 #[derive(Clone, Copy)]
@@ -129,27 +129,12 @@ fn pipeline(
         (false, true) => "video_software",
         (false, false) => "video",
     };
-    let shader = device.create_shader(ShaderDesc {
-        source: if converted {
-            Source::Precompiled {
-                spirv: &include!(concat!(env!("OUT_DIR"), "/video_converted.spv.rs")),
-                metal: include_bytes!(concat!(env!("OUT_DIR"), "/video_converted.msl")),
-                entries: &include!(concat!(env!("OUT_DIR"), "/video_converted.entries.rs")),
-            }
-        } else {
-            Source::Precompiled {
-                spirv: &include!(concat!(env!("OUT_DIR"), "/video.spv.rs")),
-                metal: include_bytes!(concat!(env!("OUT_DIR"), "/video.msl")),
-                entries: &include!(concat!(env!("OUT_DIR"), "/video.entries.rs")),
-            }
-        },
-        identity: if converted {
-            include!(concat!(env!("OUT_DIR"), "/video_converted.identity.rs"))
-        } else {
-            include!(concat!(env!("OUT_DIR"), "/video.identity.rs"))
-        },
-        label,
-    })?;
+    let compiled = if converted {
+        compiled_shader!("video_converted")
+    } else {
+        compiled_shader!("video")
+    };
+    let shader = device.create_shader(compiled.desc(label))?;
     let mut desc = RenderPipelineDesc {
         vertex: shader.entry(if software { "vs_software" } else { "vs" }, Stage::Vertex)?,
         fragment: Some(shader.entry(if software { "fs_software" } else { "fs" }, Stage::Fragment)?),

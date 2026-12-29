@@ -1,6 +1,7 @@
 //! File system calls, after Wine's `unix/file.c`: the platform finds the
 //! host file and the server opens it and holds the handle.
 
+pub mod bundled;
 pub(crate) mod information;
 mod io;
 pub mod network;
@@ -307,13 +308,63 @@ pub fn open_path(
     if options & 0x1000 != 0 {
         path::invalidate(&host);
     }
-    let host = host.as_os_str().as_bytes();
-    let (reply, _) = server::request(env, &mut request, &[&objattr, host], &mut [])?;
+    let reply = create_request(env, &mut request, &objattr, &host)?;
     status::check(reply.header.error)?;
     Ok(reply.handle)
 }
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
+
+fn may_modify_file(request: &CreateFileRequest) -> bool {
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const DELETE_ON_CLOSE: u32 = 0x1000;
+    // Generic write/all, maximum allowed, delete, file writes and security changes.
+    const MUTATING_ACCESS: u32 = 0x5201_0156 | WRITE_DAC | WRITE_OWNER;
+    request.create != FILE_OPEN as i32
+        || request.access & MUTATING_ACCESS != 0
+        || request.options & DELETE_ON_CLOSE != 0
+}
+
+// spec: HOST-SES-15
+#[test]
+fn security_changes_prepare_deferred_files_before_open() {
+    let mut request = CreateFileRequest {
+        create: FILE_OPEN as i32,
+        access: 0x8002_0081, // GENERIC_READ | READ_CONTROL | READ_ATTRIBUTES | READ_DATA
+        ..Default::default()
+    };
+    assert!(!may_modify_file(&request));
+    for access in [0x0004_0000, 0x0008_0000, 0x4000_0000, 0x0000_0002] {
+        request.access = access;
+        assert!(may_modify_file(&request));
+    }
+}
+
+/// Ordinary reads get the original one server request with no additional stat.
+/// A deferred inode rejects read access. Resolve it before retrying, or before
+/// any operation that might mutate the file without ever reading it.
+fn create_request(
+    env: &mut Env<'_>,
+    request: &mut CreateFileRequest,
+    attributes: &[u8],
+    host: &std::path::Path,
+) -> Result<crate::protocol::CreateFileReply, Error> {
+    let error = |err: std::io::Error| match err.raw_os_error() {
+        Some(libc::ENOSPC) => Error::Status(0xc000_007f),
+        _ => Error::Unsupported(format!("preparing Wine module: {err}")),
+    };
+    let check_first = may_modify_file(request) || *bundled::PRIVILEGED;
+    if check_first {
+        bundled::ensure(host).map_err(error)?;
+    }
+    let data = [attributes, host.as_os_str().as_bytes()];
+    let (reply, _) = server::request(env, request, &data, &mut [])?;
+    if !check_first && reply.header.error == 0xc000_0022 && bundled::denied(host).map_err(error)? {
+        return server::request(env, request, &data, &mut []).map(|(r, _)| r);
+    }
+    Ok(reply)
+}
 
 struct Open {
     handle: u32,
@@ -418,7 +469,6 @@ impl Open {
             path::invalidate(&host);
             probes::invalidate_all();
         }
-        let host_bytes = host.as_os_str().as_bytes();
         let mounts = volume::mounts(env);
         let cut = matches!(self.disposition, 0 | 4 | 5);
         let network = if cut || self.options & 0x1000 != 0 {
@@ -426,7 +476,7 @@ impl Open {
         } else {
             None
         };
-        let (reply, _) = server::request(env, &mut request, &[&objattr, host_bytes], &mut [])?;
+        let reply = create_request(env, &mut request, &objattr, &host)?;
         status::check(reply.header.error)?;
         if cut && let Some(file) = network {
             network::guest::cut(&mounts, &file)?;
@@ -630,7 +680,7 @@ pub fn query_full_attributes(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             bytes[32..40].copy_from_slice(&entry.allocated.to_le_bytes());
             bytes[40..48].copy_from_slice(&entry.size.to_le_bytes());
         } else {
-            bytes[32..40].copy_from_slice(&(metadata.blocks() * 512).to_le_bytes());
+            bytes[32..40].copy_from_slice(&bundled::allocated(&metadata).to_le_bytes());
             bytes[40..48].copy_from_slice(&metadata.size().to_le_bytes());
         }
         bytes[48..52].copy_from_slice(&basic[32..36]);
@@ -928,12 +978,7 @@ pub(crate) fn open_registry_file(env: &mut Env<'_>, address: u32) -> Result<u32,
         create: FILE_OPEN as i32,
         ..Default::default()
     };
-    let (reply, _) = server::request(
-        env,
-        &mut request,
-        &[&attributes.wire(), host.as_os_str().as_bytes()],
-        &mut [],
-    )?;
+    let reply = create_request(env, &mut request, &attributes.wire(), &host)?;
     status::check(reply.header.error)?;
     Ok(reply.handle)
 }
@@ -963,12 +1008,7 @@ pub fn delete(env: &mut Env<'_>, args: &[u32]) -> Outcome {
             name: Some(nt_name(env, &host).encode_utf16().collect()),
             ..attributes
         };
-        let (reply, _) = server::request(
-            env,
-            &mut request,
-            &[&attributes.wire(), host.as_os_str().as_bytes()],
-            &mut [],
-        )?;
+        let reply = create_request(env, &mut request, &attributes.wire(), &host)?;
         status::check(reply.header.error)?;
         path::invalidate(&host);
         crate::journal::on_delete_path(env, host);

@@ -9,9 +9,11 @@ publish.workspace = true
 
 [build-dependencies]
 adv-gpu = { path = "../adv-gpu", default-features = false, features = ["precompile"] }
+lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
 
 [dependencies]
 adv-gpu = { path = "../adv-gpu", features = ["serde"] }
+lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "optimization"] }
 arrayvec = { version = "0.7", features = ["serde"] }
 smallvec = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

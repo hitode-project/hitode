@@ -55,6 +55,43 @@ Use `--install` for the only connected device or `--install DEVICE` for a specif
 mobile device. With one platform, `-- COMMAND` runs a custom command in
 `apps/adv-launcher` with the same build environment.
 
+Release CI and the local packaging script run [compact.py](../tools/wine/compact.py)
+on the pinned Wine distribution. It removes trailing COFF tables from eligible
+PE32 images, checks section contents and updates PE checksums and identity
+hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
+
+Cargo groups related files into independent XZ streams in one `wine.xz` asset.
+It shares the verified archive and block index under `$CARGO_HOME/hitode/wine`
+across targets and embeds file names, lengths, dependencies and SHA-256 digests
+in the launcher.
+
+Before first use the player validates every stream on a background thread.
+It keeps startup modules, host DLL originals, common device dependencies, Unix
+libraries, NLS, identity tables and prefix resources available. It also keeps
+`imm32`, `windowscodecs`, `devenum`, `winegstreamer`, `mf`, `d2d1` and their
+static dependencies ready so first input, image transitions and video playback
+can use them without synchronous extraction. Other modules start as sparse
+files with their final length and no read permission. The player batches
+predicted imports and recent module uses by block. A cold open
+prepares the missing image and its dependencies, checks each compressed block
+and output file, and grants read access on the same inode. A failed write
+discards partial data and restores the sparse file for retry. Sessions update
+module history before releasing the game lease. Background writers serialize
+access to the history file and save the latest completed sessions.
+No page fault or ordinary file read runs a decoder. The installation stays
+locked for the process lifetime. At the next process start, a cache over
+80 MiB can reclaim cold files toward 70 MiB, keeping startup files and the
+requested working set.
+
+The build compresses large ABI tables individually and verifies the round trip.
+Each table retains its decoded text after first use for records that borrow it.
+
+The build compresses precompiled upscale shaders by model and verifies the
+round trip. Upscaling releases decoded shader data after pipeline creation.
+
+Static FFmpeg uses separate function and data sections so the linker can
+discard unused code without changing the decoder selection.
+
 ## Android launcher
 
 On Windows x64 or Apple silicon, install JDK 21, Android SDK platform and
@@ -80,6 +117,11 @@ Apple silicon, run `python3 tools/macos/package_launcher.py android --install`.
 Use `--side-by-side NAME` to keep a release-signed copy installed. Updates
 require the same signing key, so keep your keystore outside the repository.
 
+Android releases use packed relocations with Android RELR tags for API 29.
+Before signing, CI uses [split_symbols.py](../tools/android/split_symbols.py)
+to check the tags, save a debug companion and verify loaded sections,
+symbols and line tables. It recompresses deflated entries with `zipalign -z`.
+
 Check APK alignment and assets with `python3 tools/android/check-apk.py APK`.
 See [Android tests](../tools/android/README.md) and
 [device sessions](investigation.md#development-sessions).
@@ -97,6 +139,14 @@ For TrollStore, install `ldid` and run
 `python3 tools/macos/package_launcher.py ios --trollstore` without a team.
 Install `target/package/ios/Hitode-TrollStore.ipa` through TrollStore and
 launch with JIT. See the [iOS guide](ios.zh-CN.md).
+
+The `build.py --ios` Cargo wrapper carries `FFMPEG_DIR` and the release strip
+and debug settings through Xcode. CI sets `CARGO_PROFILE_RELEASE_STRIP=none`
+for the app to keep function names in the symbol archive.
+
+Both iOS release targets enable dead code stripping and make Rust symbols
+local at link time. CI saves both linked images for `atos`, removes local
+symbols from the installation copies and verifies matching UUIDs before signing.
 
 ## Command-line runner
 
@@ -121,6 +171,10 @@ For the launcher app and DMG, run the following on Apple silicon.
 ```sh
 python3 tools/macos/package_launcher.py mac -- pnpm tauri build --target aarch64-apple-darwin --bundles app,dmg
 ```
+
+Release CI keeps the linked executable for symbolication and verifies its UUID
+after stripping local symbols. It uses `libdeflate-gzip` for the macOS update
+archive and compares the decompressed tar stream with the original before signing.
 
 These commands package the standalone runner as `target/macos/ADV.app`.
 

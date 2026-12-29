@@ -43,15 +43,7 @@ pub fn pipeline_with_cache(
     format: Format,
     cache: Option<&PipelineCache>,
 ) -> adv_gpu::Result<RenderPipeline> {
-    let shader = device.create_shader(adv_gpu::shader::ShaderDesc {
-        source: adv_gpu::shader::Source::Precompiled {
-            spirv: &include!(concat!(env!("OUT_DIR"), "/ingest.spv.rs")),
-            metal: include_bytes!(concat!(env!("OUT_DIR"), "/ingest.msl")),
-            entries: &include!(concat!(env!("OUT_DIR"), "/ingest.entries.rs")),
-        },
-        identity: include!(concat!(env!("OUT_DIR"), "/ingest.identity.rs")),
-        label: "software ingest",
-    })?;
+    let shader = device.create_shader(compiled_shader!("ingest").desc("software ingest"))?;
     device.create_render_pipeline(
         &RenderPipelineDesc {
             vertex: shader.entry("vertex_main", adv_gpu::shader::Stage::Vertex)?,
