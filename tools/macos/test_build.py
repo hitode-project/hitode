@@ -75,6 +75,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn('mpeg4video', profile['parsers'])
         self.assertFalse(any('--enable-lib' in arg or '--enable-encoder=' in arg for arg in args))
         self.assertNotIn('--enable-small', args)
+        self.assertIn('-ffunction-sections -fdata-sections', ' '.join(args))
         self.assertEqual(len(profile['sha256']), 64)
 
     # spec: HOST-PKG-1 HOST-PKG-6
@@ -85,6 +86,7 @@ class BuildTests(unittest.TestCase):
         self.assertIn(f"--cc=aarch64-linux-android{profile['minimum_android']}-clang", args)
         self.assertNotIn('/build/install', ' '.join(args))
         self.assertIn('--disable-shared', args)
+        self.assertIn('--extra-cflags=-ffunction-sections -fdata-sections', args)
         self.assertNotIn('--enable-small', args)
 
 

@@ -61,6 +61,9 @@ Each table retains its decoded text after first use for records that borrow it.
 The build compresses precompiled upscale shaders by model and verifies the
 round trip. Upscaling releases decoded shader data after pipeline creation.
 
+Static FFmpeg uses separate function and data sections so the linker can
+discard unused code without changing the decoder selection.
+
 ## Android launcher
 
 On Windows x64 or Apple silicon, install JDK 21, Android SDK platform and
