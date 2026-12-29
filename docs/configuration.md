@@ -89,6 +89,11 @@ Hitode starts nearby discovery.
 
 In **Saves & sync**, test a repository on its row or refresh all statuses.
 Expand pending uploads to review failures, retry a game or open its Saves page.
+While idle, the Windows companion checks up to five recent installed games
+every five minutes with the manager closed. Each pass budgets eight seconds
+and 32 MiB of repository objects. It caches verified content without publishing,
+changing live saves or resolving conflicts.
+
 Each repository has its own passphrase. WebDAV, S3 and R2 settings can be
 exported from the selected repository. Treat the link as a credential.
 Import it as the primary or add it alongside the existing repositories.

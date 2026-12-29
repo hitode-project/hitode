@@ -31,6 +31,7 @@
 pub(crate) mod directory;
 mod group;
 pub(crate) mod hub;
+pub(crate) mod prefetch;
 pub(crate) mod profiles;
 mod repository;
 mod smb;
@@ -2508,6 +2509,24 @@ fn build_transport_from(
     read_timeout: Duration,
 ) -> Result<RepositoryTransport, String> {
     let secrets = secrets_for_backend(&cfg.backend, secrets);
+    let store = open_store(local_data, cfg, &secrets, connect_timeout, read_timeout)?;
+    Ok(RepositoryTransport::new(
+        store,
+        data_dir,
+        cfg.known_repo_id.clone(),
+        cfg.encrypt,
+        secrets.passphrase.clone(),
+    )
+    .with_expected_backend(cfg.backend.clone()))
+}
+
+fn open_store(
+    local_data: &Path,
+    cfg: &CloudConfig,
+    secrets: &CloudSecrets,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Box<dyn RepositoryStore>, String> {
     let store: Box<dyn RepositoryStore> = match &cfg.backend {
         CloudBackendConfig::None => return Err("no cloud backend configured".into()),
         CloudBackendConfig::Directory { path } => Box::new(directory::DirectoryStore::new(
@@ -2577,14 +2596,7 @@ fn build_transport_from(
             Box::new(store)
         }
     };
-    Ok(RepositoryTransport::new(
-        store,
-        data_dir,
-        cfg.known_repo_id.clone(),
-        cfg.encrypt,
-        secrets.passphrase.clone(),
-    )
-    .with_expected_backend(cfg.backend.clone()))
+    Ok(store)
 }
 
 #[derive(Clone, Debug, Serialize)]

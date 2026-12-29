@@ -820,6 +820,8 @@ Removing the primary MUST promote the first remaining repository with its creden
 
 Launch checks MUST bound connection waits for SMB, paired hosts and private HTTP endpoints alongside public repositories.
 
+Idle prefetch MUST limit reads by game count, bytes and time, stopping between requests during gameplay or file operations. It MUST cache only verified revisions and blobs without changing live saves, save sets or remote repositories.
+
 Manual game sync and launch checks MUST gather available LAN heads before repository sync. Manual sync MUST ignore the automatic launch schedule.
 
 An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.

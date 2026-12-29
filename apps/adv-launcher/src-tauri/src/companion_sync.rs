@@ -89,6 +89,7 @@ pub(crate) fn setup(app: &AppHandle) {
             return;
         };
         let mut retry = Instant::now();
+        let mut prefetch = retry + Duration::from_secs(30);
         let mut failures = 0u32;
         let mut first = true;
         let mut pending = ManualSync::default();
@@ -128,6 +129,13 @@ pub(crate) fn setup(app: &AppHandle) {
                     failures = failures.saturating_add(1u32);
                 }
                 retry = Instant::now() + retry_delay(failures);
+            }
+            if !manual && Instant::now() >= prefetch && !app.state::<Activity>().is_busy() {
+                prefetch = Instant::now() + Duration::from_secs(300);
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = sync_cloud::prefetch::prefetch_recent_games(&handle);
+                });
             }
             tray::refresh(&app);
             if manual {

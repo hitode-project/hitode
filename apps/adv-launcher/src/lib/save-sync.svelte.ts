@@ -1011,6 +1011,10 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
   return report;
 }
 
+export async function prefetchCloud(): Promise<void> {
+  return call<void>("save_sync_cloud_prefetch", {}, undefined);
+}
+
 export async function probeCloudHealth(): Promise<CloudProbeView> {
   if (!inTauri) {
     const checkedAt = Date.now();

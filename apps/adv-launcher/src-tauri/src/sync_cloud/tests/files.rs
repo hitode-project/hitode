@@ -553,3 +553,65 @@ fn paused_slots_keep_identity_and_only_active_destinations_participate() {
             .paused
     );
 }
+
+// spec: HOST-SAVE-8 HOST-SAVE-22
+#[test]
+fn idle_prefetch_only_warms_verified_content_for_recent_active_games() {
+    let author = TestCloudDevice::new("prefetch_a", "Host", "v902");
+    let reader = TestCloudDevice::new("prefetch_b", "Phone", "v902");
+    let path = author.root.join("shared");
+    fs::create_dir(&path).unwrap();
+    for d in [&author, &reader] {
+        configure_cloud(&d.data_dir, input(&path)).unwrap();
+    }
+    author.write_save("slot.sav", b"published");
+    run(&author).unwrap();
+    let heads = audit_heads(&author);
+    let head = heads.works["vndb:v902"].values().next().unwrap();
+    let data = &reader.data_dir;
+    reader.write_save("slot.sav", b"untouched");
+    let before = save_sync::load_sync_state(data).unwrap();
+    let mut recent = reader.game.clone();
+    recent.last_played = Some(5);
+    let mut other = recent.clone();
+    other.id = "older".into();
+    other.vndb.as_mut().unwrap().id = "v903".into();
+    other.last_played = Some(4);
+    let activity = crate::game_storage::Activity::default();
+    let check =
+        |games: &[LibraryGame], bytes| prefetch::pass(data, games, &activity, 1, bytes).unwrap();
+    let cached = || save_sync::load_cached_remote_revision(data, &head.head_rev);
+    let games = [other, recent];
+    check(&games, 1);
+    assert!(cached().is_none());
+    check(&games[..1], 1 << 20);
+    assert!(cached().is_none());
+    let lease = activity.acquire().unwrap();
+    check(&games, 1 << 20);
+    drop(lease);
+    assert!(cached().is_none());
+    profiles::set_paused(data, None, true).unwrap();
+    check(&games, 1 << 20);
+    assert!(cached().is_none());
+    profiles::set_paused(data, None, false).unwrap();
+    let blob = audit_data_file(&path);
+    let original = fs::read(&blob).unwrap();
+    fs::write(&blob, b"corrupt").unwrap();
+    check(&games, 1 << 20);
+    assert!(cached().is_none());
+    assert_eq!(fs::read(&blob).unwrap(), b"corrupt");
+    fs::write(blob, original).unwrap();
+    check(&games, 1 << 20);
+    let rev = cached().unwrap();
+    let sha = &rev.groups[0].files[0].sha256;
+    assert!(crate::save_sets::CasStore::new(data).has_valid_blob(sha));
+    assert_eq!(save_sync::load_sync_state(data).unwrap(), before);
+    assert_eq!(reader.read_save("slot.sav"), b"untouched");
+    assert_eq!(audit_heads(&author), heads);
+    assert!(load_cloud_config(data).known_repo_id.is_none());
+    let empty = reader.root.join("empty");
+    fs::create_dir(&empty).unwrap();
+    configure_cloud(data, input(&empty)).unwrap();
+    check(&games, 1 << 20);
+    assert_eq!(fs::read_dir(empty).unwrap().count(), 0);
+}
