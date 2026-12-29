@@ -111,6 +111,26 @@ fn kill(store: Store) {
     std::mem::forget(store);
 }
 
+// spec: WINE-SYS-12, HOST-NET-1
+#[test]
+fn equivalent_names_read_the_original_server_path() {
+    let f = Fixture::new("unicode");
+    let names = [("ハ\u{309a}.png", "パ.PNG"), ("ガ.png", "カ\u{3099}.PNG")];
+    for (stored, _) in names {
+        f.put(stored, 1, stored.as_bytes().to_vec());
+    }
+    let store = f.open(u64::MAX);
+    store.update(&f.listing()).unwrap();
+    for (stored, requested) in names {
+        let found = crate::path::entry(store.root(), requested).unwrap();
+        assert_eq!(found, stored);
+        assert_eq!(
+            f.read(&store, found.to_str().unwrap(), 0, stored.len()),
+            stored.as_bytes()
+        );
+    }
+}
+
 // spec: HOST-NET-1
 #[test]
 fn reads_fetch_only_what_they_touch_and_survive_reopening() {

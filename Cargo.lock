@@ -297,6 +297,7 @@ dependencies = [
  "adv-wineserver",
  "cc",
  "iced-x86",
+ "icu_normalizer",
  "libc",
  "log",
  "memchr",

@@ -9,7 +9,7 @@ use super::*;
 use crate::object::read_u32;
 use crate::protocol::{
     GetFileInfoRequest, GetHandleUnixNameRequest, GetObjectNameRequest, OpenFileObjectRequest,
-    SetFdDispInfoRequest, SetFdEofInfoRequest, SetFdNameInfoRequest,
+    SetFdDispInfoRequest, SetFdEofInfoRequest, SetFdNameInfoRequest, SetNamedPipeInfoRequest,
 };
 
 const FILE_BASIC_INFORMATION: u32 = 4;
@@ -526,8 +526,7 @@ fn set_in(
 ) -> Result<(), Error> {
     let size = match class {
         FILE_BASIC_INFORMATION => 40,
-        30 => 8,
-        FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION => 8,
+        FILE_POSITION_INFORMATION | FILE_END_OF_FILE_INFORMATION | FILE_PIPE_INFORMATION | 30 => 8,
         FILE_DISPOSITION_INFORMATION => 1,
         FILE_DISPOSITION_INFORMATION_EX => 4,
         FILE_RENAME_INFORMATION => 16,
@@ -540,13 +539,30 @@ fn set_in(
     if length < size {
         return Err(INVALID_PARAMETER_3.into());
     }
-    if !matches!(class, FILE_POSITION_INFORMATION | 30) {
+    if !matches!(
+        class,
+        FILE_POSITION_INFORMATION | FILE_PIPE_INFORMATION | 30
+    ) {
         let fd = server::handle_fd(env, handle)?;
         if volume::mounts(env).info(fd.fd).is_some() {
             return Err(volume::WRITE_PROTECTED.into());
         }
     }
     match class {
+        FILE_PIPE_INFORMATION => {
+            let read_mode = read_u32(env, buffer)?;
+            let completion_mode = read_u32(env, buffer + 4)?;
+            if read_mode > 1 || completion_mode > 1 {
+                return Err(status::INVALID_PARAMETER.into());
+            }
+            let mut request = SetNamedPipeInfoRequest {
+                handle,
+                flags: (read_mode << 1) | (completion_mode << 2),
+                ..Default::default()
+            };
+            let (reply, _) = server::request(env, &mut request, &[], &mut [])?;
+            status::check(reply.header.error)?;
+        }
         30 => {
             let mut request = crate::protocol::SetCompletionInfoRequest {
                 handle,

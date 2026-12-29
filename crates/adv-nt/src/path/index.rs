@@ -1,5 +1,6 @@
 //! Directory lookup indexes; exact host lookups remain in the parent module.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
@@ -61,6 +62,7 @@ impl Cache {
         metadata: &std::fs::Metadata,
         name: &str,
     ) -> Option<OsString> {
+        let nfc = icu_normalizer::ComposingNormalizer::new_nfc();
         let identity = (metadata.dev(), metadata.ino());
         let modified = (metadata.mtime(), metadata.mtime_nsec());
         let position = self
@@ -73,19 +75,27 @@ impl Cache {
             .is_none_or(|entry| entry.modified != modified)
         {
             let mut names = HashMap::new();
+            let mut aliases = Vec::new();
             for entry in std::fs::read_dir(directory).ok()?.flatten() {
                 let name = entry.file_name();
                 let text = name.to_string_lossy();
                 let short = super::short_name(&text.encode_utf16().collect::<Vec<_>>());
+                let key = text.to_lowercase();
+                if let Cow::Owned(composed) = nfc.normalize(&key) {
+                    aliases.push((composed, name.clone()));
+                }
                 // First entry wins, including collisions between long names and aliases.
-                names
-                    .entry(text.to_lowercase())
-                    .or_insert_with(|| name.clone());
+                names.entry(key).or_insert_with(|| name.clone());
                 if !short.is_empty() {
                     names
                         .entry(String::from_utf16_lossy(&short).to_lowercase())
                         .or_insert(name);
                 }
+            }
+            // Preserve the host spelling for opens and give literal names and DOS
+            // aliases precedence over canonically equivalent spellings.
+            for (key, name) in aliases {
+                names.entry(key).or_insert(name);
             }
             entry = Some(Index {
                 identity,
@@ -94,7 +104,15 @@ impl Cache {
             });
         }
         let entry = entry?;
-        let result = entry.names.get(&name.to_lowercase()).cloned();
+        let key = name.to_lowercase();
+        let result = entry
+            .names
+            .get(&key)
+            .or_else(|| match nfc.normalize(&key) {
+                Cow::Owned(composed) => entry.names.get(&composed),
+                Cow::Borrowed(_) => None,
+            })
+            .cloned();
         self.directories.push_back(entry);
         if self.directories.len() > 256 {
             self.directories.pop_front();

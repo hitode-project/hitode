@@ -729,6 +729,33 @@ impl Request for CreateNamedPipeRequest {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetNamedPipeInfoRequest {
+    pub header: RequestHeader,
+    pub handle: u32,
+    pub flags: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<SetNamedPipeInfoRequest>() == 24);
+const _: () = assert!(std::mem::offset_of!(SetNamedPipeInfoRequest, handle) == 12);
+const _: () = assert!(std::mem::offset_of!(SetNamedPipeInfoRequest, flags) == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetNamedPipeInfoReply {
+    pub header: ReplyHeader,
+}
+const _: () = assert!(size_of::<SetNamedPipeInfoReply>() == 8);
+
+impl Request for SetNamedPipeInfoRequest {
+    const NUMBER: i32 = 141;
+    type Reply = SetNamedPipeInfoReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct ReadRequest {
     pub header: RequestHeader,
