@@ -1,4 +1,6 @@
 <script lang="ts">
+  import SharedLibrary from "../components/SharedLibrary.svelte";
+  import { lanSync } from "../lib/save-sync.svelte";
   import { onMount } from "svelte";
   import Icon from "../components/Icon.svelte";
   import SettingsSeg from "../components/SettingsSeg.svelte";
@@ -19,6 +21,7 @@
   import { setNetworkFolder, storageSize } from "../lib/storage";
 
   type View = "servers" | "form" | "browse";
+  const target = nav.visit.receivePeer;
   let view = $state<View>("servers");
   let busy = $state(false);
   let problem = $state("");
@@ -36,7 +39,7 @@
   const nearby = $derived(found.filter((item) => !network.servers.some((known) => known.address === item.host)));
   // The first level of an SMB server is its shares, which are no folders.
   const canAdd = $derived(!busy && !problem && (path.length > 0 || server?.kind === "webdav"));
-  const title = $derived(view === "servers" ? t("从网络添加")
+  const title = $derived(target ? t("已配对电脑") : view === "servers" ? t("从网络添加")
     : view === "form" ? t(form.id ? "编辑服务器" : "添加服务器")
     : path.at(-1) ?? server?.name ?? "");
   const progress = $derived(!adding ? ""
@@ -52,6 +55,7 @@
   }
 
   onMount(() => {
+    if (target) return;
     void run(() => network.load());
     void network.find().then((servers) => (found = servers)).catch(() => {});
     return () => { if (adding) network.cancel(); };
@@ -145,25 +149,40 @@
 <Subpage {title}>
   {#if problem && view !== "form"}<p role="alert" class="destructive">{problem}</p>{/if}
   {#if view === "servers"}
-    <p class="sub">{t("流式读取，无需完整下载")}</p>
-    {#each network.servers as item (item.id)}
-      <div class="row">
-        <button class="open" onclick={() => enter(item)}>
-          <Icon name="disk" size={18} />
-          <span class="names"><strong>{item.name}</strong>{#if item.address !== item.name}<span class="sub">{item.address}</span>{/if}</span>
-        </button>
-        <button class="quiet" aria-label={t("编辑服务器") + " " + item.name} onclick={() => edit(item)}>{t("编辑")}</button>
-      </div>
-    {/each}
-    {#each nearby as item (item.host)}
-      <div class="row">
-        <button class="open" onclick={() => edit({ ...blank(), name: item.name, address: item.host })}>
-          <Icon name="search" size={18} />
-          <span class="names"><strong>{item.name}</strong></span>
-        </button>
-      </div>
-    {/each}
-    <div class="acts"><button class="primary" onclick={() => edit(blank())}>{t("添加服务器")}</button></div>
+    {#if !device.windowsNative && (lanSync.computers.length || target)}
+      <section class="computers" aria-label={t("已配对电脑")}>
+        {#if !target}<h2>{t("已配对电脑")}</h2>{/if}
+        {#if !lanSync.enabled || !lanSync.computers.length}
+          <p class="sub">{lanSync.enabled ? t("暂无已配对设备") : t("请先启用局域网同步。")}</p>
+          <button class="secondary" onclick={() => nav.go({ name: "save-sync" })}>{t("存档与同步设置…")}</button>
+        {:else}
+          {#each lanSync.computers as peer (peer.deviceId)}
+            <SharedLibrary peer={peer.deviceId} name={peer.deviceName} initial={peer.deviceId === target} />
+          {/each}
+        {/if}
+      </section>
+    {/if}
+    {#if !target}
+      <p class="sub">{t("流式读取，无需完整下载")}</p>
+      {#each network.servers as item (item.id)}
+        <div class="row">
+          <button class="open" onclick={() => enter(item)}>
+            <Icon name="disk" size={18} />
+            <span class="names"><strong>{item.name}</strong>{#if item.address !== item.name}<span class="sub">{item.address}</span>{/if}</span>
+          </button>
+          <button class="quiet" aria-label={t("编辑服务器") + " " + item.name} onclick={() => edit(item)}>{t("编辑")}</button>
+        </div>
+      {/each}
+      {#each nearby as item (item.host)}
+        <div class="row">
+          <button class="open" onclick={() => edit({ ...blank(), name: item.name, address: item.host })}>
+            <Icon name="search" size={18} />
+            <span class="names"><strong>{item.name}</strong></span>
+          </button>
+        </div>
+      {/each}
+      <div class="acts"><button class="primary" onclick={() => edit(blank())}>{t("添加服务器")}</button></div>
+    {/if}
   {:else if view === "form"}
     <form class="form" onsubmit={(event) => {
       event.preventDefault();
@@ -250,6 +269,8 @@
 </Subpage>
 
 <style>
+  .computers { border-bottom: 1px solid var(--line); margin-bottom: var(--form-gap); }
+  h2 { font-size: var(--text-lead); }
   .form { display: grid; gap: 14px; }
   .form :global(.seg) { justify-self: start; }
   label { display: grid; gap: 6px; }

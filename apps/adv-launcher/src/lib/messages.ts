@@ -1,5 +1,13 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "请先启用局域网同步。": ["Enable LAN sync to connect to a paired PC.", "ペアリング済みの PC に接続するには LAN 同期を有効にしてください。"],
+  "从已配对电脑获取…": ["Get from a paired PC…", "ペアリング済みの PC から取得…"],
+  "已配对电脑": ["Paired PCs", "ペアリング済みの PC"],
+  "发送到已配对设备…": ["Send to a paired device…", "ペアリング済みの端末に送る…"],
+  "来自 {0} 的游戏等待接收": ["Games from {0} are ready to receive", "{0} からのゲームが届いています"],
+  "可玩": ["Playable", "プレイ可能"],
+  "仅本机": ["Local only", "この PC のみ"],
+  "重新检查 {0}": ["Recheck {0}", "{0} を再確認"],
   "请妥善保存口令，在其他设备上输入同一口令。": ["Keep this passphrase safe. Enter it on your other devices.", "パスフレーズを保管し、他の端末でも同じものを入力してください。"],
   "启用本机作为存档仓库": ["Host saves on this PC", "この PC をセーブリポジトリにする"],
   "保存仓库配置后，把口令交给已授权的设备。": ["Save the repository settings, then enter the same passphrase on authorized devices.", "設定を保存し、許可した端末で同じパスフレーズを入力してください。"],

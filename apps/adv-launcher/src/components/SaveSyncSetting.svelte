@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
   import { onMount } from "svelte";
   import { cloudSync, lanSync } from "../lib/save-sync.svelte";
   import { t } from "../lib/i18n.svelte";
@@ -14,6 +15,9 @@
       })
       .catch(console.error);
   });
+
+  const offer = $derived(!device.windowsNative && lanSync.enabled && lanSync.computers.find(peer =>
+    lanSync.isOnline(peer.deviceId) && lanSync.presence[peer.deviceId]?.offered && !lanSync.dismissedOffers[peer.deviceId]));
 
   const dotTone = $derived.by((): "none" | "ok" | "warn" | "danger" | "muted" => {
     if (cloudSync.enabled) {
@@ -73,7 +77,22 @@
   </button>
 </div>
 
+{#if offer}
+  {@const peer = offer}
+  <div class="row offer">
+    <span class="t" role="status">{t("来自 {0} 的游戏等待接收", peer.deviceName)}</span>
+    <button class="quiet" onclick={() => {
+      lanSync.dismissedOffers[peer.deviceId] = true;
+      nav.go({ name: "network" }, { receivePeer: peer.deviceId });
+    }}>{t("查看")}</button>
+    <button class="quiet" onclick={() => (lanSync.dismissedOffers[peer.deviceId] = true)}>{t("隐藏")}</button>
+  </div>
+{/if}
+
 <style>
+  .offer .t { font-size: var(--text-body); overflow-wrap: anywhere; }
+  .offer .quiet { min-height: 44px; }
+  .offer button:first-of-type { color: var(--accent); }
   .row {
     min-height: var(--row-height);
     display: flex;

@@ -7,6 +7,7 @@
   import { library } from "../lib/library.svelte";
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
   import { returnFocus } from "../lib/dialog-focus";
+  import { lanSync } from "../lib/save-sync.svelte";
   import { nav } from "../lib/nav.svelte";
   import { canRevealGame, revealGame, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
@@ -180,6 +181,14 @@
       {/if}
       <div class="sep" role="separator"></div>
     {/if}
+    {#if device.windowsNative && !game.setup && lanSync.status?.peers.some(peer => peer.platform !== "windows")}
+      <button class="mi send" role="menuitem" onclick={() => go(target => nav.go({ name: "save-sync" }, { shareGame: target.id }))}>
+        <svg class="ic" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 2l12 6-12 6 2-6zM4 8h10" />
+        </svg>
+        <span>{t("发送到已配对设备…")}</span>
+      </button>
+    {/if}
     <button class="mi" role="menuitem" aria-haspopup="dialog" onclick={oncover}>
       <span class="ic"><Icon name="image" size={15} /></span>
       <span>{t("更换封面")}</span>
@@ -286,6 +295,7 @@
     cursor: pointer;
     white-space: nowrap;
   }
+  .mi.send { white-space: normal; min-height: 33px; height: auto; padding-block: 6px; }
   .mi .ic {
     flex: 0 0 auto;
     width: 16px;

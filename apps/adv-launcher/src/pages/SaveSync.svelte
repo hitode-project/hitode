@@ -209,9 +209,14 @@
       if (!hubPeer) void generateKey();
     }
     await tick();
-    const first = editorCard?.querySelector<HTMLElement>("input:enabled, select:enabled");
+    const first = editorCard?.querySelector<HTMLElement>("input:enabled, select:enabled")
+      ?? editorCard?.querySelector<HTMLElement>("button:enabled");
     const control = hubPeer !== undefined ? passphraseField : next.mode === "add" ? service : first;
-    revealControl(control ?? editorCard ?? service);
+    const target = control ?? editorCard ?? service;
+    // Keep the heading and active field together when the card fits.
+    const region = editorCard && target && editorCard.contains(target) &&
+      editorCard.offsetHeight < window.innerHeight * 0.75 ? editorCard : target;
+    revealControl(target, region);
   }
 
   function addHub(peer: string) {
@@ -354,7 +359,8 @@
   });
 
   function focusPeers(node: HTMLElement) {
-    if (nav.visit.shareGame) void tick().then(() => node.scrollIntoView({ block: "start" }));
+    if (nav.visit.shareGame) void tick().then(() =>
+      revealControl(node.querySelector<HTMLElement>("input[type=search]") ?? node.querySelector<HTMLElement>("h2")));
   }
 
   onMount(() => {
@@ -531,8 +537,7 @@
       notice = "";
       passphraseError = true;
       await tick();
-      passphraseField?.focus({ preventScroll: true });
-      passphraseField?.scrollIntoView({ block: "center" });
+      revealControl(passphraseField);
       return;
     }
     passphraseError = false;
@@ -569,7 +574,7 @@
       passphraseError = false;
       showPassphrase = true;
       revealedPassphrase = null;
-      editorNotice = t("已生成恢复密钥，请妥善保存");
+      editorNotice = cloudKind === "hub" ? "" : t("已生成恢复密钥，请妥善保存");
     } catch (e) {
       editorError = String(e);
     }
@@ -622,8 +627,8 @@
 
   async function copyCloudBundle() {
     if (busy) return;
-    editorError = "";
-    editorNotice = "";
+    error = "";
+    notice = "";
     try {
       const current = editor;
       const code = exportProtectCode;
@@ -632,14 +637,14 @@
       exportedBundle = bundle;
       try {
         await navigator.clipboard.writeText(bundle);
-        editorNotice = exportProtectCode.trim()
+        notice = exportProtectCode.trim()
           ? t("已复制加密后的存档仓库配置，请将保护码另行告知另一台设备")
           : t("已复制存档仓库配置");
       } catch {
-        editorNotice = t("已生成存档仓库配置，请从下方手动复制");
+        notice = t("已生成存档仓库配置，请从下方手动复制");
       }
     } catch (e) {
-      editorError = String(e);
+      error = String(e);
     }
   }
 
@@ -770,7 +775,7 @@
 
       <section class="sec" aria-labelledby="sync-peers" use:focusPeers>
         <div class="sec-head">
-          <h2 id="sync-peers">{t("已配对设备")}</h2>
+          <h2 id="sync-peers" tabindex="-1">{t("已配对设备")}</h2>
           {#if statusView.enabled && statusView.peers.length > 0}
             <button
               class="quiet"
@@ -1584,6 +1589,7 @@
     flex-direction: column;
     gap: 12px;
   }
+  .pair-card .secondary { min-height: 44px; white-space: normal; }
   .editor-title {
     margin: 0;
     font-size: var(--text-lead);

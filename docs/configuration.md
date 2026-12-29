@@ -237,18 +237,23 @@ separately. Keep Hitode running on the PC. On an authorized device, choose
 **Add as a save repository** under the online PC and enter the same passphrase.
 An existing primary repository stays primary.
 
-Sharing games is separate from pairing. In **Saves & sync**, expand a paired
+Sharing games is separate from pairing. Choose **Send to a paired device** in
+a game’s menu, or in **Saves & sync**, expand a paired
 device to allow browsing, on-demand play or offline download for a specific
 game. The send action grants download access and leaves an invitation on the
 PC. The receiver must accept the invitation to download it. Only share a
 dedicated game folder. On-demand access permits reading game files. Revoking
 access stops future reads but cannot recall copies already received.
 
-Hitode checks the program before granting play or download access, including
+Visible games are checked as the list opens or scrolls. Use **Check**
+to check again. Hitode checks the program before granting play or download access, including
 when sending an invitation. Other devices can browse unsupported programs.
 OpenGL, disc and registry hints indicate possible extra setup.
 
-On the other device, open the PC library under paired devices. Add a title
+On the other device, choose **Add game → Get from a paired PC** or open
+the PC library under paired devices. An online PC with an outstanding offer
+also appears beside **Saves & sync** in Settings. Hiding that notice leaves
+the offer available in the PC library. Add a title
 for on-demand play or download a retained copy for offline use. A paused
 download resumes from the existing cache. Release a retained copy before
 choosing a new edition. Local edits and saves stay on the receiving device.

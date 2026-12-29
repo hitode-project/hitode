@@ -626,6 +626,8 @@ The player can turn this off for each game, when adding it and later. Each uploa
 
 Play and download grants, including invitations, MUST check for x86 and code page 932, 936 or 950. Other games remain browsable. Static OpenGL, disc and registry hints are advisory.
 
+The launcher checks visible rows as the sharing list opens. Until a program qualifies, only browsing or revocation is available. A grant change still checks the current executable.
+
 ### HOST-NET-15 Paired game files
 
 **Rule**: Each request MUST recheck its grant, edition and selected file versions. Servers MUST exclude reparse points, shared links, tracked saves and private application data. Downloads require permission, and changed or missing files MUST fail the read.

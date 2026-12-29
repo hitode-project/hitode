@@ -64,3 +64,47 @@ export function sharedActions(item: SharedGame, copy?: Copy, localExe?: string) 
     confirm: allowed && !outdated && item.offered && item.access === "download" && !!copy?.offline,
   };
 }
+
+/** Prefer pending offers, then reachable PCs. Keep offline PCs discoverable. */
+export function pairedComputers<T extends { platform: string; deviceId: string }>(
+  peers: T[], presence: Record<string, { online: boolean; offered?: boolean }>,
+) {
+  const rank = (peer: T) => {
+    const state = presence[peer.deviceId];
+    return !state?.online ? 2 : state.offered ? 0 : 1;
+  };
+  return peers.filter(peer => peer.platform === "windows").sort((a, b) => rank(a) - rank(b));
+}
+
+/** Each expanded list keeps results until closed. Scrolling drops queued work. */
+export class VisibleChecks {
+  #pending = new Set<string>();
+  #started = new Set<string>();
+  #active = 0;
+  #inspect: (id: string) => Promise<void>;
+
+  constructor(inspect: (id: string) => Promise<void>) {
+    this.#inspect = inspect;
+  }
+
+  visible(id: string, visible: boolean) {
+    if (!visible) this.#pending.delete(id);
+    else if (!this.#started.has(id)) {
+      this.#pending.add(id);
+      this.#pump();
+    }
+  }
+
+  #pump() {
+    for (const id of this.#pending) {
+      if (this.#active >= 2) break;
+      this.#pending.delete(id);
+      this.#started.add(id);
+      this.#active++;
+      void this.#inspect(id).finally(() => {
+        this.#active--;
+        this.#pump();
+      });
+    }
+  }
+}

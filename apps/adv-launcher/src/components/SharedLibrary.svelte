@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { onMount } from "svelte";
+  import { revealControl } from "../lib/reduced-motion";
   import { expand } from "../lib/transitions";
   import { call } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
@@ -9,7 +11,14 @@
   import { storageSize } from "../lib/storage";
   import { transfer } from "../lib/transfer.svelte";
 
-  let { peer, name }: { peer: string; name: string } = $props();
+  let { peer, name, initial = false }: { peer: string; name: string; initial?: boolean } = $props();
+  let trigger: HTMLButtonElement;
+  onMount(() => {
+    if (!initial) return;
+    open = true;
+    void load(0);
+    requestAnimationFrame(() => revealControl(trigger));
+  });
   let open = $state(false);
   let loading = $state(false);
   let page = $state<Catalog>({ games: [], next: null });
@@ -47,7 +56,7 @@
 </script>
 
 <div class="shared">
-  <button class="quiet" aria-expanded={open} disabled={loading}
+  <button class="quiet" bind:this={trigger} aria-expanded={open}
     onclick={() => { open = !open; if (open) void load(0); }}>
     {t("浏览 {0} 的游戏库", name)} {open ? "▴" : "▾"}
   </button>
@@ -162,5 +171,5 @@
   .title, .activity { font-size: 14px; overflow-wrap: anywhere; }
   .activity { padding: 8px 0; }
   progress { accent-color: var(--accent); width: 100%; height: 6px; }
-  .shared button { min-height: 40px; }
+  .shared button { min-height: 44px; white-space: normal; overflow-wrap: anywhere; }
 </style>

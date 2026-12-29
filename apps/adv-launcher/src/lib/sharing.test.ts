@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { assessment, sharedActions, type SharedGame } from "./sharing.ts";
+import { pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
 
 const item: SharedGame = {
   share: "id", title: "Game", exe: "main.exe", edition: "a", available: true, offered: true,
@@ -61,4 +61,28 @@ test("an interrupted switch cannot enter the launch path", () => {
   assert.equal(interrupted.ready, false);
   assert.equal(interrupted.update, true);
   assert.equal(interrupted.download, false);
+});
+
+// spec: HOST-NET-13
+test("only reachable paired PCs with offers take priority", () => {
+  const pc = (deviceId: string) => ({ deviceId, platform: "windows" });
+  const peers = [pc("away"), pc("online"), pc("offer"), { deviceId: "phone", platform: "ios" }];
+  const ranked = pairedComputers(peers, {
+    away: { online: false, offered: true }, online: { online: true },
+    offer: { online: true, offered: true }, phone: { online: true, offered: true },
+  });
+  assert.deepEqual(ranked.map(peer => peer.deviceId), ["offer", "online", "away"]);
+  assert.equal(peers[0].deviceId, "away");
+});
+
+// spec: HOST-NET-14
+test("visible compatibility checks are bounded, cached and skip scrolled-away rows", async () => {
+  const calls: string[] = [];
+  const queue = new VisibleChecks(async id => { calls.push(id); });
+  for (const id of ["a", "a", "b", "c", "d"]) queue.visible(id, true);
+  assert.deepEqual(calls, ["a", "b"]);
+  queue.visible("c", false);
+  await Promise.resolve();
+  queue.visible("a", true);
+  assert.deepEqual(calls, ["a", "b", "d"]);
 });

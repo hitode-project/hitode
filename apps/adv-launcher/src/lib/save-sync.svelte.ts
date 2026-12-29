@@ -1,3 +1,4 @@
+import { pairedComputers } from "./sharing";
 import { collectSaveSources } from "./save-sync-pass";
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
@@ -1170,6 +1171,9 @@ class LanSyncStore {
         for (const p of res.peers) {
           next[p.deviceId] = p;
         }
+        for (const id of Object.keys(this.dismissedOffers)) {
+          if (!next[id] || (next[id].online && !next[id].offered)) delete this.dismissedOffers[id];
+        }
         this.presence = next;
         this.pendingGames = res.pendingGames;
         this.probed = true;
@@ -1202,6 +1206,12 @@ class LanSyncStore {
     this.#inFlight = task;
     return task;
   }
+
+  get computers() {
+    return pairedComputers(this.status?.peers ?? [], this.presence);
+  }
+
+  dismissedOffers = $state<Record<string, boolean>>({});
 
   get peerCount(): number {
     return this.status?.peers.length ?? 0;

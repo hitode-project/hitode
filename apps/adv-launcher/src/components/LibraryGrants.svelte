@@ -6,7 +6,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { networkError } from "../lib/network.svelte";
-  import { assessment, supported, type Access, type Grant, type Readiness } from "../lib/sharing";
+  import { VisibleChecks, assessment, supported, type Access, type Grant, type Readiness } from "../lib/sharing";
 
   let { peer, name, initial }: {peer: string; name: string; initial?: string | undefined} = $props();
   let grants = $state<Grant[]>([]);
@@ -15,9 +15,19 @@
   let busy = $state(false);
   let error = $state("");
   let query = $state("");
-  let checks = $state<Record<string,Readiness>>({});
+  let checks = $state<Record<string, Readiness | null>>({});
+  let failed = $state(false);
+  let queue: VisibleChecks;
+  let observer: IntersectionObserver | undefined;
+  let session = 0;
   const byGame = $derived(new Map(grants.map(g => [g.gameId, g])));
-  const matches = $derived(library.games.filter(g => g.title.toLowerCase().includes(query.trim().toLowerCase())));
+  const matches = $derived.by(() => {
+    const text = query.trim().toLowerCase();
+    const rows = library.games.filter(g => !g.setup && g.title.toLowerCase().includes(text));
+    const index = rows.findIndex(game => game.id === initial);
+    if (index > 0) rows.unshift(...rows.splice(index, 1));
+    return rows;
+  });
 
   onMount(() => {
     if (!initial) return;
@@ -28,15 +38,21 @@
     }
   });
 
-  async function toggle() {
-    open = !open;
+  async function toggle(retry = false) {
+    open = retry || !open;
+    observer?.disconnect();
+    observer = undefined;
+    const current = ++session;
     if (!open) return;
+    failed = false;
+    queue = new VisibleChecks(id => check(id, current));
     loading = true;
     error = "";
     checks = {};
     try {
       grants = await call<Grant[]>("library_grants", { peer }, []);
     } catch (e) {
+      failed = true;
       error = networkError(e);
     } finally {
       loading = false;
@@ -47,9 +63,7 @@
     busy = true;
     error = "";
     try {
-      if (access && access !== "browse" && !supported(await inspect(gameId))) {
-        return;
-      }
+      // The host revalidates the program and the grant before every change.
       grants = await call("library_share", { peer, gameId, access, offer }, grants);
     } catch (e) {
       error = networkError(e);
@@ -58,28 +72,37 @@
     }
   }
 
-  async function inspect(gameId: string) {
-    const result = await call<Readiness>("library_readiness", { gameId },
-      {machine: "x86", codepage: 932, disc:false, registry:false, opengl:false});
-    checks[gameId] = result;
-    return result;
+  async function check(gameId: string, current = session) {
+    if (current !== session) return;
+    delete checks[gameId];
+    try {
+      const result = await call<Readiness>("library_readiness", { gameId },
+        { machine: "x86", codepage: 932, disc: false, registry: false, opengl: false });
+      if (current === session) checks[gameId] = result;
+    } catch {
+      if (current === session) checks[gameId] = null;
+    }
   }
 
-  async function check(gameId: string) {
-    busy = true;
-    error = "";
-    try {
-      await inspect(gameId);
-    } catch (e) {
-      error = networkError(e);
-    } finally {
-      busy = false;
-    }
+  function watch(node: HTMLElement, gameId: string) {
+    const current = queue;
+    observer ??= new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        const row = entry.target as HTMLElement;
+        if (row.dataset.game) current.visible(row.dataset.game, entry.isIntersecting);
+      }
+    }, { rootMargin: "80px" });
+    const watching = observer;
+    watching.observe(node);
+    return { destroy() {
+      current.visible(gameId, false);
+      watching.unobserve(node);
+    } };
   }
 </script>
 
 <div class="grant">
-  <button class="quiet" aria-expanded={open} disabled={loading || busy} onclick={toggle}>
+  <button class="quiet" aria-expanded={open} disabled={loading || busy} onclick={() => toggle()}>
     {t("向 {0} 共享游戏", name)} {open ? "▴" : "▾"}
   </button>
   {#if open}
@@ -88,23 +111,30 @@
       <input type="search" bind:value={query} placeholder={t("搜索游戏")} aria-label={t("搜索游戏")} />
     </div>
     {#if error}<p role="alert">{error}</p>{/if}
-    {#if !loading}
+    {#if loading}
+      <progress aria-label={t("正在检查…")}></progress>
+    {:else if failed}
+      <button class="quiet" onclick={() => toggle(true)}>{t("重试")}</button>
+    {:else}
       <div class="list" transition:expand>
         {#each matches as game (game.id)}
           {@const rule = byGame.get(game.id)}
           {@const info = checks[game.id]}
-          {@const incompatible = !!info && !supported(info)}
-          <div class="entry row-acts">
+          {@const incompatible = !info || !supported(info)}
+          <div class="entry row-acts" data-game={game.id} use:watch={game.id}>
             <div class="title">
               <strong>{game.title}</strong>
               {#if info}
-                <p>{t(assessment(info))} · {info.machine} {info.codepage ? "· CP" + info.codepage : ""}
+                <p class:playable={!incompatible}>{info.machine || t("兼容性未知")} · {incompatible ? t("仅本机") : t("可玩")}</p>
+                <p>{t(assessment(info))} {info.codepage ? "· CP" + info.codepage : ""}
                   {info.opengl ? "· OpenGL" : ""} {info.disc ? "· " + t("光盘") : ""} {info.registry ? "· .reg" : ""}</p>
-                {#if incompatible}<p>{networkError("network_program_unsupported")}</p>{/if}
+              {:else}
+                <p>{info === null ? t("检查失败，请稍后再试") : t("正在检查…")}</p>
               {/if}
               {#if rule?.offered}<p>{t("等待对方接收")}</p>{/if}
             </div>
-            <button class="quiet" disabled={busy} onclick={() => check(game.id)}>{t("预检")}</button>
+            <button class="quiet" aria-label={t("重新检查 {0}", game.title)} disabled={busy || info === undefined}
+              onclick={() => check(game.id)}>{info === null ? t("重试") : t("预检")}</button>
             <SelectFace>
               <select aria-label={t("共享权限 · {0}",game.title)} disabled={busy} value={rule?.access ?? ""}
                 onchange={event => {const v=event.currentTarget.value as Access | ""; event.currentTarget.value=rule?.access ?? ""; void set(game.id,v || null);}}>
@@ -127,6 +157,9 @@
 <style>
   .grant { padding: 0 0 12px; }
   .grant p { margin: 5px 0; font-size: var(--text-caption); color: var(--fg3); overflow-wrap: anywhere; }
+  .grant p.playable { color: var(--ok); }
+  .grant p[role="alert"] { color: var(--danger); }
+  .grant button { min-height: var(--action-height); white-space: normal; overflow-wrap: anywhere; }
   .list { max-height: min(48vh, 480px); overflow: auto; }
   .entry { display: flex; flex-wrap: wrap; align-items: center; gap: var(--inline-gap); padding: var(--form-gap) 0; border-bottom: 1px solid var(--line); }
   .title { flex: 1 1 135px; overflow-wrap: anywhere; font-size: var(--text-lead); }
