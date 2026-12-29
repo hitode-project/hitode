@@ -67,9 +67,12 @@ in the launcher.
 
 Before first use the player validates every stream on a background thread.
 It keeps startup modules, host DLL originals, common device dependencies, Unix
-libraries, NLS, identity tables and prefix resources available. Other modules
-start as sparse files with their final length and no read permission. The
-player batches predicted imports and recent module uses by block. A cold open
+libraries, NLS, identity tables and prefix resources available. It also keeps
+`imm32`, `windowscodecs`, `devenum`, `winegstreamer`, `mf`, `d2d1` and their
+static dependencies ready so first input, image transitions and video playback
+can use them without synchronous extraction. Other modules start as sparse
+files with their final length and no read permission. The player batches
+predicted imports and recent module uses by block. A cold open
 prepares the missing image and its dependencies, checks each compressed block
 and output file, and grants read access on the same inode. No page fault or
 ordinary file read runs a decoder. The installation stays locked for the

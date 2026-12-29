@@ -509,7 +509,32 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
+    fn verify_interactive(cache: &Cache) {
+        let mut roots = Vec::new();
+        for name in [
+            "imm32.dll",
+            "windowscodecs.dll",
+            "devenum.dll",
+            "winegstreamer.dll",
+            "mf.dll",
+            "d2d1.dll",
+        ] {
+            if let Some(&id) = cache.modules.get(name) {
+                roots.push(id);
+            }
+        }
+        for id in cache.closure(roots) {
+            let file = &FILES[id];
+            assert!(file.pinned && cache.ready[id], "{}", file.name);
+            assert_eq!(
+                digest(&fs::read(cache.root.join(file.name)).unwrap()),
+                file.hash
+            );
+        }
+    }
+
     fn verify_deferred(root: &Path, base: &Path) {
+        verify_interactive(CACHE.lock().unwrap().as_ref().unwrap());
         let mut logical = 0;
         let mut allocated = 0;
         let mut cold = Vec::new();
@@ -618,6 +643,7 @@ mod tests {
         fs::set_permissions(&file, Permissions::from_mode(DEFERRED)).unwrap();
         fs::write(&file, b"partial").unwrap();
         let cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
+        verify_interactive(&cache);
         assert_eq!(digest(&fs::read(&file).unwrap()), FILES[id].hash);
         assert!(cache.ready[id]);
         if FILES.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {

@@ -7,6 +7,10 @@ const SHELL: &str = "shell32.dll comctl32.dll services.exe rpcss.exe";
 const FRONTS: &str = "ddraw.dll d3d8.dll d3d9.dll d3d10.dll d3d11.dll dxgi.dll dinput.dll
     dinput8.dll dsound.dll winmm.dll quartz.dll avifil32.dll mciqtz32.dll xaudio2_7.dll
     xinput1_3.dll gdiplus.dll dwrite.dll";
+// First use can coincide with text input, an image transition or video playback.
+// Pin these imports without changing the order of the compressed streams.
+const INTERACTIVE: &str =
+    "imm32.dll windowscodecs.dll devenum.dll winegstreamer.dll mf.dll d2d1.dll";
 // Host fronts read these originals directly when installing their replacement DLLs.
 const ORIGINALS: &str = "version.dll winmm.dll quartz.dll wmvcore.dll qasf.dll
     xaudio2_7.dll xaudio2_8.dll xaudio2_9.dll lunahook32.dll cmd.exe";
@@ -142,6 +146,7 @@ pub fn plan(files: &[Input]) -> Layout {
     }
     let mut pinned = warm.clone();
     pinned.extend(roots(FRONTS));
+    pinned.extend(roots(INTERACTIVE));
     pinned.extend(roots(ORIGINALS));
     let mut groups = BTreeMap::<(&str, usize), Vec<usize>>::new();
     let (mut rest, mut size) = (0, 0);
