@@ -79,6 +79,31 @@ fn transfer(
     Ok(hash.finalize().into())
 }
 
+/// Until chmod succeeds readers cannot open this inode. On failure release
+/// any blocks already written and leave the same sparse file for a retry.
+fn publish(
+    input: impl Read,
+    mut out: File,
+    entry: &Entry,
+    modified: std::time::SystemTime,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let result = (|| {
+        if transfer(input, &mut out, buf, entry.len)? != entry.hash {
+            return Err(invalid("damaged Wine file"));
+        }
+        out.set_modified(modified)?;
+        out.set_permissions(Permissions::from_mode(PUBLISHED))
+    })();
+    if result.is_err() {
+        // Keep the original error (especially ENOSPC) if recovery also fails.
+        let _ = out.set_len(0);
+        let _ = out.set_len(entry.len as u64);
+        let _ = out.set_modified(modified);
+    }
+    result
+}
+
 fn open_private(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .write(true)
@@ -329,7 +354,7 @@ impl Cache {
                     }
                     continue;
                 }
-                let mut out = open_private(&self.root.join(f.name))?;
+                let out = open_private(&self.root.join(f.name))?;
                 let meta = out.metadata()?;
                 if self.deferred.get(&(meta.dev(), meta.ino())) != Some(&id)
                     || meta.len() != f.len as u64
@@ -339,11 +364,7 @@ impl Cache {
                 if meta.mode() & 0o777 != DEFERRED {
                     return Err(invalid("Wine file already published"));
                 }
-                if transfer(&mut reader, &mut out, &mut buf, f.len)? != f.hash {
-                    return Err(invalid("damaged Wine file"));
-                }
-                out.set_modified(meta.modified()?)?;
-                out.set_permissions(Permissions::from_mode(PUBLISHED))?;
+                publish(&mut reader, out, f, meta.modified()?, &mut buf)?;
                 self.ready[id] = true;
             }
             if limit == block.files.len() && reader.read(&mut [0])? != 0 {
@@ -388,19 +409,38 @@ fn game_key(id: &str) -> u64 {
     u64::from_le_bytes(digest(id.as_bytes())[..8].try_into().unwrap())
 }
 
-pub(crate) fn finished(id: &str) {
+/// Commit the observations before the next launch can reuse the game key.
+pub(crate) fn finish_session(id: &str) -> bool {
     let mut guard = CACHE.lock().unwrap();
-    if let Some(cache) = guard.as_mut()
-        && cache.active == Some(game_key(id))
-    {
-        let key = cache.active.take().unwrap();
-        let mut seen: Vec<_> = cache.seen.drain().collect();
-        seen.sort_unstable();
-        cache.history.insert(0, (key, seen));
-        cache.history.truncate(16);
-        if let Ok(bytes) = serde_json::to_vec(&cache.history) {
-            let _ = record(&cache.root.join(".history"), &bytes);
-        }
+    let Some(cache) = guard.as_mut() else {
+        return false;
+    };
+    let key = game_key(id);
+    if cache.active != Some(key) {
+        return false;
+    }
+    cache.active = None;
+    let mut seen: Vec<_> = cache.seen.drain().collect();
+    seen.sort_unstable();
+    cache.history.insert(0, (key, seen));
+    cache.history.truncate(16);
+    true
+}
+
+pub(crate) fn persist_history() {
+    // Serialize writers before taking a snapshot. Even a late worker saves
+    // the latest completed sessions and never touches the active session.
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().unwrap();
+    let (path, history) = {
+        let guard = CACHE.lock().unwrap();
+        let Some(cache) = guard.as_ref() else {
+            return;
+        };
+        (cache.root.join(".history"), cache.history.clone())
+    };
+    if let Ok(bytes) = serde_json::to_vec(&history) {
+        let _ = record(&path, &bytes);
     }
 }
 
@@ -475,7 +515,7 @@ pub(crate) fn prune_stale(runtime_root: &Path, keep_id: &str) -> std::io::Result
 mod tests {
     use super::*;
 
-    // spec: HOST-SES-12, HOST-SES-15, NAT-ID-1, NAT-ID-2, NT-FILE-5
+    // spec: HOST-SES-12, HOST-SES-15, HOST-SES-16, NAT-ID-1, NAT-ID-2, NT-FILE-5
     #[test]
     fn embedded_runtime_is_available_without_a_host_installation() {
         if FILES.is_empty() {
@@ -618,9 +658,34 @@ mod tests {
             .read_to_end(&mut bytes)
             .unwrap();
         assert_eq!(bytes, b"replacement");
-        finished("test");
+        assert!(finish_session("test"));
+        assert!(!root.join(".history").exists());
+        let name = FILES[id]
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_ascii_lowercase();
+        // A delayed save from the previous session can run after either a
+        // restart or a game switch. It must not consume the new observations.
+        for game in ["test", "other"] {
+            prepare_for(base, Some(game), None).unwrap();
+            mapped(&name);
+            persist_history();
+            assert!(finish_session(game));
+        }
+        std::thread::scope(|scope| {
+            scope.spawn(persist_history);
+            scope.spawn(persist_history);
+        });
         let cache = CACHE.lock().unwrap().take().unwrap();
-        assert!(cache.history[0].1.contains(&id));
+        let saved: History =
+            serde_json::from_slice(&fs::read(root.join(".history")).unwrap()).unwrap();
+        assert_eq!(saved, cache.history);
+        assert_eq!(saved.len(), 3);
+        assert_eq!(saved[0], (game_key("other"), vec![id]));
+        assert_eq!(saved[1], (game_key("test"), vec![id]));
+        assert_eq!(saved[2], (game_key("test"), vec![id]));
         drop(cache);
         let start = std::time::Instant::now();
         let mut cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
@@ -649,6 +714,64 @@ mod tests {
         if FILES.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {
             assert!(cold.iter().any(|&id| !cache.ready[id]));
         }
+    }
+
+    // spec: HOST-SES-15
+    #[test]
+    fn failed_publication_releases_blocks_and_allows_an_immediate_retry() {
+        struct NoSpace;
+        impl Read for NoSpace {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(libc::ENOSPC))
+            }
+        }
+        let temp = std::env::temp_dir().join(format!("adv-publish-{}", std::process::id()));
+        fs::create_dir_all(&temp).unwrap();
+        let path = temp.join("module.dll");
+        let bytes = [42; 16384];
+        let entry = Entry {
+            name: "module.dll",
+            len: bytes.len(),
+            hash: digest(&bytes),
+            pinned: false,
+            deps: &[],
+        };
+        let file = open_private(&path).unwrap();
+        file.set_len(bytes.len() as u64).unwrap();
+        let before = file.metadata().unwrap();
+        let modified = before.modified().unwrap();
+        let check = || {
+            let meta = path.metadata().unwrap();
+            assert_eq!(meta.ino(), before.ino());
+            assert_eq!(meta.mode() & 0o777, DEFERRED);
+            assert_eq!(meta.len(), before.len());
+            assert_eq!(meta.blocks(), before.blocks());
+            assert_eq!(meta.modified().unwrap(), modified);
+        };
+        let mut buf = [0; 4096];
+        // Two buffers reach disk before the injected failure.
+        let partial = bytes[..8192].chain(NoSpace);
+        let err = publish(partial, file, &entry, modified, &mut buf).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ENOSPC));
+        check();
+        let mut retry = |input: &[u8]| {
+            publish(
+                input,
+                open_private(&path).unwrap(),
+                &entry,
+                modified,
+                &mut buf,
+            )
+        };
+        assert_eq!(
+            retry(&[0; 16384]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        check();
+        retry(&bytes).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(path.metadata().unwrap().ino(), before.ino());
+        fs::remove_dir_all(temp).unwrap();
     }
 
     // spec: HOST-SES-12, HOST-SES-15

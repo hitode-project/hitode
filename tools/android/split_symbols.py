@@ -3,6 +3,7 @@
 Usage: python3 tools/android/split_symbols.py INPUT.apk OUTPUT.apk SYMBOLS.zip NDK_BIN
 The debug companion works as HITODE_ANDROID_LIB. Never relink for symbols.
 """
+from copy import copy
 from hashlib import sha256
 from pathlib import Path
 import struct
@@ -71,6 +72,18 @@ def verify(original, stripped, companion):
             raise ValueError(f"strip changed loaded section {name!r}")
 
 
+def write_player(apk, output, stripped):
+    with zipfile.ZipFile(output, "w") as out:
+        for source in apk.infolist():
+            entry = copy(source)
+            if entry.filename == LIB:
+                # zipalign recalculates alignment for the replacement library.
+                entry.extra = b""
+                out.writestr(entry, stripped)
+            else:
+                out.writestr(entry, apk.read(source))
+
+
 def split(source, output, archive, tools):
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp, zipfile.ZipFile(source) as apk:
         full = Path(tmp) / "original.so"
@@ -86,9 +99,7 @@ def split(source, output, archive, tools):
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as out:
             out.write(debug, debug.name)
             out.writestr("SHA256SUMS.txt", f"{sha256(stripped).hexdigest()}  {LIB}\n")
-        with zipfile.ZipFile(output, "w") as out:
-            for entry in apk.infolist():
-                out.writestr(entry, stripped if entry.filename == LIB else apk.read(entry))
+        write_player(apk, output, stripped)
 
 
 if __name__ == "__main__":

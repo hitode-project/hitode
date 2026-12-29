@@ -74,10 +74,14 @@ can use them without synchronous extraction. Other modules start as sparse
 files with their final length and no read permission. The player batches
 predicted imports and recent module uses by block. A cold open
 prepares the missing image and its dependencies, checks each compressed block
-and output file, and grants read access on the same inode. No page fault or
-ordinary file read runs a decoder. The installation stays locked for the
-process lifetime. At the next process start, a cache over 80 MiB can reclaim
-cold files toward 70 MiB, keeping startup files and the requested working set.
+and output file, and grants read access on the same inode. A failed write
+discards partial data and restores the sparse file for retry. Sessions update
+module history before releasing the game lease. Background writers serialize
+access to the history file and save the latest completed sessions.
+No page fault or ordinary file read runs a decoder. The installation stays
+locked for the process lifetime. At the next process start, a cache over
+80 MiB can reclaim cold files toward 70 MiB, keeping startup files and the
+requested working set.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
@@ -135,6 +139,10 @@ For TrollStore, install `ldid` and run
 `python3 tools/macos/package_launcher.py ios --trollstore` without a team.
 Install `target/package/ios/Hitode-TrollStore.ipa` through TrollStore and
 launch with JIT. See the [iOS guide](ios.zh-CN.md).
+
+The `build.py --ios` Cargo wrapper carries `FFMPEG_DIR` and the release strip
+and debug settings through Xcode. CI sets `CARGO_PROFILE_RELEASE_STRIP=none`
+for the app to keep function names in the symbol archive.
 
 Both iOS release targets enable dead code stripping and make Rust symbols
 local at link time. CI saves both linked images for `atos`, removes local

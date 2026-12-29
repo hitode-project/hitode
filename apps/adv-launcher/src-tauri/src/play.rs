@@ -150,8 +150,10 @@ pub(crate) fn finished(
         None => Some(elapsed),
     };
     crate::saves::mark_session_finished(session_gen);
-    let profile = id.clone();
-    tauri::async_runtime::spawn_blocking(move || crate::distribution::finished(&profile));
+    // The activity lease still excludes the next launch, even of the same game.
+    if crate::distribution::finish_session(&id) {
+        tauri::async_runtime::spawn_blocking(crate::distribution::persist_history);
+    }
     let saves = match &result {
         Ok(finished) => finished.saves.clone(),
         Err(error) => error.saves.as_deref().cloned(),

@@ -117,6 +117,7 @@ fn write_archive(
 pub fn bundle() {
     println!("cargo:rerun-if-env-changed=ADV_WINE_DIST");
     println!("cargo:rerun-if-changed=build/wine.rs");
+    println!("cargo:rerun-if-changed=build/layout.rs");
     let output = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     let android = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android");
     let assets = if android {

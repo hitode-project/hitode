@@ -1,5 +1,6 @@
 """Authored ELF/ZIP fixtures for check-apk.py; run with unittest, no SDK needed."""
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import struct
 import tempfile
@@ -37,6 +38,24 @@ def add_library(archive, name, data, *, aligned=True, compressed=False):
 
 
 class ApkTests(unittest.TestCase):
+    # spec: AND-APP-2, AND-APP-19
+    def test_replacing_library_drops_only_its_old_zip_padding(self):
+        source, player = BytesIO(), BytesIO()
+        with zipfile.ZipFile(source, "w") as apk:
+            add_library(apk, symbols.LIB, b"original", compressed=True)
+            add_library(apk, "assets/wine.xz", b"wine")
+        with zipfile.ZipFile(source) as apk:
+            symbols.write_player(apk, player, b"stripped")
+            self.assertTrue(apk.getinfo(symbols.LIB).extra)
+            self.assertEqual(apk.read(symbols.LIB), b"original")
+            with zipfile.ZipFile(player) as out:
+                self.assertEqual(out.read(symbols.LIB), b"stripped")
+                self.assertEqual(out.getinfo(symbols.LIB).extra, b"")
+                self.assertEqual(out.getinfo(symbols.LIB).compress_type, zipfile.ZIP_DEFLATED)
+                self.assertEqual(out.read("assets/wine.xz"), b"wine")
+                self.assertEqual(out.getinfo("assets/wine.xz").extra, apk.getinfo("assets/wine.xz").extra)
+                self.assertEqual(out.getinfo("assets/wine.xz").compress_type, zipfile.ZIP_STORED)
+
     # spec: AND-APP-2, REPORT-SITE-1
     def test_split_preserves_loaded_bytes_and_symbol_addresses(self):
         def image(*, code=b"CODE", address=4096, stripped=False, padding=b"", line=b"line"):

@@ -163,6 +163,8 @@ jobs:
       - *install-launcher
       - *fetch-wine
       - name: Build the iOS app
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: none
         run: |
           python3 apps/adv-launcher/scripts/icons.py
           python3 tools/macos/build.py --ios

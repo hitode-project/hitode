@@ -315,6 +315,32 @@ pub fn open_path(
 
 const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 
+fn may_modify_file(request: &CreateFileRequest) -> bool {
+    const WRITE_DAC: u32 = 0x0004_0000;
+    const WRITE_OWNER: u32 = 0x0008_0000;
+    const DELETE_ON_CLOSE: u32 = 0x1000;
+    // Generic write/all, maximum allowed, delete, file writes and security changes.
+    const MUTATING_ACCESS: u32 = 0x5201_0156 | WRITE_DAC | WRITE_OWNER;
+    request.create != FILE_OPEN as i32
+        || request.access & MUTATING_ACCESS != 0
+        || request.options & DELETE_ON_CLOSE != 0
+}
+
+// spec: HOST-SES-15
+#[test]
+fn security_changes_prepare_deferred_files_before_open() {
+    let mut request = CreateFileRequest {
+        create: FILE_OPEN as i32,
+        access: 0x8002_0081, // GENERIC_READ | READ_CONTROL | READ_ATTRIBUTES | READ_DATA
+        ..Default::default()
+    };
+    assert!(!may_modify_file(&request));
+    for access in [0x0004_0000, 0x0008_0000, 0x4000_0000, 0x0000_0002] {
+        request.access = access;
+        assert!(may_modify_file(&request));
+    }
+}
+
 /// Ordinary reads get the original one server request with no additional stat.
 /// A deferred inode rejects read access. Resolve it before retrying, or before
 /// any operation that might mutate the file without ever reading it.
@@ -328,10 +354,7 @@ fn create_request(
         Some(libc::ENOSPC) => Error::Status(0xc000_007f),
         _ => Error::Unsupported(format!("preparing Wine module: {err}")),
     };
-    let check_first = request.create != FILE_OPEN as i32
-        || request.access & 0x5201_0156 != 0
-        || request.options & 0x1000 != 0
-        || *bundled::PRIVILEGED;
+    let check_first = may_modify_file(request) || *bundled::PRIVILEGED;
     if check_first {
         bundled::ensure(host).map_err(error)?;
     }

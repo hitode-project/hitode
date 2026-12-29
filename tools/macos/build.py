@@ -166,10 +166,18 @@ def build(jobs: int, ffmpeg_only: bool, mobile: str | None = None) -> dict:
             wine = (f"export ADV_WINE_DIST={shlex.quote(str(Path(wine_dist).resolve()))}\n"
                     if wine_dist else '')
             libclang = os.environ.get('LIBCLANG_PATH', '/Library/Developer/CommandLineTools/usr/lib')
+            # Xcode may drop the release profile chosen when creating the wrapper.
+            # Preserve it as a fallback, allowing explicit Cargo overrides later.
+            defaults = ''
+            if mobile == 'ios':
+                for name in ('CARGO_PROFILE_RELEASE_STRIP', 'CARGO_PROFILE_RELEASE_DEBUG'):
+                    if value := os.environ.get(name):
+                        defaults += f'export {name}=${{{name}:-{shlex.quote(value)}}}\n'
             wrapper.write_text('#!/bin/sh\n'
                                f"export FFMPEG_DIR='{prefix}'\n"
                                f"{wine}"
                                f"export LIBCLANG_PATH={shlex.quote(libclang)}\n"
+                               f"{defaults}"
                                "export CARGO_PROFILE_RELEASE_STRIP=\"${CARGO_PROFILE_RELEASE_STRIP:-symbols}\"\n"
                                "if [ \"$CARGO_PROFILE_RELEASE_STRIP\" = 'symbols' ]; then\n"
                                "  export CARGO_PROFILE_RELEASE_DEBUG=\"${CARGO_PROFILE_RELEASE_DEBUG:-0}\"\n"
