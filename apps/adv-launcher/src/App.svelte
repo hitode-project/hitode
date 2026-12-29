@@ -52,6 +52,7 @@
   import GalleryLibrary from "./pages/GalleryLibrary.svelte";
   import CoverManager from "./components/CoverManager.svelte";
   import SettingsAppearance from "./components/SettingsAppearance.svelte";
+  import SettingsCards from "./components/SettingsCards.svelte";
   import Subpage from "./components/Subpage.svelte";
   import About from "./pages/About.svelte";
   import Advanced from "./pages/Advanced.svelte";
@@ -318,6 +319,8 @@
         <Reports />
       {:else if route.name === "covers"}
         <Subpage title={t("封面刮削")}><CoverManager /></Subpage>
+      {:else if route.name === "cards"}
+        <Subpage title={t("卡片与角标")} grouped><SettingsCards /></Subpage>
       {:else if route.name === "appearance"}
         <Subpage title={t("外观")}><SettingsAppearance phone={device.phone} /></Subpage>
       {:else if route.name === "gamepad"}

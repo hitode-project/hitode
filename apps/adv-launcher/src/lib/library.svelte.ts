@@ -21,6 +21,7 @@ import {
 import { placeAmong, recentGames, searchTerms, sortGames } from "./arrange";
 import { lastGame } from "./last-game.svelte";
 import { workFacts } from "./metadata";
+import { placeholderCover } from "./placeholder-cover";
 import { appearance, prefs, savePrefs } from "./prefs.svelte";
 import { dayWindow } from "./stats";
 import { storageSize, takeCopyableUri } from "./storage";
@@ -32,15 +33,6 @@ export const LIBRARY_FILTERS = [
   { filter: "favorite", label: "收藏", short: "收藏", icon: "star" },
   { filter: "unstarted", label: "未开始", short: "未开始", icon: "unstarted" },
 ] as const;
-
-const COVERS = 12;
-
-/** A stable placeholder cover (cv1…cv12) until real cover art is wired. */
-export function placeholderCover(id: string): string {
-  let h = 2166136261;
-  for (const ch of id) h = Math.imul(h ^ (ch.codePointAt(0) ?? 0), 16777619);
-  return `cv${((h >>> 0) % COVERS) + 1}`;
-}
 
 /** The page model of a library entry, including the linked work. */
 export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)): Game {
@@ -68,6 +60,7 @@ export function toGame(g: LibraryGame, now: number, days = dayWindow(now, 0, 30)
     favorite: g.favorite,
     nsfw: g.nsfw || bannerNsfw,
     offline: g.offline,
+    external: g.external,
     daily: days(g.daily),
     history: g.daily,
     lastSummary: g.lastRun?.summary ?? null,
@@ -94,6 +87,7 @@ export function recordToGame(r: PlayRecord, now: number, days = dayWindow(now, 0
     codepage: r.codepage,
     path: "",
     exe: r.exe,
+    external: false,
     lastPlayed: r.lastPlayed,
     playMinutes: Math.round(r.playSeconds / 60),
     favorite: r.favorite,
@@ -300,6 +294,8 @@ class Library {
     if (index < 0) this.games = [...this.games, game];
     else {
       const old = this.games[index]!;
+      // A reply about anything but the folder does not say where the files are.
+      if (old.path === game.path) game.external = old.external;
       this.games[index] = game;
       for (const url of new Set([old.coverUrl, old.immersiveUrl])) {
         if (url && url !== game.coverUrl && url !== game.immersiveUrl &&
@@ -359,6 +355,7 @@ class Library {
         ...base,
         path: `~/Games/${rec.title}`,
         offline: null,
+        external: false,
       };
       this.records = this.records.filter((r) => r.id !== id);
       this.games = [...this.games, restored];

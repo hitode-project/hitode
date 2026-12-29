@@ -98,25 +98,6 @@
       </div>
     </div>
   {/if}
-  <div class="row">
-    <span>{t("卡片文字")}</span>
-    <SettingsSeg
-      {variant}
-      label={t("卡片文字")}
-      value={prefs.cardText}
-      onpick={(v) => set("cardText", v)}
-      options={[
-        { value: "left", label: t("左对齐") },
-        { value: "center", label: t("居中") },
-        { value: "hidden", label: t("隐藏") },
-      ]}
-    />
-  </div>
-  <div class="row">
-    <span>{t("不可用时淡化卡片")}</span>
-    <SettingsSwitch label={t("不可用时淡化卡片")} checked={prefs.dimOfflineCards}
-      touch={phone || device.touch} onchange={(v) => set("dimOfflineCards", v)} />
-  </div>
 </div>
 
 <style>

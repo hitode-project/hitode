@@ -61,6 +61,9 @@ pub struct LibraryGame {
     pub last_run: Option<LastRun>,
     #[serde(skip_deserializing)]
     pub offline: Option<Offline>,
+    /// The files are on a removable volume, a network share or a server.
+    #[serde(skip_deserializing)]
+    pub external: bool,
     /// Until its setup has run: the setup program on the game's first disc,
     /// as a DOS path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -525,10 +528,11 @@ impl Library {
     pub(crate) fn save(&self) -> io::Result<()> {
         fs::create_dir_all(self.data_dir())?;
         let mut value = serde_json::to_value(self)?;
-        let normalize_entry = |entry: &mut serde_json::Value, strip_offline: bool| {
+        let normalize_entry = |entry: &mut serde_json::Value, strip_derived: bool| {
             let object = entry.as_object_mut().unwrap();
-            if strip_offline {
+            if strip_derived {
                 object.remove("offline");
+                object.remove("external");
             }
             if let Some(cover) = object
                 .get_mut("vndb")
@@ -559,6 +563,11 @@ impl Library {
     pub(crate) fn game(&self, id: &str) -> io::Result<usize> {
         let index = self.games.iter().position(|g| g.id == id);
         index.ok_or_else(|| io::Error::other("game not found"))
+    }
+    /// The reply for a game whose folder may be new.
+    fn present(&self, mut game: LibraryGame) -> LibraryGame {
+        game.external = external(self.data_dir(), &game.folder);
+        present_game(game)
     }
     pub(crate) fn metadata_target(&self, id: &str) -> io::Result<LibraryGame> {
         let mut game = self.games[self.game(id)?].clone();
@@ -1333,14 +1342,38 @@ pub(crate) fn android_external_volume(path: &Path) -> Option<(&Path, bool)> {
     None
 }
 
+/// The root of the removable or network volume that holds `folder`.
+fn removable_volume(folder: &Path) -> Option<&Path> {
+    folder
+        .ancestors()
+        .find(|p| p.parent() == Some(Path::new("/Volumes")))
+        .or_else(|| android_external_volume(folder).and_then(|(root, rem)| rem.then_some(root)))
+}
+
+/// Whether a game's files are outside this device: on a removable volume, a
+/// network share or a server that backs a managed copy.
+fn external(data_dir: &Path, folder: &Path) -> bool {
+    // iOS mounts USB drives and SMB shares of the Files app here.
+    let live_files = ["/private/var", "/var"]
+        .iter()
+        .any(|var| folder.starts_with(Path::new(var).join("mobile/Library/LiveFiles")));
+    if live_files || removable_volume(folder).is_some() {
+        return true;
+    }
+    #[cfg(not(windows))]
+    return crate::network::backs(data_dir, folder);
+    #[cfg(windows)]
+    {
+        let _ = data_dir;
+        false
+    }
+}
+
 fn offline(folder: &Path) -> Option<Offline> {
     if folder.exists() {
         return None;
     }
-    let disk = folder
-        .ancestors()
-        .find(|p| p.parent() == Some(Path::new("/Volumes")))
-        .or_else(|| android_external_volume(folder).and_then(|(root, rem)| rem.then_some(root)));
+    let disk = removable_volume(folder);
     Some(if disk.is_some_and(|p| !p.exists()) {
         "disk"
     } else {
@@ -1495,12 +1528,13 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
         use tauri_plugin_storage::StorageExt;
         _app.storage().restore_folders().await?;
     }
-    let mut games: Vec<_> = {
+    let (data_dir, mut games): (_, Vec<_>) = {
         let mut library = state.lock().unwrap();
         if library.prune(now()) {
             library.save().map_err(|e| e.to_string())?;
         }
-        library.games.iter().cloned().map(present_game).collect()
+        let games = library.games.iter().cloned().map(present_game).collect();
+        (library.data_dir().to_path_buf(), games)
     };
     tauri::async_runtime::spawn_blocking(move || {
         #[cfg(not(windows))]
@@ -1509,6 +1543,7 @@ pub async fn library_list(_app: AppHandle, state: Store<'_>) -> Reply<Vec<Librar
         }
         for game in &mut games {
             game.offline = offline(&game.folder);
+            game.external = external(&data_dir, &game.folder);
         }
         games
     })
@@ -1544,7 +1579,7 @@ pub fn library_add(
     if let Err(error) = crate::network::joined(library.data_dir(), &game) {
         log::warn!("network: {error}");
     }
-    Ok(present_game(game))
+    Ok(library.present(game))
 }
 #[tauri::command]
 pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<LibraryGame> {
@@ -1592,7 +1627,8 @@ pub fn library_update(state: Store<'_>, id: String, patch: GamePatch) -> Reply<L
             game.setup = None;
         }
     }
-    let game = present_game(game.clone());
+    let game = game.clone();
+    let game = library.present(game);
     library.save().map_err(|e| e.to_string())?;
     Ok(game)
 }
@@ -1635,13 +1671,9 @@ pub fn library_add_install(
     codepage: u32,
     title: String,
 ) -> Reply<LibraryGame> {
-    reply(
-        state
-            .lock()
-            .unwrap()
-            .add_install(target.as_deref(), &setup, codepage, &title),
-    )
-    .map(present_game)
+    let mut library = state.lock().unwrap();
+    let game = reply(library.add_install(target.as_deref(), &setup, codepage, &title))?;
+    Ok(library.present(game))
 }
 #[tauri::command]
 pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<LibraryGame> {
@@ -1693,13 +1725,9 @@ pub fn library_reimport(
     exe: String,
     codepage: u32,
 ) -> Reply<LibraryGame> {
-    reply(
-        state
-            .lock()
-            .unwrap()
-            .reimport(&record_id, &folder, &exe, codepage),
-    )
-    .map(present_game)
+    let mut library = state.lock().unwrap();
+    let game = reply(library.reimport(&record_id, &folder, &exe, codepage))?;
+    Ok(library.present(game))
 }
 #[tauri::command]
 pub fn library_delete_record(state: Store<'_>, id: String) -> Reply<()> {
@@ -2205,7 +2233,7 @@ mod tests {
         }
         let app_dir = dir.join("app");
         let saved = fs::read_to_string(&lib.path).unwrap();
-        assert!(!saved.contains("offline"));
+        assert!(!saved.contains("offline") && !saved.contains("external"));
         let loaded = Library::load(app_dir.clone()).unwrap();
         assert_eq!(loaded.games[0].last_played, Some(MONTH + 2));
         assert_eq!(loaded.games[0].play_seconds, 60);
@@ -2714,6 +2742,28 @@ mod tests {
             Some("missing")
         );
         assert_eq!(offline(p("/storage/9C33-6BBD/Games/Novel")), Some("disk"));
+    }
+
+    // spec: HOST-LIB-14
+    #[test]
+    fn removable_and_network_volumes_are_external_storage() {
+        let external = |folder: &str| external(Path::new("/no-launcher-data"), Path::new(folder));
+        for folder in [
+            "/Volumes/Share/Games/Novel",
+            "/storage/9C33-6BBD/Games/Novel",
+            "/private/var/mobile/Library/LiveFiles/com.apple.filesystems.smbclientd/x/Novel",
+        ] {
+            assert!(external(folder), "{folder}");
+        }
+        for folder in [
+            "/Applications/Games/Novel",
+            "/Volumes",
+            "/storage/emulated/0/Games/Novel",
+            "/data/user/0/org.hitode.launcher/files/imports/1/Novel",
+            "/private/var/mobile/Containers/Data/Application/1/Documents/Novel",
+        ] {
+            assert!(!external(folder), "{folder}");
+        }
     }
 
     // spec: HOST-LIB-11

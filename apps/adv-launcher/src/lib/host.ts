@@ -37,6 +37,8 @@ export interface LibraryGame {
   addedAt: number; lastPlayed: number | null; playSeconds: number;
   favorite: boolean; nsfw: boolean; sessions: PlaySession[];
   offline: "disk" | "missing" | null;
+  /** Sent with the list and with replies that can change the folder; false elsewhere. */
+  external: boolean;
   daily: Record<string, number>; lastRun: LastRun | null;
   /** Until its setup has run: the setup on the game's first disc. */
   setup?: string;

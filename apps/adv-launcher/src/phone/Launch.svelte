@@ -39,7 +39,7 @@
   {#if tinted && game}
     <LaunchBackdrop {game} />
   {:else}
-    <div class="bd {game?.cover ?? 'cv1'}" aria-hidden="true"></div>
+    <div class="bd {game?.cover ?? 'cv1 scene3'}" aria-hidden="true"></div>
     <div class="scrim" aria-hidden="true"></div>
   {/if}
 

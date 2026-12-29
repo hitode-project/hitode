@@ -662,6 +662,22 @@ fn copy_of(home: &Home, path: &Path) -> io::Result<Option<(String, Origin)>> {
     Ok(home.origin(&id)?.map(|origin| (id, origin)))
 }
 
+/// Whether the managed copy that holds `folder` comes from a server.
+pub(crate) fn backs(data_dir: &Path, folder: &Path) -> bool {
+    let home = Home(data_dir.into());
+    let found = folder
+        .canonicalize()
+        .and_then(|folder| copy_of(&home, &folder));
+    match found {
+        Ok(copy) => copy.is_some(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => {
+            log::warn!("network game: {error}");
+            false
+        }
+    }
+}
+
 /// Before `exe` starts: takes the server's current files and downloads what the
 /// session reads itself. None for a game that is not on a server.
 pub(crate) fn attach(app: &AppHandle, exe: &Path, discs: &[PathBuf]) -> Reply<Option<Arc<Store>>> {

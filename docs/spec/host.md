@@ -395,6 +395,14 @@ Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update
 **Applies to**: Launcher
 **Verification**: Test
 
+### HOST-LIB-14 External storage
+
+**Rule**: `library_list` MUST mark games on removable volumes and mounted network shares as external. It MUST also mark managed copies that a server backs. Other folders MUST count as local, and `library.json` MUST NOT hold the mark.
+**Applies to**: Launcher
+**Verification**: Test
+
+A disconnected volume and a network game downloaded in full stay external. Android's built-in shared storage is local. iOS mounts the drives and SMB shares of the Files app below `Library/LiveFiles`. It gives no way to tell third-party file providers from local storage, so their folders count as local.
+
 ### HOST-LIB-12 Wine environment maintenance
 
 **Rule**: Wine environment cleanup MUST measure and remove selected prefix areas without following symbolic links or double-counting temporary directories. Non-temporary resets while the Wine server has started MUST be deferred to the next launch before server startup.
