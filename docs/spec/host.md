@@ -794,6 +794,8 @@ A partial transfer advances only the sets received. A direct push carries only t
 **Applies to**: Launcher
 **Verification**: Test
 
+An authenticated Windows peer may report the requesting device’s repository grant and whether it has pending game offers. These hints MUST NOT grant access or initialize a repository. Older peers without hints retain save sync.
+
 ### HOST-SAVE-21 Filesystem save repositories
 
 **Rule**: Directory and SMB repositories MUST use the object storage format and confine operations to the chosen repository folder. Concurrent writers MUST compare and replace a head under an exclusive lock. A read-only connection test MUST NOT create a repository.

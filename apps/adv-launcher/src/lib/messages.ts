@@ -1,5 +1,16 @@
 // Interface translations keyed by the Chinese source text.
 export const messages: Record<string, [string, string]> = {
+  "请妥善保存口令，在其他设备上输入同一口令。": ["Keep this passphrase safe. Enter it on your other devices.", "パスフレーズを保管し、他の端末でも同じものを入力してください。"],
+  "启用本机作为存档仓库": ["Host saves on this PC", "この PC をセーブリポジトリにする"],
+  "保存仓库配置后，把口令交给已授权的设备。": ["Save the repository settings, then enter the same passphrase on authorized devices.", "設定を保存し、許可した端末で同じパスフレーズを入力してください。"],
+  "仓库已满，请先移除一个仓库。": ["Repository limit reached. Remove one to add another.", "上限に達しました。先にリポジトリを 1 つ削除してください。"],
+  "其他设备同步时需保持 Hitode 运行。可在「设置 → 后台运行与存档追踪」中开启登录时启动。": ["Keep Hitode running so other devices can sync. To start at sign-in, go to Settings → Background activity and save tracking.", "他の端末の同期には Hitode の起動が必要です。「設定 → バックグラウンド動作とセーブ追跡」でログイン時に起動できます。"],
+  "添加为存档仓库…": ["Add as a save repository…", "セーブリポジトリとして追加…"],
+  "粘贴配对链接": ["Paste pairing link", "ペアリングリンクを貼り付け"],
+  "剪贴板中没有有效的配对链接。": ["No valid pairing link on the clipboard.", "クリップボードに有効なペアリングリンクがありません。"],
+  "配对链接已就绪 · {0}": ["Ready to pair with {0}", "{0} とペアリングできます"],
+  "正在编辑：{0} — {1}": ["Editing {0} — {1}", "編集中の{0} — {1}"],
+  "正在添加新的存档仓库": ["Adding a new save repository", "セーブリポジトリを新規追加"],
   "词典与词表": ["Dictionaries & glossary", "辞書と用語集"],
   "粘贴并查词": ["Paste and look up", "貼り付けて検索"],
   "无法读取有效文本，请手动粘贴。": ["Couldn’t read usable text. Paste it manually.", "有効なテキストを読み取れません。手動で貼り付けてください。"],

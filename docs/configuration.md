@@ -225,10 +225,17 @@ manually or retry it after an interruption. Selecting that set permanently
 allows it to sync again. During recovery, Hitode keeps both required backups
 and their sets until the transaction finishes.
 
-To pair over LAN, display the temporary QR code in **Saves & sync**. Scan it on the
-other device and paste the link in Add device, or use the short code. Keep it
+To pair over LAN, display a temporary QR code in **Saves & sync** on Windows
+or macOS. Scan it on the other device and choose **Add device → Paste pairing
+link**. Check the address before pairing, or use the short code. Keep it
 private until it expires. The QR code is generated locally. Windows protects
 the LAN identity and cloud credentials with DPAPI for the signed-in user.
+
+To host saves, choose **Host saves on this PC** under paired devices. Save
+the generated passphrase and configuration, then grant each device access
+separately. Keep Hitode running on the PC. On an authorized device, choose
+**Add as a save repository** under the online PC and enter the same passphrase.
+An existing primary repository stays primary.
 
 Sharing games is separate from pairing. In **Saves & sync**, expand a paired
 device to allow browsing, on-demand play or offline download for a specific

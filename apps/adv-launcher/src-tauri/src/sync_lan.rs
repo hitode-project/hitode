@@ -1519,6 +1519,14 @@ enum LanResponse {
         library: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hub: Option<u8>,
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            rename = "hubAvailable"
+        )]
+        hub_available: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offered: Option<bool>,
         ids: Vec<String>,
     },
     HeadsNotFound,
@@ -2038,6 +2046,31 @@ impl LanPeerTransport {
             }
         }
         Err("network_unreachable".into())
+    }
+
+    /// Read only grant hints on an authenticated session. Older companions
+    /// advertise hub support without a grant bit, so probe them read-only.
+    pub(crate) fn companion_access(&self) -> (bool, bool) {
+        let Ok((
+            LanResponse::Devices {
+                library,
+                hub,
+                hub_available,
+                offered,
+                ..
+            },
+            tail,
+        )) = self.rpc(&LanRequest::ListDevices, &[])
+        else {
+            return (false, false);
+        };
+        if !tail.is_empty() {
+            return (false, false);
+        }
+        let available = hub == Some(1) && hub_available.unwrap_or_else(|| {
+            matches!(self.repository(hub::Request::Probe, &[]), Ok((hub::Response::Ready, body)) if body.is_empty())
+        });
+        (available, library == Some(1) && offered == Some(true))
     }
 
     pub(crate) fn repository(
@@ -3394,6 +3427,7 @@ fn handle_incoming_sync(
             &cas,
             &identity.device_id,
             &client_id,
+            config.hub_peers.contains(&client_id),
             games_provider,
             &inflight,
             req,
@@ -3452,6 +3486,7 @@ fn handle_rpc_request(
     cas: &CasStore,
     self_device_id: &str,
     authenticated_peer_id: &str,
+    hub_available: bool,
     games_provider: &GamesProvider,
     inflight: &InflightBlobGuard,
     req: LanRequest,
@@ -3522,6 +3557,14 @@ fn handle_rpc_request(
             LanResponse::Devices {
                 library: cfg!(windows).then_some(1),
                 hub: cfg!(windows).then_some(1),
+                hub_available: cfg!(windows).then_some(hub_available),
+                #[cfg(windows)]
+                offered: crate::sharing::host::publisher(data_dir)
+                    .grants(authenticated_peer_id)
+                    .ok()
+                    .map(|grants| grants.iter().any(|g| g.offered)),
+                #[cfg(not(windows))]
+                offered: None,
                 ids: vec![self_device_id.to_owned()],
             },
             Vec::new(),
@@ -5146,6 +5189,9 @@ pub fn resolve_compat_over_lan(
 
 #[derive(Clone, Debug, Default)]
 struct PeerPresenceState {
+    checked_access: Option<Instant>,
+    hub_available: bool,
+    offered: bool,
     online: bool,
     last_seen_at: Option<u64>,
     addr: Option<String>,
@@ -5156,6 +5202,8 @@ struct PeerPresenceState {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanPeerPresenceView {
+    pub hub_available: bool,
+    pub offered: bool,
     pub device_id: String,
     pub online: bool,
     pub last_seen_at: Option<u64>,
@@ -5569,7 +5617,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
 
     let now = library::now();
     let pending_list = list_pending_lan(&data_dir);
-    let mut to_reconcile: Vec<(TrustedPeer, Vec<String>, Option<String>)> = Vec::new();
+    let mut to_reconcile = Vec::new();
     let mut views: Vec<LanPeerPresenceView> = Vec::with_capacity(cfg.peers.len());
 
     {
@@ -5603,16 +5651,31 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             {
                 candidate_addrs.push(last.clone());
             }
+            let refresh_access = !cfg!(windows)
+                && peer.platform == "windows"
+                && (full
+                    || became_online
+                    || prev
+                        .checked_access
+                        .is_none_or(|last| last.elapsed() >= Duration::from_secs(60)));
             if !candidate_addrs.is_empty()
                 && (became_online
+                    || (online_now && refresh_access)
                     || !online_now
                     || full
                     || has_pending_for_peer
                     || prev.retry_prefetch)
             {
-                to_reconcile.push((peer.clone(), candidate_addrs, prev.last_etag.clone()));
+                to_reconcile.push((
+                    peer.clone(),
+                    candidate_addrs,
+                    prev.last_etag.clone(),
+                    refresh_access,
+                ));
             }
             views.push(LanPeerPresenceView {
+                hub_available: online_now && prev.hub_available,
+                offered: online_now && prev.offered,
                 device_id: peer.device_id.clone(),
                 online: prev.online,
                 last_seen_at: prev.last_seen_at.or(peer.last_seen_at),
@@ -5640,7 +5703,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             .into_iter()
             .filter_map(|g| save_sync::resolve_work_key(&g, &sync_state, &own_device, None))
             .collect();
-        for (peer, addrs, prev_etag) in to_reconcile {
+        for (peer, addrs, prev_etag, refresh_access) in to_reconcile {
             if is_running() {
                 break;
             }
@@ -5659,6 +5722,7 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
             let Some((transport, connected_addr)) = connected else {
                 continue;
             };
+            let access = refresh_access.then(|| transport.companion_access());
             // Connected successfully: ensure presence reflects online even if discovered via last_addr.
             {
                 let mut map = runtime
@@ -5669,11 +5733,18 @@ pub fn probe_lan_presence(app: &tauri::AppHandle, full: bool) -> Result<LanProbe
                 entry.online = true;
                 entry.last_seen_at = Some(now);
                 entry.addr = Some(connected_addr.clone());
-            }
-            if let Some(v) = views.iter_mut().find(|v| v.device_id == peer.device_id) {
-                v.online = true;
-                v.last_seen_at = Some(now);
-                v.addr = Some(connected_addr);
+                if let Some((hub, offered)) = access {
+                    entry.checked_access = Some(Instant::now());
+                    entry.hub_available = hub;
+                    entry.offered = offered;
+                }
+                if let Some(v) = views.iter_mut().find(|v| v.device_id == peer.device_id) {
+                    v.online = true;
+                    v.last_seen_at = Some(now);
+                    v.addr = Some(connected_addr);
+                    v.hub_available = entry.hub_available;
+                    v.offered = entry.offered;
+                }
             }
 
             if let Ok(pull) = prefetch::Transfer::new(&data_dir, &transport).pull(

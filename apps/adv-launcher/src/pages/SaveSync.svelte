@@ -15,7 +15,9 @@
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { formatSaveTime } from "../lib/saves.svelte";
-  import { pairingQr } from "../lib/pairing-qr";
+  import { call } from "../lib/bridge";
+  import { revealControl } from "../lib/reduced-motion";
+  import { pairingLink, pairingQr } from "../lib/pairing-qr";
   import {
     newRepository, repositoryBackend, repositoryDraft, repositorySecrets,
     type RepositoryDraft, type RepositoryKind,
@@ -68,12 +70,24 @@
   let discovering = $state(false);
   let testingCloud = $state(false);
   let error = $state("");
+  let editorError = $state("");
+  let editorNotice = $state("");
   let notice = $state("");
 
   let editingName = $state(false);
   let nameDraft = $state("");
 
   let addingPeer = $state(false);
+  let codeField = $state<HTMLInputElement>();
+  let addressField = $state<HTMLInputElement>();
+  let pairButton = $state<HTMLButtonElement>();
+  let pasteError = $state("");
+  let startup = $state<boolean>();
+  let editorCard = $state<HTMLElement>();
+  let service = $state<HTMLSelectElement>();
+  const hubs = $derived(new Set([liveCloudView, ...repositories.map(r => r.status)]
+    .flatMap(view => view?.enabled && view.backend.kind === "hub" ? [view.backend.peer] : [])));
+  const room = $derived(repositories.length < 7);
   let peerAddress = $state("");
   let peerCode = $state("");
   let discovered = $state<DiscoveredPeer[]>([]);
@@ -111,6 +125,7 @@
 
   let pendingConfirm = $state<Confirmation | null>(null);
 
+  const previewLink = $derived(pairingLink(peerAddress));
   const isUriInput = $derived(peerAddress.trim().startsWith("hitode-pair://"));
   const importNeedsCode = $derived(importBundleText.trim().startsWith("hitode-cloud://v2e#"));
   const sameSavedCloudBackend = $derived(sameCloudBackendIdentity(saved?.backend, backend));
@@ -155,6 +170,7 @@
   }
 
   function pickService(kind: RepositoryKind) {
+    editorError = editorNotice = "";
     resetSecrets();
     const host = device.windowsNative ? "" : statusView?.peers.find((p) => p.platform === "windows")?.deviceId;
     draft = newRepository(kind, host);
@@ -172,6 +188,7 @@
   }
 
   function selectEditor(next: Editor) {
+    editorError = editorNotice = "";
     editor = next;
     error = "";
     notice = "";
@@ -180,6 +197,25 @@
     } else if (saved) {
       hydrateCloudForm(saved);
     }
+  }
+
+  async function openEditor(next: Editor, hubPeer?: string) {
+    if (hubPeer !== undefined || next.mode !== editor.mode || (next.mode === "edit" && next.id !== editedId)) {
+      selectEditor(next);
+    }
+    if (hubPeer !== undefined) {
+      pickService("hub");
+      draft = newRepository("hub", hubPeer);
+      if (!hubPeer) void generateKey();
+    }
+    await tick();
+    const first = editorCard?.querySelector<HTMLElement>("input:enabled, select:enabled");
+    const control = hubPeer !== undefined ? passphraseField : next.mode === "add" ? service : first;
+    revealControl(control ?? editorCard ?? service);
+  }
+
+  function addHub(peer: string) {
+    void openEditor({ mode: cloudView?.enabled ? "add" : "primary" }, peer);
   }
 
   function buildCloudInput(): CloudConfigureInput {
@@ -282,18 +318,18 @@
     if (lanSync.status) statusView = lanSync.status;
   }
 
-  const qrUri = $derived(device.windowsNative ? statusView?.pairing?.uri : null);
+  const qrUri = $derived(device.platform === "macos" || device.windowsNative ? statusView?.pairing?.uri : null);
   const expiresAt = $derived(statusView?.pairing?.expiresAt);
 
-  // A Windows pairing window can close early on a successful handshake or
+  // A desktop pairing window can close early on a successful handshake or
   // lockout. Refresh only LAN status while it is open. Keep the original
   // deadline independent of the connection and of any in-flight refresh.
   $effect(() => {
     if (!expiresAt) return;
-    const windows = device.windowsNative;
+    const desktop = device.windowsNative || device.platform === "macos";
     let active = true;
     let polling = false;
-    const poll = windows ? setInterval(async () => {
+    const poll = desktop ? setInterval(async () => {
       if (busy || polling || document.hidden) return;
       polling = true;
       try {
@@ -305,9 +341,9 @@
         polling = false;
       }
     }, 2000) : undefined;
-    const waitMs = windows ? Math.max(0, expiresAt - Date.now()) : Math.max(250, expiresAt - Date.now() + 250);
+    const waitMs = desktop ? Math.max(0, expiresAt - Date.now()) : Math.max(250, expiresAt - Date.now() + 250);
     const timer = setTimeout(() => {
-      if (windows && statusView) statusView.pairing = null;
+      if (desktop && statusView) statusView.pairing = null;
       void refresh();
     }, waitMs);
     return () => {
@@ -322,6 +358,11 @@
   }
 
   onMount(() => {
+    if (device.windowsNative) {
+      void call("windows_companion", {}, { startup: false }).then(prefs => {
+        startup = prefs.startup;
+      }).catch(() => { startup = false; });
+    }
     void refresh().then(() => {
       if (cloudSync.enabled) void cloudSync.probe(false);
       if (lanSync.enabled && lanSync.peerCount > 0) {
@@ -337,17 +378,22 @@
     return () => document.removeEventListener("visibilitychange", onVisible);
   });
 
-  async function run(work: () => Promise<void>, okMsg?: string) {
+  async function run(work: () => Promise<void>, okMsg?: string, inEditor = false) {
     if (busy) return;
+    editorError = editorNotice = "";
     busy = true;
     error = "";
     notice = "";
     try {
       await work();
       await refresh();
-      if (okMsg) notice = okMsg;
+      if (okMsg) {
+        if (inEditor) editorNotice = okMsg;
+        else notice = okMsg;
+      }
     } catch (e) {
-      error = String(e);
+      if (inEditor) editorError = String(e);
+      else error = String(e);
     } finally {
       busy = false;
     }
@@ -412,16 +458,38 @@
     }
   }
 
-  function pickDiscovered(peer: DiscoveredPeer) {
+  async function pastePairing() {
+    pasteError = "";
+    try {
+      const parsed = pairingLink(await navigator.clipboard.readText());
+      if (!parsed) {
+        pasteError = t("剪贴板中没有有效的配对链接。");
+        addressField?.focus();
+        return;
+      }
+      peerAddress = parsed.uri;
+      peerCode = "";
+      await tick();
+      revealControl(pairButton);
+    } catch {
+      pasteError = t("无法读取有效文本，请手动粘贴。");
+      addressField?.focus();
+    }
+  }
+
+  async function pickDiscovered(peer: DiscoveredPeer) {
+    pasteError = "";
     addingPeer = true;
     peerAddress = peer.addr;
     peerCode = "";
     notice = "";
     error = "";
+    await tick();
+    revealControl(codeField);
   }
 
   async function submitPair() {
-    const addr = peerAddress.trim();
+    const addr = previewLink?.uri ?? peerAddress.trim();
     const code = peerCode.trim();
     if (!addr) return;
     if (!isUriInput && !code) {
@@ -438,6 +506,7 @@
       );
       notice = t("已配对「{0}」", paired.deviceName);
     });
+    if (!error) void lanSync.probe(true);
   }
 
   function confirmRemovePeer(deviceId: string, deviceName: string) {
@@ -478,8 +547,8 @@
         await configureRepository(editedId, input);
         selectEditor({ mode: "primary" });
       }
-    }, cloudKind === "none" ? t("已关闭仓库同步") : t("已保存仓库配置"));
-    if (error) return;
+    }, cloudKind === "none" ? t("已关闭仓库同步") : t("已保存仓库配置"), cloudKind !== "none");
+    if (error || editorError) return;
     if (liveCloudView?.enabled) {
       const res = await cloudSync.probe(true);
       if (res?.status === "connected" && hasRetryablePending(cloudSync.pending, true)) {
@@ -489,24 +558,25 @@
   }
 
   async function generateKey() {
-    error = "";
-    notice = "";
+    editorError = "";
+    editorNotice = "";
     const current = draft;
+    const before = cloudPassphrase;
     try {
       const generated = await generateCloudPassphrase();
-      if (current !== draft || !canGeneratePassphrase) return;
+      if (current !== draft || before !== cloudPassphrase || !canGeneratePassphrase) return;
       cloudPassphrase = generated;
       passphraseError = false;
       showPassphrase = true;
       revealedPassphrase = null;
-      notice = t("已生成恢复密钥，请妥善保存");
+      editorNotice = t("已生成恢复密钥，请妥善保存");
     } catch (e) {
-      error = String(e);
+      editorError = String(e);
     }
   }
 
   async function togglePassphraseView() {
-    error = "";
+    editorError = "";
     if (cloudPassphrase.length > 0) {
       showPassphrase = !showPassphrase;
       return;
@@ -523,13 +593,13 @@
         revealedPassphrase = key;
       }
     } catch (e) {
-      error = String(e);
+      editorError = String(e);
     }
   }
 
   async function copyPassphrase() {
-    error = "";
-    notice = "";
+    editorError = "";
+    editorNotice = "";
     try {
       const text =
         cloudPassphrase.trim() ||
@@ -537,9 +607,9 @@
         (sameSavedCloudBackend && saved?.hasPassphrase ? await exportCloudPassphrase(editedId) : null);
       if (!text) return;
       await navigator.clipboard.writeText(text);
-      notice = t("已复制加密口令");
+      editorNotice = t("已复制加密口令");
     } catch {
-      error = t("无法写入剪贴板，请手动复制");
+      editorError = t("无法写入剪贴板，请手动复制");
     }
   }
 
@@ -552,8 +622,8 @@
 
   async function copyCloudBundle() {
     if (busy) return;
-    error = "";
-    notice = "";
+    editorError = "";
+    editorNotice = "";
     try {
       const current = editor;
       const code = exportProtectCode;
@@ -562,14 +632,14 @@
       exportedBundle = bundle;
       try {
         await navigator.clipboard.writeText(bundle);
-        notice = exportProtectCode.trim()
+        editorNotice = exportProtectCode.trim()
           ? t("已复制加密后的存档仓库配置，请将保护码另行告知另一台设备")
           : t("已复制存档仓库配置");
       } catch {
-        notice = t("已生成存档仓库配置，请从下方手动复制");
+        editorNotice = t("已生成存档仓库配置，请从下方手动复制");
       }
     } catch (e) {
-      error = String(e);
+      editorError = String(e);
     }
   }
 
@@ -606,21 +676,21 @@
   async function testCloud() {
     if (testingCloud || busy || unavailable || cloudKind === "none") return;
     testingCloud = true;
-    error = "";
-    notice = "";
+    editorError = "";
+    editorNotice = "";
     try {
       const res = primary
         ? await testCloudConnection(buildCloudInput())
         : await testRepository(editedId, buildCloudInput());
       if (!res.repoExisted) {
-        notice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
+        editorNotice = t("连接成功 · 尚未初始化同步仓库（保存后首次同步将创建）");
       } else if (res.repoEncrypted) {
-        notice = t("连接成功 · 端到端加密仓库（{0} 台设备）", res.deviceCount);
+        editorNotice = t("连接成功 · 端到端加密仓库（{0} 台设备）", res.deviceCount);
       } else {
-        notice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
+        editorNotice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
       }
     } catch (e) {
-      error = String(e);
+      editorError = String(e);
     } finally {
       testingCloud = false;
     }
@@ -644,7 +714,7 @@
 </script>
 
 <Subpage title={t("存档与同步")} grouped>
-  {#if error}
+  {#if error && !addingPeer}
     <p class="alert" role="alert">{error}</p>
   {/if}
   {#if notice}
@@ -715,6 +785,20 @@
         {#if statusView.peers.length === 0}
           <p class="empty">{t("暂无已配对设备")}</p>
         {:else}
+          {#if device.windowsNative}
+            {#if !hubs.has("")}
+              <div class="pair-card">
+                <span class="meta">{t("保存仓库配置后，把口令交给已授权的设备。")}</span>
+                {#if room}
+                  <button class="secondary" disabled={busy || testingCloud} onclick={() => addHub("")}>{t("启用本机作为存档仓库")}</button>
+                {:else}
+                  <span class="meta">{t("仓库已满，请先移除一个仓库。")}</span>
+                {/if}
+              </div>
+            {:else if startup === false}
+              <p class="hint">{t("其他设备同步时需保持 Hitode 运行。可在「设置 → 后台运行与存档追踪」中开启登录时启动。")}</p>
+            {/if}
+          {/if}
           {#each statusView.peers as peer (peer.deviceId)}
             {@const online = lanSync.isOnline(peer.deviceId)}
             <div class="row" transition:unfold>
@@ -759,6 +843,15 @@
             {#if device.windowsNative && peer.platform !== "windows"}
               <LibraryGrants peer={peer.deviceId} name={peer.deviceName} initial={nav.visit.shareGame} />
             {:else if !device.windowsNative && peer.platform === "windows"}
+              {#if online && lanSync.presence[peer.deviceId]?.hubAvailable && !hubs.has(peer.deviceId)}
+                {#if room}
+                  <button class="quiet" disabled={busy || testingCloud} onclick={() => addHub(peer.deviceId)}>
+                    {t("添加为存档仓库…")}
+                  </button>
+                {:else}
+                  <p class="hint">{t("仓库已满，请先移除一个仓库。")}</p>
+                {/if}
+              {/if}
               <SharedLibrary peer={peer.deviceId} name={peer.deviceName} />
             {/if}
           {/each}
@@ -794,6 +887,8 @@
             disabled={busy}
             onclick={() => {
               addingPeer = !addingPeer;
+              pasteError = "";
+              if (addingPeer) void tick().then(() => revealControl(addressField));
               error = "";
             }}
           >
@@ -851,14 +946,22 @@
 
         {#if addingPeer}
           <div class="pair-card">
-            <div class="pair-title">{t("配对局域网设备")}</div>
+            <div class="pair-head">
+              <div class="pair-title">{t("配对局域网设备")}</div>
+              <button class="quiet" disabled={busy} onclick={pastePairing}>{t("粘贴配对链接")}</button>
+            </div>
+            {#if error}<p class="alert" role="alert">{error}</p>{/if}
+            {#if pasteError}<p class="alert" role="alert">{pasteError}</p>
+            {:else if previewLink}<p class="meta" role="status">{t("配对链接已就绪 · {0}", previewLink.address)}</p>{/if}
             <div class="form-stack">
               <label class="form-row">
                 <span class="meta">{t("设备地址或配对链接")}</span>
                 <input
                   class="field"
                   type="text"
-                  placeholder="192.168.1.10:54321 或 hitode-pair://v2?..."
+                  placeholder="192.168.1.10:54321 / hitode-pair://v2?..."
+                  autocomplete="off" autocapitalize="off" spellcheck="false"
+                  bind:this={addressField} oninput={() => (pasteError = "")}
                   bind:value={peerAddress}
                 />
               </label>
@@ -869,6 +972,7 @@
                     class="field mono"
                     type="text"
                     placeholder={t("不区分大小写")}
+                    bind:this={codeField} autocomplete="one-time-code" spellcheck="false"
                     bind:value={peerCode}
                     onkeydown={(e) => {
                       if (e.key === "Enter") void submitPair();
@@ -880,6 +984,7 @@
             <div class="pair-acts">
               <button
                 class="primary"
+                bind:this={pairButton}
                 disabled={busy || !peerAddress.trim() || (!isUriInput && !peerCode.trim())}
                 onclick={() => void submitPair()}
               >
@@ -1030,9 +1135,7 @@
               {/if}
             </span>
             {@render testButton(null)}
-            {#if !primary}
-              <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "primary" })}>{t("编辑")}</button>
-            {/if}
+            <button class="quiet" disabled={busy || testingCloud} onclick={() => openEditor({ mode: "primary" })}>{t("编辑")}</button>
           </div>
           {#each repositories as entry (entry.id)}
             <div class="row repository-row">
@@ -1048,14 +1151,14 @@
               </span>
               {@render testButton(entry.id)}
               {#if editedId !== entry.id}
-                <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "edit", id: entry.id })}>{t("编辑")}</button>
+                <button class="quiet" disabled={busy || testingCloud} onclick={() => openEditor({ mode: "edit", id: entry.id })}>{t("编辑")}</button>
               {/if}
               <button class="quiet" disabled={busy || testingCloud} onclick={() => confirmRemoveRepository(entry)}>{t("移除")}</button>
             </div>
           {/each}
           {#if primary && repositories.length < 7}
             <div class="toolbar">
-              <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "add" })}>{t("添加存档仓库")}</button>
+              <button class="quiet" disabled={busy || testingCloud} onclick={() => openEditor({ mode: "add" })}>{t("添加存档仓库")}</button>
             </div>
           {/if}
         {/if}
@@ -1084,7 +1187,7 @@
         <div class="row cloud-service">
           <span class="t">{primary ? t("主仓库") : editor.mode === "add" ? t("添加存档仓库") : t("附加仓库")}</span>
           <SelectFace>
-            <select class="field" aria-label={t("仓库类型")} value={cloudKind}
+            <select bind:this={service} class="field" aria-label={t("仓库类型")} value={cloudKind}
               disabled={targetFixed || testingCloud || busy} onchange={(e) => pickService(e.currentTarget.value as RepositoryKind)}>
               {#if primary && !repositories.length}<option value="none">{t("选项|关闭")}</option>{/if}
               <option value="hub">{t("Hitode 托管设备")}</option>
@@ -1098,7 +1201,7 @@
         </div>
         {#if !primary}
           <p class="meta">{t("附加仓库会同步所有允许的存档和已选附加内容，沿用主仓库的自动同步设置。各仓库可使用不同口令。")}</p>
-          <button class="quiet" disabled={busy || testingCloud} onclick={() => selectEditor({ mode: "primary" })}>{t("取消")}</button>
+          <button class="quiet" disabled={busy || testingCloud} onclick={() => openEditor({ mode: "primary" })}>{t("取消")}</button>
         {/if}
         {#if saved?.plaintextCredentials && (saved.hasPassword || saved.hasSecretKey || saved.hasPassphrase)}
           <p class="alert">{t("本机凭据当前以明文保存在应用私有目录中。")}</p>
@@ -1218,14 +1321,17 @@
         {/if}
 
         {#if cloudKind !== "none"}
-          <div class="pair-card">
+          <div class="pair-card" bind:this={editorCard} tabindex="-1" role="group" aria-labelledby="repository-editor">
+            <h3 class="editor-title" id="repository-editor">
+              {saved?.enabled ? t("正在编辑：{0} — {1}", primary ? t("主仓库") : t("附加仓库"), labelFor(saved.backend)) : t("正在添加新的存档仓库")}
+            </h3>
             <RepositoryFields
               bind:draft bind:password={davPass} bind:secret={s3SecretKey}
               saved={sameSavedCloudBackend ? saved : null}
               peers={statusView.peers}
               fixed={targetFixed}
               busy={busy || testingCloud}
-              onerror={(message) => (error = message)}
+              onerror={(message) => (editorError = message)}
             />
             <div class="row compact">
               {#if cloudEncrypt}
@@ -1249,6 +1355,9 @@
             </div>
 
             {#if cloudEncrypt}
+              {#if cloudKind === "hub" && cloudPassphrase && showPassphrase}
+                <p class="hint">{t("请妥善保存口令，在其他设备上输入同一口令。")}</p>
+              {/if}
               <div class="form-row">
                 <div class="field-head">
                   <label class="meta" for="cloud-e2ee-passphrase">{t("加密口令")}</label>
@@ -1332,6 +1441,8 @@
               </div>
             {/if}
 
+            {#if editorError}<p class="alert" role="alert">{editorError}</p>{/if}
+            {#if editorNotice}<p class="status" role="status">{editorNotice}</p>{/if}
             <div class="pair-acts">
               <button class="primary" disabled={busy || testingCloud || unavailable} onclick={() => void saveCloudSettings()}>
                 {t("保存配置")}
@@ -1473,6 +1584,13 @@
     flex-direction: column;
     gap: 12px;
   }
+  .editor-title {
+    margin: 0;
+    font-size: var(--text-lead);
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
+  .pair-card:focus-within { border-color: var(--accent); }
   .pair-head {
     display: flex;
     align-items: baseline;
