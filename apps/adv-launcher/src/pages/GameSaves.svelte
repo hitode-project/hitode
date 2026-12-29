@@ -799,6 +799,8 @@
             {#if syncInfo}
               {@const hasLan = syncInfo.lanEnabled && (syncInfo.pairedPeerCount > 0 || syncInfo.hasPendingInbox)}
               {@const hasCloud = syncInfo.cloudEnabled}
+              {@const syncHint = (hasLan || hasCloud) && !syncInfo.workKey
+                ? t("关联作品或手动指定作品标识后可跨设备同步。") : undefined}
               <section class="sec">
                 <div class="sec-head">
                   <div class="head-left">
@@ -822,6 +824,8 @@
                       <button
                         class="quiet sm accent-text"
                         disabled={busy || syncing || !syncInfo.workKey}
+                        title={syncHint}
+                        aria-describedby={syncHint ? "sync-work-key-hint" : undefined}
                         onclick={() => void syncNow()}
                       >
                         {syncing ? t("正在同步…") : t("立即同步")}
@@ -835,6 +839,7 @@
                   </div>
                 </div>
 
+                {#if syncHint}<p class="meta" id="sync-work-key-hint">{syncHint}</p>{/if}
                 {#key syncInfo}
                   <PlaytimeSync {game} inSaves disabled={busy || syncing} />
                 {/key}
@@ -847,7 +852,7 @@
                           {#if syncInfo.workKey}
                             {syncInfo.workKey}{#if syncInfo.workKeyOverride} · {t("手动指定")}{/if}
                           {:else}
-                            {t("未识别（关联作品或手动指定后可跨设备对齐）")}
+                            {syncHint ? t("未识别") : t("未识别（关联作品或手动指定后可跨设备对齐）")}
                           {/if}
                         </div>
                       </div>

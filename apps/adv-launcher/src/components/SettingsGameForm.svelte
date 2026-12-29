@@ -137,6 +137,8 @@
                 {t("添加光盘镜像…")}
               </button>
             </div>
+          {/if}
+          {#if device.canLaunch || preview}
             <div class="row">
               <span class="t">{t("运行其他文件")}</span>
               {#if form.otherRunHint}
@@ -146,6 +148,8 @@
                 {t("打开…")}
               </button>
             </div>
+          {/if}
+          {#if device.gameView || preview}
             <div class="row">
               <span class="t">{t("高级设置")}</span>
               {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}

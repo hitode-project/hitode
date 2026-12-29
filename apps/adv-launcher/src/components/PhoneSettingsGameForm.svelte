@@ -103,6 +103,22 @@
           </select>
         </label>
       </div>
+      {#if device.windowsNative && !game.setup}
+        <div class="row">
+          <span class="t">{t("跨设备游玩")}</span>
+          <button class="quiet" onclick={() => nav.go({ name: "save-sync" }, { shareGame: game.id })}>
+            {t("发送到已配对设备")}
+          </button>
+        </div>
+      {/if}
+      {#if device.saveSets}
+        <div class="row">
+          <span class="t">{t("存档")}</span>
+          <button class="quiet" style="margin-right: var(--outdent)" onclick={() => nav.go({ name: "game-saves", gameId: game.id })}>
+            {t("管理存档")}
+          </button>
+        </div>
+      {/if}
       {#if device.gameView || device.simulated}
         <div class="row">
           <span class="t">{t("光盘")}</span>
@@ -118,6 +134,8 @@
         <div class="row sm">
           <button class="quiet" style="margin-left: var(--outdent)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
         </div>
+      {/if}
+      {#if device.canLaunch || preview}
         <div class="row">
           <span class="t">{t("运行其他文件")}</span>
           {#if form.otherRunHint}
@@ -127,6 +145,8 @@
             {t("打开…")}
           </button>
         </div>
+      {/if}
+      {#if device.gameView || device.simulated}
         <div class="row">
           <span class="t">{t("高级设置")}</span>
           {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}

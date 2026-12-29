@@ -17,6 +17,7 @@
   let open = $state(false);
   let language = $state(translationTarget("auto").id);
   let globalTable = $state(false);
+  const syncLabel = $derived(device.windowsNative ? t("随存档同步词表与字幕设置") : t("随存档同步字幕设置"));
   const languages = $derived(device.windowsNative ? glossaryTargets(language, form.setup.vocabulary) : []);
   let glossary = $state<SubtitleGlossary>();
   function toggle() {
@@ -41,14 +42,14 @@
 <section class="sec">
   <h2>
     <button class="toggle" aria-expanded={open} onclick={toggle}>
-      {t("字幕与翻译")}<Icon name={open ? "chevron-down" : "chevron-right"} />
+      {device.windowsNative ? t("词表与同步") : t("字幕与翻译")}<Icon name={open ? "chevron-down" : "chevron-right"} />
     </button>
   </h2>
   {#if open}
     <div class="editor" transition:expand>
       <fieldset class="sharing" disabled={!prefs.syncSubtitles}>
-        {t("随存档同步字幕设置")}
-        <SettingsSwitch touch label={t("随存档同步字幕设置")} checked={sharesSubtitles(prefs.syncSubtitles, setup.subtitles)}
+        {syncLabel}
+        <SettingsSwitch touch={device.touch || device.phone} label={syncLabel} checked={sharesSubtitles(prefs.syncSubtitles, setup.subtitles)}
           onchange={sync => setup.subtitles = { ...setup.subtitles, sync }} />
       </fieldset>
       <p>{prefs.syncSubtitles ? t("词条采用较新的修改或删除记录，其他设置仅补全本机未设置的项目。") : t("已在总设置中关闭词表与字幕同步。重新开启后会保留本游戏的选择。")}</p>
@@ -72,7 +73,7 @@
           </label>
           <span>
             {t("编辑全局词表")}
-            <SettingsSwitch touch label={t("编辑全局词表")} checked={globalTable}
+            <SettingsSwitch touch={device.touch || device.phone} label={t("编辑全局词表")} checked={globalTable}
               onchange={value => { if (!glossary || glossary.save()) globalTable = value; }} />
           </span>
         </div>

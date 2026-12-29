@@ -1,5 +1,7 @@
 <script lang="ts">
   import { expand } from "../lib/transitions";
+  import { nav } from "../lib/nav.svelte";
+  import { revealControl } from "../lib/reduced-motion";
   import { onMount } from "svelte";
   import { invokeHost, onHostEvent } from "../lib/bridge";
   import { t } from "../lib/i18n.svelte";
@@ -15,12 +17,23 @@
   let prefs = $state<Preferences>();
   let busy = $state(false);
   let failed = $state(false);
+  let heading: HTMLElement;
+  let startupDisabled = $state(false);
+
+  $effect(() => {
+    if (!startupDisabled) return;
+    const timer = setTimeout(() => startupDisabled = false, 5000);
+    return () => clearTimeout(timer);
+  });
 
   async function update(preferences?: Preferences) {
     busy = true;
     failed = false;
+    startupDisabled = false;
+    const disablingStartup = preferences?.background === false && prefs?.startup;
     try {
       prefs = await invokeHost<Preferences>("windows_companion", { preferences });
+      startupDisabled = !!disablingStartup && !prefs.startup;
     } catch {
       failed = true;
     } finally {
@@ -36,6 +49,10 @@
   }
 
   onMount(() => {
+    if (nav.visit.focusCompanion) {
+      nav.visit.focusCompanion = false;
+      requestAnimationFrame(() => revealControl(heading));
+    }
     const unlisten = onHostEvent<Preferences>("windows_companion_changed", (value) => {
       prefs = value;
     });
@@ -54,9 +71,10 @@
 {/snippet}
 
 <section class="sec" aria-labelledby="g-companion" aria-busy={busy}>
-  <h2 id="g-companion">{t("后台运行与存档追踪")}</h2>
+  <h2 id="g-companion" bind:this={heading} tabindex="-1">{t("后台运行与存档追踪")}</h2>
   <fieldset disabled={busy}>
     {@render choice("background", t("关闭窗口后留在托盘"))}
+    {#if startupDisabled}<p role="status">{t("已同时关闭登录时后台启动。")}</p>{/if}
     {#if prefs?.background}
       {@render choice("startup", t("登录 Windows 时在后台启动"))}
     {/if}

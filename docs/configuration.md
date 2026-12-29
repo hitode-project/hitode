@@ -182,7 +182,8 @@ specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them. If sync needs permission
 before launch, select only the locations belonging to this game. Confirm to
-retry sync and launch, or open Saves for further review. Game details show
+retry sync and launch, or open Saves for further review. **Skip sync and launch**
+starts the game locally without approving any proposed locations. Game details show
 outstanding locations. After play, a notification flags new suggestions when
 no locations are tracked.
 
@@ -192,7 +193,8 @@ transfers. Right-click to see sync status, open **Saves & sync**, sync now,
 toggle external detection or exit. **Recent games** lists up to three played
 games without an adult flag and uses the same checks as desktop shortcuts.
 With notifications enabled, **Sync now** reports its result without titles or paths. Signing in starts Hitode in the background only if you enable that
-option. Turn off the tray option to exit when the window closes.
+option. Turning off the tray option also disables background startup at sign-in
+and makes Hitode exit when the window closes.
 
 In **Background activity and save tracking** or the tracked locations on a game's Saves page,
 use **Run check** to test ETW. The check briefly writes a disposable file and
@@ -282,7 +284,7 @@ Only a complete, retained copy starts offline. Save sync handles progress
 separately, including work matching and conflicts.
 
 Windows can edit shared subtitle settings without running a translation service.
-In the game's subtitle settings choose the language and either the game or
+In **Glossary & sync**, choose the language and either the game or
 global glossary. **Export for Anki** saves UTF-8 text with tab-separated fields.
 Use a note type with ID first and map Original and Translation to the fields
 shown on the card. Reimport into the same note type to update matching notes.

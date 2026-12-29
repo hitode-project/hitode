@@ -41,6 +41,8 @@
     {/if}
     <button class="btn quiet" disabled={flow.recovering}
       onclick={() => nav.replace({ name: "game-saves", gameId })}>{t("管理存档")}</button>
+    <button class="btn quiet" disabled={flow.recovering}
+      onclick={() => flow.skipLocationSync()}>{t("跳过同步直接启动")}</button>
     <button class="btn quiet" disabled={flow.recovering} onclick={() => flow.cancel(true)}>{t("取消")}</button>
   </div>
 </section>

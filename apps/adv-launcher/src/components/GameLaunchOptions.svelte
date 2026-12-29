@@ -173,7 +173,8 @@
           </fieldset>
         {:else if le}
           <button class="quiet" disabled={saving} onclick={chooseLauncher}>{t("选择 LEProc.exe")}</button>
-        {:else if settings}
+        {/if}
+        {#if settings && (le ? form.supportsLocale && !shared : !settings.paths[tool])}
           <button class="quiet" aria-label={t("设置 {0}…", label)}
             onclick={() => nav.go({ name: "settings" }, { focusTools: true })}>{t("去设置…")}</button>
         {/if}

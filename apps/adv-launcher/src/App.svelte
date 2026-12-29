@@ -116,9 +116,12 @@
     if (!device.windowsNative || library.loading) return;
     const launch = async () => {
       const gameId = await call<string | null>("windows_take_launch", {}, null);
-      if (gameId && library.get(gameId) && !runs.running && nav.route.name !== "launch") {
-        nav.go({ name: "launch", gameId });
+      if (!gameId || !library.get(gameId)) return;
+      if (runs.running !== null || nav.route.name === "launch") {
+        notice.error = t("已有游戏正在启动或运行，请先关闭后再启动。");
+        return;
       }
+      nav.go({ name: "launch", gameId });
     };
     const stop = onHostEvent("windows_launch_requested", launch);
     void launch();

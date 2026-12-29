@@ -373,7 +373,13 @@ export class LaunchFlow {
     });
   }
 
-  async #start(): Promise<void> {
+  skipLocationSync(): void {
+    if (this.#alive && this.view === "locations" && !this.recovering) {
+      void this.#start(true);
+    }
+  }
+
+  async #start(skipSync = this.#skipSync()): Promise<void> {
     const id = this.#gameId();
     this.view = "prepare";
     this.reason = "";
@@ -431,7 +437,7 @@ export class LaunchFlow {
     } catch {
       // Fall through to host start_game which enforces its own pre-launch checks.
     }
-    if (device.saveSync && !this.#skipSync()) {
+    if (device.saveSync && !skipSync) {
       let info = null;
       try {
         info = await getGameSyncInfo(id);
