@@ -1,13 +1,14 @@
 //! Keep the native event loop alive after the last window is destroyed.
 //! Background tasks retain only AppHandles, so no WebView is needed while idle.
 
+use crate::library::{Library, LibraryGame};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewWindowBuilder, Wry};
 use windows::Foundation::TypedEventHandler;
@@ -19,6 +20,8 @@ use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const BACKGROUND_ARG: &str = "--background";
 const OPEN: &str = "windows-open";
+const RECENT: &str = "windows-recent-";
+const RECENT_LABEL: [&str; 3] = ["最近游玩", "最近プレイしたゲーム", "Recent games"];
 const SYNC: &str = "windows-sync";
 const STATUS: &str = "windows-status";
 const OBSERVE: &str = "windows-observe";
@@ -133,6 +136,9 @@ struct Companion {
     sync_target: Mutex<Option<SyncTarget>>,
     open: MenuItem<Wry>,
     status: MenuItem<Wry>,
+    summary: MenuItem<Wry>,
+    health: Mutex<String>,
+    recent: Submenu<Wry>,
     sync: MenuItem<Wry>,
     track: MenuItem<Wry>,
     quit: MenuItem<Wry>,
@@ -159,6 +165,7 @@ impl Companion {
         drop(state);
         let _ = self.open.set_text(LABELS[0][index]);
         let _ = self.status.set_text(SYNC_SETTINGS[index]);
+        let _ = self.recent.set_text(RECENT_LABEL[index]);
         let _ = self.sync.set_text(LABELS[1][index]);
         let _ = self.quit.set_text(LABELS[4][index]);
         self.update_track(self.prefs().observe);
@@ -352,6 +359,160 @@ fn tooltip(language: usize, playing: bool, observe: bool, pending: usize) -> Str
     text
 }
 
+fn recent_games(games: &[LibraryGame]) -> Vec<&LibraryGame> {
+    let mut recent: Vec<_> = games
+        .iter()
+        .filter(|g| !g.nsfw && g.setup.is_none() && g.last_played.is_some() && g.offline.is_none())
+        .collect();
+    recent.sort_by_key(|g| std::cmp::Reverse(g.last_played));
+    recent.truncate(3);
+    recent
+}
+
+fn update_recent(menu: &Submenu<Wry>, games: &[(String, String)]) -> tauri::Result<()> {
+    for item in menu.items()? {
+        menu.remove(&item)?;
+    }
+    for (id, title) in games {
+        menu.append(&MenuItem::with_id(
+            menu.app_handle(),
+            format!("{RECENT}{id}"),
+            title.replace('&', "&&"),
+            true,
+            None::<&str>,
+        )?)?;
+    }
+    menu.set_enabled(!games.is_empty())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Summary {
+    Unconfigured,
+    Ready,
+    Connected,
+    Paused,
+    Pending(usize),
+    Offline,
+    Auth,
+    Conflict,
+}
+
+impl Summary {
+    fn classify(health: &str, pending: usize, conflict: bool, auth: bool) -> Self {
+        if conflict {
+            return Self::Conflict;
+        }
+        if health == "paused" {
+            return Self::Paused;
+        }
+        if auth || health == "auth_error" {
+            return Self::Auth;
+        }
+        if pending > 0 {
+            return Self::Pending(pending);
+        }
+        match health {
+            "disabled" => Self::Unconfigured,
+            "connected" => Self::Connected,
+            "offline" | "degraded" => Self::Offline,
+            _ => Self::Ready,
+        }
+    }
+
+    fn line(self, lang: usize) -> String {
+        let value = match self {
+            Self::Unconfigured => ["未配置", "未設定", "Not configured"],
+            Self::Ready => ["就绪", "待機中", "Ready"],
+            Self::Connected => ["已连接", "接続済み", "Connected"],
+            Self::Paused => ["已暂停", "一時停止中", "Paused"],
+            Self::Pending(_) => ["待上传", "アップロード待ち", "Pending uploads"],
+            Self::Offline => ["连接异常", "接続エラー", "Connection issue"],
+            Self::Auth => ["凭据异常", "認証エラー", "Check credentials"],
+            Self::Conflict => ["存档冲突", "競合あり", "Save conflict"],
+        };
+        let mut text = format!("{}{}", ["同步：", "同期：", "Sync: "][lang], value[lang]);
+        if let Self::Pending(count) = self {
+            text.push_str(&format!(" ({count})"));
+        }
+        text
+    }
+
+    fn feedback(self) -> [&'static str; 3] {
+        match self {
+            Self::Conflict => [
+                "存档发生冲突，请选择要保留的进度。",
+                "セーブが競合しています。残すデータを選択してください。",
+                "Save conflict. Choose which progress to keep.",
+            ],
+            Self::Auth => [
+                "请检查存档仓库的凭据。",
+                "セーブリポジトリの認証情報を確認してください。",
+                "Check your save repository credentials.",
+            ],
+            Self::Offline | Self::Pending(_) => [
+                "同步尚未完成，请在连接恢复后重试。",
+                "同期が完了していません。接続後に再試行してください。",
+                "Sync incomplete. Retry when connected.",
+            ],
+            Self::Paused => ["同步已暂停。", "同期は一時停止中です。", "Sync is paused."],
+            Self::Unconfigured => [
+                "尚未配置同步。",
+                "同期が設定されていません。",
+                "Sync is not configured.",
+            ],
+            Self::Connected | Self::Ready => [
+                "同步检查完成，没有待上传的存档。",
+                "同期を確認しました。アップロード待ちはありません。",
+                "Sync checked. No uploads pending.",
+            ],
+        }
+    }
+}
+
+fn summary(dir: &Path, health: &str) -> (Summary, usize) {
+    use crate::{sync_cloud, sync_lan};
+    let cloud = sync_cloud::load_cloud_config(dir);
+    let tasks = sync_cloud::list_pending_cloud(dir);
+    let lan = sync_lan::list_pending_lan(dir).len();
+    let pending = tasks.len() + lan;
+    let health = if cloud.enabled && !sync_cloud::profiles::has_active(dir, &cloud) {
+        "paused"
+    } else if !cloud.enabled
+        && !sync_lan::load_lan_config(dir).is_ok_and(|c| c.enabled && !c.peers.is_empty())
+    {
+        "disabled"
+    } else if matches!(health, "paused" | "disabled") {
+        ""
+    } else {
+        health
+    };
+    (
+        Summary::classify(
+            health,
+            pending,
+            tasks.iter().any(|p| p.reason == "conflict"),
+            tasks.iter().any(|p| p.reason == "auth"),
+        ),
+        pending,
+    )
+}
+
+pub(crate) fn checked(app: &AppHandle, health: &str, manual: bool) {
+    let Some(state) = app.try_state::<Companion>() else {
+        return;
+    };
+    *state.health.lock().unwrap() = health.to_owned();
+    if manual && let Ok(dir) = app.path().app_data_dir() {
+        notify(
+            app,
+            SyncTarget::SaveSync,
+            summary(&dir, health).0.feedback(),
+        );
+    } else {
+        refresh(app);
+    }
+}
+
 pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -361,8 +522,19 @@ pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
         let Ok(dir) = app.path().app_data_dir() else {
             return;
         };
-        let pending = crate::sync_lan::list_pending_lan(&dir).len()
-            + crate::sync_cloud::list_pending_cloud(&dir).len();
+        let health = state.health.lock().unwrap().clone();
+        let (status, pending) = summary(&dir, &health);
+        let _ = state.summary.set_text(status.line(state.language()));
+        let menu = state.recent.clone();
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let library = handle.state::<Mutex<Library>>();
+            let games = recent_games(&library.lock().unwrap().games)
+                .into_iter()
+                .map(|g| (g.id.clone(), g.title.clone()))
+                .collect::<Vec<_>>();
+            let _ = update_recent(&menu, &games);
+        });
         if let Some(icon) = app.tray_by_id(TRAY_ID) {
             let playing = app.state::<super::Sessions>().active().is_some();
             let text = tooltip(state.language(), playing, state.prefs().observe, pending);
@@ -444,6 +616,15 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         sync_target: Mutex::default(),
         open: item(OPEN, LABELS[0][lang])?,
         status: item(STATUS, SYNC_SETTINGS[lang])?,
+        summary: MenuItem::with_id(
+            app,
+            "windows-summary",
+            Summary::Ready.line(lang),
+            false,
+            None::<&str>,
+        )?,
+        health: Mutex::default(),
+        recent: Submenu::with_id(app, "windows-recent", RECENT_LABEL[lang], false)?,
         sync: item(SYNC, LABELS[1][lang])?,
         track: item(
             OBSERVE,
@@ -455,8 +636,10 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         app,
         &[
             &state.open,
+            &state.recent,
             &PredefinedMenuItem::separator(app)?,
             &state.status,
+            &state.summary,
             &state.sync,
             &state.track,
             &PredefinedMenuItem::separator(app)?,
@@ -491,6 +674,19 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
                 }
             }
             QUIT => app.exit(0),
+            action if action.starts_with(RECENT) => {
+                let id = &action[RECENT.len()..];
+                let eligible = {
+                    let library = app.state::<Mutex<Library>>();
+                    let games = &library.lock().unwrap().games;
+                    super::shortcut::allowed(games, id)
+                        && recent_games(games).iter().any(|g| g.id == id)
+                };
+                if eligible {
+                    super::shortcut::request_launch(app, id.to_owned());
+                    open_window(app);
+                }
+            }
             _ => {}
         });
     if let Some(image) = app.default_window_icon() {
@@ -509,6 +705,61 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn summary_and_manual_feedback_distinguish_actionable_states() {
+        assert_eq!(
+            Summary::classify("connected", 2, false, false).line(0),
+            "同步：待上传 (2)"
+        );
+        assert_eq!(
+            Summary::classify("paused", 0, false, false).line(1),
+            "同期：一時停止中"
+        );
+        assert_eq!(
+            Summary::classify("disabled", 0, false, false).line(2),
+            "Sync: Not configured"
+        );
+        assert_eq!(
+            Summary::classify("connected", 0, false, false).feedback()[2],
+            "Sync checked. No uploads pending."
+        );
+        assert_eq!(
+            Summary::classify("offline", 1, false, false).feedback(),
+            Summary::Offline.feedback()
+        );
+        assert_eq!(
+            Summary::classify("auth_error", 1, false, false),
+            Summary::Auth
+        );
+        assert_eq!(
+            Summary::classify("connected", 1, true, true),
+            Summary::Conflict
+        );
+    }
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn recent_menu_only_lists_the_three_latest_eligible_games() {
+        let mut games: Vec<_> = (1..=7)
+            .map(|n| LibraryGame {
+                last_played: Some(n),
+                ..Default::default()
+            })
+            .collect();
+        games[6].nsfw = true;
+        games[5].setup = Some("installer".into());
+        games[4].last_played = None;
+        assert_eq!(
+            recent_games(&games)
+                .iter()
+                .map(|g| g.last_played.unwrap())
+                .collect::<Vec<_>>(),
+            [4, 3, 2]
+        );
+        assert!(recent_games(&games[4..]).is_empty());
+    }
 
     // spec: HOST-LIB-15
     #[test]

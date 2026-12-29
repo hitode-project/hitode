@@ -1422,6 +1422,7 @@ pub async fn library_scan(state: Store<'_>, root: PathBuf, depth: u8) -> Reply<V
 }
 #[tauri::command]
 pub fn library_add(
+    _app: AppHandle,
     state: Store<'_>,
     folder: PathBuf,
     exe: String,
@@ -1434,10 +1435,13 @@ pub fn library_add(
     if let Err(error) = crate::network::joined(library.data_dir(), &game) {
         log::warn!("network: {error}");
     }
+    #[cfg(windows)]
+    crate::game_windows::tray::refresh(&_app);
     Ok(present_game(game))
 }
 #[tauri::command]
 pub fn library_update(
+    _app: AppHandle,
     _activity: tauri::State<'_, crate::game_storage::Activity>,
     state: Store<'_>,
     id: String,
@@ -1493,6 +1497,8 @@ pub fn library_update(
     }
     let game = present_game(game.clone());
     library.save().map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    crate::game_windows::tray::refresh(&_app);
     Ok(game)
 }
 #[cfg(not(windows))]
@@ -1557,6 +1563,8 @@ pub fn library_remove(app: AppHandle, state: Store<'_>, id: String) -> Reply<Lib
             crate::saves::reconcile_all_shared_conflicts(&data_dir, &remaining);
         });
     }
+    #[cfg(windows)]
+    crate::game_windows::tray::refresh(&app);
     Ok(present_game(removed))
 }
 #[tauri::command]
@@ -1564,8 +1572,16 @@ pub fn library_reorder(state: Store<'_>, ids: Vec<String>) -> Reply<()> {
     reply(state.lock().unwrap().reorder(&ids))
 }
 #[tauri::command]
-pub fn library_restore(state: Store<'_>, game: LibraryGame, index: usize) -> Reply<()> {
-    reply(state.lock().unwrap().restore(game, index))
+pub fn library_restore(
+    _app: AppHandle,
+    state: Store<'_>,
+    game: LibraryGame,
+    index: usize,
+) -> Reply<()> {
+    reply(state.lock().unwrap().restore(game, index))?;
+    #[cfg(windows)]
+    crate::game_windows::tray::refresh(&_app);
+    Ok(())
 }
 #[tauri::command]
 pub fn library_records(state: Store<'_>) -> Reply<Vec<PlayRecord>> {
@@ -1582,19 +1598,22 @@ pub fn library_records(state: Store<'_>) -> Reply<Vec<PlayRecord>> {
 }
 #[tauri::command]
 pub fn library_reimport(
+    _app: AppHandle,
     state: Store<'_>,
     record_id: String,
     folder: PathBuf,
     exe: String,
     codepage: u32,
 ) -> Reply<LibraryGame> {
-    reply(
+    let game = reply(
         state
             .lock()
             .unwrap()
             .reimport(&record_id, &folder, &exe, codepage),
-    )
-    .map(present_game)
+    )?;
+    #[cfg(windows)]
+    crate::game_windows::tray::refresh(&_app);
+    Ok(present_game(game))
 }
 #[tauri::command]
 pub fn library_delete_record(state: Store<'_>, id: String) -> Reply<()> {

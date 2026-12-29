@@ -3326,9 +3326,12 @@ pub async fn save_sync_cloud_test(
 pub async fn save_sync_cloud_probe(app: tauri::AppHandle) -> Result<CloudProbeView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || probe_cloud_health(&data_dir))
+    let result = tauri::async_runtime::spawn_blocking(move || probe_cloud_health(&data_dir))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    crate::game_windows::tray::checked(&app, &result.status, false);
+    Ok(result)
 }
 
 #[tauri::command]
@@ -3350,11 +3353,14 @@ pub async fn save_sync_cloud_retry_pending(
 ) -> Result<CloudRetrySummary, String> {
     let inc = include_auth.unwrap_or(false);
     let app_clone = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         retry_pending_cloud_uploads(&app_clone, inc, game_id.as_deref())
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    #[cfg(windows)]
+    crate::game_windows::tray::checked(&app, &result.health.status, false);
+    Ok(result)
 }
 
 #[tauri::command]

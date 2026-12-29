@@ -112,13 +112,20 @@ pub(crate) fn setup(app: &AppHandle) {
             if !manual && app.get_webview_window("main").is_some() {
                 continue;
             }
-            let _ = sync_lan::probe_lan_presence(&app, manual);
-            if (manual || Instant::now() >= retry)
-                && sync_cloud::list_pending_cloud(&data)
-                    .iter()
-                    .any(|task| task.reason != "conflict" && (manual || task.reason != "auth"))
+            let lan = sync_lan::probe_lan_presence(&app, manual);
+            let mut health = None;
+            if manual
+                || (Instant::now() >= retry
+                    && sync_cloud::list_pending_cloud(&data)
+                        .iter()
+                        .any(|task| task.reason != "conflict" && task.reason != "auth"))
             {
                 let result = sync_cloud::retry_pending_cloud_uploads(&app, manual, None);
+                health = Some(
+                    result
+                        .as_ref()
+                        .map_or("offline".to_owned(), |r| r.health.status.clone()),
+                );
                 if result.is_ok_and(|res| {
                     res.remaining
                         .iter()
@@ -137,7 +144,19 @@ pub(crate) fn setup(app: &AppHandle) {
                     let _ = sync_cloud::prefetch::prefetch_recent_games(&handle);
                 });
             }
-            tray::refresh(&app);
+            if let Some(mut status) = health {
+                if status != "auth_error"
+                    && (lan.is_err()
+                        || lan
+                            .as_ref()
+                            .is_ok_and(|r| r.peers.iter().any(|p| !p.online)))
+                {
+                    status = "offline".into();
+                }
+                tray::checked(&app, &status, manual);
+            } else {
+                tray::refresh(&app);
+            }
             if manual {
                 let _ = app.emit("windows_sync_checked", ());
             }

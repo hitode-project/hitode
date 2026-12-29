@@ -188,8 +188,10 @@ no locations are tracked.
 
 In **Background activity and save tracking**, closing the window keeps the tray icon by default.
 Click the icon to recreate the library window. Hover to see activity and pending
-transfers. Right-click for **Saves & sync**, immediate sync, external detection
-or exit. Signing in starts Hitode in the background only if you enable that
+transfers. Right-click to see sync status, open **Saves & sync**, sync now,
+toggle external detection or exit. **Recent games** lists up to three played
+games without an adult flag and uses the same checks as desktop shortcuts.
+With notifications enabled, **Sync now** reports its result without titles or paths. Signing in starts Hitode in the background only if you enable that
 option. Turn off the tray option to exit when the window closes.
 
 In **Background activity and save tracking** or the tracked locations on a game's Saves page,

@@ -369,6 +369,8 @@ External tool paths stay on this PC. Each tool has an independent global default
 
 The launcher MUST treat a running native session as active even while the library is visible.
 
+The tray MUST show read-only sync status and report manual sync results when notifications are enabled. Recent games MUST offer at most three played, installed games without adult flags, newest first, using shortcut launch checks.
+
 The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path. Toast text MUST also omit titles and paths. Activation opens the affected game’s Saves page, falling back to Saves & sync if the game is gone.
 
 ### HOST-LIB-3 Launch and play sessions

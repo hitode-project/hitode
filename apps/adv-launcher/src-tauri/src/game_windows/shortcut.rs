@@ -10,7 +10,7 @@ const LAUNCH: &str = "--launch";
 #[derive(Default)]
 struct Pending(Mutex<Option<String>>);
 
-fn allowed(games: &[LibraryGame], id: &str) -> bool {
+pub(super) fn allowed(games: &[LibraryGame], id: &str) -> bool {
     !id.starts_with('-')
         && crate::game_storage::copy_id(id)
         && games
@@ -31,6 +31,10 @@ fn remember(app: &AppHandle, argv: &[String]) {
     let Some(id) = requested(&library.lock().unwrap().games, argv) else {
         return;
     };
+    request_launch(app, id);
+}
+
+pub(super) fn request_launch(app: &AppHandle, id: String) {
     let Some(request) = app.try_state::<Pending>() else {
         return;
     };

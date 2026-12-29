@@ -74,7 +74,13 @@ pub(crate) async fn save_sync_repository_set_paused(
     id: Option<String>,
     paused: bool,
 ) -> Result<(), String> {
-    command(app, move |data| set_paused(data, id.as_deref(), paused)).await
+    command(app.clone(), move |data| {
+        set_paused(data, id.as_deref(), paused)
+    })
+    .await?;
+    #[cfg(windows)]
+    crate::game_windows::tray::checked(&app, "", false);
+    Ok(())
 }
 
 pub(super) fn unique(data: &Path, backend: &CloudBackendConfig) -> Result<(), String> {
