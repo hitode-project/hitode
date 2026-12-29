@@ -57,7 +57,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-pub use video::process as video_process_blt;
+pub use video::{process as video_process_blt, video_processor_guids, video_processor_targets};
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;

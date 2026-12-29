@@ -157,6 +157,8 @@ Repeated reads MAY skip synchronization when the desktop serial and the last des
 **Rule**: `VideoProcessBlt` of `dxva2.dll` MUST fill the target rectangle with the background color, then scale each sample into its destination and clip the result (GFX-COPY-5). It MUST apply in interpreted and translated execution. A blit with a surface the host's Direct3D 9 does not own MUST run Wine's function.
 **Verification**: Test
 
+For supported planar 4:2:0 inputs (GFX-COPY-4), the processor service advertises the progressive device and an X8R8G8B8 output. Other device and format queries stay with Wine.
+
 ## Static codec kernels
 
 Static Vorbis, Theora, and Ogg bindings run on the Wine stack.

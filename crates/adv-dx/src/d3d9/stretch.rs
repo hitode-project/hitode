@@ -206,7 +206,7 @@ fn copy_body(
     if !format::convertible(src.desc.Format, dst.desc.Format) {
         return unavailable(
             env,
-            "color blits support 21/22 and same-format 23; other format conversions are unavailable",
+            "color blits support 21/22, planar 4:2:0 to 21/22 and same-format 23; other format conversions are unavailable",
         );
     }
     if scaler == Scaler::Stretch && (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {

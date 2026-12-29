@@ -473,7 +473,7 @@ static COMPAT_BODIES: std::sync::LazyLock<Vec<Body>> = std::sync::LazyLock::new(
     let mut bodies = d3dx_frame::bodies();
     bodies.extend(d3dcompiler::bodies());
     bodies.extend(imm::bodies());
-    bodies.push(dxva2::body());
+    bodies.extend(dxva2::bodies());
     bodies.push(imports::body());
     bodies.extend(profile::bodies());
     bodies
@@ -950,7 +950,7 @@ fn bind_one(
     } else if d3dx_frame::is_required_wrap(name)
         || d3dcompiler::is_required_wrap(name)
         || imm::is_required_wrap(name)
-        || name == dxva2::NAME
+        || dxva2::is_required_wrap(name)
         || name == imports::NAME
     {
         sys.required_redirects.insert(entry);
