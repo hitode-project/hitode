@@ -371,9 +371,11 @@ A non-zero zero-frame exit caused by the unbundled `.NET` runtime MUST fail with
 
 ### HOST-LIB-6 Playtime tracking
 
-**Rule**: With playtime tracking enabled, completion MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
-**Applies to**: Launcher, macOS
+**Rule**: With playtime tracking enabled, active play MUST accumulate `playSeconds`, retain 30-day sessions and split `daily` at local midnights across incremental checkpoints and completion. Disabled tracking MUST preserve existing statistics without adding sessions, duration or daily totals. Tracking preferences MUST persist across launcher restarts.
+**Applies to**: Launcher
 **Verification**: Test
+
+Incremental checkpoints on pause, backgrounding, sleep and power-off MUST update one `sessions` entry per run without double-counting. Active play MUST count toward its own local date. Paused and sleeping intervals MUST NOT accrue duration.
 
 ### HOST-LIB-7 Managed game copies
 

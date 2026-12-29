@@ -70,10 +70,22 @@ pub struct LibraryGame {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program_files: Option<PathBuf>,
 }
+#[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaytimeSegment {
+    pub ended: u64,
+    pub seconds: u32,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlaySession {
     ended: u64,
     seconds: u32,
+    #[serde(skip)]
+    #[cfg_attr(
+        not(any(test, target_os = "macos", target_os = "android", target_os = "ios")),
+        allow(dead_code)
+    )]
+    session_gen: Option<u64>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LastRun {
@@ -780,20 +792,108 @@ impl Library {
         let game = &self.games[self.game(id)?];
         Ok((game.setup.clone(), game.program_files.clone()))
     }
+    /// Persists an incremental playtime delta for a live session, updating its
+    /// single `sessions` entry in place so checkpoints never fragment history.
     #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
-    pub fn finished(&mut self, id: &str, seconds: u32, run: LastRun) -> io::Result<()> {
+    pub fn checkpoint_play_time(
+        &mut self,
+        id: &str,
+        session_gen: u64,
+        segments: &[PlaytimeSegment],
+    ) -> io::Result<()> {
+        if !self.track_play_time || segments.iter().all(|seg| seg.seconds == 0) {
+            return Ok(());
+        }
+        let i = self.game(id)?;
+        let before = self.games[i].clone();
+        self.record_play_segments(i, session_gen, segments, None);
+        if let Err(error) = self.save() {
+            self.games[i] = before;
+            return Err(error);
+        }
+        Ok(())
+    }
+    /// Seals a session on exit, adding only the remaining unflushed `segments`
+    /// to any checkpointed entry for `session_gen`.
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
+    pub fn finished_session(
+        &mut self,
+        id: &str,
+        session_gen: u64,
+        segments: &[PlaytimeSegment],
+        run: LastRun,
+    ) -> io::Result<()> {
         let ended = run.ended;
         let i = self.game(id)?;
-        let game = &mut self.games[i];
-        if self.track_play_time {
-            game.sessions.push(PlaySession { ended, seconds });
-            game.play_seconds += u64::from(seconds);
-            add_daily(&mut game.daily, ended, seconds, &Local);
-        }
-        game.last_played = Some(ended);
-        game.last_run = Some(run);
+        self.record_play_segments(i, session_gen, segments, Some(ended));
+        self.games[i].last_run = Some(run);
         self.prune(ended);
         self.save()
+    }
+    #[cfg(any(test, target_os = "macos", target_os = "android", target_os = "ios"))]
+    fn record_play_segments(
+        &mut self,
+        index: usize,
+        session_gen: u64,
+        segments: &[PlaytimeSegment],
+        seal: Option<u64>,
+    ) {
+        let mut total = 0u32;
+        let mut latest_active = None::<u64>;
+        for seg in segments {
+            if seg.seconds > 0 {
+                total = total.saturating_add(seg.seconds);
+                latest_active = Some(latest_active.map_or(seg.ended, |prev| prev.max(seg.ended)));
+            }
+        }
+        let ended = match (seal, latest_active) {
+            (Some(seal_ended), Some(active)) => seal_ended.max(active),
+            (Some(seal_ended), None) => seal_ended,
+            (None, Some(active)) => active,
+            (None, None) => return,
+        };
+        let game = &mut self.games[index];
+        let existing = game
+            .sessions
+            .iter_mut()
+            .rev()
+            .find(|session| session.session_gen == Some(session_gen));
+        if self.track_play_time {
+            let next_gen = seal.is_none().then_some(session_gen);
+            if let Some(session) = existing {
+                session.seconds = session.seconds.saturating_add(total);
+                session.ended = session.ended.max(ended);
+                session.session_gen = next_gen;
+            } else {
+                game.sessions.push(PlaySession {
+                    ended,
+                    seconds: total,
+                    session_gen: next_gen,
+                });
+            }
+            game.play_seconds += u64::from(total);
+            for seg in segments {
+                if seg.seconds > 0 {
+                    add_daily(&mut game.daily, seg.ended, seg.seconds, &Local);
+                }
+            }
+        } else if let Some(session) = existing
+            && seal.is_some()
+        {
+            session.session_gen = None;
+        }
+        if seal.is_some() || self.track_play_time {
+            game.last_played = Some(game.last_played.map_or(ended, |prev| prev.max(ended)));
+        }
+    }
+    #[cfg(test)]
+    pub fn finished(&mut self, id: &str, seconds: u32, run: LastRun) -> io::Result<()> {
+        let segment = [PlaytimeSegment {
+            ended: run.ended,
+            seconds,
+        }];
+        let segments = if seconds > 0 { &segment[..] } else { &[][..] };
+        self.finished_session(id, 0, segments, run)
     }
     fn prune(&mut self, time: u64) -> bool {
         let mut changed = false;
@@ -898,6 +998,19 @@ impl Library {
         self.games.push(game.clone());
         self.save()?;
         Ok(game)
+    }
+    #[cfg(all(
+        test,
+        any(target_os = "macos", target_os = "android", target_os = "ios")
+    ))]
+    pub(crate) fn add_for_test(
+        &mut self,
+        folder: &Path,
+        exe: &str,
+        cp: u32,
+        title: &str,
+    ) -> io::Result<LibraryGame> {
+        self.add(folder, exe, cp, title)
     }
     /// Re-imports an archived play record at a new folder, restoring its id,
     /// metadata, play history, and save association.
@@ -2268,6 +2381,218 @@ mod tests {
         }
         fs::remove_dir_all(dir).unwrap();
     }
+    // spec: HOST-LIB-6
+    #[test]
+    fn checkpoint_play_time_accumulates_single_session_across_checkpoints_and_completion() {
+        let (dir, mut lib) = fixture("playtime-checkpoint");
+        pe(&dir, "game.exe", 0x14c, 80);
+        let game = lib.add(&dir, "game.exe", 932, "Game").unwrap();
+        let base = Local
+            .with_ymd_and_hms(2026, 10, 14, 0, 0, 10)
+            .unwrap()
+            .timestamp_millis() as u64;
+        lib.checkpoint_play_time(
+            &game.id,
+            7,
+            &[PlaytimeSegment {
+                ended: base - 20_000,
+                seconds: 30,
+            }],
+        )
+        .unwrap();
+        lib.checkpoint_play_time(
+            &game.id,
+            7,
+            &[PlaytimeSegment {
+                ended: base,
+                seconds: 30,
+            }],
+        )
+        .unwrap();
+        assert_eq!(lib.games[0].sessions.len(), 1);
+        assert_eq!(lib.games[0].sessions[0].seconds, 60);
+        assert_eq!(lib.games[0].play_seconds, 60);
+        assert_eq!(lib.games[0].last_played, Some(base));
+        assert!(lib.games[0].last_run.is_none());
+        let saved = fs::read_to_string(&lib.path).unwrap();
+        assert!(!saved.contains("session_gen") && !saved.contains("sessionGen"));
+
+        let run = LastRun {
+            ended: base + 15_000,
+            summary: None,
+            error: None,
+        };
+        lib.finished_session(
+            &game.id,
+            7,
+            &[PlaytimeSegment {
+                ended: base + 15_000,
+                seconds: 15,
+            }],
+            run.clone(),
+        )
+        .unwrap();
+        let loaded = Library::load(dir.join("app")).unwrap();
+        assert_eq!(loaded.games[0].sessions.len(), 1);
+        assert_eq!(loaded.games[0].sessions[0].seconds, 75);
+        assert_eq!(loaded.games[0].sessions[0].ended, base + 15_000);
+        assert_eq!(loaded.games[0].play_seconds, 75);
+        assert_eq!(loaded.games[0].daily["2026-10-13"], 50);
+        assert_eq!(loaded.games[0].daily["2026-10-14"], 25);
+        assert_eq!(loaded.games[0].last_run.as_ref(), Some(&run));
+
+        // A later run with a new generation appends a separate session entry.
+        lib.checkpoint_play_time(
+            &game.id,
+            8,
+            &[PlaytimeSegment {
+                ended: base + 60_000,
+                seconds: 20,
+            }],
+        )
+        .unwrap();
+        lib.finished_session(
+            &game.id,
+            8,
+            &[],
+            LastRun {
+                ended: base + 60_500,
+                summary: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(lib.games[0].sessions.len(), 2);
+        assert_eq!(lib.games[0].sessions[0].seconds, 75);
+        assert_eq!(lib.games[0].sessions[1].seconds, 20);
+        assert_eq!(lib.games[0].play_seconds, 95);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn checkpoint_play_time_preserves_segment_dates_across_midnight_retry() {
+        let (dir, mut lib) = fixture("playtime-checkpoint-midnight");
+        pe(&dir, "game.exe", 0x14c, 80);
+        let game = lib.add(&dir, "game.exe", 932, "Game").unwrap();
+        let day1_end = Local
+            .with_ymd_and_hms(2026, 10, 13, 23, 59, 50)
+            .unwrap()
+            .timestamp_millis() as u64;
+        let day2_end = Local
+            .with_ymd_and_hms(2026, 10, 14, 0, 1, 20)
+            .unwrap()
+            .timestamp_millis() as u64;
+        let tmp = lib.path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        let day1 = PlaytimeSegment {
+            ended: day1_end,
+            seconds: 40,
+        };
+        assert!(lib.checkpoint_play_time(&game.id, 9, &[day1]).is_err());
+        assert_eq!(lib.games[0].play_seconds, 0);
+        assert!(lib.games[0].daily.is_empty());
+        assert!(lib.games[0].last_played.is_none());
+        fs::remove_dir(tmp).unwrap();
+
+        // Delayed flush of only day 1's segment keeps day 1's timestamp.
+        lib.checkpoint_play_time(&game.id, 9, &[day1]).unwrap();
+        assert_eq!(lib.games[0].last_played, Some(day1_end));
+        assert_eq!(lib.games[0].sessions[0].ended, day1_end);
+        assert_eq!(lib.games[0].daily["2026-10-13"], 40);
+        assert!(!lib.games[0].daily.contains_key("2026-10-14"));
+
+        // Retrying multiple segments attributes each to its own active date.
+        let day2 = PlaytimeSegment {
+            ended: day2_end,
+            seconds: 25,
+        };
+        lib.checkpoint_play_time(&game.id, 10, &[day1, day2])
+            .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 105);
+        assert_eq!(lib.games[0].daily["2026-10-13"], 80);
+        assert_eq!(lib.games[0].daily["2026-10-14"], 25);
+        assert_eq!(lib.games[0].last_played, Some(day2_end));
+        assert_eq!(lib.games[0].sessions[1].ended, day2_end);
+        assert_eq!(lib.games[0].sessions[1].seconds, 65);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    // spec: HOST-LIB-6
+    #[test]
+    fn checkpoint_play_time_respects_disabled_tracking_and_rolls_back_on_save_error() {
+        let (dir, mut lib) = fixture("playtime-checkpoint-guard");
+        pe(&dir, "game.exe", 0x14c, 80);
+        let game = lib.add(&dir, "game.exe", 932, "Game").unwrap();
+        let base = now();
+        lib.track_play_time = false;
+        lib.checkpoint_play_time(
+            &game.id,
+            3,
+            &[PlaytimeSegment {
+                ended: base,
+                seconds: 120,
+            }],
+        )
+        .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 0);
+        assert!(lib.games[0].sessions.is_empty());
+        assert!(lib.games[0].daily.is_empty());
+        assert!(lib.games[0].last_played.is_none());
+
+        lib.track_play_time = true;
+        lib.checkpoint_play_time(
+            &game.id,
+            4,
+            &[PlaytimeSegment {
+                ended: base,
+                seconds: 45,
+            }],
+        )
+        .unwrap();
+        let tmp = lib.path.with_extension("json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        assert!(
+            lib.checkpoint_play_time(
+                &game.id,
+                4,
+                &[PlaytimeSegment {
+                    ended: base + 15_000,
+                    seconds: 15,
+                }],
+            )
+            .is_err()
+        );
+        assert_eq!(lib.games[0].play_seconds, 45);
+        assert_eq!(lib.games[0].sessions.len(), 1);
+        assert_eq!(lib.games[0].sessions[0].seconds, 45);
+        assert_eq!(lib.games[0].sessions[0].ended, base);
+        assert_eq!(lib.games[0].daily.values().sum::<u64>(), 45);
+        fs::remove_dir(tmp).unwrap();
+
+        // Disabling tracking mid-run seals the existing session without adding more time.
+        lib.track_play_time = false;
+        lib.finished_session(
+            &game.id,
+            4,
+            &[PlaytimeSegment {
+                ended: base + 30_000,
+                seconds: 30,
+            }],
+            LastRun {
+                ended: base + 30_000,
+                summary: None,
+                error: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(lib.games[0].play_seconds, 45);
+        assert_eq!(lib.games[0].sessions.len(), 1);
+        assert_eq!(lib.games[0].sessions[0].seconds, 45);
+        assert!(lib.games[0].sessions[0].session_gen.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // spec: HOST-LIB-1, HOST-LIB-3
     #[test]
     fn daily_splits_elapsed_seconds_at_local_midnight() {
@@ -2289,6 +2614,7 @@ mod tests {
         lib.games[0].sessions.push(PlaySession {
             ended: end.timestamp_millis() as u64,
             seconds: 15,
+            session_gen: None,
         });
         lib.save().unwrap();
         assert!(
