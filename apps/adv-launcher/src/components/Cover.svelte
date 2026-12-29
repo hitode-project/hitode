@@ -93,6 +93,7 @@
   import { untrack } from "svelte";
   import { fade } from "svelte/transition";
   import { coverHue, peekCoverHue } from "../lib/cover-hue";
+  import { placeholderHue } from "../lib/placeholder-cover";
   import {
     coverUpscaleMode,
     knownCoverDimensions,
@@ -269,7 +270,7 @@
   class="cv"
   class:hero
   class:tile={!!measure}
-  style:--cover-hue={hue}
+  style:--cover-hue={baseUrl ? hue : placeholderHue(game.cover)}
   style:--ratio={hero ? ratio : undefined}
   class:gone={prefs.dimOfflineCards && game.offline === "missing"}
   class:unplugged={prefs.dimOfflineCards && game.offline === "disk"}
@@ -368,12 +369,16 @@
   :global(:root:is([data-platform="android"], [data-simulated])) .tile :is(.art, img) {
     backface-visibility: visible;
   }
+  /* A quiet ground while a real cover loads: the bright placeholder would
+     flash in every tile that scrolls into view. */
+  .art:not(:where(.placeholder)) {
+    background: linear-gradient(170deg, #a5b9cd, #5b7fa6);
+  }
   .art.placeholder::after {
     content: "";
     position: absolute;
     inset: 0;
-    background: radial-gradient(38% 52% at 58% 100%, rgba(255, 255, 255, 0.26), rgba(255, 255, 255, 0) 70%),
-      linear-gradient(180deg, rgba(0, 0, 0, 0) 62%, rgba(0, 0, 0, 0.14));
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0) 62%, rgba(0, 0, 0, 0.14));
   }
   .art.blur {
     filter: blur(16px) saturate(0.8);

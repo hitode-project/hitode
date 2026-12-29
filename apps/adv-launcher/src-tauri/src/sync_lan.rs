@@ -5953,6 +5953,7 @@ mod tests {
                 }),
                 sessions: Vec::new(),
                 offline: None,
+                external: false,
                 daily: BTreeMap::new(),
                 last_run: None,
                 setup: None,

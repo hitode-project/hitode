@@ -54,6 +54,7 @@ The runtime also loads game fonts and shared fonts in the prefix's `windows\Font
 | Appearance | Float, blended background, system theme, blue accent | Classic, Immersive (Sunbeams) or Collage. Theme and accent are independent. |
 | Covers | Pinch to resize on | Grid and Collage retain separate sizes (65–155%). |
 | Cards | Centered text, unavailable games dimmed | Left-align or hide text. Dimming does not affect launch restrictions. |
+| Cover badges (`coverBadges`) | All corners empty | Each corner of a Grid or Collage cover can show storage (local or [external](spec/host.md#host-lib-14-external-storage)), last played, playtime or favorite. A badge has one place. |
 | Recently played | Less than seven days ago | The sort keeps the current category. |
 | Updates | `autoCheckUpdates` on | Check GitHub in the foreground library at most once per 24 hours. Manual checks remain available. |
 | Diagnostics | Off | GPU redraw highlighting and the local debugger take effect next launch and reset on launcher exit. The debugger allows inspection and control on macOS and Android. |

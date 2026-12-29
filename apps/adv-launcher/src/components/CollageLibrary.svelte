@@ -44,7 +44,9 @@
   import type { Game, LibraryFilter } from "../lib/types";
   import { motionMs, reduced } from "../lib/reduced-motion";
   import { textLang } from "../lib/text-lang";
+  import { withBadges } from "../lib/cover-badge-text";
   import Cover from "./Cover.svelte";
+  import CoverBadges from "./CoverBadges.svelte";
   import GameActions from "./GameActions.svelte";
   import Icon from "./Icon.svelte";
 
@@ -762,7 +764,7 @@
             data-id={game.id}
             data-row={p.row}
             aria-pressed={active}
-            aria-label={game.title}
+            aria-label={withBadges(game.title, game)}
             title={game.title}
             style:left={p.x + "px"}
             style:top={p.y + "px"}
@@ -783,9 +785,13 @@
             <!-- Keep the layout animation independent of the paper's rotation. -->
             <span class="mount"
               ><span class="paper">
-                <Cover {game} measure={ratio} lazy={i >= 24} windowed {scroller} />
+                <Cover {game} measure={ratio} lazy={i >= 24} windowed {scroller}>
+                  {#snippet children()}
+                    <CoverBadges {game} small={compactLayout} bottom={!(prefs.dimOfflineCards && (game.offline || blocked))} />
+                  {/snippet}
+                </Cover>
                 {#if !(game.coverUrl ?? game.immersiveUrl)}<span class="fallback">{game.title}</span>{/if}
-                {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge"
+                {#if prefs.dimOfflineCards && (game.offline || blocked)}<span class="badge cover-tag"
                     >{blocked ? t("无权限") : game.offline === "disk" ? t("未连接") : t("找不到")}</span
                   >{/if}
                 {#if captions}
@@ -1031,7 +1037,7 @@
   .paper :global(img) {
     object-fit: contain;
   }
-  .paper :global(.art) {
+  .paper :global(.art:not(.placeholder)) {
     background: var(--frame);
   }
   @media (hover: hover) {
@@ -1056,8 +1062,6 @@
     translate: -50%;
     max-width: 92%;
     box-sizing: border-box;
-    background: var(--tag);
-    color: white;
     font-size: 13px;
     line-height: 26px;
     white-space: nowrap;
@@ -1065,6 +1069,10 @@
     text-overflow: ellipsis;
     padding: 0 10px;
     border-radius: 0 0 9px 9px;
+  }
+  .caption {
+    background: var(--tag);
+    color: white;
     box-shadow: 0 3px 5px #19233420;
   }
   .left {
@@ -1077,15 +1085,22 @@
     bottom: 8px;
     padding-inline: 5px;
     border-radius: 12px;
-    background: #192134df;
     font-size: 11px;
+    line-height: 20px;
   }
   .fallback {
     position: absolute;
-    inset: 10%;
-    display: grid;
-    place-items: center;
+    inset: 0;
+    margin: auto;
+    width: fit-content;
+    height: fit-content;
+    max-width: 80%;
+    max-height: 80%;
+    padding: 3px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.86);
     color: #212535;
+    text-align: center;
     overflow: hidden;
     overflow-wrap: anywhere;
   }

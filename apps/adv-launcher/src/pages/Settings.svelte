@@ -73,7 +73,7 @@
     <GamepadSettingRow />
     <RadialSettingRow />
     <button class="look" onclick={() => nav.go({ name: "subtitles" })}>
-      {t("字幕与翻译")}<span class="style-name"><Icon name="chevron-right" /></span>
+      <span class="t">{t("字幕与翻译")}</span><Icon name="chevron-right" />
     </button>
     {#if device.gameView || preview}
       <div class="row">
@@ -147,13 +147,16 @@
         <span class="swatch"></span>{t("界面风格")}
         <span class="style-name">{t(appearance.skin.label)}</span><Icon name="chevron-right" />
       </button>
+      <button class="look" onclick={() => nav.go({ name: "cards" })}>
+        <span class="t">{t("卡片与角标")}</span><Icon name="chevron-right" />
+      </button>
     </section>
 
     {@render playback()}
     <section class="sec" aria-labelledby="g-lib">
       <h2 id="g-lib">{t("游戏库")}</h2>
       <button class="look" aria-label={t("封面刮削")} onclick={() => nav.go({ name: "covers" })}>
-        {t("封面刮削")}<Icon name="chevron-right" />
+        <span class="t">{t("封面刮削")}</span><Icon name="chevron-right" />
       </button>
       <SettingsDisclosure label={t("资料源与账号")} value={t("自动获取 {0}/{1}", enabledSources, DEFAULT_SOURCE_ORDER.length)}>
         <SourceSettings {touch} standalone />

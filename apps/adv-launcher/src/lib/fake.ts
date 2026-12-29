@@ -20,23 +20,24 @@ interface Seed {
   favorite?: boolean;
   nsfw?: boolean;
   offline?: Game["offline"];
+  external?: boolean;
   root?: string;
 }
 
 // Neutral sample entries with plain covers.
 const seeds: Seed[] = [
-  { cover: "cv1", last: 1, hours: 12.5, sessions: 9, favorite: true, path: `${PREVIEW_IMPORTS}/star-island/main` },
-  { cover: "cv2", last: 3, hours: 31, sessions: 22, favorite: true, path: `${PREVIEW_IMPORTS}/star-island/after-story` },
-  { cover: "cv3", last: 7, hours: 8, sessions: 6, path: `${PREVIEW_IMPORTS}/sample-3` },
-  { cover: "cv4", last: 14, hours: 46, sessions: 31, favorite: true, path: "~/Games/sample-4" },
-  { cover: "cv5", last: 30, hours: 3, sessions: 2 },
-  { cover: "cv6", last: null, hours: 0, nsfw: true },
-  { cover: "cv7", last: null, hours: 0 },
-  { cover: "cv8", last: null, hours: 0, offline: "disk", root: "/Volumes/外置硬盘/Games" },
-  { cover: "cv9", last: null, hours: 0 },
-  { cover: "cv10", last: null, hours: 0, offline: "missing", root: "~/ADV" },
-  { cover: "cv11", last: null, hours: 0 },
-  { cover: "cv12", last: null, hours: 0 },
+  { cover: "cv1 scene1", last: 1, hours: 12.5, sessions: 9, favorite: true, external: true, path: `${PREVIEW_IMPORTS}/star-island/main` },
+  { cover: "cv2 scene4", last: 3, hours: 31, sessions: 22, favorite: true, external: true, path: `${PREVIEW_IMPORTS}/star-island/after-story` },
+  { cover: "cv3 scene2", last: 7, hours: 8, sessions: 6, path: `${PREVIEW_IMPORTS}/sample-3` },
+  { cover: "cv4 scene6", last: 14, hours: 46, sessions: 31, favorite: true, path: "~/Games/sample-4" },
+  { cover: "cv5 scene3", last: 30, hours: 3, sessions: 2 },
+  { cover: "cv6 scene5", last: null, hours: 0, nsfw: true },
+  { cover: "cv7 scene2", last: null, hours: 0 },
+  { cover: "cv8 scene1", last: null, hours: 0, offline: "disk", external: true, root: "/Volumes/外置硬盘/Games" },
+  { cover: "cv9 scene6", last: null, hours: 0 },
+  { cover: "cv10 scene3", last: null, hours: 0, offline: "missing", root: "~/ADV" },
+  { cover: "cv11 scene5", last: null, hours: 0 },
+  { cover: "cv12 scene4", last: null, hours: 0 },
 ];
 
 /** Introductions of the invented works behind the sample entries, by seed. */
@@ -96,7 +97,7 @@ export function fakeRecords(): Game[] {
   return [
     {
       ...fakeGame(
-        { cover: "cv6", last: 5, hours: 24.5, sessions: 14, title: sampleTitle(13) },
+        { cover: "cv6 scene5", last: 5, hours: 24.5, sessions: 14, title: sampleTitle(13) },
         101,
       ),
       id: "removed-game-demo",
@@ -107,7 +108,7 @@ export function fakeRecords(): Game[] {
     },
     {
       ...fakeGame(
-        { cover: "cv11", last: 90, hours: 38, sessions: 0, title: sampleTitle(14) },
+        { cover: "cv11 scene5", last: 90, hours: 38, sessions: 0, title: sampleTitle(14) },
         102,
       ),
       id: "r2",
@@ -139,6 +140,7 @@ function fakeGame(s: Seed, i: number): Game {
     favorite: s.favorite ?? false,
     nsfw: s.nsfw ?? false,
     offline: s.offline ?? null,
+    external: s.external ?? false,
     daily: days,
     sessions30: s.sessions ?? 0,
     history: {},
