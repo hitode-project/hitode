@@ -365,6 +365,8 @@ External tool paths stay on this PC. Each tool has an independent global default
 **Applies to**: Launcher, Windows
 **Verification**: Test
 
+The launcher MUST treat a running native session as active even while the library is visible.
+
 The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path.
 
 ### HOST-LIB-3 Launch and play sessions
@@ -806,6 +808,8 @@ Health checks MUST report each configured repository separately. Only a fully co
 
 Removing the primary MUST promote the first remaining repository with its credentials, pinned identity, group schedule and pending deliveries. Replacing the primary MUST preserve other destinations. Portable configuration transfers MUST use only the selected repository's credentials and identity.
 
+Manual game sync and launch checks MUST gather available LAN heads before repository sync. Manual sync MUST ignore the automatic launch schedule.
+
 An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.
 
 Confirming a choice does not confirm delivery. A failed sign-in at one repository cannot stop retries to another.
@@ -855,6 +859,8 @@ Unlocking a backup locally keeps it unlocked. After the local original is remove
 **Rule**: Windows MUST map user folders to their local locations. Registry access MUST stay within approved game-specific user keys. Remote hints MUST NOT authorize new Windows save destinations.
 **Applies to**: Launcher, Windows
 **Verification**: Test
+
+When synchronization requires local approval before launch, the launcher MUST display proposed locations and retry after explicit approval. Only player-selected items MAY be approved. The launcher MUST flag new suggestions after play when no location is tracked.
 
 ### HOST-SAVE-17 Windows observer consent
 

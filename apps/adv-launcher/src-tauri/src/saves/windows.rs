@@ -184,7 +184,7 @@ pub(crate) fn picked(target: &Path, kind: LocationKind) -> Reply<ResolvedPickedL
 
 /// This file is never included in a save archive, profile or device head.
 /// In particular a remote "manual" entry cannot give itself permission.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Permissions {
     files: Vec<GroupHint>,
     registry: Vec<String>,
@@ -194,6 +194,22 @@ pub(crate) struct Permissions {
     journal: Vec<TrackedCandidate>,
     #[serde(default)]
     pub(super) discovery: Option<journal::Coverage>,
+}
+
+/// Compare projected local profiles, ignoring changes to timestamps or evidence.
+pub(crate) fn needs_review(before: &SaveProfile, after: &SaveProfile) -> bool {
+    !after.locations.iter().any(|loc| loc.enabled)
+        && !after.registry_keys.iter().any(|key| key.enabled)
+        && (after.candidates.iter().any(|item| {
+            !before.candidates.iter().any(|old| {
+                old.anchor == item.anchor && old.kind == item.kind && ci_eq(&old.path, &item.path)
+            })
+        }) || after.registry_keys.iter().any(|item| {
+            !before
+                .registry_keys
+                .iter()
+                .any(|old| ci_eq(&old.path, &item.path))
+        }))
 }
 
 impl Permissions {

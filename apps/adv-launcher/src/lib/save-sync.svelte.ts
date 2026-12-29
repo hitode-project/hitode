@@ -1,3 +1,4 @@
+import { collectSaveSources } from "./save-sync-pass";
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
 import { library } from "./library.svelte";
 import { repositoryDraft, sameCloudBackendIdentity, type CloudBackendConfig } from "./repository";
@@ -258,26 +259,19 @@ export type LanSyncSummary = {
   incompleteConflict?: boolean;
 };
 
-/** Extracts the first conflict from a sync report, if any. */
-export function firstSyncConflict(report: GameSyncReport): SyncConflict | null {
-  for (const outcome of report.outcomes) {
-    if (outcome.action === "conflict") {
-      const { action: _action, ...rest } = outcome;
-      return rest;
+export async function syncGameSources(
+  gameId: string, info: GameSyncInfoView, quick: boolean, active: () => boolean,
+) {
+  const pass = await collectSaveSources(info, quick, active,
+    () => syncGameLan(gameId, quick), () => syncGameCloud(gameId, quick));
+  if (active()) {
+    if (pass.cloudError) cloudSync.markError(pass.cloudError);
+    else if (pass.cloud) {
+      if (!pass.choice && isCloudReportConfirmed(pass.cloud)) cloudSync.markSynced(gameId);
+      else void cloudSync.refreshPending();
     }
   }
-  return null;
-}
-
-/** Extracts the first executable compatibility mismatch from a sync report, if any. */
-export function firstCompatMismatch(report: GameSyncReport): CompatMismatch | null {
-  for (const outcome of report.outcomes) {
-    if (outcome.action === "compatForkRequired") {
-      const { action: _action, ...rest } = outcome;
-      return rest;
-    }
-  }
-  return null;
+  return pass;
 }
 
 export function formatPlatform(platform: string): string {
@@ -1235,6 +1229,7 @@ class CloudSyncStore {
     const status = error === null ? "connected" : classifyCloudErrorText(error) === "auth" ? "auth_error" : "offline";
     this.probes = [...this.probes.filter((p) => p.id !== id), { id, error, status, checkedAt: Date.now() }];
     this.health = aggregateHealth(this.probes, this.repositories.length + 1);
+    if (this.repositories.length === 0) this.checkedAt = Date.now();
     this.lastError = this.probes.find((p) => p.status === "auth_error")?.error ??
       this.probes.find((p) => p.error)?.error ?? null;
   }
@@ -1488,9 +1483,8 @@ class CloudSyncStore {
       this.checkedAt = Date.now();
       this.lastError = event.error;
     } else if (reason === "offline") {
-      this.health = "offline";
-      this.checkedAt = Date.now();
-      this.lastError = event.error;
+      this.markOffline();
+      if (this.health !== "auth_error") this.lastError = event.error;
     }
     this.toast = {
       kind: "failed",
@@ -1506,14 +1500,6 @@ class CloudSyncStore {
     this.toast = null;
   }
 
-  /** Marks cloud endpoint reachable (e.g. after read-only connection test) without touching lastSyncedAt. */
-  markHealthy(): void {
-    if (!this.enabled) return;
-    this.health = "connected";
-    this.checkedAt = Date.now();
-    this.lastError = null;
-  }
-
   /** Marks an actual save sync as confirmed; updates lastSyncedAt and clears matching game outbox/toast. */
   async afterChoice(gameId: string, { followUp }: CloudDelivery): Promise<void> {
     // The backend also compares generations. Never clear a newer task on
@@ -1527,7 +1513,7 @@ class CloudSyncStore {
   markSynced(gameId?: string): void {
     if (!this.enabled) return;
     const now = Date.now();
-    if (!this.repositories.length) this.markHealthy();
+    if (!this.repositories.length) this.recordTest(null, null);
     if (this.status) {
       this.status = { ...this.status, lastSyncedAt: now };
     }
@@ -1541,15 +1527,22 @@ class CloudSyncStore {
 
   markOffline(): void {
     if (!this.enabled) return;
-    this.health = "offline";
-    this.checkedAt = Date.now();
+    if (this.probes.some((probe) => probe.status === "auth_error")) return;
+    this.health = this.repositories.length && this.probes.some((probe) => probe.status === "connected")
+      ? "degraded" : "offline";
+    this.checkedAt = null;
   }
 
   markError(err: string): void {
     if (!this.enabled) return;
     const kind = classifyCloudErrorText(err);
-    this.health = kind === "auth" ? "auth_error" : "offline";
-    this.checkedAt = Date.now();
+    if (kind === "auth") {
+      this.health = "auth_error";
+      this.checkedAt = null;
+    } else {
+      this.markOffline();
+      if (this.health === "auth_error") return;
+    }
     this.lastError = err;
   }
 

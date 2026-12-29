@@ -620,8 +620,7 @@
         notice = t("连接成功 · 未加密仓库（{0} 台设备）", res.deviceCount);
       }
     } catch (e) {
-      const msg = String(e);
-      error = msg;
+      error = String(e);
     } finally {
       testingCloud = false;
     }
@@ -631,14 +630,15 @@
     pendingConfirm = {
       text: repositories[0] ? t("移除主仓库并将「{0}」设为主仓库？仓库中的存档将保留。", labelFor(repositories[0].status.backend)) : t("清除本机的仓库配置和凭据？仓库中的存档将保留。"),
       label: t("清除"),
-      act: () =>
-        run(async () => {
-          cloudSync.notifyConfigChanged();
+      act: async () => {
+        await run(async () => {
           const cleared = await clearCloudConfig();
           cloudView = cleared;
           hydrateCloudForm(cleared);
-          if (cleared.enabled) void cloudSync.refresh().then(() => cloudSync.probe(true));
-        }, t("已清除仓库配置")),
+          cloudSync.notifyConfigChanged();
+        }, repositories.length ? t("已更换主仓库") : t("已清除仓库配置"));
+        if (!error && cloudView?.enabled) void cloudSync.probe(true);
+      },
     };
   }
 </script>
@@ -994,7 +994,7 @@
           </div>
           {#if expanded}
             {#each cloudSync.pending as item (item.gameId)}
-              <div class="row">
+              <div class="row repository-row">
                 <span class="t two">
                   <span>{library.get(item.gameId)?.title ?? item.gameId}</span>
                   <span class="meta">{item.reason === "conflict" ? t("有同步冲突") : item.reason === "auth" ? t("凭据异常") : item.reason === "offline" ? t("离线") : t("上传失败")}</span>
@@ -1020,7 +1020,7 @@
           <button class="quiet" disabled={busy || testingCloud || cloudSync.probing} onclick={() => void testSaved(id)}>{t("测试连接")}</button>
         {/snippet}
         {#if cloudView?.enabled}
-          <div class="row">
+          <div class="row repository-row">
             <span class="t two">
               <span>{t("主仓库")}</span>
               <span class="meta location">{labelFor(cloudView.backend)}</span>
@@ -1035,7 +1035,7 @@
             {/if}
           </div>
           {#each repositories as entry (entry.id)}
-            <div class="row">
+            <div class="row repository-row">
               <span class="t two">
                 <span>{t("附加仓库")}</span>
                 <span class="meta location">{labelFor(entry.status.backend)}</span>
@@ -1255,11 +1255,11 @@
                   <div class="field-links">
                     {#if passphraseLocked}
                       <button class="link-btn" type="button" onclick={() => void togglePassphraseView()}>
-                          {revealedPassphrase ? t("隐藏") : t("查看")}
-                        </button>
-                        <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
-                          {t("复制")}
-                        </button>
+                        {revealedPassphrase ? t("隐藏") : t("查看")}
+                      </button>
+                      <button class="link-btn" type="button" onclick={() => void copyPassphrase()}>
+                        {t("复制")}
+                      </button>
                       <button
                         class="link-btn"
                         type="button"
@@ -1407,6 +1407,7 @@
   .health-badge.warn { color: var(--warn); }
   .health-badge.danger { color: var(--danger); }
   .status-dot {
+    display: inline-block;
     width: 7px;
     height: 7px;
     border-radius: 50%;
@@ -1442,6 +1443,8 @@
     font-size: var(--row-size);
     color: var(--fg);
   }
+  .repository-row { flex-wrap: wrap; gap: 8px; }
+  .repository-row .two { flex: 1 1 12rem; overflow-wrap: anywhere; }
   .cloud-service { flex-wrap: wrap; }
   .cloud-service select { width: auto; max-width: 100%; }
   .location { overflow-wrap: anywhere; }

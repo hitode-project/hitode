@@ -36,20 +36,17 @@ import { nav } from "./nav.svelte";
 import { isCancelled, network, networkError, SAVES_CONFLICT, type SaveSides } from "./network.svelte";
 import { prefs } from "./prefs.svelte";
 import { componentForDll, isDotnetRuntimeDll, missingRuntimeComponent } from "./redist";
-import { checkLaunchSaves } from "./saves.svelte";
+import { reviewItems } from "./save-review";
+import { checkLaunchSaves, getSaveProfile, adoptSaveCandidate, toggleSaveRegistryKey, type SaveProfileView } from "./saves.svelte";
 import {
   cloudSync,
   saveSetupProblem,
-  firstCompatMismatch,
-  firstSyncConflict,
   getGameSyncInfo,
-  isCloudReportConfirmed,
   resolveSyncCompat as resolveSyncCompatApi,
   resolveSyncCompatCloud as resolveSyncCompatCloudApi,
   resolveSyncConflict as resolveSyncConflictApi,
   resolveSyncConflictCloud as resolveSyncConflictCloudApi,
-  syncGameCloud,
-  syncGameLan,
+  syncGameSources,
   type CompatMismatch,
   type CompatResolution,
   type ConflictResolution,
@@ -58,7 +55,7 @@ import {
 } from "./save-sync.svelte";
 
 /** The launch page owns preparation and choices that must precede play. */
-export type LaunchState = "prepare" | "conflict" | "unsupported" | "jit" | "jit-wait";
+export type LaunchState = "locations" | "prepare" | "conflict" | "unsupported" | "jit" | "jit-wait";
 
 /** The user chose to play without JIT this session. */
 let jitDeclined = false;
@@ -339,6 +336,7 @@ export class LaunchFlow {
   view = $state<LaunchState>("prepare");
   /** Why the game stopped or cannot start. */
   reason = $state("");
+  profile = $state<SaveProfileView | null>(null);
   syncConflict = $state<SyncConflict | null>(null);
   syncCompat = $state<CompatMismatch | null>(null);
   #syncSource = $state<SyncSource | "network">("lan");
@@ -441,72 +439,21 @@ export class LaunchFlow {
         // Unable to inspect sync state: fall through to local launch.
       }
       if (!this.#alive || this.view !== "prepare") return;
-      // A repository pass also sees the paired inbox. Let it present all
-      // known branches together, keeping LAN available if the stores fail.
-      let pendingLan: SyncConflict | null = null;
-      let incompleteLan = false;
-      if (info && info.lanEnabled && (info.hasPendingInbox || info.pairedPeerCount > 0)) {
-        try {
-          const summary = await syncGameLan(id, true);
-          if (!this.#alive || this.view !== "prepare") return;
-          if (summary.report.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
-          pendingLan = firstSyncConflict(summary.report);
-          incompleteLan = summary.incompleteConflict === true;
-          const compat = !pendingLan && firstCompatMismatch(summary.report);
-          if (compat) {
-            this.#syncSource = "lan";
-            this.syncCompat = compat;
-            this.view = "conflict";
-            return;
-          }
-        } catch (error) {
-          if (!this.#alive || this.view !== "prepare" || this.#needsSaveSetup(error)) return;
-          // Offline or unreachable LAN peers degrade cleanly and MUST NOT skip cloud sync.
+      if (info) {
+        const active = () => this.#alive && this.view === "prepare" && id === this.#gameId();
+        const pass = await syncGameSources(id, info, true, active);
+        if (!active() || (pass.setup && this.#needsSaveSetup(pass.setup))) return;
+        if (pass.choice) {
+          this.#syncSource = pass.choice.source;
+          this.syncConflict = pass.choice.conflict;
+          this.syncCompat = pass.choice.compat;
+          this.view = "conflict";
+          return;
         }
-      }
-      if (info && info.cloudEnabled && info.cloudAutoSyncOnLaunch) {
-        try {
-          const cloudReport = await syncGameCloud(id, true);
-          if (!this.#alive || this.view !== "prepare") return;
-          if (cloudReport.outcomes.some(o => o.action === "skipped" && this.#needsSaveSetup(o.reason))) return;
-          const conflict = firstSyncConflict(cloudReport);
-          if (conflict) {
-            this.#syncSource = "cloud";
-            this.syncConflict = conflict;
-            this.view = "conflict";
-            return;
-          }
-          const compat = firstCompatMismatch(cloudReport);
-          if (compat) {
-            this.#syncSource = "cloud";
-            this.syncCompat = compat;
-            this.view = "conflict";
-            return;
-          }
-          if (isCloudReportConfirmed(cloudReport)) {
-            // A peer may have published a merge since the LAN pass.
-            if (!incompleteLan && pendingLan?.workKey === cloudReport.workKey) pendingLan = null;
-            if (!pendingLan) cloudSync.markSynced(id);
-          } else {
-            void cloudSync.refreshPending();
-          }
-        } catch (err) {
-          if (!this.#alive || this.view !== "prepare") return;
-          const msg = String(err);
-          if (this.#needsSaveSetup(msg)) return;
-          cloudSync.markError(msg);
-          if (!pendingLan && isPersistentCloudSyncError(msg)) {
-            this.#blocked(t("存档仓库同步失败"), "sync-error");
-            return;
-          }
-          // Transient offline/timeout cloud error degrades cleanly to local launch.
+        if (pass.cloudError && isPersistentCloudSyncError(pass.cloudError)) {
+          this.#blocked(t("存档仓库同步失败"), "sync-error");
+          return;
         }
-      }
-      if (pendingLan) {
-        this.#syncSource = "lan";
-        this.syncConflict = pendingLan;
-        this.view = "conflict";
-        return;
       }
     }
     if (!this.#alive || this.view !== "prepare") return;
@@ -578,8 +525,54 @@ export class LaunchFlow {
     if (!device.windowsNative) return false;
     const reason = saveSetupProblem(error);
     if (!reason) return false;
+    if (String(error).includes("save_location_confirmation_required")) {
+      this.view = "locations";
+      this.profile = null;
+      void this.#loadLocations(this.#gameId());
+      return true;
+    }
     this.#blocked(reason, "save-conflict");
     return true;
+  }
+
+  async #loadLocations(id: string): Promise<void> {
+    try {
+      const profile = await getSaveProfile(id);
+      if (this.#alive && this.view === "locations" && id === this.#gameId()) this.profile = profile;
+    } catch (e) {
+      if (this.#alive) this.syncError = String(e);
+    }
+  }
+
+  async approveLocations(selected: number[]): Promise<void> {
+    const profile = this.profile;
+    const id = this.#gameId();
+    if (!this.#alive || this.recovering || !profile || profile.gameId !== id || !selected.length) return;
+    this.recovering = true;
+    this.syncError = "";
+    const items = reviewItems(profile);
+    const active = () => this.#alive && id === this.#gameId() && this.view === "locations";
+    try {
+      for (const index of selected) {
+        if (!active()) return;
+        const choice = items[index];
+        if (!choice) return;
+        if (choice.type === "location") {
+          const { anchor, path, kind } = choice.item;
+          await adoptSaveCandidate(id, anchor, path, kind);
+        } else {
+          await toggleSaveRegistryKey(id, choice.item.path, true);
+        }
+      }
+      if (active()) this.retry();
+    } catch (error) {
+      if (active()) {
+        this.syncError = String(error);
+        await this.#loadLocations(id);
+      }
+    } finally {
+      this.recovering = false;
+    }
   }
 
   #blocked(reason: string, recovery: LaunchRecovery): void {

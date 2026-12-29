@@ -29,7 +29,7 @@ fn progress(chapter: u32) -> PortableRegTree {
     )])
 }
 
-// spec: HOST-SAVE-13
+// spec: HOST-SAVE-13, HOST-SAVE-15
 #[test]
 fn remote_save_requires_confirmation_before_native_files_and_registry_round_trip() {
     let remote = MemorySyncTransport::new();
@@ -88,6 +88,17 @@ fn remote_save_requires_confirmation_before_native_files_and_registry_round_trip
     assert_eq!(hints.candidates[0].path, "savedata");
     assert_eq!(hints.registry_keys[0].path, key);
     assert!(!hints.registry_keys[0].enabled);
+    use crate::saves::windows::needs_review;
+    let empty = crate::saves::SaveProfile::default();
+    assert!(needs_review(&empty, &hints));
+    assert!(!needs_review(&hints, &hints));
+    let mut registry_only = hints.clone();
+    registry_only.candidates.clear();
+    assert!(needs_review(&empty, &registry_only));
+    assert!(needs_review(&registry_only, &hints));
+    registry_only.registry_keys[0].enabled = true;
+    assert!(!needs_review(&empty, &registry_only));
+    check_blocked();
     let mut projected = source.profile.clone();
     Permissions::read(native.data, native.game)
         .unwrap()

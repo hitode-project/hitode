@@ -1945,6 +1945,8 @@ pub(crate) fn observe_windows(
     let roots = crate::save_sets::build_roots(&data_dir, &drive, &game);
     let mut local = windows::Permissions::read(&data_dir, game_id)?;
     let profile = crate::save_sets::load_active_profile(&data_dir, game_id);
+    let mut before = profile.clone();
+    local.clone().show_hints(&mut before);
     let shared = games
         .iter()
         .any(|g| g.id != game_id && g.folder == game.folder);
@@ -1960,18 +1962,32 @@ pub(crate) fn observe_windows(
     }
     evidence.merge(&roots, &profile, &mut local);
     local.write(&data_dir, game_id)?;
-    if obs.entries.is_empty() && obs.candidates.is_empty() {
-        return Ok(());
+    let mut after = if obs.entries.is_empty() && obs.candidates.is_empty() {
+        profile
+    } else {
+        crate::save_sets::update_set_profile(
+            &data_dir,
+            game_id,
+            None,
+            None,
+            Some(&roots),
+            |profile| merge_observation(profile, &obs, MergeMode::MainGame, library::now(), false),
+        )?;
+        arbitrate_cross_game(&data_dir, game_id, &games);
+        crate::save_sets::load_active_profile(&data_dir, game_id)
+    };
+    local.show_hints(&mut after);
+    drop(_guard);
+    if windows::needs_review(&before, &after) {
+        crate::game_windows::tray::notify(
+            app,
+            [
+                "发现新的存档位置，尚未备份。请在游戏的「存档」页确认。",
+                "新しいセーブ場所は未バックアップです。ゲームの「セーブデータ」で確認してください。",
+                "New save locations are not backed up. Review them on the game’s Saves page.",
+            ],
+        );
     }
-    crate::save_sets::update_set_profile(
-        &data_dir,
-        game_id,
-        None,
-        None,
-        Some(&roots),
-        |profile| merge_observation(profile, &obs, MergeMode::MainGame, library::now(), false),
-    )?;
-    arbitrate_cross_game(&data_dir, game_id, &games);
     Ok(())
 }
 

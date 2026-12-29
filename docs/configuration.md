@@ -81,6 +81,10 @@ Each repository has its own passphrase. WebDAV, S3 and R2 settings can be
 exported from the selected repository. Treat the link as a credential.
 Import it as the primary or add it alongside the existing repositories.
 
+On a game's Saves page, **Sync now** checks paired LAN devices and then all
+configured repositories, even when automatic launch checks are off. Review
+any conflicts or edition differences before continuing.
+
 ### Metadata and covers
 
 Catalogs are preselected during setup. Nothing is sent until consent.
@@ -153,7 +157,11 @@ Use the game's Saves page to review detected save folders and add a location
 manually. Windows resolves relocated user folders on this PC. Only approve
 specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
-suggest locations, but cannot grant access to them.
+suggest locations, but cannot grant access to them. If sync needs permission
+before launch, select only the locations belonging to this game. Confirm to
+retry sync and launch, or open Saves for further review. Game details show
+outstanding locations. After play, a notification flags new suggestions when
+no locations are tracked.
 
 In **Background activity and save tracking**, closing the window keeps the tray icon by default.
 Click the icon to recreate the library window. Hover to see activity and pending

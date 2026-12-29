@@ -199,7 +199,7 @@
           : t("已运行 {0}", notice.file)}
       </p>
     {/if}
-    <p class="lead">{t("在此游戏的环境中运行程序、脚本或导入注册表。")}</p>
+    <p class="lead">{device.nativeLaunch ? t("在此游戏的目录中运行其他程序。") : t("在此游戏的环境中运行程序、脚本或导入注册表。")}</p>
 
     <section class="sec" aria-labelledby="gr-exes">
       <h2 id="gr-exes">{t("程序")}</h2>

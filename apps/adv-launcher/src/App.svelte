@@ -200,7 +200,7 @@
     });
   });
   $effect(() =>
-    startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch"),
+    startSyncCoordinator(() => nav.route.name === "game" || nav.route.name === "launch" || runs.running !== null),
   );
 </script>
 

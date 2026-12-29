@@ -1,10 +1,13 @@
 <script lang="ts">
+  import { device } from "../lib/device.svelte";
+  import { reviewItems, hasTrackedSaves } from "../lib/save-review";
   import Icon from "./Icon.svelte";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import {
+    getSaveProfile,
     formatSetName,
     listSaveSetNames,
     switchSaveSet,
@@ -36,6 +39,21 @@
     view = null;
     error = "";
     void load(id);
+  });
+
+  let review = $state("");
+  $effect(() => {
+    review = "";
+    if (!device.windowsNative) return;
+    const id = gameId;
+    // A native session can finish while this detail page stays mounted.
+    void library.get(id)?.lastPlayed;
+    let active = true;
+    void getSaveProfile(id).then((profile) => {
+      const count = reviewItems(profile).length;
+      if (active && count) review = hasTrackedSaves(profile) ? t("待确认 {0} 项", count) : t("尚未追踪 · 待确认 {0} 项", count);
+    }).catch(() => {});
+    return () => { active = false; };
   });
 
   const activeSet = $derived(
@@ -136,6 +154,9 @@
         {t("管理")}
       {/if} ›
     </button>
+  {/if}
+  {#if review}
+    <button class="save-link" onclick={openSaves}><span class="pending-dot" aria-hidden="true"></span>{review} ›</button>
   {/if}
 </dd>
 

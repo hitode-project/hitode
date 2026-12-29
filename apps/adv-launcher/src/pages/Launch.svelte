@@ -3,6 +3,7 @@
   import { t } from "../lib/i18n.svelte";
   import ReportBackdrop from "../components/ReportBackdrop.svelte";
   import LaunchBackdrop from "../components/LaunchBackdrop.svelte";
+  import LaunchSaveReview from "../components/LaunchSaveReview.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { LaunchFlow } from "../lib/launch.svelte";
   import { library } from "../lib/library.svelte";
@@ -41,7 +42,7 @@
     <ReportBackdrop coverUrl={game?.coverUrl} cover={game?.cover ?? "cv1"} bloom />
   {/if}
 
-  <div class="body scroll">
+  <div class="body scroll" class:review={flow.view === "locations"}>
     {#if game}
       <div class="cv" data-cover={game.id}><div class="art {game.cover}" style:background-size="cover" style:background-position="center" style:background-image={coverUrl ? `url("${coverUrl}")` : undefined} class:blur={game.nsfw && prefs.blurAdult && !library.revealed[game.id]}></div></div>
       <h1 lang={textLang(game.title)} data-title={game.id}>{game.title}</h1>
@@ -52,6 +53,10 @@
           <div class="track" role="progressbar" aria-label={t("正在启动")} style="margin-top: 32px"><span class="fill"></span></div>
           <div style="margin-top: 36px"><button class="btn quiet" onclick={() => flow.cancel()}>{t("取消")}</button></div>
         </div>
+      {:else if flow.view === "locations"}
+        {#key flow.profile}
+          <LaunchSaveReview {flow} {gameId} />
+        {/key}
       {:else if flow.view === "conflict"}
         <div class="state fade">
           <SyncConflictPanel
@@ -105,6 +110,7 @@
     justify-content: center;
     text-align: center;
   }
+  .body.review { justify-content: safe center; }
   .cv {
     position: relative;
     flex: 0 0 auto;

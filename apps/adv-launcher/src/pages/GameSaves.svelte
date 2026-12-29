@@ -12,21 +12,18 @@
   import SaveImportSheet from "../components/SaveImportSheet.svelte";
   import SyncConflictPanel from "../components/SyncConflictPanel.svelte";
   import { call, inTauri, onHostEvent } from "../lib/bridge";
+  import { reviewItems } from "../lib/save-review";
   import { device } from "../lib/device.svelte";
   import {
     cloudSync,
     saveSetupProblem,
-    firstCompatMismatch,
-    firstSyncConflict,
     getGameSyncInfo,
-    isCloudReportConfirmed,
     resolveSyncCompat,
     resolveSyncCompatCloud,
     resolveSyncConflict,
     resolveSyncConflictCloud,
     setGameWorkKey,
-    syncGameCloud,
-    syncGameLan,
+    syncGameSources,
     type CompatMismatch,
     type CompatResolution,
     type ConflictResolution,
@@ -164,7 +161,7 @@
   }
 
   function pendingLocations(view: SaveProfileView) {
-    return view.candidates.length + view.registryKeys.filter(key => !key.enabled).length;
+    return reviewItems(view).length;
   }
 
   $effect(() => {
@@ -271,93 +268,56 @@
     error = setup ?? String(e);
   }
 
-  async function doLanSync() {
-    if (busy || syncing) return;
+  async function syncNow() {
+    if (!syncInfo || busy || syncing) return;
+    const id = gameId;
     syncing = true;
     error = "";
     status = "";
     activeConflict = null;
     activeCompat = null;
     try {
-      const summary = await syncGameLan(gameId, false);
-      const conflict = firstSyncConflict(summary.report);
-      if (conflict) {
-        conflictSource = "lan";
-        activeConflict = conflict;
+      const pass = await syncGameSources(id, syncInfo, false, () => gameId === id);
+      if (gameId !== id) return;
+      if (pass.setup) {
+        await showSyncError(pass.setup);
         return;
       }
-      const compat = firstCompatMismatch(summary.report);
-      if (compat) {
-        conflictSource = "lan";
-        activeCompat = compat;
+      if (pass.choice) {
+        conflictSource = pass.choice.source;
+        activeConflict = pass.choice.conflict;
+        activeCompat = pass.choice.compat;
         return;
       }
       await refresh();
-      const skipped = summary.report.outcomes.find((o) => o.action === "skipped");
-      if (skipped && skipped.action === "skipped") {
-        await showSyncError(skipped.reason);
-      } else if (summary.syncedPeers.length > 0) {
-        status = t("已与 {0} 同步存档", peerNames(summary.syncedPeers));
-      } else if (summary.appliedFromInbox) {
-        status = t("已应用局域网收件箱中的新存档");
-      } else if (summary.unreachablePeers.length > 0) {
-        status = t("附近设备暂时离线：{0}", peerNames(summary.unreachablePeers));
-      } else {
-        status = t("存档已是最新");
+      if (gameId !== id) return;
+      const messages: string[] = [];
+      const lan = pass.lan;
+      const skipped = lan?.report.outcomes.find((o) => o.action === "skipped");
+      if (pass.lanError || skipped) {
+        messages.push(t("局域网同步未完成：{0}", pass.lanError ?? skipped?.reason ?? ""));
+      } else if (lan) {
+        if (lan.syncedPeers.length) messages.push(t("已与 {0} 同步存档", peerNames(lan.syncedPeers)));
+        else if (lan.appliedFromInbox) messages.push(t("已应用局域网收件箱中的新存档"));
+        else if (!lan.unreachablePeers.length) messages.push(t("局域网存档已是最新"));
+        if (lan.unreachablePeers.length) messages.push(t("附近设备暂时离线：{0}", peerNames(lan.unreachablePeers)));
       }
+      const report = pass.cloud;
+      const failure = report?.outcomes.find((o) => o.action === "skipped");
+      if (pass.cloudError || failure) {
+        messages.push(t("存档仓库同步未完成：{0}", pass.cloudError ?? failure?.reason ?? ""));
+      } else if (report) {
+        if (report.outcomes.some((o) => o.action === "pulled" || o.action === "createdLocalSet")) {
+          messages.push(t("已从仓库拉取最新存档"));
+        } else if (report.headPublished || report.outcomes.some((o) => o.action === "pushed")) {
+          messages.push(t("已同步到存档仓库"));
+        } else {
+          messages.push(t("仓库中的存档已是最新"));
+        }
+      }
+      if (pass.cloudError || pass.lanError || failure || skipped) error = messages.join(" · ");
+      else status = messages.join(" · ");
     } catch (e) {
-      await showSyncError(e);
-    } finally {
-      syncing = false;
-    }
-  }
-
-  async function doCloudSync() {
-    if (busy || syncing) return;
-    syncing = true;
-    error = "";
-    status = "";
-    activeConflict = null;
-    activeCompat = null;
-    try {
-      const report = await syncGameCloud(gameId, false);
-      const conflict = firstSyncConflict(report);
-      if (conflict) {
-        conflictSource = "cloud";
-        activeConflict = conflict;
-        void cloudSync.refreshPending();
-        return;
-      }
-      const compat = firstCompatMismatch(report);
-      if (compat) {
-        conflictSource = "cloud";
-        activeCompat = compat;
-        void cloudSync.refreshPending();
-        return;
-      }
-      if (isCloudReportConfirmed(report)) {
-        cloudSync.markSynced(gameId);
-      } else {
-        void cloudSync.refreshPending();
-      }
-      await refresh();
-      const skipped = report.outcomes.find((o) => o.action === "skipped");
-      const pulled = report.outcomes.some(
-        (o) => o.action === "pulled" || o.action === "createdLocalSet",
-      );
-      const pushed = report.outcomes.some((o) => o.action === "pushed");
-      if (skipped && skipped.action === "skipped") {
-        await showSyncError(skipped.reason);
-      } else if (pulled) {
-        status = t("已从仓库拉取最新存档");
-      } else if (pushed || report.headPublished) {
-        status = t("已同步到存档仓库");
-      } else {
-        status = t("仓库中的存档已是最新");
-      }
-    } catch (e) {
-      const msg = String(e);
-      if (!saveSetupProblem(e)) cloudSync.markError(msg);
       await showSyncError(e);
     } finally {
       syncing = false;
@@ -377,6 +337,7 @@
       }
       activeConflict = null;
     }, t("已解决同步冲突"));
+    if (!error && !activeConflict) await syncNow();
   }
 
   async function handleResolveCompat(resolution: CompatResolution) {
@@ -392,6 +353,7 @@
       }
       activeCompat = null;
     }, t("已处理版本差异"));
+    if (!error && !activeCompat) await syncNow();
   }
 
   async function saveWorkKey(clear = false) {
@@ -856,22 +818,13 @@
                     {/if}
                   </div>
                   <div class="head-acts">
-                    {#if hasLan}
+                    {#if hasLan || hasCloud}
                       <button
                         class="quiet sm accent-text"
                         disabled={busy || syncing || !syncInfo.workKey}
-                        onclick={() => void doLanSync()}
+                        onclick={() => void syncNow()}
                       >
-                        {syncing ? t("正在同步…") : hasCloud ? t("同步局域网") : t("立即同步")}
-                      </button>
-                    {/if}
-                    {#if hasCloud}
-                      <button
-                        class="quiet sm accent-text"
-                        disabled={busy || syncing || !syncInfo.workKey}
-                        onclick={() => void doCloudSync()}
-                      >
-                        {syncing ? t("正在同步…") : t("同步仓库")}
+                        {syncing ? t("正在同步…") : t("立即同步")}
                       </button>
                     {/if}
                     {#if !hasLan && !hasCloud}
@@ -963,7 +916,7 @@
             <!-- Tracked locations -->
             {#if profile}
               {@const pending = device.windowsNative ? pendingLocations(profile) : 0}
-              {@const totalTracked = profile.locations.length + profile.registryKeys.filter(key => !device.windowsNative || key.enabled).length}
+              {@const totalTracked = profile.locations.filter(loc => !device.windowsNative || loc.enabled).length + profile.registryKeys.filter(key => !device.windowsNative || key.enabled).length}
               <section class="sec loc-sec">
                 <button class="fold-head" aria-expanded={locationsOpen} onclick={() => (locationsOpen = !locationsOpen)}>
                   <span>{t("追踪位置")}</span>
