@@ -4315,6 +4315,39 @@ mod tests {
         );
     }
 
+    // spec: HOST-SAVE-10 HOST-SAVE-22
+    #[test]
+    fn nas_helper_imports_encrypted_s3_configuration() {
+        let dev = TestCloudDevice::new("nas_bundle", "PC", "v601");
+        let secret = dev.data_dir.join("player.secret");
+        std::fs::create_dir_all(&dev.data_dir).unwrap();
+        std::fs::write(&secret, "ab".repeat(32)).unwrap();
+        let output = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+            .arg("../../../tools/nas/export_bundle.py")
+            .args(["--endpoint", "https://nas.local:7443"])
+            .env("HITODE_NAS_SECRET", secret)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let link = String::from_utf8(output.stdout).unwrap();
+        let status = import_cloud_bundle(&dev.data_dir, &link, false, None).unwrap();
+        assert!(status.encrypt && status.auto_sync_on_exit && status.auto_sync_on_launch);
+        assert!(matches!(status.backend, CloudBackendConfig::S3 {
+            endpoint, bucket, access_key_id, region, force_path_style: true, ..
+        } if endpoint.starts_with("https://nas.local:7443") && bucket == "hitode-saves"
+            && access_key_id == "hitode-player" && region == "us-east-1"));
+        assert_eq!(
+            export_cloud_bundle(&dev.data_dir, None, None)
+                .unwrap()
+                .split('#')
+                .next(),
+            Some("hitode-cloud://v2")
+        );
+        let (sec, _) = load_cloud_secrets_unlocked(&dev.data_dir).unwrap();
+        assert!(sec.s3_secret_access_key.as_deref() == Some("ab".repeat(32).as_str()));
+        assert!(sec.passphrase.as_ref().is_some_and(|s| s.len() >= 32));
+    }
+
     // spec: HOST-SAVE-10
     #[test]
     fn cloud_passphrase_generation_and_bundle_transfer_round_trip() {

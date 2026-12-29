@@ -253,6 +253,19 @@ single volume. Run one writer service per volume.
    checkout. Use [the S3 settings](configuration.md#saves-and-sync)
    on the clients.
 
+For a new repository, run the [Python 3 helper](../tools/nas/export_bundle.py)
+once on the host in a private terminal. It reads the same secret file
+(or use `--secret-file`) and generates a random repository passphrase.
+For an existing repository, add `--passphrase` to enter its passphrase privately.
+
+```sh
+python3 tools/nas/export_bundle.py --endpoint https://nas.local:7443
+```
+
+Import the same link on each device in **Saves & sync**. The link contains
+both secrets in plaintext. Keep a private backup, avoid logs and online QR
+tools, and use a local pipe to `qrencode -t UTF8` for a terminal QR code.
+
 The player account can list the bucket and read and write objects. It cannot
 delete objects or change bucket policy. Protect the account like a write key.
 Back up the entire `saves` volume while the service is stopped. Keep the
