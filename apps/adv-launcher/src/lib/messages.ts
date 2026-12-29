@@ -2252,6 +2252,7 @@ export const messages: Record<string, [string, string]> = {
   "已下载 {0} / {1}": ["{0} of {1} downloaded", "{1} 中 {0} をダウンロード済み"],
   "全部下载（还需 {0}）": ["Download all ({0} more)", "すべてダウンロード（あと {0}）"],
   "下载未完成：{0} / {1}": ["Download not finished: {0} / {1}", "ダウンロードは未完了です：{0} / {1}"],
+  "已暂停": ["Paused", "一時停止中"],
   "暂停": ["Pause", "一時停止"],
   "继续下载（还需 {0}）": ["Continue download ({0} more)", "ダウンロードを続ける（あと {0}）"],
   "不影响存档": ["Keeps saved data", "セーブデータは残ります"],

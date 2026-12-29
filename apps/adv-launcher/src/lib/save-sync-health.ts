@@ -1,4 +1,13 @@
 export const CLOUD_PROBE_COOLDOWN_MS = 5 * 60 * 1000;
+/** Re-arm after each idle transition, retaining the cooldown across foreground visits. */
+export function cloudPrefetchDelay(
+  state: { supported: boolean; enabled: boolean; health: CloudHealthStatus; visible: boolean; playing: boolean },
+  elapsedMs: number,
+): number | null {
+  if (!state.supported || !state.enabled || state.health === "paused" || !state.visible || state.playing) return null;
+  return Math.max(15_000, 5 * 60_000 - elapsedMs);
+}
+
 export const LAN_HEARTBEAT_INTERVAL_MS = 50 * 1000;
 export const UPLOAD_TOAST_DELAY_MS = 400;
 export const UPLOAD_SUCCESS_TOAST_MS = 1800;
@@ -118,7 +127,7 @@ export function cloudAttentionTone(
   health: CloudHealthStatus,
   pending: readonly PendingCloudEntry[],
 ): AttentionDotTone {
-  if (!enabled) return "none";
+  if (!enabled || health === "paused") return "none";
   if (
     health === "auth_error" ||
     pending.some((entry) => entry.reason === "auth" || entry.reason === "conflict")

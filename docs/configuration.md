@@ -89,8 +89,9 @@ Hitode starts nearby discovery.
 
 In **Saves & sync**, test a repository on its row or refresh all statuses.
 Expand pending uploads to review failures, retry a game or open its Saves page.
-While idle, the Windows companion checks up to five recent installed games
-every five minutes with the manager closed. Each pass budgets eight seconds
+After 15 seconds idle in the foreground, Hitode checks up to five recent
+installed games, at most once every five minutes. The Windows companion also
+checks every five minutes with the manager closed. Each pass budgets eight seconds
 and 32 MiB of repository objects. It caches verified content without publishing,
 changing live saves or resolving conflicts.
 

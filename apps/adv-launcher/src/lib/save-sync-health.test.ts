@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   aggregateHealth,
+  cloudPrefetchDelay,
   choiceDelivered,
   classifyCloudErrorText,
   CLOUD_PROBE_COOLDOWN_MS,
@@ -154,11 +155,31 @@ test("a row test cannot hide untested, offline or rejected destinations", () => 
   const paused = { ...primary, status: "paused" as const };
   assert.equal(aggregateHealth([paused], 1), "paused");
   assert.equal(aggregateHealth([paused, offline], 2), "offline");
-  assert.equal(aggregateHealth([paused, primary], 2), "connected");
+  assert.equal(aggregateHealth([paused, { ...primary, id: "slot_a" }], 2), "connected");
+  assert.equal(aggregateHealth([paused, rejected], 2), "auth_error");
+  assert.equal(aggregateHealth([paused, { ...paused, id: "slot_a" }], 2), "paused");
+  assert.equal(cloudAttentionTone(true, "paused", [
+    { gameId: "g1", updatedAt: 1, reason: "auth", lastError: "credentials" },
+  ]), "none");
   assert.equal(aggregateHealth([primary], 2), "unknown");
   assert.equal(aggregateHealth([primary, offline], 2), "degraded");
   assert.equal(aggregateHealth([primary, offline, rejected], 3), "auth_error");
   assert.equal(aggregateHealth([offline], 1), "offline");
   assert.equal(aggregateHealth([primary], 1), "connected");
   assert.equal(cloudAttentionTone(true, "degraded", []), "warn");
+});
+
+// spec: HOST-SAVE-22
+test("foreground prefetch waits for idle and preserves the cooldown across resumes", () => {
+  const idle = { supported: true, enabled: true, health: "connected" as const, visible: true, playing: false };
+  assert.equal(cloudPrefetchDelay(idle, Infinity), 15_000);
+  assert.equal(cloudPrefetchDelay(idle, 0), 300_000);
+  assert.equal(cloudPrefetchDelay(idle, 120_000), 180_000);
+  assert.equal(cloudPrefetchDelay(idle, 299_000), 15_000);
+  assert.equal(cloudPrefetchDelay({ ...idle, health: "degraded" }, Infinity), 15_000);
+  for (const blocked of [
+    { supported: false }, { enabled: false }, { health: "paused" as const }, { visible: false }, { playing: true },
+  ]) {
+    assert.equal(cloudPrefetchDelay({ ...idle, ...blocked }, Infinity), null);
+  }
 });

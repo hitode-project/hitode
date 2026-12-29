@@ -21,13 +21,8 @@
 
   const dotTone = $derived.by((): "none" | "ok" | "warn" | "danger" | "muted" => {
     if (cloudSync.enabled) {
-      if (
-        cloudSync.health === "auth_error" ||
-        cloudSync.pending.some((p) => p.reason === "auth" || p.reason === "conflict")
-      ) {
-        return "danger";
-      }
-      if (cloudSync.pending.length > 0 || cloudSync.health === "degraded") return "warn";
+      if (cloudSync.health === "paused") return "muted";
+      if (cloudSync.attentionTone !== "none") return cloudSync.attentionTone;
       if (cloudSync.health === "connected") return "ok";
       if (cloudSync.health === "offline") return "muted";
     }
@@ -48,7 +43,8 @@
     if (cloudSync.enabled && cloudSync.backendLabel) {
       const count = cloudSync.repositories.length + 1;
       parts.push(count > 1 ? t("{0} 个存档仓库", count) : cloudSync.backendLabel);
-      if (cloudSync.health === "auth_error") parts.push(t("凭据异常"));
+      if (cloudSync.health === "paused") parts.push(t("已暂停"));
+      else if (cloudSync.health === "auth_error") parts.push(t("凭据异常"));
       else if (cloudSync.health === "degraded") parts.push(t("部分仓库离线"));
       else if (cloudSync.health === "offline") parts.push(t("离线"));
       if (cloudSync.pending.some((p) => p.reason === "conflict")) parts.push(t("有同步冲突"));

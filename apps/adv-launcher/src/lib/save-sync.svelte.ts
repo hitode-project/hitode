@@ -1,3 +1,4 @@
+import { device } from "./device.svelte";
 import { pairedComputers } from "./sharing";
 import { collectSaveSources } from "./save-sync-pass";
 import { call as callHost, inTauri, onHostEvent } from "./bridge";
@@ -9,6 +10,7 @@ import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 import {
   aggregateHealth,
+  cloudPrefetchDelay,
   type RepositoryProbe,
   classifyCloudErrorText,
   cloudAttentionTone,
@@ -1333,7 +1335,12 @@ class CloudSyncStore {
       this.checkedAt = null;
     } else if (epoch === this.#configEpoch || backendChanged) {
       this.pending = pending;
-      if (this.health === "disabled" || backendChanged) this.health = "unknown";
+      if (view.paused && repositories.every(entry => entry.status.paused)) {
+        this.health = "paused";
+        this.lastError = null;
+      } else if (this.health === "disabled" || this.health === "paused" || backendChanged) {
+        this.health = "unknown";
+      }
     }
     return view;
   }
@@ -1368,6 +1375,7 @@ class CloudSyncStore {
       this.lastError = null;
       return null;
     }
+    if (this.health === "paused") return null;
     if (!shouldProbeCloud(this.enabled, this.checkedAt, Date.now(), force)) {
       if (this.health === "connected" && hasRetryablePending(this.pending, false)) {
         void this.retryPending(false);
@@ -1418,7 +1426,7 @@ class CloudSyncStore {
     includeAuth = false,
     gameId?: string | null,
   ): Promise<CloudRetrySummary | null> {
-    if (!this.enabled) return null;
+    if (!this.enabled || this.health === "paused") return null;
     if (this.#retryInFlight) {
       if (includeAuth && !this.#retryIncludeAuth) {
         this.#queuedRetryIncludeAuth = true;
@@ -1437,7 +1445,7 @@ class CloudSyncStore {
         this.health = summary.health.status;
         this.checkedAt = summary.health.checkedAt;
         this.lastError = summary.health.error;
-        if (summary.synced > 0 && this.status) {
+        if (summary.synced > 0 && this.status && !this.status.paused) {
           this.status = { ...this.status, lastSyncedAt: Date.now() };
         }
         if (
@@ -1557,10 +1565,10 @@ class CloudSyncStore {
   }
 
   markSynced(gameId?: string): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.health === "paused") return;
     const now = Date.now();
     if (!this.repositories.length) this.recordTest(null, null);
-    if (this.status) {
+    if (this.status && !this.status.paused) {
       this.status = { ...this.status, lastSyncedAt: now };
     }
     if (gameId) {
@@ -1572,7 +1580,7 @@ class CloudSyncStore {
   }
 
   markOffline(): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.health === "paused") return;
     if (this.probes.some((probe) => probe.status === "auth_error")) return;
     this.health = this.repositories.length && this.probes.some((probe) => probe.status === "connected")
       ? "degraded" : "offline";
@@ -1580,7 +1588,7 @@ class CloudSyncStore {
   }
 
   markError(err: string): void {
-    if (!this.enabled) return;
+    if (!this.enabled || this.health === "paused") return;
     const kind = classifyCloudErrorText(err);
     if (kind === "auth") {
       this.health = "auth_error";
@@ -1690,14 +1698,14 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
 
   const scheduleCloudBackoff = () => {
     clearCloudBackoff();
-    if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+    if (stopped || !cloudSync.enabled || cloudSync.health === "paused" || !hasRetryablePending(cloudSync.pending, false)) {
       cloudBackoffAttempt = 0;
       return;
     }
     const delay = nextRetryBackoffMs(cloudBackoffAttempt);
     cloudBackoffTimer = setTimeout(() => {
       cloudBackoffTimer = null;
-      if (stopped || !cloudSync.enabled || !hasRetryablePending(cloudSync.pending, false)) {
+      if (stopped || !cloudSync.enabled || cloudSync.health === "paused" || !hasRetryablePending(cloudSync.pending, false)) {
         cloudBackoffAttempt = 0;
         return;
       }
@@ -1751,7 +1759,26 @@ export function startSyncCoordinator(isGameActive: () => boolean): () => void {
     void runInitial();
   }, 600);
 
+  // Child effect cancels the timer on game start, pause, hide or coordinator teardown.
+  let visible = $state(document.visibilityState === "visible");
+  let lastPrefetch = $state(-Infinity);
+  const idleDelay = () => cloudPrefetchDelay({
+    supported: device.saveSync, enabled: cloudSync.enabled, health: cloudSync.health,
+    visible: visible && document.visibilityState === "visible", playing: isGameActive(),
+  }, performance.now() - lastPrefetch);
+  $effect(() => {
+    const delay = idleDelay();
+    if (delay === null) return;
+    const timer = setTimeout(() => {
+      if (stopped || idleDelay() === null) return;
+      lastPrefetch = performance.now();
+      void prefetchCloud().catch(() => {});
+    }, delay);
+    return () => clearTimeout(timer);
+  });
+
   const onVisible = () => {
+    visible = document.visibilityState === "visible";
     if (stopped || document.hidden || isGameActive()) return;
     if (cloudSync.enabled) {
       void cloudSync.probe(false).finally(() => {
