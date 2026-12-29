@@ -58,6 +58,9 @@ mobile device. With one platform, `-- COMMAND` runs a custom command in
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
 
+The build compresses precompiled upscale shaders by model and verifies the
+round trip. Upscaling releases decoded shader data after pipeline creation.
+
 ## Android launcher
 
 On Windows x64 or Apple silicon, install JDK 21, Android SDK platform and

@@ -74,15 +74,7 @@ fn compile(
     fragment: Fragment,
     cache: Option<&PipelineCache>,
 ) -> adv_gpu::Result<RenderPipeline> {
-    let shader = device.create_shader(adv_gpu::shader::ShaderDesc {
-        source: adv_gpu::shader::Source::Precompiled {
-            spirv: &include!(concat!(env!("OUT_DIR"), "/output.spv.rs")),
-            metal: include_bytes!(concat!(env!("OUT_DIR"), "/output.msl")),
-            entries: &include!(concat!(env!("OUT_DIR"), "/output.entries.rs")),
-        },
-        identity: include!(concat!(env!("OUT_DIR"), "/output.identity.rs")),
-        label: "display output",
-    })?;
+    let shader = device.create_shader(compiled_shader!("output").desc("display output"))?;
     let entry = match fragment {
         Fragment::Image => "fs",
         Fragment::Software => "fs_software",

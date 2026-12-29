@@ -114,6 +114,7 @@ mod android {
                 .format(Format::Rgba8Unorm)
                 .contains(FormatCaps::PRESENTABLE_COMPRESSED),
             tile: device.caps().limits.tile,
+            warm_buffers: 0,
         }
     }
     fn pool(device: &Device, bounds: Rect) -> PresentPool {
@@ -564,6 +565,7 @@ mod android {
                 damage: Region::whole((probe.bounds.w, probe.bounds.h)),
             },
             video: Default::default(),
+            windows: Default::default(),
             host: Default::default(),
             background: [0.0; 3],
         });

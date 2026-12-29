@@ -11,7 +11,7 @@ use adv_gpu::encode::{Bind, ComputePassDesc};
 use adv_gpu::pipeline::{ComputePipelineDesc, PipelineCache};
 use adv_gpu::queue::DeviceOptions;
 use adv_gpu::resource::{BufferDesc, BufferUsage, Memory};
-use adv_gpu::shader::{ShaderDesc, Source, Stage};
+use adv_gpu::shader::{ShaderDesc, Stage};
 use adv_gpu::{Buffer, ComputePipeline, Device, Features, Queue};
 use std::collections::HashMap;
 use std::time::Duration;
@@ -106,15 +106,7 @@ const MIN_MATRIX_WORKGROUP_STORAGE: u32 = 16_384;
 const DESKTOP_UP0_BUFFER_BYTES: u64 = (MAX_LATENT_PX_MAT_DESKTOP as u64) * 4 * (DIM as u64 / 2) * 4;
 
 fn matrix_shader_desc() -> ShaderDesc<'static> {
-    ShaderDesc {
-        label: "fdat_matrix",
-        identity: include!(concat!(env!("OUT_DIR"), "/fdat_matrix.identity.rs")),
-        source: Source::Precompiled {
-            spirv: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.spv.rs")),
-            metal: include_bytes!(concat!(env!("OUT_DIR"), "/fdat_matrix.msl")),
-            entries: &include!(concat!(env!("OUT_DIR"), "/fdat_matrix.entries.rs")),
-        },
-    }
+    compiled_shader!("fdat_matrix").desc("fdat_matrix")
 }
 
 /// Hardware eligibility before the launcher's per-cover resource checks.
@@ -1091,30 +1083,14 @@ impl FdatUpscaler {
                 Ok(s) => (true, s),
                 Err(_) => {
                     let s = device
-                        .create_shader(ShaderDesc {
-                            label: "fdat",
-                            identity: include!(concat!(env!("OUT_DIR"), "/fdat.identity.rs")),
-                            source: Source::Precompiled {
-                                spirv: &include!(concat!(env!("OUT_DIR"), "/fdat.spv.rs")),
-                                metal: include_bytes!(concat!(env!("OUT_DIR"), "/fdat.msl")),
-                                entries: &include!(concat!(env!("OUT_DIR"), "/fdat.entries.rs")),
-                            },
-                        })
+                        .create_shader(compiled_shader!("fdat").desc("fdat"))
                         .map_err(|e| format!("failed to compile FDAT shader: {e}"))?;
                     (false, s)
                 }
             }
         } else {
             let s = device
-                .create_shader(ShaderDesc {
-                    label: "fdat",
-                    identity: include!(concat!(env!("OUT_DIR"), "/fdat.identity.rs")),
-                    source: Source::Precompiled {
-                        spirv: &include!(concat!(env!("OUT_DIR"), "/fdat.spv.rs")),
-                        metal: include_bytes!(concat!(env!("OUT_DIR"), "/fdat.msl")),
-                        entries: &include!(concat!(env!("OUT_DIR"), "/fdat.entries.rs")),
-                    },
-                })
+                .create_shader(compiled_shader!("fdat").desc("fdat"))
                 .map_err(|e| format!("failed to compile FDAT shader: {e}"))?;
             (false, s)
         };

@@ -18,17 +18,68 @@ pub enum Input {
     Composed,
 }
 
-/// One precision of a precompiled upscale shader.
-struct Compiled {
-    spirv: &'static [u32],
-    metal: &'static [u8],
+use std::io::Read;
+
+struct Packed {
+    group: &'static str,
+    range: std::ops::Range<usize>,
     identity: u64,
+    #[cfg(target_vendor = "apple")]
     entries: &'static [adv_gpu::shader::PrecompiledEntry<'static>],
+}
+
+/// Scratch space belongs to one pipeline build. Release the decoded weights
+/// once the device has consumed the shaders, including on a precision retry.
+#[derive(Default)]
+struct Sources {
+    groups: std::collections::HashMap<&'static str, Vec<u8>>,
+}
+
+impl Sources {
+    fn shader(&mut self, device: &Device, packed: &Packed) -> adv_gpu::Result<adv_gpu::Shader> {
+        use adv_gpu::shader::{ShaderDesc, Source};
+        use std::collections::hash_map::Entry;
+        let group = packed.group;
+        let data = match self.groups.entry(group) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let bytes = include!(concat!(env!("OUT_DIR"), "/networks.rs"));
+                let mut data = Vec::new();
+                lzma_rust2::XzReader::new(bytes, false)
+                    .read_to_end(&mut data)
+                    .map_err(|e| adv_gpu::Error::Compile(format!("upscale {group}: {e}")))?;
+                entry.insert(data)
+            }
+        };
+        let bytes = &data[packed.range.clone()];
+        #[cfg(not(target_vendor = "apple"))]
+        let words: Vec<u32> = {
+            let (words, tail) = bytes.as_chunks::<4>();
+            assert!(tail.is_empty());
+            words.iter().copied().map(u32::from_le_bytes).collect()
+        };
+        device.create_shader(ShaderDesc {
+            identity: packed.identity,
+            label: "upscale pass",
+            #[cfg(not(target_vendor = "apple"))]
+            source: Source::Precompiled {
+                spirv: &words,
+                metal: &[],
+                entries: &[],
+            },
+            #[cfg(target_vendor = "apple")]
+            source: Source::Precompiled {
+                spirv: &[],
+                metal: bytes,
+                entries: packed.entries,
+            },
+        })
+    }
 }
 
 /// Each shader path with its half- and single-precision forms; models without
 /// FP16 have only the latter.
-static SHADERS: &[(&str, Option<Compiled>, Option<Compiled>)] =
+static SHADERS: &[(&str, Option<Packed>, Option<Packed>)] =
     include!(concat!(env!("OUT_DIR"), "/upscale.rs"));
 
 use crate::Rect;
@@ -40,7 +91,7 @@ use adv_gpu::resource::{
     Address, BorderColor, BufferDesc, BufferUsage, Dimension, Filter, ImageDesc, Memory,
     SamplerDesc, Usage,
 };
-use adv_gpu::shader::{ShaderDesc, Source, Stage};
+use adv_gpu::shader::Stage;
 use adv_gpu::{
     Buffer, ComputePipeline, Device, Encoder, Extent, Features, Format, Image, Queue, Region, Ring,
     Sampler,
@@ -265,6 +316,7 @@ struct Layout {
 /// One pass's pipeline, in half precision where `half` and the pass has that
 /// form.
 fn pipeline(
+    sources: &mut Sources,
     device: &Device,
     model: &Model,
     pass: &Pass,
@@ -281,15 +333,7 @@ fn pipeline(
         s.as_ref()
     }
     .expect("a single-precision form exists");
-    let shader = device.create_shader(ShaderDesc {
-        source: Source::Precompiled {
-            spirv: compiled.spirv,
-            metal: compiled.metal,
-            entries: compiled.entries,
-        },
-        identity: compiled.identity,
-        label: "upscale pass",
-    })?;
+    let shader = sources.shader(device, compiled)?;
     device.create_compute_pipeline(
         &ComputePipelineDesc {
             entry: shader.entry("main", Stage::Compute)?,
@@ -303,15 +347,7 @@ fn pipeline(
 /// A precompiled host shader of this stage.
 macro_rules! stage_shader {
     ($device:expr, $name:literal) => {
-        $device.create_shader(ShaderDesc {
-            source: Source::Precompiled {
-                spirv: &include!(concat!(env!("OUT_DIR"), "/", $name, ".spv.rs")),
-                metal: include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".msl")),
-                entries: &include!(concat!(env!("OUT_DIR"), "/", $name, ".entries.rs")),
-            },
-            identity: include!(concat!(env!("OUT_DIR"), "/", $name, ".identity.rs")),
-            label: $name,
-        })
+        $device.create_shader(compiled_shader!($name).desc($name))
     };
 }
 
@@ -392,10 +428,11 @@ impl Upscaling {
                 )
             })
             .collect::<adv_gpu::Result<_>>()?;
+        let mut sources = Sources::default();
         let pipelines = model
             .passes
             .iter()
-            .map(|pass| pipeline(device, &model, pass, half, cache))
+            .map(|pass| pipeline(&mut sources, device, &model, pass, half, cache))
             .collect::<adv_gpu::Result<_>>()?;
         let sampler = |filter| {
             device.sampler(&SamplerDesc {
@@ -1382,10 +1419,11 @@ impl StillUpscaler {
                 });
             }
         }
+        let mut sources = Sources::default();
         let pipelines = selected
             .passes
             .iter()
-            .map(|pass| pipeline(&self.device, &selected, pass, half, None))
+            .map(|pass| pipeline(&mut sources, &self.device, &selected, pass, half, None))
             .collect::<adv_gpu::Result<Vec<_>>>()?;
         Ok(CompiledModel {
             model: selected,
@@ -1676,10 +1714,11 @@ mod precision_tests {
         let cases = cases(&device);
         if let Ok(start) = std::env::var(CASE) {
             let mut out = std::io::stdout();
+            let mut sources = Sources::default();
             for (i, (_, m, pass, half)) in cases.iter().enumerate().skip(start.parse().unwrap()) {
                 writeln!(out, "{i}").unwrap();
                 out.flush().unwrap();
-                pipeline(&device, m, pass, *half, None).unwrap();
+                pipeline(&mut sources, &device, m, pass, *half, None).unwrap();
             }
             return;
         }

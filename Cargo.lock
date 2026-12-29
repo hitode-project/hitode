@@ -132,6 +132,7 @@ dependencies = [
  "block2",
  "dispatch2",
  "libc",
+ "lzma-rust2",
  "ndk-sys",
  "objc2",
  "objc2-core-foundation",

@@ -371,8 +371,8 @@ Launcher defaults are [separate](#runtime).
 
 | Feature | Default and purpose |
 |---|---|
-| `adv-gpu/backend` | On. Runtime GPU access. |
-| `adv-gpu/precompile` | Build scripts disable default features and select this for host shader compilation without drivers. |
+| `adv-gpu/backend` | On. The player uses Metal on Apple platforms and SPIR-V on other targets. Display embeds only the target format. |
+| `adv-gpu/precompile` | Build scripts disable default features and select this for host shader compilation without drivers. The compiler validates both outputs and hashes them together. |
 | `adv-shell/gpu`, `adv-shell/media` | Off in the shell by default. [Runner builds](building.md#command-line-runner) can enable GPU and FFmpeg support. |
 | `adv-dx/d3d9-counters` | Off. D3D9 recording, state changes and eliminated frames or passes. |
 | `adv-shell/graphics-counters` | Off. Build `adv-run` with `--features adv-shell/gpu,adv-shell/graphics-counters` for the `graphics_parity` report. |
