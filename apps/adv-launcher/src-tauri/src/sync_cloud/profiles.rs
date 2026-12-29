@@ -46,6 +46,37 @@ pub(super) fn selected(data: &Path, id: Option<&str>) -> Result<PathBuf, String>
     }
 }
 
+pub(crate) fn has_active(data: &Path, primary: &CloudConfig) -> bool {
+    primary.enabled
+        && (!primary.paused
+            || directories(data).is_ok_and(|dirs| {
+                dirs.iter().any(|dir| {
+                    let cfg = read_config(dir);
+                    cfg.enabled && !cfg.paused
+                })
+            }))
+}
+
+pub(super) fn set_paused(data: &Path, id: Option<&str>, paused: bool) -> Result<(), String> {
+    let _lock = lock_cloud_state();
+    let dir = selected(data, id)?;
+    let mut cfg = read_config(&dir);
+    if !cfg.enabled {
+        return Err("Repository configuration unavailable".into());
+    }
+    cfg.paused = paused;
+    write_json_atomic(&cloud_config_path(&dir), &cfg).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn save_sync_repository_set_paused(
+    app: tauri::AppHandle,
+    id: Option<String>,
+    paused: bool,
+) -> Result<(), String> {
+    command(app, move |data| set_paused(data, id.as_deref(), paused)).await
+}
+
 pub(super) fn unique(data: &Path, backend: &CloudBackendConfig) -> Result<(), String> {
     recover(data)?;
     for dir in directories(data)? {

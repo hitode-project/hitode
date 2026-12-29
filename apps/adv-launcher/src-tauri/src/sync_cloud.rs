@@ -202,6 +202,8 @@ fn backend_identity_matches(a: &CloudBackendConfig, b: &CloudBackendConfig) -> b
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudConfig {
+    #[serde(default)]
+    pub paused: bool,
     pub version: u32,
     pub enabled: bool,
     pub backend: CloudBackendConfig,
@@ -225,6 +227,7 @@ impl Default for CloudConfig {
         Self {
             version: CLOUD_CONFIG_VERSION,
             enabled: false,
+            paused: false,
             backend: CloudBackendConfig::None,
             encrypt: true,
             auto_sync_on_launch: true,
@@ -678,6 +681,7 @@ fn touch_cloud_synced(data_dir: &Path, destination: Option<&str>) {
     let _guard = lock_cloud_state();
     let mut cfg = load_cloud_config_unlocked(data_dir);
     if !cfg.enabled
+        || cfg.paused
         || destination.is_some_and(|id| backend_identity_tag(&cfg.backend).as_deref() != Some(id))
     {
         return;
@@ -689,6 +693,7 @@ fn touch_cloud_synced(data_dir: &Path, destination: Option<&str>) {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CloudStatusView {
+    pub paused: bool,
     pub enabled: bool,
     pub backend: CloudBackendConfig,
     pub encrypt: bool,
@@ -713,6 +718,7 @@ pub fn get_cloud_status(data_dir: &Path) -> Result<CloudStatusView, String> {
 fn cloud_status(cfg: CloudConfig, sec: &CloudSecrets, protection: Protection) -> CloudStatusView {
     CloudStatusView {
         enabled: cfg.enabled,
+        paused: cfg.paused,
         plaintext_credentials: protection == Protection::Plaintext,
         backend: cfg.backend,
         encrypt: cfg.encrypt,
@@ -844,6 +850,7 @@ fn configure_unlocked(
     let cfg = CloudConfig {
         version: CLOUD_CONFIG_VERSION,
         enabled,
+        paused: same_backend && prev_cfg.paused,
         backend: normalized_backend,
         encrypt: input.encrypt,
         auto_sync_on_launch: input.auto_sync_on_launch,
@@ -1083,6 +1090,7 @@ pub fn import_cloud_bundle(
     profiles::unique(data_dir, &normalized_backend)?;
     let prev_cfg = read_config(data_dir);
     let mut cfg = CloudConfig {
+        paused: prev_cfg.paused && backend_identity_matches(&prev_cfg.backend, &normalized_backend),
         version: CLOUD_CONFIG_VERSION,
         enabled: true,
         backend: normalized_backend,
@@ -2488,7 +2496,7 @@ fn build_active_cloud_transport(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<group::Group, String> {
-    group::Group::open(data_dir, connect_timeout, read_timeout)
+    group::Group::open(data_dir, connect_timeout, read_timeout, false)
 }
 
 fn build_transport_from(
@@ -2605,6 +2613,9 @@ fn test_repository_connection(
     let (cfg, secrets) = {
         let _guard = lock_cloud_state();
         let prev_cfg = load_cloud_config_unlocked(data_dir);
+        if prev_cfg.paused {
+            return Err("repository paused".into());
+        }
         let prev_sec = load_cloud_secrets_unlocked(data_dir)?.0;
         match override_input {
             Some(input) => {
@@ -2612,6 +2623,7 @@ fn test_repository_connection(
                 let same = backend_identity_matches(&prev_cfg.backend, &backend);
                 let sec = resolve_effective_secrets(&prev_cfg.backend, &backend, &prev_sec, &input);
                 let cfg = CloudConfig {
+                    paused: false,
                     version: CLOUD_CONFIG_VERSION,
                     enabled: true,
                     backend,
@@ -2792,6 +2804,7 @@ fn sync_game_over_cloud_with_timeouts(
     activity: Option<&crate::game_storage::Activity>,
     connect_timeout: Duration,
     request_timeout: Duration,
+    is_launch: bool,
 ) -> Result<GameSyncReport, String> {
     let (dest, expected_gen) = {
         let _guard = lock_cloud_state();
@@ -2800,7 +2813,7 @@ fn sync_game_over_cloud_with_timeouts(
         let generation = current_pending_gen_unlocked(roots.data_dir, &game.id, &dest).or(Some(0));
         (dest, generation)
     };
-    let result = build_active_cloud_transport(roots.data_dir, connect_timeout, request_timeout)
+    let result = group::Group::open(roots.data_dir, connect_timeout, request_timeout, is_launch)
         .and_then(|active| {
             sync_game_over_cloud_with_transport(
                 app,
@@ -2857,6 +2870,7 @@ fn sync_game_over_cloud_with_app(
         activity,
         connect_timeout,
         request_timeout,
+        quick,
     )
 }
 
@@ -2928,6 +2942,9 @@ pub fn push_after_game_exit(
             }
         },
     };
+    if !profiles::has_active(&data_dir, &cfg) {
+        return;
+    }
     if !app_exiting {
         emit_cloud_sync_event(
             app,

@@ -48,7 +48,7 @@ impl<'a> Condition<'a> {
     }
 }
 
-pub(super) trait RepositoryStore: Sync {
+pub(super) trait RepositoryStore: Sync + Send {
     /// Legacy WebDAV servers can reject every If-Match request.
     fn allows_head_recheck(&self) -> bool {
         false
@@ -294,6 +294,7 @@ impl SyncTransport for RepositoryTransport {
                 if let (Some(dir), Some(expected)) = (&self.data_dir, &self.expected_backend) {
                     let cfg = load_cloud_config(dir);
                     if !cfg.enabled
+                        || cfg.paused
                         || !backend_identity_matches(&cfg.backend, expected)
                         || cfg.known_repo_id.is_some()
                     {

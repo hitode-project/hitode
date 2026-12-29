@@ -113,6 +113,7 @@ export type GameSyncInfoView = {
 };
 
 export type CloudStatusView = {
+  paused: boolean;
   enabled: boolean;
   backend: CloudBackendConfig;
   encrypt: boolean;
@@ -330,6 +331,7 @@ let mockWorkKeyOverrides: Record<string, string> = {};
 const previewWorkKey = (gameId: string) => mockWorkKeyOverrides[gameId] ?? "preview:" + gameId;
 let mockSyncCount = 0;
 let mockCloudStatus: CloudStatusView = {
+  paused: false,
   enabled: false,
   backend: { kind: "none" },
   encrypt: true,
@@ -741,7 +743,7 @@ export async function configureRepository(
       throw new Error(t("请选择其他存档仓库。"));
     }
     const status: CloudStatusView = {
-      ...mockCloudStatus, backend: { ...input.backend }, encrypt: input.encrypt,
+      ...mockCloudStatus, paused: previous?.paused ?? false, backend: { ...input.backend }, encrypt: input.encrypt,
       hasPassword: !!(input.webdavPassword || previous?.hasPassword),
       hasSecretKey: !!(input.s3SecretAccessKey || previous?.hasSecretKey),
       hasPassphrase: input.encrypt && !!(input.passphrase || previous?.hasPassphrase),
@@ -761,6 +763,15 @@ export async function configureRepository(
     return mockRepositories;
   }
   return call("save_sync_repository_configure", { id, input }, []);
+}
+
+export async function setRepositoryPaused(id: string | null, paused: boolean): Promise<void> {
+  if (!inTauri) {
+    const status = id === null ? mockCloudStatus : mockRepositories.find(r => r.id === id)?.status;
+    if (status) status.paused = paused;
+    return;
+  }
+  return call<void>("save_sync_repository_set_paused", { id, paused }, undefined);
 }
 
 export async function removeRepository(id: string): Promise<AdditionalRepository[]> {
@@ -806,6 +817,7 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
       passphrase: nextPp,
     };
     mockCloudStatus = {
+      paused: same && mockCloudStatus.paused,
       enabled: config.enabled && config.backend.kind !== "none",
       backend: { ...config.backend },
       encrypt: config.encrypt,
@@ -834,6 +846,7 @@ export async function clearCloudConfig(): Promise<CloudStatusView> {
     mockCloudSecrets = { webdavPassword: "", s3SecretAccessKey: "", passphrase: "" };
     mockPendingCloud = [];
     mockCloudStatus = {
+      paused: false,
       enabled: false,
       backend: { kind: "none" },
       encrypt: true,
@@ -931,6 +944,7 @@ export async function importCloudBundle(
       passphrase: parsed.encrypt ? (parsed.passphrase ?? "") : "",
     };
     mockCloudStatus = {
+      paused: false,
       enabled: parsed.backend.kind !== "none",
       backend: { ...parsed.backend },
       encrypt: parsed.encrypt,
@@ -999,9 +1013,14 @@ export async function syncGameCloud(gameId: string, quick = false): Promise<Game
 
 export async function probeCloudHealth(): Promise<CloudProbeView> {
   if (!inTauri) {
+    const checkedAt = Date.now();
+    const repositories: RepositoryProbe[] = [{ id: null, status: mockCloudStatus }, ...mockRepositories]
+      .filter(r => r.status.enabled)
+      .map(({ id, status }) => ({ id, status: status.paused ? "paused" : "connected", checkedAt, error: null }));
     return {
-      status: mockCloudStatus.enabled ? "connected" : "disabled",
-      checkedAt: Date.now(),
+      repositories,
+      status: !repositories.length ? "disabled" : repositories.every(r => r.status === "paused") ? "paused" : "connected",
+      checkedAt,
       error: null,
     };
   }

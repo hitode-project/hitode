@@ -72,7 +72,7 @@ or a manual work key. Existing fingerprint pairs keep working after linking.
 | Setting | Default and scope |
 |---|---|
 | LAN (`lan.json`) | On. While active, listens and advertises this device even before pairing, including in the Windows tray. Pairing permits save sync; sharing games or hosting a repository needs separate grants. |
-| Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to every destination. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
+| Save repositories (`cloud.json`, `cloud-secrets.json`, `saves-sync/repositories/`) | Primary repository plus up to seven additional destinations across WebDAV, S3 / Cloudflare R2, dedicated directories, SMB shares and paired Windows companion hosts. HTTPS, sync at launch and exit, and end-to-end encryption default on. Launch and exit switches apply to all active destinations. Pausing a repository skips connections without clearing credentials, identity or order. Resume to include it in the next pass. Removing the primary promotes the first additional destination and keeps queued uploads. Replacing the primary leaves additional destinations configured. For the [NAS S3 gateway](building.md#nas-save-repository), use HTTPS on port `7443`, region `us-east-1`, path-style addressing, bucket `hitode-saves`, access key ID `hitode-player` and the player secret file. See [credentials](#local-credentials). |
 | Sync and combine playtime | On for matching keys over paired LAN or encrypted save repositories. Per-game exclusions persist. Disabling tracking pauses sharing. Turning off sync hides remote totals and leaves existing copies on peers. |
 
 In **Saves & sync**, choose **Show pairing code** on a desktop. On Android
@@ -94,7 +94,7 @@ exported from the selected repository. Treat the link as a credential.
 Import it as the primary or add it alongside the existing repositories.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
-configured repositories, even when automatic launch checks are off. Review
+active repositories, even when automatic launch checks are off. Review
 any conflicts or edition differences before continuing. Conflict choices show
 the file count and size from each available manifest beside its timestamp.
 

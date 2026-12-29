@@ -814,9 +814,11 @@ An authenticated Windows peer may report the requesting device’s repository gr
 **Applies to**: Launcher
 **Verification**: Test
 
-Health checks MUST report each configured repository separately. Only a fully connected group MAY appear connected. Authentication, passphrase and identity failures MUST take precedence over partial outages.
+Health checks MUST report each configured repository separately. Only a fully connected active group MAY appear connected. Paused repositories MUST skip network operations and preserve credentials, identity and slot order. Health MUST exclude paused destinations and report paused when none remain active. Authentication, passphrase and identity failures MUST take precedence over partial outages.
 
 Removing the primary MUST promote the first remaining repository with its credentials, pinned identity, group schedule and pending deliveries. Replacing the primary MUST preserve other destinations. Portable configuration transfers MUST use only the selected repository's credentials and identity.
+
+Launch checks MUST bound connection waits for SMB, paired hosts and private HTTP endpoints alongside public repositories.
 
 Manual game sync and launch checks MUST gather available LAN heads before repository sync. Manual sync MUST ignore the automatic launch schedule.
 

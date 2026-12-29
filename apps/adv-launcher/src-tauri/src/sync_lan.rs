@@ -6089,7 +6089,7 @@ pub async fn save_sync_game_info(
             lan_enabled: cfg.enabled,
             paired_peer_count: cfg.peers.len(),
             has_pending_inbox: pending,
-            cloud_enabled: cloud.enabled,
+            cloud_enabled: crate::sync_cloud::profiles::has_active(&data_dir, &cloud),
             cloud_backend_kind: cloud_backend_kind_str(&cloud),
             cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
         })
@@ -6125,7 +6125,7 @@ pub async fn save_sync_set_work_key(
             lan_enabled: cfg.enabled,
             paired_peer_count: cfg.peers.len(),
             has_pending_inbox: pending,
-            cloud_enabled: cloud.enabled,
+            cloud_enabled: crate::sync_cloud::profiles::has_active(&data_dir, &cloud),
             cloud_backend_kind: cloud_backend_kind_str(&cloud),
             cloud_auto_sync_on_launch: cloud.auto_sync_on_launch,
         })

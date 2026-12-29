@@ -13,6 +13,7 @@ export const CLOUD_RETRY_BACKOFF_MS = [
 export type CloudHealthStatus =
   | "unknown"
   | "checking"
+  | "paused"
   | "disabled"
   | "degraded"
   | "connected"
@@ -32,7 +33,7 @@ export type PendingCloudEntry = {
 
 export type RepositoryProbe = {
   id: string | null;
-  status: "connected" | "offline" | "auth_error";
+  status: "paused" | "connected" | "offline" | "auth_error";
   checkedAt: number;
   error: string | null;
 };
@@ -40,8 +41,10 @@ export type RepositoryProbe = {
 export function aggregateHealth(rows: RepositoryProbe[], count: number): CloudHealthStatus {
   if (rows.some((r) => r.status === "auth_error")) return "auth_error";
   if (rows.length !== count || !count) return "unknown";
-  const connected = rows.filter((r) => r.status === "connected").length;
-  return connected === count ? "connected" : connected ? "degraded" : "offline";
+  const active = rows.filter(r => r.status !== "paused");
+  if (!active.length) return "paused";
+  const connected = active.filter((r) => r.status === "connected").length;
+  return connected === active.length ? "connected" : connected ? "degraded" : "offline";
 }
 
 export type CloudProbeView = {

@@ -6,6 +6,7 @@ use crate::sync_lan::LocalInboxTransport;
 
 struct Member {
     dir: PathBuf,
+    paused: bool,
     transport: Result<RepositoryTransport, String>,
 }
 
@@ -28,8 +29,45 @@ fn retry_failure(failures: &[String]) -> Option<&String> {
         .or_else(|| failures.first())
 }
 
+fn lan(backend: &CloudBackendConfig) -> bool {
+    use CloudBackendConfig::*;
+    let url = match backend {
+        Hub { .. } | Smb { .. } => return true,
+        Directory { .. } | None => return false,
+        WebDav { url, .. } | S3 { endpoint: url, .. } => url,
+    };
+    let Ok(url) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+    match host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_canonical())
+    {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_private() || ip.is_loopback() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => {
+            ip.is_unique_local() || ip.is_loopback() || ip.is_unicast_link_local()
+        }
+        Err(_) => host == "localhost" || host.ends_with(".local"),
+    }
+}
+
+fn short_launch(backend: &CloudBackendConfig, launch: bool, public: bool) -> bool {
+    launch
+        && (matches!(
+            backend,
+            CloudBackendConfig::Hub { .. } | CloudBackendConfig::Smb { .. }
+        ) || (public && lan(backend)))
+}
+
 impl Group {
-    pub(super) fn open(data: &Path, connect: Duration, read: Duration) -> Result<Self, String> {
+    pub(super) fn open(
+        data: &Path,
+        connect: Duration,
+        read: Duration,
+        launch: bool,
+    ) -> Result<Self, String> {
         let snapshots = {
             let _lock = lock_cloud_state();
             let primary = load_cloud_config_unlocked(data);
@@ -47,18 +85,60 @@ impl Group {
                 .collect::<Vec<_>>()
         };
         // Opening SMB or a paired host can block. Never hold the settings lock here.
-        let members = snapshots
-            .into_iter()
-            .map(|(dir, cfg, secrets)| {
-                let transport = secrets.and_then(|(secrets, _)| {
-                    if !cfg.enabled {
-                        return Err("repository configuration is unavailable".into());
-                    }
-                    build_transport_from(data, &cfg, &secrets, Some(dir.clone()), connect, read)
+        let public = snapshots.iter().any(|(_, cfg, _)| {
+            cfg.enabled
+                && !cfg.paused
+                && matches!(
+                    cfg.backend,
+                    CloudBackendConfig::WebDav { .. } | CloudBackendConfig::S3 { .. }
+                )
+                && !lan(&cfg.backend)
+        });
+        // Native UNC opens, discovery and DNS can outlive socket timeouts.
+        // Race read-only LAN probes against one shared deadline. Late workers
+        // can only drop their transports, never publish or initialize a repo.
+        let short = connect.min(Duration::from_secs(2));
+        let deadline = std::time::Instant::now() + short;
+        let mut pending = vec![];
+        let mut members = vec![];
+        for (dir, cfg, secrets) in snapshots {
+            let paused = cfg.paused;
+            let transport = if paused {
+                Err("repository paused".into())
+            } else if !cfg.enabled {
+                Err("repository configuration is unavailable".into())
+            } else if short_launch(&cfg.backend, launch, public) {
+                let data = data.to_owned();
+                let path = dir.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                pending.push((members.len(), rx));
+                std::thread::spawn(move || {
+                    let result = secrets.and_then(|(sec, _)| {
+                        let t = build_transport_from(&data, &cfg, &sec, Some(path), short, read)?;
+                        t.probe()?;
+                        Ok(t)
+                    });
+                    let _ = tx.send(result);
                 });
-                Member { dir, transport }
-            })
-            .collect();
+                Err("LAN repository connection timed out".into())
+            } else {
+                secrets.and_then(|(sec, _)| {
+                    build_transport_from(data, &cfg, &sec, Some(dir.clone()), connect, read)
+                })
+            };
+            members.push(Member {
+                dir,
+                paused,
+                transport,
+            });
+        }
+        for (index, rx) in pending {
+            if let Ok(result) =
+                rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+            {
+                members[index].transport = result;
+            }
+        }
         Ok(Self {
             members,
             inbox: (crate::sync_lan::has_inbox_heads(data)
@@ -70,6 +150,10 @@ impl Group {
     pub(super) fn check_routes(&self, data: &Path, destination: &str) -> Result<(), String> {
         let _lock = lock_cloud_state();
         if active_destination_id_unlocked(data).as_deref() != Some(destination)
+            || self
+                .members
+                .iter()
+                .any(|m| read_config(&m.dir).paused != m.paused)
             || !self
                 .members
                 .iter()
@@ -88,12 +172,16 @@ impl Group {
             .iter()
             .enumerate()
             .map(|(i, member)| {
-                let error = member
-                    .transport
-                    .as_ref()
-                    .map_err(Clone::clone)
-                    .and_then(RepositoryTransport::probe)
-                    .err();
+                let error = if member.paused {
+                    None
+                } else {
+                    member
+                        .transport
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(RepositoryTransport::probe)
+                        .err()
+                };
                 RepositoryProbe {
                     id: if i == 0 {
                         None
@@ -103,10 +191,12 @@ impl Group {
                             .file_name()
                             .map(|id| id.to_string_lossy().into_owned())
                     },
-                    status: error
-                        .as_deref()
-                        .map_or("connected", classify_cloud_error)
-                        .into(),
+                    status: if member.paused {
+                        "paused"
+                    } else {
+                        error.as_deref().map_or("connected", classify_cloud_error)
+                    }
+                    .into(),
                     error,
                     checked_at: library::now(),
                 }
@@ -114,11 +204,13 @@ impl Group {
             .collect();
         let auth = repositories.iter().find(|r| r.status == "auth_error");
         let failure = auth.or_else(|| repositories.iter().find(|r| r.error.is_some()));
-        let status = if auth.is_some() {
+        let status = if repositories.iter().all(|r| r.status == "paused") {
+            "paused"
+        } else if auth.is_some() {
             "auth_error"
         } else if failure.is_none() {
             "connected"
-        } else if repositories.iter().any(|r| r.error.is_none()) {
+        } else if repositories.iter().any(|r| r.status == "connected") {
             "degraded"
         } else {
             "offline"
@@ -134,7 +226,7 @@ impl Group {
     fn ready(&self, create: bool) -> Result<Ready<'_>, String> {
         let mut members = vec![];
         let mut failures = vec![];
-        for member in &self.members {
+        for member in self.members.iter().filter(|m| !m.paused) {
             let result = member
                 .transport
                 .as_ref()
@@ -273,5 +365,58 @@ impl Group {
     #[cfg(test)]
     pub(super) fn primary(&self) -> &RepositoryTransport {
         self.members[0].transport.as_ref().unwrap()
+    }
+}
+
+// spec: HOST-SAVE-22
+#[test]
+fn launch_budget_only_shortens_local_connections() {
+    for host in [
+        "127.0.0.1",
+        "192.168.1.1",
+        "10.1.1.1",
+        "172.18.0.1",
+        "169.254.1.1",
+        "[::1]",
+        "[fd00::1]",
+        "[fe80::3]",
+        "nas.local",
+    ] {
+        let dav = CloudBackendConfig::WebDav {
+            url: format!("https://{host}:7443"),
+            username: String::new(),
+            allow_insecure_http: false,
+        };
+        assert!(short_launch(&dav, true, true));
+        assert!(!short_launch(&dav, false, true));
+        assert!(!short_launch(&dav, true, false));
+    }
+    let mut s3 = CloudBackendConfig::S3 {
+        endpoint: "https://bucket.example.com".into(),
+        region: String::new(),
+        bucket: String::new(),
+        prefix: String::new(),
+        access_key_id: String::new(),
+        force_path_style: true,
+        allow_insecure_http: false,
+    };
+    assert!(!short_launch(&s3, true, true));
+    if let CloudBackendConfig::S3 { endpoint, .. } = &mut s3 {
+        *endpoint = "https://nas.local".into();
+    }
+    assert!(short_launch(&s3, true, true));
+    for backend in [
+        CloudBackendConfig::Hub {
+            peer: "peer".into(),
+        },
+        CloudBackendConfig::Smb {
+            server: "nas".into(),
+            share: "saves".into(),
+            folder: String::new(),
+            username: String::new(),
+        },
+    ] {
+        assert!(short_launch(&backend, true, false));
+        assert!(!short_launch(&backend, false, true));
     }
 }

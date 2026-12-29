@@ -499,3 +499,57 @@ fn probe_reports_every_slot_and_promotion_keeps_the_queue_and_pin() {
     assert_ne!(pending[0].destination_id, old);
     assert_eq!(pending[0].reason, "conflict");
 }
+
+// spec: HOST-SAVE-22
+#[test]
+fn paused_slots_keep_identity_and_only_active_destinations_participate() {
+    let d = TestCloudDevice::new("pause", "Host", "v902");
+    let data = &d.data_dir;
+    let a = d.root.join("primary");
+    let b = d.root.join("extra");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    configure_cloud(data, input(&a)).unwrap();
+    profiles::configure(data, None, input(&b)).unwrap();
+    d.write_save("slot.sav", b"before");
+    run(&d).unwrap();
+    let before = load_cloud_config(data);
+    let slot = profiles::list(data).unwrap().remove(0);
+    let extra = Some(slot.id.as_str());
+    let old = audit_heads(&d);
+    profiles::set_paused(data, None, true).unwrap();
+    assert_eq!(probe_cloud_health(data).repositories[0].status, "paused");
+    assert!(test_cloud_connection(data, None).is_err());
+    assert_eq!(probe_cloud_health(data).status, "connected");
+    d.write_save("slot.sav", b"after");
+    assert_eq!(
+        run(&d).unwrap().disposition(),
+        save_sync::ReportDisposition::Confirmed
+    );
+    profiles::set_paused(data, extra, true).unwrap();
+    assert_eq!(probe_cloud_health(data).status, "paused");
+    let group = audit_open(&d);
+    assert!(group.resolve::<()>(|_| unreachable!()).is_err());
+    assert!(group.sync_with(data, |_| unreachable!()).is_err());
+    profiles::set_paused(data, None, false).unwrap();
+    assert_eq!(before, load_cloud_config(data));
+    assert_eq!(audit_heads(&d).seq, old.seq);
+    run(&d).unwrap();
+    assert!(audit_heads(&d).seq > old.seq);
+    profiles::set_paused(data, extra, false).unwrap();
+    let resumed = profiles::list(data).unwrap().remove(0);
+    assert_eq!(resumed.id, slot.id);
+    assert_eq!(resumed.status.known_repo_id, slot.status.known_repo_id);
+    assert_eq!(
+        export_cloud_passphrase(data, extra).unwrap(),
+        input(&b).passphrase
+    );
+    assert_eq!(probe_cloud_health(data).status, "connected");
+    let mut legacy = serde_json::to_value(before).unwrap();
+    legacy.as_object_mut().unwrap().remove("paused");
+    assert!(
+        !serde_json::from_value::<CloudConfig>(legacy)
+            .unwrap()
+            .paused
+    );
+}

@@ -151,6 +151,10 @@ test("a row test cannot hide untested, offline or rejected destinations", () => 
   const primary = { id: null, checkedAt: 1, status: "connected" as const, error: null };
   const offline = { ...primary, id: "slot_a", status: "offline" as const, error: "timeout" };
   const rejected = { ...offline, id: "slot_b", status: "auth_error" as const };
+  const paused = { ...primary, status: "paused" as const };
+  assert.equal(aggregateHealth([paused], 1), "paused");
+  assert.equal(aggregateHealth([paused, offline], 2), "offline");
+  assert.equal(aggregateHealth([paused, primary], 2), "connected");
   assert.equal(aggregateHealth([primary], 2), "unknown");
   assert.equal(aggregateHealth([primary, offline], 2), "degraded");
   assert.equal(aggregateHealth([primary, offline, rejected], 3), "auth_error");
