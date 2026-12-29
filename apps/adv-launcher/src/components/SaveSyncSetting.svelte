@@ -23,7 +23,7 @@
       ) {
         return "danger";
       }
-      if (cloudSync.pending.length > 0) return "warn";
+      if (cloudSync.pending.length > 0 || cloudSync.health === "degraded") return "warn";
       if (cloudSync.health === "connected") return "ok";
       if (cloudSync.health === "offline") return "muted";
     }
@@ -42,19 +42,13 @@
       }
     }
     if (cloudSync.enabled && cloudSync.backendLabel) {
-      if (cloudSync.health === "auth_error") {
-        parts.push(`${cloudSync.backendLabel} ${t("凭据异常")}`);
-      } else if (cloudSync.pending.some((p) => p.reason === "conflict")) {
-        parts.push(cloudSync.backendLabel);
-        parts.push(t("处理"));
-      } else if (cloudSync.pending.length > 0) {
-        parts.push(cloudSync.backendLabel);
-        parts.push(t("{0} 项待上传", cloudSync.pending.length));
-      } else if (cloudSync.health === "offline") {
-        parts.push(`${cloudSync.backendLabel} ${t("离线")}`);
-      } else {
-        parts.push(cloudSync.backendLabel);
-      }
+      const count = cloudSync.repositories.length + 1;
+      parts.push(count > 1 ? t("{0} 个存档仓库", count) : cloudSync.backendLabel);
+      if (cloudSync.health === "auth_error") parts.push(t("凭据异常"));
+      else if (cloudSync.health === "degraded") parts.push(t("部分仓库离线"));
+      else if (cloudSync.health === "offline") parts.push(t("离线"));
+      if (cloudSync.pending.some((p) => p.reason === "conflict")) parts.push(t("有同步冲突"));
+      else if (cloudSync.pending.length > 0) parts.push(t("{0} 项待上传", cloudSync.pending.length));
     }
     if (parts.length > 0) return parts.join(" · ");
     if (!lanSync.enabled && !cloudSync.enabled) return t("已关闭");

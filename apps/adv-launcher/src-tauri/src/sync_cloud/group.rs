@@ -82,20 +82,53 @@ impl Group {
         Ok(())
     }
 
-    pub(super) fn probe(&self) -> Result<(), String> {
-        let mut last = String::new();
-        for member in &self.members {
-            match member
-                .transport
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|t| t.store.probe_auth_readonly())
-            {
-                Ok(()) => return Ok(()),
-                Err(e) => last = e,
-            }
+    pub(super) fn probe(&self) -> CloudProbeView {
+        let repositories: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .map(|(i, member)| {
+                let error = member
+                    .transport
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(RepositoryTransport::probe)
+                    .err();
+                RepositoryProbe {
+                    id: if i == 0 {
+                        None
+                    } else {
+                        member
+                            .dir
+                            .file_name()
+                            .map(|id| id.to_string_lossy().into_owned())
+                    },
+                    status: error
+                        .as_deref()
+                        .map_or("connected", classify_cloud_error)
+                        .into(),
+                    error,
+                    checked_at: library::now(),
+                }
+            })
+            .collect();
+        let auth = repositories.iter().find(|r| r.status == "auth_error");
+        let failure = auth.or_else(|| repositories.iter().find(|r| r.error.is_some()));
+        let status = if auth.is_some() {
+            "auth_error"
+        } else if failure.is_none() {
+            "connected"
+        } else if repositories.iter().any(|r| r.error.is_none()) {
+            "degraded"
+        } else {
+            "offline"
+        };
+        CloudProbeView {
+            status: status.into(),
+            checked_at: library::now(),
+            error: failure.and_then(|r| r.error.clone()),
+            repositories,
         }
-        Err(last)
     }
 
     fn ready(&self, create: bool) -> Result<Ready<'_>, String> {

@@ -35,7 +35,7 @@ fn encrypted_folder_survives_device_disconnect_and_refuses_a_replaced_repository
     assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
     for d in [&a, &b] {
         configure_cloud(&d.data_dir, input(&path)).unwrap();
-        assert!(export_cloud_bundle(&d.data_dir, None).is_err());
+        assert!(export_cloud_bundle(&d.data_dir, None, None).is_err());
     }
     a.write_save("one.sav", b"first progress");
     run(&a).unwrap();
@@ -100,7 +100,6 @@ fn additional_slots_keep_legacy_settings_and_never_remove_repository_data() {
     assert!(profiles::list(data).unwrap().is_empty());
     configure(&extra).unwrap();
     assert!(configure(&extra).is_err());
-    assert!(clear_cloud_config(data).is_err());
     assert!(configure_cloud(data, input(&extra)).is_err());
     assert!(profiles::remove(data, "../invalid").is_err());
     assert_eq!(fs::read(cloud_config_path(data)).unwrap(), old);
@@ -439,3 +438,64 @@ mod cas;
 mod integrity;
 mod manual;
 mod routes;
+
+// spec: HOST-SAVE-10, HOST-SAVE-22
+#[test]
+fn probe_reports_every_slot_and_promotion_keeps_the_queue_and_pin() {
+    let device = TestCloudDevice::new("promotion", "Host", "v902");
+    let data = &device.data_dir;
+    let primary = device.root.join("first");
+    let extra = device.root.join("second");
+    let last = device.root.join("last");
+    for path in [&primary, &extra, &last] {
+        fs::create_dir(path).unwrap();
+    }
+    configure_cloud(data, input(&primary)).unwrap();
+    let mut settings = input(&extra);
+    settings.passphrase = Some("second fixture".into());
+    profiles::configure(data, None, settings).unwrap();
+    profiles::configure(data, None, input(&last)).unwrap();
+    device.write_save("slot.sav", b"new");
+    run(&device).unwrap();
+    let rows = profiles::list(data).unwrap();
+    let next = &rows[0];
+    assert!(next.status.known_repo_id.is_some());
+    let mut replacement = input(&device.root.join("replacement"));
+    fs::create_dir(device.root.join("replacement")).unwrap();
+    replacement.auto_sync_on_exit = false;
+    configure_cloud(data, replacement).unwrap();
+    assert_eq!(profiles::list(data).unwrap().len(), 2);
+    fs::rename(&last, device.root.join("away")).unwrap();
+    let partial = probe_cloud_health(data);
+    assert_eq!(partial.status, "degraded");
+    assert_eq!(partial.repositories.len(), 3);
+    assert_eq!(partial.repositories[0].id, None);
+    assert_eq!(partial.repositories[1].id.as_ref(), Some(&next.id));
+    assert_eq!(partial.repositories[1].status, "connected");
+    assert_eq!(partial.repositories[2].status, "offline");
+    assert!(partial.repositories[2].error.is_some());
+    profiles::configure(data, Some(&next.id), input(&extra)).unwrap();
+    let failed = probe_cloud_health(data);
+    assert_eq!(failed.status, "auth_error");
+    assert_eq!(failed.repositories[1].status, "auth_error");
+    assert_eq!(failed.repositories[2].status, "offline");
+    let mut corrected = input(&extra);
+    corrected.passphrase = Some("second fixture".into());
+    profiles::configure(data, Some(&next.id), corrected).unwrap();
+    let (old, generation) = mark_pending_cloud(data, "g", "conflict", None)
+        .unwrap()
+        .unwrap();
+    let promoted = clear_cloud_config(data).unwrap();
+    assert_eq!(promoted.known_repo_id, next.status.known_repo_id);
+    assert!(!promoted.auto_sync_on_exit);
+    assert_eq!(
+        export_cloud_passphrase(data, None).unwrap().as_deref(),
+        Some("second fixture")
+    );
+    assert_eq!(profiles::list(data).unwrap()[0].id, rows[1].id);
+    confirm_pending_cloud(data, "g", Some(&old), Some(generation));
+    let pending = list_pending_cloud(data);
+    assert_eq!(pending.len(), 1);
+    assert_ne!(pending[0].destination_id, old);
+    assert_eq!(pending[0].reason, "conflict");
+}

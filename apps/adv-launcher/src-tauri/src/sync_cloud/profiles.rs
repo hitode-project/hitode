@@ -24,9 +24,7 @@ fn members(data: &Path) -> Result<Vec<String>, String> {
     let ids: Vec<String> = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if ids.len() > MAX_EXTRA
         || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
-        || ids
-            .iter()
-            .any(|id| !id.starts_with("slot_") || id.len() > 64 || !valid_id(id))
+        || ids.iter().any(|id| !valid_slot(id))
     {
         return Err("invalid repository list".into());
     }
@@ -40,11 +38,115 @@ pub(super) fn directories(data: &Path) -> Result<Vec<PathBuf>, String> {
         .collect())
 }
 
-pub(super) fn require_empty(data: &Path) -> Result<(), String> {
-    if !members(data)?.is_empty() {
-        return Err("Remove additional repositories before changing the primary repository".into());
+pub(super) fn selected(data: &Path, id: Option<&str>) -> Result<PathBuf, String> {
+    recover(data)?;
+    match id {
+        Some(id) => slot(data, &members(data)?, id),
+        None => Ok(data.to_owned()),
+    }
+}
+
+pub(super) fn unique(data: &Path, backend: &CloudBackendConfig) -> Result<(), String> {
+    recover(data)?;
+    for dir in directories(data)? {
+        if backend_identity_matches(&read_config(&dir).backend, backend) {
+            return Err("Repository already configured".into());
+        }
     }
     Ok(())
+}
+
+// The slot remains the durable source until all primary files have been
+// replaced. Replay under the settings lock after an interruption. No secrets
+// or paths are stored in the journal.
+#[derive(Serialize, Deserialize)]
+struct Promotion {
+    id: String,
+    previous: Option<String>,
+    launch: bool,
+    exit: bool,
+}
+
+fn journal(data: &Path) -> PathBuf {
+    base(data).join("promotion.json")
+}
+
+pub(super) fn recover(data: &Path) -> Result<(), String> {
+    let bytes = match fs::read(journal(data)) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let change: Promotion = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    finish(data, change)
+}
+
+fn finish(data: &Path, change: Promotion) -> Result<(), String> {
+    let mut ids = members(data)?;
+    if !valid_slot(&change.id) {
+        return Err("Invalid promotion slot".into());
+    }
+    let dir = base(data).join(&change.id);
+    if ids.first() == Some(&change.id) {
+        let mut cfg = read_config(&dir);
+        let next = backend_identity_tag(&cfg.backend)
+            .filter(|_| cfg.enabled)
+            .ok_or("Repository configuration unavailable")?;
+        cfg.auto_sync_on_launch = change.launch;
+        cfg.auto_sync_on_exit = change.exit;
+        let secrets = load_cloud_secrets_unlocked(&dir)?.0;
+        let mut pending: Vec<PendingCloudEntry> = match fs::read(cloud_pending_path(data)) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string())?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e.to_string()),
+        };
+        for item in &mut pending {
+            if item.destination_id.is_empty()
+                || Some(&item.destination_id) == change.previous.as_ref()
+            {
+                item.destination_id.clone_from(&next);
+                item.generation = save_sync::next_delivery_generation(item.generation);
+            }
+        }
+        CLOUD_SECRETS
+            .write(&cloud_secrets_path(data), &secrets)
+            .map_err(|e| e.to_string())?;
+        write_json_atomic(&cloud_config_path(data), &cfg).map_err(|e| e.to_string())?;
+        save_pending_cloud_unlocked(data, &pending)?;
+        ids.remove(0);
+        write_json_atomic(&index(data), &ids).map_err(|e| e.to_string())?;
+    } else if ids.contains(&change.id) {
+        return Err("Repository order changed during promotion".into());
+    }
+    forget(&dir)?;
+    fs::remove_file(journal(data)).map_err(|e| e.to_string())
+}
+
+pub(super) fn promote(data: &Path) -> Result<Option<CloudStatusView>, String> {
+    recover(data)?;
+    let Some(id) = members(data)?.into_iter().next() else {
+        return Ok(None);
+    };
+    let primary = read_config(data);
+    let dir = base(data).join(&id);
+    if !read_config(&dir).enabled {
+        return Err("Repository configuration unavailable".into());
+    }
+    load_cloud_secrets_unlocked(&dir)?;
+    let change = Promotion {
+        id,
+        previous: backend_identity_tag(&primary.backend),
+        launch: primary.auto_sync_on_launch,
+        exit: primary.auto_sync_on_exit,
+    };
+    write_json_atomic(&journal(data), &change).map_err(|e| e.to_string())?;
+    finish(data, change)?;
+    let (sec, protection) = load_cloud_secrets_unlocked(data)?;
+    Ok(Some(cloud_status(read_config(data), &sec, protection)))
+}
+
+fn valid_slot(id: &str) -> bool {
+    id.starts_with("slot_") && id.len() <= 64 && valid_id(id)
 }
 
 #[derive(Serialize)]
@@ -57,6 +159,7 @@ pub(crate) struct View {
 
 pub(super) fn list(data: &Path) -> Result<Vec<View>, String> {
     let _lock = lock_cloud_state();
+    recover(data)?;
     members(data)?
         .into_iter()
         .map(|id| {
@@ -89,9 +192,19 @@ fn slot(data: &Path, ids: &[String], id: &str) -> Result<PathBuf, String> {
 pub(super) fn configure(
     data: &Path,
     id: Option<&str>,
-    mut input: CloudConfigureInput,
+    input: CloudConfigureInput,
 ) -> Result<(), String> {
     let _lock = lock_cloud_state();
+    recover(data)?;
+    configure_locked(data, id, input, None)
+}
+
+pub(super) fn configure_locked(
+    data: &Path,
+    id: Option<&str>,
+    mut input: CloudConfigureInput,
+    pin: Option<String>,
+) -> Result<(), String> {
     let primary = load_cloud_config_unlocked(data);
     let backend = validate_and_normalize_backend(input.backend.clone())?;
     if !primary.enabled || !input.enabled || matches!(backend, CloudBackendConfig::None) {
@@ -128,7 +241,7 @@ pub(super) fn configure(
     };
     input.auto_sync_on_launch = primary.auto_sync_on_launch;
     input.auto_sync_on_exit = primary.auto_sync_on_exit;
-    let result = configure_unlocked(&dir, input, backend).and_then(|_| {
+    let result = configure_unlocked(&dir, input, backend, pin).and_then(|_| {
         if id.is_none() {
             write_json_atomic(&index(data), &ids).map_err(|e| e.to_string())?;
         }
@@ -143,11 +256,16 @@ pub(super) fn configure(
 
 pub(super) fn remove(data: &Path, id: &str) -> Result<(), String> {
     let _lock = lock_cloud_state();
+    recover(data)?;
     let mut ids = members(data)?;
     let dir = slot(data, &ids, id)?;
     ids.retain(|key| key != id);
     write_json_atomic(&index(data), &ids).map_err(|e| e.to_string())?;
-    for file in [cloud_secrets_path(&dir), cloud_config_path(&dir)] {
+    forget(&dir)
+}
+
+fn forget(dir: &Path) -> Result<(), String> {
+    for file in [cloud_secrets_path(dir), cloud_config_path(dir)] {
         if let Err(e) = fs::remove_file(file)
             && e.kind() != io::ErrorKind::NotFound
         {
@@ -201,14 +319,17 @@ pub(crate) async fn save_sync_repository_remove(
 pub(crate) async fn save_sync_repository_test(
     app: tauri::AppHandle,
     id: Option<String>,
-    input: CloudConfigureInput,
+    input: Option<CloudConfigureInput>,
 ) -> Result<CloudTestResult, String> {
     command(app, move |data| {
         let path = match id {
-            Some(id) => slot(data, &members(data)?, &id)?,
+            Some(id) => {
+                let _lock = lock_cloud_state();
+                selected(data, Some(&id))?
+            }
             None => base(data).join(new_random_id("probe")),
         };
-        test_repository_connection(data, &path, Some(input))
+        test_repository_connection(data, &path, input)
     })
     .await
 }

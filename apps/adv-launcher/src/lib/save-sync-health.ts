@@ -14,6 +14,7 @@ export type CloudHealthStatus =
   | "unknown"
   | "checking"
   | "disabled"
+  | "degraded"
   | "connected"
   | "offline"
   | "auth_error";
@@ -29,8 +30,23 @@ export type PendingCloudEntry = {
   lastError: string | null;
 };
 
+export type RepositoryProbe = {
+  id: string | null;
+  status: "connected" | "offline" | "auth_error";
+  checkedAt: number;
+  error: string | null;
+};
+
+export function aggregateHealth(rows: RepositoryProbe[], count: number): CloudHealthStatus {
+  if (rows.some((r) => r.status === "auth_error")) return "auth_error";
+  if (rows.length !== count || !count) return "unknown";
+  const connected = rows.filter((r) => r.status === "connected").length;
+  return connected === count ? "connected" : connected ? "degraded" : "offline";
+}
+
 export type CloudProbeView = {
-  status: "disabled" | "connected" | "offline" | "auth_error";
+  repositories?: RepositoryProbe[];
+  status: "disabled" | "degraded" | RepositoryProbe["status"];
   checkedAt: number;
   error: string | null;
 };
@@ -104,7 +120,7 @@ export function cloudAttentionTone(
   ) {
     return "danger";
   }
-  if (pending.length > 0) return "warn";
+  if (pending.length > 0 || health === "degraded") return "warn";
   return "none";
 }
 
@@ -120,6 +136,7 @@ export function classifyCloudErrorText(err: string): "auth" | "offline" | "error
     lower.includes("credential") ||
     lower.includes("password") ||
     lower.includes("passphrase") ||
+    lower.includes("repository id") || lower.includes("pinned remote repository") ||
     lower.includes("key mismatch") ||
     lower.includes("invalidaccesskeyid") ||
     lower.includes("signaturedoesnotmatch") ||

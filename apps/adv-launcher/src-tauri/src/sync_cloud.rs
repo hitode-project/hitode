@@ -337,8 +337,19 @@ pub struct PendingCloudEntry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RepositoryProbe {
+    /// None is the primary repository.
+    pub id: Option<String>,
+    pub status: String,
+    pub checked_at: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CloudProbeView {
-    /// `"disabled"`, `"connected"`, `"offline"`, or `"auth_error"`.
+    #[serde(default)]
+    pub repositories: Vec<RepositoryProbe>,
     pub status: String,
     pub checked_at: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -382,7 +393,9 @@ pub fn classify_cloud_error(err: &str) -> &'static str {
         || lower.contains("signaturedoesnotmatch")
         || lower.contains("accessdenied")
         || lower.contains("invalidaccesskeyid")
-        || lower.contains("repository id mismatch")
+        || lower.contains("repository id")
+        || lower.contains("pinned remote repository")
+        || lower.contains("repo_id")
         || lower.contains("encrypted")
         || lower.contains("unencrypted")
         || lower.contains("decrypt")
@@ -615,6 +628,13 @@ pub fn load_cloud_config(data_dir: &Path) -> CloudConfig {
 }
 
 fn load_cloud_config_unlocked(data_dir: &Path) -> CloudConfig {
+    if profiles::recover(data_dir).is_err() {
+        return CloudConfig::default();
+    }
+    read_config(data_dir)
+}
+
+fn read_config(data_dir: &Path) -> CloudConfig {
     let path = cloud_config_path(data_dir);
     if let Ok(bytes) = fs::read(&path)
         && let Ok(cfg) = serde_json::from_slice::<CloudConfig>(&bytes)
@@ -778,21 +798,21 @@ pub fn configure_cloud(
 ) -> Result<CloudStatusView, String> {
     let normalized_backend = validate_and_normalize_backend(input.backend.clone())?;
     let _guard = lock_cloud_state();
-    if !input.enabled
-        || !backend_identity_matches(
-            &load_cloud_config_unlocked(data_dir).backend,
-            &normalized_backend,
-        )
-    {
-        profiles::require_empty(data_dir)?;
+    if !input.enabled || matches!(normalized_backend, CloudBackendConfig::None) {
+        if let Some(status) = profiles::promote(data_dir)? {
+            return Ok(status);
+        }
+    } else {
+        profiles::unique(data_dir, &normalized_backend)?;
     }
-    configure_unlocked(data_dir, input, normalized_backend)
+    configure_unlocked(data_dir, input, normalized_backend, None)
 }
 
 fn configure_unlocked(
     data_dir: &Path,
     input: CloudConfigureInput,
     normalized_backend: CloudBackendConfig,
+    pin: Option<String>,
 ) -> Result<CloudStatusView, String> {
     let prev_cfg = load_cloud_config_unlocked(data_dir);
     let prev_secrets = load_cloud_secrets_unlocked(data_dir)?.0;
@@ -831,7 +851,7 @@ fn configure_unlocked(
         known_repo_id: if same_backend {
             prev_cfg.known_repo_id
         } else {
-            None
+            pin
         },
         last_synced_at: if same_backend {
             prev_cfg.last_synced_at
@@ -857,7 +877,9 @@ fn configure_unlocked(
 
 pub fn clear_cloud_config(data_dir: &Path) -> Result<CloudStatusView, String> {
     let _guard = lock_cloud_state();
-    profiles::require_empty(data_dir)?;
+    if let Some(status) = profiles::promote(data_dir)? {
+        return Ok(status);
+    }
     let cfg = CloudConfig::default();
     write_json_atomic(&cloud_config_path(data_dir), &cfg).map_err(|e| e.to_string())?;
     let _ = fs::remove_file(cloud_secrets_path(data_dir));
@@ -895,9 +917,13 @@ pub fn generate_cloud_passphrase() -> Result<String, String> {
 }
 
 /// Explicitly reads the locally saved E2EE passphrase on user request (never exposed by status).
-pub fn export_cloud_passphrase(data_dir: &Path) -> Result<Option<String>, String> {
+pub fn export_cloud_passphrase(
+    data_dir: &Path,
+    id: Option<&str>,
+) -> Result<Option<String>, String> {
     let _guard = lock_cloud_state();
-    let sec = load_cloud_secrets_unlocked(data_dir)?.0;
+    let dir = profiles::selected(data_dir, id)?;
+    let sec = load_cloud_secrets_unlocked(&dir)?.0;
     Ok(sec.passphrase.clone().filter(|s| !s.is_empty()))
 }
 
@@ -936,11 +962,19 @@ impl Drop for CloudConfigBundle {
 /// Exports the saved cloud configuration (including credentials, passphrase, and pinned `repo_id`)
 /// as a portable `hitode-cloud://` transfer string for setting up another device.
 /// When `protect_code` is non-empty, the bundle is encrypted with Argon2id + XChaCha20-Poly1305.
-pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Result<String, String> {
+pub fn export_cloud_bundle(
+    data_dir: &Path,
+    id: Option<&str>,
+    protect_code: Option<&str>,
+) -> Result<String, String> {
     let (cfg, sec) = {
         let _guard = lock_cloud_state();
-        let cfg = load_cloud_config_unlocked(data_dir);
-        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(data_dir)?.0);
+        let dir = profiles::selected(data_dir, id)?;
+        let mut cfg = read_config(&dir);
+        let group = read_config(data_dir);
+        cfg.auto_sync_on_launch = group.auto_sync_on_launch;
+        cfg.auto_sync_on_exit = group.auto_sync_on_exit;
+        let sec = secrets_for_backend(&cfg.backend, &load_cloud_secrets_unlocked(&dir)?.0);
         (cfg, sec)
     };
     if !cfg.enabled || matches!(cfg.backend, CloudBackendConfig::None) {
@@ -982,6 +1016,7 @@ pub fn export_cloud_bundle(data_dir: &Path, protect_code: Option<&str>) -> Resul
 pub fn import_cloud_bundle(
     data_dir: &Path,
     bundle_uri: &str,
+    additional: bool,
     protect_code: Option<&str>,
 ) -> Result<CloudStatusView, String> {
     let trimmed = bundle_uri.trim();
@@ -1044,7 +1079,10 @@ pub fn import_cloud_bundle(
     }
     let known_repo_id = bundle.known_repo_id.clone().filter(|id| valid_id(id));
 
-    let cfg = CloudConfig {
+    let _guard = lock_cloud_state();
+    profiles::unique(data_dir, &normalized_backend)?;
+    let prev_cfg = read_config(data_dir);
+    let mut cfg = CloudConfig {
         version: CLOUD_CONFIG_VERSION,
         enabled: true,
         backend: normalized_backend,
@@ -1054,13 +1092,27 @@ pub fn import_cloud_bundle(
         known_repo_id,
         last_synced_at: None,
     };
-
-    let _guard = lock_cloud_state();
-    let prev_cfg = load_cloud_config_unlocked(data_dir);
-    let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
-    if !same_backend {
-        profiles::require_empty(data_dir)?;
+    if prev_cfg.enabled {
+        cfg.auto_sync_on_launch = prev_cfg.auto_sync_on_launch;
+        cfg.auto_sync_on_exit = prev_cfg.auto_sync_on_exit;
     }
+    if additional {
+        let input = CloudConfigureInput {
+            enabled: true,
+            backend: cfg.backend,
+            encrypt: cfg.encrypt,
+            auto_sync_on_launch: cfg.auto_sync_on_launch,
+            auto_sync_on_exit: cfg.auto_sync_on_exit,
+            webdav_password: secrets.webdav_password.clone(),
+            s3_secret_access_key: secrets.s3_secret_access_key.clone(),
+            passphrase: secrets.passphrase.clone(),
+            clear_passphrase: false,
+        };
+        profiles::configure_locked(data_dir, None, input, cfg.known_repo_id)?;
+        let (sec, protection) = load_cloud_secrets_unlocked(data_dir)?;
+        return Ok(cloud_status(prev_cfg, &sec, protection));
+    }
+    let same_backend = backend_identity_matches(&prev_cfg.backend, &cfg.backend);
     let protection = CLOUD_SECRETS
         .write(&cloud_secrets_path(data_dir), &secrets)
         .map_err(|e| e.to_string())?;
@@ -1069,7 +1121,6 @@ pub fn import_cloud_bundle(
         let next_dest = backend_identity_tag(&cfg.backend);
         prune_pending_for_other_destinations_unlocked(data_dir, next_dest.as_deref());
     }
-
     Ok(cloud_status(cfg, &secrets, protection))
 }
 
@@ -2639,29 +2690,22 @@ fn test_repository_connection(
     }
 }
 
-/// Lightweight read-only reachability and authentication probe for startup and
-/// manual status refresh. Sends a single read-only request without running
-/// Argon2id or enumerating remote devices.
+/// Verify every destination without initializing or pinning any repository.
 pub fn probe_cloud_health(data_dir: &Path) -> CloudProbeView {
-    let checked_at = library::now();
     if !load_cloud_config(data_dir).enabled {
         return CloudProbeView {
+            repositories: vec![],
             status: "disabled".into(),
-            checked_at,
+            checked_at: library::now(),
             error: None,
         };
     }
-    match build_active_cloud_transport(data_dir, Duration::from_secs(3), Duration::from_secs(6))
-        .and_then(|active| active.probe())
-    {
-        Ok(()) => CloudProbeView {
-            status: "connected".into(),
-            checked_at,
-            error: None,
-        },
+    match build_active_cloud_transport(data_dir, Duration::from_secs(3), Duration::from_secs(6)) {
+        Ok(active) => active.probe(),
         Err(err) => CloudProbeView {
+            repositories: vec![],
             status: classify_cloud_error(&err).into(),
-            checked_at,
+            checked_at: library::now(),
             error: Some(err),
         },
     }
@@ -3060,6 +3104,7 @@ pub fn retry_pending_cloud_uploads(
             synced: 0,
             remaining: Vec::new(),
             health: CloudProbeView {
+                repositories: vec![],
                 status: "disabled".into(),
                 checked_at: library::now(),
                 error: None,
@@ -3102,6 +3147,7 @@ pub fn retry_pending_cloud_uploads(
                 synced: 0,
                 remaining: list_pending_cloud(&data_dir),
                 health: CloudProbeView {
+                    repositories: vec![],
                     status: kind.into(),
                     checked_at: library::now(),
                     error: Some(err),
@@ -3109,24 +3155,15 @@ pub fn retry_pending_cloud_uploads(
             });
         }
     };
-    if let Err(err) = active.probe() {
-        let kind = classify_cloud_error(&err);
+    let mut health = active.probe();
+    if !health.repositories.iter().any(|r| r.status == "connected") {
         return Ok(CloudRetrySummary {
             attempted: 0,
             synced: 0,
             remaining: list_pending_cloud(&data_dir),
-            health: CloudProbeView {
-                status: kind.into(),
-                checked_at: library::now(),
-                error: Some(err),
-            },
+            health,
         });
     }
-    let mut health = CloudProbeView {
-        status: "connected".into(),
-        checked_at: library::now(),
-        error: None,
-    };
 
     let drive_c = crate::save_sets::drive_c_for(app);
     let activity = app.state::<crate::game_storage::Activity>();
@@ -3170,11 +3207,8 @@ pub fn retry_pending_cloud_uploads(
                 if let Some(err) = report.first_retryable_skip() {
                     let kind = classify_cloud_error(err);
                     if kind == "auth_error" {
-                        health = CloudProbeView {
-                            status: kind.into(),
-                            checked_at: library::now(),
-                            error: Some(err.to_owned()),
-                        };
+                        health.status = kind.into();
+                        health.error = Some(err.to_owned());
                         if !multiple {
                             break;
                         }
@@ -3196,11 +3230,10 @@ pub fn retry_pending_cloud_uploads(
                     reason,
                     Some(err.clone()),
                 );
-                health = CloudProbeView {
-                    status: kind.into(),
-                    checked_at: library::now(),
-                    error: Some(err),
-                };
+                if health.status == "connected" || kind == "auth_error" {
+                    health.status = kind.into();
+                    health.error = Some(err);
+                }
                 // Stop early on outage or auth error instead of hammering the server.
                 break;
             }
@@ -3303,10 +3336,11 @@ pub async fn save_sync_cloud_generate_passphrase() -> Result<String, String> {
 #[tauri::command]
 pub async fn save_sync_cloud_export_passphrase(
     app: tauri::AppHandle,
+    id: Option<String>,
 ) -> Result<Option<String>, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move || export_cloud_passphrase(&data_dir))
+    tauri::async_runtime::spawn_blocking(move || export_cloud_passphrase(&data_dir, id.as_deref()))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -3314,12 +3348,13 @@ pub async fn save_sync_cloud_export_passphrase(
 #[tauri::command]
 pub async fn save_sync_cloud_export_bundle(
     app: tauri::AppHandle,
+    id: Option<String>,
     protect_code: Option<String>,
 ) -> Result<String, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        export_cloud_bundle(&data_dir, protect_code.as_deref())
+        export_cloud_bundle(&data_dir, id.as_deref(), protect_code.as_deref())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3328,13 +3363,19 @@ pub async fn save_sync_cloud_export_bundle(
 #[tauri::command]
 pub async fn save_sync_cloud_import_bundle(
     app: tauri::AppHandle,
+    additional: Option<bool>,
     bundle: String,
     protect_code: Option<String>,
 ) -> Result<CloudStatusView, String> {
     use tauri::Manager;
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     tauri::async_runtime::spawn_blocking(move || {
-        import_cloud_bundle(&data_dir, &bundle, protect_code.as_deref())
+        import_cloud_bundle(
+            &data_dir,
+            &bundle,
+            additional.unwrap_or(false),
+            protect_code.as_deref(),
+        )
     })
     .await
     .map_err(|e| e.to_string())?
@@ -4315,7 +4356,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            export_cloud_passphrase(&dev_a.data_dir).unwrap().as_deref(),
+            export_cloud_passphrase(&dev_a.data_dir, None)
+                .unwrap()
+                .as_deref(),
             Some(k1.as_str())
         );
 
@@ -4334,13 +4377,14 @@ mod tests {
         assert!(status_a.known_repo_id.is_some());
 
         // Export encrypted bundle with transfer PIN and verify wrong/missing PIN fails.
-        let enc_bundle = export_cloud_bundle(&dev_a.data_dir, Some("246810")).unwrap();
+        let enc_bundle = export_cloud_bundle(&dev_a.data_dir, None, Some("246810")).unwrap();
         assert!(enc_bundle.starts_with("hitode-cloud://v2e#"));
-        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, None).is_err());
-        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, Some("wrong")).is_err());
+        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, false, None).is_err());
+        assert!(import_cloud_bundle(&dev_b.data_dir, &enc_bundle, false, Some("wrong")).is_err());
 
         // Import onto Device B with right PIN: preserves credentials, passphrase, and known_repo_id.
-        let status_b = import_cloud_bundle(&dev_b.data_dir, &enc_bundle, Some("246810")).unwrap();
+        let status_b =
+            import_cloud_bundle(&dev_b.data_dir, &enc_bundle, false, Some("246810")).unwrap();
         assert!(status_b.enabled);
         assert!(status_b.encrypt);
         assert!(status_b.has_password);
@@ -4360,13 +4404,34 @@ mod tests {
         assert_eq!(dev_b.read_save("slot01.sav"), b"from-mac-with-recovery-key");
 
         // Plaintext bundle also round-trips cleanly.
-        let plain_bundle = export_cloud_bundle(&dev_a.data_dir, None).unwrap();
+        // spec: HOST-SAVE-10, HOST-SAVE-22
+        let group = TestCloudDevice::new("bundle_group", "Group", "v601");
+        let data = &group.data_dir;
+        configure_cloud(data, files::input(&group.root.join("local"))).unwrap();
+        import_cloud_bundle(data, &enc_bundle, true, Some("246810")).unwrap();
+        let slots = profiles::list(data).unwrap();
+        let id = Some(slots[0].id.as_str());
+        assert_eq!(slots[0].status.known_repo_id, status_a.known_repo_id);
+        assert_eq!(
+            export_cloud_passphrase(data, id).unwrap().as_deref(),
+            Some(k1.as_str())
+        );
+        assert!(export_cloud_passphrase(data, Some("../invalid")).is_err());
+        assert!(export_cloud_bundle(data, Some("slot_unknown"), None).is_err());
+        assert_eq!(
+            export_cloud_bundle(data, id, None).unwrap(),
+            export_cloud_bundle(&dev_a.data_dir, None, None).unwrap()
+        );
+
+        let plain_bundle = export_cloud_bundle(&dev_a.data_dir, None, None).unwrap();
         assert!(plain_bundle.starts_with("hitode-cloud://v2#"));
         let dev_c = TestCloudDevice::new("bundle_c", "Android", "v601");
-        let status_c = import_cloud_bundle(&dev_c.data_dir, &plain_bundle, None).unwrap();
+        let status_c = import_cloud_bundle(&dev_c.data_dir, &plain_bundle, false, None).unwrap();
         assert_eq!(status_c.known_repo_id, status_a.known_repo_id);
         assert_eq!(
-            export_cloud_passphrase(&dev_c.data_dir).unwrap().as_deref(),
+            export_cloud_passphrase(&dev_c.data_dir, None)
+                .unwrap()
+                .as_deref(),
             Some(k1.as_str())
         );
     }

@@ -146,7 +146,20 @@ impl RepositoryTransport {
         *self.cipher.lock().unwrap_or_else(|p| p.into_inner()) = cipher;
     }
 
-    fn adopt_existing_repo(&self, bytes: &[u8]) -> Result<RemoteRepoMeta, String> {
+    pub(super) fn probe(&self) -> Result<(), String> {
+        match self.store.get("repo.json", None, MAX_META_RESPONSE_BYTES)? {
+            ObjectGet::Found { bytes, .. } => self.validate_repo(&bytes).map(|_| ()),
+            _ => {
+                self.store.probe_auth_readonly()?;
+                if self.known_repo_id.get().is_some() {
+                    return Err("Pinned remote repository is missing".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn validate_repo(&self, bytes: &[u8]) -> Result<RemoteRepoMeta, String> {
         let meta = serde_json::from_slice::<RemoteRepoMeta>(bytes)
             .map_err(|e| format!("invalid remote repo.json: {e}"))?;
         if meta.version != SYNC_SCHEMA_VERSION {
@@ -177,6 +190,11 @@ impl RepositoryTransport {
                 self.set_cipher(None);
             }
         }
+        Ok(meta)
+    }
+
+    fn adopt_existing_repo(&self, bytes: &[u8]) -> Result<RemoteRepoMeta, String> {
+        let meta = self.validate_repo(bytes)?;
         if let Some(ref dir) = self.data_dir {
             record_known_repo_id(dir, self.expected_backend.as_ref(), &meta.repo_id)?;
         }

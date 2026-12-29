@@ -40,9 +40,9 @@ pub(crate) fn cloud_event(app: &AppHandle, event: &sync_cloud::CloudSyncEvent) {
         ("failed", Some("auth")) => tray::notify(
             app,
             [
-                "云端存档需要重新验证，请检查同步设置。",
-                "クラウドの認証情報を確認してください。",
-                "Check your cloud credentials in Saves & sync.",
+                "存档仓库需要重新验证，请检查同步设置。",
+                "セーブリポジトリの認証情報を確認してください。",
+                "Check your save repository credentials in Saves & sync.",
             ],
         ),
         _ => {}

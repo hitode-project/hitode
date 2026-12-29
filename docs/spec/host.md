@@ -802,6 +802,10 @@ A partial transfer advances only the sets received. A direct push carries only t
 **Applies to**: Launcher
 **Verification**: Test
 
+Health checks MUST report each configured repository separately. Only a fully connected group MAY appear connected. Authentication, passphrase and identity failures MUST take precedence over partial outages.
+
+Removing the primary MUST promote the first remaining repository with its credentials, pinned identity, group schedule and pending deliveries. Replacing the primary MUST preserve other destinations. Portable configuration transfers MUST use only the selected repository's credentials and identity.
+
 An observed LAN conflict remains visible if its data transfer fails. Observations never count as delivery. Verified LAN changes to an installed game queue repository sync when automatic publication is enabled.
 
 Confirming a choice does not confirm delivery. A failed sign-in at one repository cannot stop retries to another.

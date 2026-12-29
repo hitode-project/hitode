@@ -6,6 +6,8 @@ import type { SharedSubtitles } from "./subtitle-sync";
 import { t } from "./i18n.svelte";
 import type { LaunchFingerprint } from "./saves.svelte";
 import {
+  aggregateHealth,
+  type RepositoryProbe,
   classifyCloudErrorText,
   cloudAttentionTone,
   choiceDelivered,
@@ -712,6 +714,7 @@ export async function resolveSyncCompat(
 export type AdditionalRepository = { id: string; status: CloudStatusView; error?: string | null };
 
 let mockRepositories: AdditionalRepository[] = [];
+const mockSecrets = new Map<string, typeof mockCloudSecrets>();
 
 export async function listRepositories(): Promise<AdditionalRepository[]> {
   return call("save_sync_repositories", {}, mockRepositories);
@@ -737,8 +740,15 @@ export async function configureRepository(
       knownRepoId: previous?.knownRepoId ?? null,
       lastSyncedAt: previous?.lastSyncedAt ?? null,
     };
+    const key = id ?? crypto.randomUUID();
+    const old = mockSecrets.get(key);
+    mockSecrets.set(key, {
+      webdavPassword: input.webdavPassword || old?.webdavPassword || "",
+      s3SecretAccessKey: input.s3SecretAccessKey || old?.s3SecretAccessKey || "",
+      passphrase: input.encrypt ? input.passphrase || old?.passphrase || "" : "",
+    });
     mockRepositories = id === null
-      ? [...mockRepositories, { id: crypto.randomUUID(), status }]
+      ? [...mockRepositories, { id: key, status }]
       : mockRepositories.map((entry) => entry.id === id ? { id, status } : entry);
     return mockRepositories;
   }
@@ -746,11 +756,14 @@ export async function configureRepository(
 }
 
 export async function removeRepository(id: string): Promise<AdditionalRepository[]> {
-  if (!inTauri) mockRepositories = mockRepositories.filter((entry) => entry.id !== id);
+  if (!inTauri) {
+    mockSecrets.delete(id);
+    mockRepositories = mockRepositories.filter((entry) => entry.id !== id);
+  }
   return call("save_sync_repository_remove", { id }, mockRepositories);
 }
 
-export async function testRepository(id: string | null, input: CloudConfigureInput): Promise<CloudTestResult> {
+export async function testRepository(id: string | null, input: CloudConfigureInput | null): Promise<CloudTestResult> {
   if (!inTauri) return testCloudConnection(input);
   return call("save_sync_repository_test", { id, input }, {
     ok: false, repoExisted: false, repoEncrypted: false, deviceCount: 0,
@@ -803,6 +816,13 @@ export async function configureCloud(config: CloudConfigureInput): Promise<Cloud
 
 export async function clearCloudConfig(): Promise<CloudStatusView> {
   if (!inTauri) {
+    const promoted = mockRepositories[0];
+    if (promoted) {
+      mockCloudStatus = { ...promoted.status, autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch, autoSyncOnExit: mockCloudStatus.autoSyncOnExit };
+      mockCloudSecrets = mockSecrets.get(promoted.id)!;
+      await removeRepository(promoted.id);
+      return cloneCloudStatus();
+    }
     mockCloudSecrets = { webdavPassword: "", s3SecretAccessKey: "", passphrase: "" };
     mockPendingCloud = [];
     mockCloudStatus = {
@@ -827,26 +847,28 @@ export async function generateCloudPassphrase(): Promise<string> {
   return call<string>("save_sync_cloud_generate_passphrase", {}, mockGeneratePassphrase());
 }
 
-export async function exportCloudPassphrase(): Promise<string | null> {
-  if (!inTauri) return mockCloudSecrets.passphrase || null;
-  return call<string | null>("save_sync_cloud_export_passphrase", {}, null);
+export async function exportCloudPassphrase(id: string | null = null): Promise<string | null> {
+  if (!inTauri) return (id ? mockSecrets.get(id) : mockCloudSecrets)?.passphrase || null;
+  return call<string | null>("save_sync_cloud_export_passphrase", { id }, null);
 }
 
-export async function exportCloudBundle(protectCode?: string | null): Promise<string> {
+export async function exportCloudBundle(protectCode?: string | null, id: string | null = null): Promise<string> {
   if (!inTauri) {
-    if (!mockCloudStatus.enabled || mockCloudStatus.backend.kind === "none") {
+    const view = id ? mockRepositories.find((r) => r.id === id)?.status : mockCloudStatus;
+    const secrets = id ? mockSecrets.get(id) : mockCloudSecrets;
+    if (!secrets || !view?.enabled || view.backend.kind === "none") {
       throw new Error("cloud sync is not configured");
     }
     const payload = JSON.stringify({
       v: 2,
-      backend: mockCloudStatus.backend,
-      encrypt: mockCloudStatus.encrypt,
-      autoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
-      autoSyncOnExit: mockCloudStatus.autoSyncOnExit,
-      webdavPassword: mockCloudSecrets.webdavPassword || undefined,
-      s3SecretAccessKey: mockCloudSecrets.s3SecretAccessKey || undefined,
-      passphrase: mockCloudStatus.encrypt ? mockCloudSecrets.passphrase || undefined : undefined,
-      knownRepoId: mockCloudStatus.knownRepoId ?? undefined,
+      backend: view.backend,
+      encrypt: view.encrypt,
+      autoSyncOnLaunch: view.autoSyncOnLaunch,
+      autoSyncOnExit: view.autoSyncOnExit,
+      webdavPassword: secrets.webdavPassword || undefined,
+      s3SecretAccessKey: secrets.s3SecretAccessKey || undefined,
+      passphrase: view.encrypt ? secrets.passphrase || undefined : undefined,
+      knownRepoId: view.knownRepoId ?? undefined,
       _pin: protectCode?.trim() || undefined,
     });
     const prefix = protectCode?.trim() ? "hitode-cloud://v2e#" : "hitode-cloud://v2#";
@@ -854,7 +876,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
   }
   return call<string>(
     "save_sync_cloud_export_bundle",
-    { protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    { id, protectCode: protectCode?.trim() ? protectCode.trim() : null },
     "",
   );
 }
@@ -862,6 +884,7 @@ export async function exportCloudBundle(protectCode?: string | null): Promise<st
 export async function importCloudBundle(
   bundle: string,
   protectCode?: string | null,
+  additional = false,
 ): Promise<CloudStatusView> {
   if (!inTauri) {
     const trimmed = bundle.trim();
@@ -889,6 +912,11 @@ export async function importCloudBundle(
     if (isEncrypted && parsed._pin && parsed._pin !== protectCode?.trim()) {
       throw new Error("invalid transfer protection code or corrupted config bundle");
     }
+    if (additional) {
+      const rows = await configureRepository(null, { ...parsed, enabled: true });
+      rows[rows.length - 1]!.status.knownRepoId = parsed.knownRepoId ?? null;
+      return cloneCloudStatus();
+    }
     mockCloudSecrets = {
       webdavPassword: parsed.webdavPassword ?? "",
       s3SecretAccessKey: parsed.s3SecretAccessKey ?? "",
@@ -910,7 +938,7 @@ export async function importCloudBundle(
   }
   return call<CloudStatusView>(
     "save_sync_cloud_import_bundle",
-    { bundle, protectCode: protectCode?.trim() ? protectCode.trim() : null },
+    { bundle, additional, protectCode: protectCode?.trim() ? protectCode.trim() : null },
     mockCloudStatus,
   );
 }
@@ -1200,6 +1228,17 @@ class LanSyncStore {
 }
 
 class CloudSyncStore {
+  repositories = $state<AdditionalRepository[]>([]);
+  probes = $state<RepositoryProbe[]>([]);
+
+  recordTest(id: string | null, error: string | null): void {
+    const status = error === null ? "connected" : classifyCloudErrorText(error) === "auth" ? "auth_error" : "offline";
+    this.probes = [...this.probes.filter((p) => p.id !== id), { id, error, status, checkedAt: Date.now() }];
+    this.health = aggregateHealth(this.probes, this.repositories.length + 1);
+    this.lastError = this.probes.find((p) => p.status === "auth_error")?.error ??
+      this.probes.find((p) => p.error)?.error ?? null;
+  }
+
   status = $state<CloudStatusView | null>(null);
   loaded = $state(false);
   health = $state<CloudHealthStatus>("unknown");
@@ -1223,6 +1262,8 @@ class CloudSyncStore {
   /** Bumps config epoch so stale in-flight probes/retries from an older config are discarded. */
   notifyConfigChanged(): void {
     this.#configEpoch += 1;
+    this.health = "unknown";
+    this.probes = [];
     this.checkedAt = null;
     this.lastError = null;
   }
@@ -1230,16 +1271,17 @@ class CloudSyncStore {
   async refresh(): Promise<CloudStatusView> {
     const prevBackend = this.status?.backend;
     const epoch = this.#configEpoch;
-    const [view, pending] = await Promise.all([
+    const [repositories, view, pending] = await Promise.all([
+      listRepositories(),
       getCloudStatus(),
       listPendingCloud().catch(() => [] as PendingCloudEntry[]),
     ]);
+    if (epoch !== this.#configEpoch) return this.status ?? view;
+    this.repositories = repositories;
     const backendChanged =
       prevBackend !== undefined && !sameCloudBackendIdentity(prevBackend, view.backend);
     if (backendChanged) {
-      this.#configEpoch += 1;
-      this.checkedAt = null;
-      this.lastError = null;
+      this.notifyConfigChanged();
     }
     this.status = view;
     this.loaded = true;
@@ -1303,10 +1345,11 @@ class CloudSyncStore {
     const task = probeCloudHealth()
       .then((res) => {
         if (epoch !== this.#configEpoch) return null;
+        this.probes = res.repositories ?? [];
         this.health = res.status;
         this.checkedAt = res.checkedAt;
         this.lastError = res.error;
-        if (res.status === "connected" && hasRetryablePending(this.pending, false)) {
+        if ((res.status === "connected" || this.probes.some((p) => p.status === "connected")) && hasRetryablePending(this.pending, false)) {
           void this.retryPending(false);
         }
         return res;
@@ -1349,6 +1392,7 @@ class CloudSyncStore {
       .then((summary) => {
         if (epoch !== this.#configEpoch) return null;
         this.pending = summary.remaining;
+        this.probes = summary.health.repositories ?? [];
         this.health = summary.health.status;
         this.checkedAt = summary.health.checkedAt;
         this.lastError = summary.health.error;
@@ -1483,9 +1527,7 @@ class CloudSyncStore {
   markSynced(gameId?: string): void {
     if (!this.enabled) return;
     const now = Date.now();
-    this.health = "connected";
-    this.checkedAt = now;
-    this.lastError = null;
+    if (!this.repositories.length) this.markHealthy();
     if (this.status) {
       this.status = { ...this.status, lastSyncedAt: now };
     }

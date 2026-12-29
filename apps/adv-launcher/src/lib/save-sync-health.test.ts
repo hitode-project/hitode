@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregateHealth,
   choiceDelivered,
   classifyCloudErrorText,
   CLOUD_PROBE_COOLDOWN_MS,
@@ -143,4 +144,17 @@ test("a local choice cannot acknowledge a later edit, partial publication or new
   for (const action of ["conflict", "skipped", "compatForkRequired"]) {
     assert.equal(choiceDelivered("one", { ...done, outcomes: [{ action }] }, []), false);
   }
+});
+
+// spec: HOST-SAVE-22
+test("a row test cannot hide untested, offline or rejected destinations", () => {
+  const primary = { id: null, checkedAt: 1, status: "connected" as const, error: null };
+  const offline = { ...primary, id: "slot_a", status: "offline" as const, error: "timeout" };
+  const rejected = { ...offline, id: "slot_b", status: "auth_error" as const };
+  assert.equal(aggregateHealth([primary], 2), "unknown");
+  assert.equal(aggregateHealth([primary, offline], 2), "degraded");
+  assert.equal(aggregateHealth([primary, offline, rejected], 3), "auth_error");
+  assert.equal(aggregateHealth([offline], 1), "offline");
+  assert.equal(aggregateHealth([primary], 1), "connected");
+  assert.equal(cloudAttentionTone(true, "degraded", []), "warn");
 });
