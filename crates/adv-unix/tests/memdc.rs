@@ -10,13 +10,10 @@ use adv_machine::RunResult;
 // spec: WINE-SYS-3, WINE-SYS-4, WINE-UNIX-1, WINE-UNIX-2, WINE-UNIX-3
 #[test]
 fn gdi_fills_a_memory_dc() {
-    let Some((result, output)) =
+    let (result, output) =
         common::run_probe_on("memdc.exe", false, adv_unix::Platform, |machine| {
             adv_unix::install(machine)
-        })
-    else {
-        return;
-    };
+        });
     assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
     assert_eq!(
         output.lines().collect::<Vec<_>>(),

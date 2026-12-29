@@ -12,17 +12,50 @@ pub(super) fn register(registry: &mut Registry) {
     registry.register(update_surface_ABI);
 }
 
-fn rectangle(env: &Env<'_>, pointer: GuestPtr<RECT>, width: u32, height: u32) -> Result<Rect, u32> {
-    let value = if pointer.is_null() {
-        RECT {
-            left: 0,
-            top: 0,
-            right: width as i32,
-            bottom: height as i32,
+/// Whose rules a scaled copy into a plain surface follows.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Scaler {
+    /// `StretchRect` scales only into render targets.
+    Stretch,
+    /// The video processor also scales into its service's plain surfaces, and
+    /// draws only inside this part of the target.
+    Video(RECT),
+}
+
+impl Scaler {
+    /// The part drawn of `destination`, which only the video processor clips.
+    fn drawn(self, destination: Option<RECT>) -> Option<RECT> {
+        match (self, destination) {
+            (Scaler::Video(area), Some(whole)) => Some(RECT {
+                left: area.left.max(whole.left),
+                top: area.top.max(whole.top),
+                right: area.right.min(whole.right),
+                bottom: area.bottom.min(whole.bottom),
+            }),
+            _ => destination,
         }
-    } else {
-        pointer.read(env.cpu).map_err(|_| INVALID)?
-    };
+    }
+}
+
+fn read_rect(env: &Env<'_>, pointer: GuestPtr<RECT>) -> Result<Option<RECT>, u32> {
+    if pointer.is_null() {
+        return Ok(None);
+    }
+    pointer.read(env.cpu).map(Some).map_err(|_| INVALID)
+}
+
+fn rectangle(env: &Env<'_>, pointer: GuestPtr<RECT>, width: u32, height: u32) -> Result<Rect, u32> {
+    bounded(read_rect(env, pointer)?, width, height)
+}
+
+/// The rectangle inside a surface of this size, or the whole surface.
+fn bounded(value: Option<RECT>, width: u32, height: u32) -> Result<Rect, u32> {
+    let value = value.unwrap_or(RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    });
     if value.left < 0
         || value.top < 0
         || value.right <= value.left
@@ -50,28 +83,46 @@ pub(super) fn stretch(
     destination_rect: GuestPtr<RECT>,
     filter: i32,
 ) -> Outcome {
-    dirty::flush_if_container(env, source.addr(), move |env| {
-        dirty::flush_if_container(env, destination.addr(), move |env| {
-            stretch_body(
-                env,
-                this,
-                source,
-                source_rect,
-                destination,
-                destination_rect,
-                filter,
-            )
+    let (from, to) = match (
+        read_rect(env, source_rect),
+        read_rect(env, destination_rect),
+    ) {
+        (Ok(from), Ok(to)) => (from, to),
+        _ => return Outcome::Return(INVALID),
+    };
+    copy(
+        env,
+        this,
+        (source, from),
+        (destination, to),
+        filter,
+        Scaler::Stretch,
+    )
+}
+
+/// Copies between default-pool surfaces, after their containers' dirty
+/// contents reach the GPU.
+pub(super) fn copy(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    source: (GuestPtr<()>, Option<RECT>),
+    destination: (GuestPtr<()>, Option<RECT>),
+    filter: i32,
+    scaler: Scaler,
+) -> Outcome {
+    dirty::flush_if_container(env, source.0.addr(), move |env| {
+        dirty::flush_if_container(env, destination.0.addr(), move |env| {
+            copy_body(env, this, source, destination, filter, scaler)
         })
     })
 }
-fn stretch_body(
+fn copy_body(
     env: &mut Env<'_>,
     this: GuestPtr<()>,
-    source: GuestPtr<()>,
-    source_rect: GuestPtr<RECT>,
-    destination: GuestPtr<()>,
-    destination_rect: GuestPtr<RECT>,
+    (source, source_rect): (GuestPtr<()>, Option<RECT>),
+    (destination, destination_rect): (GuestPtr<()>, Option<RECT>),
     filter: i32,
+    scaler: Scaler,
 ) -> Outcome {
     let Some(owner) = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
@@ -96,14 +147,19 @@ fn stretch_body(
     {
         return Outcome::Return(INVALID);
     }
-    let from = match rectangle(env, source_rect, src.desc.Width, src.desc.Height) {
+    let from = match bounded(source_rect, src.desc.Width, src.desc.Height) {
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };
-    let to = match rectangle(env, destination_rect, dst.desc.Width, dst.desc.Height) {
+    let drawn = scaler.drawn(destination_rect);
+    let to = match bounded(drawn, dst.desc.Width, dst.desc.Height) {
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };
+    let mut mapping = adv_device::gpu::BlitMapping::between(from, to);
+    if let Some(whole) = destination_rect {
+        mapping.destination = [whole.left, whole.top, whole.right, whole.bottom];
+    }
     let sampling = match filter {
         0 | 1 => adv_device::gpu::Filter::Nearest,
         2 => adv_device::gpu::Filter::Linear,
@@ -153,14 +209,14 @@ fn stretch_body(
             "color blits support 21/22 and same-format 23; other format conversions are unavailable",
         );
     }
+    if scaler == Scaler::Stretch && (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {
+        return Outcome::Return(INVALID);
+    }
     if dst.desc.Usage == 0 && src.desc.Usage != 0 {
         return unavailable(
             env,
             "render-target to offscreen-plain blits are unavailable",
         );
-    }
-    if (from.w, from.h) != (to.w, to.h) && dst.desc.Usage & 1 == 0 {
-        return unavailable(env, "scaled blits require a render-target destination");
     }
     let source_id = com(env)
         .identity::<Payload>(&env.sys.objects, source.addr())
@@ -201,7 +257,7 @@ fn stretch_body(
         owner,
         Operation::Copy {
             source,
-            rectangle: from,
+            mapping,
             destination,
             region: to,
             filter: sampling,
@@ -458,6 +514,19 @@ fn color_fill(
     rect: GuestPtr<RECT>,
     color: u32,
 ) -> Outcome {
+    match read_rect(env, rect) {
+        Ok(rect) => fill(env, this, surface, rect, color),
+        Err(error) => Outcome::Return(error),
+    }
+}
+
+pub(super) fn fill(
+    env: &mut Env<'_>,
+    this: GuestPtr<()>,
+    surface: GuestPtr<()>,
+    rect: Option<RECT>,
+    color: u32,
+) -> Outcome {
     let Some(owner) = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .filter(|_| device(env, this.addr()).is_some())
@@ -478,7 +547,7 @@ fn color_fill(
     {
         return Outcome::Return(INVALID);
     }
-    let to = match rectangle(env, rect, r.desc.Width, r.desc.Height) {
+    let to = match bounded(rect, r.desc.Width, r.desc.Height) {
         Ok(rect) => rect,
         Err(error) => return Outcome::Return(error),
     };

@@ -828,6 +828,14 @@ pub async fn game_set_subtitles(
 }
 
 #[tauri::command]
+pub async fn game_set_subtitle_delay(window: WebviewWindow, delay_ms: u16) -> Result<(), String> {
+    on_ui(window.app_handle(), move || {
+        with_session(|_, session| session.set_subtitle_delay(delay_ms))
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn game_set_text_hook(window: WebviewWindow, code: String) -> Result<(), String> {
     let pending = on_ui(window.app_handle(), move || {
         with_session(|_, session| session.set_text_hook(code))

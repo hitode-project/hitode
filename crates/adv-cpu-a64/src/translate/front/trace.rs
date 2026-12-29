@@ -315,7 +315,8 @@ fn forwarded_body<'r>(
                     && slot.base.is_none()
                     && slot.index.is_none()
                     && !slot.fs
-                    && slot.address_bits == 32 =>
+                    && slot.address_bits == 32
+                    && memory.foldable(slot.disp, 4) =>
             {
                 let mut bytes = [0; 4];
                 memory.read_into(slot.disp, &mut bytes).ok()?;
@@ -1006,7 +1007,8 @@ impl Trace {
                     if slot.base.is_none()
                         && slot.index.is_none()
                         && !slot.fs
-                        && slot.address_bits == 32 =>
+                        && slot.address_bits == 32
+                        && memory.foldable(slot.disp, 4) =>
                 {
                     let mut target = [0; 4];
                     match memory.read_into(slot.disp, &mut target) {

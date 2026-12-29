@@ -45,12 +45,12 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    min-height: 52px;
+    min-height: var(--row-height);
     border-bottom: 1px solid var(--line);
-    font-size: 14px;
+    font-size: var(--row-size);
   }
   .row.sm {
-    min-height: 44px;
+    min-height: var(--row-height-sm);
     gap: 10px;
   }
   .t {
@@ -81,9 +81,9 @@
     color: var(--fg3);
   }
   .start {
-    margin-left: -10px;
+    margin-left: var(--outdent);
   }
   .end {
-    margin-right: -10px;
+    margin-right: var(--outdent);
   }
 </style>

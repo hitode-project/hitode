@@ -346,8 +346,7 @@ fn empty_fx_chain_uses_real_pcm_guest_vtable_and_keeps_failed_dsp_unpublished() 
     let warning = &m.ext.get::<adv_abi::ApiDiagnostics>().warnings;
     assert!(warning.keys().any(
         |(api, reason)| api == "dsound.dll!IDirectSoundBuffer8::SetFX"
-            && reason.contains("bytes=26460")
-            && reason.contains("bits=16")
+            && reason.contains("descriptor count")
     ));
     assert_eq!(invoke(&mut m, "IDirectSoundBuffer8::Release", &[buffer]), 0);
     assert_eq!(invoke(&mut m, "IDirectSound8::Release", &[device]), 0);

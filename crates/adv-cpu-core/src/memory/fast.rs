@@ -23,6 +23,10 @@ pub struct FastPermissions {
     /// Disjoint, sorted page ranges to recompute; distant changes stay apart.
     dirty: BTreeMap<usize, usize>,
     selective: bool,
+    /// Pages every data access leaves to the owner; see `Memory::trap_pages`.
+    pub(super) trapped: Vec<usize>,
+    /// Every page trapped so far, whose words translated code never folds.
+    pub(super) observed: Vec<usize>,
     /// Address-space table for windows whose guest base is nonzero.
     native: Option<Table>,
     body: Option<Table>,
@@ -40,6 +44,8 @@ impl FastPermissions {
             bytes,
             dirty: BTreeMap::new(),
             selective: false,
+            trapped: Vec::new(),
+            observed: Vec::new(),
             native: None,
             body: None,
             version: 0,
@@ -152,6 +158,7 @@ impl FastPermissions {
         // Guest pages of one host page share its protection: ask once each.
         let mut host = None;
         let body = &mut self.body;
+        let trapped = &self.trapped;
         let mut permission = |page: usize| {
             let raw = permissions[page];
             let mut permissions = raw;
@@ -174,11 +181,12 @@ impl FastPermissions {
             if watched.is_some()
                 && permissions & SHARED != 0
                 && private_copies.get(page) == Some(&Some(true))
+                && !trapped.contains(&page)
             {
                 permissions = (permissions & !SHARED) | EXEC;
             }
             // The window shows linear storage itself.
-            if permissions & LINEAR != 0 {
+            if permissions & LINEAR != 0 && !trapped.contains(&page) {
                 permissions &= !(SHARED | LINEAR);
             }
             let mut body_class = permissions;

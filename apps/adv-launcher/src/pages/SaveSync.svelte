@@ -674,7 +674,7 @@
           <h2 id="sync-peers">{t("已配对设备")}</h2>
           {#if statusView.enabled && statusView.peers.length > 0}
             <button
-              class="head-action"
+              class="quiet"
               type="button"
               disabled={lanSync.probing || busy}
               onclick={() => void refreshLanPresence()}
@@ -924,7 +924,7 @@
           </div>
           {#if cloudView?.enabled}
             <button
-              class="head-action"
+              class="quiet"
               type="button"
               disabled={cloudSync.probing || busy}
               onclick={() => void refreshCloudHealth()}
@@ -1335,28 +1335,6 @@
     gap: 8px;
     min-width: 0;
   }
-  .head-action {
-    all: unset;
-    font-size: 12px;
-    color: var(--fg3);
-    cursor: pointer;
-    padding: 2px 6px;
-    margin: -2px -6px;
-    border-radius: 6px;
-    white-space: nowrap;
-  }
-  .head-action:hover:not(:disabled) {
-    color: var(--fg);
-    background: var(--hover);
-  }
-  .head-action:disabled {
-    opacity: 0.45;
-    cursor: default;
-  }
-  .head-action:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
   .health-badge {
     display: inline-flex;
     align-items: center;
@@ -1389,7 +1367,7 @@
     min-height: 46px;
   }
   .row {
-    min-height: 54px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1401,7 +1379,7 @@
   .t {
     flex: 1;
     min-width: 0;
-    font-size: 14px;
+    font-size: var(--row-size);
     color: var(--fg);
   }
   .cloud-service { flex-wrap: wrap; }
@@ -1593,19 +1571,13 @@
   .quiet,
   .primary {
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 13px;
-    border-radius: 16px;
-    font-size: 13px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     white-space: nowrap;
-  }
-  :global(:root[data-device="phone"]) .quiet,
-  :global(:root[data-device="phone"]) .primary {
-    height: 36px;
-    border-radius: 18px;
-    font-size: 14px;
   }
 </style>

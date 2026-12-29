@@ -273,7 +273,7 @@ fn wait_vblank(env: &mut Env<'_>, this: GuestPtr<()>, swap: u32) -> Outcome {
     let Some(d) = device(env, this.addr()).filter(|_| swap == 0) else {
         return Outcome::Return(INVALID);
     };
-    let (_, _, hz) = capabilities::effective_display(env, d.parameters);
+    let (_, _, hz) = capabilities::effective_display(env, d.chain.parameters);
     let vsync = (env.ext.get::<State>().provider.vsync)(env.ext);
     match pacing::deadline(env.sys.clock.now_us(), 1, hz, false, vsync, None) {
         Ok(deadline) => pacing::finish(env, deadline, 0, false),

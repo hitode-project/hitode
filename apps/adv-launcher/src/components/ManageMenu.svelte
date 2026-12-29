@@ -8,7 +8,7 @@
   import { gameStorage, removeConfirmText, type GameCopy, type RemovableCopy } from "../lib/game-storage.svelte";
   import { returnFocus } from "../lib/dialog-focus";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal, revealLabel } from "../lib/reveal";
+  import { canRevealGame, revealGame, revealLabel } from "../lib/reveal";
   import type { Game } from "../lib/types";
   import { motionMs } from "../lib/reduced-motion";
 
@@ -172,8 +172,8 @@
           <span>{t("此游戏的设置")}</span>
         </button>
       {/if}
-      {#if canReveal(game.path)}
-        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go((game) => reveal(game.path))}>
+      {#if canRevealGame()}
+        <button class="mi" role="menuitem" disabled={!canLaunch} onclick={() => go(revealGame)}>
           <span class="ic"><Icon name="folder" size={15} /></span>
           <span>{t(revealLabel())}</span>
         </button>

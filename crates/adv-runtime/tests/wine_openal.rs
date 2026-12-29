@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-AUD-1, WINE-AUD-2, WINE-AUD-3, WINE-AUD-4
 #[test]
 fn openal_soft_streams_through_wasapi_to_host_mixer() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     if !dist.join("lib/wine/i386-windows/openal32.dll").is_file() {
         return;
     }

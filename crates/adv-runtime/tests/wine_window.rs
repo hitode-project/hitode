@@ -62,7 +62,7 @@ fn gdi_painting_a_window_reaches_the_presenter() {
     // precedes the store's GPU facade on this thread.
     #[cfg(feature = "gpu")]
     let capture = adv_device::gpu::test_support::SurfaceCapture::new().unwrap();
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "window.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -90,9 +90,7 @@ fn gdi_painting_a_window_reaches_the_presenter() {
                 count(&frame.bgra, stride, 64, 32, [0xff, 0, 0]),
             ));
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"
@@ -116,7 +114,7 @@ fn default_ime_window_accepts_status_window_control_messages() {
     }
     let mut registry = Registry::default();
     adv_runtime::wine::register(&mut registry);
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "ime_control.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -126,9 +124,7 @@ fn default_ime_window_accepts_status_window_control_messages() {
             adv_runtime::wine::install(machine, &prefix.join("drive_c"), 640, 480).unwrap();
         },
         |_| {},
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

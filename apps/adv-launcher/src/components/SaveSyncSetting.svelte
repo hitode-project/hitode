@@ -81,7 +81,7 @@
 
 <style>
   .row {
-    min-height: 56px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -91,7 +91,7 @@
   .t {
     flex: 1;
     min-width: 0;
-    font-size: 14px;
+    font-size: var(--row-size);
     color: var(--fg);
   }
   .meta {
@@ -116,19 +116,12 @@
   .dot.muted { background: var(--fg3); opacity: 0.55; }
   .quiet {
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 16px;
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     white-space: nowrap;
-  }
-  :global(:root[data-device="phone"]) .t {
-    font-size: 15px;
-  }
-  :global(:root[data-device="phone"]) .quiet {
-    height: 36px;
-    border-radius: 18px;
-    font-size: 14px;
   }
 </style>

@@ -253,6 +253,8 @@ pub struct Sys {
     released_waits: u64,
     /// Whether the current `cpu.run` has a periodic quantum armed.
     quantum_armed: bool,
+    /// New threads whose creators still hold their head start (PROC-MACH-14).
+    starting: scheduling::Starting,
     #[cfg(test)]
     scheduler_work: sched::SchedulerWork,
 }
@@ -565,6 +567,15 @@ impl Sys {
         }
         Some(old)
     }
+    /// Starts a thread when the current context blocks, yields or has run on
+    /// for its head start, before contexts that were already ready
+    /// (PROC-MACH-14). One that waits for something else starts nothing.
+    pub fn start_after_current(&mut self, id: CtxId) {
+        if id != self.current && matches!(self.contexts[id as usize].state, State::Ready { .. }) {
+            self.starting.hold(id, self.current);
+        }
+    }
+
     /// Whether another context fits in the concurrent context limit.
     pub fn has_context_slot(&self) -> bool {
         self.wakes.entries().len() < MAX_CONTEXTS as usize && self.objects.can_insert()
@@ -827,6 +838,7 @@ impl Sys {
     }
 
     fn retire_context(&mut self, id: CtxId) {
+        self.starting.retire(id);
         self.objects.context_finished(id);
         if self.wakes.retire(id) {
             self.finished_contexts.push(id);
@@ -2724,6 +2736,7 @@ impl<B: Backend> Machine<B> {
             yield_after_call: false,
             released_waits: 0,
             quantum_armed: true,
+            starting: Default::default(),
             rr_last: None,
             #[cfg(test)]
             scheduler_work: sched::SchedulerWork::default(),
@@ -3039,6 +3052,9 @@ impl<B: Backend> Machine<B> {
             p => p,
         };
         let id = self.sys.current;
+        if matches!(p, Parked::Block { .. } | Parked::ServiceYield { .. }) {
+            self.sys.starting.release(id);
+        }
         let ctx = &mut self.sys.contexts[id as usize];
         match p {
             Parked::Raise(_) => unreachable!("made a failure above"),
@@ -3062,6 +3078,7 @@ impl<B: Backend> Machine<B> {
                 self.sys.set_yielded(id, false);
             }
             Parked::PeerHandoff { resume_eip } => {
+                self.sys.starting.hand_off();
                 self.cpu.set_reg(Reg::Eip, resume_eip);
                 ctx.progress.new_work();
                 self.sys.set_yielded(id, false);
@@ -3375,27 +3392,46 @@ impl<B: Backend> Machine<B> {
             }
             let contexts = &self.sys.contexts;
             let computation = &self.computation;
+            let starting = &self.sys.starting;
             let ready = |id: CtxId| {
                 #[cfg(test)]
                 self.sys
                     .scheduler_work
                     .selections
                     .set(self.sys.scheduler_work.selections.get() + 1);
-                contexts[id as usize].is_ready() && !computation.holds(id)
+                contexts[id as usize].is_ready()
+                    && !computation.holds(id)
+                    && !starting.holds(id, |creator| contexts[creator as usize].is_ready())
             };
             // Installing the first competitive budget continues the current turn.
             // Leave the normal cursor and the waiter's wake preference intact.
             let rearmed = rearm.take().filter(|&(id, _)| ready(id));
+            // So does a creator in its head start, then the thread it started.
+            // Urgent wakes and handoffs keep their place before both.
+            let starts = starting
+                .next(ready)
+                .filter(|_| !self.sys.wakes.urgent(ready));
             let selection = if let Some((id, _)) = rearmed {
                 Some(wake_queue::Selection {
                     id,
                     wake: None,
                     promoted: false,
                 })
+            } else if let Some(id) = starts {
+                self.sys.starting.chose(true, false);
+                Some(wake_queue::Selection {
+                    id,
+                    wake: self.sys.wakes.take(id),
+                    promoted: false,
+                })
             } else {
-                self.sys
-                    .wakes
-                    .pick(&mut last, MAX_CONTEXTS as usize, ready, latency_mode)
+                let selection =
+                    self.sys
+                        .wakes
+                        .pick(&mut last, MAX_CONTEXTS as usize, ready, latency_mode);
+                let promoted = selection.is_some_and(|selection| selection.promoted);
+                self.sys.starting.chose(false, promoted);
+                selection
             };
             let Some(selection) = selection else {
                 if slice.is_some() && self.cpu.host_interrupt_pending() {
@@ -3519,6 +3555,7 @@ impl<B: Backend> Machine<B> {
                 self.note_frame();
                 if let Err(p) = applied {
                     if let Some(r) = self.park(p) {
+                        self.sys.rr_last = last;
                         return SliceResult::Complete(r);
                     }
                     if frame_handoff && self.sys.completed_frames != frame_before {
@@ -3561,6 +3598,11 @@ impl<B: Backend> Machine<B> {
                         && self.sys.active_contexts().any(|c| c.id != id)
                 })
                 .and_then(|quantum| {
+                    let quantum = self
+                        .sys
+                        .starting
+                        .remaining(id)
+                        .map_or(quantum, |left| quantum.min(left));
                     let wake = self.sys.next_deadline().map(|deadline| {
                         Duration::from_micros(deadline.saturating_sub(self.sys.clock.now_us()))
                     });
@@ -3625,6 +3667,7 @@ impl<B: Backend> Machine<B> {
                     latency_mode,
                 ) {
                     if let Some(result) = self.park(parked) {
+                        self.sys.rr_last = last;
                         return SliceResult::Complete(result);
                     }
                     continue;
@@ -3649,7 +3692,10 @@ impl<B: Backend> Machine<B> {
             let calls_before = self.sys.host_calls;
             let t0 = self.sys.stats.start();
             let frame_before = self.sys.completed_frames;
-            let computation = !self.computation.take_decline(id);
+            // An offer waits for the new thread, which must not run before the
+            // creator's next stores.
+            let computation =
+                !self.computation.take_decline(id) && self.sys.starting.remaining(id).is_none();
             self.sys.publish_offer_policy(computation);
             self.sys.quantum_armed = !latency_mode || competitive;
             self.sys.yield_after_call =
@@ -3665,12 +3711,17 @@ impl<B: Backend> Machine<B> {
                 computation,
             };
             let retired_before = self.cpu.retired_instructions();
+            let eip_before = self.cpu.reg(Reg::Eip);
             let exit = self.cpu.run(&mut d);
             let parked = d.parked.take();
             self.sys.quantum_armed = true;
             self.sys.yield_after_call = false;
             let run_elapsed = run_started.elapsed();
             let retired = self.cpu.retired_instructions() - retired_before;
+            let advanced = retired != 0 || self.cpu.reg(Reg::Eip) != eip_before;
+            self.sys
+                .starting
+                .ran(id, run_started, run_elapsed, retired, advanced);
             if let Some(c) = self.sys.contexts.get_mut(id as usize) {
                 c.spin.ran(run_elapsed);
                 if c.services.new_work.replace(false) {
@@ -3709,6 +3760,7 @@ impl<B: Backend> Machine<B> {
             self.note_frame();
             match exit {
                 Exit::Computation => {
+                    self.sys.starting.release(id);
                     let ctx = &mut self.sys.contexts[id as usize];
                     ctx.progress.new_work();
                     self.sys.set_yielded(id, false);
@@ -3725,6 +3777,7 @@ impl<B: Backend> Machine<B> {
                     self.save_loaded();
                 }
                 Exit::Reschedule => {
+                    self.sys.starting.release(id);
                     let ctx = &mut self.sys.contexts[id as usize];
                     ctx.progress.new_work();
                     self.sys.set_yielded(id, false);
@@ -3765,6 +3818,7 @@ impl<B: Backend> Machine<B> {
                         rearm = Some((id, wake));
                     }
                     if let Some(r) = self.park(reason) {
+                        self.sys.rr_last = last;
                         self.sys.trace.flush();
                         return SliceResult::Complete(r);
                     }
@@ -3785,6 +3839,7 @@ impl<B: Backend> Machine<B> {
                     if let Err(parked) = result
                         && let Some(result) = self.park(parked)
                     {
+                        self.sys.rr_last = last;
                         self.sys.trace.flush();
                         return SliceResult::Complete(result);
                     }

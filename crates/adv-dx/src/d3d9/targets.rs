@@ -11,7 +11,7 @@ pub(super) fn register(registry: &mut Registry) {
 
 fn current(env: &Env<'_>, this: u32) -> Result<Id, u32> {
     let d = device(env, this).ok_or(INVALID)?;
-    d.render_target.or(d.back_buffer).ok_or(INVALID)
+    d.render_target.or(d.chain.back_buffer).ok_or(INVALID)
 }
 
 pub(super) fn draw_target(env: &Env<'_>, this: u32) -> Result<Target, u32> {
@@ -47,7 +47,7 @@ fn validate_surface(env: &Env<'_>, device_id: Id, address: u32) -> Result<Id, u3
 }
 
 pub(super) fn draw_target_of(env: &Env<'_>, d: &Device) -> Result<Target, u32> {
-    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
+    let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Err(INVALID);
     };
@@ -75,7 +75,7 @@ pub(super) fn release_binding(env: &mut Env<'_>, binding: Option<Id>) {
 
 pub(super) fn primary_size(env: &Env<'_>, this: u32) -> Result<(u32, u32), u32> {
     let d = device(env, this).ok_or(INVALID)?;
-    let id = d.render_target.or(d.back_buffer).ok_or(INVALID)?;
+    let id = d.render_target.or(d.chain.back_buffer).ok_or(INVALID)?;
     let Some(Payload::Resource(r)) = com(env).get_identity(&env.sys.objects, id) else {
         return Err(INVALID);
     };
@@ -198,6 +198,7 @@ pub(super) fn create(
             surface: Some(surface),
             storage: 0,
             owns_surface: true,
+            back_buffer: None,
             lockable: lockable != 0,
             lock: None,
             offscreen_shadow: None,
@@ -283,7 +284,7 @@ pub(super) fn set(env: &mut Env<'_>, this: GuestPtr<()>, index: u32, surface: Gu
         d.render_target = Some(new);
         {
             let mut hot = d.hot.borrow_mut();
-            if old.or(d.back_buffer) != Some(new) {
+            if old.or(d.chain.back_buffer) != Some(new) {
                 hot.target_version += 1;
             }
             let [viewport, scissor] = hot.fixed.state_mut().target_changed(width, height);

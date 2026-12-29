@@ -9,6 +9,7 @@ let nextSubscription = 0;
 export class SubtitleReader {
   readonly lines = new SvelteMap<string, Line>();
   options = $state.raw<SubtitleOptions>({});
+  readonly filters = $derived<Cleanup[]>(this.options.clean ?? ["repeats", "ruby", "controls"]);
   private manual = $state("");
   private hook = $state("");
   private gdi = $state("");
@@ -41,9 +42,8 @@ export class SubtitleReader {
     this.restoreSelection();
   }
 
-  /** What `sources` say. An engine hook's redraws are cleaned whether or not the player chose it. */
   read(sources: string[]) {
-    return compose(this.lines, sources, this.options.clean ?? [], !this.manual && !!this.hook);
+    return compose(this.lines, sources, this.filters);
   }
 
   save(patch: SubtitleOptions) {
@@ -69,8 +69,14 @@ export class SubtitleReader {
     this.selected = keys?.length ? restoreSources(this.lines, keys) : [];
   }
 
+  setDelay(delayMs: number) {
+    this.save({ delayMs });
+    void this.sendReaderCommand(() => call("game_set_subtitle_delay", { delayMs }, null))
+      .catch(reason => { this.error = String(reason); });
+  }
+
   toggle(filter: Cleanup) {
-    const clean = this.options.clean ?? [];
+    const clean = this.filters;
     this.save({ clean: clean.includes(filter) ? clean.filter(f => f !== filter) : [...clean, filter] });
   }
 
@@ -180,6 +186,9 @@ export class SubtitleReader {
     void listener.ready.then(() => this.sendReaderCommand(async () => {
       if (!connected) return;
       started = true;
+      if (this.options.delayMs !== undefined) {
+        await call("game_set_subtitle_delay", { delayMs: this.options.delayMs }, null);
+      }
       await call("game_set_subtitles", { subscription }, null);
       if (connected) restore();
     })).catch(reason => { if (connected) failed(String(reason)); });

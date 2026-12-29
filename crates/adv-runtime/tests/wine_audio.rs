@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-AUD-1, WINE-AUD-2, WINE-AUD-3, WINE-AUD-4, WINE-AUD-7, WINE-THR-1
 #[test]
 fn wine_audio_reaches_the_host_stream() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-audio-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let mut fds = [0; 2];

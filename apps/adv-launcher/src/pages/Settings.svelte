@@ -213,7 +213,7 @@
           </div>
         {/each}
         <div class="row">
-          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent)" onclick={() => nav.go({ name: "scan" })}>{t("添加文件夹…")}</button>
         </div>
       </section>
     {/if}
@@ -303,7 +303,7 @@
 <style>
   .look {
     all: unset; box-sizing: border-box; cursor: pointer; display: flex; align-items: center;
-    gap: 10px; width: 100%; min-height: 48px; font-size: 15px; border-radius: 10px;
+    gap: 10px; width: 100%; min-height: var(--row-height); font-size: var(--row-size); border-radius: 10px;
   }
   .look:focus-visible { outline: 2px solid var(--accent); }
   .look:hover { color: var(--accent); }
@@ -319,12 +319,12 @@
   .row {
     display: flex;
     align-items: center;
-    gap: 20px;
-    min-height: 56px;
+    gap: 12px;
+    min-height: var(--row-height);
     border-bottom: 1px solid var(--line);
     flex-wrap: wrap;
   }
-  :global([data-device="phone"]) .row { gap: 12px; flex-wrap: nowrap; }
+  :global([data-device="phone"]) .row { flex-wrap: nowrap; }
   :global([data-device="phone"]) .row.upscaling {
     gap: 6px;
   }
@@ -332,8 +332,7 @@
     flex-shrink: 0;
     max-width: 40%;
   }
-  :global([data-device="phone"]) .t { flex-basis: auto; font-size: 15px; }
-  :global([data-device="phone"]) .quiet { height: 36px; border-radius: 18px; font-size: 14px; }
+  :global([data-device="phone"]) .t { flex-basis: auto; }
   :global([data-device="phone"]) .quiet:active { background: var(--field); }
   :global([data-device="phone"]) .contents dl { grid-template-columns: 72px 1fr; column-gap: 12px; }
   .credit { margin: 6px 0 4px; font-size: 11px; line-height: 1.5; color: var(--fg3); }
@@ -343,7 +342,7 @@
   .t {
     flex: 1 1 200px;
     min-width: 0;
-    font-size: 14px;
+    font-size: var(--row-size);
   }
   .t.two {
     display: flex;
@@ -364,11 +363,12 @@
   /* The board's quiet button: a taller pill than the shared one. */
   .quiet {
     box-sizing: border-box;
-    height: 32px;
-    padding: 0 12px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 16px;
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     white-space: nowrap;
   }
   .quiet:focus-visible {
@@ -409,7 +409,6 @@
 
   .about-entry {
     gap: 13px;
-    min-height: 54px;
     padding: 4px 0;
   }
   .about-copy {

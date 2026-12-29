@@ -3568,6 +3568,141 @@ impl Request for CreateSymlinkRequest {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
+pub struct CreateDeviceManagerRequest {
+    pub header: RequestHeader,
+    pub access: u32,
+    pub attributes: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<CreateDeviceManagerRequest>() == 24);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceManagerRequest, access) == 12);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceManagerRequest, attributes) == 16);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateDeviceManagerReply {
+    pub header: ReplyHeader,
+    pub handle: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<CreateDeviceManagerReply>() == 16);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceManagerReply, handle) == 8);
+
+impl Request for CreateDeviceManagerRequest {
+    const NUMBER: i32 = 250;
+    type Reply = CreateDeviceManagerReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateDeviceRequest {
+    pub header: RequestHeader,
+    pub rootdir: u32,
+    pub user_ptr: u64,
+    pub manager: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<CreateDeviceRequest>() == 32);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceRequest, rootdir) == 12);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceRequest, user_ptr) == 16);
+const _: () = assert!(std::mem::offset_of!(CreateDeviceRequest, manager) == 24);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CreateDeviceReply {
+    pub header: ReplyHeader,
+}
+const _: () = assert!(size_of::<CreateDeviceReply>() == 8);
+
+impl Request for CreateDeviceRequest {
+    const NUMBER: i32 = 251;
+    type Reply = CreateDeviceReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GetNextDeviceRequestRequest {
+    pub header: RequestHeader,
+    pub manager: u32,
+    pub prev: u32,
+    pub status: u32,
+    pub user_ptr: u64,
+    pub pending: i32,
+    pub iosb_status: u32,
+    pub result: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<GetNextDeviceRequestRequest>() == 48);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, manager) == 12);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, prev) == 16);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, status) == 20);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, user_ptr) == 24);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, pending) == 32);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, iosb_status) == 36);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestRequest, result) == 40);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GetNextDeviceRequestReply {
+    pub header: ReplyHeader,
+    pub params: [u8; 32],
+    pub next: u32,
+    pub client_tid: u32,
+    pub client_thread: u64,
+    pub in_size: u32,
+    pub _pad0: [u8; 4],
+}
+const _: () = assert!(size_of::<GetNextDeviceRequestReply>() == 64);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestReply, params) == 8);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestReply, next) == 40);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestReply, client_tid) == 44);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestReply, client_thread) == 48);
+const _: () = assert!(std::mem::offset_of!(GetNextDeviceRequestReply, in_size) == 56);
+
+impl Request for GetNextDeviceRequestRequest {
+    const NUMBER: i32 = 253;
+    type Reply = GetNextDeviceRequestReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetIrpResultRequest {
+    pub header: RequestHeader,
+    pub handle: u32,
+    pub status: u32,
+    pub size: u32,
+}
+const _: () = assert!(size_of::<SetIrpResultRequest>() == 24);
+const _: () = assert!(std::mem::offset_of!(SetIrpResultRequest, handle) == 12);
+const _: () = assert!(std::mem::offset_of!(SetIrpResultRequest, status) == 16);
+const _: () = assert!(std::mem::offset_of!(SetIrpResultRequest, size) == 20);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetIrpResultReply {
+    pub header: ReplyHeader,
+}
+const _: () = assert!(size_of::<SetIrpResultReply>() == 8);
+
+impl Request for SetIrpResultRequest {
+    const NUMBER: i32 = 139;
+    type Reply = SetIrpResultReply;
+    fn header(&mut self) -> &mut RequestHeader {
+        &mut self.header
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OpenSymlinkRequest {
     pub header: RequestHeader,
     pub access: u32,

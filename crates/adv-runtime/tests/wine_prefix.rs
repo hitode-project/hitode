@@ -22,9 +22,7 @@ mod wine {
 // spec: WINE-SES-3, WINE-SES-4
 #[test]
 fn a_session_sees_the_template_user_and_the_virtual_machine() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-prefix-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

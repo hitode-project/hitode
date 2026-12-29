@@ -5,9 +5,8 @@
 //! and once with `ADV_GPU_TEST_DISABLE=all`, which masks every modern Vulkan
 //! mechanism so the compatibility tier is tested too. On macOS it runs on
 //! Metal. Tests for optional features return early when the device lacks
-//! them, and every test skips on targets whose backend has not landed (see
-//! [`try_gpu`]). Every wait has a timeout, so a broken backend fails instead of
-//! hanging.
+//! them, and every test fails without a device. Every wait has a timeout, so a
+//! broken backend fails instead of hanging.
 
 // Skeleton handles have no drop glue yet; the backends' do. Remove with them.
 #![allow(clippy::drop_non_drop)]
@@ -55,32 +54,18 @@ fn options() -> DeviceOptions {
     }
 }
 
-/// The device, or `None` when this target has no backend yet. CI sets
-/// `ADV_GPU_REQUIRE_BACKEND=1` for every target whose backend has landed, so
-/// there a missing device fails instead of skipping.
-fn try_gpu_with(opts: &DeviceOptions) -> Option<Gpu> {
+/// The device. A test fails without one: a skipped test would pass without
+/// checking anything.
+fn open_gpu(opts: &DeviceOptions) -> Gpu {
     match Device::open(opts) {
-        Ok((device, queue)) => Some(Gpu { device, queue }),
-        Err(Error::Unavailable(reason))
-            if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-        {
-            eprintln!("skipped: {reason}");
-            None
-        }
+        Ok((device, queue)) => Gpu { device, queue },
         Err(error) => panic!("open device: {error}"),
     }
 }
 
-fn try_gpu() -> Option<Gpu> {
-    try_gpu_with(&options())
-}
-
 macro_rules! gpu {
     () => {
-        match try_gpu() {
-            Some(gpu) => gpu,
-            None => return,
-        }
+        open_gpu(&options())
     };
 }
 
@@ -463,9 +448,6 @@ fn disable_masks_modern_mechanisms() {
         disable: Modern::all(),
         ..options()
     };
-    if try_gpu().is_none() {
-        return;
-    }
     let (device, _queue) = Device::open(&options).expect("open masked device");
     assert_eq!(device.caps().modern, Modern::empty());
 }
@@ -710,9 +692,7 @@ fn scissor_is_clamped_to_the_area() {
 fn render_area_granularity_expands_unaligned_passes_without_corrupting_borders() {
     let mut opts = options();
     opts.render_area_granularity = Some((16, 16));
-    let Some(mut gpu) = try_gpu_with(&opts) else {
-        return;
-    };
+    let mut gpu = open_gpu(&opts);
 
     // 1. Color Clear (clear-only pass), DontCare+Draw, and Load+Draw on a
     //    non-tile-multiple height (32x40) with unaligned 8px offsets.
@@ -1874,11 +1854,9 @@ fn cpu_yuv_pools_write_sample_and_release() {
         .into_iter()
         .find(|&f| gpu.supports(f, FormatCaps::PRESENTABLE))
     else {
-        assert!(
-            !(cfg!(target_vendor = "apple")
-                && std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_some()),
-            "required device has no presentable YUV format"
-        );
+        if cfg!(target_vendor = "apple") {
+            panic!("the device has no presentable YUV format");
+        }
         return;
     };
     let mut pool = gpu
@@ -2017,11 +1995,9 @@ fn cpu_yuv_pools_write_sample_and_release() {
         .into_iter()
         .find(|&format| gpu.supports(format, FormatCaps::PRESENTABLE))
     else {
-        assert!(
-            !(cfg!(any(target_vendor = "apple", target_os = "android"))
-                && std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_some()),
-            "required device has no presentable YUV format"
-        );
+        if cfg!(any(target_vendor = "apple", target_os = "android")) {
+            panic!("the device has no presentable YUV format");
+        }
         return;
     };
     for color in [YuvColor::Bt601Limited, YuvColor::Bt709Full] {

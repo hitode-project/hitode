@@ -18,9 +18,7 @@ mod wine {
 
 #[test]
 fn dialogs_create_windows_past_the_exports() {
-    let Some(dist) = wine::dist() else {
-        return;
-    };
+    let dist = wine::dist();
     let dll = std::path::Path::new(&dist).join("lib/wine/i386-windows/user32.dll");
     let image = std::fs::read(&dll).unwrap();
     let pe = Pe::parse(&image).unwrap();

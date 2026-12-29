@@ -16,9 +16,7 @@ use std::{
 };
 
 const MAX_STREAMS: usize = 128;
-const SENTENCE: Duration = Duration::from_millis(200);
 const QUIET: Duration = Duration::from_millis(500);
-const CONTINUATION: Duration = Duration::from_millis(1500);
 const MAX_BUFFER: usize = 3000;
 
 /// One change of a source's original text. A consumer can keep this value
@@ -81,15 +79,11 @@ fn gdi_signature(face: &str, height: i32) -> u64 {
 struct Stream {
     id: u64,
     signature: Option<u64>,
-    encoding: Option<hcode::Encoding>,
+    lead_byte: Option<u8>,
     engine: Option<String>,
     last: String,
-    pending: Option<String>,
-    last_push: Option<Instant>,
-    translation_delay: Option<Duration>,
-    has_continuation_rows: bool,
+    buffer: Vec<u16>,
     sequence: u64,
-    characters: Vec<u8>,
     // Only whole GDI runs settle on presentation. A line drawn glyph by
     // glyph can span many frames.
     on_present: bool,
@@ -98,91 +92,61 @@ struct Stream {
 }
 
 impl Stream {
-    fn queue(&mut self, text: String) {
-        if !text.trim().is_empty() {
-            self.pending = Some(text);
-        }
-    }
-
-    // Publish a preview each slice without waiting for the quiet interval
-    // or running a timer per hook. A slow typewriter can pause longer than
-    // that inside an unfinished Japanese sentence.
-    fn hook_text(&mut self, mut text: String, full: bool, now: Instant) {
-        let row = text.starts_with(|c: char| c.is_ascii_control() && !c.is_ascii_whitespace());
-        text.retain(|c| !c.is_ascii_control() || matches!(c, '\n' | '\r' | '\t'));
-        if text.trim().is_empty() {
-            return;
-        }
-        let previous = self.pending.as_ref().unwrap_or(&self.last);
-        let delay = self.last_push.replace(now).map(|t| now.duration_since(t));
-        let boundary = !full
-            && !row
-            && (text.starts_with(['「', '『', '　'])
-                || previous.ends_with(['。', '！', '？', '」', '』', '…']));
-        let window = if !full && (row || previous.chars().any(|c| matches!(c, 'ぁ'..='ヿ'))) {
-            CONTINUATION
-        } else {
-            QUIET
-        };
-        let join = !boundary
-            && delay.is_some_and(|gap| gap <= window)
-            && !text.starts_with(previous)
-            && (previous.len() < MAX_BUFFER || previous.encode_utf16().count() < MAX_BUFFER);
-        // Translation can start early without shortening the assembly window.
-        // Once a source wraps with control rows, punctuation alone is unsafe.
-        self.has_continuation_rows |= row && join;
-        self.translation_delay = Some(
-            if !join
-                && !self.has_continuation_rows
-                && text.chars().nth(1).is_some()
-                && text
-                    .trim_end()
-                    .ends_with(['。', '！', '？', '」', '』', '…'])
-            {
-                SENTENCE
-            } else if full {
-                QUIET
-            } else {
-                CONTINUATION
-            },
-        );
-        if join {
-            let line = self.pending.get_or_insert_with(|| self.last.clone());
-            if row || full {
-                line.push('\n');
+    // LunaTranslator's LunaHost/TextThread::Push and Flush (d04552d9).
+    // Count Windows wide characters, including a full string's trailing newline.
+    fn push(&mut self, content: Content, now: Instant, delay: Duration) {
+        match content {
+            Content::Text(units, full) => {
+                let newline = full && units.len() > 1;
+                self.buffer.extend(units);
+                if newline {
+                    self.buffer.push(b'\n' as u16);
+                }
             }
-            line.push_str(&text);
-        } else {
-            self.pending = Some(text);
+            Content::Byte(byte, codec) => {
+                if let Some(lead) = self.lead_byte.take() {
+                    self.buffer.extend(codec.to_utf16(codec.acp, &[lead, byte]));
+                } else if codec.is_lead_byte(codec.acp, byte) {
+                    self.lead_byte = Some(byte);
+                } else {
+                    self.buffer.extend(codec.to_utf16(codec.acp, &[byte]));
+                }
+            }
         }
+        self.deadline = Some(if self.buffer.len() > MAX_BUFFER {
+            now
+        } else {
+            // Upstream checks elapsed milliseconds strictly greater than flushDelay.
+            now + delay + Duration::from_millis(1)
+        });
     }
 
-    fn reading(&self, text: String) -> Subtitle {
+    fn reading(&self, text: String, settle_delay: Duration) -> Subtitle {
         Subtitle {
             source: self.id,
             signature: self.signature.unwrap_or_default(),
             engine: self.engine.clone(),
             text,
-            settle_delay: self.translation_delay.unwrap_or(QUIET),
+            settle_delay,
         }
     }
 
     fn remove(&self, changes: &mut Vec<Subtitle>) {
         if !self.last.is_empty() {
-            changes.push(self.reading(String::new()));
+            changes.push(self.reading(String::new(), Duration::ZERO));
         }
     }
 
-    fn flush(&mut self, now: Instant) {
+    fn flush(&mut self, source: Source) -> Option<Subtitle> {
         self.deadline = None;
         self.on_present = false;
-        if !self.characters.is_empty() {
-            if let Some(encoding) = self.encoding.take() {
-                self.hook_text(encoding.decode(&self.characters), false, now);
-                self.translation_delay = Some(CONTINUATION);
+        if matches!(source, Source::Hook(..)) {
+            if self.buffer.is_empty() {
+                return None;
             }
-            self.characters.clear();
-            return;
+            self.last = String::from_utf16_lossy(&self.buffer);
+            self.buffer.clear();
+            return Some(self.reading(self.last.clone(), Duration::ZERO));
         }
         let mut text = String::new();
         let mut row = None;
@@ -193,13 +157,18 @@ impl Stream {
             text.push_str(&cell);
             row = Some(y);
         }
-        self.queue(text);
+        if text.trim().is_empty() || text == self.last {
+            return None;
+        }
+        self.last.clone_from(&text);
+        Some(self.reading(text, QUIET))
     }
 }
 
 #[derive(Default)]
 pub(crate) struct Subtitles {
     send: Option<SubtitleSink>,
+    pub(super) hook_delay: Option<Duration>,
     skipping: bool,
     state: Reader,
 }
@@ -291,7 +260,12 @@ impl Subtitles {
         }
         let presented = self.state.frame != frame;
         self.state.frame = frame;
-        self.state.update(session, &mut changes, presented);
+        self.state.update(
+            session,
+            &mut changes,
+            presented,
+            self.hook_delay.unwrap_or(QUIET),
+        );
         let skipping = keys.get(0x11) & 0x80 != 0;
         if !changes.is_empty() || skipping != self.skipping {
             self.skipping = skipping;
@@ -353,13 +327,7 @@ impl Reader {
         stream
     }
 
-    fn line(
-        &mut self,
-        session: &mut Session,
-        line: DrawnLine,
-        now: Instant,
-        drawn: Option<&mut String>,
-    ) {
+    fn line(&mut self, session: &mut Session, line: DrawnLine, now: Instant) {
         let Some(first) = line.glyphs.first() else {
             return;
         };
@@ -378,9 +346,6 @@ impl Reader {
             };
             let Some(ch) = ch else { return };
             text.push(ch);
-        }
-        if let Some(drawn) = drawn {
-            drawn.push_str(&text);
         }
         let stream = self.stream(Source::Gdi(line.thread, line.font));
         stream
@@ -402,7 +367,13 @@ impl Reader {
         stream.deadline = Some(due);
     }
 
-    fn update(&mut self, session: &mut Session, changes: &mut Vec<Subtitle>, presented: bool) {
+    fn update(
+        &mut self,
+        session: &mut Session,
+        changes: &mut Vec<Subtitle>,
+        presented: bool,
+        hook_delay: Duration,
+    ) {
         let batch = session.take_text_records();
         let registry = session.take_text_registry();
         let direct = self.provider.sample(session);
@@ -420,70 +391,21 @@ impl Reader {
             // Fragments across a gap cannot form a complete line.
             for stream in self.streams.values_mut() {
                 stream.cells.clear();
-                stream.last_push = None;
+                stream.lead_byte = None;
                 stream.on_present = false;
-                stream.characters.clear();
+                stream.buffer.clear();
                 stream.deadline = None;
             }
         }
         let mut unbound = Vec::new();
-        let mut kana = None;
-        let mut drawn = String::new();
         for record in batch.records {
             match record {
-                TextRecord::Line(line) => {
-                    let capture = matches!(kana, Some((_, thread, _)) if thread == line.thread);
-                    self.line(session, line, now, capture.then_some(&mut drawn));
-                }
+                TextRecord::Line(line) => self.line(session, line, now),
                 TextRecord::Probe(hit) => {
-                    let Some((source, content)) =
+                    if let Some((source, content)) =
                         self.hooks.get(&hit.probe).and_then(|h| h.extract(&hit))
-                    else {
-                        continue;
-                    };
-                    let stream = self.stream(source);
-                    match content {
-                        Content::Text(text, full) => {
-                            if stream.deadline.is_some() {
-                                stream.flush(now);
-                            }
-                            // Inline ruby: the same thread rendered the entire
-                            // kana fragment just before supplying its kanji.
-                            if !full
-                                && kana == Some((source, hit.thread, drawn.len()))
-                                && text.starts_with(|c| matches!(c, '一'..='鿿'))
-                                && let Some(line) = &mut stream.pending
-                                && line.ends_with(&drawn)
-                            {
-                                line.truncate(line.len() - drawn.len());
-                            }
-                            drawn.clear();
-                            kana = (!full && text.chars().all(|c| matches!(c, 'ぁ'..='ヿ')))
-                                .then_some((source, hit.thread, text.len()));
-                            // String APIs can emit a loop of resource identifiers
-                            // every frame. Treat these as separate values, never
-                            // as fragments of the previous or next sentence.
-                            if hit.probe != 0
-                                && !full
-                                && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                            {
-                                stream.last_push = None;
-                                stream.queue(text);
-                            } else {
-                                stream.hook_text(text, full, now);
-                            }
-                        }
-                        Content::Character(bytes, len, encoding) => {
-                            kana = None;
-                            stream.encoding = Some(encoding);
-                            stream.characters.extend_from_slice(&bytes[..len]);
-                            let due = if stream.characters.len() >= usize::from(hcode::PAYLOAD) {
-                                now
-                            } else {
-                                now + QUIET
-                            };
-                            stream.deadline = Some(due);
-                        }
+                    {
+                        self.stream(source).push(content, now, hook_delay);
                     }
                 }
                 TextRecord::Probes(installation) => {
@@ -505,9 +427,9 @@ impl Reader {
         }
         if let Some((id, payload)) = direct
             && let Some(hook) = self.hooks.get(&id)
-            && let Some((source, Content::Text(text, _))) = hook.reading(id, &payload)
+            && let Some((source, content)) = hook.reading(id, &payload)
         {
-            self.stream(source).queue(text);
+            self.stream(source).push(content, now, hook_delay);
         }
         if let Some(registry) = registry
             && let Some(replaced) =
@@ -539,19 +461,14 @@ impl Reader {
         }
         self.next = None;
         let mut ready = Vec::new();
-        for stream in self.streams.values_mut() {
-            if let Some(due) = stream.deadline {
-                if due <= now || (presented && stream.on_present) {
-                    stream.flush(now);
-                } else {
-                    self.next = Some(self.next.map_or(due, |time| time.min(due)));
+        for (&source, stream) in &mut self.streams {
+            let Some(due) = stream.deadline else { continue };
+            if due <= now || (presented && stream.on_present) {
+                if let Some(reading) = stream.flush(source) {
+                    ready.push((stream.sequence, reading));
                 }
-            }
-            if let Some(text) = stream.pending.take()
-                && text != stream.last
-            {
-                stream.last.clone_from(&text);
-                ready.push((stream.sequence, stream.reading(text)));
+            } else {
+                self.next = Some(self.next.map_or(due, |time| time.min(due)));
             }
         }
         ready.sort_unstable_by_key(|(sequence, _)| *sequence);

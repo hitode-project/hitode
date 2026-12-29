@@ -48,7 +48,7 @@
         </div>
         <div class="rw discs-head">
           <span class="k">{t("光盘")}</span>
-          <button class="quiet" style="margin-right: var(--outdent, -12px); flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
+          <button class="quiet" style="margin-right: var(--outdent); flex: 0 0 auto" disabled={!flow.canAddDisc} onclick={() => void flow.addDisc()}>
             {flow.addingDisc ? t("正在读取…") : t("添加…")}
           </button>
         </div>
@@ -61,7 +61,7 @@
                 <span class="ell disc-sub">{flow.discSummary(item)}</span>
               </div>
               {#if i > 0}
-                <button class="quiet" style="margin-right: var(--outdent, -12px); flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
+                <button class="quiet" style="margin-right: var(--outdent); flex: 0 0 auto" onclick={() => flow.removeDisc(i)}>{t("移除")}</button>
               {/if}
             </div>
           {/each}

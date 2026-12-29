@@ -51,6 +51,18 @@ Current Windows, like Clang-built Wine, fills the slack with `0xcc`. Older Windo
 
 For a nonempty load configuration directory, the structure's own size determines whether it contains the SafeSEH fields. The directory size can be 64 bytes.
 
+### WINE-SRC-9 Host code or a Wine patch
+
+**Rule**: A Wine module's difference from Windows MUST be fixed in host code, including native bodies (NAT-ID-1), when that is practical. Otherwise a patch in `tools/wine/patches` MAY fix it, or absorb a program error that also crashes on Windows. The patch header MUST state the behavior or error, how it was established and why host code is not practical.
+**Verification**: Review — whether host code is practical needs judgment.
+
+Host code is not practical when:
+
+1. Programs read the module's own bytes or layout.
+2. A native body would have to rewrite much of the module or depend on its private structures.
+
+A patch carries a test that fails without it, and adds no private interface between Wine and the host.
+
 ## Server
 
 ### WINE-SRV-1 In-process server
@@ -191,6 +203,13 @@ Listed names include every name the host may fold to an ASCII one. Directories o
 **Rule**: The loader MUST search for the byte-widened static import first. After a miss, it MUST retry a different losslessly decoded basename for double-byte ANSI code pages. A failed retry MUST preserve the original error, and single-byte code pages are outside the scope of this retry.
 **Verification**: Test
 
+### WINE-SYS-19 Short heap overruns
+
+**Rule**: Every heap block MUST have at least 16 unused bytes behind its data. A write into them MUST leave the heap and other blocks intact. `HeapSize` MUST return the requested size.
+**Verification**: Test
+
+> Note: Translation patches replace a line in the game's buffer with a longer one. Windows places small blocks at random, so such a game crashes there in some runs. Wine's packed blocks made it crash in every run.
+
 ## Unix libraries
 
 ### WINE-UNIX-1 Guest ELF libraries
@@ -274,6 +293,8 @@ region is still pending. Invalidation alone does not wait for painting.
 **Rule**: Suspending a thread MUST stop its context before the caller next runs. Resuming it to a zero count MUST let it run. A suspend wait MUST NOT consume or lose a concurrent server select wake-up.
 **Verification**: Test
 
+A suspended thread MUST NOT acquire objects through a pending in-process wait. On resume the wait MUST check the objects again with its original deadline.
+
 ### WINE-THR-4 Termination
 
 **Rule**: Terminating another thread, or a process's other threads before it exits, MUST end their contexts where they stand, with no detach work. Waiters MUST see each thread signaled with the given exit code. Termination MUST remove pending suspension and saved signal state before host polling.
@@ -281,8 +302,15 @@ region is still pending. Invalidation alone does not wait for painting.
 
 ### WINE-THR-5 Debug register contexts
 
-**Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` respected.
+**Rule**: NT thread contexts MUST retain and return x86 debug registers. Enabled `DR0`–`DR3` execution breakpoints MUST raise `STATUS_SINGLE_STEP` (`0x8000_0004`) with `DR6` updated and `EFLAGS.RF` clear. A set `RF` MUST hold them off until the instruction completes, which for a repeated string is after its last element.
 **Verification**: Test
+
+### WINE-THR-6 Data breakpoints
+
+**Rule**: Enabled `DR0`–`DR3` data breakpoints MUST raise `STATUS_SINGLE_STEP` after an instruction of their thread accesses a watched byte. The exception MUST report the next instruction with `EFLAGS.RF` clear. Between the elements of a repeated string, it MUST report that instruction with `RF` set.
+**Verification**: Test — the scenario's checks also pass on Windows 11 x86.
+
+Data breakpoints stay enabled until the thread changes `DR7`. Accesses by the host, in system calls and in functions it runs for the guest, do not trap.
 
 ## Time
 
@@ -341,7 +369,7 @@ region is still pending. Invalidation alone does not wait for painting.
 **Rule**: The driver MUST give each window except the desktop a window surface over pixels it owns, wrapped by `NtGdiDdDDICreateDCFromMemory`. Bound base flushes MUST present without copying, and binding a drawn replacement MUST present the whole base. When redraw is enabled, replacing a bound surface MUST invalidate the window and its children.
 **Verification**: Test
 
-Other windows follow WINE-GFX-10.
+A replacement surface for a non-layered window other than the desktop MUST start black. This keeps unpainted regions black during partial redraws. Other windows follow WINE-GFX-10.
 
 ### WINE-GFX-5 In-process desktop
 
@@ -374,18 +402,22 @@ when its guest device window is hidden.
 **Rule**: The driver MUST report one 2560x1440 monitor, so win32u never clamps a framed 1920x1080 game window. The mode list MUST include it. Its work area MUST leave out a 40-pixel taskbar at the bottom.
 **Verification**: Test
 
+`EnumDisplayMonitors` MUST report the full monitor through the first screen DC returned by `GetDC(NULL)` after desktop creation.
+
 ### WINE-GFX-10 Window planes
 
 **Rule**: The largest shown top-level window MUST be the base, whose frames come from its front while one presents it, else from its surface. Other shown windows in front of it MUST show over it in z-order, each its own layer at a whole scale near native windows'. A plane that appears, moves, changes or goes away MUST show the base beneath again without a guest draw.
 **Verification**: Test
 
-Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins a tie. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Moving, resizing or promoting a GPU plane uses its last submitted pixels, even while the next frame is being drawn. A child front uses the drawing area's screen coordinates and inherited visibility. Input targets the child within its top-level window's z-order. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
+Owners and show order do not choose the base. Toolkits own every window by one hidden application window, and a startup window may show first. The current base wins ties between different content rectangles. Among coincident non-layered windows, the frontmost MUST be the base even when the previous base disappears. A windowed DirectDraw primary already presenting the base keeps it and carries the covering windows as planes across repaints. Coincident content rectangles MUST stay aligned even when the window borders extend beyond them. A window becomes the base once it has been drawn; hiding or minimizing the base hands it to the next largest window at once. A modal window disables the windows it stands over, as `DialogBox` and toolkit modal forms do. While a shown window is disabled, only a disabled window can be the base. A settings form larger than its main window thus stays a plane. A front is a Direct3D 9 device or a DirectDraw object. It owns the base from the moment it submits a frame for that window; geometry queries leave ownership unchanged. Direct3D 9 retains its frame across window surface flushes. DirectDraw shares window content with GDI as defined by WINE-GFX-11. A successful native present supersedes older software work still waiting to publish. A repeated present publishes when it carries a change to the planes. Moving, resizing or promoting a GPU plane uses its last submitted pixels, even while the next frame is being drawn. A child front uses the drawing area's screen coordinates and inherited visibility. Input targets the child within its top-level window's z-order. Natively projected and minimized windows are neither base nor planes. A reparented layered child window stays a plane directly above its root ancestor. Its position is parent-relative, and its premultiplied alpha blends transparently. A plane is a window's whole surface at its screen position relative to the base window's content. Frames carry the planes beside the base, never inside it. The host centers each on the game point it covers, at the whole scale nearest its own, with nearest sampling. Resizing the host moves a plane without scaling it. Captures draw the planes at their guest positions. A frame carrying only changed planes presents again while the guest presents nothing. A plane outside the base window's content is moved into it with `SetWindowPos`, as a window manager keeps windows on screen.
 
 ### WINE-GFX-11 DirectDraw and GDI content handoff
 
 **Rule**: A fresh base-window GDI flush overlapping window content MUST replace a shared DirectDraw frame. Geometry-only recomposition, empty dirt, noncontent dirt and other windows MUST NOT transfer that ownership. A subsequent DirectDraw frame MUST reclaim shared content without changing Direct3D 9 ownership rules.
 **Verification**: Test
 **Basis**: DirectDraw and GDI interoperability on the display surface.
+
+In exclusive fullscreen mode, a successful DirectDraw `SetDisplayMode` MUST place the device window at the monitor origin with the requested dimensions. This applies even without a primary surface. With `DDSCL_NOWINDOWCHANGES`, the window MUST keep its position and size. If a mode change publishes a pending software frame, its completion MUST be reported before window placement.
 
 Exclusive-mode DirectDraw frames retain non-shared base ownership and display mode geometry across window surface flushes until the device leaves exclusive mode.
 
@@ -457,6 +489,8 @@ The pinned Wine source carries this through `tools/wine/patches`.
 
 **Rule**: A shown top-level window MUST be read before its first flush. A dialog the host projects, such as a message box, MUST NOT present frames. Its icon MUST NOT show as an unavailable control.
 **Verification**: Test
+
+While a child process shows an activatable native dialog, it MUST receive input even when another process continues to present frames. When the last such dialog closes or hides, input MUST return to the last presenter without waiting for a new frame or process exit.
 
 ### WINE-UI-10 Native dialog controls
 
@@ -599,7 +633,7 @@ The transient boot machine uses Tier-1 translation. Its policy is independent of
 
 ### WINE-SES-4 Fixed identity
 
-**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` MUST fail.
+**Rule**: What a guest learns about its user and machine MUST NOT come from the host: the user MUST be `Player` and the computer `HITODE`. The firmware tables MUST name the virtual machine and the emulated processor, with no serial numbers or UUID. Name resolution through `getaddrinfo` and `res_query` MUST fail, and the resolver MUST name only the loopback server.
 Processor counts and affinity MUST describe eight guest cores in one group, independently of the execution owner's host CPU. A Windows version, date offset or variable the player sets MUST reach every process of the session. It MUST NOT outlast the session.
 **Verification**: Test
 
@@ -704,10 +738,10 @@ A choice MUST apply once, so its target is never replaced again. A choice MUST N
 
 ### WINE-MEDIA-8 Native DirectShow graphs
 
-**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed RGB frames over `IMemInputPin`.
+**Rule**: Wine's `quartz.dll` MUST activate DirectShow classes, including VMR-7, through `adv_dx::dshow`, with the DMO wrapper via `qasf.dll` and EVR via `evr.dll`. Native file graphs MUST decode through `adv_device` and mix audio through the session's native DirectSound service. Host video renderers MUST accept pushed uncompressed frames over `IMemInputPin`.
 **Verification**: Test
 
-Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed RGB frames to presentation frames.
+Windowless VMR-7 (`CLSID_VideoMixingRenderer`) converts pushed uncompressed frames to presentation frames.
 
 ### WINE-MEDIA-9 Native synchronous reader
 
@@ -784,7 +818,7 @@ Native forwarding MUST bind imports through the entering image, and callbacks MU
 **Rule**: DirectMusic software synthesis MUST run through `adv-device::midi::Synth` and the session mixer on host time. Prefixes MUST install a default General MIDI collection when absent without replacing an existing file. Structured MIDI messages, SysEx messages and volume properties MUST control synthesized PCM output.
 **Verification**: Test
 **Basis**: Wine 11.0 `dmsynth.dll`, `dmusic.dll` and `dmloader.dll`.
-The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and audio paths create effect buffers of at least 150 ms.
+The Wine build patches `dmime.dll`. A wave segment whose RIFF size ends inside its data chunk loads, and one without a format or data fails to load. DirectMusic creates a DirectSound 8 device when the game passes none, and audio paths create effect buffers of at least 150 ms. Windows 11 gives the same results.
 
 ## Native XAudio2
 

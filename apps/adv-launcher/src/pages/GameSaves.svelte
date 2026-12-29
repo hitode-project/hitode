@@ -1373,7 +1373,7 @@
     border-bottom: 0;
   }
   .row {
-    min-height: 52px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1381,7 +1381,7 @@
     padding: 6px 0;
   }
   .row.compact {
-    min-height: 44px;
+    min-height: var(--row-height-sm);
     border-bottom: 1px solid var(--line);
   }
   .row.compact:last-child {

@@ -67,6 +67,10 @@ fn checked_range(
     deadline: Option<Instant>,
 ) -> Result<usize, u32> {
     let range = memory.range(addr, len as usize).map_err(|_| FALLBACK)?;
+    // The interpreter compares each element with the watched bytes.
+    if memory.traps(addr, len as usize) {
+        return Err(FALLBACK);
+    }
     let first = range.start / 4096;
     let last = (range.end - 1) / 4096;
     for page in first..=last {
@@ -269,7 +273,9 @@ fn readable_elements(
     let range = memory.range(address, width as usize).ok()?;
     let first = range.start / 4096;
     let last = (range.end - 1) / 4096;
-    if (first..=last).any(|page| !memory.mapped[page] || memory.perms[page] & READ == 0) {
+    if (first..=last).any(|page| !memory.mapped[page] || memory.perms[page] & READ == 0)
+        || memory.traps(address, width as usize)
+    {
         return None;
     }
     let within_page = (range.start % 4096) as u32;

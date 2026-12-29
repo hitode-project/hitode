@@ -126,7 +126,7 @@ export interface Prefs extends DisplayEffects {
   folderAccessHintSeen: boolean;
   /** iOS: the LiveContainer folder-import guidance has been shown. */
   liveContainerImportHintSeen: boolean;
-  /** iOS: permanently dismiss library and game-launch JIT warnings. */
+  /** iOS: hide library and game-launch JIT reminders (toggled by the banner or Settings). */
   hideJitWarnings: boolean;
   /** iOS: permanently dismiss the library's missing memory extension warning. */
   hideMemoryWarning: boolean;

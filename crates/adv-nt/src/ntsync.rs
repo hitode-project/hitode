@@ -75,7 +75,7 @@ pub(crate) struct CompletedWait {
     pub signaler: Option<adv_machine::CtxId>,
 }
 pub(crate) type Completion = Cell<Option<CompletedWait>>;
-struct Waiter {
+pub(crate) struct Waiter {
     objects: Vec<ObjectRef>,
     alert: Option<ObjectRef>,
     owner: u32,
@@ -505,6 +505,10 @@ impl Drop for Waiter {
 }
 
 impl Waiter {
+    pub(crate) fn resume(self) {
+        DEVICE.with_borrow_mut(|device| device.register(self));
+    }
+
     fn acquire(&self) -> Option<(u32, bool)> {
         if self.all {
             if self
@@ -531,7 +535,41 @@ impl Waiter {
             .map(|alert| (self.objects.len() as u32, alert.acquire(self.owner)))
     }
 }
+
+/// A suspended thread cannot acquire an object. Keep the pending wait and
+/// its original deadline with the thread until it resumes (WINE-THR-3).
+pub(crate) fn suspend_wait(owner: u32) -> Option<Waiter> {
+    DEVICE.with_borrow_mut(|device| {
+        let index = device
+            .waiters
+            .iter()
+            .position(|waiter| waiter.owner == owner)?;
+        Some(device.waiters.remove(index))
+    })
+}
+
 impl Device {
+    fn register(&mut self, waiter: Waiter) {
+        let now = if waiter.realtime {
+            self.unix
+        } else {
+            self.monotonic
+        };
+        if let Some(acquired) = waiter.acquire() {
+            waiter.result.set(Some(CompletedWait {
+                result: Ok(acquired),
+                signaler: None,
+            }));
+        } else if waiter.timeout != u64::MAX && waiter.timeout <= now {
+            waiter.result.set(Some(CompletedWait {
+                result: Err(libc::ETIMEDOUT),
+                signaler: None,
+            }));
+        } else {
+            self.waiters.push(waiter);
+        }
+    }
+
     fn wake(&mut self, changed: &ObjectRef, signaler: Option<adv_machine::CtxId>) {
         self.waiters.retain(|waiter| {
             let now = if waiter.realtime {
@@ -667,26 +705,7 @@ pub unsafe fn wait_ioctl(fd: i32, request: u32, args: &WaitArgs) -> Result<Pendi
             timeout: args.timeout,
             realtime: args.flags & 1 != 0,
         };
-        if let Some(acquired) = waiter.acquire() {
-            result.set(Some(CompletedWait {
-                result: Ok(acquired),
-                signaler: None,
-            }));
-        } else if args.timeout != u64::MAX
-            && args.timeout
-                <= if args.flags & 1 != 0 {
-                    device.unix
-                } else {
-                    device.monotonic
-                }
-        {
-            result.set(Some(CompletedWait {
-                result: Err(libc::ETIMEDOUT),
-                signaler: None,
-            }));
-        } else {
-            device.waiters.push(waiter);
-        }
+        device.register(waiter);
         Ok(Pending { result })
     })
 }

@@ -431,11 +431,6 @@ mod tests {
             ..Default::default()
         }) {
             Ok((device, _)) => device,
-            Err(adv_gpu::Error::Unavailable(_))
-                if std::env::var_os("ADV_GPU_REQUIRE_BACKEND").is_none() =>
-            {
-                return;
-            }
             Err(error) => panic!("device: {error}"),
         };
         let depth = Depth(std::sync::Arc::new(DepthBuffer::new(

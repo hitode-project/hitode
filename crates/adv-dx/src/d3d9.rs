@@ -51,11 +51,13 @@ mod targets;
 mod tests;
 mod unchanged;
 mod update_texture;
+mod video;
 use direct::{HotDevice, SharedD3D9};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
+pub use video::process as video_process_blt;
 
 const INVALID: u32 = 0x8876086c;
 const UNAVAILABLE: u32 = 0x8876086a;
@@ -103,7 +105,8 @@ pub struct SurfaceProvider {
     pub repeat: fn(&mut Ext, u32) -> Result<u64, Error>,
     /// The shared serial if this window and front still own the output.
     pub presentation_serial: fn(&Ext, u32, u32) -> Option<u64>,
-    /// Client size, or the size restored by a windowed reset of the named device.
+    /// Client size, zero for an empty client area, or the size restored by a
+    /// windowed reset of the named device.
     pub window: WindowSizeQuery,
     /// A supplied surface counts as visible for pacing when it feeds the compositor.
     /// With no surface, check only the destination window.
@@ -143,31 +146,26 @@ enum Payload {
     Declaration(declaration::Declaration),
     Shader(shaders::Shader),
     StateBlock(Box<shaders::stateblocks::StateBlock>),
-    SwapChain(Id),
+    SwapChain(swapchain::SwapChain),
     Query(queries::Query),
 }
 struct Device {
     extended: bool,
-    present_count: u32,
     max_latency: u32,
     dialect: Dialect,
     /// Direct3D 8 shader and state block handles.
     handles: d3d8::Handles,
     pointer: u32,
     factory: Id,
-    surface: u32,
-    /// Shared surface-store identity, owned exclusively by this device.
-    front: Option<u32>,
-    /// The front of the FLIP queue has back-buffer dimensions, even when
-    /// a rectangle Present composes a differently sized window surface.
-    flip_front: Option<u32>,
-    parameters: D3DPRESENT_PARAMETERS,
+    /// The implicit swap chain.
+    chain: swapchain::Chain,
+    /// Live additional swap chains.
+    additional: Vec<Id>,
     creator: u32,
     preserve_fpu: bool,
     creation: creation::State,
     needs_reset: bool,
-    back_buffer: Option<Id>,
-    extra_back_buffers: Vec<Id>,
+    /// The implicit chain's COM object, once the guest asked for it.
     swap_chain: Option<Id>,
     queries: queries::DeviceState,
     depth_stencil: Option<Id>,
@@ -183,26 +181,7 @@ struct Device {
     recording: Option<shaders::stateblocks::Snapshot>,
     frame: recording::Recording,
     gpu_lost: bool,
-    /// The last refresh boundary, so vsync-locked boundaries keep their phase.
-    boundary: Option<u64>,
     misc: Misc,
-}
-impl Device {
-    fn back_buffer_at(&self, index: u32) -> Option<Id> {
-        if index == 0 {
-            self.back_buffer
-        } else {
-            self.extra_back_buffers.get((index - 1) as usize).copied()
-        }
-    }
-    fn is_back_buffer(&self, id: Id) -> bool {
-        self.back_buffer == Some(id) || self.extra_back_buffers.contains(&id)
-    }
-    fn all_back_buffers(&self) -> impl Iterator<Item = Id> + '_ {
-        self.back_buffer
-            .into_iter()
-            .chain(self.extra_back_buffers.iter().copied())
-    }
 }
 #[cfg(test)]
 impl Device {
@@ -369,12 +348,13 @@ enum Operation {
     },
     Present {
         owner: Id,
+        target: swapchain::SwapTarget,
         hwnd: u32,
         token: u64,
         surface: u32,
         deadline: Option<u64>,
         repeat_slot: Option<pacing::Slot>,
-        copy: Option<(Id, presentation::Copy)>,
+        copy: Option<presentation::Copy>,
     },
     Upload {
         resource: Id,
@@ -388,8 +368,9 @@ enum Operation {
     },
     Copy {
         source: adv_device::gpu::Image,
-        rectangle: adv_device::surface::Rect,
+        mapping: adv_device::gpu::BlitMapping,
         destination: Target,
+        /// The part of the mapped destination that is written.
         region: adv_device::surface::Rect,
         filter: adv_device::gpu::Filter,
         resources: [Id; 2],
@@ -663,7 +644,7 @@ fn child_owner(payload: &Payload) -> Option<Id> {
         Payload::Declaration(r) => r.device,
         Payload::Shader(r) => r.device,
         Payload::StateBlock(r) => r.device,
-        Payload::SwapChain(device) => *device,
+        Payload::SwapChain(chain) => chain.device(),
         Payload::Query(q) => q.device,
         _ => return None,
     })
@@ -728,15 +709,13 @@ fn register_base(env: &mut Env<'_>, id: Id, iid: Iid, pointer: u32) -> bool {
 }
 fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
     // Interfaces, not the payload's pointer field, name every registration.
-    let mut resource_id = None;
+    let mut child = None;
     if let Some(owner) = child_owner(&destroyed.value)
         && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner)
     {
         for pointer in &destroyed.interfaces {
             let id = d.hot.borrow_mut().remove_child(*pointer);
-            if matches!(&destroyed.value, Payload::Resource(r) if r.pointer == *pointer) {
-                resource_id = id;
-            }
+            child = child.or(id);
         }
     }
 
@@ -776,30 +755,32 @@ fn destroy(env: &mut Env<'_>, destroyed: Destroyed<Payload>) {
             shaders::stateblocks::release_snapshot(env, recording);
         }
         d3d8::release_handles(env, device.handles);
-        for binding in [texture, device.back_buffer, device.swap_chain]
+        for binding in [texture, device.chain.back_buffer, device.swap_chain]
             .into_iter()
             .flatten()
-            .chain(device.extra_back_buffers)
+            .chain(device.chain.extra_back_buffers)
         {
             if let Some(Some(resource)) = com(env).release_internal(&mut env.sys.objects, binding) {
                 destroy(env, resource);
             }
         }
-        let _ = (provider.remove)(env.ext, env.cpu, device.surface);
-        presentation::release(env, device.front);
-        presentation::release(env, device.flip_front);
+        let _ = (provider.remove)(env.ext, env.cpu, device.chain.surface);
+        presentation::release(env, device.chain.front);
+        presentation::release(env, device.chain.flip_front);
         if let Some(released) = com(env).release_identity(&mut env.sys.objects, device.factory)
             && let Some(factory) = released.destroyed
         {
             destroy(env, factory);
         }
     } else if let Payload::Resource(resource) = destroyed.value {
-        recording::forget(env, resource.device, resource_id, resource.pointer);
+        recording::forget(env, resource.device, child, resource.pointer);
         resources::destroy(env, resource);
     } else if let Payload::Buffer(buffer) = destroyed.value {
         buffers::destroy(env, buffer);
     } else if let Payload::Query(q) = destroyed.value {
         queries::destroy(env, q);
+    } else if let Payload::SwapChain(chain) = destroyed.value {
+        swapchain::destroy(env, child, chain);
     } else if let Payload::StateBlock(block) = destroyed.value {
         {
             let mut shared = env.ext.get::<State>().shared.borrow_mut();
@@ -1198,15 +1179,13 @@ fn normalize(
         parameters.hDeviceWindow,
         windowed_reset,
     )
+    .filter(|&(width, height)| width != 0 && height != 0)
     .ok_or(INVALID)?;
     if parameters.BackBufferWidth == 0 {
         parameters.BackBufferWidth = width;
     }
     if parameters.BackBufferHeight == 0 {
         parameters.BackBufferHeight = height;
-    }
-    if parameters.BackBufferWidth == 0 || parameters.BackBufferHeight == 0 {
-        return Err(INVALID);
     }
     if parameters.BackBufferFormat == 0 {
         parameters.BackBufferFormat = 22;
@@ -1358,22 +1337,17 @@ fn create_device_from(
     let hot = Rc::new(RefCell::new(HotDevice::new(fixed)));
     let device = Device {
         extended,
-        present_count: 0,
         max_latency: ex::DEFAULT_LATENCY,
         dialect,
         handles: d3d8::Handles::default(),
         pointer: 0,
         factory,
-        surface,
-        front: None,
-        flip_front: None,
-        parameters: normalized,
+        chain: swapchain::Chain::new(normalized, surface),
+        additional: Vec::new(),
         creator: env.context,
         preserve_fpu: flags & 2 != 0,
         creation,
         needs_reset: false,
-        back_buffer: None,
-        extra_back_buffers: Vec::new(),
         swap_chain: None,
         queries: queries::DeviceState::default(),
         depth_stencil: None,
@@ -1385,7 +1359,6 @@ fn create_device_from(
         recording: None,
         frame: recording::Recording::default(),
         gpu_lost: false,
-        boundary: None,
         misc: Misc::default(),
     };
     let Some((pointer, id)) = object(
@@ -1430,8 +1403,8 @@ fn create_device_from(
         }
     };
     if let Some(Payload::Device(device)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
-        device.back_buffer = Some(back_buffer);
-        device.extra_back_buffers = extra_back_buffers;
+        device.chain.back_buffer = Some(back_buffer);
+        device.chain.extra_back_buffers = extra_back_buffers;
     }
     targets::refresh_hot_id(env, id);
     let depth = match depth::implicit(env, id, normalized) {
@@ -1559,11 +1532,11 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if d.creator != env.context || d.hot.borrow().scene {
         return Outcome::Return(INVALID);
     }
-    let focus = d.parameters.hDeviceWindow;
+    let focus = d.chain.parameters.hDeviceWindow;
     let preserve_fpu = d.preserve_fpu;
-    let surface = d.surface;
-    let old_buffer = d.back_buffer;
-    let old_extra_buffers = d.extra_back_buffers.clone();
+    let surface = d.chain.surface;
+    let old_buffer = d.chain.back_buffer;
+    let old_extra_buffers = d.chain.extra_back_buffers.clone();
     let old_depth = d.depth_stencil;
     let extended = d.extended;
     let old_texture = if extended {
@@ -1571,8 +1544,8 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     } else {
         d.hot.borrow().texture
     };
-    let old_front = d.front;
-    let old_flip_front = d.flip_front;
+    let old_front = d.chain.front;
+    let old_flip_front = d.chain.flip_front;
     let device_id = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .unwrap();
@@ -1580,8 +1553,11 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
     if !extended {
         let outstanding_default = d.hot.borrow().children.values().any(|&id| {
             com.references(&env.sys.objects, id).is_some_and(|n| n != 0)
-                && matches!(com.get_identity(&env.sys.objects, id),
-                Some(Payload::Resource(r)) if r.desc.Pool == 0)
+                && match com.get_identity(&env.sys.objects, id) {
+                    Some(Payload::Resource(r)) => r.desc.Pool == 0,
+                    Some(Payload::SwapChain(swapchain::SwapChain::Additional(_))) => true,
+                    _ => false,
+                }
         });
         // Direct3D 8 state blocks are handles that survive Reset; a Direct3D 8
         // Reset that cannot proceed reports the device lost, not an invalid call.
@@ -1700,13 +1676,12 @@ fn reset_from(env: &mut Env<'_>, this: GuestPtr<()>, parameters: d3d8::Presentat
         }
     }
     if let Some(Payload::Device(d)) = com.get_identity_mut(&mut env.sys.objects, device_id) {
-        d.surface = replacement;
-        d.boundary = None;
-        d.parameters = normalized;
-        d.front = None;
-        d.flip_front = None;
-        d.back_buffer = Some(new_buffer);
-        d.extra_back_buffers = new_extra_buffers;
+        d.chain = swapchain::Chain {
+            back_buffer: Some(new_buffer),
+            extra_back_buffers: new_extra_buffers,
+            present_count: d.chain.present_count,
+            ..swapchain::Chain::new(normalized, replacement)
+        };
         d.depth_stencil = new_depth;
         d.needs_reset = false;
         d.gpu_lost = false;
@@ -1808,6 +1783,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             .map(|()| Completion::Command),
         Operation::Present {
             owner,
+            target,
             hwnd,
             surface,
             deadline,
@@ -1815,8 +1791,8 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
             ..
         } => {
             gpu.set_base_video(crate::dshow::presented_video(env, owner.key()));
-            let result = if let Some((device, copy)) = copy {
-                presentation::execute(env, &mut gpu, *device, *hwnd, *surface, *copy)
+            let result = if let Some(copy) = copy {
+                presentation::execute(env, &mut gpu, *owner, *target, *hwnd, *surface, *copy)
             } else {
                 let (rotate, damage) = match com(env).get_identity(&env.sys.objects, *owner) {
                     Some(Payload::Device(d)) => (d.frame.rotate, recording::changed(&d.frame)),
@@ -1871,14 +1847,23 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
         }
         Operation::Copy {
             source,
-            rectangle,
+            mapping,
             destination,
             region,
             filter,
             ..
-        } => gpu
-            .blit(source, *rectangle, &destination.image, *region, *filter)
-            .map(|()| Completion::Command),
+        } => if mapping.fills(*region) {
+            gpu.blit(
+                source,
+                mapping.source_rect(),
+                &destination.image,
+                *region,
+                *filter,
+            )
+        } else {
+            gpu.blit_mapped(source, *mapping, &destination.image, *region, *filter)
+        }
+        .map(|()| Completion::Command),
         Operation::Flush { .. } => unreachable!("flush is executed by the recording owner"),
     };
     env.ext.get_mut::<State>().gpu = Some(gpu);
@@ -1988,6 +1973,10 @@ fn dispatch_now(env: &mut Env<'_>, owner: Id, operation: Operation) -> Outcome {
             }
             let resources = match &operation {
                 Operation::Copy { resources, .. } => resources.map(Some),
+                Operation::Present {
+                    target: swapchain::SwapTarget::Additional(chain),
+                    ..
+                } => [Some(*chain), None],
                 _ => [None; 2],
             };
             let mut retained = [None; 2];
@@ -2253,13 +2242,56 @@ fn present_with_flags(
     dirty: GuestPtr<()>,
     flags: u32,
 ) -> Outcome {
-    let Some(d) = device(env, this.addr()) else {
-        return Outcome::Return(INVALID);
-    };
-    if d.hot.borrow().scene {
+    if device(env, this.addr()).is_none() {
         return Outcome::Return(INVALID);
     }
-    let parameters = d.parameters;
+    let id = com(env)
+        .identity::<Payload>(&env.sys.objects, this.addr())
+        .unwrap();
+    present_chain(
+        env,
+        id,
+        swapchain::SwapTarget::Implicit,
+        source,
+        destination,
+        override_window,
+        dirty,
+        flags,
+    )
+}
+
+fn present_chain(
+    env: &mut Env<'_>,
+    id: Id,
+    target: swapchain::SwapTarget,
+    source: GuestPtr<RECT>,
+    destination: GuestPtr<RECT>,
+    override_window: Handle,
+    dirty: GuestPtr<()>,
+    flags: u32,
+) -> Outcome {
+    let Some(Payload::Device(d)) = com(env).get_identity(&env.sys.objects, id) else {
+        return Outcome::Return(INVALID);
+    };
+    // An additional chain presents inside a scene as well.
+    if target == swapchain::SwapTarget::Implicit && d.hot.borrow().scene {
+        return Outcome::Return(INVALID);
+    }
+    let device_pointer = d.pointer;
+    let extended = d.extended;
+    let gpu_lost = d.gpu_lost;
+    let needs_reset = d.needs_reset;
+    let active = d.frame.active.is_some();
+    let max_latency = d.max_latency;
+    let Some(chain) = swapchain::chain(env, id, target) else {
+        return Outcome::Return(INVALID);
+    };
+    let (parameters, surface, previous) = (chain.parameters, chain.surface, chain.boundary);
+    let (front, flip_front) = (chain.front, chain.flip_front);
+    let locked = chain.all_back_buffers().any(|buffer| {
+        matches!(com(env).get_identity(&env.sys.objects, buffer),
+            Some(Payload::Resource(r)) if resources::locked(env, r))
+    });
     let copy = match presentation::validate(
         env,
         parameters,
@@ -2271,27 +2303,20 @@ fn present_with_flags(
         Ok(copy) => copy,
         Err(error) => return Outcome::Return(error),
     };
-    let d = device(env, this.addr()).unwrap();
-    if d.all_back_buffers().any(|id| {
-        matches!(com(env).get_identity(&env.sys.objects, id),
-            Some(Payload::Resource(r)) if resources::locked(env, r))
-    }) {
+    if locked {
         return Outcome::Return(INVALID);
     }
-    let surface = d.surface;
-    let previous = d.boundary;
     let provider = env.ext.get::<State>().provider;
-    let extended = d.extended;
     let no_wait = flags & ex::DONOTWAIT != 0;
     let no_flip = flags & ex::DONOTFLIP != 0;
     if no_flip && parameters.Windowed != 0 {
         return Outcome::Return(INVALID);
     }
-    if d.gpu_lost || (extended && d.needs_reset) {
+    if gpu_lost || (extended && needs_reset) {
         return Outcome::Return(DEVICE_LOST);
     }
     let visible_surface = if copy.is_some() || parameters.SwapEffect == 2 {
-        d.front.or(d.flip_front).unwrap_or(surface)
+        front.or(flip_front).unwrap_or(surface)
     } else {
         surface
     };
@@ -2300,7 +2325,7 @@ fn present_with_flags(
             .ext
             .get::<State>()
             .fullscreen
-            .is_some_and(|owner| owner != d.pointer)
+            .is_some_and(|owner| owner != device_pointer)
     {
         return Outcome::Return(ex::OCCLUDED);
     }
@@ -2312,13 +2337,11 @@ fn present_with_flags(
     ) == Some(false);
     let occluded = extended && ex::window_occluded(env, parameters.hDeviceWindow);
     if no_wait {
-        if d.frame.active.is_some()
-            || (!hidden && previous.is_some_and(|at| at > env.sys.clock.now_us()))
-        {
+        if active || (!hidden && previous.is_some_and(|at| at > env.sys.clock.now_us())) {
             return Outcome::Return(ex::STILL_DRAWING);
         }
         if let Some(gpu) = env.ext.get::<State>().gpu.as_ref()
-            && let Err(error) = gpu.admit_present_with_limit(d.max_latency, true)
+            && let Err(error) = gpu.admit_present_with_limit(max_latency, true)
         {
             return match error {
                 Error::Busy => Outcome::Return(ex::STILL_DRAWING),
@@ -2365,9 +2388,6 @@ fn present_with_flags(
             (None, None)
         }
     };
-    let id = com(env)
-        .identity::<Payload>(&env.sys.objects, this.addr())
-        .unwrap();
     let deadline = if no_wait { None } else { deadline };
     let submit = move |env: &mut Env<'_>| {
         if no_flip {
@@ -2383,11 +2403,12 @@ fn present_with_flags(
         recording::present_operation(
             env,
             id,
+            target,
             target_hwnd,
             surface,
             deadline,
             repeat_slot,
-            copy.map(|copy| (id, copy)),
+            copy,
         )
     };
     let result = if no_wait {
@@ -2396,9 +2417,9 @@ fn present_with_flags(
         submit(env)
     };
     if !matches!(result, Outcome::Return(hr) if hr != 0)
-        && let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, id)
+        && let Some(chain) = swapchain::chain_mut(env, id, target)
     {
-        d.boundary = next_boundary;
+        chain.boundary = next_boundary;
     }
     if occluded {
         recording::follow(env, result, |_| Outcome::Return(ex::OCCLUDED))

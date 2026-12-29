@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-SES-5
 #[test]
 fn regional_locale_emulation_holds_across_reused_prefix_and_children() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-locale-{}", std::process::id()));
     let game = root.join("game");
     std::fs::create_dir_all(&game).unwrap();

@@ -406,7 +406,7 @@
     flex-direction: column;
     gap: 28px;
   }
-  .foot .quiet { margin-left: -10px; }
+  .foot .quiet { margin-left: var(--outdent); }
   .foot {
     position: sticky;
     bottom: 0;
@@ -489,11 +489,8 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    min-height: 48px;
+    min-height: var(--row-height-sm);
     border-bottom: 1px solid var(--line);
-  }
-  .row.sm {
-    min-height: 44px;
   }
   .name {
     flex: 1;
@@ -521,11 +518,11 @@
     color: var(--fg3);
   }
   .act {
-    margin-right: -10px;
+    margin-right: var(--outdent);
     flex: 0 0 auto;
   }
   .pick {
-    margin-left: -10px;
+    margin-left: var(--outdent);
   }
   .ellipsis {
     white-space: nowrap;

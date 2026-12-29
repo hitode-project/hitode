@@ -1,0 +1,7 @@
+{
+  "gpu": true,
+  "spec": ["MEDIA-GRAPH-28", "MEDIA-VIDEO-17", "MEDIA-VIDEO-18"],
+  "exe": "evr_playback.exe",
+  "args": ["--headless-gpu"],
+  "seconds": 60
+}

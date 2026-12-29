@@ -9,10 +9,11 @@
 
 use adv_cpu::backend::{GuestExt, Reg};
 use adv_machine::layout::teb;
-use adv_machine::{Conv, Env, Outcome};
+use adv_machine::{Conv, CtxId, Env, Outcome};
 use adv_nt::memory::{self, Memory};
 use adv_nt::process::Ntdll;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,10 @@ pub fn function(name: &str) -> Option<Function> {
         "gethostname" => (cdecl(2), gethostname),
         "getaddrinfo" => (cdecl(4), getaddrinfo),
         "gethostbyname_r" => (cdecl(6), gethostbyname_r),
+        "__res_state" => (cdecl(0), res_state),
+        "__res_init" => (cdecl(0), res_init),
+        "__h_errno_location" => (cdecl(0), h_errno_location),
+        "res_query" => (cdecl(5), res_query),
         "hypot" => (cdecl(4), hypot),
         "roundf" => (cdecl(1), roundf),
         "sincos" => (cdecl(4), sincos),
@@ -620,6 +625,72 @@ fn gethostbyname_r(env: &mut Env<'_>) -> Outcome {
     Outcome::Return(0)
 }
 
+/// glibc's `RES_INIT | RES_RECURSE | RES_DEFNAMES | RES_DNSRCH`.
+const RES_OPTIONS: u32 = 0x2c1;
+/// The size of glibc's i386 `struct __res_state`, which `h_errno` follows.
+const RES_STATE_SIZE: u32 = 512;
+
+/// Each thread's resolver state, by context.
+#[derive(Default)]
+struct Resolver(HashMap<CtxId, u32>);
+
+fn resolver(env: &mut Env<'_>) -> Result<u32, Outcome> {
+    let context = env.context;
+    if let Some(&state) = env.ext.get_or_default::<Resolver>().0.get(&context) {
+        return Ok(state);
+    }
+    let memory = env.ext.get_or_default::<Memory>();
+    let state = memory::allocate_committed(env.cpu, &mut env.sys.vm, memory, 0x1000)
+        .ok_or_else(|| Outcome::Fail("__res_state: no memory".into()))?;
+    env.ext
+        .get_or_default::<Resolver>()
+        .0
+        .insert(context, state);
+    Ok(state)
+}
+
+fn res_state(env: &mut Env<'_>) -> Outcome {
+    resolver(env).map_or_else(|fail| fail, Outcome::Return)
+}
+
+/// Without a configured server, glibc names the one at 127.0.0.1.
+fn res_init(env: &mut Env<'_>) -> Outcome {
+    let state = match resolver(env) {
+        Ok(state) => state,
+        Err(fail) => return fail,
+    };
+    let fields = [
+        5, // retrans
+        2, // retry
+        RES_OPTIONS,
+        1,           // nscount
+        0x3500_0002, // nsaddr_list[0]: AF_INET, port 53
+        0x0100_007f,
+    ]
+    .map(u32::to_le_bytes);
+    match env.cpu.write(state, fields.as_flattened()) {
+        Ok(()) => Outcome::Return(0),
+        Err(_) => Outcome::Return(u32::MAX),
+    }
+}
+
+fn h_errno_location(env: &mut Env<'_>) -> Outcome {
+    resolver(env).map_or_else(|fail| fail, |state| Outcome::Return(state + RES_STATE_SIZE))
+}
+
+/// A session resolves no names.
+fn res_query(env: &mut Env<'_>) -> Outcome {
+    match resolver(env) {
+        Ok(state) => {
+            let _ = env
+                .cpu
+                .write_u32(state + RES_STATE_SIZE, HOST_NOT_FOUND as u32);
+            Outcome::Return(u32::MAX)
+        }
+        Err(fail) => fail,
+    }
+}
+
 // Mathematics.
 
 fn f64_arg(env: &Env<'_>, index: u32) -> f64 {
@@ -748,6 +819,31 @@ mod tests {
             search_path(None, "libexample.so".into()),
             Path::new("libexample.so")
         );
+    }
+
+    // spec: WINE-SES-4
+    #[test]
+    fn the_resolver_names_only_loopback_and_finds_no_host() {
+        let mut machine = Machine::new(
+            Cpu::new(PARK_ADDR, false).unwrap(),
+            crate::Platform,
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        machine
+            .visit_context(None, |env| {
+                let Outcome::Return(state) = res_state(env) else {
+                    panic!("no state");
+                };
+                assert!(matches!(res_init(env), Outcome::Return(0)));
+                assert_eq!(env.cpu.read_u32(state + 8).unwrap() & 1, 1);
+                assert_eq!(env.cpu.read_u32(state + 12).unwrap(), 1);
+                assert_eq!(env.cpu.read_u32(state + 20).unwrap(), 0x0100_007f);
+                assert!(matches!(res_query(env), Outcome::Return(u32::MAX)));
+                assert!(matches!(h_errno_location(env), Outcome::Return(at)
+                        if env.cpu.read_u32(at).unwrap() == HOST_NOT_FOUND as u32));
+            })
+            .unwrap();
     }
 
     // spec: WINE-UNIX-5

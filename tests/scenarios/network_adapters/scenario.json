@@ -1,0 +1,5 @@
+{
+  "spec": ["NT-NSI-1", "NT-NSI-2"],
+  "exe": "network_adapters.exe",
+  "seconds": 10
+}

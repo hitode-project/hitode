@@ -139,7 +139,6 @@ class AffectedChecks(unittest.TestCase):
             run.side_effect = [subprocess.CompletedProcess([], code) for code in (0, 1, 0)]
             self.assertEqual(check.main(["--affected"]), 1)
             self.assertEqual([call.args[0][1] for call in run.call_args_list], ["check", "clippy", "test"])
-            self.assertEqual(run.call_args.kwargs["env"]["ADV_GPU_REQUIRE_BACKEND"], "1")
             self.assertIn("--tests", run.call_args.args[0])
 
 

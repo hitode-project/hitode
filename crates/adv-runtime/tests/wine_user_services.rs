@@ -97,7 +97,7 @@ fn worker(reference: bool) {
         "user_services.exe"
     };
     let mut done = 0;
-    let Some((result, output)) = common::run_probe_engine(
+    let (result, output) = common::run_probe_engine(
         name,
         true,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -117,9 +117,7 @@ fn worker(reference: bool) {
                 .map_or(0, |audit| audit.done);
         },
         true,
-    ) else {
-        return;
-    };
+    );
     eprintln!("{output}");
     assert!(
         matches!(result, RunResult::Exited(0)),
@@ -141,9 +139,7 @@ fn user_reference() {
 // spec: NAT-BODY-18, A64-CALL-5, A64-CALL-6, PROC-CLOCK-7
 #[test]
 fn user_services_preserve_windows_empty_queue_behavior() {
-    if wine::wine().is_none() {
-        return;
-    }
+    wine::wine();
     for name in ["user_native", "user_reference"] {
         let output = std::process::Command::new(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/test-timeout.sh"),

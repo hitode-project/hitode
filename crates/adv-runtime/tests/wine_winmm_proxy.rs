@@ -19,9 +19,7 @@ mod wine {
 // spec: WINE-AUD-11
 #[test]
 fn winmm_application_proxy_uses_all_multimedia_api_sets() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-winmm-proxy-{}", std::process::id()));
     let game = root.join("probe");
     std::fs::create_dir_all(&game).unwrap();

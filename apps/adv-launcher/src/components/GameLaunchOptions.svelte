@@ -182,11 +182,11 @@
     border-bottom: 1px solid var(--line);
   }
   summary {
-    min-height: var(--setting-row-height);
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: var(--text-lead);
+    font-size: var(--row-size);
     cursor: pointer;
   }
   summary::-webkit-details-marker {

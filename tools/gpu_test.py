@@ -4,9 +4,9 @@
   python3 tools/gpu_test.py host [FILTER ...]      # macOS Metal, or Linux with VK_ICD_FILENAMES
   python3 tools/gpu_test.py android [FILTER ...]   # the adb device (ANDROID_SERIAL picks one)
 
-Every suite is built with its features and run with ADV_GPU_REQUIRE_BACKEND=1,
-so a missing GPU fails instead of skipping. FILTERs go to every test binary, and
-so does what follows `--`, such as `-- --skip d3d11 --nocapture`.
+Every suite is built with its features, and fails without a GPU. FILTERs go to
+every test binary, and so does what follows `--`, such as
+`-- --skip d3d11 --nocapture`.
 --suite PACKAGE:TARGET runs one binary of any workspace package and repeats;
 adv-cpu-a64:adv_cpu_a64 is the CPU suite. Each binary's output is kept in
 target/gpu-test/<suite>.log; the console shows its failures.
@@ -137,7 +137,7 @@ def main():
     if any(":" not in suite for suite in args.suite or []):
         parser.error("--suite requires PACKAGE:TARGET")
     root = Path(__file__).resolve().parents[1]
-    env = dict(os.environ, ADV_GPU_REQUIRE_BACKEND="1")
+    env = dict(os.environ)
     os.chdir(root)
 
     def build(target=None):
@@ -166,7 +166,6 @@ def main():
             # Trace fixtures need a writable target on the device, independent
             # of the build host's embedded Cargo manifest directory.
             results.append(run(name, ["adb", "shell", f"cd {REMOTE} && CARGO_TARGET_DIR={REMOTE}/target "
-                                      "ADV_GPU_REQUIRE_BACKEND=1 "
                                       f"ADV_TEST_FIXTURES={REMOTE}/fixtures "
                                       f"./{path.name} {shlex.join(options)}"]))
     if not results:

@@ -6,6 +6,7 @@
 //! Lock starts ahead of play and excludes play, even when split at ring end.
 use crate::{
     actor::{AudioEvent, Mix, Retired},
+    effects::{Chain, Effect},
     lane::Lane,
     position::{Anchor, PositionMap},
     resample::{Converter, PAST_FRAMES},
@@ -30,6 +31,10 @@ pub(crate) enum RingItem {
     Mark(Mark),
     /// A new source rate and its converter.
     Retune(u32, Converter),
+    /// New effects over the source frames, or none.
+    Effects(Option<Box<Chain>>),
+    /// New parameters of the effect at an index.
+    Effect(usize, Effect),
 }
 /// Source frames fed to the converter that a ring keeps, to prime the next
 /// one. It covers the converter's read-ahead for a 200 kHz source mixed at
@@ -487,6 +492,8 @@ pub struct RingVoice {
     items: Option<Lane<RingItem>>,
     /// Where it reads its source frames from.
     source: Source,
+    /// What each source frame goes through once, on its way to the converter.
+    effects: Option<Box<Chain>>,
     frequency: u32,
     converter: Converter,
     phase: u64,
@@ -576,6 +583,7 @@ impl RingVoice {
             },
             lead: Default::default(),
             items: None,
+            effects: None,
             frequency: config.frequency,
             converter: Converter::new(config.frequency, config.output_rate)?,
             phase: 0,
@@ -655,6 +663,9 @@ impl RingVoice {
         self.lag = self.phase.wrapping_sub(frame << 32) as i64;
         self.source.staged_valid.fill(0);
         self.source.staged_missing.fill(0);
+        if let Some(effects) = &mut self.effects {
+            effects.reset();
+        }
     }
     fn is_staged_valid(&self, frame: u64) -> bool {
         if self.source.staged.is_empty()
@@ -873,6 +884,7 @@ impl RingVoice {
             history,
             history_range,
             source,
+            effects,
             ..
         } = self;
         let mut frame = from;
@@ -887,15 +899,33 @@ impl RingVoice {
                     return [0.0; 2];
                 }
                 frame += 1;
-                let sample = source.read(source_frame, total);
-                Self::record(history, history_range, source_frame, sample);
-                sample
+                Self::feed(source, effects, history, history_range, source_frame, total)
             });
         }
         *converter_frame = frame;
         let step = (u64::from(self.frequency) << 32) / u64::from(self.converter.rate);
         let primed = (from << 32).wrapping_add(skip.wrapping_mul(step));
         self.lag = self.phase.wrapping_sub(primed) as i64;
+    }
+    /// The source frame `frame` for the converter, kept to prime a later one.
+    /// A frame fed again after a rate change keeps what its effects made of it.
+    fn feed(
+        source: &Source,
+        effects: &mut Option<Box<Chain>>,
+        history: &mut [[f32; 2]],
+        range: &mut std::ops::Range<u64>,
+        frame: u64,
+        total: u64,
+    ) -> [f32; 2] {
+        let mut sample = source.read(frame, total);
+        if let Some(effects) = effects {
+            if range.contains(&frame) {
+                return history[frame as usize & (HISTORY - 1)];
+            }
+            sample = effects.process(sample);
+        }
+        Self::record(history, range, frame, sample);
+        sample
     }
     /// Keep `sample`, fed as source frame `frame`, to prime a later
     /// converter. A frame out of sequence starts the run anew.
@@ -1112,6 +1142,17 @@ impl RingVoice {
                 let result = retired.push(Retired::Converter(old));
                 debug_assert!(result.is_ok());
             }
+            RingItem::Effects(effects) => {
+                if let Some(old) = std::mem::replace(&mut self.effects, effects) {
+                    let result = retired.push(Retired::Effects(old));
+                    debug_assert!(result.is_ok());
+                }
+            }
+            RingItem::Effect(index, effect) => {
+                if let Some(effects) = &mut self.effects {
+                    effects.set(index, effect);
+                }
+            }
         }
     }
     /// Mix one block into `mix`, then publish to `state` the position it
@@ -1321,8 +1362,14 @@ impl RingVoice {
                     missing[index / 64] |= 1 << (index % 64);
                 }
             }
-            let sample = self.source.read(frame, total);
-            Self::record(&mut self.history, &mut self.history_range, frame, sample);
+            let sample = Self::feed(
+                &self.source,
+                &mut self.effects,
+                &mut self.history,
+                &mut self.history_range,
+                frame,
+                total,
+            );
             if self.gain_frames != 0 {
                 for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
                     *gain += (target - *gain) / self.gain_frames as f32;
@@ -1403,14 +1450,14 @@ impl RingVoice {
                     return [0.0; 2];
                 }
                 self.converter_frame += 1;
-                let sample = self.source.read(source_frame, total);
-                Self::record(
+                Self::feed(
+                    &self.source,
+                    &mut self.effects,
                     &mut self.history,
                     &mut self.history_range,
                     source_frame,
-                    sample,
-                );
-                sample
+                    total,
+                )
             });
             for (gain, target) in self.gain.iter_mut().zip(self.target_gain) {
                 if self.gain_frames != 0 {
@@ -1567,6 +1614,69 @@ mod tests {
             let sample = (value * 32767.0).round() as i16;
             sample.to_le_bytes()[index % 2]
         }
+    }
+
+    /// Float mono frames.
+    struct Frames(Vec<f32>);
+    impl SharedReadView for Frames {
+        fn len(&self) -> usize {
+            self.0.len() * 4
+        }
+        fn load_u8(&self, index: usize) -> u8 {
+            self.0[index / 4].to_le_bytes()[index % 4]
+        }
+    }
+
+    // spec: DEV-AUDIO-15
+    #[test]
+    fn effects_run_once_over_each_source_frame_before_the_rate() {
+        let echo = [Effect::Echo(crate::effects::Echo {
+            wet_dry_mix: 50.0,
+            feedback: 50.0,
+            left_ms: 10.0,
+            right_ms: 10.0,
+            swap: false,
+        })];
+        let dry: Vec<f32> = (0..22050)
+            .map(|frame| 0.5 * (frame as f32 * 0.05).sin())
+            .collect();
+        let mut chain = Chain::new(&echo, 1, 22050);
+        let wet = dry.iter().map(|&s| chain.process([s; 2])[0]).collect();
+        let voice = |frames: Vec<f32>| {
+            RingVoice::new(RingConfig {
+                bytes: frames.len() as u32 * 4,
+                view: Arc::new(Frames(frames)),
+                channels: 1,
+                bits: 32,
+                float: true,
+                frequency: 22050,
+                output_rate: 44100,
+                notifications: Vec::new(),
+            })
+            .unwrap()
+        };
+        let run = |voice: &mut RingVoice| {
+            let mut sound = Vec::new();
+            for frequency in [22050, 44100, 30000, 22050] {
+                drop(voice.retune(frequency, Converter::new(frequency, 44100).unwrap()));
+                let mut block = [0.0; 1024];
+                voice.render(&mut block, 2, 44100, &mut [0; 4]);
+                sound.extend(block);
+            }
+            sound
+        };
+        let mut plain = voice(wet);
+        let mut effected = voice(dry);
+        effected.effects = Some(Box::new(Chain::new(&echo, 1, 22050)));
+        plain.play(false);
+        effected.play(false);
+        let expected = run(&mut plain);
+        assert!(expected.iter().any(|sample| sample.abs() > 0.1));
+        assert_eq!(run(&mut effected), expected);
+        // A seek forgets the echoes so far.
+        plain.set_position(0);
+        effected.set_position(0);
+        assert_eq!(run(&mut effected), run(&mut plain));
     }
 
     // spec: DEV-AUDIO-2

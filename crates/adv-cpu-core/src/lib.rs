@@ -12,6 +12,7 @@ mod code_image;
 pub mod code_pool;
 #[doc(hidden)]
 pub mod cpu_profile;
+mod data_breakpoint;
 pub mod dual_view;
 pub mod engine;
 pub mod execution_abi;

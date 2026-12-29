@@ -18,7 +18,7 @@
 
 <style>
   .row {
-    min-height: 56px;
+    min-height: var(--row-height);
     display: flex;
     align-items: center;
     gap: 12px;
@@ -31,14 +31,11 @@
     display: flex;
     flex-direction: column;
     gap: 2px;
-    font-size: 14px;
+    font-size: var(--row-size);
     color: var(--fg);
   }
   .meta {
     font-size: 12px;
     color: var(--fg3);
-  }
-  :global(:root[data-device="phone"]) .t {
-    font-size: 15px;
   }
 </style>

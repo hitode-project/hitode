@@ -15,6 +15,24 @@ This spec covers the NT services `adv-nt` provides to Wine's Windows DLLs. [wine
 The NT platform serves the Wine AFD send, receive and available-byte queries. The
 server retains ownership of the sockets, readiness queues and completion state.
 
+## Network configuration
+
+### NT-NSI-1 Network configuration device
+
+**Rule**: `\??\Nsi` MUST answer Wine's enumeration and parameter requests for interfaces, addresses, neighbors and routes. Other tables and requests MUST fail with `STATUS_NOT_SUPPORTED`. A change notification MUST stay pending until it is cancelled.
+**Verification**: Test
+**Basis**: Wine 11 `dlls/nsiproxy.sys`.
+
+Wine serves this device from a driver process, and a machine holds one process.
+The platform registers the device with the server on its first open instead.
+Each process has a device of its own, since the processes of a session share the
+server's namespace and each answers only its own requests.
+
+### NT-NSI-2 Fixed network identity
+
+**Rule**: The device MUST show the loopback interface and one disconnected Ethernet adapter. The adapter's hardware address MUST be locally administered and the same on every host.
+**Verification**: Test
+
 ## NT files
 
 NT services follow Wine 11.0's argument checks, server requests and status codes.
@@ -122,6 +140,10 @@ An allocation without a base MUST be placed first-fit bottom-up from the lowest 
 Control-flow-guard protection bits MUST follow Windows. Allocation accepts `PAGE_TARGETS_INVALID` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER`. A protection change accepts `PAGE_TARGETS_NO_UPDATE` and `0x20000000` with an executable protection; with any other protection the status is `STATUS_INVALID_PARAMETER_4`. Accepted bits MUST NOT be stored in the page protection.
 **Verification**: Test
 
+`NtSetLdtEntries` MUST publish Wine's i386 selector bases and packed limits and flags through `PEB.SpareUlongs[0]`. A selector above 0xffff MUST reject both updates with `STATUS_INVALID_LDT_DESCRIPTOR`. A zero selector leaves the table unchanged.
+
+When Wine requests its DOS area at address 1 with a rounded extent of 0x110000, the allocation MUST relocate around existing low mappings.
+
 ### NT-SYS-3 Guest system state
 
 **Rule**: Locale and execution-state updates MUST affect only guest state. License queries MUST read `\Registry\Machine\Software\Wine\LicenseInformation` with Wine's type and length reporting.
@@ -134,7 +156,7 @@ Control-flow-guard protection bits MUST follow Windows. Allocation accepts `PAGE
 
 ### NT-SYS-5 System stubs
 
-**Rule**: Fixed system stubs MUST retain Wine 11.0 statuses and output writes. Syscall-table stubs MUST raise Wine's noncontinuable stub exception. Unsupported LDT updates MUST return `STATUS_NOT_IMPLEMENTED`.
+**Rule**: Fixed system stubs MUST retain Wine 11.0 statuses and output writes. Syscall-table stubs MUST raise Wine's noncontinuable stub exception.
 **Verification**: Review — the implementations are compared with Wine's Unix sources and syscall stub table.
 
 ### NT-SYS-6 Exception stack exhaustion

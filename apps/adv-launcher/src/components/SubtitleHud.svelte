@@ -797,7 +797,7 @@
       <div class="body">
         <section class="reading scroll" bind:this={readingSection} {@attach selectable}>
           <div class="heading">
-            <Icon name="captions" />{t("原文")}
+            <Icon name="captions" />{choosing ? t("预览") : t("原文")}
             <span>{visible?.source ?? ""}</span>
             {#if tab === "text" && (live || selected || history.length)}
               <button class="quiet" onclick={review} aria-pressed={browsing}>

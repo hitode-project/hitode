@@ -121,7 +121,7 @@ Suspension retains the lifecycle state to restore, including foreground/backgrou
 
 ### AND-APP-17 Managed game files
 
-**Rule**: Managed copies MUST open through a separate Files root. The provider MUST NOT rename or delete top-level copies.
+**Rule**: Managed copies MUST open through a separate Files root, and games installed in drive C: through the drive root. The provider MUST NOT rename or delete top-level copies.
 **Applies to**: Android
 **Verification**: Test — opening folders in the system Files app also requires device review.
 

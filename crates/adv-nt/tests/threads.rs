@@ -9,9 +9,7 @@ use adv_machine::RunResult;
 // spec: WINE-THR-1, WINE-THR-2, SRV-CHAN-1
 #[test]
 fn threads_wait_wake_and_run_an_apc() {
-    let Some((result, output)) = common::run_probe("gate2.exe", false) else {
-        return;
-    };
+    let (result, output) = common::run_probe("gate2.exe", false);
     // It exits with 0 only when every step did what Windows does.
     assert!(matches!(result, RunResult::Exited(0)), "{result:?}");
     assert_eq!(

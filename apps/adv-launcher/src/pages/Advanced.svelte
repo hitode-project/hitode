@@ -252,7 +252,7 @@
 
 <style>
   h2 { margin: 0 0 8px; font-size: 16px; }
-  .row { display: flex; align-items: center; gap: 12px; min-height: 60px; padding-block: 10px; box-sizing: border-box; font-size: 15px; flex-wrap: wrap; }
+  .row { display: flex; align-items: center; gap: 12px; min-height: var(--row-height); padding-block: 10px; box-sizing: border-box; font-size: var(--row-size); flex-wrap: wrap; }
   .t { flex: 1 1 auto; min-width: 0; }
   .two { display: flex; flex: 1 1 120px; flex-direction: column; gap: 4px; }
   .meta { font-size: 12px; line-height: 1.5; color: var(--fg3); }

@@ -147,7 +147,7 @@ fn signature<'a>(
         request,
         state,
         target: (
-            d.render_target.or(d.back_buffer),
+            d.render_target.or(d.chain.back_buffer),
             d.depth_stencil,
             key::target_key(&target),
         ),
@@ -341,12 +341,15 @@ fn draw(
     let clear_indexed = request.2.indexed_up();
     let (owner, rests, can_reuse, needs_bind, try_fast) = match device_with_id(env, pointer) {
         Some((owner, d)) => {
-            let rests = d.render_target.or(d.back_buffer).is_some_and(|target| {
-                d.frame.reuse.rests(target)
-                    || (d.frame.reuse.has_resting_buckets(target)
-                        && draw_bucket(d, request)
-                            .is_some_and(|bucket| d.frame.reuse.rests_bucket(target, bucket)))
-            });
+            let rests = d
+                .render_target
+                .or(d.chain.back_buffer)
+                .is_some_and(|target| {
+                    d.frame.reuse.rests(target)
+                        || (d.frame.reuse.has_resting_buckets(target)
+                            && draw_bucket(d, request)
+                                .is_some_and(|bucket| d.frame.reuse.rests_bucket(target, bucket)))
+                });
             let can_reuse = !rests
                 && !d.needs_reset
                 && !d.frame.reuse.disabled
@@ -410,7 +413,7 @@ fn draw(
         }
     };
     let owner = owner.unwrap();
-    let target_id = d.render_target.or(d.back_buffer).unwrap();
+    let target_id = d.render_target.or(d.chain.back_buffer).unwrap();
     let (index_key, expected, cached) = d.frame.reuse.lookup(
         target_id,
         |e| *e.signature == signature && e.indices.as_ref() == indices,

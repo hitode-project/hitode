@@ -1,0 +1,61 @@
+amstream: signal the event of an audio stream sample
+
+A program that updates an audio sample with an event waits for the event.
+The update was refused with E_NOTIMPL. On Windows 11 it returns MS_S_PENDING
+and signals the event once the sample is filled, even when the data is there
+already. Queuing the update clears the event, so a signal left from an earlier
+update does not count for the new one. At the end of the stream the update
+returns MS_S_ENDOFSTREAM and signals the event as well.
+
+--- a/dlls/amstream/audiostream.c
++++ b/dlls/amstream/audiostream.c
+@@ -73,6 +73,7 @@
+     STREAM_TIME start_time;
+     STREAM_TIME end_time;
+     HANDLE update_event;
++    HANDLE external_event;
+ 
+     struct list entry;
+     DWORD length;
+@@ -98,6 +99,7 @@
+ 
+     list_remove(&sample->entry);
+     SetEvent(sample->update_event);
++    if (sample->external_event) SetEvent(sample->external_event);
+ }
+ 
+ static void flush_receive_queue(struct audio_stream *stream)
+@@ -270,12 +272,6 @@
+     if (apc_func)
+     {
+         FIXME("APC support is not implemented!\n");
+-        return E_NOTIMPL;
+-    }
+-
+-    if (event)
+-    {
+-        FIXME("Event parameter support is not implemented!\n");
+         return E_NOTIMPL;
+     }
+ 
+@@ -307,7 +303,9 @@
+     sample->pointer = pointer;
+     sample->position = 0;
+     sample->update_hr = MS_S_PENDING;
++    sample->external_event = event;
+     ResetEvent(sample->update_event);
++    if (event) ResetEvent(event);
+     list_add_tail(&sample->parent->update_queue, &sample->entry);
+ 
+     process_updates(sample->parent);
+@@ -315,7 +313,9 @@
+ 
+     LeaveCriticalSection(&sample->parent->cs);
+ 
+-    if (hr != MS_S_PENDING || (flags & SSUPDATE_ASYNC))
++    /* An event always reports the data, even when it is there already. */
++    if (event && hr == S_OK) return MS_S_PENDING;
++    if (hr != MS_S_PENDING || event || (flags & SSUPDATE_ASYNC))
+         return hr;
+ 
+     WaitForSingleObject(sample->update_event, INFINITE);

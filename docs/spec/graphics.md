@@ -140,7 +140,7 @@ For supported sizes, CheckDeviceFormat and DEFAULT pool creation MUST agree on p
 
 ### GFX-CAP-3 Excluded resources
 
-**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, additional swap chains, slots beyond the second render target, or software-VP large constants.
+**Rule**: The Direct3D 9 front MUST refuse Shader Model 4+, geometry and tessellation shaders, N-patches, and shader ProcessVertices. It MUST NOT advertise cube textures, volume textures, slots beyond the second render target, or software-VP large constants.
 **Verification**: Test
 
 ### GFX-CAP-4 Direct3D 11 capability derivation
@@ -220,7 +220,7 @@ apply the border color per tap, and cube gathers address across face boundaries.
 | Device and parent queries | GetDevice and GetDirect3D return AddRef'd interfaces; resource type matches the concrete object. |
 | Texture levels | GetLevelCount reports the stored mip count, or one for AUTOGENMIPMAP, whose sublevels have no interface, lock or description. Managed LOD clamps to the mip range and returns its previous value; other pools return zero. |
 | Mipmap generation | Caps2 advertises automatic mipmap generation. The default filter is LINEAR and both POINT and LINEAR round-trip. CreateTexture accepts AUTOGENMIPMAP with zero or one level for sampled textures in the default and managed pools and render-target textures in the default pool. BGRA8 and BGRX8 storage get a full chain. Other supported formats keep one level and CheckDeviceFormat reports `D3DOK_NOAUTOGEN`. After a level-zero write or a filter change, the sublevels reflect the new contents and filter by the next draw that samples mipmaps. GenerateMipSubLevels regenerates AUTOGENMIPMAP chains from level zero; other textures and single-level chains are unchanged. |
-| Device queries | One implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
+| Device queries | `GetNumberOfSwapChains` counts only the implicit swap chain. ValidateDevice checks the same active texture operations and arguments as drawing. It reports one pass or rejects an unsupported active argument. |
 | Stored-only state | Gamma ramps, clip status, palettes, current palette, cursor visibility and cursor position belong to the device. ShowCursor returns previous visibility. |
 | Exclusions | Software rasterizer registration returns `D3DERR_NOTAVAILABLE`; P8 textures and GFX-CAP-3 exclusions remain unsupported. |
 
@@ -549,6 +549,14 @@ A disabled color operation or an unbound texture selected by the first color arg
 Plain surfaces with native texels stage dirty regions in packed rows. An outstanding upload MUST NOT require a copy of the entire CPU baseline to update a smaller region. Pending uploads MUST retain immutable pixels through GPU completion. Whole tiles may share immutable rows from up to 16 retained uploads per surface for the next CPU comparison. A partial tile update MUST preserve the baseline outside the lock. Retained staging capacity for these comparisons MUST stay within twice the total size of the covered tiles, counting edge tiles at full size.
 
 R5G6B5 render targets MUST retain 5/6/5 precision for GPU sampling and CPU readback. Clear and ColorFill MUST truncate the same channel bits. Capability checks and creation require backing that supports rendering, blending and filtered sampling.
+
+### GFX-COPY-5 Scaling into plain surfaces
+
+**Rule**: StretchRect MUST return `D3DERR_INVALIDCALL` when it would scale into an offscreen plain surface. `IDirectXVideoProcessor::VideoProcessBlt` MUST scale into the surfaces of its video service, whose descriptions report no render-target usage.
+**Verification**: Test
+**Basis**: Observed on Windows 11.
+
+The host draws `VideoProcessBlt` in place of Wine's `dxva2` (NAT-BODY-23).
 
 ### GFX-STATE-1 Neutral fixed state
 

@@ -52,6 +52,7 @@ pub(crate) struct Filter {
     pub source_path: Vec<u16>,
     pub dmo: Option<super::dmo::Dmo>,
     pub vmr: Option<super::vmr::Vmr>,
+    pub evr: Option<super::evr::Evr>,
     /// The controlling outer object of an aggregated filter, and the filter's
     /// own non-delegating IUnknown; both zero otherwise.
     pub outer: u32,
@@ -173,6 +174,17 @@ pub(crate) fn create_vmr_renderer(env: &mut Env<'_>, iid: Iid, outer: u32, outpu
     }
 }
 
+pub(super) fn create_evr_renderer(env: &mut Env<'_>, iid: Iid, outer: u32, output: u32) -> Outcome {
+    create_filter(
+        env,
+        iid,
+        outer,
+        output,
+        Role::VideoRenderer,
+        super::evr::CLSID_ENHANCED_VIDEO_RENDERER,
+    )
+}
+
 /// CoCreateInstance of a host filter. Like Windows, an aggregated filter hands
 /// out only its inner IUnknown.
 pub(super) fn create_filter(
@@ -214,11 +226,24 @@ pub(super) fn new_filter(
     outer: u32,
 ) -> Result<u32, u32> {
     let is_vmr = role == Role::VideoRenderer && clsid == super::vmr::CLSID_VIDEO_MIXING_RENDERER;
+    let is_evr = role == Role::VideoRenderer && clsid == super::evr::CLSID_ENHANCED_VIDEO_RENDERER;
     let faces: &[Face] = match role {
         Role::FileSource => &[Face::BaseFilter, Face::FileSource],
         Role::DmoDecoder => &[Face::BaseFilter, Face::DmoWrapper, Face::PersistStream],
         Role::AudioDecoder => &[Face::BaseFilter, Face::MpegAudioDecoder],
         Role::Splitter => &[Face::BaseFilter, Face::StreamSelect],
+        Role::VideoRenderer if is_evr => &[
+            Face::BaseFilter,
+            Face::EvrGetService,
+            Face::EvrFilterConfig,
+            Face::EvrVideoRenderer,
+            Face::VmrMisc,
+            Face::VmrQuality,
+            Face::VmrStatistics,
+            Face::VmrProperties,
+            Face::MediaSeeking,
+            Face::MediaPosition,
+        ],
         Role::VideoRenderer if is_vmr => &[
             Face::BaseFilter,
             Face::VmrFilterConfig,
@@ -256,7 +281,23 @@ pub(super) fn new_filter(
             *faces.last().unwrap()
         },
     );
-    let vmr = (role == Role::VideoRenderer).then(|| super::vmr::Vmr::new(env));
+    let vmr = if is_evr {
+        Some(super::vmr::Vmr::new_evr(env))
+    } else if role == Role::VideoRenderer {
+        Some(super::vmr::Vmr::new(env))
+    } else {
+        None
+    };
+    let evr = match is_evr.then(|| super::evr::Evr::new(env, base)).transpose() {
+        Ok(evr) => evr,
+        Err(error) => {
+            if let Some(vmr) = vmr {
+                super::vmr::destroyed(env, vmr);
+            }
+            release(env, base);
+            return Err(error);
+        }
+    };
     state(env).filters.insert(
         base,
         Filter {
@@ -270,6 +311,7 @@ pub(super) fn new_filter(
             source_path: Vec::new(),
             dmo: None,
             vmr,
+            evr,
             outer,
             inner,
             position: 0,
@@ -295,6 +337,7 @@ pub(super) fn new_filter(
             (OUTPUT, "Out", MEDIATYPE_AUDIO),
         ],
         Role::AudioRenderer => &[(INPUT, "Audio Input pin (rendered)", MEDIATYPE_AUDIO)],
+        Role::VideoRenderer if is_evr => &[(INPUT, "EVR Input0", MEDIATYPE_VIDEO)],
         Role::VideoRenderer if is_vmr => &[(INPUT, "VMR Input0", MEDIATYPE_VIDEO)],
         Role::VideoRenderer => &[(INPUT, "Video Input pin (rendered)", MEDIATYPE_VIDEO)],
         // Pins follow the decoder chosen by IDMOWrapperFilter::Init.
@@ -332,6 +375,8 @@ pub(super) fn new_pin(
     }
     if dir == INPUT && clsid == super::vmr::CLSID_VIDEO_MIXING_RENDERER {
         faces.extend([Face::VmrAccelerator, Face::VmrOverlay, Face::VmrQuality]);
+    } else if dir == INPUT && clsid == super::evr::CLSID_ENHANCED_VIDEO_RENDERER {
+        faces.push(Face::VmrQuality);
     } else {
         if mpeg || owned {
             faces.push(Face::QualityControl);
@@ -375,27 +420,33 @@ pub(super) fn new_pin(
     Ok(pin)
 }
 
+/// Destroy every pin past the first `keep`, none of which was handed out.
+pub(super) fn drop_pins(env: &mut Env<'_>, filter: u32, keep: usize) {
+    let pins = &mut state(env).filters.get_mut(&filter).unwrap().pins;
+    for pin in pins.split_off(keep) {
+        super::release_internal(env, pin);
+    }
+}
+
 fn role_of(env: &Env<'_>, pin: u32) -> Role {
     let state = env.ext.get::<State>();
     state.filters[&state.pins[&pin].filter].role
 }
 
+/// The host pin behind `pointer`, unless its filter is no host filter.
 pub(crate) fn host_pin(env: &Env<'_>, pointer: u32) -> Option<u32> {
     let pin = canonical(env, pointer)?;
-    env.ext
-        .get::<State>()
-        .pins
-        .contains_key(&pin)
+    let filter = env.ext.get::<State>().pins.get(&pin)?.filter;
+    super::evr::custom::inner(env, filter)
+        .is_none()
         .then_some(pin)
 }
 
-fn host_filter(env: &Env<'_>, pointer: u32) -> Option<u32> {
+/// The host filter behind `pointer`, unless Wine's EVR stands in for it.
+pub(super) fn host_filter(env: &Env<'_>, pointer: u32) -> Option<u32> {
     let filter = canonical(env, pointer)?;
-    env.ext
-        .get::<State>()
-        .filters
-        .contains_key(&filter)
-        .then_some(filter)
+    let known = env.ext.get::<State>().filters.contains_key(&filter);
+    (known && super::evr::custom::inner(env, filter).is_none()).then_some(filter)
 }
 
 pub(crate) fn call(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Option<Outcome> {
@@ -479,45 +530,58 @@ fn stream_select(env: &mut Env<'_>, filter: u32, method: &str) -> Outcome {
     if method == "Enable" {
         return Outcome::Return(S_OK);
     }
-    let args: Vec<_> = (2..=8).map(|i| env.arg(i)).collect();
-    if args[0] != 0 {
-        let mt = state(env).pins[&pin].mt.clone().unwrap();
-        let pointer = match mt.create(env) {
-            Ok(p) => p,
-            Err(hr) => return Outcome::Return(hr),
-        };
-        let _ = env.cpu.write_u32(args[0], pointer);
-    }
-    for (output, value) in [
-        (args[1], 1),
-        (args[2], 0),
-        (args[3], index as u32),
-        (args[6], 0),
-    ] {
-        if output != 0 {
-            let _ = env.cpu.write_u32(output, value);
+    let [mt, flags, language, group, name, object, unknown] =
+        std::array::from_fn(|i| env.arg(i as u32 + 2));
+    let media_type = state(env).pins[&pin].mt.clone().unwrap();
+    let text = if media_type.major == MEDIATYPE_VIDEO {
+        "Stream(E0)"
+    } else {
+        "Stream(C0)"
+    };
+    // The blocks may fail, so the references follow them.
+    let finish = move |env: &mut Env<'_>, hr: u32| {
+        if hr != S_OK {
+            return Outcome::Return(hr);
         }
+        for (output, value) in [
+            (flags, 1),
+            (language, 0),
+            (group, index as u32),
+            (unknown, 0),
+        ] {
+            if output != 0 {
+                let _ = env.cpu.write_u32(output, value);
+            }
+        }
+        if object != 0 && env.cpu.write_u32(object, pin).is_ok() {
+            add_ref(env, pin);
+        }
+        Outcome::Return(S_OK)
+    };
+    let give_name = move |env: &mut Env<'_>, media_type: u32| {
+        if name == 0 {
+            return finish(env, S_OK);
+        }
+        task::copy_text(env, text.encode_utf16(), move |env, block| {
+            task::hand_over(env, block, name, move |env, hr| {
+                if hr == S_OK || media_type == 0 {
+                    return finish(env, hr);
+                }
+                let _ = env.cpu.write_u32(mt, 0);
+                task::delete_media_type(env, media_type, move |env| finish(env, hr))
+            })
+        })
+    };
+    if mt == 0 {
+        return give_name(env, 0);
     }
-    if args[4] != 0 {
-        let name = if state(env).pins[&pin].major == MEDIATYPE_VIDEO {
-            "Stream(E0)"
-        } else {
-            "Stream(C0)"
-        };
-        let text: Vec<_> = name
-            .encode_utf16()
-            .chain([0])
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let pointer = adv_os::com::task_alloc(env, text.len() as u32);
-        let _ = env.cpu.write(pointer, &text);
-        let _ = env.cpu.write_u32(args[4], pointer);
-    }
-    if args[5] != 0 {
-        add_ref(env, pin);
-        let _ = env.cpu.write_u32(args[5], pin);
-    }
-    Outcome::Return(S_OK)
+    media_type.hand_over(env, mt, move |env, hr| {
+        if hr != S_OK {
+            return finish(env, hr);
+        }
+        let block = env.cpu.read_u32(mt).unwrap_or(0);
+        give_name(env, block)
+    })
 }
 
 fn quality_control(env: &mut Env<'_>, pin: u32, method: &str) -> Outcome {
@@ -970,7 +1034,7 @@ fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Outcome> {
             let mt = state(env).pins[&pin].mt.clone();
             match mt {
                 Some(mt) if state(env).pins[&pin].peer != 0 => {
-                    r(mt.write(env, a1).map_or_else(|e| e, |()| S_OK))
+                    Some(mt.give(env, a1, |_, hr| Outcome::Return(hr)))
                 }
                 _ => {
                     let _ = env.cpu.write(a1, &[0u8; MEDIA_TYPE_SIZE as usize]);
@@ -1021,21 +1085,10 @@ fn pin_method(env: &mut Env<'_>, pin: u32, method: &str) -> Option<Outcome> {
             if a1 == 0 || !env.cpu.accessible(a1, 4, Prot::WRITE) {
                 return r(E_POINTER);
             }
-            let name: Vec<u8> = state(env).pins[&pin]
-                .name
-                .encode_utf16()
-                .chain([0])
-                .flat_map(u16::to_le_bytes)
-                .collect();
-            let text = adv_os::com::task_alloc(env, name.len() as u32);
-            if text == 0 {
-                return r(E_OUTOFMEMORY);
-            }
-            if env.cpu.write(text, &name).is_err() || env.cpu.write_u32(a1, text).is_err() {
-                adv_os::com::task_free(env, text);
-                return r(E_POINTER);
-            }
-            r(S_OK)
+            let name: Vec<u16> = state(env).pins[&pin].name.encode_utf16().collect();
+            Some(task::copy_text(env, name, move |env, text| {
+                task::hand_over(env, text, a1, |_, hr| Outcome::Return(hr))
+            }))
         }
         "QueryAccept" => {
             let Ok(mt) = MediaType::read(env, a1) else {
@@ -1339,6 +1392,38 @@ fn decoder_results(env: &mut Env<'_>, pin: u32, eos: bool, draining: bool) -> Ou
     }
 }
 
+/// What the decoder writes for `mt`, unless its format is malformed.
+pub(super) fn decoded_output(mt: &MediaType) -> Option<DecodedOutput> {
+    if mt.major == MEDIATYPE_AUDIO {
+        let (bits, channels, rate) = mt.audio_geometry()?;
+        return Some(DecodedOutput::Audio {
+            sample: if bits == 8 { 1 } else { 2 },
+            channels: channels.into(),
+            rate,
+        });
+    }
+    let (width, height, _) = mt.video_geometry()?;
+    // Bottom-up unless the height says otherwise.
+    let rgb = [
+        (MEDIASUBTYPE_RGB32, 2),
+        (MEDIASUBTYPE_RGB24, 3),
+        (MEDIASUBTYPE_RGB565, 5),
+        (MEDIASUBTYPE_RGB555, 4),
+        (amovie(0xe436_eb7a), 2),
+    ];
+    let (pixel, height) = match rgb.iter().find(|(sub, _)| *sub == mt.sub) {
+        Some(&(_, pixel)) => (pixel, height.checked_neg()?),
+        None if mt.sub == fourcc_type(u32::from_le_bytes(*b"YUY2")) => (12, height),
+        None => (11, height),
+    };
+    Some(DecodedOutput::Video {
+        pixel,
+        width,
+        height,
+        align: 1,
+    })
+}
+
 fn deliver_decoded(
     env: &mut Env<'_>,
     pin: u32,
@@ -1375,62 +1460,23 @@ fn deliver_decoded(
                 ]),
                 Vec::new(),
                 Box::new(move |env, results| {
-                    let dynamic = env.cpu.read_u32(scratch + 8).unwrap_or(0);
-                    let mt = if results[2] == S_OK {
-                        MediaType::read(env, dynamic).unwrap()
-                    } else {
-                        mt
+                    let dynamic = match results[2] {
+                        S_OK => env.cpu.read_u32(scratch + 8).unwrap_or(0),
+                        _ => 0,
                     };
-                    if results[2] == S_OK {
-                        free_type_block(env, dynamic);
-                        adv_os::com::task_free(env, dynamic);
-                    }
-                    let output = if mt.major == MEDIATYPE_AUDIO {
-                        DecodedOutput::Audio {
-                            sample: if mt.format[14] == 8 { 1 } else { 2 },
-                            channels: u32::from(u16::from_le_bytes(
-                                mt.format[2..4].try_into().unwrap(),
-                            )),
-                            rate: u32::from_le_bytes(mt.format[4..8].try_into().unwrap()),
-                        }
-                    } else {
-                        let (width, height, _) = mt.video_geometry().unwrap();
-                        let pixel = if mt.sub == MEDIASUBTYPE_RGB32 {
-                            2
-                        } else if mt.sub == MEDIASUBTYPE_RGB24 {
-                            3
-                        } else if mt.sub == MEDIASUBTYPE_RGB565 {
-                            5
-                        } else if mt.sub == MEDIASUBTYPE_RGB555 {
-                            4
-                        } else if mt.sub == fourcc_type(u32::from_le_bytes(*b"UYVY")) {
-                            11
-                        } else if mt.sub == fourcc_type(u32::from_le_bytes(*b"YUY2")) {
-                            12
-                        } else if mt.sub == amovie(0xe436_eb7a) {
-                            2
-                        } else {
-                            11
-                        };
-                        let height = if [
-                            MEDIASUBTYPE_RGB32,
-                            MEDIASUBTYPE_RGB24,
-                            MEDIASUBTYPE_RGB565,
-                            MEDIASUBTYPE_RGB555,
-                            amovie(0xe436_eb7a),
-                        ]
-                        .contains(&mt.sub)
-                        {
-                            -height
-                        } else {
-                            height
-                        };
-                        DecodedOutput::Video {
-                            pixel,
-                            width,
-                            height,
-                            align: 1,
-                        }
+                    let mt = match dynamic {
+                        0 => Some(mt),
+                        _ => MediaType::read(env, dynamic).ok(),
+                    };
+                    let then: Done = Box::new(move |env, hr| {
+                        task::delete_media_type(env, dynamic, move |env| then(env, hr))
+                    });
+                    let format = mt.and_then(|mt| Some((decoded_output(&mt)?, mt)));
+                    let Some((output, mt)) = format else {
+                        return guest_call(env, sample, 2, vec![], move |env, _| {
+                            free(env, scratch);
+                            then(env, super::vmr::VFW_E_INVALIDMEDIATYPE)
+                        });
                     };
                     let decoded = frame.size(output).and_then(|size| {
                         let mut bytes = vec![0; size];
@@ -1573,7 +1619,7 @@ fn accepts(env: &Env<'_>, pin: u32, mt: &MediaType) -> bool {
         return super::dmo::probe_input(env, p.filter, mt);
     }
     if p.dir == INPUT && state.filters[&p.filter].role == Role::VideoRenderer {
-        return super::vmr::accepts_input(mt);
+        return super::evr::presents(env, pin) && super::vmr::accepts_input(mt);
     }
     if p.dir == INPUT && state.filters[&p.filter].role == Role::AudioRenderer {
         return playable(mt);
@@ -1875,6 +1921,8 @@ fn connect_hosts(env: &mut Env<'_>, out: u32, input: u32) -> u32 {
     let i = state.pins.get_mut(&input).unwrap();
     i.peer = out;
     i.mt = Some(mt);
+    let filter = i.filter;
+    super::evr::sync_video(env, filter);
     S_OK
 }
 
@@ -1961,9 +2009,9 @@ fn peer_types(
             {
                 preferred.push(mt);
             }
-            free_type_block(env, pointer);
-            adv_os::com::task_free(env, pointer);
-            peer_types(env, out, input, scratch, wanted, preferred, candidates)
+            task::delete_media_type(env, pointer, move |env| {
+                peer_types(env, out, input, scratch, wanted, preferred, candidates)
+            })
         },
     )
 }
@@ -2354,7 +2402,7 @@ fn receive_connection(env: &mut Env<'_>, pin: u32, connector: u32, pmt: u32) -> 
         return Outcome::Return(E_POINTER);
     };
     if !(if role_of(env, pin) == Role::VideoRenderer {
-        super::vmr::connects_input(&mt)
+        super::evr::presents(env, pin) && super::vmr::connects_input(&mt)
     } else {
         accepts(env, pin, &mt)
     }) {
@@ -2591,7 +2639,7 @@ pub(super) fn splitter_audio_type(info: &adv_device::media::StreamInfo, bytes: &
 }
 
 /// The guest copy of a file name, NUL-terminated.
-fn guest_name(env: &mut Env<'_>, path: &[u16]) -> Option<u32> {
+pub(super) fn guest_name(env: &mut Env<'_>, path: &[u16]) -> Option<u32> {
     let bytes: Vec<u8> = path
         .iter()
         .chain(&[0])
@@ -2778,6 +2826,21 @@ fn enumerator(env: &mut Env<'_>, face: Face, method: &str, this: u32) -> Option<
             if out_of_sync(env, this) {
                 return r(VFW_E_ENUM_OUT_OF_SYNC);
             }
+            if let Some(Obj::EnumTypes { types, position }) = payload(env, this) {
+                let types: VecDeque<_> = types
+                    .iter()
+                    .skip(*position)
+                    .take(count as usize)
+                    .cloned()
+                    .collect();
+                return Some(give_types(env, types, output, move |env, given| {
+                    advance(env, this, given as usize);
+                    if fetched != 0 {
+                        let _ = env.cpu.write_u32(fetched, given);
+                    }
+                    Outcome::Return(if given == count { S_OK } else { S_FALSE })
+                }));
+            }
             let items = next_items(env, this, count as usize);
             let n = items.len() as u32;
             for (i, &item) in items.iter().enumerate() {
@@ -2927,42 +2990,46 @@ fn advance(env: &mut Env<'_>, this: u32, count: usize) -> usize {
     }
 }
 
-/// Up to `count` items: AddRef'd host pins, new task-memory media types, or
-/// (unreferenced) filter pointers.
-fn next_items(env: &mut Env<'_>, this: u32, count: usize) -> Vec<u32> {
-    let (start, items): (usize, Vec<Item>) = match payload(env, this) {
-        Some(Obj::EnumPins { list, position, .. }) => {
-            (*position, list.iter().map(|&p| Item::Pin(p)).collect())
-        }
-        Some(Obj::EnumTypes { types, position }) => {
-            (*position, types.iter().cloned().map(Item::Type).collect())
-        }
-        Some(Obj::EnumFilters { list, position, .. }) => {
-            (*position, list.iter().map(|&f| Item::Filter(f)).collect())
-        }
-        _ => return Vec::new(),
-    };
-    let taken: Vec<Item> = items.into_iter().skip(start).take(count).collect();
-    advance(env, this, taken.len());
-    let mut out = Vec::new();
-    for item in taken {
-        match item {
-            Item::Pin(pin) => {
-                add_ref(env, pin);
-                out.push(pin);
-            }
-            Item::Type(mt) => match mt.create(env) {
-                Ok(pointer) => out.push(pointer),
-                Err(_) => break,
-            },
-            Item::Filter(filter) => out.push(filter),
-        }
+/// Write new media types to the array at `output` until one fails, then hand
+/// `then` how many the application received.
+fn give_types(
+    env: &mut Env<'_>,
+    types: VecDeque<MediaType>,
+    output: u32,
+    then: impl FnOnce(&mut Env<'_>, u32) -> Outcome + 'static,
+) -> Outcome {
+    fn next(
+        env: &mut Env<'_>,
+        mut types: VecDeque<MediaType>,
+        output: u32,
+        given: u32,
+        then: Done,
+    ) -> Outcome {
+        let slot = given.checked_mul(4).and_then(|at| output.checked_add(at));
+        let (Some(mt), Some(slot)) = (types.pop_front(), slot) else {
+            return then(env, given);
+        };
+        mt.hand_over(env, slot, move |env, hr| match hr {
+            S_OK => next(env, types, output, given + 1, then),
+            _ => then(env, given),
+        })
     }
-    out
+    next(env, types, output, 0, Box::new(then))
 }
 
-enum Item {
-    Pin(u32),
-    Type(MediaType),
-    Filter(u32),
+/// Up to `count` items: AddRef'd host pins or (unreferenced) filter pointers.
+fn next_items(env: &mut Env<'_>, this: u32, count: usize) -> Vec<u32> {
+    let (list, position, pins) = match payload(env, this) {
+        Some(Obj::EnumPins { list, position, .. }) => (list, *position, true),
+        Some(Obj::EnumFilters { list, position, .. }) => (list, *position, false),
+        _ => return Vec::new(),
+    };
+    let items: Vec<u32> = list.iter().skip(position).take(count).copied().collect();
+    advance(env, this, items.len());
+    if pins {
+        for &pin in &items {
+            add_ref(env, pin);
+        }
+    }
+    items
 }

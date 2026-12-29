@@ -19,13 +19,11 @@ use crate::{Provider, free_slot, slot, write_words};
 pub(super) const FUNCS: [&str; 3] = ["SurfaceSetClip", "SurfaceFlush", "SurfaceDestroy"];
 /// `sizeof(struct window_surface)` (i386); the driver adds no fields.
 const SURFACE_SIZE: u32 = 108;
-const DCX_WINDOW: u32 = 1;
 const WS_MINIMIZE: u32 = 0x2000_0000;
 const WS_DISABLED: u32 = 0x0800_0000;
 const SWP_NOSIZE: u32 = 0x1;
 const SWP_NOZORDER: u32 = 0x4;
 const SWP_NOACTIVATE: u32 = 0x10;
-const DCX_CACHE: u32 = 2;
 const D3DDDIFMT_A8R8G8B8: u32 = 21;
 /// hDc and hBitmap in `D3DKMT_CREATEDCFROMMEMORY` (i386).
 const CREATED_DC: u32 = 28;
@@ -146,57 +144,53 @@ fn wrap(
 ) -> Outcome {
     let pitch = width * 4;
     let pixels = check!(env.sys.vm.alloc(env.cpu, storage(pitch, height), Prot::RW));
-    let flags = DCX_CACHE | DCX_WINDOW;
-    call(
-        env,
-        "NtUserGetDCEx",
-        [hwnd, 0, flags],
-        move |env, device| {
-            let device = device.value();
-            let desc = check!(slot(env));
-            let words = [
-                pixels,
-                D3DDDIFMT_A8R8G8B8,
-                width,
-                height,
-                pitch,
-                device,
-                0,
-                0,
-                0,
-            ];
-            check!(write_words(env, desc, &words));
-            call(
-                env,
-                "NtGdiDdDDICreateDCFromMemory",
-                [desc],
-                move |env, status| {
-                    let created = check!(env.cpu.read_u32(desc + CREATED_DC));
-                    let bitmap = check!(env.cpu.read_u32(desc + CREATED_BITMAP));
-                    free_slot(env, desc);
-                    if status.value() != 0 {
-                        let _ = env.sys.vm.free(env.cpu, pixels);
-                        return call(env, "NtUserReleaseDC", [hwnd, device], |_, _| {
-                            Outcome::Return(1)
-                        });
-                    }
-                    call(env, "NtGdiDeleteObjectApp", [created], move |env, _| {
-                        call(env, "NtUserReleaseDC", [hwnd, device], move |env, _| {
-                            surface(
-                                env,
-                                hwnd,
-                                layered,
-                                bounds,
-                                output,
-                                (pixels, bitmap),
-                                (width, height, pitch),
-                            )
-                        })
+    // The window is still being created. A window DC here would cache
+    // the hidden desktop's empty visible region for the first GetDC(NULL).
+    call(env, "NtGdiCreateCompatibleDC", [0], move |env, device| {
+        let device = device.value();
+        let desc = check!(slot(env));
+        let words = [
+            pixels,
+            D3DDDIFMT_A8R8G8B8,
+            width,
+            height,
+            pitch,
+            device,
+            0,
+            0,
+            0,
+        ];
+        check!(write_words(env, desc, &words));
+        call(
+            env,
+            "NtGdiDdDDICreateDCFromMemory",
+            [desc],
+            move |env, status| {
+                let created = check!(env.cpu.read_u32(desc + CREATED_DC));
+                let bitmap = check!(env.cpu.read_u32(desc + CREATED_BITMAP));
+                free_slot(env, desc);
+                if status.value() != 0 {
+                    let _ = env.sys.vm.free(env.cpu, pixels);
+                    return call(env, "NtGdiDeleteObjectApp", [device], |_, _| {
+                        Outcome::Return(1)
+                    });
+                }
+                call(env, "NtGdiDeleteObjectApp", [created], move |env, _| {
+                    call(env, "NtGdiDeleteObjectApp", [device], move |env, _| {
+                        surface(
+                            env,
+                            hwnd,
+                            layered,
+                            bounds,
+                            output,
+                            (pixels, bitmap),
+                            (width, height, pitch),
+                        )
                     })
-                },
-            )
-        },
-    )
+                })
+            },
+        )
+    })
 }
 
 fn surface(
@@ -231,6 +225,14 @@ fn surface(
         if created == 0 {
             let _ = env.sys.vm.free(env.cpu, pixels);
             return Outcome::Return(1);
+        }
+        // win32u fills new bitmaps with white. A partial repaint after a
+        // mode switch would expose that fill in the replacement surface.
+        if !layered
+            && !is_desktop(env, hwnd)
+            && window(env.ext, hwnd).is_some_and(|w| w.surface != 0)
+        {
+            check!(env.cpu.fill_memory(pixels, 0, (pitch * height) as usize));
         }
         let surface = Surface {
             hwnd,
@@ -493,23 +495,55 @@ fn drawn_surface(ext: &Ext, hwnd: u32) -> Option<u32> {
 
 /// Choose the base window by one rule (WINE-GFX-10): the largest shown
 /// top-level window that has been drawn (GDI surface or active graphics front)
-/// or is currently base, with disabled windows winning over enabled ones while
-/// any shown window is disabled.
+/// or is currently base. Disabled windows take priority under a modal dialog.
+/// Coincident GDI windows follow z-order. A windowed DirectDraw primary
+/// publishes directly, so its covering windows must stay on its planes.
 fn choose_base(ext: &Ext, include: Option<u32>) -> Option<u32> {
     let current =
         super::input::frame_window(ext).map(|(hwnd, _)| super::input::top_level(ext, hwnd));
     let store = ext.try_get::<SurfaceStore>();
-    let gdi = ext.try_get::<Surfaces>().into_iter().flat_map(|surfaces| {
+    let surfaces = ext.try_get::<Surfaces>();
+    let gdi = surfaces.into_iter().flat_map(|surfaces| {
         surfaces.0.iter().filter_map(|(&address, surface)| {
             (surface.drawn && window(ext, surface.hwnd)?.surface == address).then_some(surface.hwnd)
         })
     });
+    let current_rect = current
+        .and_then(|hwnd| window(ext, hwnd))
+        .map(|w| w.front_rect());
+    let primary = current.filter(|&hwnd| {
+        super::input::front_for(ext, hwnd).is_some_and(|front| {
+            front.shared_with_gdi && store.is_some_and(|s| s.contains(front.source))
+        })
+    });
+    let order = ext.try_get::<super::Order>();
     let mut best = None;
     let mut consider = |hwnd| {
         if shows(ext, hwnd) {
             let window = window(ext, hwnd).unwrap();
             let disabled = window.style & WS_DISABLED != 0;
-            let key = (disabled, area(window.front_rect()), Some(hwnd) == current);
+            let rect = window.front_rect();
+            // A coincident frame cannot fit inside the base's client area.
+            // Clamping it there moves both windows when the guest keeps them aligned.
+            // A layered window still needs the base pixels underneath it.
+            let z = if !surfaces
+                .and_then(|s| s.0.get(&window.surface))
+                .is_some_and(|s| s.layered)
+            {
+                order
+                    .and_then(|order| order.0.iter().position(|&w| w == hwnd))
+                    .map(std::cmp::Reverse)
+            } else {
+                None
+            };
+            let key = (
+                disabled,
+                area(rect),
+                Some(rect) == current_rect,
+                Some(hwnd) == primary,
+                z,
+                Some(hwnd) == current,
+            );
             if best.is_none_or(|(old, _)| key >= old) {
                 best = Some((key, hwnd));
             }
@@ -567,12 +601,7 @@ pub fn present_plane(
     Ok(env.ext.get::<SurfaceStore>().stats.presentations)
 }
 
-/// Place every window by one rule (WINE-GFX-10). The base is the largest
-/// window that shows and has been drawn, or the current base, which wins a
-/// tie; owners and show order say nothing, as toolkits own every window by
-/// one hidden application window. A modal window disables the windows it
-/// stands over, so while one of them shows, only a disabled window is the
-/// base. Every other drawn window that shows in front of the base is a plane.
+/// Place every drawn window in front of the chosen base as a plane (WINE-GFX-10).
 /// `drawn` is the surface a flush changed and its changed part.
 pub(super) fn compose(env: &mut Env<'_>, drawn: Option<(u32, [i32; 4])>) -> Result<(), String> {
     // A presenter may draw into a child window: its top-level window holds the base.
@@ -879,7 +908,7 @@ fn place_planes(
                     continue;
                 };
                 let (right, bottom) = (left + width, top + height);
-                if top_level {
+                if top_level && w.client != [base_left, base_top, base_right, base_bottom] {
                     let x = left.clamp(base_left, (base_right - width).max(base_left));
                     let y = top.clamp(base_top, (base_bottom - height).max(base_top));
                     if (x, y) != (left, top) {
@@ -1324,6 +1353,121 @@ mod tests {
 
     // spec: WINE-GFX-10
     #[test]
+    fn hidden_base_hands_coincident_windows_to_the_frontmost_one() {
+        use crate::user::{Order, Window, Windows, input};
+        let mut ext = adv_machine::Ext::default();
+        ext.insert(input::Presentation::default());
+        ext.get_or_default::<Windows>().0.insert(
+            1,
+            Window {
+                client: [0, 0, 800, 600],
+                ..Default::default()
+            },
+        );
+        input::prepare(&ext, 1, (0, 0));
+        for hwnd in [2, 3] {
+            ext.get_mut::<Windows>().0.insert(
+                hwnd,
+                Window {
+                    visible: true,
+                    client: [108, 130, 492, 392],
+                    extent: [100, 100, 500, 400],
+                    surface: hwnd,
+                    ..Default::default()
+                },
+            );
+            ext.get_or_default::<super::Surfaces>().0.insert(
+                hwnd,
+                super::Surface {
+                    hwnd,
+                    pixels: 0,
+                    width: 400,
+                    height: 300,
+                    view: None,
+                    drawn: true,
+                    layered: false,
+                },
+            );
+        }
+        for (front, back) in [(2, 3), (3, 2)] {
+            ext.get_or_default::<Order>().0 = vec![front, back];
+            assert_eq!(super::choose_base(&ext, None), Some(front));
+        }
+    }
+
+    // spec: WINE-GFX-10 WINE-GFX-11
+    #[test]
+    fn windowed_directdraw_repaint_keeps_a_coincident_gdi_window_visible() {
+        use crate::user::{Order, Window, Windows, input};
+        use adv_cpu::JitCpu;
+        use adv_device::surface::{PixelFormat, PresentedFrames, Snapshot, SurfaceStore};
+        use adv_machine::{Clock, Machine, layout::PARK_ADDR};
+
+        let mut m = Machine::new(
+            JitCpu::new(PARK_ADDR, false).unwrap(),
+            adv_abi::Registry::default(),
+            Clock::virtual_time(),
+        )
+        .unwrap();
+        m.cpu.map(0x410000, 4096, Prot::RW).unwrap();
+        m.cpu.map(0x500000, 65536, Prot::RW).unwrap();
+        m.ext.insert(crate::Provider {
+            memory,
+            completed: |_, _| None,
+        });
+        m.ext.insert(input::Presentation::default());
+        m.ext.insert(Order(vec![2, 1]));
+        for hwnd in [1, 2] {
+            m.ext.get_or_default::<Windows>().0.insert(
+                hwnd,
+                Window {
+                    visible: true,
+                    client: [0, 0, 4, 2],
+                    extent: [0, 0, 4, 2],
+                    surface: hwnd,
+                    ..Default::default()
+                },
+            );
+        }
+        let mut frames = PresentedFrames::new();
+        let mut store = SurfaceStore::new(4, 2, 0x500000, 65536, Snapshot::default()).unwrap();
+        let video = store
+            .create(4, 2, false, PixelFormat::Bgra32, &mut memory(&mut m.cpu))
+            .unwrap();
+        let rect = store[video].rect();
+        store.present(video, &memory(&mut m.cpu), rect).unwrap();
+        m.ext.insert(store);
+        input::shared_front_frame(&m.ext, 1, video);
+        input::presented(&m.ext);
+        let overlay = [40, 50, 60, 255].repeat(8);
+        m.cpu.write(0x410000, &overlay).unwrap();
+        m.ext.get_or_default::<super::Surfaces>().0.insert(
+            2,
+            super::Surface {
+                hwnd: 2,
+                pixels: 0x410000,
+                width: 4,
+                height: 2,
+                view: None,
+                drawn: true,
+                layered: false,
+            },
+        );
+        m.visit_context(None, |env| super::compose(env, Some((2, [0, 0, 4, 2]))))
+            .unwrap()
+            .unwrap();
+        frames.update(m.ext.get_mut::<SurfaceStore>());
+        assert_eq!(m.ext.get::<SurfaceStore>().presenter.bgra, overlay);
+        let store = m.ext.get_mut::<SurfaceStore>();
+        m.cpu.write(store[video].pixels, &[255; 32]).unwrap();
+        store.present(video, &memory(&mut m.cpu), rect).unwrap();
+        frames.update(store);
+        assert_eq!(store.presenter.bgra, overlay);
+        assert_eq!(super::plane_at(&m.ext, 1, 1), Some(2));
+    }
+
+    // spec: WINE-GFX-10
+    #[test]
     fn reparented_layered_child_visibility_follows_ancestor_and_surface_flag() {
         let (base, child) = (0x10030, 0x10040);
         let mut ext = adv_machine::Ext::default();
@@ -1342,9 +1486,8 @@ mod tests {
             child,
             super::super::Window {
                 visible: true,
-                parent: base,
-                client: [0, 0, 800, 600],
-                extent: [0, 0, 800, 600],
+                client: [10, 40, 810, 640],
+                extent: [10, 40, 810, 640],
                 surface: 0x2000,
                 ..Default::default()
             },
@@ -1361,6 +1504,20 @@ mod tests {
                 layered: true,
             },
         );
+        // Before reparenting, the full-size overlay still needs the base beneath it.
+        ext.insert(super::super::Order(vec![child, base]));
+        ext.get_or_default::<super::super::input::Presentation>();
+        super::super::input::prepare(&ext, base, (10, 40));
+        assert_eq!(super::choose_base(&ext, None), Some(base));
+
+        let overlay = ext
+            .get_mut::<super::super::Windows>()
+            .0
+            .get_mut(&child)
+            .unwrap();
+        overlay.parent = base;
+        overlay.client = [0, 0, 800, 600];
+        overlay.extent = overlay.client;
         assert!(super::shows(&ext, base));
         assert!(!super::shows(&ext, child));
         assert!(super::shows_layered_child(&ext, child));

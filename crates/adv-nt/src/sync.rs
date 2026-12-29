@@ -321,17 +321,16 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
     let &[alertable, timeout] = args else {
         unreachable!()
     };
-    if alertable as u8 != 0 {
-        let timeout = match read_timeout(env, timeout) {
-            Ok(timeout) => timeout,
-            Err(code) => return Outcome::Return(code),
-        };
-        let select = new_select(
-            env,
-            Vec::new(),
-            SELECT_INTERRUPTIBLE | SELECT_ALERTABLE,
-            timeout,
-        );
+    let timeout = match read_timeout(env, timeout) {
+        Ok(timeout) => timeout,
+        Err(status) => return Outcome::Return(status),
+    };
+    let alertable = alertable as u8 != 0;
+    // An endless sleep has no deadline to wait for: only an alert or the
+    // thread's termination ends it.
+    let Some(timeout) = timeout.filter(|_| !alertable) else {
+        let flags = if alertable { SELECT_ALERTABLE } else { 0 };
+        let select = new_select(env, Vec::new(), SELECT_INTERRUPTIBLE | flags, timeout);
         return run_select(
             env,
             select,
@@ -341,11 +340,6 @@ pub fn delay(env: &mut Env<'_>, args: &[u32]) -> Outcome {
                 Ended::Apc { func, args } => run_apc(env, None, func, args, USER_APC),
             }),
         );
-    }
-    let timeout = match read_timeout(env, timeout) {
-        Ok(Some(timeout)) => timeout,
-        Ok(None) => return Outcome::Fail("a sleep that never ends".into()),
-        Err(status) => return Outcome::Return(status),
     };
     // Wine yields even when the time has already come.
     let deadline = deadline_us(env, timeout);

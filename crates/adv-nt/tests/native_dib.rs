@@ -41,7 +41,7 @@ const SOURCE_BITS: u32 = DATA + 0x8000;
 const MASK_BITS: u32 = DATA + 0xc000;
 const RESULT: u32 = DATA + 0x18000;
 
-fn dist() -> Option<PathBuf> {
+fn dist() -> PathBuf {
     wine::dist()
 }
 fn set(data: &mut [u8], base: u32, offset: usize, value: u32) {
@@ -209,7 +209,7 @@ const FORMATS: [(&str, u32); 8] = [
 ];
 /// The address of win32u's `funcs_<format>` primitive table.
 fn funcs(format: &str) -> u32 {
-    let dist = wine::dist().unwrap();
+    let dist = wine::dist();
     BASE + wine::variable(&dist, "win32u.so", &format!("funcs_{format}")).unwrap()
 }
 fn dib(data: &mut [u8], address: u32, format: usize, bits: u32, seed: u32) {
@@ -350,9 +350,7 @@ fn compare(
     );
 }
 fn family(family: &str) {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -683,9 +681,7 @@ fn halftones_match_wine() {
 // spec: NAT-BODY-4
 #[test]
 fn conversions_match_wine() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -769,9 +765,7 @@ fn conversions_match_wine() {
 // spec: NAT-ID-2, NAT-BODY-4
 #[test]
 fn changed_elf_function_is_not_bound() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let address = at(&table, "solid_rects_32");
     let intact = machine(&dist, true, None);
@@ -898,7 +892,7 @@ fn dib_layout_matches_dwarf() {
         }
     }
     // The data symbols dib's Layout binds, as the identity table gives them.
-    let dist = wine::dist().unwrap();
+    let dist = wine::dist();
     let names = include_str!("../src/native/dib.rs")
         .split("\"win32u.so\" => [")
         .nth(1)
@@ -1106,9 +1100,7 @@ fn elf_tables_include_static_symbols_and_mask_relocations() {
 // spec: NAT-ID-2, NAT-BODY-4
 #[test]
 fn dib_headers_and_faults_complete_at_entry() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     for case in 0..3 {
         let mut native = machine(&dist, true, None);
@@ -1165,9 +1157,7 @@ fn dib_headers_and_faults_complete_at_entry() {
 // spec: NAT-BODY-4
 #[test]
 fn copies_snapshot_only_touched_rows() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -1196,9 +1186,7 @@ fn copies_snapshot_only_touched_rows() {
 // spec: NAT-ID-2, NAT-BODY-4
 #[test]
 fn halftone_covers_nondefault_rounding() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -1323,9 +1311,7 @@ fn row_fixture(dst: usize, src: usize, seed: u32, top: u32, alias: bool) -> Vec<
 // spec: NAT-BODY-1, NAT-BODY-4
 #[test]
 fn touched_bodies_preserve_recorded_bytes() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     let mut window = machine(&dist, true, None);
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
@@ -1449,9 +1435,7 @@ fn thread_seconds() -> f64 {
 #[test]
 #[ignore = "manual micro-benchmark; nextest enforces a timeout"]
 fn convert_microbenchmark() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     for (src, dst, label) in [
         (0, 2, "8888->24"),
@@ -1634,9 +1618,7 @@ impl Guest for AccessGuest<'_> {
 // spec: NAT-BODY-1, NAT-BODY-4
 #[test]
 fn touched_bodies_limit_access_and_fault_without_writes() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     for family in ["convert_to_8888", "halftone_888", "solid_line_32"] {
         for negative in [false, true] {
@@ -1772,9 +1754,7 @@ fn touched_bodies_limit_access_and_fault_without_writes() {
 // spec: NAT-BODY-4
 #[test]
 fn raw_conversions_preserve_recorded_bytes() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     let mut window = machine(&dist, true, None);
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
@@ -1871,9 +1851,7 @@ fn raw_conversions_preserve_recorded_bytes() {
 // spec: NAT-BODY-1, NAT-BODY-4
 #[test]
 fn halftone_keeps_touched_row_access_requirements() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     let mut data = fixture(0, 0);
     dib(&mut data, SRC, 0, SOURCE_BITS, 0);
@@ -1969,9 +1947,7 @@ fn reference_pixel(data: &[u8], (src, dst): (usize, usize), pixel: u32) -> u32 {
 // spec: NAT-BODY-4
 #[test]
 fn true_color_rows_match_wine_pixel_path() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     for (src, source) in FORMATS.iter().enumerate().take(5) {
         for (dst, target) in FORMATS.iter().enumerate().take(5) {
@@ -2086,9 +2062,7 @@ fn true_color_rows_match_wine_pixel_path() {
 // spec: NAT-BODY-1, NAT-BODY-4
 #[test]
 fn conversion_keeps_declared_source_pixel_width() {
-    let Some(dist) = dist() else {
-        return;
-    };
+    let dist = dist();
     let mut m = machine(&dist, true, None);
     let mut data = fixture(0, 0);
     dib(&mut data, SRC, 2, SOURCE_BITS, 0);
@@ -2154,7 +2128,7 @@ fn translated_loop(m: &mut Machine<Cpu>, entry: u32, args: &[u32], iterations: u
 #[test]
 #[ignore = "translated pixel micro-benchmark; nextest enforces a timeout"]
 fn translated_dib_microbenchmark() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut m = machine(&dist, true, None);
     let source = 0x20000000;
@@ -2219,7 +2193,7 @@ fn translated_dib_microbenchmark() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn indexed_sources_and_overlapping_conversions_match_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -2258,7 +2232,7 @@ fn indexed_sources_and_overlapping_conversions_match_wine() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn halftone_unmasked_precision_faults_at_entry() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -2299,7 +2273,7 @@ fn halftone_unmasked_precision_faults_at_entry() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn indexed_markers_and_mono_background_match_wine() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -2355,7 +2329,7 @@ fn indexed_markers_and_mono_background_match_wine() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn zero_brush_dimension_faults_at_entry() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let entry = at(&table, "pattern_rects_32");
     for field in [d::width, d::height] {
@@ -2379,7 +2353,7 @@ fn zero_brush_dimension_faults_at_entry() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn wrapped_coordinates_and_fields_match_i386() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -2562,7 +2536,7 @@ fn wrapped_coordinates_and_fields_match_i386() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn palette_count_uses_i386_int_without_a_host_array_bound() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);
@@ -2603,7 +2577,7 @@ fn palette_count_uses_i386_int_without_a_host_array_bound() {
 // spec: NAT-BODY-4, NAT-BODY-16
 #[test]
 fn fixed_pixel_types_do_not_use_unrelated_header_depths() {
-    let Some(dist) = dist() else { return };
+    let dist = dist();
     let table = std::fs::read_to_string(dist.join("share/hitode/identity/win32u.so.tsv")).unwrap();
     let mut native = machine(&dist, true, None);
     let mut reference = machine(&dist, false, None);

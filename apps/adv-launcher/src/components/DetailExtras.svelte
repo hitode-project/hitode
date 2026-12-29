@@ -4,7 +4,7 @@
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
-  import { canReveal, reveal, revealLabel } from "../lib/reveal";
+  import { canRevealGame, revealGame, revealLabel } from "../lib/reveal";
   import { trendBars } from "../lib/stats";
   import type { Game } from "../lib/types";
   import Icon from "./Icon.svelte";
@@ -24,8 +24,8 @@
       <span>{t("运行其他文件")}</span>
     </button>
   {/if}
-  {#if !phone && canReveal(game.path)}
-    <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => reveal(game.path)}>
+  {#if !phone && canRevealGame()}
+    <button class="quick-link span-all" title={game.path} disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
       <Icon name="folder" size={iconSize} />
       <span>{t(revealLabel())}</span>
     </button>

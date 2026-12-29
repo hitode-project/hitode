@@ -41,7 +41,7 @@ fn wine_gdi_draws_into_directdraw_surfaces_that_reach_the_presenter() {
     // precedes the store's GPU facade on this thread.
     #[cfg(feature = "gpu")]
     let capture = adv_device::gpu::test_support::SurfaceCapture::new().unwrap();
-    let Some((result, output)) = common::run_probe_inspect(
+    let (result, output) = common::run_probe_inspect(
         "ddraw.exe",
         false,
         adv_runtime::wine::GRAPHICS_DRIVER,
@@ -69,9 +69,7 @@ fn wine_gdi_draws_into_directdraw_surfaces_that_reach_the_presenter() {
                 count(&frame.bgra, stride, 64, 32, [0xff, 0, 0]),
             ));
         },
-    ) else {
-        return;
-    };
+    );
     assert!(
         matches!(result, RunResult::Exited(0)),
         "{result:?}: {output}"

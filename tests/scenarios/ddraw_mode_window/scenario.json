@@ -1,0 +1,5 @@
+{
+  "spec": ["WINE-GFX-4", "WINE-GFX-11"],
+  "exe": "ddraw_mode_window.exe",
+  "seconds": 10
+}

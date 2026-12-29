@@ -14,6 +14,7 @@
   } = $props();
   let code = $derived(reader.options.code ?? "");
   let editing = $state(false);
+  let delay = $derived(reader.options.delayMs ?? 500);
   const order = $derived([...new Set([
     ...reader.selected, reader.preferred, ...reader.candidates, ...reader.lines.keys(),
   ])].filter(name => reader.lines.has(name)));
@@ -44,17 +45,10 @@
       </button>
     {/if}
     <button class="quiet" aria-expanded={editing} onclick={() => editing = !editing}>
-      {t("文本处理与 H-Code")}<Icon name={editing ? "chevron-down" : "chevron-right"} size={14} />
+      H-Code<Icon name={editing ? "chevron-down" : "chevron-right"} size={14} />
     </button>
   </div>
   {#if editing}
-    <div class="filters" transition:expand>
-      {#each filters as filter}
-        <button class="quiet" aria-pressed={reader.options.clean?.includes(filter.key) ?? false} onclick={() => reader.toggle(filter.key)}>
-          {filter.label}
-        </button>
-      {/each}
-    </div>
     <form transition:expand onsubmit={e => { e.preventDefault(); void reader.setCode(code.trim()); }}>
       <label class="field input-wrap">
         <input aria-label="H-Code" placeholder={t("H-Code（可选）")} bind:value={code}
@@ -66,11 +60,24 @@
       <button class="secondary" disabled={reader.busy || !code.trim() || code.trim() === reader.activeCode}>{t("应用")}</button>
     </form>
   {/if}
+  <label class="delay">
+    {t("拼接等待")}
+    <input type="range" min="50" max="1500" step="50" bind:value={delay}
+      aria-label={t("拼接等待")} aria-valuetext="{delay} ms"
+      onchange={event => reader.setDelay(event.currentTarget.valueAsNumber)} />
+    <span>{delay} ms</span>
+  </label>
+  <div class="filters">
+    {#each filters as filter}
+      {@const active = reader.filters.includes(filter.key)}
+      <button class="quiet" aria-pressed={active} onclick={() => reader.toggle(filter.key)}>
+        {#if active}<Icon name="check" size={14} />{/if}{filter.label}
+      </button>
+    {/each}
+  </div>
   {#if reader.error}<p class="error" role="alert">{reader.error}</p>{/if}
-  {#if order.length}
+  {#if order.length > 1}
     <p>{t("角色名与台词分开时，先选角色名，再选台词即可合并。")}</p>
-  {:else}
-    <p>{t("回到游戏推进一句对白，捕获到的文本来源会显示在这里。")}</p>
   {/if}
   <button class="quiet" onclick={ontrial}>{t("试读下一句")}<Icon name="chevron-right" size={14} /></button>
   {#if reader.selected.includes("")}<p>{t("已保存的来源尚未匹配，可重新选择。")}</p>{/if}
@@ -96,6 +103,7 @@
   .sources { display: flex; flex-direction: column; min-width: 0; gap: 6px; }
   .top, .source, .filters, .pick, form { display: flex; align-items: center; gap: 6px; }
   .top { justify-content: space-between; flex-wrap: wrap; }
+  .top button, .sources > button.quiet { display: flex; align-items: center; gap: 4px; }
   p { color: var(--fg3); font-size: 12px; margin: 0; }
   button { min-height: 40px; box-sizing: border-box; }
   .source, .quiet { border-radius: 10px; }
@@ -114,8 +122,12 @@
   .chosen .number { background: var(--accent-fill); color: var(--on-accent); border-color: var(--accent-fill); }
   .pick span:not(.number) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .icon-btn { width: 42px; }
-  .filters { flex-wrap: wrap; gap: 2px; border-top: 1px solid var(--line); padding-top: 6px; }
-  .filters button { font-size: 12px; padding-inline: 8px; }
+  .delay { display: grid; grid-template-columns: auto minmax(60px, 1fr) auto; align-items: center; gap: 10px; font-size: 13px; }
+  .delay input { width: 100%; height: 36px; margin: 0; accent-color: var(--accent); cursor: pointer; }
+  .delay span { min-width: 7ch; text-align: right; font-variant-numeric: tabular-nums; }
+  .filters { flex-wrap: wrap; gap: 4px; }
+  .filters button { display: flex; flex: 1; align-items: center; justify-content: center; gap: 3px;
+    border: 1px solid var(--line); font-size: 12px; padding-inline: 5px; }
   form label { min-width: 0; flex: 1; }
   form button { flex: none; }
   .error { color: var(--danger); overflow-wrap: anywhere; }

@@ -25,6 +25,8 @@ pub(super) struct Round {
     /// The contexts that ran while this round was held.
     served: Vec<CtxId>,
     delivery: Option<u64>,
+    #[cfg(test)]
+    interrupt_on_offer: Option<(CtxId, WakeEvent)>,
 }
 
 impl Round {
@@ -59,6 +61,12 @@ impl Round {
             return;
         }
         self.offered.push(id);
+        #[cfg(test)]
+        if let Some((target, wake)) = &self.interrupt_on_offer
+            && id == *target
+        {
+            wake.signal();
+        }
         if self.offered.len() == 1 {
             self.await_peers(sys);
         }
@@ -141,9 +149,11 @@ impl<B: Backend> Machine<B> {
         // leave the registers it started from there.
         self.save_loaded();
         let mut result = (0, true);
-        self.computation
-            .offered
-            .retain(|&id| self.sys.context(id).is_ready());
+        // New debug registers take effect when their context is loaded.
+        self.computation.offered.retain(|&id| {
+            let context = self.sys.context(id);
+            context.is_ready() && context.pending_debug_regs.is_none()
+        });
         if !self.computation.offered.is_empty() {
             let timer = (!self.sys.clock.is_virtual())
                 .then(|| self.sys.next_deadline())
@@ -877,6 +887,69 @@ mod tests {
         assert!(done.iter().any(|line| line.ends_with("\t1")), "{trace}");
     }
 
+    #[cfg(target_arch = "aarch64")]
+    fn run_until_offer(m: &mut Machine<Cpu>) {
+        // Give context 1 a computing peer and interrupt before the round can drain.
+        m.sys.contexts[0].computed = Some(m.sys.completed_frames);
+        m.sys.rr_last = Some(0);
+        let wake = WakeEvent::new().unwrap();
+        m.cpu.set_waker(wake.clone()).unwrap();
+        m.computation.interrupt_on_offer = Some((1, wake.clone()));
+        assert!(matches!(
+            m.run_slice(Duration::MAX),
+            crate::SliceResult::Yielded
+        ));
+        assert!(m.computation.holds(1));
+        m.computation.interrupt_on_offer = None;
+        wake.take_interrupt();
+    }
+
+    // spec: WINE-THR-6 A64-MEM-15
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn a_context_with_data_breakpoints_computes_on_the_owner() {
+        let _workers = WORKERS.lock().unwrap_or_else(|e| e.into_inner());
+        const OUTPUT: u32 = 0x0060_0000;
+        const SPACE: u32 = 0x10_0000;
+        const COUNT: u32 = 160_000;
+        // The second context's last store.
+        const WATCHED: u32 = OUTPUT + SPACE + (COUNT - 1) * 4;
+        // Armed before the context runs, or while its offer is held.
+        for held in [false, true] {
+            let mut m = machine(true);
+            m.cpu.set_async_compilation(false);
+            m.cpu.map(CODE, 4096, Prot::RX).unwrap();
+            m.cpu.map(OUTPUT, SPACE * 2, Prot::RW).unwrap();
+            let mut code = Asm::new(CODE);
+            // nop; head: mov [edi],eax; add edi,4
+            code.bytes
+                .extend_from_slice(&[0x90, 0x89, 0x07, 0x83, 0xc7, 4]);
+            code.dec_ecx().jnz(CODE + 1).ret();
+            m.cpu.write(CODE, &code.bytes).unwrap();
+            for id in 0..2 {
+                let context = m.spawn("test", CODE, &[], 0x1_0000).unwrap();
+                assert!(m.sys.set_initial_registers(
+                    context,
+                    &[
+                        (Reg::Eax, id + 1),
+                        (Reg::Ecx, COUNT),
+                        (Reg::Edi, OUTPUT + id * SPACE)
+                    ]
+                ));
+            }
+            if held {
+                run_until_offer(&mut m);
+            }
+            m.sys.contexts[1].pending_debug_regs = Some([WATCHED, 0, 0, 0, 0, 0xf_0001]);
+            let stop = m.run();
+            let RunResult::Failed(error) = stop else {
+                panic!("held {held}: {stop:?}");
+            };
+            let trap = format!("Trap {{ vector: 1, pc: {} }}", CODE + 3);
+            assert!(error.ctx == 1 && error.message.contains(&trap), "{error:?}");
+        }
+    }
+
     // spec: PROC-MACH-1 A64-TR-9
     #[test]
     #[cfg(target_arch = "aarch64")]
@@ -907,11 +980,11 @@ mod tests {
                 ]
             ));
         }
-        let mut held = 0;
-        while let crate::SliceResult::Yielded = m.run_slice(Duration::from_micros(5)) {
-            held += usize::from(!m.computation.offered.is_empty());
-        }
-        assert!(held != 0, "no slice ended with an offer held");
+        run_until_offer(&mut m);
+        assert!(matches!(
+            m.run_slice(Duration::MAX),
+            crate::SliceResult::Complete(RunResult::Exited(_))
+        ));
         for id in 0..CONTEXTS {
             let mut data = vec![0; COUNT as usize * 4];
             m.cpu.read(OUTPUT + id * SPACE, &mut data).unwrap();

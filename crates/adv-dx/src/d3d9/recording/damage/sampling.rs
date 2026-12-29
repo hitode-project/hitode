@@ -24,13 +24,11 @@ pub(in crate::d3d9::recording) fn prepare(
     let result = match operation {
         Operation::Copy {
             source,
-            rectangle,
-            region,
+            mapping,
             filter,
             ..
         } if reads.len() == 1 => {
-            let (scale, offset) = adv_device::gpu::BlitMapping::between(*rectangle, *region)
-                .sampling(*filter, [source.width(), source.height()]);
+            let (scale, offset) = mapping.sampling(*filter, [source.width(), source.height()]);
             Mapping::new(
                 scale,
                 offset,

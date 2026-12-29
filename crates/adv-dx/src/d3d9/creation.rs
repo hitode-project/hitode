@@ -92,7 +92,7 @@ fn set_dialogs(env: &mut Env<'_>, this: GuestPtr<()>, enable_dialogs: i32) -> u3
     // Windowed devices ignore the mode. Fullscreen dialogs need a lockable,
     // single-sampled DISCARD back buffer in a GDI format (X8R8G8B8, X1R5G5B5
     // or R5G6B5). Dialogs are ordinary USER windows here, so nothing else changes.
-    let p = &d.parameters;
+    let p = &d.chain.parameters;
     if p.Windowed == 0
         && enable_dialogs != 0
         && (p.Flags & 1 == 0

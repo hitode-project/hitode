@@ -6,8 +6,8 @@ use adv_machine::{ObjectLimits, Objects};
 fn fixture(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
     let (device, owner, pointer, id) = super::super::tests::setup(env);
     if let Some(Payload::Device(d)) = com(env).get_identity_mut(&mut env.sys.objects, owner) {
-        d.parameters.Flags = 1;
-        d.back_buffer = Some(id);
+        d.chain.parameters.Flags = 1;
+        d.chain.back_buffer = Some(id);
     }
     if let Some(Payload::Resource(r)) = com(env).get_identity_mut(&mut env.sys.objects, id) {
         r.desc.Pool = 0;
@@ -15,6 +15,7 @@ fn fixture(env: &mut Env<'_>) -> (u32, Id, u32, Id) {
         r.desc.Format = 21;
         r.desc.Width = 8;
         r.desc.Height = 6;
+        r.back_buffer = Some(resources::BackBuffer::Implicit);
     }
     (device, owner, pointer, id)
 }
@@ -341,7 +342,7 @@ fn output_range_failure_does_not_lock_or_allocate_and_pending_lock_cannot_unlock
     assert!(r.lock.is_none());
     assert!(lockable_back_buffer(&env, pointer, r));
     if let Some(Payload::Device(d)) = com(&env).get_identity_mut(&mut env.sys.objects, owner) {
-        d.parameters.Flags = 0;
+        d.chain.parameters.Flags = 0;
     }
     assert!(!lockable_back_buffer(
         &env,

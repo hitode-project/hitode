@@ -49,6 +49,17 @@
   --setting-row-height: 52px;
   --control-height: 32px;
   --control-padding: 10px;
+  /* A row's own action and the smaller ones that sit in groups; a settings row
+     and the ones nested under it. */
+  --action-height: 32px;
+  --action-height-sm: 30px;
+  --action-padding: 12px;
+  --action-size: var(--text-body);
+  /* How far a bare text button hangs out so that its label meets the edge. */
+  --outdent: calc(-1 * var(--action-padding));
+  --row-height: 56px;
+  --row-height-sm: 44px;
+  --row-size: var(--text-lead);
   --input-size: var(--text-lead);
   --z-header: 10;
   --z-scrim: 12;
@@ -113,8 +124,12 @@
 
 :root[data-touch] {
   --control-height: 40px;
+  --action-height: 36px;
+  --action-height-sm: 32px;
+  --action-size: var(--text-lead);
   --input-size: 16px;
 }
+:root[data-device="phone"] { --row-size: 15px; }
 
 :root[data-theme="dark"] {
   color-scheme: dark;

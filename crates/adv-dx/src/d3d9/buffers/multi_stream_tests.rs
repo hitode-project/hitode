@@ -137,8 +137,8 @@ fn cpu_multistream_fixed_input_preserves_offsets_indices_uv_pixels_and_rejection
     if let Some(Payload::Device(d)) =
         com(&env(&mut m)).get_identity_mut(&mut m.sys.objects, device_id)
     {
-        d.surface = frame_surface;
-        d.back_buffer = Some(back);
+        d.chain.surface = frame_surface;
+        d.chain.back_buffer = Some(back);
     }
     for (state, value) in [(137, 0), (7, 0), (22, 1)] {
         okay(invoke(

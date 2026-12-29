@@ -4,7 +4,8 @@
   import GameFontMap from "./GameFontMap.svelte";
   import GameSubtitles from "./GameSubtitles.svelte";
   import GameLaunchOptions from "./GameLaunchOptions.svelte";
-  import { revealC } from "../lib/reveal";
+  import { permissionBlocked } from "../lib/android-access.svelte";
+  import { revealC, revealGame } from "../lib/reveal";
   import { t } from "../lib/i18n.svelte";
   import { untrack } from "svelte";
   import { preview } from "../lib/bridge";
@@ -24,7 +25,7 @@
     formatAspect,
     formatZoom,
   } from "../lib/custom-frame";
-  import { revealFolder, type OverrideKey } from "../lib/fake-settings";
+  import { type OverrideKey } from "../lib/fake-settings";
   import Cover from "./Cover.svelte";
   import GamePlaces from "./GamePlaces.svelte";
   import { appearance, displayEffects } from "../lib/prefs.svelte";
@@ -87,7 +88,7 @@
         </label>
       </div>
       {#if !game.setup}<GameLaunchOptions {form} />{/if}
-      <div class="row" style="min-height: 68px">
+      <div class="row">
         <span class="t" style="display: flex; flex-direction: column; gap: 3px">
           <span>{t("编码")}</span>
           <span class="enc ellipsis" lang={game.codepage === 950 ? "zh-TW" : game.codepage === 936 ? "zh-CN" : "ja"}>{form.encPreview}</span>
@@ -111,25 +112,25 @@
           <div class="row sm">
             <span class="drv">{GameForm.LETTERS[i] ?? `#${i + 1}`}</span>
             <span class="disc ellipsis">{disc}</span>
-            <button class="quiet" style="margin-right: var(--outdent, -12px)" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
+            <button class="quiet" style="margin-right: var(--outdent)" aria-label={t("移除 {0}", disc)} onclick={() => form.removeDisc(i)}>{t("移除")}</button>
           </div>
         {/each}
         <div class="row sm">
-          <button class="quiet" style="margin-left: var(--outdent, -12px)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
+          <button class="quiet" style="margin-left: var(--outdent)" onclick={() => form.addDisc()} disabled={form.discsFull}>{t("添加光盘镜像…")}</button>
         </div>
         <div class="row">
           <span class="t">{t("运行其他文件")}</span>
           {#if form.otherRunHint}
             <span class="val ellipsis" style="font-size: 12px">{form.otherRunHint}</span>
           {/if}
-          <button class="quiet" style="margin-right: var(--outdent, -12px)" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
+          <button class="quiet" style="margin-right: var(--outdent)" onclick={() => nav.go({ name: "game-run", gameId: game.id })}>
             {t("打开…")}
           </button>
         </div>
         <div class="row">
           <span class="t">{t("高级设置")}</span>
           {#if form.advancedCount}<span class="val" style="font-size: 12px">{t("已单独设置 {0} 项", form.advancedCount)}</span>{/if}
-          <button class="quiet" style="margin-right: -12px" onclick={() => nav.go({ name: "game-advanced", gameId: game.id })}>
+          <button class="quiet" style="margin-right: var(--outdent)" onclick={() => nav.go({ name: "game-advanced", gameId: game.id })}>
             {t("打开…")}
           </button>
         </div>
@@ -299,7 +300,7 @@
             <span>{t("打开 C 盘")}</span>
           </button>
         {/if}
-        <button class="link" onclick={() => revealFolder(game.path)}>
+        <button class="link" disabled={game.offline !== null || permissionBlocked(game)} onclick={() => revealGame(game)}>
           <svg class="ic" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5z"></path></svg>
           <span>{t("打开所在文件夹")}</span>
         </button>
@@ -378,9 +379,9 @@
     padding-block: calc(var(--inline-gap) / 2);
     align-items: center;
     gap: 10px;
-    min-height: 56px;
+    min-height: var(--row-height);
     border-bottom: 1px solid var(--line);
-    font-size: 15px;
+    font-size: var(--row-size);
   }
   .row > .quiet:last-child:not(:first-child) { margin-left: auto; }
   :global(.settings-disclosure) .row {
@@ -404,7 +405,7 @@
     grid-area: 2 / 2;
   }
   .row.sm {
-    min-height: 52px;
+    min-height: var(--row-height-sm);
   }
   .t {
     position: relative;
@@ -571,15 +572,15 @@
     color: var(--fg2);
   }
 
-  /* The board's quiet button: a 44px touch pill with a dimmed disabled state. */
+  /* The board's quiet button: a pill with a dimmed disabled state. */
   .quiet {
     box-sizing: border-box;
-    height: 44px;
-    padding: 0 12px;
+    height: var(--action-height);
+    padding: 0 var(--action-padding);
     display: flex;
     align-items: center;
-    border-radius: 22px;
-    font-size: 14px;
+    border-radius: var(--radius-pill);
+    font-size: var(--action-size);
     white-space: nowrap;
   }
   .quiet:active {

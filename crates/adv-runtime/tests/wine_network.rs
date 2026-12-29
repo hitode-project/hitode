@@ -49,9 +49,7 @@ fn pattern(size: usize) -> Vec<u8> {
 // spec: HOST-NET-1, HOST-NET-2, HOST-NET-3, HOST-NET-4
 #[test]
 fn a_guest_reads_maps_and_changes_files_that_a_server_supplies() {
-    let Some(wine::Wine { dist, probes }) = wine::wine() else {
-        return;
-    };
+    let wine::Wine { dist, probes } = wine::wine();
     let root = std::env::temp_dir().join(format!("adv-wine-network-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();

@@ -38,7 +38,7 @@
 
 <style>
   h2 { margin: 0; font-size: 16px; }
-  .row { display: flex; align-items: center; justify-content: space-between; min-height: 46px; gap: 6px; flex-wrap: wrap; font-size: 15px; }
+  .row { display: flex; align-items: center; justify-content: space-between; min-height: var(--row-height); gap: 6px; flex-wrap: wrap; font-size: var(--row-size); }
   .reports { width: 100%; background: none; color: var(--fg); padding: 0; border: none; cursor: pointer; }
   .reports:hover { color: var(--accent); }
   p { margin: 4px 0 0; color: var(--fg2); font-size: 13px; line-height: 1.6; overflow-wrap: anywhere; }

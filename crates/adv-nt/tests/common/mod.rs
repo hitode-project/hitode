@@ -3,7 +3,7 @@
 //!
 //! The tests need the stripped Wine 11.0 i386 installation that
 //! `ADV_WINE_DIST` names, and build the probes from `tests/probe` themselves
-//! (`wine.rs`). Without the installation they are skipped.
+//! (`wine.rs`). Without the installation they fail.
 //! The server keeps its state in globals, so each test binary runs one
 //! probe.
 //!
@@ -133,7 +133,7 @@ impl Progress for Runtime {
 /// Runs `name` from the probe directory to its end, on real time when
 /// `real_time`; none when the test is skipped.
 #[allow(dead_code, reason = "each test binary uses one of the entries")]
-pub fn run_probe(name: &str, real_time: bool) -> Option<(RunResult, String)> {
+pub fn run_probe(name: &str, real_time: bool) -> (RunResult, String) {
     run_probe_on(name, real_time, Platform, |_| {})
 }
 
@@ -145,7 +145,7 @@ pub fn run_probe_on(
     real_time: bool,
     resolver: impl Resolver,
     prepare: impl FnOnce(&mut Machine<Cpu>),
-) -> Option<(RunResult, String)> {
+) -> (RunResult, String) {
     run_probe_with_prefix(name, real_time, resolver, |machine, _| prepare(machine))
 }
 
@@ -156,7 +156,7 @@ pub fn run_probe_with_prefix(
     real_time: bool,
     resolver: impl Resolver,
     prepare: impl FnOnce(&mut Machine<Cpu>, &std::path::Path),
-) -> Option<(RunResult, String)> {
+) -> (RunResult, String) {
     run_probe_inspect(name, real_time, "null", resolver, prepare, |_| {})
 }
 
@@ -173,7 +173,7 @@ pub fn run_probe_inspect(
     resolver: impl Resolver,
     prepare: impl FnOnce(&mut Machine<Cpu>, &std::path::Path),
     inspect: impl FnOnce(&mut Machine<Cpu>),
-) -> Option<(RunResult, String)> {
+) -> (RunResult, String) {
     run_probe_engine(
         name,
         real_time,
@@ -194,9 +194,9 @@ pub fn run_probe_engine(
     prepare: impl FnOnce(&mut Machine<Cpu>, &std::path::Path),
     inspect: impl FnOnce(&mut Machine<Cpu>),
     native: bool,
-) -> Option<(RunResult, String)> {
+) -> (RunResult, String) {
     let _ = log::set_logger(&WineLog).map(|()| log::set_max_level(log::LevelFilter::Warn));
-    let wine::Wine { dist, probes } = wine::wine()?;
+    let wine::Wine { dist, probes } = wine::wine();
     let ntdll_path = dist.join("lib/wine/i386-windows/ntdll.dll");
     let ntdll = std::fs::read(&ntdll_path)
         .unwrap_or_else(|error| panic!("{}: {error}", ntdll_path.display()));
@@ -357,5 +357,5 @@ pub fn run_probe_engine(
     std::fs::remove_dir_all(&root).unwrap();
     #[cfg(target_os = "macos")]
     assert_eq!(std::env::current_dir().unwrap(), cwd);
-    Some((result, text))
+    (result, text)
 }

@@ -187,6 +187,11 @@ Pause and Stop cancel earlier Run requests even during a guest callback. A cance
 **Rule**: `IMediaControl::Run` MUST pass each member the reference-clock time minus stream time elapsed in the current segment. A seek MUST start a new segment at stream time zero. `IMediaFilter::Run` MUST keep its supplied start time, and a successful `IReferenceClock::GetTime`, including `S_FALSE`, MUST provide that time.
 **Verification**: Test
 
+### MEDIA-GRAPH-28 Memory the application frees
+
+**Rule**: Task memory and strings that the application frees MUST come from the guest's own allocator. Blocks that guest objects return to the host MUST go back to that allocator.
+**Verification**: Test
+
 ### MEDIA-STREAM-1 Pull delivery
 
 **Rule**: IAsyncReader sources MUST connect through host filters and negotiate RGB32, RGB24, RGB565, RGB555, even-width UYVY, or PCM with guest renderers and host allocators. Guest delivery MUST use graph time on dedicated guest threads, one per guest audio renderer, feeding it paused or running with EndOfStream after its samples. Host-rendered audio MUST enter the shared mixer, and rewinding MUST restart decoding at the first packet of every container.
@@ -253,6 +258,12 @@ For MPEG-1 audio in a program stream, the splitter MUST derive the audio type fr
 
 **Rule**: Decoded ASF WMA audio, including WMA Pro, MUST follow sample counts across missing timestamps and packet jitter within 100 ms. Larger discontinuities MUST establish a new anchor.
 **Verification**: Test
+
+### MEDIA-STREAM-13 Audio sample events
+
+**Rule**: `IStreamSample::Update` on a running audio sample MUST clear a supplied event and return `MS_S_PENDING`. The event MUST be signalled once the sample is filled. At the end of the stream the call MUST return `MS_S_ENDOFSTREAM` and signal the event, and a stopped stream MUST leave it alone.
+**Verification**: Test
+**Basis**: Windows 11.
 
 ## Windows Media decoder wrappers
 
@@ -352,7 +363,7 @@ Before stopping a guest source that feeds a DMO, wake the host waits and begin f
 
 ### MEDIA-VIDEO-6 Window limits
 
-**Rule**: Host video windows other than VMR windows, fullscreen activation, and unsupported input-message forwarding MUST fail explicitly without altering embedded geometry.
+**Rule**: Host video windows other than VMR windows, `IVideoWindow` fullscreen activation, and unsupported input-message forwarding MUST fail explicitly without altering embedded geometry.
 **Verification**: Test
 
 ### MEDIA-VIDEO-7 Native video planes
@@ -398,3 +409,23 @@ Samples MUST populate those surfaces and invoke PrepareSurface followed by Prese
 **Verification**: Test
 
 Withdrawn: MEDIA-VIDEO-15
+
+### MEDIA-VIDEO-16 Enhanced Video Renderer
+
+**Rule**: `CLSID_EnhancedVideoRenderer` MUST expose `IMFGetService`, `IEVRFilterConfig`, `IEVRFilterConfigEx`, and `IMFVideoRenderer` directly. `IMFVideoDisplayControl` and `IMFVideoMixerControl[2]` MUST come only from its services, as separate objects that may outlive the filter. Display configuration MUST persist across `AddFilter` and pin connection.
+**Verification**: Test
+
+### MEDIA-VIDEO-17 EVR placement
+
+**Rule**: The EVR MUST show nothing before the application sets a destination rectangle, then keep the picture's proportions between black borders unless stretching is selected. Fullscreen MUST cover the whole canvas. `GetCurrentImage` MUST return the presented picture and borders at their size, or `MF_E_INVALIDREQUEST` before a run's first frame.
+**Verification**: Test
+
+### MEDIA-VIDEO-18 Custom EVR mixers and presenters
+
+**Rule**: An EVR given a custom mixer or presenter MUST keep its identity and let Wine's EVR host those objects. Until a pin connects, `InitializeRenderer` MUST replace them, restoring default ones for null or refused objects. A custom presenter MUST be told when the filter starts, pauses, restarts and stops the clock.
+**Verification**: Test
+
+### MEDIA-VIDEO-19 YUV video input
+
+**Rule**: Native VMR and EVR inputs MUST also accept YUY2, UYVY, NV12, YV12, AYUV and P010, with even sizes where chroma is subsampled. Conversion MUST follow the color information a `VIDEOINFOHEADER2` states. EVR substreams MUST refuse every type, because the native renderer does not mix them.
+**Verification**: Test
