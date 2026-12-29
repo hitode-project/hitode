@@ -64,6 +64,11 @@ export function sharedActions(item: SharedGame, copy?: Copy, localExe?: string) 
   };
 }
 
+/** A send shortcut opens just one grant list, in the order the player sees. */
+export function firstShareReceiver(peers: readonly { platform: string; deviceId: string }[]) {
+  return peers.find(peer => peer.platform !== "windows")?.deviceId;
+}
+
 /** Prefer pending offers, then reachable PCs. Keep offline PCs discoverable. */
 export function pairedComputers<T extends { platform: string; deviceId: string }>(
   peers: T[], presence: Record<string, { online: boolean; offered?: boolean }>,

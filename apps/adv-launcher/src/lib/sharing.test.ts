@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
+import { firstShareReceiver, pairedComputers, VisibleChecks, assessment, sharedActions, type SharedGame } from "./sharing.ts";
 
 const item: SharedGame = {
   share: "id", title: "Game", exe: "main.exe", edition: "a", available: true, offered: true,
@@ -85,4 +85,15 @@ test("visible compatibility checks are bounded, cached and skip scrolled-away ro
   await Promise.resolve();
   queue.visible("a", true);
   assert.deepEqual(calls, ["a", "b", "d"]);
+});
+
+// spec: HOST-NET-13
+test("send to a paired device targets only the first non-Windows peer", () => {
+  const pc = { deviceId: "pc", platform: "windows" };
+  const phone = { deviceId: "phone", platform: "android" };
+  const mac = { deviceId: "mac", platform: "macos" };
+  assert.equal(firstShareReceiver([pc, phone, mac]), phone.deviceId);
+  assert.equal(firstShareReceiver([mac, pc, phone]), mac.deviceId);
+  assert.equal(firstShareReceiver([pc]), undefined);
+  assert.equal(firstShareReceiver([]), undefined);
 });

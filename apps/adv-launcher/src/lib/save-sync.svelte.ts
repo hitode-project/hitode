@@ -565,7 +565,8 @@ export async function getGameSyncInfo(gameId: string): Promise<GameSyncInfoView>
       lanEnabled: mockStatus.enabled,
       pairedPeerCount: mockStatus.peers.length,
       hasPendingInbox: false,
-      cloudEnabled: mockCloudStatus.enabled,
+      cloudEnabled: mockCloudStatus.enabled && (!mockCloudStatus.paused ||
+        mockRepositories.some(({ status }) => status.enabled && !status.paused)),
       cloudBackendKind,
       cloudAutoSyncOnLaunch: mockCloudStatus.autoSyncOnLaunch,
     };
@@ -992,7 +993,9 @@ export async function testCloudConnection(
 
 export async function syncGameCloud(gameId: string, quick = false): Promise<GameSyncReport> {
   if (!inTauri) {
-    mockCloudStatus.lastSyncedAt = Date.now();
+    for (const status of [mockCloudStatus, ...mockRepositories.map(entry => entry.status)]) {
+      if (status.enabled && !status.paused) status.lastSyncedAt = Date.now();
+    }
     mockPendingCloud = mockPendingCloud.filter((entry) => entry.gameId !== gameId);
     return {
       gameId,
@@ -1059,16 +1062,12 @@ export async function retryPendingCloud(
     const attempted = toRetry.length;
     const retriedIds = new Set(toRetry.map((e) => e.gameId));
     mockPendingCloud = mockPendingCloud.filter((entry) => !retriedIds.has(entry.gameId));
-    if (attempted > 0) mockCloudStatus.lastSyncedAt = Date.now();
+    if (attempted > 0 && !mockCloudStatus.paused) mockCloudStatus.lastSyncedAt = Date.now();
     return {
       attempted,
       synced: attempted,
       remaining: mockPendingCloud.map((e) => ({ ...e })),
-      health: {
-        status: mockCloudStatus.enabled ? "connected" : "disabled",
-        checkedAt: Date.now(),
-        error: null,
-      },
+      health: await probeCloudHealth(),
     };
   }
   return call<CloudRetrySummary>(
@@ -1311,6 +1310,18 @@ class CloudSyncStore {
     this.lastError = null;
   }
 
+  async configurationSaved(retryCredentials = false): Promise<void> {
+    this.notifyConfigChanged();
+    await this.refresh();
+    if (!this.enabled) return;
+    // Keep local controls available while the new destinations are checked.
+    void this.probe(true).then(result => {
+      if (retryCredentials && result?.status === "connected" && hasRetryablePending(this.pending, true)) {
+        void this.retryPending(true);
+      }
+    });
+  }
+
   async refresh(): Promise<CloudStatusView> {
     const prevBackend = this.status?.backend;
     const epoch = this.#configEpoch;
@@ -1337,6 +1348,7 @@ class CloudSyncStore {
       this.pending = pending;
       if (view.paused && repositories.every(entry => entry.status.paused)) {
         this.health = "paused";
+        this.dismissToast();
         this.lastError = null;
       } else if (this.health === "disabled" || this.health === "paused" || backendChanged) {
         this.health = "unknown";
@@ -1477,6 +1489,11 @@ class CloudSyncStore {
   }
 
   handleSyncEvent(event: CloudSyncEvent): void {
+    if (this.health === "paused") {
+      this.dismissToast();
+      void this.refreshPending();
+      return;
+    }
     if (event.phase === "started") {
       this.#clearUploadDelayTimer();
       this.#uploadDelayGameId = event.gameId;

@@ -87,7 +87,9 @@ tapping **Pair**. Without camera permission, use nearby discovery or enter
 the address and eight-character code manually. If no camera is available,
 Hitode starts nearby discovery.
 
-In **Saves & sync**, test a repository on its row or refresh all statuses.
+In **Saves & sync**, choose **Add repository** or import a configuration.
+Each row shows its connection status and last sync. Pause, resume, test, edit
+or remove a repository on its row. **Refresh** checks all active repositories.
 Expand pending uploads to review failures, retry a game or open its Saves page.
 After 15 seconds idle in the foreground, Hitode checks up to five recent
 installed games, at most once every five minutes. The Windows companion also
@@ -96,7 +98,7 @@ and 32 MiB of repository objects. It caches verified content without publishing,
 changing live saves or resolving conflicts.
 
 Each repository has its own passphrase. WebDAV, S3 and R2 settings can be
-exported from the selected repository. Treat the link as a credential.
+exported directly from the corresponding row. Treat the link as a credential.
 Import it as the primary or add it alongside the existing repositories.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
