@@ -230,7 +230,7 @@ fn a_link_added_since_import_does_not_redirect_the_next_listing() {
     fs::remove_dir_all(root).unwrap();
 }
 
-// spec: HOST-NET-1, HOST-NET-2, HOST-NET-6, HOST-NET-17, HOST-NET-18
+// spec: HOST-NET-1 HOST-NET-2 HOST-NET-6 HOST-NET-17 HOST-NET-18
 #[test]
 fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
     struct Host;
@@ -320,5 +320,42 @@ fn a_complete_copy_opens_without_a_peer_and_a_partial_upgrade_cannot_start() {
     origin.paired.as_mut().unwrap().updating = true;
     home.save_origin(&id, &origin).unwrap();
     assert!(matches!(refresh(),Err(e) if e=="network_changed"));
+    let edit = folder.join("settings.ini");
+    fs::write(&edit, b"local").unwrap();
+    let mut patch = files;
+    patch[1].version.tag = "patched".into();
+    patch.extend(manifest(|_| listing("settings.ini", "defaults", 4, None), |_| true).unwrap());
+    let upgrade = |allow: bool| {
+        let store = network.open(&home, &id, &origin, u64::MAX).unwrap();
+        assert!(store.kept());
+        store.update_except(&patch, |_| false).unwrap();
+        assert_eq!(store.status().cached, 6);
+        Paired::fill_offline(
+            &store,
+            patch.len(),
+            |ranges| {
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(ranges[0].tag, "patched");
+                assert_eq!((ranges[0].offset, ranges[0].length), (0, 10));
+                if !allow {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                Ok(vec![33; 10])
+            },
+            |_| true,
+        )
+    };
+    assert!(upgrade(false).is_err());
+    assert!(matches!(refresh(),Err(e) if e=="network_changed"));
+    upgrade(true).unwrap();
+    assert!(matches!(refresh(),Err(e) if e=="network_changed"));
+    let pair = origin.paired.as_mut().unwrap();
+    pair.edition = "after".into();
+    pair.updating = false;
+    home.save_origin(&id, &origin).unwrap();
+    assert!(offline(&refresh().unwrap().unwrap().store));
+    assert_eq!(fs::read(exe).unwrap(), [31; 6]);
+    assert_eq!(fs::read(folder.join("voice")).unwrap(), [33; 10]);
+    assert_eq!(fs::read(edit).unwrap(), b"local");
     fs::remove_dir_all(root).unwrap();
 }

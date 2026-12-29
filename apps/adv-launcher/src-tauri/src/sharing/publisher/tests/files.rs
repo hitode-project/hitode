@@ -107,6 +107,11 @@ fn a_resource_patch_invalidates_the_edition_and_old_download_receipt() {
     let current = catalog();
     assert_ne!(current.edition, first.edition);
     assert_eq!(first.share, current.share);
+    let patched = f.listing(&server, &current);
+    let tag = |path: &str| patched.iter().find(|f| f.path == path).unwrap().tag.clone();
+    assert_eq!(tag(&exe.path), exe.tag);
+    let voice = files.iter().find(|f| f.path == "audio/voice.bin").unwrap();
+    assert_ne!(tag(&voice.path), voice.tag);
     assert_eq!(
         f.catalog(&Publisher::new(&f.data), "phone")[0].edition,
         current.edition

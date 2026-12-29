@@ -25,7 +25,6 @@
   let cursor = $state(0);
   let previous = $state<number[]>([]);
   let problem = $state("");
-  let release = $state("");
   const active = $derived(transfer.current?.peer === peer ? transfer.current : null);
   const progress = $derived(transfer.progress);
   const busy = $derived(!!transfer.current || loading);
@@ -36,7 +35,6 @@
     if (loading) return;
     loading = true;
     problem = "";
-    release = "";
     try {
       const [catalog] = await Promise.all([
         call<Catalog>("library_catalog", { peer, cursor: at }, { games: [], next: null }),
@@ -70,7 +68,7 @@
         <progress></progress>
         <span>{t("{0} 个文件", progress?.files ?? 0)}</span>
       {/if}
-      {#if active.action !== "confirm" && active.action !== "release"}
+      {#if active.action !== "confirm"}
         <button class="quiet" disabled={transfer.stopping} onclick={() => transfer.cancel()}>
           {t(active.action === "download" ? "暂停" : "取消")}
         </button>
@@ -132,14 +130,6 @@
                   <button class="secondary" disabled={busy} onclick={() => transfer.run(peer, item, "update")}>
                     {t(copy.updating ? "重试更新" : "更新到电脑上的版本")}
                   </button>
-                {:else if actions.release}
-                  {#if release === copy.id}
-                    <p>{t("更新前需释放离线副本。存档和本地修改会保留。")}</p>
-                    <button class="quiet" disabled={busy} onclick={() => (release = "")}>{t("取消")}</button>
-                    <button class="secondary" disabled={busy} onclick={() => transfer.run(peer, item, "release")}>{t("释放空间")}</button>
-                  {:else}
-                    <button class="quiet" disabled={busy} onclick={() => (release = copy.id)}>{t("电脑上有新版本")}</button>
-                  {/if}
                 {/if}
               {/if}
             </div>

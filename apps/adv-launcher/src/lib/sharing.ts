@@ -58,8 +58,7 @@ export function sharedActions(item: SharedGame, copy?: Copy, localExe?: string) 
     ready,
     add: allowed && !copy,
     renamed,
-    update: allowed && outdated && !renamed && !copy?.kept,
-    release: allowed && outdated && !renamed && !!copy?.kept,
+    update: allowed && outdated && !renamed && (!copy.kept || item.access === "download"),
     download: allowed && !outdated && item.access === "download" && !copy?.offline,
     confirm: allowed && !outdated && item.offered && item.access === "download" && !!copy?.offline,
   };

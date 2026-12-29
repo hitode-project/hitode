@@ -652,6 +652,8 @@ The launcher checks visible rows as the sharing list opens. Until a program qual
 **Applies to**: Launcher, macOS / iOS / Android
 **Verification**: Test
 
+Retained copies MUST reuse unchanged cached blocks and fetch missing ranges with download permission before committing an edition.
+
 Edition identifiers MUST reflect changes to shared resources as well as the program. A receipt for an earlier edition MUST NOT acknowledge an updated invitation.
 
 ## Menus and dialogs

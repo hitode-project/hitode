@@ -5,7 +5,7 @@ import { isCancelled, network, networkError, type NetworkProgress } from "./netw
 import { sharedActions, type SharedGame } from "./sharing";
 
 type Added = { id: string; game: { id: string } };
-type Action = "add" | "download" | "confirm" | "update" | "release";
+type Action = "add" | "download" | "confirm" | "update";
 
 /** Activity owns one import or download at a time. Keep it alive across page visits. */
 class Transfer {
@@ -31,10 +31,6 @@ class Transfer {
       if (this.current === job) this.progress = step;
     };
     try {
-      if (copy && action === "release") {
-        await network.free(copy.id);
-        return;
-      }
       let id = copy?.id;
       if (!id || action === "update") {
         const progress = new Channel<NetworkProgress>();

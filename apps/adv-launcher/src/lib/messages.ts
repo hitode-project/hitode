@@ -86,8 +86,6 @@ export const messages: Record<string, [string, string]> = {
   "确认已接收": ["Confirm receipt", "受け取りを確認"],
   "重试更新": ["Retry update", "更新を再試行"],
   "更新到电脑上的版本": ["Update to the PC version", "PC のバージョンに更新"],
-  "更新前需释放离线副本。存档和本地修改会保留。": ["Free the offline copy before updating. Saves and local edits will stay.", "更新するにはオフラインコピーを解放してください。セーブとローカルの変更は残ります。"],
-  "电脑上有新版本": ["New version on the PC", "PC に新しいバージョンがあります"],
   "这台电脑还没有共享游戏。": ["No games shared by this PC yet.", "この PC にはまだ共有ゲームがありません。"],
   "上一页": ["Previous page", "前のページ"],
   "下一页": ["Next page", "次のページ"],

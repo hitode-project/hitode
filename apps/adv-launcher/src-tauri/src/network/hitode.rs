@@ -100,6 +100,20 @@ impl Paired {
         store
             .update_except(&listing, held)
             .map_err(|e| e.to_string())?;
+        Self::fill_offline(
+            store,
+            listing.len(),
+            |ranges| source.read_ranges(ranges, true),
+            progress,
+        )
+    }
+
+    fn fill_offline(
+        store: &Store,
+        files: usize,
+        read: impl Fn(Vec<Range>) -> io::Result<Vec<u8>>,
+        progress: impl Fn(Progress) -> bool,
+    ) -> Reply<()> {
         let status = store.status();
         require_space(store.root(), status.total.saturating_sub(status.cached))?;
         store
@@ -114,7 +128,7 @@ impl Paired {
                             length: run.length,
                         })
                         .collect();
-                    source.read_ranges(ranges, true).map_err(|error| {
+                    read(ranges).map_err(|error| {
                         if error.kind() == io::ErrorKind::InvalidData {
                             io::Error::other(Trouble::Changed(runs[0].path.to_owned()))
                         } else {
@@ -124,7 +138,7 @@ impl Paired {
                 },
                 |bytes| {
                     progress(Progress {
-                        files: listing.len(),
+                        files,
                         bytes,
                         total: status.total,
                     })
@@ -507,18 +521,8 @@ pub async fn network_update_shared(
         if crate::save_sets::load_pending_tx(&home.0, &game.id).is_some() {
             return Err("save_tx_pending".into());
         }
-        let listing = source.listing(false, |files| {
-            let _ = progress.send(Progress {
-                files,
-                bytes: 0,
-                total: 0,
-            });
-            running()
-        })?;
-        if !listing.iter().any(|e| e.path == item.exe && !e.directory) {
-            return Err("network_missing".into());
-        }
         // Never reuse a live source bound to the previous edition.
+        let retry = current.updating;
         current.updating = true;
         let mut proposed = origin.clone();
         proposed.paired = Some(next);
@@ -529,13 +533,21 @@ pub async fn network_update_shared(
             }
             Network::open_new(&mut stores, &home, &id, &proposed, u64::MAX)?
         };
-        if store.kept() {
-            return Err("network_in_use".into());
+        let listing = source.listing(store.kept(), |files| {
+            let _ = progress.send(Progress {
+                files,
+                bytes: 0,
+                total: 0,
+            });
+            running()
+        })?;
+        if !listing.iter().any(|e| e.path == item.exe && !e.directory) {
+            return Err("network_missing".into());
         }
         if !running() {
             return Err("cancelled".into());
         }
-        if store.of_path(&game.folder.join(&game.exe)).is_none() {
+        if !retry && store.of_path(&game.folder.join(&game.exe)).is_none() {
             return Err("network_changed".into());
         }
         check_tree(store.root(), &listing)?;
@@ -546,10 +558,28 @@ pub async fn network_update_shared(
         store
             .update_except(&listing, held)
             .map_err(|e| e.to_string())?;
-        prepare_copy(&store, &listing, true, running, |p| {
+        let report = |p| {
             let _ = progress.send(p);
-        })?;
-        if library::machine(&game.folder.join(&game.exe)) != "x86" {
+        };
+        if store.kept() {
+            Paired::fill_offline(
+                &store,
+                listing.len(),
+                |ranges| source.read_ranges(ranges, true),
+                |p| {
+                    report(p);
+                    running()
+                },
+            )?;
+        } else {
+            prepare_copy(&store, &listing, true, running, report)?;
+        }
+        if !running() {
+            return Err("cancelled".into());
+        }
+        if store.of_path(&game.folder.join(&game.exe)).is_none()
+            || library::machine(&game.folder.join(&game.exe)) != "x86"
+        {
             return Err("network_unsupported".into());
         }
         home.save_origin(&id, &proposed)

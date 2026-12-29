@@ -267,8 +267,8 @@ the PC library under paired devices. An online PC with an outstanding offer
 also appears beside **Saves & sync** in Settings. Hiding that notice leaves
 the offer available in the PC library. Add a title
 for on-demand play or download a retained copy for offline use. A paused
-download resumes from the existing cache. Release a retained copy before
-choosing a new edition. Local edits and saves stay on the receiving device.
+download resumes from the existing cache. With download permission, update a retained copy
+in place. Unchanged files stay cached. Retry interrupted updates before play. Local edits and saves stay on the receiving device.
 Changes to shared assets also count as a new edition. To update a copy after
 renaming the main program, restore its original filename on the PC first.
 Only a complete, retained copy starts offline. Save sync handles progress
