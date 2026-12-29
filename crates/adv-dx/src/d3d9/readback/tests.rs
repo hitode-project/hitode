@@ -91,6 +91,45 @@ fn blocked_readback_keeps_pixels_from_before_a_later_write() {
     }
 }
 
+// spec: GFX-REC-10, GFX-COPY-3
+#[test]
+fn readback_uses_the_latest_full_upload_until_the_target_changes() {
+    for (format, expected) in [(21, 0x12345678), (22, 0xff345678)] {
+        let mut f = super::super::stretch::tests::Fixture::new();
+        let device = f.device;
+        let target = f.render_target(4, 3, format);
+        let system = f.surface(4, 3, format, 2);
+        let locked = f.lock(system, 0, 0);
+        f.m.cpu.write_u32(locked.pBits, 0x12345678).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+        f.okay(
+            "IDirect3DDevice9::UpdateSurface",
+            &[device, system, 0, target, 0],
+        );
+        let locked = f.lock(system, 0, 0);
+        f.m.cpu.write_u32(locked.pBits, 0).unwrap();
+        f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+
+        let read = |f: &mut super::super::stretch::tests::Fixture| {
+            f.okay(
+                "IDirect3DDevice9::GetRenderTargetData",
+                &[device, target, system],
+            );
+            let locked = f.lock(system, 0, 0x10);
+            let pixel = f.m.cpu.read_u32(locked.pBits).unwrap();
+            f.okay("IDirect3DSurface9::UnlockRect", &[system]);
+            pixel
+        };
+        assert_eq!(read(&mut f), expected);
+        assert_eq!(f.m.ext.get::<State>().frames.readback_bytes, 0);
+        f.okay(
+            "IDirect3DDevice9::ColorFill",
+            &[device, target, 0, 0xffabcdef],
+        );
+        assert_eq!(read(&mut f), 0xffabcdef);
+    }
+}
+
 // spec: GFX-REC-10, GFX-REC-4
 #[test]
 fn readback_transfers_only_damaged_rows_and_columns() {

@@ -1038,17 +1038,6 @@ fn read_target(
     }) {
         return outcome;
     }
-    if let Some(id) = com(env).identity::<Payload>(&env.sys.objects, source.addr()) {
-        recording::trace::readback(env, id);
-    }
-    if let Some(owner) = com(env).identity::<Payload>(&env.sys.objects, this.addr())
-        && let Some(surface) = com(env).identity::<Payload>(&env.sys.objects, source.addr())
-        && recording::observes(env, owner, surface)
-    {
-        return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
-            read_target(env, this, source, destination)
-        });
-    }
     let Some(owner) = com(env)
         .identity::<Payload>(&env.sys.objects, this.addr())
         .filter(|_| device(env, this.addr()).is_some())
@@ -1084,22 +1073,49 @@ fn read_target(
     let Some(storage) = resources::storage(env, dst) else {
         return Outcome::Return(INVALID);
     };
-    let provider = env.ext.get::<State>().provider;
     let surface = src.surface;
+    let id = com(env)
+        .identity::<Payload>(&env.sys.objects, source.addr())
+        .unwrap();
+    recording::trace::readback(env, id);
+    if detach
+        && !crate::text::on(env)
+        && let Some((rows, _)) = recording::pending_upload(env, owner, id, None)
+        && rows.bytes().len() == length as usize
+        && let Some(dst) = env.cpu.writable_bytes(storage, length as usize)
+    {
+        if format::alpha_mode(format) == adv_device::gpu::AlphaMode::Opaque {
+            for (out, &[b, g, r, _]) in dst
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rows.bytes().as_chunks::<4>().0)
+            {
+                *out = [b, g, r, 255];
+            }
+        } else {
+            dst.copy_from_slice(rows.bytes());
+        }
+        recording::invalidate_readback_destination(env, owner, storage);
+        return Outcome::Return(0);
+    }
+    if recording::observes(env, owner, id) {
+        return recording::barrier(env, owner, recording::Reason::Readback, move |env| {
+            read_target(env, this, source, destination)
+        });
+    }
+    let provider = env.ext.get::<State>().provider;
     let Some(image) = surface
         .and_then(|id| (provider.gpu_access)(env, id, None, Access::Read))
         .map(|t| t.image)
     else {
         return Outcome::Return(INVALID);
     };
-    let source = com(env)
-        .identity::<Payload>(&env.sys.objects, source.addr())
-        .unwrap();
     enqueue_readback(
         env,
         owner,
         image,
-        Some(source),
+        Some(id),
         destination,
         storage,
         length,

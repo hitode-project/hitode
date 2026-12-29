@@ -368,6 +368,10 @@ fn update_surface_body(
                 None,
             ),
         };
+        let whole_target = dst.desc.Usage & 1 != 0
+            && matches!(src.desc.Format, 21 | 22)
+            && format::texel(src.desc.Format) == Some(target.image.texel_format())
+            && format::covers(rectangle, &target.image);
         let source_pitch = pitch;
         let source_format = src.desc.Format;
         let shadow = resources::storage(env, dst)
@@ -389,19 +393,39 @@ fn update_surface_body(
             raw.resize(span as usize, 0);
             env.cpu.read(address, &mut raw).map_err(|_| INVALID)?;
         }
-        let state = env.ext.get_mut::<State>();
-        let gpu = state.gpu.as_mut().ok_or(UNAVAILABLE)?;
         let guest = format::plane(source_format, address, pitch, (from.w, from.h));
-        let (pixels, pitch) = format::snapshot(
-            env.cpu,
-            gpu,
-            &mut state.upload_admission,
-            &mut state.upload_scratch,
-            (source_format, address, pitch),
-            (from.w, from.h),
-            (&target.image, rectangle),
-        )
-        .ok_or(INVALID)?;
+        // Keep complete render-target uploads readable for GetRenderTargetData.
+        // A read/lock/upload cycle may return all pixels unchanged.
+        let (pixels, pitch) = if whole_target
+            && let Some(bytes) = env.cpu.shared_bytes(address, span as usize)
+        {
+            let (rows, key) = if pitch == row
+                && let Some((rows, key)) = recording::pending_upload(env, owner, resource, level)
+                && rows.bytes() == bytes
+            {
+                (rows, key)
+            } else {
+                let gpu = env.ext.get::<State>().gpu.as_ref().ok_or(UNAVAILABLE)?;
+                let rows = gpu
+                    .stage_shared_rows(row, from.h, bytes, pitch as usize)
+                    .map_err(|_| INVALID)?;
+                let key = UploadKey::Content(xxhash_rust::xxh3::xxh3_128(rows.bytes()));
+                (rows, key)
+            };
+            (Pixels::Shared(rows, key), row)
+        } else {
+            let state = env.ext.get_mut::<State>();
+            format::snapshot(
+                env.cpu,
+                state.gpu.as_mut().ok_or(UNAVAILABLE)?,
+                &mut state.upload_admission,
+                &mut state.upload_scratch,
+                (source_format, address, pitch),
+                (from.w, from.h),
+                (&target.image, rectangle),
+            )
+            .ok_or(INVALID)?
+        };
         Ok((
             owner,
             resource,

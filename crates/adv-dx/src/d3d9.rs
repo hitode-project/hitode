@@ -303,6 +303,7 @@ pub fn diagnostics(ext: &Ext, objects: &Objects) -> Diagnostics {
 enum Pixels {
     Host(Arc<Vec<u8>>, UploadKey),
     Staged(adv_device::gpu::Staged, UploadKey),
+    Shared(adv_device::gpu::SharedRows, UploadKey),
 }
 #[derive(Clone, Copy, Hash)]
 enum UploadKey {
@@ -314,10 +315,11 @@ impl Pixels {
         match self {
             Self::Host(pixels, _) => pixels.len(),
             Self::Staged(staged, _) => staged.len(),
+            Self::Shared(rows, _) => rows.staged().len(),
         }
     }
     fn key(&self) -> UploadKey {
-        let (Self::Host(_, key) | Self::Staged(_, key)) = self;
+        let (Self::Host(_, key) | Self::Staged(_, key) | Self::Shared(_, key)) = self;
         *key
     }
 }
@@ -1819,6 +1821,7 @@ fn execute_gpu(env: &mut Env<'_>, operation: &Operation) -> Result<Completion, E
                 gpu.upload_arc(&target.image, *rectangle, *pitch, Arc::clone(pixels))
             }
             Pixels::Staged(staged, _) => gpu.upload_staged(&target.image, *rectangle, staged),
+            Pixels::Shared(rows, _) => gpu.upload_staged(&target.image, *rectangle, rows.staged()),
         }
         .map(|()| Completion::Command),
         Operation::Draw(draw) => {
