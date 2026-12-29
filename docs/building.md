@@ -60,6 +60,22 @@ on the pinned Wine distribution. It removes trailing COFF tables from eligible
 PE32 images, checks section contents and updates PE checksums and identity
 hashes. An explicit local `ADV_WINE_DIST` passes through unchanged.
 
+Cargo groups related files into independent XZ streams in one `wine.xz` asset.
+It shares the verified archive and block index under `$CARGO_HOME/hitode/wine`
+across targets and embeds file names, lengths, dependencies and SHA-256 digests
+in the launcher.
+
+Before first use the player validates every stream on a background thread.
+It keeps startup modules, host DLL originals, common device dependencies, Unix
+libraries, NLS, identity tables and prefix resources available. Other modules
+start as sparse files with their final length and no read permission. The
+player batches predicted imports and recent module uses by block. A cold open
+prepares the missing image and its dependencies, checks each compressed block
+and output file, and grants read access on the same inode. No page fault or
+ordinary file read runs a decoder. The installation stays locked for the
+process lifetime. At the next process start, a cache over 80 MiB can reclaim
+cold files toward 70 MiB, keeping startup files and the requested working set.
+
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
 

@@ -17,6 +17,7 @@ name = "adv-launcher"
 path = "src/main.rs"
 
 [build-dependencies]
+adv-pe.workspace = true
 tauri-build = { version = "=2.7.2", features = [] }
 lzma-rust2 = { version = "0.23.0", default-features = false, features = ["std", "xz", "encoder", "optimization"] }
 sha2 = "0.10.9"
@@ -46,6 +47,8 @@ serde_json = "1"
 tauri-plugin-opener = "=2.7.1"
 
 [target.'cfg(not(windows))'.dependencies]
+adv-pe.workspace = true
+adv-nt = { path = "../../../crates/adv-nt" }
 adv-shell = { path = "../../../crates/adv-shell" }
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
 argon2 = { version = "0.5", default-features = false, features = ["alloc"] }

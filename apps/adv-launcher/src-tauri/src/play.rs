@@ -150,6 +150,8 @@ pub(crate) fn finished(
         None => Some(elapsed),
     };
     crate::saves::mark_session_finished(session_gen);
+    let profile = id.clone();
+    tauri::async_runtime::spawn_blocking(move || crate::distribution::finished(&profile));
     let saves = match &result {
         Ok(finished) => finished.saves.clone(),
         Err(error) => error.saves.as_deref().cloned(),
@@ -414,6 +416,8 @@ impl Playback {
                 });
             }
         }
+        let prediction = (setup.is_none() && network.is_none())
+            .then(|| program.as_ref().unwrap_or(&exe).clone());
         let mut options = self.options(exe, data_dir.clone(), codepage)?;
         #[cfg(not(windows))]
         {
@@ -467,9 +471,12 @@ impl Playback {
             }
         }
         let app_data = app.path().app_data_dir().map_err(|e| e.to_string())?;
-        tauri::async_runtime::spawn_blocking(move || crate::distribution::prepare_in(&app_data))
-            .await
-            .map_err(|e| e.to_string())??;
+        let game = id.to_owned();
+        tauri::async_runtime::spawn_blocking(move || {
+            crate::distribution::prepare_for(&app_data, Some(&game), prediction.as_deref())
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         Ok((options, script, save_mode))
     }
 

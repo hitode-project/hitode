@@ -235,8 +235,12 @@ De-dithering expands source damage by two pixels before model and output damage 
 
 ### HOST-SES-12 Player execution lifetime
 
-**Rule**: The player MUST run at most one Wine session on its persistent execution owner. Idle execution MUST block without polling. Bundled Wine files MUST be prepared off the UI thread before game startup, without selecting the built-in stack when unavailable.
-Preparation MUST validate the compressed stream completely before publishing the installation's ready marker.
+**Rule**: The player MUST run at most one Wine session on its persistent execution owner and block without polling while idle. Off the UI thread before startup, it MUST prepare all Wine names, startup files and identity tables without falling back to the built-in stack. Preparation MUST validate every compressed stream completely before publishing the installation's ready marker.
+**Verification**: Test
+
+### HOST-SES-15 Deferred Wine files
+
+**Rule**: A deferred Wine file MUST have its full logical length and retain its file identity through publication, including accesses through prefix aliases. The player MUST verify the source block and file contents before granting read access and MUST prepare the file before a writable open. Cache reclamation MUST spare the startup set and MUST NOT run while the installation is in use.
 **Verification**: Test
 
 ### HOST-SES-13 Interactive scheduling
