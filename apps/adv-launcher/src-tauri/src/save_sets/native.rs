@@ -41,7 +41,7 @@ pub(crate) fn native_revert_target(app: &AppHandle, game_id: &str) -> Option<Str
         .filter(|id| id != &index.active_set_id && index.set_ids.contains(id))
 }
 
-pub(super) fn revert_failed(app: &AppHandle) {
+pub(super) fn revert_failed(app: &AppHandle, game_id: &str) {
     use crate::game_windows::tray;
     use tauri::Emitter;
     let message = [
@@ -50,7 +50,7 @@ pub(super) fn revert_failed(app: &AppHandle) {
         "Could not switch back automatically. Check your progress in Saved data before restoring the previous set.",
     ];
     let _ = app.emit("backup_failed", tray::localized(app, message));
-    tray::notify(app, message);
+    tray::notify(app, tray::SyncTarget::game(game_id), message);
 }
 
 pub(super) fn available_space(path: &Path) -> Reply<u64> {

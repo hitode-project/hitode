@@ -150,12 +150,16 @@ export type ConflictKind = "localVsRemote" | "remoteDivergence";
 export type ConflictSide = "local" | "remote";
 
 export type ConflictLocalBranch = {
+  fileCount?: number;
+  totalBytes?: number;
   revId: string;
   updatedAt: number;
   contentDigest: string;
 };
 
 export type ConflictRemoteBranch = {
+  fileCount?: number;
+  totalBytes?: number;
   revId: string;
   deviceId: string;
   deviceName: string;

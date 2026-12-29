@@ -83,7 +83,8 @@ Import it as the primary or add it alongside the existing repositories.
 
 On a game's Saves page, **Sync now** checks paired LAN devices and then all
 configured repositories, even when automatic launch checks are off. Review
-any conflicts or edition differences before continuing.
+any conflicts or edition differences before continuing. Conflict choices show
+the file count and size from each available manifest beside its timestamp.
 
 ### Metadata and covers
 
@@ -207,6 +208,8 @@ because the game may already be writing its saves. Extremely short sessions
 can finish between checks. Exiting Hitode leaves the game open and stops
 tracking it. Keep the companion running until the game closes for automatic
 backup and sync. Windows notification settings control whether alerts appear.
+Open a conflict, backup, tracking or location notification to review that game’s
+Saves page. Credential alerts open **Saves & sync**.
 
 External sessions and launches where Windows disallows grouping use process
 snapshots. They can miss a relay that starts and exits between snapshots.

@@ -14,6 +14,22 @@ fn copy_during_transfer(d: &TestDevice) -> impl Fn() -> bool + '_ {
 
 // spec: HOST-SAVE-8, HOST-SAVE-11
 #[test]
+fn conflict_sizes_follow_the_compared_manifests() {
+    let store = MemorySyncTransport::new();
+    let pc = device("PC");
+    let phone = device("Phone");
+    play(&pc, "mine");
+    play(&phone, "theirs");
+    settled(&phone, &store, "first");
+    let choice = conflict(&pc.sync(&store).unwrap());
+    let local = choice.local.unwrap();
+    let remote = &choice.remote_branches[0];
+    assert_eq!((local.file_count, local.total_bytes), (Some(1), Some(4)));
+    assert_eq!((remote.file_count, remote.total_bytes), (Some(1), Some(6)));
+}
+
+// spec: HOST-SAVE-8, HOST-SAVE-11
+#[test]
 fn a_copy_during_pull_becomes_a_local_branch() {
     let store = MemorySyncTransport::new();
     let pc = device("PC");

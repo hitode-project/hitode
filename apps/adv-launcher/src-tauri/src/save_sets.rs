@@ -5978,13 +5978,13 @@ pub(crate) async fn prepare_for_launch(
 pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, revert_to: &str) {
     let Ok(data_dir) = app.path().app_data_dir() else {
         #[cfg(windows)]
-        native::revert_failed(app);
+        native::revert_failed(app, game_id);
         return;
     };
     let drive_c = drive_c_for(app);
     let Ok(game) = lookup_game(app, game_id) else {
         #[cfg(windows)]
-        native::revert_failed(app);
+        native::revert_failed(app, game_id);
         return;
     };
     let _guard = saves::lock_profiles();
@@ -6001,7 +6001,7 @@ pub(crate) fn revert_temporary_set_after_run(app: &AppHandle, game_id: &str, rev
         #[cfg(windows)]
         {
             drop(_guard);
-            native::revert_failed(app);
+            native::revert_failed(app, game_id);
         }
     }
 }

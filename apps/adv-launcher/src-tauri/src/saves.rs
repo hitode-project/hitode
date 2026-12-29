@@ -1981,6 +1981,7 @@ pub(crate) fn observe_windows(
     if windows::needs_review(&before, &after) {
         crate::game_windows::tray::notify(
             app,
+            crate::game_windows::tray::SyncTarget::game(game_id),
             [
                 "发现新的存档位置，尚未备份。请在游戏的「存档」页确认。",
                 "新しいセーブ場所は未バックアップです。ゲームの「セーブデータ」で確認してください。",

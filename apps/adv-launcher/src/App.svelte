@@ -73,9 +73,14 @@
   import PhoneScan from "./phone/Scan.svelte";
 
   $effect(() => {
-    if (!device.windowsNative) return;
+    if (!device.windowsNative || library.loading) return;
     const openSync = async () => {
-      if (await call("windows_take_sync_target", {}, false)) nav.go({ name: "save-sync" });
+      type Target = { kind: "saveSync" } | { kind: "gameSaves"; gameId: string };
+      const target = await call<Target | null>("windows_take_sync_target", {}, null);
+      if (!target) return;
+      if (target.kind === "gameSaves" && library.get(target.gameId)) {
+        nav.go({ name: "game-saves", gameId: target.gameId });
+      } else nav.go({ name: "save-sync" });
     };
     const stop = onHostEvent("windows_open_sync", openSync);
     const checked = onHostEvent("windows_sync_checked", () => {

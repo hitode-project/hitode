@@ -1331,6 +1331,7 @@ fn build_remote_set_head(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeadCandidate {
+    files: Option<(usize, u64)>,
     rev_id: String,
     content_digest: String,
     device_id: String,
@@ -1432,6 +1433,10 @@ pub enum ConflictKind {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictLocalBranch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
     pub rev_id: String,
     pub updated_at: u64,
     pub content_digest: String,
@@ -1440,6 +1445,10 @@ pub struct ConflictLocalBranch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConflictRemoteBranch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
     pub rev_id: String,
     pub device_id: String,
     pub device_name: String,
@@ -2504,6 +2513,8 @@ fn best_remote_rename(
 
 fn to_conflict_remote_branch(c: &HeadCandidate) -> ConflictRemoteBranch {
     ConflictRemoteBranch {
+        file_count: c.files.map(|f| f.0),
+        total_bytes: c.files.map(|f| f.1),
         rev_id: c.rev_id.clone(),
         device_id: c.device_id.clone(),
         device_name: c.device_name.clone(),
@@ -4939,6 +4950,7 @@ mod tests {
             }],
         );
         let cand_a = HeadCandidate {
+            files: None,
             rev_id: "rev_a".into(),
             content_digest: "digest_y".into(),
             device_id: "dev_a".into(),
@@ -4951,6 +4963,7 @@ mod tests {
             pinned_revs: Vec::new(),
         };
         let cand_b = HeadCandidate {
+            files: None,
             rev_id: "rev_b".into(),
             content_digest: "digest_x".into(),
             device_id: "dev_b".into(),

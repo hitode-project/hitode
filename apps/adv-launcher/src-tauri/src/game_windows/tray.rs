@@ -107,11 +107,30 @@ impl Settings {
     }
 }
 
+#[derive(Clone, Serialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum SyncTarget {
+    SaveSync,
+    GameSaves { game_id: String },
+}
+
+impl SyncTarget {
+    pub(crate) fn game(id: &str) -> Self {
+        Self::GameSaves {
+            game_id: id.to_owned(),
+        }
+    }
+}
+
 struct Companion {
     settings: PathBuf,
     config: Mutex<Settings>,
     opening: AtomicBool,
-    sync_target: AtomicBool,
+    sync_target: Mutex<Option<SyncTarget>>,
     open: MenuItem<Wry>,
     status: MenuItem<Wry>,
     sync: MenuItem<Wry>,
@@ -231,18 +250,14 @@ pub(super) fn observing(app: &AppHandle) -> bool {
 }
 
 /// Record the target before waking a destroyed window. On a cold start the
-/// frontend drains the same flag on mount as on a live notification event.
+/// frontend drains the same target on mount as on a live notification event.
 #[tauri::command]
-pub(crate) fn windows_take_sync_target(app: AppHandle) -> bool {
-    app.state::<Companion>()
-        .sync_target
-        .swap(false, Ordering::AcqRel)
+pub(crate) fn windows_take_sync_target(app: AppHandle) -> Option<SyncTarget> {
+    app.state::<Companion>().sync_target.lock().unwrap().take()
 }
 
-fn show_sync(app: &AppHandle) {
-    app.state::<Companion>()
-        .sync_target
-        .store(true, Ordering::Release);
+fn show_sync(app: &AppHandle, target: SyncTarget) {
+    *app.state::<Companion>().sync_target.lock().unwrap() = Some(target);
     open_window(app);
     let _ = app.emit("windows_open_sync", ());
 }
@@ -356,7 +371,7 @@ pub(crate) fn refresh<R: Runtime>(app: &AppHandle<R>) {
     });
 }
 
-fn toast(app: &AppHandle, text: &str) -> windows::core::Result<()> {
+fn toast(app: &AppHandle, text: &str, target: SyncTarget) -> windows::core::Result<()> {
     let xml = ToastNotificationManager::GetTemplateContent(ToastTemplateType::ToastText02)?;
     let fields = xml.GetElementsByTagName(&HSTRING::from("text"))?;
     for (i, value) in ["Hitode", text].iter().enumerate() {
@@ -369,7 +384,7 @@ fn toast(app: &AppHandle, text: &str) -> windows::core::Result<()> {
     let handle = app.clone();
     notification.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, _| {
-            show_sync(&handle);
+            show_sync(&handle, target.clone());
             Ok(())
         },
     ))?;
@@ -386,7 +401,7 @@ pub(crate) fn localized<'a>(app: &AppHandle, text: [&'a str; 3]) -> &'a str {
         .map_or(0, |state| state.language())]
 }
 
-pub(crate) fn notify(app: &AppHandle, text: [&str; 3]) {
+pub(crate) fn notify(app: &AppHandle, target: SyncTarget, text: [&'static str; 3]) {
     let Some(state) = app.try_state::<Companion>() else {
         return;
     };
@@ -397,7 +412,7 @@ pub(crate) fn notify(app: &AppHandle, text: [&str; 3]) {
     let text = localized(app, text).to_owned();
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
-        if let Err(error) = toast(&handle, &text) {
+        if let Err(error) = toast(&handle, &text, target) {
             log::warn!("Could not show the sync notification: {error}");
         }
     });
@@ -426,7 +441,7 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         settings,
         config: Mutex::new(saved),
         opening: AtomicBool::default(),
-        sync_target: AtomicBool::default(),
+        sync_target: Mutex::default(),
         open: item(OPEN, LABELS[0][lang])?,
         status: item(STATUS, SYNC_SETTINGS[lang])?,
         sync: item(SYNC, LABELS[1][lang])?,
@@ -466,7 +481,7 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
         })
         .on_menu_event(|app, event| match event.id().as_ref() {
             OPEN => open_window(app),
-            STATUS => show_sync(app),
+            STATUS => show_sync(app, SyncTarget::SaveSync),
             SYNC => crate::companion_sync::request(app),
             OBSERVE => {
                 let mut next = app.state::<Companion>().prefs();
@@ -494,6 +509,20 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // spec: HOST-LIB-15
+    #[test]
+    fn notification_targets_carry_only_the_page_and_optional_game_id() {
+        use serde_json::{json, to_value};
+        assert_eq!(
+            to_value(SyncTarget::SaveSync).unwrap(),
+            json!({"kind":"saveSync"})
+        );
+        assert_eq!(
+            to_value(SyncTarget::game("abc")).unwrap(),
+            json!({"kind":"gameSaves","gameId":"abc"})
+        );
+    }
 
     // spec: HOST-LIB-15
     #[test]

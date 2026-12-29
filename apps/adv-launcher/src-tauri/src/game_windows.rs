@@ -245,6 +245,7 @@ fn finish(
         // switch a temporary save set until a clean end has been observed.
         tray::notify(
             app,
+            tray::SyncTarget::game(id),
             [
                 "游戏进程追踪中断。请在游戏关闭后检查存档。",
                 "ゲームの追跡が中断されました。終了後にセーブデータを確認してください。",
@@ -262,6 +263,7 @@ fn finish(
         let _ = app.emit("backup_failed", error);
         tray::notify(
             app,
+            tray::SyncTarget::game(id),
             [
                 "存档备份失败，请打开 Hitode 检查存档设置。",
                 "セーブデータのバックアップに失敗しました。Hitode で設定を確認してください。",

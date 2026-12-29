@@ -193,6 +193,10 @@ impl<'a> Plan<'a> {
                     graph.add_chain_ancestors(&head_rev.rev_id, known);
                 }
                 local_cand = Some(HeadCandidate {
+                    files: Some((
+                        save_sets::revision_file_count(head_rev),
+                        head_rev.total_bytes,
+                    )),
                     rev_id: head_rev.rev_id.clone(),
                     content_digest: head_rev.content_digest.clone(),
                     device_id: self.identity.device_id.clone(),
@@ -220,7 +224,7 @@ impl<'a> Plan<'a> {
             .working_state
             .forked_compat_revs
             .get(&scope_key(self.work_key, self.ssid));
-        let active_remote_cands: Vec<HeadCandidate> = self
+        let mut active_remote_cands: Vec<HeadCandidate> = self
             .remote_cands
             .iter()
             .filter(|r| !forked_ignored.is_some_and(|set| set.contains(&r.rev_id)))
@@ -238,7 +242,7 @@ impl<'a> Plan<'a> {
         if let Some(local) = local_cand {
             observed.insert(&local.rev_id, &local.content_digest);
         }
-        for rc in &active_remote_cands {
+        for rc in &mut active_remote_cands {
             if observed
                 .insert(&rc.rev_id, &rc.content_digest)
                 .is_some_and(|old| old != &rc.content_digest)
@@ -257,6 +261,10 @@ impl<'a> Plan<'a> {
                 Some(&rc.content_digest),
             ) {
                 Ok(Some(rrev)) => {
+                    rc.files = Some((
+                        rrev.groups.iter().map(|group| group.files.len()).sum(),
+                        rrev.total_bytes,
+                    ));
                     graph.add_remote_rev(&rrev);
                 }
                 Ok(None) => {
@@ -476,6 +484,8 @@ impl<'a> Plan<'a> {
             set_name,
             expected_local_head_rev: meta.and_then(|m| m.head_rev.clone()),
             local: local.map(|branch| ConflictLocalBranch {
+                file_count: branch.files.map(|f| f.0),
+                total_bytes: branch.files.map(|f| f.1),
                 rev_id: branch.rev_id,
                 updated_at: branch.updated_at,
                 content_digest: branch.content_digest,

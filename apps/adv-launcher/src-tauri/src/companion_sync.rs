@@ -31,6 +31,7 @@ pub(crate) fn cloud_event(app: &AppHandle, event: &sync_cloud::CloudSyncEvent) {
     match (event.phase.as_str(), event.reason.as_deref()) {
         ("conflict", _) | ("failed", Some("conflict")) => tray::notify(
             app,
+            tray::SyncTarget::game(&event.game_id),
             [
                 "存档发生冲突，请选择要保留的进度。",
                 "セーブが競合しています。残すデータを選択してください。",
@@ -39,6 +40,7 @@ pub(crate) fn cloud_event(app: &AppHandle, event: &sync_cloud::CloudSyncEvent) {
         ),
         ("failed", Some("auth")) => tray::notify(
             app,
+            tray::SyncTarget::SaveSync,
             [
                 "存档仓库需要重新验证，请检查同步设置。",
                 "セーブリポジトリの認証情報を確認してください。",

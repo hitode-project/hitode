@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { storageSize } from "../lib/storage";
   import { t } from "../lib/i18n.svelte";
   import { formatSaveTime, formatSetName } from "../lib/saves.svelte";
   import type {
@@ -90,27 +91,30 @@
       {/if}
     </p>
 
-    {#snippet row(revId: string | null, name: string, updatedAt: number)}
+    {#snippet row(revId: string | null, name: string, branch: { updatedAt: number; fileCount?: number; totalBytes?: number })}
+      {@const details = [formatSaveTime(branch.updatedAt),
+        branch.fileCount == null ? "" : t("{0} 个文件", branch.fileCount),
+        branch.totalBytes == null ? "" : storageSize(branch.totalBytes)].filter(Boolean).join(" · ")}
       {#if many}
         <label class="branch pick">
           <input type="radio" name="save-side" checked={picked === revId} disabled={busy} onchange={() => (picked = revId)} />
           <span class="b-name">{name}</span>
-          <span class="b-time">{formatSaveTime(updatedAt)}</span>
+          <span class="b-time">{details}</span>
         </label>
       {:else}
         <div class="branch">
           <span class="b-name">{name}</span>
-          <span class="b-time">{formatSaveTime(updatedAt)}</span>
+          <span class="b-time">{details}</span>
         </div>
       {/if}
     {/snippet}
 
     <div class="branches" role={many ? "radiogroup" : undefined} aria-label={many ? t("存档") : undefined}>
       {#if conflict.local}
-        {@render row(null, t("本机存档"), conflict.local.updatedAt)}
+        {@render row(null, t("本机存档"), conflict.local)}
       {/if}
       {#each conflict.remoteBranches as branch (branch.revId)}
-        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch.updatedAt)}
+        {@render row(branch.revId, t("{0} 的存档", branchName(branch)), branch)}
       {/each}
     </div>
 
@@ -271,7 +275,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 4px 12px;
     padding: 8px 0;
     border-bottom: 1px solid var(--line);
     font-size: 13px;
@@ -297,7 +302,8 @@
     color: var(--fg);
   }
   .b-time {
-    flex: none;
+    text-align: end;
+    overflow-wrap: anywhere;
     font-size: 12px;
     color: var(--fg3);
     font-variant-numeric: tabular-nums;

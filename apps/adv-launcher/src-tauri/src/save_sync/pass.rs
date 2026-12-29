@@ -183,6 +183,7 @@ impl Frontier {
                 .entry(set.to_owned())
                 .or_default()
                 .push(HeadCandidate {
+                    files: None,
                     rev_id: head.head_rev.clone(),
                     content_digest: head.content_digest.clone(),
                     device_id: doc.device_id.clone(),

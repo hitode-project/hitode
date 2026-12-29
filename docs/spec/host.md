@@ -369,7 +369,7 @@ External tool paths stay on this PC. Each tool has an independent global default
 
 The launcher MUST treat a running native session as active even while the library is visible.
 
-The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path.
+The Windows tray menu keeps a fixed **Saves & sync** entry. The tooltip can show both game activity and pending transfers without revealing a game title or file path. Toast text MUST also omit titles and paths. Activation opens the affected game’s Saves page, falling back to Saves & sync if the game is gone.
 
 ### HOST-LIB-3 Launch and play sessions
 
@@ -826,6 +826,8 @@ A confirmed repository needs its own device index, revision manifests and conten
 
 **Rule**: A device that rests while others play MUST count as behind, however many revisions it missed. A deleted set MUST NOT return through a device that did not know it. One choice MUST settle a conflict among all devices whose saves are known, and keeping all MUST keep each save.
 **Verification**: Test
+
+Conflict choices can show file counts and byte totals from the compared manifests. These values do not decide which revision wins.
 
 Lineage in a manifest is bounded to 64 revisions, and a device remembers 512. Revisions that a device still names as its head come before older ones. A manifest names at most 16 parents, and the lineage names the others. One choice therefore covers 63 other saves, and further ones are asked about next.
 
