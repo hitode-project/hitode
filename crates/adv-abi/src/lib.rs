@@ -22,6 +22,22 @@ pub use adv_abi_macros::win32;
 pub use adv_machine::{Conv, Env, GuestCode, Handler, HostFn, Outcome};
 pub use adv_machine::{LeafEnv, LeafHandler};
 
+// Each catalog borrows its own text for the lifetime of the parsed table.
+// Looking up a signature need not materialize constants or COM metadata.
+macro_rules! abi_table {
+    ($name:literal) => {{
+        static TEXT: std::sync::OnceLock<Box<str>> = std::sync::OnceLock::new();
+        TEXT.get_or_init(|| {
+            let packed = include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".zlib"));
+            let bytes = miniz_oxide::inflate::decompress_to_vec_zlib(packed)
+                .expect("embedded ABI metadata");
+            String::from_utf8(bytes)
+                .expect("UTF-8 ABI metadata")
+                .into_boxed_str()
+        })
+    }};
+}
+
 #[doc(hidden)]
 pub mod capability;
 pub mod code_signature;

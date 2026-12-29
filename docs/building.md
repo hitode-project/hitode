@@ -55,6 +55,9 @@ Use `--install` for the only connected device or `--install DEVICE` for a specif
 mobile device. With one platform, `-- COMMAND` runs a custom command in
 `apps/adv-launcher` with the same build environment.
 
+The build compresses large ABI tables individually and verifies the round trip.
+Each table retains its decoded text after first use for records that borrow it.
+
 ## Android launcher
 
 On Windows x64 or Apple silicon, install JDK 21, Android SDK platform and

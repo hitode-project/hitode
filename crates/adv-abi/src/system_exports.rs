@@ -27,7 +27,7 @@ fn catalog() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let mut result: Catalog = BTreeMap::new();
-        for line in include_str!("../../../data/abi/system-exports.tsv")
+        for line in abi_table!("system-exports")
             .lines()
             .filter(|line| !line.is_empty() && !line.starts_with('#'))
         {

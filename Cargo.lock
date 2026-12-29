@@ -19,6 +19,7 @@ dependencies = [
  "adv-unicorn",
  "bytemuck",
  "iced-x86",
+ "miniz_oxide 0.9.1",
  "sha2 0.10.9",
 ]
 

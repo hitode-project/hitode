@@ -114,7 +114,7 @@ fn params(text: &'static str) -> Vec<Parameter> {
 pub fn signatures() -> &'static [Signature] {
     static TABLE: OnceLock<Vec<Signature>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        include_str!("../../../data/abi/signatures.tsv")
+        abi_table!("signatures")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .map(|line| {
@@ -169,7 +169,7 @@ pub fn lookup(module: &str, name: &str) -> Option<&'static Signature> {
 pub fn com_signatures() -> &'static [Signature] {
     static TABLE: OnceLock<Vec<Signature>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        include_str!("../../../data/abi/com.tsv")
+        abi_table!("com")
             .lines()
             .filter(|line| !line.starts_with('#') && !line.is_empty())
             .map(|line| {
