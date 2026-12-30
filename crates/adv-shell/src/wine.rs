@@ -1274,10 +1274,11 @@ fn finalize_session_code_index(
 }
 
 fn observe_session64_code_index(
-    session: &Session64,
+    session: &mut Session64,
     tracker: &Arc<Mutex<SessionCodeIndex>>,
     executed_start_rip: Option<u64>,
 ) {
+    let observed = session.observed_entries();
     let mut guard = tracker
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1303,6 +1304,19 @@ fn observe_session64_code_index(
                 .page_permissions(addr)
                 .is_some_and(|p| p.execute)
     };
+
+    for (addr, hits) in observed {
+        if hits > 0 && is_exec_in_target(addr) {
+            active.record_addr(
+                runtime_base,
+                runtime_end,
+                addr,
+                crate::ENTRY_KIND_NATIVE,
+                crate::ENTRY_FLAG_WARM_HINT,
+                hits,
+            );
+        }
+    }
 
     if let Some(rip) = executed_start_rip
         && is_exec_in_target(rip)
@@ -1546,22 +1560,12 @@ fn run_amd64_session(
     let mut session = environment
         .start_amd64(&cfg, move |machine, _elf| {
             if let Some(hints) = &warm_hints_for_prepare {
-                // Validate cached RVAs against live executable page permissions in `machine.vm`.
-                // `Machine64::cpu` is private in `adv-machine`; when `Machine64` exposes a
-                // `warm_entries` forwarding hook, pass these validated `GuestVa`s directly.
-                let _executable_warm_count = hints
+                let warm_addrs: Vec<u64> = hints
                     .rvas()
                     .iter()
-                    .filter(|&&rva| {
-                        expected_base.checked_add(rva).is_some_and(|addr| {
-                            machine
-                                .vm
-                                .memory
-                                .page_permissions(addr)
-                                .is_some_and(|p| p.execute)
-                        })
-                    })
-                    .count();
+                    .filter_map(|&rva| expected_base.checked_add(rva))
+                    .collect();
+                let _warmed = machine.warm_entries(&warm_addrs);
                 if let Some(consumer) = warm_observer.as_ref() {
                     consumer(hints);
                 }
@@ -1676,7 +1680,7 @@ fn run_amd64_session(
         let stop = session.run();
         slices = slices.saturating_add(1);
         let executed_start = (session.machine.state.rip != rip_before).then_some(rip_before);
-        observe_session64_code_index(&session, &tracker, executed_start);
+        observe_session64_code_index(&mut session, &tracker, executed_start);
 
         match stop {
             Stop::Paused => continue,
