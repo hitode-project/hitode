@@ -107,6 +107,8 @@ export const messages: Record<string, [string, string]> = {
   "导入为附加仓库": ["Add as another repository", "追加リポジトリとして読み込む"],
   "移除主仓库并将「{0}」设为主仓库？仓库中的存档将保留。": ["Remove the primary repository and make “{0}” primary? Stored saves will be kept.", "メインリポジトリを削除して「{0}」をメインにしますか？保存済みのセーブは残ります。"],
   "在此游戏的目录中运行其他程序。": ["Run another program in this game’s folder.", "このゲームのフォルダーで別のプログラムを実行します。"],
+  "本机已有 {0} 个文件（{1}）。允许后将先备份并检查冲突。": ["Local files: {0} ({1}). After approval, Hitode will back them up and check for conflicts before syncing.", "この PC に {0} 件のファイル（{1}）があります。許可すると、同期前にバックアップして競合を確認します。"],
+  "本机已有至少 {0} 个文件。允许后将先备份并检查冲突。": ["At least {0} files are already on this PC. After approval, Hitode will back them up and check for conflicts before syncing.", "この PC に少なくとも {0} 件のファイルがあります。許可すると、同期前にバックアップして競合を確認します。"],
   "确认存档位置": ["Confirm save locations", "セーブ場所を確認"],
   "同步可能覆盖所选位置的数据。请只允许此游戏专用的文件、文件夹和注册表项。": ["Sync may overwrite data at the selected locations. Allow only files, folders and registry keys used exclusively by this game.", "同期で選択した場所のデータが上書きされる場合があります。このゲーム専用のファイル、フォルダー、レジストリキーだけを許可してください。"],
   "注册表项": ["Registry key", "レジストリキー"],

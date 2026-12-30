@@ -45,6 +45,9 @@ export interface TrackedRegistryKey {
 
 export interface TrackedCandidate {
   resolvedPath?: string | null;
+  existingFiles?: number;
+  existingBytes?: number;
+  existingTruncated?: boolean;
   anchor: Anchor;
   path: string;
   kind: LocationKind;

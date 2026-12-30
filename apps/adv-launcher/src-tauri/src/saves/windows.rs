@@ -161,6 +161,90 @@ pub(crate) fn resolve(anchor: Anchor, path: &str, game: &Path) -> Option<PathBuf
     None
 }
 
+/// Keep parents open without delete sharing so a rename cannot redirect
+/// enumeration. Inspect the reparse point itself, never its destination.
+fn preview_handle(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    if reparse(&file.metadata()?) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(file)
+}
+
+pub(super) fn preview_existing(path: &Path) -> Option<super::ExistingSaves> {
+    let mut parents = Vec::new();
+    for part in path
+        .ancestors()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
+        if part.file_name().is_some() {
+            parents.push(preview_handle(part).ok()?);
+        }
+    }
+    let target = preview_handle(path).ok()?;
+    let meta = target.metadata().ok()?;
+    let mut result = super::ExistingSaves::default();
+    if meta.is_file() {
+        result.existing_files = 1;
+        result.existing_bytes = meta.len();
+    } else if meta.is_dir() {
+        // Charge every entry, including empty directories and failed lookups.
+        let mut remaining = 512;
+        count_existing(path, 8, &mut remaining, &mut result).ok()?;
+    }
+    Some(result)
+}
+
+fn count_existing(
+    dir: &Path,
+    depth: usize,
+    remaining: &mut usize,
+    result: &mut super::ExistingSaves,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        if *remaining == 0 {
+            result.existing_truncated = true;
+            break;
+        }
+        *remaining -= 1;
+        let Ok((entry, meta)) = entry.and_then(|e| e.metadata().map(|m| (e, m))) else {
+            result.existing_truncated = true;
+            continue;
+        };
+        if reparse(&meta) {
+            continue;
+        }
+        if meta.is_file() {
+            result.existing_files += 1;
+            result.existing_bytes = result.existing_bytes.saturating_add(meta.len());
+        } else if meta.is_dir() {
+            let path = entry.path();
+            if depth == 1 || *remaining == 0 {
+                result.existing_truncated = true;
+            } else if let Ok(_guard) = preview_handle(&path) {
+                if count_existing(&path, depth - 1, remaining, result).is_err() {
+                    result.existing_truncated = true;
+                }
+            } else {
+                result.existing_truncated = true;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn picked(target: &Path, kind: LocationKind) -> Reply<ResolvedPickedLocation> {
     for (anchor, prefix, id) in FOLDERS {
         if let Some(root) = known_folder(id)

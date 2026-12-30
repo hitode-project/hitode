@@ -231,7 +231,9 @@ manually. Windows resolves relocated user folders on this PC. Only approve
 specific game folders and game keys under HKCU Software. The launcher keeps
 these permissions on this computer. A save profile from another device can
 suggest locations, but cannot grant access to them. If sync needs permission
-before launch, select only the locations belonging to this game. Confirm to
+before launch, all suggestions start unchecked. A local preview shows existing
+file counts and sizes, or a lower bound when the scan stops early. These counts
+stay on this PC. Select only the locations belonging to this game. Confirm to
 retry sync and launch, or open Saves for further review. **Skip sync and launch**
 starts the game locally without approving any proposed locations. Game details show
 outstanding locations. After play, a notification flags new suggestions when

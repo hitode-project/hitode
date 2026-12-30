@@ -1914,6 +1914,14 @@ pub(crate) fn can_reveal_resolved_path(host: &Path, drive_c: &Path, imports_root
     }
 }
 
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExistingSaves {
+    existing_files: usize,
+    existing_bytes: u64,
+    existing_truncated: bool,
+}
+
 /// A local projection only. Portable profiles and Windows permissions keep
 /// the original candidate and never deserialize a path supplied by the UI.
 #[derive(Serialize)]
@@ -1922,6 +1930,8 @@ pub struct CandidateView {
     #[serde(flatten)]
     pub(crate) candidate: TrackedCandidate,
     pub(crate) resolved_path: Option<PathBuf>,
+    #[serde(flatten)]
+    pub(crate) existing: Option<ExistingSaves>,
 }
 
 impl CandidateView {
@@ -1931,6 +1941,10 @@ impl CandidateView {
         #[cfg(not(windows))]
         let resolved_path = None;
         Self {
+            #[cfg(windows)]
+            existing: resolved_path.as_deref().and_then(windows::preview_existing),
+            #[cfg(not(windows))]
+            existing: None,
             candidate,
             resolved_path,
         }
@@ -2601,6 +2615,72 @@ mod tests {
         );
         assert!(serde_json::to_value(unsupported).unwrap()["resolvedPath"].is_null());
         fs::remove_dir(root).unwrap();
+    }
+
+    // spec: HOST-SAVE-13
+    #[cfg(windows)]
+    #[test]
+    fn existing_save_preview_is_bounded_and_never_grants_access() {
+        let root = unique_dir("existing");
+        let slots = root.join("slots");
+        fs::create_dir_all(slots.join("sub")).unwrap();
+        fs::write(slots.join("one.sav"), b"one").unwrap();
+        fs::write(slots.join("sub/two.sav"), b"second").unwrap();
+        fs::create_dir(root.join("outside")).unwrap();
+        fs::write(root.join("outside/other.sav"), b"outside").unwrap();
+        // Junctions do not need the symbolic link privilege.
+        let junction = std::process::Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/J", "slots\\link", "outside"])
+            .output()
+            .unwrap();
+        assert!(junction.status.success(), "{junction:?}");
+        assert!(windows::reparse(
+            &slots.join("link").symlink_metadata().unwrap()
+        ));
+        let candidate = TrackedCandidate {
+            anchor: Anchor::GameDir,
+            path: "slots".into(),
+            kind: LocationKind::Directory,
+            reason: CandidateReason::StaticProbe,
+            last_seen_at: 0,
+        };
+        let profile = SaveProfile {
+            candidates: vec![candidate.clone()],
+            ..Default::default()
+        };
+        save_profile(&root, "game", &profile).unwrap();
+        let path = profile_path(&root, "game").unwrap();
+        let before = fs::read(&path).unwrap();
+        let preview =
+            || serde_json::to_value(CandidateView::new(candidate.clone(), &root)).unwrap();
+        let view = preview();
+        assert_eq!(view["existingFiles"], 2);
+        assert_eq!(view["existingBytes"], 9);
+        assert_eq!(view["existingTruncated"], false);
+        assert!(windows::preview_existing(&slots.join("link/other.sav")).is_none());
+        let single = windows::preview_existing(&slots.join("one.sav")).unwrap();
+        assert_eq!((single.existing_files, single.existing_bytes), (1, 3));
+
+        let deep = slots.join("1/2/3/4/5/6/7/8");
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("deep.sav"), b"deep").unwrap();
+        let view = preview();
+        assert_eq!(view["existingFiles"], 2);
+        assert_eq!(view["existingTruncated"], true);
+        let many = root.join("many");
+        fs::create_dir(&many).unwrap();
+        for i in 0..513 {
+            fs::write(many.join(i.to_string()), b"x").unwrap();
+        }
+        let bounded = windows::preview_existing(&many).unwrap();
+        assert_eq!((bounded.existing_files, bounded.existing_bytes), (512, 512));
+        assert!(bounded.existing_truncated);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(load_profile(&root, "game"), profile);
+        assert!(!path.with_file_name("windows-saves.json").exists());
+        assert_eq!(fs::read(slots.join("one.sav")).unwrap(), b"one");
+        fs::remove_dir_all(root).unwrap();
     }
 
     fn game(id: &str, folder: PathBuf, vndb_id: Option<&str>) -> LibraryGame {

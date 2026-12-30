@@ -8387,7 +8387,9 @@ mod tests {
                 "PruneReport": keys(&PruneReport { removed_revisions: 0, removed_blobs: 0, freed_bytes: 0 }),
                 "ResolvedLocationView": keys(&resolved),
                 "TrackedRegistryKey": keys(&registry_key),
-                "TrackedCandidate": keys(&crate::saves::CandidateView { candidate, resolved_path: None }),
+                "TrackedCandidate": keys(&crate::saves::CandidateView {
+                    candidate, resolved_path: None, existing: Some(Default::default()),
+                }),
                 "IgnoredRule": keys(&ignored),
                 "SaveProfileView": keys(&profile),
                 "PlannedImportEntry": keys(&entry),

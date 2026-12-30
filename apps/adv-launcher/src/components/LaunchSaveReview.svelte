@@ -4,6 +4,7 @@
   import { nav } from "../lib/nav.svelte";
   import { cloudSync } from "../lib/save-sync.svelte";
   import { reviewItems } from "../lib/save-review";
+  import { storageSize } from "../lib/storage";
   import { formatAnchor } from "../lib/saves.svelte";
 
   let { flow, gameId }: { flow: LaunchFlow; gameId: string } = $props();
@@ -27,6 +28,11 @@
               <bdi>{formatAnchor(choice.item.anchor)} / {choice.item.path}</bdi>
               {#if choice.item.resolvedPath}
                 <small><bdi>{choice.item.resolvedPath}</bdi></small>
+                {#if choice.item.existingFiles}
+                  <small>{choice.item.existingTruncated
+                    ? t("本机已有至少 {0} 个文件。允许后将先备份并检查冲突。", choice.item.existingFiles)
+                    : t("本机已有 {0} 个文件（{1}）。允许后将先备份并检查冲突。", choice.item.existingFiles, storageSize(choice.item.existingBytes ?? 0))}</small>
+                {/if}
               {:else}
                 <small>{t("此电脑无法定位此路径。")}</small>
               {/if}

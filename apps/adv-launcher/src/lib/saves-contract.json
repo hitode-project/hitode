@@ -274,6 +274,9 @@
     ],
     "TrackedCandidate": [
       "anchor",
+      "existingBytes",
+      "existingFiles",
+      "existingTruncated",
       "kind",
       "lastSeenAt",
       "path",
