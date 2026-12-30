@@ -67,7 +67,9 @@ in the launcher.
 
 Before first use the player validates every stream on a background thread.
 It keeps startup modules, host DLL originals, common device dependencies, Unix
-libraries, NLS, identity tables and prefix resources available. It also keeps
+libraries, NLS, identity tables and prefix resources available. The media front
+reads the original `evr.dll` during startup even when the game imports no video
+modules. The player also keeps
 `imm32`, `windowscodecs`, `devenum`, `winegstreamer`, `mf`, `d2d1` and their
 static dependencies ready so first input, image transitions and video playback
 can use them without synchronous extraction. Other modules start as sparse
@@ -80,8 +82,9 @@ module history before releasing the game lease. Background writers serialize
 access to the history file and save the latest completed sessions.
 No page fault or ordinary file read runs a decoder. The installation stays
 locked for the process lifetime. At the next process start, a cache over
-80 MiB can reclaim cold files toward 70 MiB, keeping startup files and the
-requested working set.
+80 MiB can reclaim cold files toward 70 MiB, keeping startup files, the
+requested working set and verified files marked read-only by the guest.
+The player replaces damaged read-only cache entries before starting Wine.
 
 The build compresses large ABI tables individually and verifies the round trip.
 Each table retains its decoded text after first use for records that borrow it.
