@@ -35,13 +35,18 @@ impl CredentialStore {
         self,
         path: &Path,
     ) -> io::Result<(T, Protection)> {
-        self.read_file(path, !cfg!(windows))
+        self.read_file(path, !cfg!(windows), true)
+    }
+
+    pub(crate) fn read_only<T: DeserializeOwned + Default>(self, path: &Path) -> io::Result<T> {
+        self.read_file(path, !cfg!(windows), false)
+            .map(|(value, _)| value)
     }
 
     /// Accounts have never had a plaintext format. In particular, a file
     /// copied into the directory must not become a trusted connection.
     pub(crate) fn read_protected<T: DeserializeOwned>(self, path: &Path) -> io::Result<Option<T>> {
-        self.read_file::<Option<T>>(path, false)
+        self.read_file::<Option<T>>(path, false, false)
             .map(|(value, _)| value)
     }
 
@@ -49,6 +54,7 @@ impl CredentialStore {
         self,
         path: &Path,
         allow_legacy: bool,
+        migrate: bool,
     ) -> io::Result<(T, Protection)> {
         let bytes = match fs::read(path) {
             Ok(bytes) => Zeroizing::new(bytes),
@@ -75,6 +81,9 @@ impl CredentialStore {
         // Validate before migrating. Preserve the original if either the
         // device or the filesystem is unavailable, then retry on a later read.
         let value = serde_json::from_slice(&bytes)?;
+        if !migrate {
+            return Ok((value, Protection::Plaintext));
+        }
         let protection = match self.seal(&bytes) {
             Some(sealed) if replace(path, &sealed).is_ok() => Protection::Device,
             _ => Protection::Plaintext,

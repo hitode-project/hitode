@@ -28,6 +28,7 @@
 //!      cross-origin/downgrade redirects are blocked; HTTP response bodies are
 //!      strictly size-bounded; connection testing is strictly read-only.
 
+pub(crate) mod browse;
 pub(crate) mod directory;
 mod group;
 pub(crate) mod hub;
@@ -3596,7 +3597,7 @@ pub async fn save_sync_resolve_compat_cloud(
 mod tests {
     #[cfg(windows)]
     mod federation;
-    mod files;
+    pub(super) mod files;
     #[cfg(windows)]
     mod hub;
     #[cfg(windows)]
@@ -3613,16 +3614,16 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
     use std::thread;
 
-    struct TestCloudDevice {
-        root: PathBuf,
-        data_dir: PathBuf,
+    pub(super) struct TestCloudDevice {
+        pub(super) root: PathBuf,
+        pub(super) data_dir: PathBuf,
         drive_c: PathBuf,
-        game_dir: PathBuf,
-        game: LibraryGame,
+        pub(super) game_dir: PathBuf,
+        pub(super) game: LibraryGame,
     }
 
     impl TestCloudDevice {
-        fn new(tag: &str, device_name: &str, vndb_id: &str) -> Self {
+        pub(super) fn new(tag: &str, device_name: &str, vndb_id: &str) -> Self {
             let root = std::env::temp_dir().join(format!(
                 "hitode_cloud_test_{tag}_{}_{}",
                 std::process::id(),

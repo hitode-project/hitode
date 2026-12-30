@@ -220,7 +220,7 @@ fn rev_cache_dir(data_dir: &Path) -> PathBuf {
     sync_dir(data_dir).join("rev-cache")
 }
 
-fn device_identity_path(data_dir: &Path) -> PathBuf {
+pub(crate) fn device_identity_path(data_dir: &Path) -> PathBuf {
     sync_dir(data_dir).join("device.json")
 }
 
@@ -521,7 +521,7 @@ pub(crate) fn valid_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn portable_target(path: &str) -> Result<String, String> {
+pub(crate) fn portable_target(path: &str) -> Result<String, String> {
     if path.starts_with(['/', '\\'])
         || path.contains(':')
         || path
@@ -1018,27 +1018,29 @@ pub(crate) fn validate_device_heads(
             return Err(format!("invalid work key in device heads: {wk}"));
         }
         for (ssid, head) in sets {
-            if !valid_id(ssid) || head.sync_set_id != *ssid {
-                return Err(format!("invalid sync_set_id in device heads: {ssid}"));
-            }
-            if head.set_name.len() > MAX_NAME_LEN {
-                return Err(format!("remote set name exceeds limit for {ssid}"));
-            }
-            if head.pinned_revs.len() > MAX_PINNED_REVS
-                || head.pinned_revs.iter().any(|id| !valid_id(id))
-            {
-                return Err(format!(
-                    "invalid pinned_revs list in device heads for {ssid}"
-                ));
-            }
-            // Early tombstones did not identify a head. They carry no deletion authority.
-            let unnamed = head.deleted_at.is_some()
-                && head.head_rev.is_empty()
-                && head.content_digest.is_empty();
-            if !unnamed && (!valid_id(&head.head_rev) || !valid_sha256(&head.content_digest)) {
-                return Err(format!("invalid head_rev in device heads for {ssid}"));
-            }
+            validate_set_head(ssid, head)?;
         }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_set_head(ssid: &str, head: &RemoteSetHead) -> Result<(), String> {
+    if !valid_id(ssid) || head.sync_set_id != ssid {
+        return Err(format!("invalid sync_set_id in device heads: {ssid}"));
+    }
+    if head.set_name.len() > MAX_NAME_LEN {
+        return Err(format!("remote set name exceeds limit for {ssid}"));
+    }
+    if head.pinned_revs.len() > MAX_PINNED_REVS || head.pinned_revs.iter().any(|id| !valid_id(id)) {
+        return Err(format!(
+            "invalid pinned_revs list in device heads for {ssid}"
+        ));
+    }
+    // Early tombstones did not identify a head. They carry no deletion authority.
+    let unnamed =
+        head.deleted_at.is_some() && head.head_rev.is_empty() && head.content_digest.is_empty();
+    if !unnamed && (!valid_id(&head.head_rev) || !valid_sha256(&head.content_digest)) {
+        return Err(format!("invalid head_rev in device heads for {ssid}"));
     }
     Ok(())
 }

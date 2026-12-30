@@ -18,9 +18,9 @@ use std::path::{Path, PathBuf};
 pub const PACKAGE_MANIFEST_NAME: &str = "hitode-save.json";
 pub const PACKAGE_VERSION: u32 = 1;
 
-const MAX_ZIP_ENTRIES: usize = 4096;
+pub(crate) const MAX_ZIP_ENTRIES: usize = 4096;
 const MAX_ZIP_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_ZIP_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 pub const LARGE_IMPORT_WARN_BYTES: u64 = 100 * 1024 * 1024;
 
 #[cfg(any(target_os = "macos", target_os = "android", target_os = "ios"))]

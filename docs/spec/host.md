@@ -796,6 +796,8 @@ A partial transfer advances only the sets received. A direct push carries only t
 **Rule**: Cloud sync over WebDAV and S3 MUST require HTTPS by default, block cross-origin redirects, and clear stored credentials when backend identity changes. End-to-end encryption MUST default to on, wrapping a random master key with Argon2id and encrypting objects with XChaCha20-Poly1305, opaque blob names and path-scoped AAD. Connection tests MUST stay read-only, and remote repository initialization MUST use conditional creation without silently recreating pinned repositories.
 **Verification**: Test
 
+Browsing MUST open only existing repositories, without changing settings, credentials or live saves. Archive export MUST verify the advertised revision and every blob before writing, even without a matching library game.
+
 ### HOST-SAVE-20 Hosted save repositories
 
 **Rule**: A paired device MUST have a separate grant before accessing the host's encrypted save repository. Hosting MUST work independently of the installed library, local gameplay and live save paths. Revocation MUST deny further operations on open sessions without disabling ordinary paired save sync.

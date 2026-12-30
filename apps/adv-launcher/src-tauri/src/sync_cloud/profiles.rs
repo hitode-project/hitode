@@ -40,6 +40,13 @@ pub(super) fn directories(data: &Path) -> Result<Vec<PathBuf>, String> {
 
 pub(super) fn selected(data: &Path, id: Option<&str>) -> Result<PathBuf, String> {
     recover(data)?;
+    selected_readonly(data, id)
+}
+
+pub(super) fn selected_readonly(data: &Path, id: Option<&str>) -> Result<PathBuf, String> {
+    if journal(data).try_exists().map_err(|e| e.to_string())? {
+        return Err("Repository settings need recovery".into());
+    }
     match id {
         Some(id) => slot(data, &members(data)?, id),
         None => Ok(data.to_owned()),

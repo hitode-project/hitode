@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn input(root: &Path) -> CloudConfigureInput {
+pub(in crate::sync_cloud) fn input(root: &Path) -> CloudConfigureInput {
     CloudConfigureInput {
         enabled: true,
         backend: CloudBackendConfig::Directory {
