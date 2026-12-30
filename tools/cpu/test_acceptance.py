@@ -1,5 +1,8 @@
 """Tests for acceptance.py: python -m unittest discover -s tools/cpu -p test_acceptance.py"""
 
+from contextlib import redirect_stdout
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -81,6 +84,29 @@ class AcceptanceTest(unittest.TestCase):
             )
             args = ["--strict", "--baseline", str(baseline), root]
             self.assertEqual(acceptance.main(args), 1)
+
+    def test_shared_ssa_gate_checks_each_named_result(self):
+        x86, amd64 = (acceptance.SHARED_SSA_TESTS[m] for m in ("x86", "amd64"))
+        with tempfile.TemporaryDirectory() as root:
+            log = Path(root, "ssa.log")
+
+            def check(lines, expected):
+                log.write_text(PASSING + "\n".join(lines), encoding="utf-8")
+                out = io.StringIO()
+                with redirect_stdout(out):
+                    result = acceptance.main(["--require-shared-ssa", "--json", str(log)])
+                summary = json.loads(out.getvalue())
+                self.assertEqual(summary["shared_ssa_passed"], expected)
+                self.assertEqual(summary["accepted"], all(expected.values()))
+                self.assertEqual(result, 0 if all(expected.values()) else 1)
+
+            first = f"test {x86} ... ok"
+            check([first, f"test {amd64} ... ok"], {"x86": True, "amd64": True})
+            for other in ("", first, f"test {amd64} ... ignored, not supported",
+                          f"test {amd64}_similar ... ok", f"test {amd64} ... FAILED"):
+                check([first, other], {"x86": True, "amd64": False})
+            check([first, f"test {amd64} ... ok", f"test {amd64} ... ignored"],
+                  {"x86": True, "amd64": False})
 
     def test_shipped_baseline_parses(self):
         names = acceptance.load_baseline(acceptance.DEFAULT_BASELINE)
