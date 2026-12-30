@@ -549,14 +549,24 @@ mod tests {
         std::fs::remove_dir_all(base).unwrap();
     }
 
-    fn verify_interactive(cache: &Cache) {
+    fn verify_startup_modules(cache: &Cache) {
         let mut roots = Vec::new();
         for name in [
+            // Host fronts read the originals directly during Wine startup.
+            "version.dll",
+            "winmm.dll",
+            "quartz.dll",
+            "wmvcore.dll",
+            "qasf.dll",
+            "evr.dll",
+            "mf.dll",
+            "xaudio2_7.dll",
+            "xaudio2_8.dll",
+            "xaudio2_9.dll",
             "imm32.dll",
             "windowscodecs.dll",
             "devenum.dll",
             "winegstreamer.dll",
-            "mf.dll",
             "d2d1.dll",
         ] {
             if let Some(&id) = cache.modules.get(name) {
@@ -574,7 +584,7 @@ mod tests {
     }
 
     fn verify_deferred(root: &Path, base: &Path) {
-        verify_interactive(CACHE.lock().unwrap().as_ref().unwrap());
+        verify_startup_modules(CACHE.lock().unwrap().as_ref().unwrap());
         let mut logical = 0;
         let mut allocated = 0;
         let mut cold = Vec::new();
@@ -708,7 +718,7 @@ mod tests {
         fs::set_permissions(&file, Permissions::from_mode(DEFERRED)).unwrap();
         fs::write(&file, b"partial").unwrap();
         let cache = Cache::start(root, Some(game_key("test")), &[]).unwrap();
-        verify_interactive(&cache);
+        verify_startup_modules(&cache);
         assert_eq!(digest(&fs::read(&file).unwrap()), FILES[id].hash);
         assert!(cache.ready[id]);
         if FILES.iter().map(|f| f.len).sum::<usize>() > 80 << 20 && logical < 70 << 20 {

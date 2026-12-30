@@ -67,7 +67,9 @@ in the launcher.
 
 Before first use the player validates every stream on a background thread.
 It keeps startup modules, host DLL originals, common device dependencies, Unix
-libraries, NLS, identity tables and prefix resources available. It also keeps
+libraries, NLS, identity tables and prefix resources available. The media front
+reads the original `evr.dll` during startup even when the game imports no video
+modules. The player also keeps
 `imm32`, `windowscodecs`, `devenum`, `winegstreamer`, `mf`, `d2d1` and their
 static dependencies ready so first input, image transitions and video playback
 can use them without synchronous extraction. Other modules start as sparse
