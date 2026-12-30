@@ -73,6 +73,7 @@
       <label>
         <input type="checkbox" bind:checked={checked[i]} disabled={busy} />
         <span>{match.gameTitle} · {match.confidence === "fingerprint" ? t("指纹匹配") : match.confidence === "metadata" ? t("资料匹配") : t("标题匹配")}
+          {#if match.confidence !== "fingerprint"}· {t("疑似匹配，请确认")}{/if}
           <bdi>{match.folder} · {match.exe}</bdi>
         </span>
       </label>

@@ -99,7 +99,9 @@ A game received before its files appears as unlinked. Select its local
 folder or use **Scan a folder to link games** in the library to review
 matches. Confirming a batch keeps
 each game’s ID and history. Matching uses the executable fingerprint first,
-then linked titles and executable names. Ambiguous matches are omitted.
+then linked titles and executable names. Only fingerprint matches start
+selected. Review other suggestions before selecting them. Ambiguous matches
+are omitted.
 
 In **Saves & sync**, choose **Browse saves…** beside an active repository,
 or **Open repo folder with passphrase…** to read a downloaded copy. Select
@@ -108,7 +110,9 @@ for plaintext). Browsing uses saved credentials when available and does
 not save temporary passphrases. No library game is required. Export a
 plain ZIP with original files and any `registry.reg`, or a portable
 `.htsave.zip` for Hitode. **Export all as ZIP…** takes the newest version
-of each save set. Linking a local game changes its sync key explicitly.
+of each save set. On Windows, **Add to library** creates an unlinked game
+for an unmatched work. Choose **Link local folder…** to select its installation.
+Linking an existing library game to a cloud work changes its sync key explicitly.
 
 In **Saves & sync**, choose **Show pairing code** on a desktop. On Android
 or iOS, tap **Scan to pair** and point the camera at that QR code. Hitode

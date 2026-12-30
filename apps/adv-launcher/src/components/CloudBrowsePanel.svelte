@@ -2,6 +2,8 @@
   import { onMount, tick, untrack } from "svelte";
   import { RequestSequence } from "../lib/save-sync-health";
   import { call } from "../lib/bridge";
+  import { device } from "../lib/device.svelte";
+  import type { LibraryGame } from "../lib/host";
   import { t } from "../lib/i18n.svelte";
   import { library } from "../lib/library.svelte";
   import { nav } from "../lib/nav.svelte";
@@ -11,6 +13,7 @@
   import CloudPanel from "./CloudPanel.svelte";
 
   type Entry = {
+    workTitle: string | null; codepage: number | null;
     workKey: string; syncSetId: string; setName: string; revId: string; contentDigest: string;
     deviceId: string; deviceName: string; platform: string; updatedAt: number;
     fileCount: number; totalBytes: number; exeName: string | null; locations: string[];
@@ -44,7 +47,7 @@
   const entries = $derived.by(() => {
     const needle = query.trim().toLowerCase();
     return (view?.entries ?? []).filter(e => !needle ||
-      [e.matchedGameTitle, e.workKey, e.setName, e.exeName, e.deviceName, ...e.locations]
+      [e.matchedGameTitle, e.workTitle, e.workKey, e.setName, e.exeName, e.deviceName, ...e.locations]
         .some(s => s?.toLowerCase().includes(needle)));
   });
 
@@ -153,6 +156,31 @@
     });
   }
 
+  function addGame(entry: Entry) {
+    return run(t("加入游戏库"), async current => {
+      const { workKey, workTitle, codepage } = entry;
+      const exe = entry.exeName ?? "";
+      const title = workTitle || exe.replace(/\.exe$/i, "").trim() || workKey;
+      const game = await call<LibraryGame | null>("library_add_unlinked_work", { workKey, title, exe, codepage }, null);
+      if (!game) return;
+      library.put(game);
+      if (!current() || !view) return;
+      view = { ...view, entries: view.entries.map(row => row.workKey === workKey
+        ? { ...row, matchedGameId: game.id, matchedGameTitle: game.title } : row) };
+      binding = null;
+      notice = t("已将「{0}」加入游戏库", game.title);
+    });
+  }
+
+  function linkFolder(id: string) {
+    return run(t("正在选择文件夹…"), async current => {
+      const linked = await library.relocate(id);
+      if (!current()) return;
+      if (linked) notice = t("已关联 {0} 个游戏", 1);
+      else if (library.relocateError?.id === id) error = library.relocateError.message;
+    });
+  }
+
   function bindGame(entry: Entry) {
     return run(t("正在读取存档列表…"), async current => {
       await setGameWorkKey(gameId, entry.workKey);
@@ -204,15 +232,16 @@
     {/if}
     <div class="list" aria-busy={busy}>
       {#each entries as entry (entry)}
+        {@const title = entry.matchedGameTitle || entry.workTitle}
         <article>
-          <strong>{entry.matchedGameTitle || entry.setName} · {entry.matchedGameTitle ? entry.setName : entry.workKey}</strong>
+          <strong>{title || entry.setName} · {title ? entry.setName : entry.workKey}</strong>
           <p>{entry.deviceName || entry.deviceId} · {formatPlatform(entry.platform)}
             {#if entry.exeName} · <bdi>{entry.exeName}</bdi>{/if}
           </p>
           <p>{formatSaveTime(entry.updatedAt)} · {t("{0} 个文件", entry.fileCount)} · {storageSize(entry.totalBytes)}</p>
           <details>
             <summary>{t("存档位置")}</summary>
-            {#if entry.matchedGameId}<bdi>{entry.workKey}</bdi>{/if}
+            {#if title}<bdi>{entry.workKey}</bdi>{/if}
             {#each entry.locations as location}<div><bdi>{location}</bdi></div>{/each}
           </details>
           <div class="tools">
@@ -221,9 +250,17 @@
             {#if entry.matchedGameId}
               <button class="quiet" disabled={busy}
                 onclick={() => nav.go({ name: "game-saves", gameId: entry.matchedGameId! }, { focusSync: true })}>{t("管理存档")}</button>
-            {:else if library.games.length}
-              <button class="quiet" disabled={busy} aria-expanded={binding === entry}
-                onclick={() => { binding = binding === entry ? null : entry; gameId = ""; }}>{t("绑定到本机游戏…")}</button>
+              {#if device.windowsNative && library.get(entry.matchedGameId)?.offline === "unlinked"}
+                <button class="quiet" disabled={busy} onclick={() => linkFolder(entry.matchedGameId!)}>{t("关联本机文件夹…")}</button>
+              {/if}
+            {:else}
+              {#if device.windowsNative}
+                <button class="quiet" disabled={busy} onclick={() => addGame(entry)}>{t("加入游戏库")}</button>
+              {/if}
+              {#if library.games.length}
+                <button class="quiet" disabled={busy} aria-expanded={binding === entry}
+                  onclick={() => { binding = binding === entry ? null : entry; gameId = ""; }}>{t("绑定到本机游戏…")}</button>
+              {/if}
             {/if}
           </div>
           {#if binding === entry}

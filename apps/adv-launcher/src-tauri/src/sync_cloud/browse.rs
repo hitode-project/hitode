@@ -164,6 +164,7 @@ struct CloudBrowseEntry {
     file_count: usize,
     total_bytes: u64,
     exe_name: Option<String>,
+    codepage: Option<u32>,
     locations: Vec<String>,
     matched_game_id: Option<String>,
     matched_game_title: Option<String>,
@@ -172,6 +173,7 @@ struct CloudBrowseEntry {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Head {
+    work_title: Option<String>,
     work_key: String,
     sync_set_id: String,
     set_name: String,
@@ -183,10 +185,11 @@ struct Head {
     updated_at: u64,
 }
 
-fn matched_games<'a>(data: &Path, games: &'a [LibraryGame]) -> HashMap<String, &'a LibraryGame> {
-    let Ok(state) = save_sync::load_sync_state(data) else {
-        return HashMap::new();
-    };
+pub(crate) fn matched_games<'a>(
+    data: &Path,
+    games: &'a [LibraryGame],
+) -> Result<HashMap<String, &'a LibraryGame>, String> {
+    let state = save_sync::load_sync_state(data)?;
     let device = fs::read(save_sync::device_identity_path(data))
         .ok()
         .and_then(|b| serde_json::from_slice::<save_sync::DeviceIdentity>(&b).ok())
@@ -210,7 +213,7 @@ fn matched_games<'a>(data: &Path, games: &'a [LibraryGame]) -> HashMap<String, &
             index.insert(key.clone(), game);
         }
     }
-    index
+    Ok(index)
 }
 
 impl Reader {
@@ -252,6 +255,10 @@ impl Reader {
                     failed.push(format!("{id}: Invalid repository work key"));
                     continue;
                 }
+                let work_title = doc
+                    .portable_library
+                    .get(&work)
+                    .and_then(|row| row.display_title());
                 for (set, h) in sets {
                     if h.deleted_at.is_some() {
                         continue;
@@ -270,6 +277,7 @@ impl Reader {
                     budget = budget
                         .checked_sub(
                             work.len()
+                                + work_title.map_or(0, str::len)
                                 + set.len()
                                 + h.head_rev.len()
                                 + h.set_name.len()
@@ -288,6 +296,7 @@ impl Reader {
                     unique.insert(
                         key,
                         Head {
+                            work_title: work_title.map(str::to_owned),
                             work_key: work.clone(),
                             sync_set_id: set,
                             set_name: h.set_name,
@@ -371,7 +380,7 @@ impl Reader {
     fn list(&self, data: &Path, games: &[LibraryGame]) -> Result<CloudBrowseView, String> {
         let mut failed = vec![];
         let mut entries = vec![];
-        let index = matched_games(data, games);
+        let index = matched_games(data, games).unwrap_or_default();
         let mut budget = MAX_LIST_BYTES;
         for head in self.heads(&mut failed)? {
             let rev = match self.revision(
@@ -398,6 +407,11 @@ impl Reader {
                 .map(|g| format!("{:?}/{}", g.hint.anchor, g.hint.path))
                 .chain(rev.registry_groups.into_iter().map(|r| r.hint_key))
                 .collect();
+            let codepage = rev
+                .compat
+                .as_ref()
+                .map(|c| c.codepage)
+                .filter(|cp| matches!(cp, 932 | 936 | 950));
             let exe_name = rev.compat.map(|c| c.exe_name);
             budget = budget
                 .checked_sub(
@@ -415,6 +429,7 @@ impl Reader {
                     .map(|f| f.size)
                     .sum(),
                 exe_name,
+                codepage,
                 locations,
                 matched_game_id: game.map(|g| g.id.clone()),
                 matched_game_title: game.map(|g| g.title.clone()),

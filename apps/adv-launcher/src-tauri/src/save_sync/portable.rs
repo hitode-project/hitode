@@ -113,7 +113,7 @@ impl PortableCoverRef {
     }
 }
 
-fn portable_title(title: &str) -> bool {
+pub(crate) fn portable_title(title: &str) -> bool {
     !title.trim().is_empty()
         && title.len() <= 1024
         && !title.contains('\\')
@@ -122,7 +122,7 @@ fn portable_title(title: &str) -> bool {
         && !title.chars().any(char::is_control)
 }
 
-fn filename(exe: &str) -> bool {
+pub(crate) fn filename(exe: &str) -> bool {
     exe.len() <= 255
         && !exe.contains(['/', char::from(92), ':'])
         && !exe.chars().any(char::is_control)
@@ -130,6 +130,10 @@ fn filename(exe: &str) -> bool {
 }
 
 impl Entry {
+    pub(crate) fn display_title(&self) -> Option<&str> {
+        portable_title(&self.title).then_some(self.title.trim())
+    }
+
     fn metadata(&mut self, mut novel: Option<Novel>, mut works: Vec<Work>) {
         if let Some(v) = &mut novel {
             v.cover = None

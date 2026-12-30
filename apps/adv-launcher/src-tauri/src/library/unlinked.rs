@@ -19,6 +19,75 @@ pub(crate) struct Match {
     pub(super) confidence: &'static str,
 }
 
+#[cfg(windows)]
+pub(super) fn add_unlinked_work(
+    lib: &mut Library,
+    work_key: &str,
+    title: &str,
+    exe: &str,
+    codepage: Option<u32>,
+) -> Reply<LibraryGame> {
+    let title = title.trim();
+    let codepage = codepage.unwrap_or(932);
+    if !save_sync::valid_work_key(work_key)
+        || !save_sync::portable::portable_title(title)
+        || (!exe.is_empty() && !save_sync::portable::filename(exe))
+        || !matches!(codepage, 932 | 936 | 950)
+    {
+        return Err("Invalid cloud game metadata".into());
+    }
+    let data = lib.data_dir().to_owned();
+    // Another import may have linked this work since the repository was opened.
+    if let Some(game) = crate::sync_cloud::browse::matched_games(&data, &lib.games)?.get(work_key) {
+        return Ok(present_game((*game).clone()));
+    }
+    let mut bytes = [0; 8];
+    getrandom::fill(&mut bytes).map_err(|e| e.to_string())?;
+    let game = LibraryGame {
+        id: bytes.iter().map(|b| format!("{b:02x}")).collect(),
+        title: title.into(),
+        folder: PathBuf::new(),
+        exe: exe.into(),
+        codepage,
+        added_at: now(),
+        ..Default::default()
+    };
+    // A new placeholder has no linked work IDs. Save its identity before
+    // publishing the library entry so a retry cannot create a duplicate.
+    save_sync::set_work_key_override(&data, &game.id, Some(work_key))?;
+    lib.games.push(game.clone());
+    if let Err(e) = lib.save() {
+        lib.games.pop();
+        save_sync::set_work_key_override(&data, &game.id, None)?;
+        return Err(e.to_string());
+    }
+    Ok(present_game(game))
+}
+
+#[cfg(windows)]
+#[tauri::command]
+pub(crate) async fn library_add_unlinked_work(
+    app: AppHandle,
+    work_key: String,
+    title: String,
+    exe: String,
+    codepage: Option<u32>,
+) -> Reply<LibraryGame> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _lease = app.state::<crate::game_storage::Activity>().acquire()?;
+        let state = app.state::<Mutex<Library>>();
+        add_unlinked_work(
+            &mut state.lock().unwrap(),
+            &work_key,
+            &title,
+            &exe,
+            codepage,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn supported(e: &ExeCandidate) -> bool {
     e.arch == "x86" || (cfg!(windows) && e.arch == "x64")
 }

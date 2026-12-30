@@ -2293,6 +2293,37 @@ mod tests {
         assert!(scan(&lib.known(), dir.clone(), 1).unwrap()[0].setup);
         fs::remove_dir_all(dir).unwrap();
     }
+    // spec: HOST-LIB-1 HOST-SAVE-12
+    #[cfg(windows)]
+    #[test]
+    fn library_add_unlinked_work_is_idempotent_by_work_key() {
+        use unlinked::add_unlinked_work;
+        let (dir, mut lib) = fixture("cloud-unlinked");
+        for (key, title, exe) in [
+            ("", "Example", ""),
+            ("bad/key", "Example", ""),
+            ("manual:one", "  ", ""),
+            ("manual:one", "Example", "../play.exe"),
+        ] {
+            assert!(add_unlinked_work(&mut lib, key, title, exe, None).is_err());
+        }
+        assert!(lib.games.is_empty());
+        let game =
+            add_unlinked_work(&mut lib, "manual:one", "Example", "play.exe", Some(936)).unwrap();
+        assert_eq!(game.offline, Some("unlinked"));
+        assert!(game.folder.as_os_str().is_empty());
+        let mut lib = Library::load(dir.join("app")).unwrap();
+        let again = add_unlinked_work(&mut lib, "manual:one", "Other", "", None).unwrap();
+        assert_eq!(again.id, game.id);
+        assert_eq!(again.title, "Example");
+        assert_eq!(again.codepage, 936);
+        assert_eq!(again.offline, Some("unlinked"));
+        assert_eq!(lib.games.len(), 1);
+        let other = add_unlinked_work(&mut lib, "manual:two", "Example", "", None).unwrap();
+        assert_ne!(other.id, game.id);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     // spec: HOST-LIB-1 HOST-LIB-2
     #[test]
     fn unlinked_preview_and_atomic_link() {

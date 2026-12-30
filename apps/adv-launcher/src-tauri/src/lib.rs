@@ -504,6 +504,7 @@ pub fn run() {
         game_windows::tools::windows_locale_profiles,
         game_windows::shortcut::windows_launch_command,
         game_windows::tray::windows_companion,
+        library::unlinked::library_add_unlinked_work,
         game_windows::tools::windows_tools,
         saves::windows::journal::check::windows_check_observer,
         game_windows::tray::windows_take_sync_target,
